@@ -12,6 +12,9 @@ export const SANDBOX_RESUME_QUIET_LIMIT_MS = 2 * 60_000;
 /** How long a resume may run in all, even while a launch stage keeps reporting progress. */
 export const SANDBOX_RESUME_TOTAL_LIMIT_MS = 5 * 60_000;
 
+/** How many scheduled host health polls may find the host offline after the server answers. */
+export const SANDBOX_RESUME_OFFLINE_POLLS = 3;
+
 export const SANDBOX_RESUME_TIMED_OUT = "The sandbox didn't come online. Try resuming it again.";
 
 interface ActiveResume {
@@ -26,6 +29,8 @@ interface ActiveResume {
   lastLaunch: string;
   stageChanged: boolean;
   launchInProgress: boolean;
+  /** Scheduled polls that found the host offline since the answer, while no launch progressed. */
+  offlinePolls: number;
 }
 
 export type SandboxResumeState =
@@ -40,7 +45,9 @@ export type SandboxResumeEvent =
   | { type: "request_failed"; attempt: number; message: string }
   | { type: "host_online" }
   | { type: "launch"; launch: SandboxStatus | null; now: number }
-  | { type: "tick"; now: number };
+  | { type: "offline_poll" }
+  /** `watched`: a mounted view reports the session's host, so it can be seen coming online. */
+  | { type: "tick"; now: number; watched: boolean };
 
 /** Identifies a reported launch stage by value; snapshots rebuild the object. */
 export function sandboxLaunchKey(launch: SandboxStatus | null): string {
@@ -139,6 +146,7 @@ export function reduceSandboxResume(
         lastLaunch: sandboxLaunchKey(event.launch),
         stageChanged: false,
         launchInProgress: event.launch !== null && !isSandboxLaunchStopped(event.launch),
+        offlinePolls: 0,
       };
     }
     case "request_succeeded":
@@ -170,9 +178,17 @@ export function reduceSandboxResume(
         ...state,
         stageChanged,
         launchInProgress,
+        offlinePolls: launchInProgress ? 0 : state.offlinePolls,
         lastLaunch: key,
         progressAt: key !== state.lastLaunch ? event.now : state.progressAt,
       };
+    }
+    case "offline_poll": {
+      // Counts once the server answers, and from zero again whenever a launch reports progress.
+      if (state?.phase !== "awaiting_online" || state.launchInProgress) return state;
+      const offlinePolls = state.offlinePolls + 1;
+      if (offlinePolls < SANDBOX_RESUME_OFFLINE_POLLS) return { ...state, offlinePolls };
+      return { phase: "failed", attempt: state.attempt, message: SANDBOX_RESUME_TIMED_OUT };
     }
     case "tick": {
       if (!isSandboxResumeActive(state)) return state;
@@ -183,6 +199,8 @@ export function reduceSandboxResume(
         !state.launchInProgress &&
         event.now - state.progressAt >= SANDBOX_RESUME_QUIET_LIMIT_MS;
       if (!overTotal && !quiet) return state;
+      // No view could see an unwatched session's host come online, so its limit ends it quietly.
+      if (!event.watched) return undefined;
       return { phase: "failed", attempt: state.attempt, message: SANDBOX_RESUME_TIMED_OUT };
     }
   }

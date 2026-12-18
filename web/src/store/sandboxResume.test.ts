@@ -1,18 +1,27 @@
 import type * as SessionsApiModule from "@/lib/sessionsApi";
+import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 
+import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
 import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
-import { SANDBOX_RESUME_QUIET_LIMIT_MS, SANDBOX_RESUME_TIMED_OUT } from "@/lib/sandboxResume";
+import {
+  SANDBOX_RESUME_QUIET_LIMIT_MS,
+  SANDBOX_RESUME_TIMED_OUT,
+  SANDBOX_RESUME_TOTAL_LIMIT_MS,
+} from "@/lib/sandboxResume";
 import { retrySession, type PostEventResponse } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 
 import {
   observeSandboxHostHealth,
   observeSandboxLaunch,
   resetSandboxResumes,
   resumeSandbox,
+  resumeSandboxOrThrow,
   SANDBOX_RESUME_TICK_MS,
+  useSandboxResumeObserver,
   useSandboxResumeStore,
 } from "./sandboxResume";
 
@@ -21,7 +30,10 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
   retrySession: vi.fn(),
 }));
-vi.mock("@/hooks/useRunnerHealth", () => ({ refreshRunnerHealth: vi.fn() }));
+vi.mock("@/hooks/useRunnerHealth", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseRunnerHealthModule>()),
+  refreshRunnerHealth: vi.fn(),
+}));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), dismiss: vi.fn() } }));
 
 function deferred<T>() {
@@ -36,6 +48,8 @@ function deferred<T>() {
 
 const recovered: PostEventResponse = { queued: false, recovered: true };
 const phase = (sessionId: string) => useSandboxResumeStore.getState().bySession[sessionId]?.phase;
+/** A mounted view reporting `sessionId`'s host and launch, as every Resume surface has. */
+const watch = (sessionId: string) => renderHook(() => useSandboxResumeObserver(sessionId));
 
 beforeEach(() => {
   vi.mocked(retrySession).mockResolvedValue(recovered);
@@ -44,6 +58,7 @@ beforeEach(() => {
 
 afterEach(() => {
   resetSandboxResumes();
+  conversationRegistry.clear();
   vi.useRealTimers();
   vi.clearAllMocks();
 });
@@ -109,6 +124,14 @@ describe("resumeSandbox", () => {
     expect(toast.dismiss).toHaveBeenCalledWith("sandbox-resume:s1");
   });
 
+  it("rejects for a surface with its own error once the shared resume fails, with one toast", async () => {
+    vi.mocked(retrySession).mockRejectedValueOnce(new Error("managed host wake timed out"));
+    await expect(resumeSandboxOrThrow("s1")).rejects.toThrow();
+    expect(toast.error).toHaveBeenCalledOnce();
+    await expect(resumeSandboxOrThrow("s1")).resolves.toBeUndefined();
+    expect(phase("s1")).toBe("awaiting_online");
+  });
+
   it("fails on the open session's launch failure, ignoring the late answer", async () => {
     const pending = deferred<PostEventResponse>();
     vi.mocked(retrySession).mockReturnValue(pending.promise);
@@ -131,6 +154,8 @@ describe("resumeSandbox", () => {
     vi.mocked(retrySession).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     useChatStore.setState({ conversationId: "s1", sandboxStatus: null });
     const resumeA = resumeSandbox("s1");
+    // A surface that joined A; B's progress mustn't read as A's success.
+    const terminalA = expect(resumeSandboxOrThrow("s1")).rejects.toThrow();
     // The launch waits on the user, which clears A while its request is out.
     observeSandboxLaunch("s1", { stage: "action_required", details: "Approve it" });
     expect(phase("s1")).toBeUndefined();
@@ -144,12 +169,14 @@ describe("resumeSandbox", () => {
     second.resolve(recovered);
     await resumeB;
     expect(phase("s1")).toBe("awaiting_online");
+    await terminalA;
   });
 
   it.each(["the request failed", "it timed out"] as const)(
     "tells panes to redial when the host comes online after %s",
     async (failure) => {
       vi.useFakeTimers();
+      watch("s1");
       if (failure === "the request failed") {
         vi.mocked(retrySession).mockRejectedValueOnce(new Error("gateway timeout"));
         await resumeSandbox("s1");
@@ -180,6 +207,7 @@ describe("resumeSandbox", () => {
 
   it("times out on its own clock, without relying on health polls", async () => {
     vi.useFakeTimers();
+    watch("s1");
     await resumeSandbox("s1");
     vi.advanceTimersByTime(SANDBOX_RESUME_QUIET_LIMIT_MS - SANDBOX_RESUME_TICK_MS);
     expect(phase("s1")).toBe("awaiting_online");
@@ -191,5 +219,41 @@ describe("resumeSandbox", () => {
     expect(toast.error).toHaveBeenCalledOnce();
     // The clock stops once nothing is running.
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("settles a surface's resume on the time limit when its request never answers", async () => {
+    vi.useFakeTimers();
+    vi.mocked(retrySession).mockReturnValue(new Promise(() => {}));
+    watch("s1");
+    const terminal = resumeSandboxOrThrow("s1");
+    vi.advanceTimersByTime(SANDBOX_RESUME_TOTAL_LIMIT_MS);
+    await expect(terminal).rejects.toThrow();
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      SANDBOX_RESUME_TIMED_OUT,
+      expect.anything(),
+    );
+  });
+
+  it("follows a session's own launch stage while the open chat switches to it and away", async () => {
+    vi.mocked(retrySession).mockReturnValue(new Promise(() => {}));
+    // s1, in a grid cell, failed to launch before; the user has s2 open.
+    const oldStop = { stage: "failed", error: "No capacity" } as const;
+    const s1 = conversationRegistry.acquire("s1");
+    s1.setState({ sandboxStatus: oldStop });
+    useChatStore.setState({ conversationId: "s2" });
+    renderHook(() => useSandboxResumeObserver("s1"));
+    act(() => void resumeSandbox("s1"));
+    // Opening s1 shows its old stop in the chat store, which mustn't count as a new one.
+    act(() => useChatStore.setState({ conversationId: "s1", sandboxStatus: { ...oldStop } }));
+    act(() => useChatStore.setState({ conversationId: "s2" }));
+    expect(phase("s1")).toBe("requesting");
+
+    // A stop reported since the click ends it, with s1 no longer open.
+    act(() => s1.setState({ sandboxStatus: { stage: "provisioning" } }));
+    act(() => s1.setState({ sandboxStatus: { stage: "failed", error: "No capacity" } }));
+    expect(useSandboxResumeStore.getState().bySession.s1).toMatchObject({
+      phase: "failed",
+      message: "The sandbox couldn't start: No capacity",
+    });
   });
 });

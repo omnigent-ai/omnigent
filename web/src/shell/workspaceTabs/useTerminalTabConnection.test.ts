@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
 import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
-import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
 import { fetchTerminals, TERMINAL_LIST_TIMEOUT_MS, useTerminals } from "@/hooks/useTerminals";
 import { SANDBOX_RESUME_TOTAL_LIMIT_MS } from "@/lib/sandboxResume";
 import { retrySession } from "@/lib/sessionsApi";
@@ -164,49 +163,6 @@ describe("Resume session from a shell tab", () => {
     expect(second.result.current.resumingSession).toBe(false);
     expect(toast.error).not.toHaveBeenCalled();
     expect(refreshRunnerHealth).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("Resume session from a shell tab, while Reconnect host wakes the sandbox", () => {
-  afterEach(() => {
-    vi.mocked(retrySession).mockReset();
-    vi.mocked(refreshRunnerHealth).mockReset();
-    resetSessionResumes();
-  });
-
-  it("joins that wake rather than asking again", async () => {
-    let answer: () => void = () => {};
-    vi.mocked(retrySession).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          answer = () => resolve({} as never);
-        }),
-    );
-    const client = new QueryClient();
-    const reconnecting = wakeSandboxSession("s-joined");
-    const { result } = renderHook(
-      () =>
-        useTerminalTabConnections("s-joined", createShellWaits(), {
-          liveness: "runner_asleep",
-          listFailed: false,
-          shells: [],
-        }),
-      { wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children) },
-    );
-    let resumed!: Promise<void>;
-    act(() => {
-      resumed = result.current.resumeSession();
-    });
-    expect(result.current.resumingSession).toBe(true);
-    expect(retrySession).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      answer();
-      await Promise.all([reconnecting, resumed]);
-    });
-    expect(result.current.resumingSession).toBe(false);
-    expect(refreshRunnerHealth).toHaveBeenCalledTimes(1);
-    client.clear();
   });
 });
 

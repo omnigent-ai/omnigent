@@ -1,3 +1,4 @@
+import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { act, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +8,7 @@ import type { SandboxStatus } from "@/lib/types";
 import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
 import { SANDBOX_RESUME_TIMED_OUT, SANDBOX_RESUME_TOTAL_LIMIT_MS } from "@/lib/sandboxResume";
 import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import {
   resetSandboxResumes,
   resumeSandbox,
@@ -39,7 +41,10 @@ vi.mock("@/hooks/useSessionLiveness", () => ({
     return { kind: fixture.liveness };
   },
 }));
-vi.mock("@/hooks/useRunnerHealth", () => ({ refreshRunnerHealth: vi.fn() }));
+vi.mock("@/hooks/useRunnerHealth", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseRunnerHealthModule>()),
+  refreshRunnerHealth: vi.fn(),
+}));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionHostOnline: () => fixture.hostOnline,
 }));
@@ -57,6 +62,8 @@ beforeEach(() => {
   fixture.turnActive = false;
   fixture.session = { hostResumable: true, sandboxStatus: null };
   useChatStore.setState({ conversationId: null, sandboxStatus: null });
+  // A session's launch stage lives in its registry entry, which outlives the open chat.
+  conversationRegistry.clear();
 });
 afterEach(() => {
   resetSandboxResumes();
@@ -73,6 +80,7 @@ describe("useSandboxResume", () => {
 
   it.each([
     ["the open session's chat store", "store"],
+    ["a grid cell's own conversation entry", "entry"],
     ["the session snapshot", "snapshot"],
   ] as const)(
     "shows a launch the server reports in %s as resuming, without sending a resume",
@@ -81,6 +89,8 @@ describe("useSandboxResume", () => {
       if (source === "store") {
         useChatStore.setState({ conversationId: "session" });
         useChatStore.setState({ sandboxStatus: provisioning });
+      } else if (source === "entry") {
+        conversationRegistry.acquire("session").setState({ sandboxStatus: provisioning });
       } else {
         fixture.session = { hostResumable: true, sandboxStatus: provisioning };
       }

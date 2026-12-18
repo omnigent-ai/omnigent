@@ -7,7 +7,13 @@ import { toast } from "sonner";
 import { create } from "zustand";
 
 import { useSessionHostOnline } from "@/hooks/RunnerHealthProvider";
-import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
+import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
+import {
+  onHostHealth,
+  onRunnerHealthPolled,
+  refreshRunnerHealth,
+  type SessionLiveness,
+} from "@/hooks/useRunnerHealth";
 import {
   isSandboxResumeActive,
   reduceSandboxResume,
@@ -16,7 +22,7 @@ import {
 } from "@/lib/sandboxResume";
 import { retrySession } from "@/lib/sessionsApi";
 import type { SandboxStatus } from "@/lib/types";
-import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 
 /** How often a running resume checks its time limits. */
 export const SANDBOX_RESUME_TICK_MS = 5_000;
@@ -33,8 +39,25 @@ export const useSandboxResumeStore = create<SandboxResumeStore>(() => ({
 }));
 
 let ticker: ReturnType<typeof setInterval> | null = null;
+let stopHealthFeeds: (() => void)[] = [];
 // Outlives each session's state, so a request whose state was cleared can't match a later attempt.
 let lastAttempt = 0;
+// How many mounted observers report each session's host and launch.
+const watchers = new Map<string, number>();
+
+// Only the interval's polls count, since a refresh or dialog's extra polls could use them up in seconds.
+function countOfflinePolls(
+  liveness: ReadonlyMap<string, SessionLiveness>,
+  scheduled: boolean,
+): void {
+  if (!scheduled) return;
+  for (const sessionId of Object.keys(useSandboxResumeStore.getState().bySession)) {
+    const polled = liveness.get(sessionId);
+    if (watchers.has(sessionId) && polled && polled.host_online !== true) {
+      dispatch(sessionId, { type: "offline_poll" });
+    }
+  }
+}
 
 function syncTicker(): void {
   const running = Object.values(useSandboxResumeStore.getState().bySession).some(
@@ -43,12 +66,19 @@ function syncTicker(): void {
   if (running && ticker === null) {
     ticker = setInterval(() => {
       for (const sessionId of Object.keys(useSandboxResumeStore.getState().bySession)) {
-        dispatch(sessionId, { type: "tick", now: Date.now() });
+        dispatch(sessionId, { type: "tick", now: Date.now(), watched: watchers.has(sessionId) });
       }
     }, SANDBOX_RESUME_TICK_MS);
+    // The app's host map ends a resume wherever the user is, and its polls count offline reads.
+    stopHealthFeeds = [
+      onHostHealth(observeSandboxHostHealth),
+      onRunnerHealthPolled(countOfflinePolls),
+    ];
   } else if (!running && ticker !== null) {
     clearInterval(ticker);
     ticker = null;
+    for (const stop of stopHealthFeeds) stop();
+    stopHealthFeeds = [];
   }
 }
 
@@ -81,9 +111,10 @@ function dispatch(sessionId: string, event: SandboxResumeEvent): void {
   }
 }
 
+// Every session's launch stage, open or in a grid cell, comes from its registry entry, so a
+// resume never switches source mid-attempt; the chat store only mirrors the open one's.
 function launchFor(sessionId: string): SandboxStatus | null {
-  const chat = useChatStore.getState();
-  return chat.conversationId === sessionId ? chat.sandboxStatus : null;
+  return conversationRegistry.peek(sessionId)?.getState().sandboxStatus ?? null;
 }
 
 // Each session's resume request while it is out, so a joining caller waits for its answer.
@@ -125,6 +156,29 @@ async function requestResume(sessionId: string): Promise<void> {
   }
 }
 
+/**
+ * Resume for a surface that shows its own failure, such as the terminal's Resume. It settles
+ * when its attempt leaves `requesting`, and rejects unless the server answered it; the shared
+ * toast says why.
+ */
+export function resumeSandboxOrThrow(sessionId: string): Promise<void> {
+  void resumeSandbox(sessionId);
+  const attempt = useSandboxResumeStore.getState().bySession[sessionId]?.attempt;
+  return new Promise((resolve, reject) => {
+    const settle = (): boolean => {
+      const state = useSandboxResumeStore.getState().bySession[sessionId];
+      if (state?.phase === "requesting" && state.attempt === attempt) return false;
+      if (state?.phase === "awaiting_online" && state.attempt === attempt) resolve();
+      else reject(new Error());
+      return true;
+    };
+    if (settle()) return;
+    const unsubscribe = useSandboxResumeStore.subscribe(() => {
+      if (settle()) unsubscribe();
+    });
+  });
+}
+
 /** Report each session's host liveness; a host online ends its resume. */
 export function observeSandboxHostHealth(hostOnline: ReadonlyMap<string, boolean | null>): void {
   for (const sessionId of Object.keys(useSandboxResumeStore.getState().bySession)) {
@@ -132,7 +186,7 @@ export function observeSandboxHostHealth(hostOnline: ReadonlyMap<string, boolean
   }
 }
 
-/** Report the open session's launch stage. */
+/** Report a session's launch stage. */
 export function observeSandboxLaunch(sessionId: string | null, launch: SandboxStatus | null): void {
   if (sessionId === null || !(sessionId in useSandboxResumeStore.getState().bySession)) return;
   dispatch(sessionId, { type: "launch", launch, now: Date.now() });
@@ -158,10 +212,19 @@ export function useSandboxResumedAt(sessionId: string | null | undefined): numbe
 }
 
 /**
- * Feed a session's resume its host liveness, and its launch stage while it's the open
- * session. Every surface that offers Resume mounts it, through `useSandboxResume`.
+ * Feed a session's resume its host liveness and launch stage. Every surface that offers
+ * Resume mounts it, through `useSandboxResume`, as do Reconnect host and grid cells.
  */
 export function useSandboxResumeObserver(sessionId: string | null | undefined): void {
+  useEffect(() => {
+    if (!sessionId) return;
+    watchers.set(sessionId, (watchers.get(sessionId) ?? 0) + 1);
+    return () => {
+      const count = (watchers.get(sessionId) ?? 1) - 1;
+      if (count > 0) watchers.set(sessionId, count);
+      else watchers.delete(sessionId);
+    };
+  }, [sessionId]);
   const hostOnline = useSessionHostOnline(sessionId ?? undefined);
   // Re-check when the resume moves on, since the host may already read online.
   const phase = useSandboxResumeStore((state) =>
@@ -172,9 +235,8 @@ export function useSandboxResumeObserver(sessionId: string | null | undefined): 
       observeSandboxHostHealth(new Map([[sessionId, true]]));
     }
   }, [sessionId, phase, hostOnline]);
-  const open = useChatStore((state) => !!sessionId && state.conversationId === sessionId);
-  const launch = useChatStore((state) => (open ? state.sandboxStatus : null));
+  const launch = useConversationEntryValue(sessionId ?? null, (state) => state.sandboxStatus);
   useEffect(() => {
-    if (open && sessionId) observeSandboxLaunch(sessionId, launch);
-  }, [open, sessionId, launch]);
+    if (sessionId) observeSandboxLaunch(sessionId, launch);
+  }, [sessionId, launch]);
 }

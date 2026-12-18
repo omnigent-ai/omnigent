@@ -9,9 +9,9 @@ import type { SandboxResumeNoticeState } from "@/components/SandboxResumeNotice"
 import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useSession } from "@/hooks/useSession";
-import { abandonSandboxWake, wakeSandboxSession } from "@/hooks/useSessionReconnect";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { getCliServerUrl } from "@/lib/host";
+import { retrySession } from "@/lib/sessionsApi";
 import { terminalsQueryKey } from "@/lib/terminals";
 import { useCommandSession } from "@/shell/commandContext";
 import { buildReconnectCommand } from "@/shell/ReconnectSessionDialog";
@@ -131,9 +131,8 @@ export function useTerminalTabConnections(
     resumeAttempts.set(sessionId, attempt);
     notifyResumes();
     restart();
-    // Joins a wake already on its way, such as Reconnect host's.
-    const wake = wakeSandboxSession(sessionId);
-    const answered = wake.then(
+    // Offered only for a stopped runner on a host that is up; a sandbox resume has its own notice.
+    const answered = retrySession(sessionId).then(
       () => ({ ok: true as const }),
       (error: unknown) => ({ ok: false as const, error }),
     );
@@ -144,7 +143,6 @@ export function useTerminalTabConnections(
     const outcome = await Promise.race([answered, timedOut]);
     window.clearTimeout(deadline);
     if (outcome === "timed_out") {
-      abandonSandboxWake(sessionId, wake);
       if (endResume(sessionId, attempt)) toast.error(SESSION_RESUME_TIMED_OUT);
       return;
     }

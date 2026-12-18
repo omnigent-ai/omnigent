@@ -5,7 +5,8 @@ import { toast } from "sonner";
 
 import { fetchHosts } from "@/hooks/useHosts";
 import type { Host } from "@/hooks/useHosts";
-import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
+import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
+import { publishHostHealth, refreshRunnerHealth } from "@/hooks/useRunnerHealth";
 import type { SessionLiveness } from "@/hooks/useRunnerHealth";
 import { readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
 import {
@@ -16,23 +17,35 @@ import {
   supportsArcaConnect,
 } from "@/lib/nativeBridge";
 import type { ArcaConnectResult, HostActionResult, HostIdentity } from "@/lib/nativeBridge";
+import {
+  SANDBOX_RESUME_OFFLINE_POLLS,
+  SANDBOX_RESUME_QUIET_LIMIT_MS,
+  SANDBOX_RESUME_TIMED_OUT,
+  SANDBOX_RESUME_TOTAL_LIMIT_MS,
+} from "@/lib/sandboxResume";
 import { retrySession } from "@/lib/sessionsApi";
 import type { PostEventResponse } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import {
-  SANDBOX_WAKE_ONLINE_GRACE_POLLS,
-  SANDBOX_WAKE_STAGE_LIMIT_MS,
-  useSandboxStarting,
-  useSessionReconnect,
-  wakeSandboxSession,
-} from "./useSessionReconnect";
+  resetSandboxResumes,
+  resumeSandbox,
+  SANDBOX_RESUME_TICK_MS,
+  useSandboxResumeStore,
+} from "@/store/sandboxResume";
+import { useSandboxStarting, useSessionReconnect } from "./useSessionReconnect";
 
+// The session's host liveness, as the health poll reports it.
+const hostHealth = vi.hoisted(() => ({ online: false as boolean | null | undefined }));
+vi.mock("@/hooks/RunnerHealthProvider", () => ({
+  useSessionHostOnline: () => hostHealth.online,
+}));
+vi.mock("@/hooks/useHosts", () => ({ fetchHosts: vi.fn() }));
 const healthPollListeners = vi.hoisted(
   () => new Set<(liveness: Map<string, SessionLiveness>, scheduled: boolean) => void>(),
 );
-vi.mock("@/hooks/useHosts", () => ({ fetchHosts: vi.fn() }));
-vi.mock("@/hooks/useRunnerHealth", () => ({
+vi.mock("@/hooks/useRunnerHealth", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseRunnerHealthModule>()),
   onRunnerHealthPolled: (
     listener: (liveness: Map<string, SessionLiveness>, scheduled: boolean) => void,
   ) => {
@@ -87,8 +100,10 @@ function finishHealthPolls(
   }
 }
 
-// A test that leaves a wake request unanswered would leave it shared with the
-// next test's wakes of the same session, so every one is settled after each test.
+const resumePhase = (sessionId: string) =>
+  useSandboxResumeStore.getState().bySession[sessionId]?.phase;
+
+// Every request a test leaves unanswered is settled after it.
 const unsettled = new Set<() => void>();
 
 function deferred<T>() {
@@ -119,6 +134,7 @@ beforeEach(() => {
   vi.mocked(connectArcaHost).mockResolvedValue({ ok: true });
   vi.mocked(fetchHosts).mockResolvedValue([hostRow("arca-host", "online")]);
   writeArcaHostId(null);
+  hostHealth.online = false;
   useChatStore.setState({ conversationId: null, sandboxStatus: null });
   conversationRegistry.clear();
 });
@@ -126,10 +142,7 @@ afterEach(async () => {
   cleanup();
   writeArcaHostId(null);
   for (const settle of [...unsettled]) settle();
-  // Let the shared wake requests see their answers and drop out.
-  await new Promise<void>((done) => {
-    setTimeout(done, 0);
-  });
+  resetSandboxResumes();
 });
 
 describe("useSessionReconnect", () => {
@@ -529,22 +542,22 @@ describe("useSessionReconnect", () => {
     { queued: false, recovered: true, recovery: "runner_relaunched" },
     { queued: false, recovered: false, recovery: "already_connected" },
   ] satisfies PostEventResponse[])(
-    "wakes an asleep sandbox for an editor in a browser with no toast: $recovery",
+    "wakes an asleep sandbox through its shared resume for an editor in a browser with no toast: $recovery",
     async (response) => {
       vi.mocked(isElectronShell).mockReturnValue(false);
       const pending = deferred<PostEventResponse>();
       vi.mocked(retrySession).mockReturnValue(pending.promise);
-      const { result, rerender } = renderHook(useSessionReconnect, {
-        initialProps: { ...asleepSandbox, hostOnline: false as boolean | null },
-      });
+      const { result, rerender } = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
       expect(result.current.sandboxStarting).toBe(false);
 
       let reconnect!: Promise<void>;
       await act(async () => {
         reconnect = result.current.reconnect();
-        await result.current.reconnect();
+        void result.current.reconnect();
       });
       expect(retrySession).toHaveBeenCalledExactlyOnceWith("session");
+      // Every Resume surface reads this resume, so they all show it.
+      expect(resumePhase("session")).toBe("requesting");
       expect(result.current.sandboxStarting).toBe(true);
       expect(result.current.dialogOpen).toBe(false);
       expect(getHostIdentity).not.toHaveBeenCalled();
@@ -558,7 +571,8 @@ describe("useSessionReconnect", () => {
       expect(result.current.sandboxStarting).toBe(true);
       expect(refreshRunnerHealth).toHaveBeenCalledOnce();
 
-      rerender({ ...asleepSandbox, hostOnline: true });
+      hostHealth.online = true;
+      rerender(asleepSandbox);
       expect(result.current.sandboxStarting).toBe(false);
       expect(toast.loading).not.toHaveBeenCalled();
       expect(toast.success).not.toHaveBeenCalled();
@@ -567,354 +581,61 @@ describe("useSessionReconnect", () => {
     },
   );
 
-  it("says so when health polls keep reporting a woken sandbox offline", async () => {
-    vi.useFakeTimers();
-    try {
+  it.each([
+    ["Reconnect host", "resolves"],
+    ["Reconnect host", "rejects"],
+    ["a view action", "resolves"],
+    ["a view action", "rejects"],
+  ] as const)(
+    "sends one wake when %s wakes first and the other joins, and its answer %s once",
+    async (first, outcome) => {
       const pending = deferred<PostEventResponse>();
       vi.mocked(retrySession).mockReturnValue(pending.promise);
-      const { result, rerender } = renderHook(
-        (props: { hostOnline: boolean | null | undefined }) =>
-          useSessionReconnect({ ...asleepSandbox, hostOnline: props.hostOnline }),
-        { initialProps: { hostOnline: false as boolean | null | undefined } },
-      );
-      let reconnect!: Promise<void>;
+      const { result } = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
+      const reconnectHost = () => result.current.reconnect();
+      // A file link, the Files tab, ⌘K or a Resume notice resumes the sandbox the same way.
+      const viewAction = () => resumeSandbox("session");
+      let both!: Promise<unknown>;
       await act(async () => {
-        reconnect = result.current.reconnect();
+        both =
+          first === "Reconnect host"
+            ? Promise.all([reconnectHost(), viewAction()])
+            : Promise.all([viewAction(), reconnectHost()]);
       });
-      // The count starts when the server answers, not at the click.
-      finishHealthPolls(3);
+      expect(retrySession).toHaveBeenCalledExactlyOnceWith("session");
       expect(result.current.sandboxStarting).toBe(true);
+
       await act(async () => {
-        pending.resolve({ queued: false, recovered: true });
-        await reconnect;
+        if (outcome === "resolves") pending.resolve({ queued: false, recovered: true });
+        else pending.reject(new Error("managed host wake timed out"));
+        await both;
       });
-      // Polls backed off to the 60s ceiling don't run out a deadline between them.
-      act(() => vi.advanceTimersByTime(3 * 60_000));
-      finishHealthPolls(3, { sessionId: "other-session" });
-      // Extra polls from a refresh or a dialog don't use up the count.
-      finishHealthPolls(3, { scheduled: false });
-      expect(result.current.sandboxStarting).toBe(true);
-      // Two offline polls keep it starting; the third ends it.
-      finishHealthPolls(2);
-      // Liveness settling to another not-online value must not restart the count.
-      rerender({ hostOnline: null });
-      expect(result.current.sandboxStarting).toBe(true);
-      expect(toast.error).not.toHaveBeenCalled();
-      finishHealthPolls(1, { hostOnline: null });
-      expect(result.current.sandboxStarting).toBe(false);
-      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
-        "The sandbox didn't come online. Try Reconnect host again.",
-      );
-
-      // Retrying after the timeout gets its own full count.
-      await act(async () => {
-        await result.current.reconnect();
-      });
-      expect(retrySession).toHaveBeenCalledTimes(2);
-      finishHealthPolls(2);
-      expect(result.current.sandboxStarting).toBe(true);
-      expect(toast.error).toHaveBeenCalledOnce();
-      finishHealthPolls(1);
-      expect(result.current.sandboxStarting).toBe(false);
-      expect(toast.error).toHaveBeenCalledTimes(2);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each(["the host comes online", "the user opens another session"] as const)(
-    "doesn't report a late timeout once %s",
-    async (ending) => {
-      vi.mocked(retrySession).mockResolvedValue({ queued: false, recovered: true });
-      const { result, rerender } = renderHook(useSessionReconnect, {
-        initialProps: { ...asleepSandbox, hostOnline: false as boolean | null },
-      });
-      await act(async () => {
-        await result.current.reconnect();
-      });
-      finishHealthPolls(SANDBOX_WAKE_ONLINE_GRACE_POLLS - 1);
-      expect(result.current.sandboxStarting).toBe(true);
-      if (ending === "the host comes online") {
-        // The poll that reads online reaches the hook before the liveness it feeds.
-        finishHealthPolls(1, { hostOnline: true });
-        rerender({ ...asleepSandbox, hostOnline: true });
-      } else {
-        rerender({ ...asleepSandbox, sessionId: "other-session", hostOnline: false });
-      }
-      expect(result.current.sandboxStarting).toBe(false);
-      finishHealthPolls(SANDBOX_WAKE_ONLINE_GRACE_POLLS * 2);
-      expect(result.current.sandboxStarting).toBe(false);
-      expect(toast.error).not.toHaveBeenCalled();
-    },
-  );
-
-  it("holds the count while the launch reports progress, then counts from zero", async () => {
-    useChatStore.setState({ conversationId: "session", sandboxStatus: null });
-    vi.mocked(retrySession).mockResolvedValue({ queued: false, recovered: true });
-    const { result } = renderHook(() =>
-      useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-    );
-    await act(async () => {
-      await result.current.reconnect();
-    });
-    finishHealthPolls(SANDBOX_WAKE_ONLINE_GRACE_POLLS - 1);
-
-    for (const stage of ["provisioning", "connecting"] as const) {
-      act(() => useChatStore.setState({ sandboxStatus: { stage } }));
-      finishHealthPolls(SANDBOX_WAKE_ONLINE_GRACE_POLLS);
-    }
-    expect(result.current.sandboxStarting).toBe(true);
-    expect(toast.error).not.toHaveBeenCalled();
-
-    // `ready` clears the stage, and the host gets a full count to read online.
-    act(() => useChatStore.setState({ sandboxStatus: null }));
-    finishHealthPolls(SANDBOX_WAKE_ONLINE_GRACE_POLLS - 1);
-    expect(result.current.sandboxStarting).toBe(true);
-    expect(toast.error).not.toHaveBeenCalled();
-    finishHealthPolls(1);
-    expect(result.current.sandboxStarting).toBe(false);
-    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
-      "The sandbox didn't come online. Try Reconnect host again.",
-    );
-  });
-
-  it("sends a fresh wake after the stage limit even if the old answer never arrives", async () => {
-    vi.useFakeTimers();
-    try {
-      vi.mocked(retrySession).mockReturnValueOnce(deferred<PostEventResponse>().promise);
-      useChatStore.setState({ conversationId: "session", sandboxStatus: null });
-      const { result } = renderHook(() =>
-        useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-      );
-      await act(async () => {
-        void result.current.reconnect();
-      });
-      act(() => useChatStore.setState({ sandboxStatus: { stage: "provisioning" } }));
-      act(() => vi.advanceTimersByTime(SANDBOX_WAKE_STAGE_LIMIT_MS));
-      expect(result.current.sandboxStarting).toBe(false);
-
-      vi.mocked(retrySession).mockResolvedValue({ queued: false, recovered: true });
-      await act(async () => {
-        await result.current.reconnect();
-      });
-      expect(retrySession).toHaveBeenCalledTimes(2);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each([
-    ["after the server answers", true],
-    ["while the server hasn't answered", false],
-  ] as const)(
-    "lets a wake go quietly when its launch stage never finishes %s",
-    async (_when, answered) => {
-      vi.useFakeTimers();
-      try {
-        const pending = deferred<PostEventResponse>();
-        vi.mocked(retrySession).mockReturnValue(pending.promise);
-        useChatStore.setState({ conversationId: "session", sandboxStatus: null });
-        const { result } = renderHook(() =>
-          useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-        );
-        let reconnect!: Promise<void>;
-        await act(async () => {
-          reconnect = result.current.reconnect();
-        });
-        if (answered) {
-          await act(async () => {
-            pending.resolve({ queued: false, recovered: true });
-            await reconnect;
-          });
-        }
-        act(() => useChatStore.setState({ sandboxStatus: { stage: "provisioning" } }));
-        act(() => vi.advanceTimersByTime(SANDBOX_WAKE_STAGE_LIMIT_MS / 2));
-        // Moving on to another in-progress stage doesn't restart the limit.
-        act(() => useChatStore.setState({ sandboxStatus: { stage: "connecting" } }));
-        act(() => vi.advanceTimersByTime(SANDBOX_WAKE_STAGE_LIMIT_MS / 2 - 1));
-        expect(result.current.sandboxStarting).toBe(true);
-        act(() => vi.advanceTimersByTime(1));
-        expect(result.current.sandboxStarting).toBe(false);
+      expect(retrySession).toHaveBeenCalledOnce();
+      if (outcome === "resolves") {
+        expect(resumePhase("session")).toBe("awaiting_online");
         expect(toast.error).not.toHaveBeenCalled();
-
-        if (!answered) {
-          // The late answer belongs to the released wake.
-          await act(async () => {
-            pending.resolve({ queued: false, recovered: true });
-            await reconnect;
-          });
-          expect(result.current.sandboxStarting).toBe(false);
-        }
-        // Reconnect host works again.
-        vi.mocked(retrySession).mockResolvedValue({ queued: false, recovered: true });
-        await act(async () => {
-          await result.current.reconnect();
-        });
-        expect(retrySession).toHaveBeenCalledTimes(2);
-        expect(result.current.sandboxStarting).toBe(true);
-      } finally {
-        vi.useRealTimers();
+      } else {
+        expect(result.current.sandboxStarting).toBe(false);
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+          "Couldn't resume the sandbox: managed host wake timed out",
+          expect.objectContaining({ action: expect.objectContaining({ label: "Retry" }) }),
+        );
       }
     },
   );
 
-  it("keeps the stage limit's deadline when the server answers partway through", async () => {
-    vi.useFakeTimers();
-    try {
-      const pending = deferred<PostEventResponse>();
-      vi.mocked(retrySession).mockReturnValue(pending.promise);
-      useChatStore.setState({
-        conversationId: "session",
-        sandboxStatus: { stage: "provisioning" },
-      });
-      const { result } = renderHook(() =>
-        useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-      );
-      let reconnect!: Promise<void>;
-      await act(async () => {
-        reconnect = result.current.reconnect();
-      });
-      act(() => vi.advanceTimersByTime(SANDBOX_WAKE_STAGE_LIMIT_MS - 60_000));
-      await act(async () => {
-        pending.resolve({ queued: false, recovered: true });
-        await reconnect;
-      });
-      expect(result.current.sandboxStarting).toBe(true);
-      act(() => vi.advanceTimersByTime(60_000));
-      expect(result.current.sandboxStarting).toBe(false);
-      expect(toast.error).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("drops the stage limit once the launch stops reporting progress", async () => {
-    vi.useFakeTimers();
-    try {
-      useChatStore.setState({
-        conversationId: "session",
-        sandboxStatus: { stage: "provisioning" },
-      });
-      vi.mocked(retrySession).mockResolvedValue({ queued: false, recovered: true });
-      const { result } = renderHook(() =>
-        useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-      );
-      await act(async () => {
-        await result.current.reconnect();
-      });
-      act(() => useChatStore.setState({ sandboxStatus: null }));
-      act(() => vi.advanceTimersByTime(SANDBOX_WAKE_STAGE_LIMIT_MS * 2));
-      // Only the health-poll count ends it from here.
-      expect(result.current.sandboxStarting).toBe(true);
-      finishHealthPolls(SANDBOX_WAKE_ONLINE_GRACE_POLLS);
-      expect(result.current.sandboxStarting).toBe(false);
-      expect(toast.error).toHaveBeenCalledOnce();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  const timedOut = { stage: "failed", error: "Sandbox launch timed out" } as const;
-  const approve = { stage: "action_required", details: "Approve the sandbox in Arclet" } as const;
-
-  it.each([
-    ["a user action", timedOut, [approve]],
-    ["the same failure again", timedOut, [{ stage: "provisioning" }, timedOut]],
-    ["the same user action again", approve, [{ stage: "provisioning" }, approve]],
-  ] as const)(
-    "ends a sandbox wake past an earlier stop when it stops on %s, and wakes again",
-    async (_stop, before, stages) => {
-      useChatStore.setState({ conversationId: "session", sandboxStatus: before });
-      vi.mocked(retrySession).mockResolvedValue({ queued: false, recovered: true });
-      const { result } = renderHook(() =>
-        useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-      );
-      await act(async () => {
-        await result.current.reconnect();
-      });
-      expect(result.current.sandboxStarting).toBe(true);
-
-      for (const sandboxStatus of stages) act(() => useChatStore.setState({ sandboxStatus }));
-      expect(result.current.sandboxStarting).toBe(false);
-      // The stopped wake leaves no count behind.
-      finishHealthPolls(SANDBOX_WAKE_ONLINE_GRACE_POLLS);
-      expect(toast.error).not.toHaveBeenCalled();
-
-      await act(async () => {
-        await result.current.reconnect();
-      });
-      expect(retrySession).toHaveBeenCalledTimes(2);
-      expect(result.current.sandboxStarting).toBe(true);
-      finishHealthPolls(SANDBOX_WAKE_ONLINE_GRACE_POLLS);
-      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
-        "The sandbox didn't come online. Try Reconnect host again.",
-      );
-    },
-  );
-
-  it("ends a pending sandbox wake when its launch fails, ignoring the late answer", async () => {
-    const pending = deferred<PostEventResponse>();
-    vi.mocked(retrySession).mockReturnValue(pending.promise);
-    useChatStore.setState({ conversationId: "session", sandboxStatus: { stage: "provisioning" } });
-    const { result } = renderHook(() =>
-      useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-    );
-    let reconnect!: Promise<void>;
-    await act(async () => {
-      reconnect = result.current.reconnect();
-    });
-    act(() => useChatStore.setState({ sandboxStatus: timedOut }));
-    expect(result.current.sandboxStarting).toBe(false);
-
-    await act(async () => {
-      pending.resolve({ queued: false, recovered: true });
-      await reconnect;
-    });
-    expect(result.current.sandboxStarting).toBe(false);
-    expect(refreshRunnerHealth).not.toHaveBeenCalled();
-    expect(toast.error).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["failure", timedOut],
-    ["user action", approve],
-  ] as const)(
-    "keeps a pending sandbox wake when a snapshot rebuilds the earlier %s",
-    async (_stop, before) => {
-      const pending = deferred<PostEventResponse>();
-      vi.mocked(retrySession).mockReturnValue(pending.promise);
-      useChatStore.setState({ conversationId: "session", sandboxStatus: before });
-      const { result } = renderHook(() =>
-        useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-      );
-      let reconnect!: Promise<void>;
-      await act(async () => {
-        reconnect = result.current.reconnect();
-      });
-      act(() => useChatStore.setState({ sandboxStatus: { ...before } }));
-      expect(result.current.sandboxStarting).toBe(true);
-
-      await act(async () => {
-        pending.resolve({ queued: false, recovered: true });
-        await reconnect;
-      });
-      expect(result.current.sandboxStarting).toBe(true);
-      expect(refreshRunnerHealth).toHaveBeenCalledOnce();
-    },
-  );
-
-  it("shows why a sandbox wake failed and lets the next action retry it", async () => {
+  it("shows why a sandbox wake failed, with Retry, and lets the next action retry it", async () => {
     vi.mocked(retrySession).mockRejectedValueOnce(new Error("managed host wake timed out"));
     vi.mocked(retrySession).mockResolvedValueOnce({ queued: false, recovered: true });
-    const { result } = renderHook(() =>
-      useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-    );
+    const { result } = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
     await act(async () => {
       await result.current.reconnect();
     });
     expect(toast.error).toHaveBeenCalledExactlyOnceWith(
-      "Couldn't reconnect the sandbox: managed host wake timed out",
+      "Couldn't resume the sandbox: managed host wake timed out",
+      expect.objectContaining({ action: expect.objectContaining({ label: "Retry" }) }),
     );
+    expect(resumePhase("session")).toBe("failed");
     expect(result.current.sandboxStarting).toBe(false);
     expect(refreshRunnerHealth).not.toHaveBeenCalled();
     expect(result.current.dialogOpen).toBe(false);
@@ -927,39 +648,158 @@ describe("useSessionReconnect", () => {
     expect(toast.loading).not.toHaveBeenCalled();
   });
 
-  it.each(["resolves", "rejects"] as const)(
-    "shares one wake request that %s between Reconnect host and other callers",
-    async (outcome) => {
-      const pending = deferred<PostEventResponse>();
-      vi.mocked(retrySession).mockReturnValue(pending.promise);
-      const { result } = renderHook(() =>
-        useSessionReconnect({ ...asleepSandbox, hostOnline: false }),
-      );
-      let reconnect!: Promise<void>;
-      let joined!: Promise<PostEventResponse>;
+  it("ends a wake whose answer never comes on the shared time limit, even once its view unmounts", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(retrySession).mockReturnValueOnce(deferred<PostEventResponse>().promise);
+      const first = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
       await act(async () => {
-        reconnect = result.current.reconnect();
-        joined = wakeSandboxSession("session");
+        void first.result.current.reconnect();
+      });
+      first.unmount();
+      // The resume outlives the view that started it; a later view joins it.
+      const { result } = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
+      expect(result.current.sandboxStarting).toBe(true);
+      await act(async () => {
+        void result.current.reconnect();
       });
       expect(retrySession).toHaveBeenCalledOnce();
 
-      await act(async () => {
-        if (outcome === "resolves") pending.resolve({ queued: false, recovered: true });
-        else pending.reject(new Error("managed host wake timed out"));
-        await reconnect;
-      });
-      // The joining caller gets the same answer.
-      if (outcome === "resolves") await expect(joined).resolves.toMatchObject({ recovered: true });
-      else await expect(joined).rejects.toThrow("managed host wake timed out");
+      act(() => vi.advanceTimersByTime(SANDBOX_RESUME_TOTAL_LIMIT_MS));
+      expect(result.current.sandboxStarting).toBe(false);
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        SANDBOX_RESUME_TIMED_OUT,
+        expect.objectContaining({ action: expect.objectContaining({ label: "Retry" }) }),
+      );
 
-      // Once answered, a new wake sends a new request.
+      // The unanswered request doesn't capture the next wake.
       vi.mocked(retrySession).mockResolvedValue({ queued: false, recovered: true });
       await act(async () => {
-        await wakeSandboxSession("session");
+        await result.current.reconnect();
       });
       expect(retrySession).toHaveBeenCalledTimes(2);
+      expect(result.current.sandboxStarting).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  const timedOut = { stage: "failed", error: "Sandbox launch timed out" } as const;
+  const approve = { stage: "action_required", details: "Approve the sandbox in Arclet" } as const;
+
+  it.each([
+    [
+      "fails it with the launch's reason",
+      timedOut,
+      "The sandbox couldn't start: Sandbox launch timed out",
+    ],
+    ["ends it quietly when it waits on the user", approve, null],
+  ] as const)("follows the launch past an earlier stop, and %s", async (_ending, stop, failure) => {
+    useChatStore.setState({ conversationId: "session", sandboxStatus: stop });
+    vi.mocked(retrySession).mockResolvedValue({ queued: false, recovered: true });
+    const { result } = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    // A snapshot rebuilding the stop from before the click doesn't end the wake.
+    act(() => useChatStore.setState({ sandboxStatus: { ...stop } }));
+    expect(result.current.sandboxStarting).toBe(true);
+
+    act(() => useChatStore.setState({ sandboxStatus: { stage: "provisioning" } }));
+    act(() => useChatStore.setState({ sandboxStatus: stop }));
+    expect(result.current.sandboxStarting).toBe(false);
+    if (failure === null) expect(toast.error).not.toHaveBeenCalled();
+    else expect(toast.error).toHaveBeenCalledExactlyOnceWith(failure, expect.anything());
+  });
+
+  it("says so when scheduled health polls keep reporting a woken sandbox offline", async () => {
+    const pending = deferred<PostEventResponse>();
+    vi.mocked(retrySession).mockReturnValue(pending.promise);
+    const { result } = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
+    let reconnect!: Promise<void>;
+    await act(async () => {
+      reconnect = result.current.reconnect();
+    });
+    // The count starts when the server answers, not at the click.
+    finishHealthPolls(SANDBOX_RESUME_OFFLINE_POLLS);
+    await act(async () => {
+      pending.resolve({ queued: false, recovered: true });
+      await reconnect;
+    });
+    // Another session's polls, and extra polls from a refresh or a dialog, don't count.
+    finishHealthPolls(SANDBOX_RESUME_OFFLINE_POLLS, { sessionId: "other-session" });
+    finishHealthPolls(SANDBOX_RESUME_OFFLINE_POLLS, { scheduled: false });
+    finishHealthPolls(SANDBOX_RESUME_OFFLINE_POLLS - 1, { hostOnline: null });
+    expect(result.current.sandboxStarting).toBe(true);
+    expect(toast.error).not.toHaveBeenCalled();
+    finishHealthPolls(1);
+    expect(result.current.sandboxStarting).toBe(false);
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      SANDBOX_RESUME_TIMED_OUT,
+      expect.objectContaining({ action: expect.objectContaining({ label: "Retry" }) }),
+    );
+
+    // Retrying after the timeout gets its own full count.
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    expect(retrySession).toHaveBeenCalledTimes(2);
+    finishHealthPolls(SANDBOX_RESUME_OFFLINE_POLLS - 1);
+    expect(result.current.sandboxStarting).toBe(true);
+    finishHealthPolls(1);
+    expect(toast.error).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["the app's host map sees its host online", "nothing sees its host again"] as const)(
+    "ends a wake quietly once the user opens another session and %s",
+    async (ending) => {
+      vi.useFakeTimers();
+      try {
+        vi.mocked(retrySession).mockResolvedValue({ queued: false, recovered: true });
+        const { result, rerender } = renderHook(useSessionReconnect, {
+          initialProps: asleepSandbox,
+        });
+        await act(async () => {
+          await result.current.reconnect();
+        });
+        rerender({ ...asleepSandbox, sessionId: "other-session", hostId: "other-host" });
+        if (ending === "the app's host map sees its host online") {
+          act(() => publishHostHealth(new Map([["session", true]])));
+          expect(resumePhase("session")).toBeUndefined();
+          expect(useSandboxResumeStore.getState().resumedAt.session).toBeTypeOf("number");
+        }
+        // No view shows it now, so neither polls nor the clock can call it offline.
+        finishHealthPolls(SANDBOX_RESUME_OFFLINE_POLLS);
+        act(() => vi.advanceTimersByTime(SANDBOX_RESUME_QUIET_LIMIT_MS + SANDBOX_RESUME_TICK_MS));
+        expect(resumePhase("session")).toBeUndefined();
+        expect(toast.error).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
     },
   );
+
+  it("keeps a wake running when the user opens another session, and shows it on return", async () => {
+    const pending = deferred<PostEventResponse>();
+    vi.mocked(retrySession).mockReturnValue(pending.promise);
+    const { result, rerender } = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
+    await act(async () => {
+      void result.current.reconnect();
+    });
+    rerender({ ...asleepSandbox, sessionId: "other-session", hostId: "other-host" });
+    expect(result.current.sandboxStarting).toBe(false);
+
+    await act(async () => {
+      pending.resolve({ queued: false, recovered: true });
+    });
+    expect(resumePhase("session")).toBe("awaiting_online");
+    rerender(asleepSandbox);
+    expect(result.current.sandboxStarting).toBe(true);
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    expect(retrySession).toHaveBeenCalledOnce();
+  });
 
   it("counts a launch the server reports in progress as starting", () => {
     useChatStore.setState({ conversationId: "session", sandboxStatus: { stage: "provisioning" } });
@@ -971,50 +811,22 @@ describe("useSessionReconnect", () => {
     expect(result.current).toBe(false);
   });
 
-  it("tells other panels while Reconnect host wakes the shown session's sandbox", async () => {
+  it("shows a resume another surface started as starting, in panels and the host dot", async () => {
     vi.mocked(retrySession).mockReturnValue(deferred<PostEventResponse>().promise);
-    const { result, rerender } = renderHook(
-      (props: typeof asleepSandbox) => ({
-        reconnect: useSessionReconnect({ ...props, hostOnline: false }),
-        starting: useSandboxStarting("session"),
-      }),
-      { initialProps: asleepSandbox },
-    );
+    const { result } = renderHook(() => ({
+      reconnect: useSessionReconnect(asleepSandbox),
+      starting: useSandboxStarting("session"),
+      other: useSandboxStarting("other-session"),
+    }));
     expect(result.current.starting).toBe(false);
+    // A file link, the Files tab or ⌘K.
     await act(async () => {
-      void result.current.reconnect.reconnect();
+      void resumeSandbox("session");
     });
     expect(result.current.starting).toBe(true);
-    // Wake view state belongs to the shown session.
-    rerender({ ...asleepSandbox, sessionId: "other-session", hostId: "other-host" });
-    expect(result.current.starting).toBe(false);
+    expect(result.current.reconnect.sandboxStarting).toBe(true);
+    expect(result.current.other).toBe(false);
   });
-
-  it.each(["resolves", "rejects"] as const)(
-    "ignores a sandbox wake that %s after navigating to another session",
-    async (outcome) => {
-      const pending = deferred<PostEventResponse>();
-      vi.mocked(retrySession).mockReturnValue(pending.promise);
-      const { result, rerender } = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
-      let reconnect!: Promise<void>;
-      await act(async () => {
-        reconnect = result.current.reconnect();
-      });
-      expect(result.current.sandboxStarting).toBe(true);
-      rerender({ ...asleepSandbox, sessionId: "other-session", hostId: "other-host" });
-      expect(result.current.sandboxStarting).toBe(false);
-
-      await act(async () => {
-        if (outcome === "resolves") pending.resolve({ queued: false, recovered: true });
-        else pending.reject(new Error("managed host wake timed out"));
-        await reconnect;
-      });
-      expect(result.current.sandboxStarting).toBe(false);
-      expect(refreshRunnerHealth).not.toHaveBeenCalled();
-      expect(toast.error).not.toHaveBeenCalled();
-    },
-  );
-
   it.each([
     { label: "browser", desktop: false, hostId: "this-mac", isOwner: true },
     { label: "non-owner", desktop: true, hostId: "this-mac", isOwner: false },

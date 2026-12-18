@@ -65,6 +65,25 @@ export function onRunnerHealthPolled(listener: PollListener): () => void {
   };
 }
 
+type HostHealthListener = (hostHealth: ReadonlyMap<string, boolean | null>) => void;
+const hostHealthListeners = new Set<HostHealthListener>();
+
+/**
+ * Hear every session's host liveness, stream and poll merged, each time the app's map
+ * changes; returns the unsubscribe. It covers sessions no view shows, such as sidebar rows.
+ */
+export function onHostHealth(listener: HostHealthListener): () => void {
+  hostHealthListeners.add(listener);
+  return () => {
+    hostHealthListeners.delete(listener);
+  };
+}
+
+/** Called by `RunnerHealthProvider` with its merged host map. */
+export function publishHostHealth(hostHealth: ReadonlyMap<string, boolean | null>): void {
+  for (const listener of hostHealthListeners) listener(hostHealth);
+}
+
 /** A throwing listener mustn't hide the poll from the others or read as a failed poll. */
 function notifyPollListeners(liveness: Map<string, SessionLiveness>, scheduled: boolean): void {
   for (const listener of pollListeners) {
