@@ -7,22 +7,26 @@ import { useResizeDrag } from "@/hooks/useResizeDrag";
 // Width of the painted separator strip (the consumer's `w-1` element).
 const PAINTED_WIDTH_PX = 4;
 
-// Invisible hit padding biased toward the terminal-list side (taps on the
-// rows' trailing status badges must still select the row); coarse pointers
-// get a 44px total target, fine pointers the 24px minimum.
-const COARSE_PAD = { left: 12, right: 28 }; // 12 + 4 + 28 = 44px
-const FINE_PAD = { left: 6, right: 14 }; // 6 + 4 + 14 = 24px
+// Invisible hit padding: 44px total for coarse pointers, 24px for fine. "content"
+// biases it past the boundary (taps on a terminal list's status badges must still
+// select the row); "list" keeps it over the list so a press on a diff gutter
+// beside it still starts a line selection.
+const PADS = {
+  content: { coarse: { left: 12, right: 28 }, fine: { left: 6, right: 14 } },
+  list: { coarse: { left: 28, right: 12 }, fine: { left: 14, right: 6 } },
+} as const;
 
 export function useResizableColumn(
   defaultWidth = 176,
   minWidth = 100,
   maxWidth = 480,
   enabled = true,
+  padToward: keyof typeof PADS = "content",
 ) {
   const { anyCoarse } = useInputCapabilities();
   const [width, setWidth] = useState(defaultWidth);
   const containerRef = useRef<HTMLElement | null>(null);
-  const pad = anyCoarse ? COARSE_PAD : FINE_PAD;
+  const pad = PADS[padToward][anyCoarse ? "coarse" : "fine"];
 
   const clamp = useCallback(
     (w: number) => Math.max(minWidth, Math.min(maxWidth, w)),
