@@ -907,7 +907,7 @@ def test_a_failed_escape_keeps_an_earlier_interrupt_mark(
     with pytest.raises(RuntimeError):
         qnb.inject_interrupt(tmp_path, timeout_s=1.0)
 
-    assert qnb.take_turn_interrupted(tmp_path)
+    assert qnb.take_turn_interrupted(tmp_path, record_offset=0)
 
 
 def test_a_failed_escape_never_erases_a_concurrent_successful_one(
@@ -929,7 +929,7 @@ def test_a_failed_escape_never_erases_a_concurrent_successful_one(
     with pytest.raises(RuntimeError):
         qnb.inject_interrupt(tmp_path, timeout_s=1.0)
 
-    assert qnb.take_turn_interrupted(tmp_path)
+    assert qnb.take_turn_interrupted(tmp_path, record_offset=0)
 
 
 async def test_a_retried_turn_end_keeps_its_own_interrupt_decision(tmp_path: Path) -> None:
@@ -960,6 +960,60 @@ async def test_a_retried_turn_end_keeps_its_own_interrupt_decision(tmp_path: Pat
     finished, stopped = (body["data"] for _, body in client.posts[1:])
     assert finished["turn_completed"] is True
     assert "turn_completed" not in stopped
+
+
+def _turn(events: Path, name: str) -> None:
+    """Append one finished Qwen turn (prose plus its turn-end record) to the events file."""
+    with events.open("ab") as fh:
+        fh.write(_ev_bytes(_asst_ev(f"{name}-text", [{"type": "text", "text": name}])))
+        fh.write(_ev_bytes(_message_stop_ev(f"{name}-end")))
+
+
+async def _deliver_all(events: Path, bridge_dir: Path) -> tuple[list[bool], _ForwardState]:
+    """Read every record in one batch, deliver it, and say which turn ends were confirmed."""
+    actions, _, _, _ = _read_new_forward_events(events, 0, set(), _AGENT, "")
+    client = _RecordingClient()
+    state = _ForwardState(offset=0, seen_uuids=[])
+    await fwd._deliver_forward_actions(  # type: ignore[arg-type]
+        client, session_id="conv_1", bridge_dir=bridge_dir, state=state, actions=actions
+    )
+    ends = [
+        body["data"].get("turn_completed") is True
+        for _, body in client.posts
+        if body["type"] == "external_session_status"
+    ]
+    return ends, state
+
+
+async def test_backlogged_turn_ends_each_keep_the_stop_sent_during_their_own_turn(
+    tmp_path: Path,
+) -> None:
+    """Turns B and C are stopped while A's end is still unread: only B and C are unconfirmed."""
+    events = qnb.events_file_path(tmp_path)
+    _turn(events, "a")
+    qnb.mark_turn_interrupted(tmp_path)  # Stop during B
+    _turn(events, "b")
+    qnb.mark_turn_interrupted(tmp_path)  # Stop during C
+    _turn(events, "c")
+
+    ends, state = await _deliver_all(events, tmp_path)
+
+    assert ends == [True, False, False]
+    assert not state.turn_end_interrupted
+
+
+async def test_repeated_stops_on_an_idle_session_cost_one_turn_end(tmp_path: Path) -> None:
+    """Several Stops with nothing running mark only the next turn, not the ones after it."""
+    events = qnb.events_file_path(tmp_path)
+    _turn(events, "a")
+    for _ in range(3):
+        qnb.mark_turn_interrupted(tmp_path)
+    _turn(events, "b")
+    _turn(events, "c")
+
+    ends, _ = await _deliver_all(events, tmp_path)
+
+    assert ends == [True, False, True]
 
 
 async def test_partial_batch_failure_retries_only_terminal_with_buffered_output(

@@ -858,28 +858,44 @@ def _run_tmux(socket_path: str, *args: str) -> None:
         raise RuntimeError(f"tmux command failed (rc={proc.returncode}): {detail}")
 
 
-# Bridge dirs whose current turn was interrupted; the forwarder clears the mark at
-# that turn's end. In memory: the interrupt and the forwarder share the runner.
-_INTERRUPTED_TURNS: set[str] = set()
+# Per bridge dir, the events-file sizes at which Stops were sent and not yet
+# matched to a turn end. A turn end Qwen writes at or past a Stop's offset is the
+# turn that Stop interrupted. In memory: the interrupt and the forwarder share
+# the runner process; equal offsets collapse, so repeated Stops on an idle
+# session stay one entry.
+_INTERRUPTED_TURNS: dict[str, set[int]] = {}
 
 
 def mark_turn_interrupted(bridge_dir: Path) -> None:
-    """Record that this session's current turn is being interrupted."""
-    _INTERRUPTED_TURNS.add(str(bridge_dir))
+    """Record a Stop at the events file's current end (one ``stat``)."""
+    try:
+        offset = events_file_path(bridge_dir).stat().st_size
+    except OSError:
+        offset = 0
+    _INTERRUPTED_TURNS.setdefault(str(bridge_dir), set()).add(offset)
 
 
-def take_turn_interrupted(bridge_dir: Path) -> bool:
-    """Consume this session's interrupt mark; ``True`` when one was set."""
+def take_turn_interrupted(bridge_dir: Path, *, record_offset: int) -> bool:
+    """Consume every Stop sent before the turn end at *record_offset*.
+
+    :returns: ``True`` when at least one Stop belongs to that turn.
+    """
     key = str(bridge_dir)
-    if key not in _INTERRUPTED_TURNS:
+    stops = _INTERRUPTED_TURNS.get(key)
+    if not stops:
         return False
-    _INTERRUPTED_TURNS.discard(key)
+    hit = {stop for stop in stops if stop <= record_offset}
+    if not hit:
+        return False
+    stops -= hit
+    if not stops:
+        del _INTERRUPTED_TURNS[key]
     return True
 
 
 def clear_turn_interrupted(bridge_dir: Path) -> None:
-    """Forget any interrupt mark, e.g. when the session is torn down."""
-    _INTERRUPTED_TURNS.discard(str(bridge_dir))
+    """Forget every pending Stop, e.g. when the session is torn down."""
+    _INTERRUPTED_TURNS.pop(str(bridge_dir), None)
 
 
 def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) -> None:

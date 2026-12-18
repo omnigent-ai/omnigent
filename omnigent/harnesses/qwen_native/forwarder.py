@@ -216,6 +216,8 @@ class _TerminalStatus:
     status: str
     output: str | None
     response_id: str
+    #: Byte offset in the events file where this record starts.
+    offset: int = 0
 
 
 def _text_from_content(content: object) -> str:
@@ -368,8 +370,10 @@ def _read_new_forward_events(
     new_offset = offset + len(consumed)
     actions: list[_MirrorItem | _TerminalStatus] = []
     encountered = set(seen)
-    for raw in consumed.split(b"\n"):
-        raw = raw.strip()
+    line_start = offset
+    for line in consumed.split(b"\n"):
+        record_offset, line_start = line_start, line_start + len(line) + 1
+        raw = line.strip()
         if not raw:
             continue
         try:
@@ -395,6 +399,8 @@ def _read_new_forward_events(
             # reasoning-only message can't restate an earlier line as the output.
             last_assistant_text = ""
         terminal = _event_to_terminal(event, last_assistant_text, last_assistant_stop_reason)
+        if terminal is not None:
+            terminal.offset = record_offset
         if terminal is not None and terminal.uuid not in encountered:
             actions.append(terminal)
             encountered.add(terminal.uuid)
@@ -481,12 +487,12 @@ async def _deliver_forward_actions(
         if isinstance(action, _MirrorItem):
             await _post_conversation_item(client, session_id=session_id, item=action)
         else:
-            # Decided once, before the first POST, so an interrupt that arrives later
-            # (even during a retry) belongs to the next turn.
+            # Decided once per turn end, from where Qwen wrote it relative to each Stop,
+            # so neither a backlog nor a retry can take a later turn's interrupt.
             decided = state.turn_end_interrupted if state.turn_end_interrupted else {}
             interrupted = decided.get(action.uuid)
             if interrupted is None:
-                interrupted = take_turn_interrupted(bridge_dir)
+                interrupted = take_turn_interrupted(bridge_dir, record_offset=action.offset)
                 state.turn_end_interrupted = {**decided, action.uuid: interrupted}
                 _write_state(bridge_dir, state)
             await _post_external_session_status(
