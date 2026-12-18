@@ -1641,15 +1641,19 @@ async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> N
 
 @pytest.mark.asyncio
 async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) -> None:
-    """Each listed reviewer gets one review handoff. Another listed reviewer's comment goes to
-    the worker, never to the first reviewer."""
+    """Each listed reviewer gets one review handoff, once it runs. Another listed reviewer's
+    comment goes to the worker, never to the first reviewer, and its mention of the Lead goes
+    to the router's digest."""
     project = board.project()
     board.lead(project)
     first = board.role(project, "First reviewer", running=False)
     second = board.role(project, "Second reviewer")
+    third = board.role(project, "Third reviewer", running=False)
     worker = board.session(project)
     board.factory.settings.update(
-        project.id, actor_user_id=OWNER, changes=reviewer_settings([first.id, second.id])
+        project.id,
+        actor_user_id=OWNER,
+        changes=reviewer_settings([first.id, second.id, third.id]),
     )
     project = board.factory.project(project.id)
     assert project is not None
@@ -1668,12 +1672,20 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     assert len(label_reads) == 2 and all('labels."key" IN' in sql for sql in label_reads)
     handoffs = [(turn.session_id, turn.automatic) for turn in board.sent.turns]
     assert handoffs == [(reviewing, "ticket_update"), (also_listed, "ticket_update")]
+    # The third reviewer isn't running, so the move stays pending and reaches it once it starts.
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_PENDING
+    late = board.session(project, third)
+    await board.worker.run_pass()
+    assert board.sent.to()[2:] == [late]
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_QUEUED
     # A worker's comment goes to the first reviewer. The second reviewer's goes to the worker
     # as another reviewer's, never to the first reviewer.
     board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
     board.comment(project, ticket, "Second opinion: looks fine.", by=also_listed)
+    board.comment(project, ticket, "@Lead please check the rollout.", by=also_listed)
     with recorded_statements(engines=[sa.Engine]) as statements:
         await board.worker.run_pass()
+    assert board.states(project, ticket, "comment")[-1] == NOTIFICATION_DIGEST_PENDING
     # One role listing serves the whole pass, the worker's relay and the other reviewer's alike.
     role_listings = [sql for sql in statements if "ORDER BY project_identities.created_at" in sql]
     assert len(role_listings) == 1
@@ -1681,7 +1693,7 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
     await board.worker.run_pass()
-    _first, _second, relayed, opinion, replied = board.sent.turns
+    _first, _second, _third, relayed, opinion, replied = board.sent.turns
     assert relayed.session_id == reviewing and "Ready: commit abc1234." in relayed.text
     assert opinion.session_id == worker and "another reviewer, commented" in opinion.text
     assert replied.session_id == worker and "One blocking finding." in replied.text

@@ -334,6 +334,8 @@ class _Plan:
     tiers: Iterable[list[_Delivery] | None] = field(default_factory=list)
     automatic: str | None = None
     relay: bool = False
+    # A listed recipient has no session yet, so the event stays pending after its tier.
+    hold: bool = False
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -486,6 +488,8 @@ class FactoryNotifications:
         self._retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = OrderedDict()
         self._latest_delivery: dict[tuple[int, str, str], bool | None] = {}
         self._candidate_cursors: OrderedDict[tuple[int, str, str], str] = OrderedDict()
+        # Delivery ids a held event already handed off, so its retries skip them.
+        self._held_deliveries: OrderedDict[str, None] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
@@ -1449,12 +1453,17 @@ class FactoryNotifications:
             for delivery in tier:
                 if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
                     return None
+                stable_id = delivery_id(event, delivery.session.id)
+                if stable_id in self._held_deliveries:
+                    # Accepted on an earlier pass while the event was held.
+                    taken.append(delivery)
+                    continue
                 attempt = asyncio.create_task(
                     self._deliver(
                         delivery.session,
                         delivery.text,
                         actor=actor,
-                        stable_id=delivery_id(event, delivery.session.id),
+                        stable_id=stable_id,
                         automatic=plan.automatic,
                     )
                 )
@@ -1492,9 +1501,13 @@ class FactoryNotifications:
                     taken.append(delivery)
                     if plan.relay:
                         self._record_relay(event)
+                    if plan.hold:
+                        self._held_deliveries[stable_id] = None
+                        while len(self._held_deliveries) > CANDIDATE_CURSORS_MAX:
+                            self._held_deliveries.popitem(last=False)
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
-            if pending:
+            if pending or plan.hold:
                 return None
             if taken:
                 person = event.kind == "comment" and event.actor.session_id is None
@@ -1870,9 +1883,14 @@ class FactoryNotifications:
                 for session in (first, *others.values())
                 if session.id != author
             ]
-            if not deliveries:
+            # A listed reviewer role not running yet keeps the move pending until it starts.
+            extras = reviewer_ids[1:]
+            waiting = bool(extras) and len(others) < len(
+                [identity_id for identity_id in extras if identity_id in load_roles()]
+            )
+            if not deliveries and not waiting:
                 return NOTIFICATION_DIGEST_PENDING
-            return _Plan([deliveries], automatic="ticket_update")
+            return _Plan([deliveries], automatic="ticket_update", hold=waiting)
         assert author is not None
         # A relay names its author's role, so it reads the pass's role listing.
         roles = load_roles()
@@ -1908,10 +1926,15 @@ class FactoryNotifications:
         )
         kind = "co_reviewer" if author in also_reviewing else "the_reviewer"
         assignee = _assigned_identity_id(ticket)
+        mentions = mentioned_roles(text, names)
+        if kind == "co_reviewer" and any(role_id != assignee for role_id in mentions):
+            # As on main, another reviewer's mention of a role other than the worker's goes
+            # to the router's digest, which delivers the mention.
+            return NOTIFICATION_DIGEST_PENDING
         ask = relay_ask(
             text,
             author=kind,
-            mentioned=assignee is not None and assignee in mentioned_roles(text, names),
+            mentioned=assignee is not None and assignee in mentions,
         )
         turn = relay_turn(ticket, author, text, author=kind, ask=ask)
         router = self._role_session(project, roles.get(router_id or ""))
