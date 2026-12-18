@@ -52,6 +52,7 @@ MANAGER_OVERRIDES: dict[str, Any] = {
     "effort": "high",
     "cost_control": {"max_usd": 5},
     "subagent_routing": {"default": "m1"},
+    "auto_compact_window": 180_000,
 }
 
 
@@ -325,7 +326,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
     assert cleared is not None and cleared.session_overrides == {}
 
 
-def test_only_model_effort_cost_and_routing_are_open_to_managers() -> None:
+def test_only_tuning_overrides_are_open_to_managers() -> None:
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
     assert set(PLACEMENT_AND_TOOL_OVERRIDES) == OWNER_ONLY_OVERRIDE_KEYS
 

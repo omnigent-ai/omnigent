@@ -11,9 +11,12 @@ import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.session import bundle_files
 from tests.server.routes.test_factory_identity_sessions import (  # noqa: F401
     ALICE,
@@ -138,7 +141,9 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     sdk = "harness: claude-sdk\n    permission_mode: default"
     personal = _user_agent(db_uri, tmp_path, ALICE, "mine", sdk)
     here = _user_agent(db_uri, tmp_path, ALICE, "here", sdk, project_id=project_id)
-    elsewhere = _user_agent(db_uri, tmp_path, ALICE, "there", sdk, project_id=uuid.uuid4().hex)
+    elsewhere = _user_agent(
+        db_uri, tmp_path, ALICE, "there", sdk, project_id=_other_project(db_uri)
+    )
     bobs = _user_agent(db_uri, tmp_path, BOB, "bobs", sdk)
     # A conversation using one of the owner's agents doesn't make it a session's private
     # copy, so the agent stays usable. Bob's agent, used by his own session, stays his.
@@ -193,6 +198,263 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     session = await client.get(f"/v1/sessions/{started.json()['session_id']}", headers=HEADERS)
     assert session.json()["agent_id"] == used
 
+    # Only a role's own copy reads as one: a project fork chosen explicitly is
+    # a real choice, and so is another role's copy — no agent scoped to the
+    # project masquerades as the default it came from.
+    forked = await client.post(
+        f"/v1/projects/{project_id}/agents/fork",
+        json={"agent_id": personal},
+        headers=HEADERS,
+    )
+    assert forked.status_code == 200, forked.text
+    chose_fork = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "Fork runner", "agent_id": forked.json()["id"]},
+        headers=HEADERS,
+    )
+    assert chose_fork.status_code == 200, chose_fork.text
+    assert chose_fork.json()["agent_is_role_copy"] is False
+    minted_role = await client.post(
+        f"/v1/projects/{project_id}/identities", json={"name": "Minted"}, headers=HEADERS
+    )
+    assert minted_role.status_code == 200, minted_role.text
+    assert minted_role.json()["agent_is_role_copy"] is True
+    chose_copy = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "Copy runner", "agent_id": minted_role.json()["agent_id"]},
+        headers=HEADERS,
+    )
+    assert chose_copy.status_code == 200, chose_copy.text
+    assert chose_copy.json()["agent_is_role_copy"] is False
+
+    # "Project default" returns a role to its own copy: the choice clears,
+    # the copy the role derives is minted back, and it reads as the default
+    # again — a role that ever had one keeps having one.
+    reset = await client.patch(
+        f"/v1/projects/{project_id}/identities/{chose_fork.json()['id']}",
+        json={"agent_id": None},
+        headers=HEADERS,
+    )
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["agent_id"] is not None
+    assert reset.json()["agent_is_role_copy"] is True
+    project_agents = await client.get(f"/v1/projects/{project_id}/agents", headers=HEADERS)
+    assert reset.json()["agent_id"] in {agent["id"] for agent in project_agents.json()["data"]}
+
+
+async def test_a_scanner_sensitive_role_name_never_reaches_the_projects_agents(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """An agent-created role's name is redacted on the role, and its minted agent
+    carries only a fixed marker, so no project reader's listing holds the value."""
+    client = client_for("factory")
+    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    sensitive = "Deploy dapiAbCdEfGhIjKlMnOp"  # a token shape the scanner redacts
+    made = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": sensitive},
+        headers=_from_agent(db_uri, ALICE),
+    )
+    assert made.status_code == 200, made.text
+    role = made.json()
+    assert role["agent_id"] is not None and sensitive not in made.text
+    # The role row itself stores the redacted name, never the source value.
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, role["id"])
+    assert stored is not None and "[REDACTED]" in stored.name and sensitive not in stored.name
+    # The agent row its create minted carries the source's own description — a
+    # copy like a fork's, never role text — and every persisted description of
+    # the project's agents is free of the value.
+    agents = SqlAlchemyAgentStore(db_uri)
+    minted = agents.get_for_factory(role["agent_id"])
+    assert minted is not None and minted.project_id == project_id
+    assert sensitive not in (minted.description or "")
+    for agent in agents.list_project_agents(ALICE, project_id).data:
+        assert sensitive not in (agent.description or "")
+    # So does the listing a project reader reads.
+    _share(db_uri, project_id, LEVEL_READ)
+    listed = await client.get(f"/v1/projects/{project_id}/agents", headers=AS_BOB)
+    assert listed.status_code == 200, listed.text
+    assert sensitive not in listed.text
+
+
+def _other_project(db_uri: str) -> str:
+    """A second real project, for agents that belong to a different project."""
+    return SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, uuid.uuid4().hex, ALICE).id
+
+
+async def test_deleting_a_project_returns_its_agents_to_their_owner(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """A deleted project's agents — one forked in, one minted for a role —
+    become their owner's personal ones: listed again, usable by id, with the
+    session that ran one untouched."""
+    client = client_for("factory")
+    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    sdk = "harness: claude-sdk\n    permission_mode: default"
+    personal = _user_agent(db_uri, tmp_path, ALICE, "mine", sdk)
+    forked = await client.post(
+        f"/v1/projects/{project_id}/agents/fork",
+        json={"agent_id": personal},
+        headers=HEADERS,
+    )
+    assert forked.status_code == 200, forked.text
+    fork_id = forked.json()["id"]
+    made = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "PM"},
+        headers=HEADERS,
+    )
+    assert made.status_code == 200, made.text
+    minted = made.json()["agent_id"]
+    assert minted is not None
+    # The project copied this agent for the role — the id the role itself
+    # derives — so the board reads it as the default it came from, not as a
+    # choice.
+    assert made.json()["agent_is_role_copy"] is True
+    # A session of the role's agent, running when the project goes.
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id=minted, project_id=project_id
+    )
+
+    deleted = await client.delete(f"/v1/projects/{project_id}", headers=HEADERS)
+    assert deleted.status_code == 200, deleted.text
+
+    # Both agents are the owner's own again: the personal listing shows them,
+    # the project's is gone with the project.
+    mine = await client.get("/v1/agents", params={"scope": "user"}, headers=HEADERS)
+    assert mine.status_code == 200, mine.text
+    listed = {agent["id"] for agent in mine.json()["data"]}
+    assert {fork_id, minted} <= listed
+    project_list = await client.get(f"/v1/projects/{project_id}/agents", headers=HEADERS)
+    assert project_list.status_code == 404
+    # Usable by id, with the session that ran one untouched.
+    for agent_id in (fork_id, minted):
+        detail = await client.get(f"/v1/agents/{agent_id}", headers=HEADERS)
+        assert detail.status_code == 200, detail.text
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(session.id) is not None
+
+    # A project without an owner, on a single-user local server: creation
+    # names the reserved local user, so deletion returns its agent there —
+    # not to nobody, where detachment would never find it.
+    local_client = client_for("factory", authenticated=False)
+    unowned = await local_client.post(
+        "/v1/projects",
+        json={"name": "Unowned", "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/p"}},
+    )
+    assert unowned.status_code == 200, unowned.text
+    unowned_id = unowned.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        unowned_id, actor_user_id=None, changes={"enabled": True}
+    )
+    unowned_made = await local_client.post(
+        f"/v1/projects/{unowned_id}/identities", json={"name": "PM"}
+    )
+    assert unowned_made.status_code == 200, unowned_made.text
+    unowned_minted = unowned_made.json()["agent_id"]
+    assert unowned_minted is not None
+    # Creation scoped it under the local user, so that is who it belongs to.
+    unowned_store = SqlAlchemyAgentStore(db_uri)
+    assert unowned_minted in {
+        agent.id
+        for agent in unowned_store.list_project_agents(RESERVED_USER_LOCAL, unowned_id).data
+    }
+    # A session of the role's agent, running when the project goes.
+    unowned_session = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id=unowned_minted, project_id=unowned_id
+    )
+
+    unowned_deleted = await local_client.delete(f"/v1/projects/{unowned_id}")
+    assert unowned_deleted.status_code == 200, unowned_deleted.text
+
+    # Detached to the same person creation named, not left on the deleted
+    # project: usable by id, in the local user's own listing, with the
+    # session that ran it untouched.
+    returned = unowned_store.get_for_factory(unowned_minted)
+    assert returned is not None and returned.project_id is None
+    assert unowned_minted in {
+        agent.id for agent in unowned_store.list_user_agents(RESERVED_USER_LOCAL).data
+    }
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(unowned_session.id) is not None
+
+
+async def test_a_reset_without_a_default_stays_plain_inheritance(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """ "Project default" with nothing to copy keeps its old meaning: the role
+    inherits, holding no agent of its own."""
+    client = client_for("factory")
+    bare = await client.post(
+        "/v1/projects",
+        json={"name": "Bare", "config": {"host_type": "managed"}},
+        headers=HEADERS,
+    )
+    assert bare.status_code == 200, bare.text
+    project_id = bare.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    created = await client.post(
+        f"/v1/projects/{project_id}/identities", json={"name": "Planner"}, headers=HEADERS
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["agent_id"] is None  # no default, nothing to copy
+    sdk = "harness: claude-sdk\n    permission_mode: default"
+    personal = _user_agent(db_uri, tmp_path, ALICE, "mine", sdk)
+    chooser = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "Chooser", "agent_id": personal},
+        headers=HEADERS,
+    )
+    assert chooser.status_code == 200, chooser.text
+    assert chooser.json()["agent_id"] == personal
+
+    reset = await client.patch(
+        f"/v1/projects/{project_id}/identities/{chooser.json()['id']}",
+        json={"agent_id": None},
+        headers=HEADERS,
+    )
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["agent_id"] is None
+    assert reset.json()["agent_is_role_copy"] is False
+
+
+async def test_an_edited_role_agent_stays_out_of_the_owners_own_list(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Editing a role's agent through the agents route changes its description,
+    never its project: the personal listing keeps it out."""
+    client = client_for("factory")
+    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    made = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "PM"},
+        headers=HEADERS,
+    )
+    assert made.status_code == 200, made.text
+    agent_id = made.json()["agent_id"]
+    assert agent_id is not None
+    patched = await client.patch(
+        f"/v1/agents/{agent_id}",
+        json={"description": "the owner's own text"},
+        headers=HEADERS,
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["description"] == "the owner's own text"
+    # The edit left the agent in its project, so the owner's own list keeps
+    # it out and the project's list keeps showing it.
+    mine = await client.get("/v1/agents", params={"scope": "user"}, headers=HEADERS)
+    assert mine.status_code == 200, mine.text
+    assert agent_id not in [agent["id"] for agent in mine.json()["data"]]
+    project = await client.get(f"/v1/projects/{project_id}/agents", headers=HEADERS)
+    assert project.status_code == 200, project.text
+    assert agent_id in [agent["id"] for agent in project.json()["data"]]
+
 
 async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     client_for: Any,  # noqa: F811
@@ -220,8 +482,11 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     assert [
         agent["id"] for agent in (await client.get(agents_url, headers=HEADERS)).json()["data"]
     ] == [copy["id"]]
-    personal_list = SqlAlchemyAgentStore(db_uri).list_user_agents(ALICE).data
-    assert {agent.id for agent in personal_list} == {personal, copy["id"]}
+    # The fork is a project agent, out of the owner's personal list until
+    # promoted, whatever its description says.
+    store = SqlAlchemyAgentStore(db_uri)
+    store.set_factory_available(lambda owner: True)  # as the server registers it
+    assert {agent.id for agent in store.list_user_agents(ALICE).data} == {personal}
     used = await client.patch(
         f"/v1/projects/{project_id}/identities/{identity_id}",
         json={"agent_id": copy["id"]},
@@ -265,7 +530,7 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     assert (await client.get(agents_url, headers=HEADERS)).json()["data"] == []
     again = await client.post(f"{agents_url}/{copy['id']}/promote", headers=HEADERS)
     assert again.status_code == 404
-    assert {agent.id for agent in SqlAlchemyAgentStore(db_uri).list_user_agents(ALICE).data} == {
+    assert {agent.id for agent in store.list_user_agents(ALICE).data} == {
         personal,
         copy["id"],
     }

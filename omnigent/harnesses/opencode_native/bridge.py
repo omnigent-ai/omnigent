@@ -93,12 +93,22 @@ import fs from "node:fs"
 const BASE = (process.env.OMNIGENT_POLICY_URL || "").replace(/\/+$/, "")
 const SESSION = process.env.OMNIGENT_SESSION_ID || ""
 const RELAY_FILE = process.env.OMNIGENT_RELAY_FILE || ""
-let POLICY_HEADERS = {}
-try {
-  POLICY_HEADERS = JSON.parse(process.env.OMNIGENT_POLICY_HEADERS || "{}") || {}
-} catch (_e) {
-  POLICY_HEADERS = {}
+// The fallback headers carry a bearer, so they live in a 0600 file rather than in
+// the environment the agent's shell inherits. They are read once, at load: the
+// agent can rewrite the file later, but not the copy this process already holds.
+// null means a headers file was provisioned but is unreadable or has no bearer:
+// an empty file must not become an unauthenticated request whose 401 reads as ALLOW.
+function loadPolicyHeaders() {
+  const file = process.env.OMNIGENT_POLICY_HEADERS_FILE || ""
+  if (!file) return {}
+  try {
+    const d = JSON.parse(fs.readFileSync(file, "utf8"))
+    if (d && typeof d === "object" && !Array.isArray(d) &&
+        typeof d.Authorization === "string" && d.Authorization) return d
+  } catch (_e) {}
+  return null
 }
+const POLICY_HEADERS = loadPolicyHeaders()
 const TIMEOUT_MS = 600000
 const DENY = "POLICY_ACTION_DENY"
 
@@ -118,6 +128,11 @@ async function evaluate(type, target, data) {
   // Unwired (no server/session) or any transport failure allows: fail open.
   if (!BASE || !SESSION) return { result: "ALLOW" }
   const relay = relayCredentials()
+  // Without the relay, a provisioned but unreadable fallback credential must not
+  // send an unauthenticated request: its 401 would be read as ALLOW.
+  if (!relay && POLICY_HEADERS === null) {
+    return { result: DENY, reason: "policy fallback credentials unavailable" }
+  }
   const url = relay
     ? relay.url.replace(/\/+$/, "") + "/policies/evaluate"
     : BASE + "/v1/sessions/" + encodeURIComponent(SESSION) + "/policies/evaluate"
@@ -229,7 +244,7 @@ def write_opencode_policy_plugin(bridge_dir: Path) -> Path:
     Write the Omnigent policy-bridge plugin package and return its directory.
 
     The runner registers the directory in ``opencode.json`` ``plugins`` and stamps
-    ``OMNIGENT_POLICY_URL`` / ``OMNIGENT_SESSION_ID`` / ``OMNIGENT_POLICY_HEADERS``
+    ``OMNIGENT_POLICY_URL`` / ``OMNIGENT_SESSION_ID`` / ``OMNIGENT_POLICY_HEADERS_FILE``
     / ``OMNIGENT_RELAY_FILE`` on ``opencode serve``. Overwritten each launch.
 
     :param bridge_dir: OpenCode-native bridge directory.
@@ -239,6 +254,40 @@ def write_opencode_policy_plugin(bridge_dir: Path) -> Path:
     return write_plugin_package(
         bridge_dir, OPENCODE_POLICY_PLUGIN_ID, source=_OPENCODE_POLICY_PLUGIN_JS
     )
+
+
+# The plugin's fallback headers hold the runner's bearer, so they are written to
+# this 0600 file instead of an environment variable the agent's shell inherits.
+POLICY_HEADERS_FILE = "policy_headers.json"
+
+
+def write_opencode_policy_headers(bridge_dir: Path, headers: dict[str, str] | None) -> Path:
+    """
+    Write the policy plugin's fallback request headers and return the file path.
+
+    The plugin reads the file once when ``opencode serve`` loads it, and uses the
+    headers only until ``tool_relay.json`` exists. ``None`` or an empty dict
+    removes any file an earlier launch left.
+
+    :param bridge_dir: OpenCode-native bridge directory.
+    :param headers: Request headers for ``/v1/sessions/{id}/policies/evaluate``.
+    :returns: ``<bridge_dir>/policy_headers.json``.
+    """
+    bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = bridge_dir / POLICY_HEADERS_FILE
+    if not headers:
+        path.unlink(missing_ok=True)
+        return path
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{POLICY_HEADERS_FILE}.", dir=str(bridge_dir))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(headers, handle, sort_keys=True)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    return path
 
 
 _STATE_VERSION = 1

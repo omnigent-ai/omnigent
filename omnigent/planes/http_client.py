@@ -246,6 +246,7 @@ class HttpRoleSessions(_HttpPlaneClient):
                                         "browser_agent_tools",
                                         "started_by",
                                         "starter_authority",
+                                        "stopped_session_id",
                                     )
                                     if getattr(request, field) is None
                                 }
