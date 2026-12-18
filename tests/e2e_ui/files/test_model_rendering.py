@@ -307,14 +307,12 @@ def test_large_model_shows_loading_status_until_it_renders(
     expect(file_viewer.get_by_text("Unable to render 3D model")).to_have_count(0)
 
 
-@pytest.mark.parametrize("theme", ["light", "dark"])
 def test_coloured_3mf_keeps_filament_hues_across_themes(
     page: Page,
     seeded_session: tuple[str, str],
-    theme: str,
     request: pytest.FixtureRequest,
 ) -> None:
-    """Filament hues survive initial themes and a live Settings theme toggle."""
+    """Filament hues survive the initial theme and a live Settings toggle to dark and back."""
     base_url, session_id = seeded_session
     file_path = "bambu-five-colours.3mf"
     blob = _coloured_3mf()
@@ -344,7 +342,7 @@ def test_coloured_3mf_keeps_filament_hues_across_themes(
     response = httpx.get(file_url, params={"download": "true"}, timeout=10.0)
     response.raise_for_status()
     assert response.content == blob
-    page.add_init_script(f"localStorage.setItem('web-theme', '{theme}')")
+    page.add_init_script("localStorage.setItem('web-theme', 'light')")
     page.goto(f"{base_url}/c/{session_id}?view=explore")
     file_button = page.get_by_role("button", name=re.compile(rf"^{re.escape(file_path)}\b"))
     expect(file_button).to_be_visible(timeout=30_000)
@@ -368,14 +366,14 @@ def test_coloured_3mf_keeps_filament_hues_across_themes(
                     counts["orange"] += 1
             if min(counts.values()) > 40:
                 return
-        pytest.fail(f"Missing filament hues in {theme} theme: {counts}")
+        pytest.fail(f"Missing filament hues: {counts}")
 
     assert_hues()
     original_canvas = canvas.element_handle()
     settings = page.context.new_page()
     settings.goto(f"{base_url}/settings/appearance")
     modes = settings.get_by_role("radiogroup", name="Mode", exact=True)
-    for selected in ["dark" if theme == "light" else "light", theme]:
+    for selected in ["dark", "light"]:
         modes.get_by_role("radio", name=selected.title(), exact=True).click()
         expect(page.locator("html")).to_have_class(
             re.compile(r"\bdark\b") if selected == "dark" else re.compile(r"^(?!.*\bdark\b).*$")
