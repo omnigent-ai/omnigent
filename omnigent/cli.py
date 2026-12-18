@@ -7930,6 +7930,7 @@ def import_session_command(
 
         trimmed = imported.trimmed
         trimmed_item_count = imported.trimmed_item_count
+        earlier_history_omitted = imported.earlier_history_omitted
         try:
             response = _post(imported.items)
             # A deployment's request-size cap can sit below the server's own limits.
@@ -7944,6 +7945,8 @@ def import_session_command(
             if suffix is not None:
                 response = _post(suffix)
                 trimmed = True
+                # The resend starts at a compaction, which stands in for what came before it.
+                earlier_history_omitted = False
         except httpx.RequestError as exc:
             # A dropped or failed connection is transient: report it as such, not as a
             # stale host.
@@ -8030,7 +8033,7 @@ def import_session_command(
             link=conversation_url(base_url, session_id),
             trimmed_item_count=trimmed_item_count,
             later_history_omitted=imported.later_history_omitted,
-            earlier_history_omitted=imported.earlier_history_omitted,
+            earlier_history_omitted=earlier_history_omitted,
             trimmed=trimmed,
         )
 

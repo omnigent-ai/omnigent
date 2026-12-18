@@ -403,6 +403,28 @@ class CliResendTest(LoaderTrimTestCase):
             in result.output
         )
 
+    def test_a_resend_of_a_read_from_the_end_reports_what_it_left_out(self) -> None:
+        # The window holds 20 items, over the cap of 10, so the first request keeps its
+        # last 9. Refused, it is re-sent from the window's compaction, which that cut left
+        # out: the resend leaves 6 later items out, and the CLI says so.
+        entries = [("prompt", f"p{n}") for n in range(30)]
+        entries += [("compaction", "window summary")]
+        entries += [("prompt", f"q{n}") for n in range(14)]
+        write_pi_transcript(self.home, _PI_ID, entries)
+        path = self.home / ".pi" / "agent" / "sessions" / "project" / f"{_PI_ID}.jsonl"
+        budget = sum(len(line) for line in path.read_bytes().splitlines(keepends=True)[-20:])
+        self.enterContext(mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", budget))
+        posts, result = self._import_refusing_the_first_request()
+        assert posts[0]["items"][0]["data"]["title"] == "Earlier history not imported"
+        resent = posts[1]["items"]
+        assert resent[0]["type"] == "compaction" and len(resent) == self.cap
+        assert resent[-1]["data"]["message"].endswith("the 6 later items were left out.")
+        assert (
+            "Imported 10 item(s) (later 6 left out: too long to import in full) into"
+            in result.output
+        )
+        assert "earlier history" not in result.output
+
 
 if __name__ == "__main__":
     unittest.main()
