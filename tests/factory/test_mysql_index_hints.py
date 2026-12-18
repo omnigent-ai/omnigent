@@ -168,6 +168,14 @@ def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
             ),
             event_position,
         )
+        if not reverse:
+            # KPI values read the whole project's history in a few pages of this range.
+            first = query(partial(store.list_project_events, project, limit=1), event_position)
+            assert first.next_cursor is not None
+            query(
+                partial(store.list_project_events, project, after=first.next_cursor, limit=1),
+                event_position,
+            )
         sessions_index = session_created if reverse else session_primary
         links = query(
             partial(store.ticket_sessions, project, ticket.id, limit=1, newest_first=reverse),

@@ -13,21 +13,24 @@ Attribution reads completed snapshots built by separate bounded refresh steps.
 """
 
 import asyncio
+import dataclasses
 import itertools
 import json
 import math
 import statistics
+import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 
 from cachetools import TTLCache
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.factory.assignees import assigned_identity
 from omnigent.factory.beta import attribution_snapshot, kpis, pr_metrics
@@ -44,6 +47,8 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 if TYPE_CHECKING:
     from omnigent.factory.beta.tools import BetaToolCall
     from omnigent.factory.runtime import FactoryRuntime
+
+_T = TypeVar("_T")
 
 DAY = 86_400
 SOURCE_MAX = 2_000
@@ -62,22 +67,20 @@ TICKET_METRICS = {
     "time_to_merged_p90_hours",
     "spend_per_finished_ticket_usd",
 }
-HISTORY_CACHE_BYTES = 4 * 1024 * 1024
-HISTORY_CACHE_SECONDS = 5
+#: Stage events the history cache keeps across projects; one project holds at most EVENT_MAX.
+HISTORY_CACHE_EVENTS = 2 * EVENT_MAX
+HISTORY_CACHE_SECONDS = 300
+#: The only event kinds, and payload key, that ticket series read.
+STAGE_EVENT_KINDS = frozenset({"created", "updated"})
+
+_History = dict[str, list[Any]]
+_HistoryKey = tuple[object, str, tuple[tuple[str, int], ...]]
 
 
-def _history_size(events: list[Any]) -> int:
-    return 256 + sum(
-        512 + 2 * len(json.dumps(event.payload, ensure_ascii=False).encode()) for event in events
-    )
-
-
-def _new_history_cache() -> WorkspaceScopedCache[
-    tuple[object, str, str, int], tuple[int, list[Any]]
-]:
+def _new_history_cache() -> WorkspaceScopedCache[_HistoryKey, tuple[int, _History]]:
     return WorkspaceScopedCache(
         lambda: TTLCache(
-            maxsize=HISTORY_CACHE_BYTES,
+            maxsize=HISTORY_CACHE_EVENTS,
             ttl=HISTORY_CACHE_SECONDS,
             timer=lambda: time.monotonic(),
             getsizeof=lambda entry: entry[0],
@@ -87,6 +90,52 @@ def _new_history_cache() -> WorkspaceScopedCache[
 
 
 _ticket_history_cache = _new_history_cache()
+
+
+class _Flight:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+
+_flights: dict[tuple[Any, ...], _Flight] = {}
+_flights_guard = threading.Lock()
+
+
+def _shared(key: tuple[Any, ...], compute: Callable[[], _T]) -> _T:
+    """Run *compute* once for callers that ask for the same *key* while it runs.
+
+    Many people opening one board's Summary at once then cost one computation, not
+    one each. Keys carry the workspace, so tenants never share a result.
+    """
+    key = (current_workspace_id(), *key)
+    with _flights_guard:
+        flight = _flights.get(key)
+        leader = flight is None
+        if flight is None:
+            flight = _flights[key] = _Flight()
+    if not leader:
+        flight.done.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.result
+    try:
+        flight.result = compute()
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        with _flights_guard:
+            del _flights[key]
+        flight.done.set()
+    return flight.result
+
+
+def _stage_event(event: Any) -> Any:
+    """The event with only the payload field ticket series read, so cached histories stay small."""
+    stage = event.payload.get("stage")
+    return dataclasses.replace(event, payload={} if stage is None else {"stage": stage})
 
 
 class KpiHistoryLimitError(BetaCapError):
@@ -186,50 +235,64 @@ def _tickets(
             project_id=project,
         )
     )
-    histories = {}
-    remaining = EVENT_MAX
-    for ticket in tickets:
-        before = skipped["ticket_events"]
-        key = (runtime.tickets, project, ticket.id, ticket.next_event_position)
-        cached = _ticket_history_cache.get(key)
-        events = cached[1] if cached is not None else None
-        if events is None:
-            try:
-                events = _pages(
-                    runtime.tickets.list_events,
-                    remaining,
-                    skipped=skipped,
-                    source="ticket_events",
-                    project_id=project,
-                    ticket_id=ticket.id,
-                )
-            except BetaCapError as exc:
-                raise KpiHistoryLimitError() from exc
-        elif len(events) > remaining:
+    # Every ticket's committed event count is the board's high-water mark: events
+    # below it never change, so one read serves every view until a ticket moves on.
+    key = (
+        runtime.tickets,
+        project,
+        tuple((ticket.id, ticket.next_event_position) for ticket in tickets),
+    )
+    cached = _ticket_history_cache.get(key)
+    if cached is None:
+
+        def read() -> tuple[int, _History]:
+            found = _ticket_history_cache.get(key)
+            if found is not None:
+                return found
+            found = _read_histories(runtime, project, tickets)
+            if found[0] <= HISTORY_CACHE_EVENTS:
+                _ticket_history_cache[key] = found
+            return found
+
+        cached = _shared(("histories", *key), read)
+    return tickets, cached[1]
+
+
+def _read_histories(
+    runtime: "FactoryRuntime", project: str, tickets: list[Any]
+) -> tuple[int, _History]:
+    """Read the project's events in a few pages and keep each ticket's committed stage events.
+
+    Damaged rows fail the read instead of being skipped, so a committed position is
+    either present or the ticket's history is left empty and reported by the series.
+    """
+    listed = {ticket.id: ticket for ticket in tickets}
+    events: dict[str, list[Any]] = {ticket_id: [] for ticket_id in listed}
+    scanned, cursor = 0, None
+    while True:
+        page = runtime.tickets.list_project_events(project, after=cursor)
+        scanned += len(page.items)
+        if scanned > EVENT_MAX:
             raise KpiHistoryLimitError()
-        unreadable = skipped["ticket_events"] - before
-        committed = {
-            event.position for event in events if event.position < ticket.next_event_position
-        }
-        missing = ticket.next_event_position - len(committed)
+        for event in page.items:
+            if event.ticket_id in events:
+                events[event.ticket_id].append(event)
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+    histories: _History = {}
+    for ticket_id, ticket in listed.items():
+        committed = [
+            event for event in events[ticket_id] if event.position < ticket.next_event_position
+        ]
         # Later appends need not match the inventory count, but every known
-        # committed position must be present or reported unreadable.
-        histories[ticket.id] = (
+        # committed position must be present.
+        histories[ticket_id] = (
             []
-            if missing > unreadable
-            else [event for event in events if event.position < ticket.next_event_position]
+            if ticket.next_event_position > len({event.position for event in committed})
+            else [_stage_event(event) for event in committed if event.kind in STAGE_EVENT_KINDS]
         )
-        if (
-            cached is None
-            and not missing
-            and not unreadable
-            and len(events) == ticket.next_event_position
-        ):
-            weight = _history_size(events)
-            if weight <= HISTORY_CACHE_BYTES:
-                _ticket_history_cache[key] = (weight, events)
-        remaining -= len(events) + unreadable
-    return tickets, histories
+    return sum(len(history) for history in histories.values()) + 1, histories
 
 
 def _refresh_marker(
@@ -428,7 +491,24 @@ def values(
 
     Ticket metrics validate bounded lifetime histories before filtering the window;
     a short window can still refuse with the history limit instead of a partial value.
+    Identical reads that overlap share one computation; the result depends only on
+    these arguments and the day, never on who asks.
     """
+    _, today = _days(days, now)
+    return _shared(
+        ("values", runtime, project, days, identity_id, today),
+        lambda: _values(runtime, project, days=days, identity_id=identity_id, now=now),
+    )
+
+
+def _values(
+    runtime: "FactoryRuntime",
+    project: str,
+    *,
+    days: int,
+    identity_id: str | None,
+    now: float | None,
+) -> dict[str, Any]:
     skipped: Counter[str] = Counter()
     _, today = _days(days, now)
     first, last = today - days, today - 1
