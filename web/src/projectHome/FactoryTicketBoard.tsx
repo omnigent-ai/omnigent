@@ -1033,12 +1033,6 @@ function FactoryProjectHome({
                 stages={stages}
                 stageSettingsFingerprint={settings.data.stage_settings_fingerprint}
                 canEdit={canEditBoard(level)}
-                approvalRevision={
-                  settings.data.ticket_approvals?.rules.length
-                    ? settings.data.ticket_approvals.revision
-                    : undefined
-                }
-                projectOwner={owner}
                 ownerHandoffsAvailable={settings.data.ticket_owner_handoffs === true}
                 permissionLevel={level}
                 // A chat, or a phone's full-screen tool, covers the ticket's activity.

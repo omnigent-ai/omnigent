@@ -29,10 +29,7 @@ from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_co
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
     FactorySettingsSnapshot,
-    TicketApprovalEdit,
-    approval_repair_token,
     factory_turned_on,
-    ticket_approvals,
 )
 from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
@@ -44,7 +41,12 @@ from omnigent.factory.stages import (
     review_stage,
     stage_settings_fingerprint,
 )
-from omnigent.factory.work_rules import WorkRules, project_work_rules, work_rules_fingerprint
+from omnigent.factory.work_rules import (
+    WorkRules,
+    default_work_rules,
+    project_work_rules,
+    work_rules_fingerprint,
+)
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
@@ -83,9 +85,7 @@ class FactoryOptIn(BaseModel):
 
 
 class FactorySettingsChange(BaseModel):
-    """Omitted keys are kept. Clear ticket approvals with a revision and empty rules.
-    Other settings can be removed with null.
-    """
+    """Settings to change; a key left out is kept and ``null`` removes it."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -94,7 +94,6 @@ class FactorySettingsChange(BaseModel):
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
     work_rules: WorkRules | None = None
-    ticket_approvals: TicketApprovalEdit | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
 
@@ -141,12 +140,9 @@ def settings_view(
         "ticket_action_filters": {"needs": ["you", "input"], "unknown_counts": True},
         "ticket_filter_groups": list(filter_groups()),
     }
-    try:
-        view["ticket_approvals"] = ticket_approvals(settings).model_dump()
-    except OmnigentError:
-        view["ticket_approvals"] = None
-        if caller.is_owner and caller.source_session_id is None:
-            view["approval_repair_token"] = approval_repair_token(settings)
+    if isinstance(rules, WorkRules):
+        defaults = rules if rules.format == 1 else default_work_rules()
+        view["approval_defaults"] = [rule.model_dump() for rule in defaults.approval_rules()]
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner:
@@ -332,9 +328,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
         """Change the mandate or helper limit (Manager or owner), or board readers, review stage,
-        home space, work rules or ticket approvals (owner), in person.
-        If-Match checks the work rules ETag.
-        """
+        home space or work rules (owner), in person. If-Match checks the work rules ETag."""
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
         if not changes:

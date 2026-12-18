@@ -18,19 +18,14 @@ tickets of removed stages.
 
 from __future__ import annotations
 
-import hashlib
 import json
-import logging
 import re
-import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal
-from uuid import uuid4
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -101,7 +96,6 @@ from omnigent.factory.ticket_store import (
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
     check_work_rules_change,
-    project_work_rules,
     validate_work_rules,
     work_rules_fingerprint,
 )
@@ -154,7 +148,6 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "board_readers",
         "landing",
         HOME_SPACE_SETTING,
-        "ticket_approvals",
         WORK_RULES_SETTING,
         ROUTER_SETTING,
         REVIEWER_SETTING,
@@ -177,82 +170,6 @@ _PROJECT_ID = re.compile(r"^[0-9a-f]{32}$")
 _STAGE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 # Matches SpaceStore's SPACE_ID_PATTERN without importing session-plane stores.
 _SPACE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
-
-
-class TicketApprovalRule(BaseModel):
-    """One informational approval. All selected conditions must match."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
-    id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
-    name: str = Field(min_length=1, max_length=80)
-    kind: str | None = Field(default=None, max_length=64)
-    risk: bool = False
-    requester: Literal["any", "owner", "non_owner", "external"] = "any"
-
-
-class TicketApprovals(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    revision: int = Field(ge=0)
-    rules: list[TicketApprovalRule] = Field(max_length=16)
-
-
-class TicketApprovalEdit(TicketApprovals):
-    repair_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-
-
-def approval_repair_token(settings: Mapping[str, Any]) -> str:
-    """Bind an explicit reset to the unreadable value the owner encountered."""
-    return hashlib.sha256(
-        json.dumps(settings["ticket_approvals"], sort_keys=True).encode()
-    ).hexdigest()
-
-
-def ticket_approvals(settings: Mapping[str, Any]) -> TicketApprovals:
-    if "ticket_approvals" not in settings:
-        return TicketApprovals(revision=0, rules=[])
-    try:
-        return TicketApprovals.model_validate(settings["ticket_approvals"])
-    except ValidationError as exc:
-        raise _invalid("Stored ticket approvals are invalid") from exc
-
-
-def _save_approvals(settings: Mapping[str, Any], value: object) -> dict[str, Any]:
-    try:
-        draft = TicketApprovalEdit.model_validate(value)
-    except ValidationError as exc:
-        raise _invalid("Provide a revision and up to 16 named ticket approvals") from exc
-    expected_repair = None
-    try:
-        current = ticket_approvals(settings)
-    except OmnigentError:
-        expected_repair = approval_repair_token(settings)
-        current = TicketApprovals(revision=0, rules=[])
-    if draft.revision != current.revision or draft.repair_token != expected_repair:
-        raise OmnigentError(
-            "Ticket approvals changed. Reload before saving.", code=ErrorCode.CONFLICT
-        )
-    kinds = {kind.id for kind in project_work_rules(settings).kinds}
-    remaining = {rule.id for rule in current.rules}
-    names: set[str] = set()
-    for rule in draft.rules:
-        if rule.name.casefold() in names:
-            raise _invalid("Give each ticket approval a distinct name")
-        names.add(rule.name.casefold())
-        if rule.kind is not None and rule.kind not in kinds:
-            raise _invalid("Choose a configured ticket kind")
-        if rule.id is None:
-            rule.id = uuid4().hex
-        elif rule.id in remaining:
-            remaining.remove(rule.id)
-        else:
-            raise _invalid("Unknown or repeated ticket approval")
-    if expected_repair:
-        # Do not let pre-rollback drafts at revision one overwrite the replacement.
-        draft.revision = (1 << 48) + secrets.randbits(48)
-        logging.getLogger(__name__).warning("Replacing invalid ticket approvals at owner request")
-    else:
-        draft.revision += 1
-    return draft.model_dump(exclude={"repair_token"})
 
 
 def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -415,7 +332,7 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "mandate":
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
-        return validate_work_rules(value).document()
+        return validate_work_rules(value, draft=True).document()
     if key == REVIEWER_CHOICE_OPEN_SETTING:
         # Only turning Factory on opens it; a change can only remove it.
         raise _invalid(f"{REVIEWER_CHOICE_OPEN_SETTING} can only be removed")
@@ -727,15 +644,19 @@ class SqlAlchemyFactorySettingsStore:
                 # A project set up from here may have the Lead choose its first reviewers.
                 fresh: dict[str, Any] = {REVIEWER_CHOICE_OPEN_SETTING: True}
                 settings = fresh
-            if WORK_RULES_SETTING in checked:
-                check_work_rules_change(settings, checked[WORK_RULES_SETTING])
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():
-                if key == "ticket_approvals":
-                    if len(checked) != 1:
-                        raise _invalid("Save ticket approvals separately")
-                    value = _save_approvals(settings, value)
+                if key == WORK_RULES_SETTING:
+                    if (
+                        isinstance(value, dict)
+                        and value["format"] == 2
+                        and expected_config is None
+                    ):
+                        raise OmnigentError(
+                            "Reload work rules before saving", code=ErrorCode.CONFLICT
+                        )
+                    value = check_work_rules_change(settings, value)
                 if value is None:
                     settings.pop(key, None)
                 else:

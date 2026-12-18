@@ -13337,134 +13337,49 @@ describe("Rules contents", () => {
     const regions = () =>
       screen.getAllByRole("region", { name: "Ticket kinds and configured work rules" });
 
-    it("retains the refused draft and lets the owner recover unreadable ticket approvals", async () => {
-      const token = "a".repeat(64);
-      let refused = false;
-      const recorded = serve({
-        owned: true,
-        level: LEVEL_MANAGE,
-        betaAvailable: true,
-        extraSettings: () => ({
-          work_rules: defaults,
-          ticket_approvals: refused ? null : { revision: 2, rules: [] },
-          approval_repair_token: refused ? token : undefined,
-        }),
-        override(method, path) {
-          if (method === "PATCH" && path === project + "/factory/settings") {
-            if (refused)
-              return [
-                200,
-                {
-                  enabled: true,
-                  beta_available: true,
-                  permission_level: LEVEL_MANAGE,
-                  stages: { stages: [] },
-                  mandate: "",
-                  work_rules: defaults,
-                  ticket_approvals: { revision: 8, rules: [] },
-                },
-              ];
-            refused = true;
-            return [
-              409,
-              {
-                error: {
-                  message: "Ticket approvals changed. Reload before saving.",
-                  code: "CONFLICT",
-                },
-              },
-            ];
-          }
-          return serveLead(method, path);
-        },
-      });
+    it("edits defaults and custom approvals together and can clear every rule", async () => {
+      const { writes, preconditions, server } = serveWorkRules(true);
       renderHome(true, entry);
-      const section = within(await screen.findByRole("region", { name: "Ticket approvals" }));
-      fireEvent.click(section.getByText("Edit ticket approvals"));
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
+      fireEvent.click(section.getByText("Edit approvals"));
+      fireEvent.click(section.getByText("Remove approval"));
+      fireEvent.click(section.getByText("Restore Technical review"));
+      fireEvent.click(section.getByLabelText("Enabled"));
       fireEvent.click(section.getByText("Add approval"));
-      fireEvent.change(section.getByLabelText("Approval name"), { target: { value: "Counsel" } });
-      fireEvent.change(section.getByLabelText("Ticket kind"), { target: { value: "feature" } });
-      fireEvent.click(section.getByLabelText("Only with risk label"));
-      fireEvent.click(section.getByText("Save ticket approvals"));
-      expect(await section.findByRole("alert")).toHaveTextContent("Reload before saving");
-      expect(section.getByLabelText("Approval name")).toHaveValue("Counsel");
-      expect(recorded.find((r) => r.method === "PATCH")?.body).toEqual({
-        ticket_approvals: {
-          revision: 2,
-          rules: [{ name: "Counsel", id: null, kind: "feature", risk: true, requester: "any" }],
+      fireEvent.change(section.getAllByLabelText("Approval name")[1], {
+        target: { value: "Legal" },
+      });
+      fireEvent.change(section.getAllByLabelText("Risk label")[1], { target: { value: "false" } });
+      server.refuse = true;
+      fireEvent.click(section.getByText("Save approvals"));
+      expect(await section.findByRole("alert")).toHaveTextContent("Shorten the instructions");
+      expect(section.getAllByLabelText("Approval name")[1]).toHaveValue("Legal");
+      server.refuse = false;
+      fireEvent.click(section.getByText("Save approvals"));
+      await section.findByText("Edit approvals");
+      expect(writes()[1]).toMatchObject({
+        work_rules: {
+          format: 2,
+          approvals: [
+            { key: "approved", enabled: false },
+            { key: "", name: "Legal", required: false, when: [{ risk: false }] },
+          ],
+          kinds: [
+            { id: "feature", land: { non_owner: { allowed: true, requires: [] } } },
+            { id: "bug" },
+          ],
         },
       });
-      fireEvent.click(section.getByText("Cancel"));
-      fireEvent.click(await section.findByText("Reset ticket approvals"));
-      expect(section.getByRole("alert")).toHaveTextContent("Saving replaces");
-      expect(recorded.filter((r) => r.method === "PATCH")).toHaveLength(1);
-      fireEvent.click(section.getByText("Replace ticket approvals"));
-      expect(await section.findByText("No ticket approvals configured.")).toBeVisible();
-      expect(recorded.filter((r) => r.method === "PATCH")[1].body).toEqual({
-        ticket_approvals: { revision: 0, rules: [], repair_token: token },
-      });
+      fireEvent.click(section.getByText("Edit approvals"));
+      fireEvent.click(section.getAllByText("Remove approval")[0]);
+      fireEvent.click(section.getByText("Remove approval"));
+      fireEvent.click(section.getByText("Save approvals"));
+      expect(await section.findByText("No approvals configured.")).toBeVisible();
+      expect(preconditions).toEqual(['"0"', '"0"', '"1"']);
+      expect(writes()[2]).toMatchObject({ work_rules: { format: 2, approvals: [] } });
     });
 
-    it.each([true, false])(
-      "shows ticket approvals on demand and restricts decisions to the owner (owned=%s)",
-      async (owned) => {
-        const rule = {
-          id: "a".repeat(32),
-          name: "Counsel",
-          kind: null,
-          risk: true,
-          requester: "any",
-        };
-        let approved = false;
-        const recorded = serve({
-          owned,
-          level: LEVEL_MANAGE,
-          betaAvailable: true,
-          extraSettings: () => ({ ticket_approvals: { revision: 2, rules: [rule] } }),
-          override(method, path, body) {
-            if (path.endsWith("/approvals")) {
-              if (method === "POST") approved = (body as { approved: boolean }).approved;
-              return [
-                200,
-                { revision: 2, last_position: 3, rows: [{ ...rule, applies: true, approved }] },
-              ];
-            }
-            return serveLead(method, path);
-          },
-        });
-        renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
-        const toggle = await screen.findByRole("button", { name: "Ticket approvals" });
-        expect(recorded.some((r) => r.path.endsWith("/approvals"))).toBe(false);
-        fireEvent.click(toggle);
-        expect(await screen.findByText("Has risk label")).toBeVisible();
-        if (!owned) {
-          expect(screen.queryByRole("button", { name: "Approve Counsel" })).toBeNull();
-          return;
-        }
-        const approve = screen.getByRole("button", { name: "Approve Counsel" });
-        approve.focus();
-        fireEvent.click(approve);
-        const withdraw = await screen.findByRole("button", { name: "Withdraw Counsel" });
-        await waitFor(() => expect(withdraw).toHaveAttribute("aria-disabled", "false"));
-        expect(withdraw).toHaveFocus();
-        fireEvent.click(withdraw);
-        await screen.findByRole("button", { name: "Approve Counsel" });
-        expect(
-          recorded
-            .filter((r) => r.method === "POST" && r.path.endsWith("/approvals"))
-            .map((r) => r.body),
-        ).toEqual(
-          [true, false].map((value) => ({
-            id: rule.id,
-            revision: 2,
-            last_position: 3,
-            approved: value,
-          })),
-        );
-      },
-    );
-
-    function serveWorkRules() {
+    function serveWorkRules(unified = false) {
       const server = {
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
@@ -13477,6 +13392,17 @@ describe("Rules contents", () => {
         betaAvailable: true,
         extraSettings: () => ({
           work_rules: server.saved ?? defaults,
+          approval_defaults: unified
+            ? [
+                {
+                  key: "approved",
+                  name: "Technical review",
+                  enabled: true,
+                  required: true,
+                  when: [{ kinds: [], requester: "any", risk: null }],
+                },
+              ]
+            : undefined,
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
