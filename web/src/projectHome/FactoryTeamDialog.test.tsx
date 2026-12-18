@@ -910,7 +910,7 @@ describe("a role's session settings", () => {
     await saveCodexMode({ cost_control: "on", model: "new-model" });
   });
 
-  it("offers the owner the modes a role's harness accepts, and resets to inherit", async () => {
+  it("offers a role's accepted Claude modes and resets to inherit", async () => {
     const incompatible = {
       ...DESIGNER,
       agent_id: "ag_claude",
@@ -920,61 +920,7 @@ describe("a role's session settings", () => {
       effective_permission_mode: null,
       available_permission_modes: ["plan", "acceptEdits"],
     };
-    const unreadable = {
-      ...REVIEWER,
-      agent_id: "ag_missing",
-      session_overrides: { permission_mode: "plan" },
-      saved_permission_mode: "plan",
-      effective_harness: null,
-      effective_permission_mode: null,
-      available_permission_modes: [],
-    };
-    const cold = {
-      ...LEAD,
-      agent_id: "ag_codex",
-      session_overrides: { permission_mode: "read-only" },
-      saved_permission_mode: "read-only",
-      effective_harness: null,
-      effective_permission_mode: null,
-      available_permission_modes: ["read-only", "approve-for-me"],
-    };
-    const unknown = identity({
-      id: "writer",
-      name: "Writer",
-      agent_id: "ag_custom",
-      session_overrides: { permission_mode: "plan" },
-      saved_permission_mode: "plan",
-      effective_harness: null,
-      effective_permission_mode: null,
-      available_permission_modes: ["plan", "read-only"],
-    });
-    const recorded = serve({
-      owned: true,
-      identities: [cold, incompatible, unreadable, unknown],
-      override: (_method, path, _body, _headers, search) => {
-        if (path === "/v1/agents" && !search.has("scope")) {
-          return [
-            200,
-            {
-              object: "list",
-              data: [
-                ...AGENTS,
-                {
-                  ...AGENTS[1],
-                  id: "ag_custom",
-                  name: "custom-agent",
-                  display_name: "Custom agent",
-                  harness: null,
-                  builtin: false,
-                },
-              ],
-              next_cursor: null,
-            },
-          ];
-        }
-        return undefined;
-      },
-    });
+    const recorded = serve({ owned: true, identities: [LEAD, incompatible] });
     renderHome();
     const dialog = await openTeam();
     pick(dialog, "Designer");
@@ -1001,6 +947,21 @@ describe("a role's session settings", () => {
       session_overrides: { workspace: "/work/design" },
     });
     await within(dialog).findByTestId("factory-team-saved");
+  });
+
+  it("offers saved modes before a cold role has an effective harness", async () => {
+    const cold = {
+      ...LEAD,
+      agent_id: "ag_codex",
+      session_overrides: { permission_mode: "read-only" },
+      saved_permission_mode: "read-only",
+      effective_harness: null,
+      effective_permission_mode: null,
+      available_permission_modes: ["read-only", "approve-for-me"],
+    };
+    const recorded = serve({ owned: true, identities: [cold] });
+    renderHome();
+    const dialog = await openTeam();
     pick(dialog, "Lead");
     const permissionPicker = await enabledSelect(dialog, "Permission mode");
     expect(permissionPicker).toHaveTextContent("Read Only");
@@ -1014,26 +975,71 @@ describe("a role's session settings", () => {
     ]);
     await pickOption(dialog, "Permission mode", "Approve for me");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded)).toHaveLength(3));
-    expect(JSON.parse(writes(recorded)[2].body!)).toEqual({
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       session_overrides: { permission_mode: "approve-for-me" },
     });
     await within(dialog).findByTestId("factory-team-saved");
-    pick(dialog, "Reviewer");
+  });
+
+  it.each([
+    {
+      ...REVIEWER,
+      agent_id: "ag_missing",
+      session_overrides: { permission_mode: "plan" },
+      saved_permission_mode: "plan",
+      effective_harness: null,
+      effective_permission_mode: null,
+      available_permission_modes: [],
+    },
+    identity({
+      id: "writer",
+      name: "Writer",
+      agent_id: "ag_custom",
+      session_overrides: { permission_mode: "plan" },
+      saved_permission_mode: "plan",
+      effective_harness: null,
+      effective_permission_mode: null,
+      available_permission_modes: ["plan", "read-only"],
+    }),
+  ])("clears an unresolvable permission mode for $name", async (role) => {
+    const recorded = serve({
+      owned: true,
+      identities: [LEAD, role],
+      override: (_method, path, _body, _headers, search) => {
+        if (path === "/v1/agents" && !search.has("scope")) {
+          return [
+            200,
+            {
+              object: "list",
+              data: [
+                ...AGENTS,
+                {
+                  ...AGENTS[1],
+                  id: "ag_custom",
+                  name: "custom-agent",
+                  display_name: "Custom agent",
+                  harness: null,
+                  builtin: false,
+                },
+              ],
+              next_cursor: null,
+            },
+          ];
+        }
+        return undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, role.name);
+    await enabledSelect(dialog, "Agent");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
     fireEvent.click(await within(dialog).findByRole("button", { name: "Remove permission_mode" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded)).toHaveLength(4));
-    expect(JSON.parse(writes(recorded)[3].body!)).toEqual({ session_overrides: {} });
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({ session_overrides: {} });
     await within(dialog).findByTestId("factory-team-saved");
-
-    pick(dialog, "Writer");
-    await enabledSelect(dialog, "Agent");
-    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Remove permission_mode" }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded)).toHaveLength(5));
-    expect(JSON.parse(writes(recorded)[4].body!)).toEqual({ session_overrides: {} });
   });
 
   it("never offers a stored mode that skips approval, even one an older server kept", async () => {
