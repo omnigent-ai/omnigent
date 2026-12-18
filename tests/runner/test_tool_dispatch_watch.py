@@ -38,31 +38,46 @@ def _unsandboxed_spec() -> Any:
 
 
 class _WatchPostRecorder:
-    """``httpx.MockTransport`` handler for ``/v1/info`` and watcher wake POSTs."""
+    """``httpx.MockTransport`` handler for ``/policies/evaluate`` and watcher wake POSTs."""
 
     def __init__(
         self,
         *,
+        watch_aware_evaluator: bool = True,
+        policy_verdict: str = "POLICY_ACTION_ALLOW",
         advertise_watch_approval: bool = True,
-        info_started: asyncio.Event | None = None,
-        info_release: asyncio.Event | None = None,
+        eval_started: asyncio.Event | None = None,
+        eval_release: asyncio.Event | None = None,
     ) -> None:
+        self.watch_aware_evaluator = watch_aware_evaluator
+        self.policy_verdict = policy_verdict
         self.advertise_watch_approval = advertise_watch_approval
-        self.info_started = info_started
-        self.info_release = info_release
+        self.eval_started = eval_started
+        self.eval_release = eval_release
         self.posts: list[dict[str, Any]] = []
         self.post_seen = asyncio.Event()
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/v1/info":
-            if self.info_started is not None:
-                self.info_started.set()
-            if self.info_release is not None:
-                await self.info_release.wait()
             body: dict[str, Any] = {}
             if self.advertise_watch_approval:
                 body["session_watch_approval"] = True
             return httpx.Response(200, json=body)
+        if request.method == "POST" and request.url.path.endswith("/policies/evaluate"):
+            if self.eval_started is not None:
+                self.eval_started.set()
+            if self.eval_release is not None:
+                await self.eval_release.wait()
+            headers = (
+                {runner_watch.WATCH_APPROVAL_CHECKED_HEADER: "1"}
+                if self.watch_aware_evaluator
+                else {}
+            )
+            return httpx.Response(
+                200,
+                json={"result": self.policy_verdict, "reason": "test verdict"},
+                headers=headers,
+            )
         self.posts.append(
             {
                 "url": request.url.path,
@@ -166,9 +181,15 @@ async def test_watch_refuses_older_server_missing_inbox_and_confined_environment
     )
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
-    old_server = _WatchPostRecorder(advertise_watch_approval=False)
+    # Mixed-fleet rolling deploy: older evaluator returns ALLOW without the watch-checked header
+    # even though /v1/info on another replica advertises session_watch_approval=True.
+    mixed_fleet_old_eval = _WatchPostRecorder(
+        watch_aware_evaluator=False,
+        policy_verdict="POLICY_ACTION_ALLOW",
+        advertise_watch_approval=True,
+    )
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(old_server), base_url="http://server"
+        transport=httpx.MockTransport(mixed_fleet_old_eval), base_url="http://server"
     ) as client:
         # Missing inbox (async disabled) must fail closed before executing anything.
         no_inbox_raw = await execute_tool(
@@ -190,7 +211,26 @@ async def test_watch_refuses_older_server_missing_inbox_and_confined_environment
             agent_spec=_unsandboxed_spec(),
             session_inbox=inbox,
         )
-        assert "session_watch_approval" in json.loads(raw)["error"]
+        assert "does not support watch approval" in json.loads(raw)["error"]
+        assert not marker.exists()
+
+    # Watch-aware evaluator returning DENY must fail closed before executing the command.
+    denied_eval = _WatchPostRecorder(
+        watch_aware_evaluator=True,
+        policy_verdict="POLICY_ACTION_DENY",
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(denied_eval), base_url="http://server"
+    ) as client:
+        raw_denied = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps({"command": cmd, "interval_seconds": 60}),
+            conversation_id="conv_watch_denied",
+            server_client=client,
+            agent_spec=_unsandboxed_spec(),
+            session_inbox=inbox,
+        )
+        assert "not approved" in json.loads(raw_denied)["error"]
         assert not marker.exists()
 
     confined_specs = [
@@ -502,10 +542,10 @@ async def test_watch_registration_lifecycle_probe_teardown_caller_cancel_and_cap
     """Covers teardown during probe, caller cancel, and completed-probe cap interleaving."""
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
-    # 1. Session teardown during /v1/info capability probe leaves no live watcher.
-    info_started = asyncio.Event()
-    info_release = asyncio.Event()
-    paused_recorder = _WatchPostRecorder(info_started=info_started, info_release=info_release)
+    # 1. Session teardown during /policies/evaluate authorization leaves no live watcher.
+    eval_started = asyncio.Event()
+    eval_release = asyncio.Event()
+    paused_recorder = _WatchPostRecorder(eval_started=eval_started, eval_release=eval_release)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(paused_recorder), base_url="http://server"
     ) as client:
@@ -526,10 +566,10 @@ async def test_watch_registration_lifecycle_probe_teardown_caller_cancel_and_cap
                 session_inbox=inbox,
             )
         )
-        await asyncio.wait_for(info_started.wait(), timeout=2.0)
+        await asyncio.wait_for(eval_started.wait(), timeout=2.0)
         for tmr in runner_app._session_timers.pop("conv_watch_probe_del", {}).values():
             tmr.cancel()
-        info_release.set()
+        eval_release.set()
         probe_res = json.loads(await reg_task)
         assert "error" in probe_res
         assert not runner_app._session_timers.get("conv_watch_probe_del")

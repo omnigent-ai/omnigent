@@ -1438,6 +1438,14 @@ def register_hooks_routes(
                 workspace = host.workspace if host is not None else None
             default_tool_call_cwd(ctx, workspace)
         result = await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes)
+        watch_checked_headers = (
+            {"X-Omnigent-Watch-Approval-Checked": "1"}
+            if (
+                phase == Phase.TOOL_CALL
+                and ctx.tool_name in ("sys_watch_set", "mcp__omnigent__sys_watch_set")
+            )
+            else None
+        )
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
         # LLM_REQUEST ASK, hold the gate server-side rather than
@@ -1542,6 +1550,7 @@ def register_hooks_routes(
                         return Response(
                             content=json.dumps(approval_body),
                             media_type="application/json",
+                            headers=watch_checked_headers,
                         )
                 # Re-evaluation collapsed the ASK (a sibling's approval recorded
                 # the checkpoint) — fall through to the generic ALLOW/DENY handling
@@ -1628,6 +1637,7 @@ def register_hooks_routes(
         return Response(
             content=json.dumps(resp_body),
             media_type="application/json",
+            headers=watch_checked_headers,
         )
 
     # ── POST /sessions/{session_id}/hooks/codex-elicitation-request ─

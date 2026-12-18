@@ -9455,11 +9455,6 @@
             "title": "Session Title Instructions",
             "type": "boolean"
           },
-          "session_watch_approval": {
-            "default": false,
-            "title": "Session Watch Approval",
-            "type": "boolean"
-          },
           "sharing_mode": {
             "enum": [
               "on",

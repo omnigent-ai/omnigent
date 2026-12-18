@@ -228,16 +228,56 @@ def _has_unsandboxed_host_command_authority(agent_spec: object) -> bool:
     return False
 
 
-async def _server_supports_watch_approval(server_client: httpx.AsyncClient) -> bool:
-    """Return True only when the server advertises ``session_watch_approval``."""
+WATCH_APPROVAL_CHECKED_HEADER = "X-Omnigent-Watch-Approval-Checked"
+
+
+async def _authorize_watch_registration(
+    server_client: httpx.AsyncClient,
+    conversation_id: str,
+    args: dict[str, Any],
+) -> str | None:
+    """
+    Authorize ``sys_watch_set`` directly against the server's policy evaluator.
+
+    Binds authorization to the exact ``POST /v1/sessions/{id}/policies/evaluate``
+    response so a rolling deployment with mixed older and newer server replicas
+    cannot allow watch registration via an older evaluator plus a separate
+    newer ``/v1/info`` probe.
+
+    :returns: ``None`` when authorized by a watch-aware evaluator, otherwise a
+        fail-closed error message.
+    """
+    url = f"/v1/sessions/{conversation_id}/policies/evaluate"
+    body = {
+        "event": {
+            "type": "PHASE_TOOL_CALL",
+            "data": {"name": "sys_watch_set", "arguments": args},
+        }
+    }
     try:
-        info = await wait_out_rate_limits(
-            lambda: server_client.get("/v1/info", timeout=30.0),
+        resp = await wait_out_rate_limits(
+            lambda: server_client.post(url, json=body, timeout=30.0),
         )
-        info.raise_for_status()
-        return info.json().get("session_watch_approval") is True
+        resp.raise_for_status()
+        payload = resp.json()
     except (httpx.HTTPError, ValueError):
-        return False
+        return (
+            "failed to verify watch authorization with the server policy evaluator; "
+            "watcher was not registered"
+        )
+
+    if resp.headers.get(WATCH_APPROVAL_CHECKED_HEADER.lower()) != "1":
+        return (
+            "the policy evaluator that processed sys_watch_set does not support "
+            "watch approval; upgrade the server before using sys_watch_set"
+        )
+
+    verdict = payload.get("result") if isinstance(payload, dict) else None
+    if verdict in ("POLICY_ACTION_ALLOW", "ALLOW"):
+        return None
+    reason = payload.get("reason") if isinstance(payload, dict) else None
+    detail = f": {reason}" if isinstance(reason, str) and reason else ""
+    return f"sys_watch_set was not approved by session policy ({verdict}){detail}"
 
 
 async def _run_check_command(
@@ -768,37 +808,30 @@ async def execute_watch_set(
     deadline = _monotonic() + validated.ttl_seconds
     watch_id = f"{_WATCH_ID_PREFIX}{uuid.uuid4().hex}"
 
-    # Reserve ownership BEFORE the first await (the /v1/info capability probe).
-    probe_result: list[bool] = [False]
+    # Reserve ownership BEFORE the first await (the policy authorization call).
+    auth_error: list[str | None] = [None]
 
-    async def _run_probe() -> None:
-        probe_result[0] = await _server_supports_watch_approval(server_client)
+    async def _run_auth() -> None:
+        auth_error[0] = await _authorize_watch_registration(server_client, conversation_id, args)
 
-    probe_task: asyncio.Task[None] = asyncio.create_task(
-        _run_probe(),
-        name=f"watch-probe-{watch_id}",
+    auth_task: asyncio.Task[None] = asyncio.create_task(
+        _run_auth(),
+        name=f"watch-auth-{watch_id}",
     )
-    _app.register_timer(conversation_id, watch_id, probe_task)
-    _, probe_err = await _await_owned_step(
+    _app.register_timer(conversation_id, watch_id, auth_task)
+    _, step_err = await _await_owned_step(
         conversation_id,
         watch_id,
-        probe_task,
-        cancel_error="session closed or watcher cancelled during capability check",
+        auth_task,
+        cancel_error="session closed or watcher cancelled during authorization check",
     )
-    if probe_err is not None:
-        return json.dumps({"error": probe_err})
-    if not probe_result[0]:
-        _unregister_if_owned(conversation_id, watch_id, probe_task)
-        return json.dumps(
-            {
-                "error": (
-                    "this server does not advertise session_watch_approval; upgrade the "
-                    "server before using sys_watch_set"
-                )
-            }
-        )
+    if step_err is not None:
+        return json.dumps({"error": step_err})
+    if auth_error[0] is not None:
+        _unregister_if_owned(conversation_id, watch_id, auth_task)
+        return json.dumps({"error": auth_error[0]})
     if _monotonic() >= deadline:
-        _unregister_if_owned(conversation_id, watch_id, probe_task)
+        _unregister_if_owned(conversation_id, watch_id, auth_task)
         return json.dumps({"error": "watcher registration exceeded ttl_seconds"})
 
     baseline_digest: str | None = None
@@ -808,7 +841,7 @@ async def execute_watch_set(
         else:
             remaining = deadline - _monotonic()
             if remaining <= 0:
-                _unregister_if_owned(conversation_id, watch_id, probe_task)
+                _unregister_if_owned(conversation_id, watch_id, auth_task)
                 return json.dumps({"error": "initial baseline check exceeded ttl_seconds"})
             baseline_timeout = min(validated.timeout_seconds, remaining)
             baseline_result: list[_CheckResult | None] = [None]

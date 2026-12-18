@@ -601,9 +601,6 @@ class ServerInfoResponse(BaseModel):
     # Sub-agent archives check runner ownership and route through inherited hosts;
     # runner tools require this capability before archiving a sub-agent.
     session_archive_runner_checks: bool = False
-    # Session watcher registration (``sys_watch_set``) is gated by
-    # ``SCHEDULED_TASK_APPROVAL_TOOLS`` on this server; older servers omit it.
-    session_watch_approval: bool = False
     # An agent's create that names a project other than its source's project makes a
     # standalone session; older servers refuse it while sibling sessions are on.
     sibling_other_project_standalone: bool = False
@@ -5451,7 +5448,6 @@ def create_app(
                 "session_move_source_checks": True,
                 "session_organize_source_checks": True,
                 "session_archive_runner_checks": True,
-                "session_watch_approval": True,
                 "sibling_other_project_standalone": True,
                 "memory": app.state.memory_available(),
                 "memory_search": app.state.memory_search_available(),
