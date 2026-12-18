@@ -4,12 +4,13 @@ name: CI
 # split across directory-based matrix groups (runtime-*, server-*, inner-rest,
 # tools, repl-sdk, spec-llms, runner-app, stores, db, harnesses, misc) so slow
 # files don't bottleneck one runner; the slowest groups use `--dist=worksteal`
-# to fan tests out within a file. `server-integration-core` and `stores-core`
-# take the slowest files out of `server-integration` and `stores`; new files in
-# those directories stay on the original lane. The `misc` group is a catch-all so new
-# top-level tests/<dir>/ are picked up automatically (it ignores the dirs that
-# have their own group). When Python tests run, `ci-tooling` (tests/scripts) is
-# kept only if the PR touches CI, release or dev tooling or a manifest (see
+# to fan tests out within a file. `server-integration-core`, `stores-core`,
+# `server-rest-core` and `misc-core` take the slowest files out of their parent
+# lanes; new files in those directories stay on the parent lane. The `misc`
+# group is a catch-all so new top-level tests/<dir>/ are picked up automatically
+# (it ignores the dirs that have their own group). When Python tests run,
+# `ci-tooling` (tests/scripts) is kept only if the PR touches CI, release or dev
+# tooling or a manifest (see
 # dependency_scope.py); push, scheduled and manual runs always include it.
 # Dialect lanes run on a PR only when dependency_scope.py marks the diff
 # as database-relevant. Push, scheduled and manual runs always run them.
@@ -102,7 +103,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version-file: ".python-version"
 
@@ -113,8 +114,9 @@ jobs:
 
       - name: Set up Node.js for local relay and harness CLI tests
         if: >-
-          matrix.group == 'misc' || matrix.group == 'harnesses' ||
-          matrix.group == 'inner-rest' || matrix.group == 'ci-tooling'
+          matrix.group == 'misc' || matrix.group == 'misc-core' ||
+          matrix.group == 'harnesses' || matrix.group == 'inner-rest' ||
+          matrix.group == 'ci-tooling'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
@@ -122,7 +124,7 @@ jobs:
       # Tests that exercise a real harness CLI skip without it; install the
       # pinned CLI only in the lanes that run them.
       - name: Install Codex CLI
-        if: matrix.group == 'misc' || matrix.group == 'harnesses' || matrix.group == 'inner-rest'
+        if: matrix.group == 'misc' || matrix.group == 'misc-core' || matrix.group == 'harnesses' || matrix.group == 'inner-rest'
         uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
         with:
           harness: codex
@@ -247,7 +249,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version-file: ".python-version"
 
@@ -320,7 +322,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version-file: ".python-version"
 
@@ -414,7 +416,7 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version-file: ".python-version"
       - uses: ./.github/actions/setup-uv
@@ -442,7 +444,7 @@ jobs:
   # Cover the minimum supported version and the recommended v25.2 release.
   # The full version matrix runs locally via `just crdb-test`.
   stores-cockroachdb:
-    name: Pytest (stores-crdb-${{ matrix.crdb_version }})
+    name: Pytest (stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
     runs-on: ubuntu-24.04
@@ -457,9 +459,16 @@ jobs:
           - crdb_version: "25.2.10"
             crdb_service: crdb-25-2-10
             crdb_port: 26325
+            markexpr: "not databricks and not crdb_schema_ddl"
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
+            suffix: "-ddl"
+            markexpr: "not databricks and crdb_schema_ddl"
+            workers: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version-file: ".python-version"
       - uses: ./.github/actions/setup-uv
@@ -482,16 +491,16 @@ jobs:
           OMNIGENT_TEST_CRDB_VERSION: ${{ matrix.crdb_version }}
         run: |
           uv run pytest tests/stores tests/db \
-            -m "not databricks" \
-            -n 4 \
+            -m "${{ matrix.markexpr || 'not databricks' }}" \
+            -n ${{ matrix.workers || '4' }} \
             --dist=loadfile \
             --timeout=300 \
             --durations=30 \
-            --junitxml=artifacts/pytest-stores-crdb-${{ matrix.crdb_version }}.xml
+            --junitxml=artifacts/pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}.xml
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: pytest-stores-crdb-${{ matrix.crdb_version }}-${{ github.run_id }}
+          name: pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}-${{ github.run_id }}
           path: artifacts/
           retention-days: 14
 
@@ -516,7 +525,7 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version-file: ".python-version"
       - uses: ./.github/actions/setup-uv
@@ -576,7 +585,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version-file: ".python-version"
 
@@ -701,7 +710,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version-file: ".python-version"
 

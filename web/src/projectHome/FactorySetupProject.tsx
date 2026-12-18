@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { create } from "zustand";
 import { Button } from "@/components/ui/button";
@@ -21,7 +21,7 @@ export const SETUP_PROJECT_SKILL = "setup-project";
 /** A project still needs setup while it has no mandate and its team is just the Lead. */
 export function projectNeedsSetup(
   mandate: string | undefined,
-  identities: readonly ProjectIdentity[] | undefined,
+  identities: readonly Pick<ProjectIdentity, "is_lead" | "retired">[] | undefined,
 ): boolean {
   if ((mandate ?? "").trim() !== "" || identities === undefined) return false;
   const active = identities.filter((identity) => !identity.retired);
@@ -99,6 +99,82 @@ export function useLeadTranscriptEmpty(sessionId: string | null): boolean {
   );
 }
 
+const EXPLAIN_FACTORIES = "Explain how Factories work";
+
+/** The active Lead already has a session, so both choices can send directly to this chat. */
+export function FactoryLeadGreeting({
+  projectId,
+  sessionId,
+  agentId,
+  betaAvailable,
+  children,
+}: {
+  projectId: string;
+  sessionId: string;
+  agentId: string;
+  betaAvailable: boolean;
+  children: ReactNode;
+}) {
+  const empty = useLeadTranscriptEmpty(sessionId);
+  const run = useSetupRun(projectId);
+  const update = useSetupRuns((state) => state.update);
+  const [pending, setPending] = useState<"explain" | "setup" | null>(null);
+  const failed = useCallback(() => {
+    setPending(null);
+    showSetupError();
+  }, []);
+  if (!empty || run.sent || run.target !== null) return children;
+
+  async function explain() {
+    setPending("explain");
+    try {
+      await useChatStore.getState().send(EXPLAIN_FACTORIES, agentId, undefined, {
+        pinnedConversationId: sessionId,
+        external: true,
+      });
+    } finally {
+      setPending(null);
+    }
+  }
+
+  return (
+    <section aria-label="Lead greeting" className="flex flex-col items-center gap-4 text-center">
+      <p className="text-ui">Hi, I’m your Lead. How can I help?</p>
+      <div className="flex flex-wrap justify-center gap-2">
+        <Button
+          variant="outline"
+          className="h-auto min-h-10 max-w-full whitespace-normal"
+          disabled={pending !== null}
+          onClick={() => void explain()}
+        >
+          {EXPLAIN_FACTORIES}
+        </Button>
+        {betaAvailable && (
+          <Button
+            className="h-auto min-h-10 max-w-full whitespace-normal"
+            disabled={pending !== null}
+            loading={pending === "setup"}
+            onClick={() => setPending("setup")}
+          >
+            Help me set up my team
+          </Button>
+        )}
+      </div>
+      {pending === "setup" && betaAvailable && (
+        <SetupCommand
+          sessionId={sessionId}
+          onSent={() => update(projectId, { sent: true })}
+          onFailed={failed}
+        />
+      )}
+    </section>
+  );
+}
+
+function showSetupError() {
+  toast.error(`Couldn’t send /${SETUP_PROJECT_SKILL} to the Lead. Try again.`);
+}
+
 /**
  * "Set up my project", above the board or atop the Lead's chat, shown where
  * `useSetupPromptVisible` allows: it opens the Lead's chat, starting the Lead first when it
@@ -161,7 +237,7 @@ export function FactorySetupProjectSender({ projectId }: { projectId: string }) 
   );
   const failed = useCallback(() => {
     update(projectId, { target: null });
-    toast.error(`Couldn’t send /${SETUP_PROJECT_SKILL} to the Lead. Try again.`);
+    showSetupError();
   }, [projectId, update]);
   return target === null ? null : (
     <SetupCommand key={target} sessionId={target} onSent={sent} onFailed={failed} />

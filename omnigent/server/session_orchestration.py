@@ -315,6 +315,8 @@ def require_orchestration_source(
         project_message_check=project_message_allowed if target_id is not None else None,
         conversation_cache=ownership_cache,
     )
+    # The root this check read, for a caller that would otherwise read it again.
+    request.state.orchestration_source_root = ownership_cache.get(source.root_conversation_id)
     if project_message:
         from omnigent.server.routes._auth_helpers import attribution_user
         from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL

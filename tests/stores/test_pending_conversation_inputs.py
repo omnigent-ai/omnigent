@@ -191,6 +191,18 @@ def test_settlement_reads_only_pending_control_columns(db_uri, conversation_db_u
     assert store.transition_pending_input(
         session.id, submitted.id, expected="in_progress", status="incomplete"
     )
+    if not cancel:
+        with recorded_statements(engines=[store._conv_engine]) as failure:
+            assert store.settle_launch_failure(session.id, {STARTUP_LABEL: "failed"})
+        [selection] = [sql for sql in failure if "FROM conversation_items" in sql]
+        assert "LIMIT" in selection
+        [update] = [sql for sql in failure if sql.startswith("UPDATE conversation_items")]
+        assert "(conversation_items.id, conversation_items.created_at) IN" in update
+        assert "conversation_items.status =" in update
+        assert [item.status for item in store.list_pending_inputs(session.id)] == [
+            "incomplete",
+            "failed",
+        ]
     with recorded_statements(engines=[store._conv_engine]) as statements:
         assert store.settle_pending_inputs(session.id, cancel=cancel) == [submitted.id]
     item_reads = [
@@ -255,6 +267,20 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
             {"id": bytes.fromhex(session.id), "response": PENDING_INPUT_RESPONSE_ID},
         ).all()
     assert "ix_conversation_items_response_id" in str(plan)
+
+
+def test_pending_input_probe_matches_its_unbatched_form(db_uri):
+    from omnigent.stores.conversation_store import ConversationStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    ids = sorted(store.create_conversation().id for _ in range(3))
+    store.append(ids[0], [_input()])
+    store.append(ids[1], [_input().model_copy(update={"status": "failed"})])
+    for read in (SqlAlchemyConversationStore, ConversationStore):
+        # A failed-only queue has nothing to deliver, so neither form reports it.
+        assert read.sessions_with_pending_inputs(store, ids) == [ids[0]]
+    with workspace_scope(17):
+        assert store.sessions_with_pending_inputs(ids) == []
 
 
 def test_transition_is_one_conditional_write_on_the_pending_row(db_uri, monkeypatch):

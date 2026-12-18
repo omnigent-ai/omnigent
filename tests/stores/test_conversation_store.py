@@ -12,11 +12,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import event, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.dialects import mysql, postgresql, sqlite
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import get_or_create_engine
@@ -44,6 +45,11 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    STARTUP_FAILURE_DETAIL_LABEL_KEYS,
+    STARTUP_FAILURE_LABEL_PREFIX,
+    STARTUP_FAILURE_SETTLED_BY_LABEL,
+    STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     ConversationUpdateResult,
     LabelChange,
 )
@@ -52,7 +58,9 @@ from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
+    _MAX_EXTERNAL_ID_PROBES,
     SqlAlchemyConversationStore,
+    _external_session_probe,
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -135,6 +143,55 @@ def test_replace_label_if_changes_only_the_expected_value(
     assert conversation_store.replace_label_if(source.id, "k", expected="mine", value=value)
     assert conversation_store.get_conversation(source.id).labels.get("k") == value
     assert not conversation_store.replace_label_if(source.id, "absent", expected="x", value="y")
+
+
+def test_startup_cleanup_deletes_only_bounded_failure_keys(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    source = store.create_conversation()
+    kept = {"kept": "yes", f"{STARTUP_FAILURE_LABEL_PREFIX}unrelated": "keep"}
+    deletes: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.startswith("DELETE FROM conversation_labels"):
+            deletes.append((statement, parameters))
+
+    for settle in (False, True):
+        store.set_labels(
+            source.id,
+            {
+                STARTUP_LABEL: "failed",
+                **dict.fromkeys(STARTUP_FAILURE_DETAIL_LABEL_KEYS, "failure"),
+                **kept,
+            },
+        )
+        event.listen(store._conv_engine, "before_cursor_execute", capture)
+        try:
+            if settle:
+                store.settle_pending_inputs(source.id)
+            else:
+                store.set_labels(source.id, {STARTUP_LABEL: "pending"})
+        finally:
+            event.remove(store._conv_engine, "before_cursor_execute", capture)
+        labels = store.get_conversation(source.id).labels
+        assert not (set(labels) & set(STARTUP_FAILURE_DETAIL_LABEL_KEYS))
+        assert all(labels[key] == value for key, value in kept.items())
+        assert labels.get(STARTUP_LABEL) == (None if settle else "pending")
+        assert len(deletes) == 1
+        statement, parameters = deletes.pop()
+        expected_keys = (
+            (STARTUP_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+            if settle
+            else STARTUP_FAILURE_DETAIL_LABEL_KEYS
+        )
+        assert " IN (" in statement and " LIKE " not in statement
+        assert len(parameters) == len(expected_keys) + 2
+        values = parameters.values() if isinstance(parameters, dict) else parameters
+        assert set(expected_keys).issubset(values)
+        if store._conv_engine.dialect.name == "sqlite":
+            plan = _explain_driver(store, statement, parameters)
+            assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
 
 
 # Saving an input also creates its previously absent label, on every store dialect.
@@ -290,6 +347,7 @@ def test_fork_drops_the_automation_run_label(
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
+        SCHEDULED_TASK_POLICIES_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
     )
 
@@ -301,6 +359,7 @@ def test_fork_drops_the_automation_run_label(
             SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "older-run",
             SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "older-run",
             SCHEDULED_TASK_LAUNCH_LABEL_KEY: "st_1",
+            SCHEDULED_TASK_POLICIES_LABEL_KEY: "st_1",
         },
     )
     conversation_store.update_scheduled_run_label(source.id, "1" * 32, action="begin")
@@ -311,6 +370,8 @@ def test_fork_drops_the_automation_run_label(
     assert SCHEDULED_TASK_ACTIVITY_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_LAUNCH_LABEL_KEY not in fork.labels
+    # Or launches from the fork would be given the automation's current policies.
+    assert SCHEDULED_TASK_POLICIES_LABEL_KEY not in fork.labels
     assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in fork.labels)
 
 
@@ -725,6 +786,17 @@ def test_get_conversations_bulk(
     assert EXPIRED_AUTOMATIC_LABEL not in explicit[b.id].labels
 
 
+def test_bulk_label_read_selects_conversation_ids_without_a_row_processor() -> None:
+    """The id is hex-encoded once per conversation, so no Python callback runs per label row."""
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.stores.conversation_store.sqlalchemy_store import _SELECT_BULK_LABELS
+
+    dialect = mysql.dialect()
+    id_type = _SELECT_BULK_LABELS.selected_columns[0].type
+    assert id_type.dialect_impl(dialect).result_processor(dialect, None) is None
+
+
 def test_get_conversations_empty_input_skips_query(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -743,6 +815,8 @@ def test_get_session_activity(
     conversation_store.set_session_live_status(a.id, "waiting")
     conversation_store.set_runner_id(a.id, "runner_activity")
     conversation_store.set_pending_elicitation_count(a.id, 2)
+    conversation_store.set_blocked_on(a.id, "permission prompt")
+    conversation_store.touch_runner_liveness(["runner_activity"], 1_800_000_000)
     conversation_store.set_labels(
         a.id, {"omnigent.ui": "terminal", SCHEDULED_TASK_RUN_LABEL_KEY: "run_current"}
     )
@@ -778,6 +852,10 @@ def test_get_session_activity(
     assert result[a.id].live_status == "waiting"
     assert result[a.id].runner_id == "runner_activity"
     assert result[a.id].pending_elicitation_count == 2
+    assert result[a.id].blocked_on == "permission prompt"
+    assert result[b.id].blocked_on is None
+    assert result[a.id].runner_last_seen == 1_800_000_000
+    assert result[b.id].runner_last_seen is None
     assert result[a.id].total_cost_usd == cost
     assert result[child.id].total_cost_usd == 5.0
     # A session that never reported a status has none recorded.
@@ -1017,8 +1095,9 @@ def test_latest_message_ranking_reads_only_the_covering_index(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """Ranking messages per conversation must scan only the covering
-    ``(workspace_id, conversation_id, type, position)`` index, so item payloads
-    are read for the top-N rows alone rather than every message row."""
+    ``(workspace_id, conversation_id, type, position)`` index, and payloads must
+    be read by exact key for the top-N rows alone, never by scanning every item
+    of the conversations or the workspace."""
     engine = conversation_store._conv_engine
     if engine.dialect.name != "sqlite":
         pytest.skip("asserts the SQLite query plan")
@@ -1045,6 +1124,13 @@ def test_latest_message_ranking_reads_only_the_covering_index(
     assert any(
         "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
     ), plan
+    payload_reads = [
+        step for step in plan if "conversation_items" in step and "COVERING INDEX" not in step
+    ]
+    assert payload_reads == [
+        "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position "
+        "(workspace_id=? AND conversation_id=? AND type=? AND position=?)"
+    ], plan
 
 
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
@@ -3155,6 +3241,105 @@ def test_list_conversations_archive_toggle_round_trips(
 # ── Delete ───────────────────────────────────────────
 
 
+@pytest.mark.parametrize("prior_claim", [None, "previous-move"])
+@pytest.mark.parametrize("split_database", [False, True])
+def test_restore_startup_failure_requires_its_move_claim(
+    db_uri: str, tmp_path: Path, prior_claim: str | None, split_database: bool
+) -> None:
+    store = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None
+    )
+    details = {
+        **dict.fromkeys(STARTUP_FAILURE_DETAIL_LABEL_KEYS, "cause"),
+        STARTUP_FAILURE_SETTLED_BY_LABEL: prior_claim or "",
+    }
+    failure = {STARTUP_LABEL: "failed", **details}
+    if prior_claim is not None:
+        failure[STARTUP_SETTLED_BY_LABEL] = prior_claim
+    source = store.create_conversation(runner_id="my-move", labels={"kept": "yes", **failure})
+    store.set_labels(source.id, {STARTUP_LABEL: "withdrawn", STARTUP_SETTLED_BY_LABEL: "my-move"})
+
+    assert store.restore_startup_failure(source.id, failure, expected_runner_id="my-move")
+    # Only the restored attempt may finish deferred diagnostics.
+    late = {**details, STARTUP_FAILURE_SETTLED_BY_LABEL: "" if prior_claim else "my-move"}
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        store.set_labels(source.id, late)
+    assert not any(is_write_statement(statement) for statement in statements)
+    assert store.get_conversation(source.id).labels == {"kept": "yes", **failure}
+    details[STARTUP_FAILURE_DETAIL_LABEL_KEYS[0]] = "provider hint"
+    store.set_labels(source.id, details)
+    assert store.get_conversation(source.id).labels == {"kept": "yes", **failure, **details}
+
+    store.replace_runner_id(source.id, "later-move")
+    store.set_labels(source.id, {STARTUP_LABEL: "pending"})
+    before = store.get_conversation(source.id)
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        assert not store.restore_startup_failure(source.id, failure, expected_runner_id="my-move")
+        store.set_labels(source.id, details)
+    assert not any(is_write_statement(statement) for statement in statements)
+    assert store.get_conversation(source.id) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["root", "descendant"])
+async def test_delete_serializes_with_startup_failure_labels(
+    conversation_store: SqlAlchemyConversationStore, target: str
+) -> None:
+    """A failure writer racing label cleanup must find the conversation deleted."""
+    from sqlalchemy import func, select
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.conversation_store import ConversationNotFoundError
+
+    store = conversation_store
+    root = store.create_conversation(labels={"kept-until-delete": "yes"})
+    child = store.create_conversation(parent_conversation_id=root.id)
+    doomed_id = root.id if target == "root" else child.id
+    cleaning, release, attempted, finished = (threading.Event() for _ in range(4))
+    writer_thread: int | None = None
+
+    def pause_label_cleanup(_conn, _cursor, statement, *_args):
+        if statement.startswith("DELETE FROM conversation_labels"):
+            cleaning.set()
+            assert release.wait(10)
+
+    def observe_writer_lock(_conn, _cursor, statement, *_args):
+        if threading.get_ident() == writer_thread and (
+            statement.startswith("BEGIN IMMEDIATE") or "FROM conversations " in statement
+        ):
+            attempted.set()
+
+    def write_failure() -> None:
+        nonlocal writer_thread
+        writer_thread = threading.get_ident()
+        try:
+            store.set_labels(
+                doomed_id, {STARTUP_LABEL: "failed", STARTUP_FAILURE_DETAIL_LABEL_KEYS[0]: "cause"}
+            )
+        finally:
+            finished.set()
+
+    event.listen(store._conv_engine, "after_cursor_execute", pause_label_cleanup)
+    event.listen(store._conv_engine, "before_cursor_execute", observe_writer_lock)
+    deletion = asyncio.create_task(store.delete_conversation(root.id))
+    writer = None
+    try:
+        assert await asyncio.to_thread(cleaning.wait, 10)
+        writer = asyncio.create_task(asyncio.to_thread(write_failure))
+        assert await asyncio.to_thread(attempted.wait, 10)
+        completed_during_delete = await asyncio.to_thread(finished.wait, 0.5)
+    finally:
+        release.set()
+        await deletion
+        results = await asyncio.gather(writer, return_exceptions=True) if writer else []
+        event.remove(store._conv_engine, "after_cursor_execute", pause_label_cleanup)
+        event.remove(store._conv_engine, "before_cursor_execute", observe_writer_lock)
+    with store._conv_engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(SqlConversationLabel)) == 0
+    assert not completed_during_delete
+    assert len(results) == 1 and isinstance(results[0], ConversationNotFoundError), results
+
+
 @pytest.mark.asyncio
 async def test_delete_conversation(
     conversation_store: SqlAlchemyConversationStore,
@@ -4699,6 +4884,68 @@ def test_runner_host_lookup_is_bounded(
                 assert "TEMP B-TREE" not in plan, plan
 
 
+def test_list_host_ids_for_runner_reads_metadata_only(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    session_ids = sorted(
+        conversation_store.create_conversation(runner_id="runner-target").id for _ in range(5)
+    )
+    # Assign in id order so host "c" sits alone on the last page.
+    for session_id, host_id in zip(
+        session_ids, ["a" * 32, "a" * 32, None, "b" * 32, "c" * 32], strict=True
+    ):
+        conversation_store.set_labels(session_id, {"note": "loaded only by full reads"})
+        if host_id is not None:
+            conversation_store.set_host_id(session_id, host_id, "/workspace")
+    other = conversation_store.create_conversation(runner_id="runner-other")
+    conversation_store.set_host_id(other.id, "e" * 32, "/workspace")
+    with workspace_scope(424242):
+        foreign = conversation_store.create_conversation(runner_id="runner-target")
+        conversation_store.set_host_id(foreign.id, "d" * 32, "/workspace")
+    full_read_host_ids = {
+        conv.host_id
+        for conv in conversation_store.list_conversations_by_runner_id("runner-target")
+        if conv.host_id
+    }
+    # Five sessions in pages of two, so host "c" is read only on the third page.
+    monkeypatch.setattr(sqlalchemy_store, "_RUNNER_HOST_PAGE_SIZE", 2)
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    engines = {conversation_store._engine, conversation_store._conv_engine}
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", capture)
+    try:
+        host_ids = conversation_store.list_host_ids_for_runner("runner-target")
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture)
+    assert host_ids == full_read_host_ids == {"a" * 32, "b" * 32, "c" * 32}
+    assert conversation_store.list_host_ids_for_runner("runner-missing") == set()
+    assert len(queries) == 3, queries
+    for statement, _ in queries:
+        assert "omnigent_conversation_metadata" in statement, statement
+        assert "LIMIT" in statement, statement
+        assert not re.search(r"\b(conversations|conversation_labels)\b", statement), statement
+    if conversation_store._engine.dialect.name == "sqlite":
+        with conversation_store._engine.connect() as connection:
+            for index, (statement, parameters) in enumerate(queries):
+                plan = str(
+                    connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+                )
+                assert "ix_conversation_metadata_runner_id" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
+                # Later pages must seek past the cursor, not rescan earlier pages.
+                if index:
+                    assert "id>?" in "".join(plan.split()), plan
+
+
 @pytest.mark.parametrize("row_count", [10_000, 10_001])
 def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, row_count):
     from sqlalchemy import func, insert, select
@@ -5943,6 +6190,90 @@ def test_find_conversation_by_external_session_id_matches_column_without_labels(
     assert found is not None
     assert found.id == conv.id
     assert conversation_store.find_conversation_by_external_session_id("sid-absent") is None
+
+
+def test_existing_external_session_ids_probes_each_id_for_at_most_one_row(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A remembered id set is checked one id at a time, each probe reading at most one row.
+
+    External ids are not unique, so a single IN lookup could read every copy of a
+    duplicated id. The bind style differs by dialect (``?``, ``%s``, ``%(name)s``), so
+    the LIMIT is checked as each dialect renders it, not as one dialect's parameters.
+    """
+    for session_id in ("dup", "dup", "other"):
+        conv = conversation_store.create_conversation()
+        conversation_store.set_external_session_id(conv.id, session_id)
+
+    for dialect in (sqlite.dialect(), postgresql.dialect(), mysql.dialect()):
+        compiled = _external_session_probe("dup", 0).compile(
+            dialect=dialect, compile_kwargs={"literal_binds": True}
+        )
+        assert re.search(r"\bLIMIT 1\b", str(compiled)), str(compiled)
+
+    probes: list[str] = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "limit" in statement.lower():
+            probes.append(statement)
+
+    event.listen(conversation_store._engine, "before_cursor_execute", capture)
+    try:
+        present = conversation_store.existing_external_session_ids(["dup", "gone", "other"])
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", capture)
+
+    assert present == {"dup", "other"}
+    assert len(probes) == 3
+    assert conversation_store.existing_external_session_ids([]) == set()
+
+
+def test_existing_external_session_ids_probes_at_most_the_bound_per_call(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    probes: list[str] = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "limit" in statement.lower():
+            probes.append(statement)
+
+    ids = [f"absent-{i}" for i in range(_MAX_EXTERNAL_ID_PROBES + 5)]
+    event.listen(conversation_store._engine, "before_cursor_execute", capture)
+    try:
+        assert conversation_store.existing_external_session_ids(ids) == set()
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", capture)
+    assert len(probes) == _MAX_EXTERNAL_ID_PROBES
+
+
+@pytest.mark.asyncio
+async def test_existing_external_session_ids_skips_a_metadata_row_whose_conversation_is_gone(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A delete commits the conversation rows before its metadata cleanup, best effort.
+
+    When that cleanup fails the metadata row stays behind. Its id must not count as
+    imported, or the session is skipped on a re-run and never comes back.
+    """
+    conv = conversation_store.create_conversation()
+    conversation_store.set_external_session_id(conv.id, "orphaned")
+    assert conversation_store.existing_external_session_ids(["orphaned"]) == {"orphaned"}
+
+    cleanup = conversation_store._session_immediate
+
+    class _CleanupFails:
+        """A metadata transaction that fails, as the cleanup's best-effort write can."""
+
+        engine = cleanup.engine
+        query_name_prefix = cleanup.query_name_prefix
+
+        def __call__(self, query_name: str):
+            raise OperationalError(query_name, {}, RuntimeError("metadata cleanup failed"))
+
+    with patch.object(conversation_store, "_session_immediate", _CleanupFails()):
+        assert await conversation_store.delete_conversation(conv.id) is True
+    assert conversation_store.get_conversation(conv.id) is None
+    assert conversation_store.existing_external_session_ids(["orphaned"]) == set()
 
 
 def test_find_conversation_by_external_session_id_returns_earliest(
@@ -8644,27 +8975,20 @@ def test_append_reads_counter_not_max_scan(
     assert _stored_next_position(conversation_store, conv.id) == 101
 
 
+@pytest.mark.parametrize("mixed_authors", [False, True])
 def test_append_persists_batch_in_single_insert(
-    conversation_store: SqlAlchemyConversationStore,
+    conversation_store: SqlAlchemyConversationStore, mixed_authors: bool
 ) -> None:
     """A multi-item append writes every item in one bulk INSERT, not one
     statement per row — a per-row round-trip dominates import latency against a
     remote managed Postgres, so guard against a regression to it."""
-    import re
-
     conv = conversation_store.create_conversation()
-
-    statements: list[str] = []
-
-    def _record(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
-        statements.append(statement)
-
-    # Attach after create_conversation so only the append's SQL is captured.
-    event.listen(conversation_store._conv_engine, "before_cursor_execute", _record)
-    try:
-        conversation_store.append(conv.id, [_user_message(f"m{i}") for i in range(10)])
-    finally:
-        event.remove(conversation_store._conv_engine, "before_cursor_execute", _record)
+    items = [_user_message(f"m{i}") for i in range(10)]
+    if mixed_authors:
+        for i in range(0, len(items), 2):
+            items[i] = items[i].model_copy(update={"created_by": "owner@example.test"})
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        persisted = conversation_store.append(conv.id, items)
 
     # The FTS mirror is a separate table (conversation_items_fts); the regex
     # keeps it out by requiring the base table name to be followed by "(".
@@ -8673,6 +8997,8 @@ def test_append_persists_batch_in_single_insert(
     ]
     assert len(item_inserts) == 1, item_inserts
     assert _stored_positions(conversation_store, conv.id) == list(range(10))
+    assert conversation_store.list_items(conv.id).data == persisted
+    assert [row.created_by for row in persisted] == [item.created_by for item in items]
 
 
 @pytest.mark.parametrize("preexisting", [0, 1, 3])
@@ -9073,6 +9399,34 @@ def test_list_conversations_filters_by_project_name_dual_read(
     assert unfiled.id in unfiled_ids
     assert first_class.id not in unfiled_ids
     assert labelled.id not in unfiled_ids
+
+
+def test_unfiled_page_probes_project_membership_by_session(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """Unfiled should not enumerate the whole workspace's project memberships."""
+    store = conversation_store
+    filed = store.create_conversation(project_id="a" * 32)
+    labelled = store.create_conversation(labels={"omni_project": "Work"})
+    loose = [store.create_conversation() for _ in range(2)]
+    _grant_search_access(db_uri, filed.id, labelled.id, *(c.id for c in loose))
+    first = store.list_conversations(accessible_by=_SEARCHER, project="", limit=1)
+    assert first.has_more
+    with _capture_driver_sql(conversation_store) as queries:
+        second = store.list_conversations(
+            accessible_by=_SEARCHER, project="", limit=1, after=first.last_id
+        )
+    assert not second.has_more
+    assert {c.id for c in first.data + second.data} == {c.id for c in loose}
+
+    if store._conv_engine.dialect.name == "sqlite":
+        [(statement, parameters)] = [(s, p) for s, p in queries if "ORDER BY" in s]
+        plan = _explain_driver(store, statement, parameters)
+        steps = plan.split(" | ")
+        [labels] = [step for step in steps if "conversation_labels" in step]
+        [metadata] = [step for step in steps if "omnigent_conversation_metadata" in step]
+        assert all(key in labels for key in ("workspace_id=?", "conversation_id=?", "key=?")), plan
+        assert "workspace_id=? AND id=?" in metadata, plan
 
 
 @pytest.mark.parametrize("user_id", ["alice", "a" * 112])
@@ -10596,10 +10950,16 @@ def test_append_with_stable_id_is_idempotent(
     assert [i.id for i in page.data if i.id == stable] == [stable]
 
 
+@pytest.mark.parametrize("reject_ambiguous", [False, True])
 def test_get_item_returns_the_persisted_item_or_none(
     conversation_store: SqlAlchemyConversationStore,
+    reject_ambiguous: bool,
 ) -> None:
     """``get_item`` is the point lookup the native mirror path uses to spot a retry."""
+    from sqlalchemy.exc import MultipleResultsFound
+
+    from omnigent.db.db_models import SqlConversationItem, current_workspace_id
+
     conv = conversation_store.create_conversation()
     stable = "cd" * 16
     item = NewConversationItem(
@@ -10608,23 +10968,48 @@ def test_get_item_returns_the_persisted_item_or_none(
         data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
         stable_id=stable,
     )
-    assert conversation_store.get_item(conv.id, stable) is None
+    assert conversation_store.get_item(conv.id, stable, reject_ambiguous=reject_ambiguous) is None
 
     [persisted] = conversation_store.append(conv.id, [item])
 
-    found = conversation_store.get_item(conv.id, stable)
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        found = conversation_store.get_item(conv.id, stable, reject_ambiguous=reject_ambiguous)
+    [item_read] = [sql for sql in statements if "FROM conversation_items" in sql]
+    if reject_ambiguous:
+        assert "ORDER BY conversation_items.created_at" in item_read and "LIMIT" in item_read
+    else:
+        assert "ORDER BY" not in item_read and "LIMIT" not in item_read
     assert found is not None
     assert found.id == persisted.id
     assert isinstance(found.data, MessageData)
     assert found.data.content == [{"type": "input_text", "text": "hi"}]
     other = conversation_store.create_conversation()
-    assert conversation_store.get_item(other.id, stable) is None
+    assert conversation_store.get_item(other.id, stable, reject_ambiguous=reject_ambiguous) is None
     boundary = conversation_store.transcript_boundary_after_item(conv.id, stable)
     assert boundary is not None
     conversation_store.append(conv.id, [item.model_copy(update={"stable_id": None})])
     assert conversation_store.transcript_boundary_after_item(conv.id, stable) == boundary
     assert conversation_store.transcript_boundary_after_item(other.id, stable) is None
     assert conversation_store.transcript_boundary_after_item(conv.id, "ef" * 16) is None
+    with conversation_store._conv_session("test_setup") as session:
+        row = session.get(
+            SqlConversationItem,
+            (
+                current_workspace_id(),
+                conv.id,
+                stable,
+                persisted.created_at,
+            ),
+        )
+        assert row is not None
+        values = {column.key: getattr(row, column.key) for column in row.__table__.columns}
+        values["created_at"] += 1
+        session.add(SqlConversationItem(**values))
+    if reject_ambiguous:
+        assert conversation_store.get_item(conv.id, stable, reject_ambiguous=True) is None
+    else:
+        with pytest.raises(MultipleResultsFound):
+            conversation_store.get_item(conv.id, stable)
 
 
 def test_append_without_stable_id_still_duplicates(

@@ -608,6 +608,8 @@ async def scope_session_create(connection: HTTPConnection, body: Any) -> None:
         if not explicit_project:
             # Execution children follow their parent's filing when it changes.
             if body.parent_session_id:
+                # Keep the resolved scope for launch defaults without filing the child.
+                connection.state.child_project_id = body.project_id
                 body.project_id = None
             body.model_fields_set.discard("project_id")
 

@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic.json_schema import SkipJsonSchema
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
@@ -97,6 +98,26 @@ class TicketCreate(BaseModel):
     stage_id: Id | None = None
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+    # Accept follow-up arguments before advertising them to mixed-version callers.
+    source_ticket_id: SkipJsonSchema[Id | None] = Field(
+        default=None,
+        description=(
+            "Optional same-project source ticket for a follow-up (Editor required). "
+            "It is linked as related; follow_up_for selects requester and owner. "
+            "No source labels or approvals are copied; the actual filer stays in the audit."
+        ),
+    )
+    follow_up_for: SkipJsonSchema[Literal["source_owner", "caller"] | None] = Field(
+        default=None,
+        description=(
+            "With source_ticket_id: source_owner attributes an autonomous follow-up to the "
+            "source owner; caller attributes a deliberately requested follow-up to the current "
+            "person. Defaults to source_owner for agent calls and caller for direct human calls. "
+            "Direct human calls must use caller. An agent acting on an explicit human "
+            "request must select caller (the person this session acts for). "
+            "Approval rules use the chosen requester; audit and permissions keep the caller."
+        ),
+    )
     external_ref: str | None = Field(
         default=None,
         min_length=1,
@@ -140,7 +161,8 @@ class TicketSignOff(BaseModel):
     """A human signs off on one requirement from the view they read."""
 
     model_config = ConfigDict(extra="forbid")
-    key: Literal["product-ok", "risk-ok"]
+    key: str = Field(pattern=r"^(product-ok|risk-ok|[0-9a-f]{32})$")
+    withdraw: StrictBool = False
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -251,18 +273,37 @@ async def run_write(
         except BaseException:
             # The write may have committed before the failure. An error response carries no
             # background tasks, so its triggers and push run now, bounded, before it goes out.
-            if changes:
-                if session_triggers.records_ticket_writes():
-                    await _record_triggers(list(changes))
-                if push is not None:
-                    await push.after_write(list(changes))
+            await handle_ticket_writes(None, push, changes)
             raise
-    if changes:
-        if session_triggers.records_ticket_writes():
-            background.add_task(_record_triggers, list(changes))
-        if push is not None:
-            background.add_task(push.after_write, list(changes))
+    await handle_ticket_writes(background, push, changes)
     return result
+
+
+async def handle_ticket_writes(
+    background: BackgroundTasks | None,
+    push: Any,
+    changes: list[TicketActivityChange],
+) -> None:
+    """Push *changes* and, without a ticket listener, record their triggers.
+
+    With *background*, both run after the response, in that request's background tasks;
+    without it they run now, bounded, for a caller whose request is still open. A
+    push-only change is pushed and records no trigger.
+    """
+    if not changes:
+        return
+    recordable = [change for change in changes if not change.push_only]
+    record = bool(recordable) and session_triggers.records_ticket_writes()
+    if background is None:
+        if record:
+            await _record_triggers(recordable)
+        if push is not None:
+            await push.after_write(list(changes))
+        return
+    if record:
+        background.add_task(_record_triggers, recordable)
+    if push is not None:
+        background.add_task(push.after_write, list(changes))
 
 
 def create_ticket_router(access: FactoryAccess) -> APIRouter:
@@ -319,18 +360,26 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
                     "removed_rows": 0,
                     "remaining": factory.tickets.count_project_tickets(project_id),
                 }
-            if caller.is_owner:
-                factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
-            started = time.monotonic()
-            progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
-            for _ in range(DELETE_BATCHES_PER_REQUEST):
-                batch = factory.tickets.delete_project_ticket_batch(project_id)
-                progress["deleted"] += batch["deleted"]
-                progress["removed_rows"] += batch["removed_rows"]
-                progress["remaining"] = batch["remaining"]
-                if batch["remaining"] == 0 or time.monotonic() - started >= DELETE_REQUEST_SECONDS:
-                    break
-            return progress
+            # Turning Factory off and each batch commit on their own and survive a later
+            # failure, so open panels on the project reread once however this ends.
+            try:
+                if caller.is_owner:
+                    factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
+                started = time.monotonic()
+                progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
+                for _ in range(DELETE_BATCHES_PER_REQUEST):
+                    batch = factory.tickets.delete_project_ticket_batch(project_id)
+                    progress["deleted"] += batch["deleted"]
+                    progress["removed_rows"] += batch["removed_rows"]
+                    progress["remaining"] = batch["remaining"]
+                    if (
+                        batch["remaining"] == 0
+                        or time.monotonic() - started >= DELETE_REQUEST_SECONDS
+                    ):
+                        break
+                return progress
+            finally:
+                factory.ticket_activity_hinted(caller.project.id)
 
         return await asyncio.to_thread(clear)
 
