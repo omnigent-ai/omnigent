@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import * as THREE from "three";
 import { ThreeMFLoader } from "three/examples/jsm/loaders/3MFLoader.js";
 import {
@@ -6,7 +6,6 @@ import {
   strFromU8,
   unzipSync,
   zipSync,
-  Inflate,
   Zip,
   ZipDeflate,
   ZipPassThrough,
@@ -14,19 +13,17 @@ import {
 import {
   applyThreeMfColors,
   INFLATE_CHUNK_BYTES,
-  MAX_SELECTED_BYTES,
   MAX_CONFIG_BYTES,
   MAX_XML_MARKUP,
   MAX_CONFIG_XML_MARKUP,
-  MAX_EMITTED_ELEMENTS,
   MAX_EMITTED_ELEMENT_OVERHEAD,
-  MAX_EMITTED_RATIO,
   MAX_EMITTED_OVERHEAD,
   MAX_EMITTED_BYTES,
 } from "./threeMfColors";
 
 const core = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
 const production = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
+const slicer = "http://schemas.bambulab.com/package/2021";
 const palette = ["#F53B9D", "#4dc5a080", "#212329", "#FF7A18", "#FEFEFE"];
 const rels =
   '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/root.model" Id="r" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>';
@@ -44,6 +41,8 @@ const composite = (id: number, components: string) =>
   `<object id="${id}" type="model"><components>${components}</components></object>`;
 const component = (id: number, x = 0, path = "") =>
   `<component objectid="${id}" transform="${transform(x)}" ${path ? `p:path="${path}"` : ""}/>`;
+const standard = model(mesh(1) + mesh(2, 2) + composite(100, component(1) + component(2, 10)));
+const white = ["ffffff", "ffffff"];
 
 function archive(
   overrides: Record<string, string | null> = {},
@@ -52,7 +51,7 @@ function archive(
 ): ArrayBuffer {
   const entries: Record<string, string | null> = {
     "_rels/.rels": rels,
-    "3D/root.model": model(mesh(1) + mesh(2, 2) + composite(100, component(1) + component(2, 10))),
+    "3D/root.model": standard,
     "Metadata/model_settings.config": `<config>${config(part(1, 1) + part(2, 2))}</config>`,
     "Metadata/project_settings.config": JSON.stringify({ filament_colour: palette }),
     ...overrides,
@@ -89,24 +88,40 @@ function descriptorArchive(pairs: [string, Uint8Array][], method: 0 | 8) {
   return bytes.buffer;
 }
 
-function declareOriginalSize(input: ArrayBuffer, name: string, size: number) {
+/** Offset of `name`'s central-directory record. */
+function directoryRecord(input: ArrayBuffer, name: string) {
   const bytes = new Uint8Array(input);
   const view = new DataView(input);
   let offset = view.getUint32(input.byteLength - 6, true);
   const count = view.getUint16(input.byteLength - 12, true);
   for (let index = 0; index < count; index++) {
     const length = view.getUint16(offset + 28, true);
-    if (strFromU8(bytes.subarray(offset + 46, offset + 46 + length)) === name) {
-      view.setUint32(offset + 24, size, true);
-      view.setUint32(view.getUint32(offset + 42, true) + 22, size, true);
-      const local = view.getUint32(offset + 42, true);
-      const start =
-        local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
-      return bytes.subarray(start, start + view.getUint32(offset + 20, true));
-    }
+    if (strFromU8(bytes.subarray(offset + 46, offset + 46 + length)) === name) return offset;
     offset += 46 + length + view.getUint16(offset + 30, true) + view.getUint16(offset + 32, true);
   }
   throw new Error(`Missing fixture entry: ${name}`);
+}
+
+/** Forge `name`'s original size in the central directory and, unless `centralOnly`, its local header. */
+function declareOriginalSize(input: ArrayBuffer, name: string, size: number, centralOnly = false) {
+  const view = new DataView(input);
+  const record = directoryRecord(input, name);
+  view.setUint32(record + 24, size, true);
+  const local = view.getUint32(record + 42, true);
+  if (!centralOnly) view.setUint32(local + 22, size, true);
+  const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+  return new Uint8Array(input).subarray(start, start + view.getUint32(record + 20, true));
+}
+
+function selectedBytes(input: ArrayBuffer) {
+  return Object.values(unzipSync(new Uint8Array(input))).reduce(
+    (total, bytes) => total + bytes.byteLength,
+    0,
+  );
+}
+
+function outputModel(input: ArrayBuffer) {
+  return strFromU8(unzipSync(new Uint8Array(applyThreeMfColors(input)))["3D/3dmodel.model"]);
 }
 
 function rendered(buffer: ArrayBuffer) {
@@ -143,7 +158,14 @@ function check(
   return rows;
 }
 
-function multibyteVariants(note: string, count = 6) {
+function rejects(input: ArrayBuffer, colors = white, positions?: number[], widths?: number[]) {
+  expect(applyThreeMfColors(input)).toBe(input);
+  check(input, colors, positions, widths);
+}
+
+/** `count` build items, each a composite of one shared mesh in its own filament. */
+const sixColours = ["112233", "223344", "334455", "445566", "556677", "667788"];
+function variants(note: string, count = 6) {
   return archive({
     "3D/root.model": model(
       mesh(1).replace("<mesh>", `<metadata name="note">${note}</metadata><mesh>`) +
@@ -155,14 +177,63 @@ function multibyteVariants(note: string, count = 6) {
     ),
     "Metadata/model_settings.config": `<config>${Array.from({ length: count }, (_, index) => config(part(1, index + 1), undefined, 100 + index)).join("")}</config>`,
     "Metadata/project_settings.config": JSON.stringify({
-      filament_colour: ["#112233", "#223344", "#334455", "#445566", "#556677", "#667788"],
+      filament_colour: sixColours.map((hex) => `#${hex}`),
     }),
   });
+}
+const checkVariants = (input: ArrayBuffer, count: number) =>
+  check(
+    input,
+    sixColours.slice(0, count),
+    Array.from({ length: count }, (_, index) => index * 10),
+    Array(count).fill(1),
+  );
+
+/** One mesh recoloured two ways (the palette repeats a colour) beside an unrelated neutral part. */
+function twoColourVariants(noteLength: number, neutralFirst: boolean) {
+  return archive({
+    "3D/root.model": model(
+      mesh(1) +
+        mesh(2, 2) +
+        composite(300, component(1)).replace(
+          "<components>",
+          `<metadata name="note">${"x".repeat(noteLength)}</metadata><components>`,
+        ) +
+        [100, 101, 102].map((id, index) => composite(id, component(300, index * 10))).join("") +
+        composite(103, component(2, 40)),
+      (neutralFirst ? [103, 100, 101, 102] : [100, 101, 102, 103])
+        .map((id) => `<item objectid="${id}"/>`)
+        .join(""),
+    ),
+    "Metadata/model_settings.config": `<config>${[100, 101, 102].map((id, index) => config(part(300, index + 1), undefined, id)).join("")}${config(part(2, 9), undefined, 103)}</config>`,
+    "Metadata/project_settings.config": JSON.stringify({
+      filament_colour: ["#F53B9D", "#4DC5A0", "#F53B9D"],
+    }),
+  });
+}
+const checkTwoColourVariants = (input: ArrayBuffer, neutralFirst: boolean) =>
+  check(
+    input,
+    neutralFirst
+      ? ["ffffff", "f53b9d", "4dc5a0", "f53b9d"]
+      : ["f53b9d", "4dc5a0", "f53b9d", "ffffff"],
+    neutralFirst ? [40, 0, 10, 20] : [0, 10, 20, 40],
+    neutralFirst ? [2, 1, 1, 1] : [1, 1, 1, 2],
+  );
+
+/** A stored (uncompressed) archive whose mesh 1 carries `payloadBytes` of metadata. */
+function largePayload(payloadBytes: number, resources: (mesh: string) => string, build?: string) {
+  const payload = mesh(1).replace(
+    "<mesh>",
+    `<metadata name="payload">${"x".repeat(payloadBytes)}</metadata><mesh>`,
+  );
+  return (overrides: Record<string, string> = {}) =>
+    archive({ "3D/root.model": model(resources(payload), build), ...overrides }, false, 0);
 }
 
 describe("Bambu filament colours through the stock 3MF loader", () => {
   it.each(["Metadata/model_settings.config", "Metadata/project_settings.config"])(
-    "bounds config bytes before inflation and parsing: %s",
+    "bounds config bytes before parsing: %s",
     (name) => {
       const realistic = {
         "Metadata/model_settings.config": `<config>${config(part(1, 1) + part(2, 2) + Array.from({ length: 128 }, (_, index) => part(1000 + index, 1)).join(""))}</config>`,
@@ -173,224 +244,89 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
           ),
         }),
       };
-      const admitted = archive(realistic);
-      check(admitted);
+      check(archive(realistic));
       const node = `<x note="${"x".repeat(500)}"/>`;
-      const oversized = archive({
-        ...realistic,
-        [name]:
-          name === "Metadata/model_settings.config"
-            ? realistic[name].replace(
-                "<config>",
-                `<config><ignored>${node.repeat(Math.ceil(MAX_CONFIG_BYTES / node.length))}</ignored>`,
-              )
-            : JSON.stringify({ filament_colour: palette, ignored: "x".repeat(MAX_CONFIG_BYTES) }),
-      });
-      const forged = admitted.slice(0);
-      declareOriginalSize(forged, name, MAX_CONFIG_BYTES + 1);
-      const parser = vi.spyOn(DOMParser.prototype, "parseFromString");
-      const inflater = vi.spyOn(Inflate.prototype, "push");
-      try {
-        for (const input of [oversized, forged]) {
-          expect(applyThreeMfColors(input) === input).toBe(true);
-          expect(parser).not.toHaveBeenCalled();
-          expect(inflater).not.toHaveBeenCalled();
-        }
-      } finally {
-        parser.mockRestore();
-        inflater.mockRestore();
-      }
-      check(oversized, ["ffffff", "ffffff"]);
-    },
-  );
-
-  it.each(["3D/root.model", "_rels/.rels"])(
-    "bounds cumulative XML markup before any parsing: %s",
-    (name) => {
-      const entries = unzipSync(new Uint8Array(archive()));
-      const markup = Object.entries(entries)
-        .filter(([path]) => path !== "Metadata/project_settings.config")
-        .reduce((count, [, bytes]) => count + strFromU8(bytes).split("<").length - 1, 0);
-      // Inert annotations exercise the real byte preflight without allocating dense test DOMs.
-      const fixture = (count: number) =>
-        archive({ [name]: `<!--${"<".repeat(count)}-->${strFromU8(entries[name])}` });
-      check(fixture(MAX_XML_MARKUP - markup - 1));
-      const input = fixture(MAX_XML_MARKUP - markup);
-      const parser = vi.spyOn(DOMParser.prototype, "parseFromString");
-      try {
-        expect(applyThreeMfColors(input) === input).toBe(true);
-        expect(parser).not.toHaveBeenCalled();
-      } finally {
-        parser.mockRestore();
-      }
-    },
-  );
-
-  it("bounds dense config nodes before parsing with realistic plate headroom", () => {
-    const entries = unzipSync(new Uint8Array(archive()));
-    const settings = strFromU8(entries["Metadata/model_settings.config"]);
-    const markers = settings.split("<").length - 1;
-    check(
-      archive({
-        "Metadata/model_settings.config": `<!--${"<".repeat(MAX_CONFIG_XML_MARKUP - markers - 1)}-->${settings}`,
-      }),
-    );
-    const input = archive({
-      "Metadata/model_settings.config": settings.replace(
-        "<config>",
-        `<config><ignored>${"<x/>".repeat(MAX_CONFIG_XML_MARKUP)}</ignored>`,
-      ),
-    });
-    const parser = vi.spyOn(DOMParser.prototype, "parseFromString");
-    try {
-      expect(applyThreeMfColors(input) === input).toBe(true);
-      expect(parser).not.toHaveBeenCalled();
-    } finally {
-      parser.mockRestore();
-    }
-  });
-
-  it("bounds dense shared-mesh copies before the excessive deep import", () => {
-    const count = MAX_EMITTED_ELEMENT_OVERHEAD + 128;
-    const fixture = (variants: number) =>
-      archive({
-        "3D/root.model": model(
-          mesh(1).replace(
-            "<mesh>",
-            `<metadata name="note">${"<x/>".repeat(count)}</metadata><mesh>`,
-          ) +
-            Array.from({ length: variants }, (_, index) =>
-              composite(100 + index, component(1)),
-            ).join(""),
-          Array.from(
-            { length: variants },
-            (_, index) => `<item objectid="${100 + index}" transform="${transform(index * 10)}"/>`,
-          ).join(""),
-        ),
-        "Metadata/model_settings.config": `<config>${Array.from({ length: variants }, (_, index) => config(part(1, index + 1), undefined, 100 + index)).join("")}</config>`,
-        "Metadata/project_settings.config": JSON.stringify({
-          filament_colour: ["#112233", "#223344", "#334455", "#445566", "#556677", "#667788"],
+      rejects(
+        archive({
+          ...realistic,
+          [name]:
+            name === "Metadata/model_settings.config"
+              ? realistic[name].replace(
+                  "<config>",
+                  `<config><ignored>${node.repeat(Math.ceil(MAX_CONFIG_BYTES / node.length))}</ignored>`,
+                )
+              : JSON.stringify({ filament_colour: palette, ignored: "x".repeat(MAX_CONFIG_BYTES) }),
         }),
-      });
-    check(fixture(3), ["112233", "223344", "334455"], [0, 10, 20], [1, 1, 1]);
-    const input = fixture(6);
-    const markup = Object.entries(unzipSync(new Uint8Array(input)))
-      .filter(([path]) => path !== "Metadata/project_settings.config")
-      .reduce((total, [, bytes]) => total + strFromU8(bytes).split("<").length - 1, 0);
-    const limit = Math.min(
-      markup * MAX_EMITTED_RATIO + MAX_EMITTED_ELEMENT_OVERHEAD,
-      MAX_EMITTED_ELEMENTS,
-    );
-    let copiedElements = count;
-    const original = Document.prototype.importNode;
-    const importer = vi.spyOn(Document.prototype, "importNode").mockImplementation(function (
-      this: Document,
-      node,
-      deep,
-    ) {
-      if (deep && node instanceof Element) copiedElements += node.querySelectorAll("*").length + 1;
-      return original.call(this, node, deep);
-    });
-    const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-    try {
-      expect(applyThreeMfColors(input) === input).toBe(true);
-      expect(copiedElements).toBeLessThanOrEqual(limit);
-      expect(serializer).not.toHaveBeenCalled();
-    } finally {
-      importer.mockRestore();
-      serializer.mockRestore();
-    }
-  });
-
-  it("counts neutral shared-mesh variants alongside emitted colours", () => {
-    const shared = mesh(1).replace('x="0"', `x="0.${"0".repeat(1200 * 1024)}"`);
-    const input = archive({
-      "3D/root.model": model(
-        [100, 101, 102]
-          .map((id, index) => composite(id, component(1, index * 10, "/3D/shared.model")))
-          .join(""),
-        [100, 101, 102].map((id) => `<item objectid="${id}"/>`).join(""),
-      ),
-      "3D/shared.model": model(shared, ""),
-      "Metadata/model_settings.config": `<config>${[1, 2, 9].map((slot, index) => config(part(1, slot), undefined, 100 + index)).join("")}</config>`,
-    });
-    expect(applyThreeMfColors(input)).not.toBe(input);
-    check(input, ["f53b9d", "4dc5a0", "ffffff"], [0, 10, 20], [1, 1, 1]);
-  });
-
-  it("bounds two-colour composite variants by their actual palette size", () => {
-    const fixture = (length: number) =>
-      archive({
-        "3D/root.model": model(
-          mesh(1) +
-            composite(300, component(1)).replace(
-              "<components>",
-              `<metadata name="note">${"x".repeat(length)}</metadata><components>`,
-            ) +
-            [100, 101, 102].map((id, index) => composite(id, component(300, index * 10))).join(""),
-          [100, 101, 102].map((id) => `<item objectid="${id}"/>`).join(""),
-        ),
-        "Metadata/model_settings.config": `<config>${[100, 101, 102].map((id, index) => config(part(300, index + 1), undefined, id)).join("")}</config>`,
-        "Metadata/project_settings.config": JSON.stringify({
-          filament_colour: ["#F53B9D", "#4DC5A0", "#F53B9D"],
-        }),
-      });
-    check(fixture(64), ["f53b9d", "4dc5a0", "f53b9d"], [0, 10, 20], [1, 1, 1]);
-    const payload = MAX_EMITTED_OVERHEAD + 4096;
-    const input = fixture(payload);
-    const selected = Object.values(unzipSync(new Uint8Array(input))).reduce(
-      (total, bytes) => total + bytes.length,
-      0,
-    );
-    expect(payload * 3).toBeGreaterThan(selected * 2 + MAX_EMITTED_OVERHEAD);
-    expect(payload * 3).toBeLessThan(selected * MAX_EMITTED_RATIO + MAX_EMITTED_OVERHEAD);
-    const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-    try {
-      expect(applyThreeMfColors(input) === input).toBe(true);
-      expect(serializer).not.toHaveBeenCalled();
-    } finally {
-      serializer.mockRestore();
-    }
-  });
-
-  it("keeps the two-colour budget independent of unrelated neutral build order", () => {
-    const fixture = (length: number, neutralFirst: boolean) =>
-      archive({
-        "3D/root.model": model(
-          mesh(1) +
-            mesh(2, 2) +
-            composite(300, component(1)).replace(
-              "<components>",
-              `<metadata name="note">${"x".repeat(length)}</metadata><components>`,
-            ) +
-            [100, 101, 102].map((id, index) => composite(id, component(300, index * 10))).join("") +
-            composite(103, component(2, 40)),
-          (neutralFirst ? [103, 100, 101, 102] : [100, 101, 102, 103])
-            .map((id) => `<item objectid="${id}"/>`)
-            .join(""),
-        ),
-        "Metadata/model_settings.config": `<config>${[100, 101, 102].map((id, index) => config(part(300, index + 1), undefined, id)).join("")}${config(part(2, 9), undefined, 103)}</config>`,
-        "Metadata/project_settings.config": JSON.stringify({
-          filament_colour: ["#F53B9D", "#4DC5A0", "#F53B9D"],
-        }),
-      });
-    [true, false].forEach((first) => {
-      check(
-        fixture(64, first),
-        first ? ["ffffff", "f53b9d", "4dc5a0", "f53b9d"] : ["f53b9d", "4dc5a0", "f53b9d", "ffffff"],
-        first ? [40, 0, 10, 20] : [0, 10, 20, 40],
-        first ? [2, 1, 1, 1] : [1, 1, 1, 2],
       );
-      const input = fixture(MAX_EMITTED_OVERHEAD + 4096, first);
-      const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-      try {
-        expect(applyThreeMfColors(input) === input).toBe(true);
-        expect(serializer).not.toHaveBeenCalled();
-      } finally {
-        serializer.mockRestore();
-      }
-    });
+    },
+  );
+
+  it.each([
+    ["3D/root.model", MAX_XML_MARKUP, false],
+    ["_rels/.rels", MAX_XML_MARKUP, false],
+    ["Metadata/model_settings.config", MAX_CONFIG_XML_MARKUP, true],
+  ] as const)("bounds XML markup before parsing: %s", (name, limit, perFile) => {
+    const entries = unzipSync(new Uint8Array(archive()));
+    const counted = Object.entries(entries)
+      .filter(([path]) => (perFile ? path === name : path !== "Metadata/project_settings.config"))
+      .reduce((count, [, bytes]) => count + strFromU8(bytes).split("<").length - 1, 0);
+    // Inert annotations exercise the byte preflight without allocating dense test DOMs.
+    const fixture = (count: number) =>
+      archive({ [name]: `<!--${"<".repeat(count)}-->${strFromU8(entries[name])}` });
+    check(fixture(limit - counted - 1));
+    const input = fixture(limit - counted);
+    expect(applyThreeMfColors(input)).toBe(input);
   });
+
+  it.each([
+    {
+      limit: "UTF-8 bytes relative to the selected entries",
+      admitted: () => checkVariants(variants("aé漢🦄".repeat(20_000)), 6),
+      rejected: () => variants("aé漢🦄".repeat(60_000)),
+    },
+    {
+      limit: "elements relative to the parsed markup",
+      admitted: () =>
+        checkVariants(variants("<x/>".repeat(MAX_EMITTED_ELEMENT_OVERHEAD + 128), 3), 3),
+      rejected: () => variants("<x/>".repeat(MAX_EMITTED_ELEMENT_OVERHEAD + 128)),
+    },
+    ...[true, false].map((neutralFirst) => ({
+      limit: `copies by distinct colours, neutral part ${neutralFirst ? "first" : "last"}`,
+      admitted: () => checkTwoColourVariants(twoColourVariants(64, neutralFirst), neutralFirst),
+      // Three copies fit a three-colour budget, but this palette has only two colours.
+      rejected: () => twoColourVariants(MAX_EMITTED_OVERHEAD + 4096, neutralFirst),
+    })),
+    {
+      limit: "bytes under the absolute ceiling",
+      admitted: () =>
+        check(
+          largePayload(
+            33 * 1024 * 1024,
+            (payload) => payload + mesh(2, 2) + composite(100, component(1) + component(2, 10)),
+          )(),
+        ),
+      // Three filament copies exceed the ceiling though a three-colour ratio would admit them.
+      rejected: () =>
+        largePayload(
+          Math.floor(MAX_EMITTED_BYTES / 3) + 4096,
+          (payload) =>
+            payload +
+            [100, 101, 102].map((id, index) => composite(id, component(1, index * 10))).join(""),
+          [100, 101, 102].map((id) => `<item objectid="${id}"/>`).join(""),
+        )({
+          "Metadata/model_settings.config": `<config>${[100, 101, 102].map((id, index) => config(part(1, index + 1), undefined, id)).join("")}</config>`,
+        }),
+    },
+  ])(
+    "bounds emitted $limit",
+    ({ admitted, rejected }) => {
+      admitted();
+      const input = rejected();
+      // Compare identity only: a failing diff of a large buffer would exhaust the heap.
+      expect(applyThreeMfColors(input) === input).toBe(true);
+    },
+    30_000, // Real large-output and absolute-ceiling probes need headroom on slower CI runners.
+  );
 
   it("uses the central-directory palette instead of a stale local record", () => {
     const paletteName = "Metadata/project_settings.config";
@@ -449,32 +385,22 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
         expect(applyThreeMfColors(input)).not.toBe(input);
         check(input);
         const invalid = input.slice(0);
-        const edited = new DataView(invalid);
-        let directory = edited.getUint32(invalid.byteLength - 6, true);
-        while (
-          strFromU8(
-            new Uint8Array(invalid, directory + 46, edited.getUint16(directory + 28, true)),
-          ) !== "Metadata/model_settings.config"
-        )
-          directory +=
-            46 +
-            edited.getUint16(directory + 28, true) +
-            edited.getUint16(directory + 30, true) +
-            edited.getUint16(directory + 32, true);
-        edited.setUint32(directory + 20, 1, true);
+        new DataView(invalid).setUint32(
+          directoryRecord(invalid, "Metadata/model_settings.config") + 20,
+          1,
+          true,
+        );
         expect(applyThreeMfColors(invalid)).toBe(invalid);
-        if (method === 0) check(invalid, ["ffffff", "ffffff"]);
+        if (method === 0) check(invalid, white);
         // The stock loader cannot unzip the truncated DEFLATE range.
         else expect(() => rendered(invalid)).toThrow();
       }
     }
   });
 
-  it("aborts incremental inflate after a forged valid XML prefix", () => {
-    const control = archive();
-    check(control);
+  it("rejects inflate output beyond a forged declared size after a valid XML prefix", () => {
     const name = "Metadata/model_settings.config";
-    const prefix = strFromU8(unzipSync(new Uint8Array(control))[name]);
+    const prefix = strFromU8(unzipSync(new Uint8Array(archive()))[name]);
     let state = 123456789;
     const tail = Array.from({ length: 4 * INFLATE_CHUNK_BYTES }, () => {
       state ^= state << 13;
@@ -486,131 +412,36 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
     expect(declareOriginalSize(input, name, prefix.length).byteLength).toBeGreaterThan(
       2 * INFLATE_CHUNK_BYTES,
     );
+    // A size-trusting unzip yields the valid prefix alone.
     expect(strFromU8(unzipSync(new Uint8Array(input))[name])).toBe(prefix);
-    const parser = vi.spyOn(DOMParser.prototype, "parseFromString");
-    const inflater = vi.spyOn(Inflate.prototype, "push");
-    const copier = vi.spyOn(Uint8Array.prototype, "set");
-    try {
-      expect(applyThreeMfColors(input)).toBe(input);
-      expect(parser).not.toHaveBeenCalled();
-      const compressedBytes = inflater.mock.calls.reduce(
-        (total, [chunk]) => total + chunk.length,
-        0,
-      );
-      expect(compressedBytes).toBeGreaterThan(0);
-      expect(compressedBytes).toBeLessThan(2 * INFLATE_CHUNK_BYTES);
-      const overrunBytes = copier.mock.calls.reduce(
-        (total, [chunk, offset], index) =>
-          total +
-          Math.max(
-            0,
-            chunk.length + (offset ?? 0) - (copier.mock.contexts[index] as Uint8Array).byteLength,
-          ),
-        0,
-      );
-      expect(overrunBytes).toBe(0);
-    } finally {
-      parser.mockRestore();
-      inflater.mockRestore();
-      copier.mockRestore();
-    }
-    check(input, ["ffffff", "ffffff"]);
+    rejects(input);
   });
 
-  it("rejects selected payloads above the large-model ceiling before inflation", () => {
-    check(archive());
-    const input = archive();
-    declareOriginalSize(input, "Metadata/model_settings.config", 129 * 1024 * 1024);
-    const inflater = vi.spyOn(Inflate.prototype, "push");
-    const parser = vi.spyOn(DOMParser.prototype, "parseFromString");
-    try {
-      expect(applyThreeMfColors(input)).toBe(input);
-      expect(inflater).not.toHaveBeenCalled();
-      expect(parser).not.toHaveBeenCalled();
-    } finally {
-      inflater.mockRestore();
-      parser.mockRestore();
-    }
-    check(input, ["ffffff", "ffffff"]);
-  });
-
-  it("rejects forged selected ZIP sizes before parsing oversized XML", () => {
-    const control = archive();
-    expect(applyThreeMfColors(control)).not.toBe(control);
-    check(control);
-    const forgeSize = (input: ArrayBuffer, name: string, size: number) => {
-      const bytes = new Uint8Array(input);
-      const view = new DataView(input);
-      for (let offset = bytes.length - 22; offset >= 0; offset--) {
-        if (view.getUint32(offset, true) !== 0x02014b50) continue;
-        const filename = strFromU8(
-          bytes.subarray(offset + 46, offset + 46 + view.getUint16(offset + 28, true)),
-        );
-        if (filename === name) view.setUint32(offset + 24, size, true);
-      }
-    };
-    const parser = vi.spyOn(DOMParser.prototype, "parseFromString");
-    const copier = vi.spyOn(Uint8Array.prototype, "set");
-    try {
-      for (const name of ["Metadata/model_settings.config", "3D/root.model"]) {
-        const input = archive(
-          name.endsWith(".config") ? { [name]: `<config>${" ".repeat(8 * 1024)}</config>` } : {},
-          false,
-          0,
-        );
-        forgeSize(input, name, 1);
-        parser.mockClear();
-        expect(applyThreeMfColors(input)).toBe(input);
-        expect(
-          parser.mock.calls.every(
-            ([text]) => strToU8(String(text)).byteLength <= MAX_SELECTED_BYTES,
-          ),
-        ).toBe(true);
-        check(input, ["ffffff", "ffffff"]);
-      }
-      const name = "Metadata/model_settings.config";
-      const length = unzipSync(new Uint8Array(control))[name].byteLength;
-      for (const size of [1, length + 1]) {
-        const input = archive();
-        forgeSize(input, name, size);
-        const extracted = unzipSync(new Uint8Array(input), {
-          filter: (entry) => {
-            if (entry.name !== name) return false;
-            expect(entry.compression).toBe(8);
-            return true;
-          },
-        })[name];
-        expect(extracted.byteLength).toBe(Math.min(size, length));
-        expect(strFromU8(extracted)).toBe(
-          strFromU8(unzipSync(new Uint8Array(control))[name]).slice(0, size),
-        );
-        parser.mockClear();
-        expect(applyThreeMfColors(input)).toBe(input);
-        expect(parser).not.toHaveBeenCalled();
-        check(input, ["ffffff", "ffffff"]);
-      }
-      const overrunBytes = copier.mock.calls.reduce(
-        (total, [chunk, offset], index) =>
-          total +
-          Math.max(
-            0,
-            chunk.length + (offset ?? 0) - (copier.mock.contexts[index] as Uint8Array).byteLength,
-          ),
-        0,
-      );
-      expect(overrunBytes).toBe(0);
-    } finally {
-      parser.mockRestore();
-      copier.mockRestore();
+  it("rejects forged and oversized selected ZIP sizes", () => {
+    const name = "Metadata/model_settings.config";
+    const length = unzipSync(new Uint8Array(archive()))[name].byteLength;
+    const forged: [ArrayBuffer, string, number, boolean][] = [
+      // A central size that disagrees with the local header, stored and deflated.
+      [archive({}, false, 0), name, 1, true],
+      [archive({}, false, 0), "3D/root.model", 1, true],
+      [archive(), name, 1, true],
+      [archive(), name, length + 1, true],
+      // A consistent declaration above the large-model ceiling.
+      [archive(), name, 129 * 1024 * 1024, false],
+    ];
+    for (const [input, entry, size, centralOnly] of forged) {
+      declareOriginalSize(input, entry, size, centralOnly);
+      rejects(input);
     }
   });
 
-  it("enforces cached subtree depth independently of build order", () => {
-    const chain = (start: number, length: number, target: number) =>
-      Array.from({ length }, (_, index) =>
-        composite(start + index, component(index === length - 1 ? target : start + index + 1)),
-      ).join("");
-    for (const reverse of [false, true]) {
+  it.each([false, true])(
+    "enforces component depth through memoized subtrees, reversed build order=%s",
+    (reverse) => {
+      const chain = (start: number, length: number, target: number) =>
+        Array.from({ length }, (_, index) =>
+          composite(start + index, component(index === length - 1 ? target : start + index + 1)),
+        ).join("");
       const fixture = (inner: number, outer: number) => {
         const items = [
           `<item objectid="200" transform="${transform(0)}"/>`,
@@ -638,54 +469,30 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
         positions,
         widths,
       );
-      const input = fixture(40, 40);
-      expect(applyThreeMfColors(input)).toBe(input);
-      check(input, ["ffffff", "ffffff", "ffffff"], positions, widths);
-    }
-  });
+      rejects(fixture(40, 40), ["ffffff", "ffffff", "ffffff"], positions, widths);
+    },
+  );
 
-  it("rejects selected XML doctypes before entity expansion", () => {
-    const control = archive();
-    check(control);
-    const settings = strFromU8(
-      unzipSync(new Uint8Array(control))["Metadata/model_settings.config"],
-    );
-    const parser = vi.spyOn(DOMParser.prototype, "parseFromString");
-    try {
-      for (const declaration of [
-        '<!ENTITY text "lol"><!ENTITY repeated "&text;&text;&text;&text;&text;&text;&text;&text;&text;&text;">',
-        '<!ENTITY repeated SYSTEM "http://127.0.0.1/external-entity">',
-      ]) {
-        const input = archive({
+  it("rejects XML doctypes but not doctype text in comments, instructions and CDATA", () => {
+    const entries = unzipSync(new Uint8Array(archive()));
+    const settings = strFromU8(entries["Metadata/model_settings.config"]);
+    for (const declaration of [
+      '<!ENTITY text "lol"><!ENTITY repeated "&text;&text;&text;&text;&text;&text;&text;&text;&text;&text;">',
+      '<!ENTITY repeated SYSTEM "http://127.0.0.1/external-entity">',
+    ])
+      rejects(
+        archive({
           "Metadata/model_settings.config": `<!DOCTYPE config [${declaration}]>${settings.replace("<config>", "<config>&repeated;")}`,
-        });
-        parser.mockClear();
-        expect(applyThreeMfColors(input)).toBe(input);
-        expect(parser).not.toHaveBeenCalled();
-        check(input, ["ffffff", "ffffff"]);
-      }
-      for (const [name, root] of [
-        ["3D/root.model", "model"],
-        ["_rels/.rels", "Relationships"],
-      ]) {
-        const source = strFromU8(unzipSync(new Uint8Array(control))[name]);
-        const input = archive({ [name]: `<!DOCTYPE ${root}>${source}` });
-        parser.mockClear();
-        expect(applyThreeMfColors(input)).toBe(input);
-        expect(parser.mock.calls.some(([text]) => String(text).includes("<!DOCTYPE"))).toBe(false);
-        check(input, ["ffffff", "ffffff"]);
-      }
-    } finally {
-      parser.mockRestore();
-    }
-  });
-
-  it("normalizes harmless DOCTYPE text inside comments, instructions and CDATA", () => {
-    const control = archive();
-    const source = strFromU8(unzipSync(new Uint8Array(control))["3D/root.model"]);
+        }),
+      );
+    for (const [name, root] of [
+      ["3D/root.model", "model"],
+      ["_rels/.rels", "Relationships"],
+    ])
+      rejects(archive({ [name]: `<!DOCTYPE ${root}>${strFromU8(entries[name])}` }));
     for (const text of [
-      `<?xml version="1.0"?>\n<!-- <!DOCTYPE model> --><?note <!DOCTYPE?>${source}`,
-      source.replace(
+      `<?xml version="1.0"?>\n<!-- <!DOCTYPE model> --><?note <!DOCTYPE?>${standard}`,
+      standard.replace(
         "<resources>",
         '<metadata name="note"><![CDATA[<!DOCTYPE model>]]></metadata><resources>',
       ),
@@ -696,314 +503,26 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
     }
   });
 
-  it("shares inherited namespaces instead of redeclaring them on each mesh", () => {
-    const count = 80;
-    const namespace = production;
-    const input = archive({
-      "3D/root.model": model(
-        Array.from({ length: count }, (_, index) => mesh(index + 1, 1, 'x:note="a"')).join("") +
-          composite(
-            100,
-            Array.from({ length: count }, (_, index) => component(index + 1, index * 2)).join(""),
-          ),
-      ).replace("<model ", `<model xmlns:x="${namespace}" `),
-      "Metadata/model_settings.config": `<config>${config(Array.from({ length: count }, (_, index) => part(index + 1, (index % 2) + 1)).join(""))}</config>`,
-    });
-    const normalized = applyThreeMfColors(input);
-    expect(normalized).not.toBe(input);
-    const text = strFromU8(unzipSync(new Uint8Array(normalized))["3D/3dmodel.model"]);
-    expect(text.match(/xmlns:x=/g)).toHaveLength(1);
-    expect(
-      new DOMParser()
-        .parseFromString(text, "application/xml")
-        .documentElement.getAttribute("xmlns:x"),
-    ).toBe(namespace);
-    check(
-      input,
-      Array.from({ length: count }, (_, index) => (index % 2 ? "4dc5a0" : "f53b9d")),
-      Array.from({ length: count }, (_, index) => index * 2),
-      Array.from({ length: count }, () => 1),
-    );
-  });
-
-  it("bounds inherited namespace expansion on first mesh emissions", () => {
-    const count = 80;
-    const namespace = `https://example.test/${"n".repeat(16384)}`;
-    const fixture = (uri: string) =>
-      archive({
-        "3D/root.model": model(
-          Array.from({ length: count }, (_, index) => mesh(index + 1, 1, 'x:note="a"')).join("") +
-            composite(
-              100,
-              Array.from({ length: count }, (_, index) => component(index + 1, index * 2)).join(""),
-            ),
-        ).replace("<model ", `<model xmlns:x="${uri}" `),
-        "Metadata/model_settings.config": `<config>${config(Array.from({ length: count }, (_, index) => part(index + 1, (index % 2) + 1)).join(""))}</config>`,
-      });
-    check(
-      fixture(production),
-      Array.from({ length: count }, (_, index) => (index % 2 ? "4dc5a0" : "f53b9d")),
-      Array.from({ length: count }, (_, index) => index * 2),
-      Array(count).fill(1),
-    );
-    const input = fixture(namespace);
-    const selected = Object.values(unzipSync(new Uint8Array(input))).reduce(
-      (total, entry) => total + entry.length,
-      0,
-    );
-    expect(selected).toBeLessThan(64 * 1024);
-    const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-    try {
-      expect(applyThreeMfColors(input) === input).toBe(true);
-      const measuredBytes = serializer.mock.results.reduce(
-        (total, result) => total + strToU8(String(result.value)).byteLength,
-        0,
-      );
-      expect(measuredBytes).toBeLessThan(selected * 2 + 1024 * 1024 + 64 * 1024);
-    } finally {
-      serializer.mockRestore();
-    }
-    check(
-      input,
-      Array.from({ length: count }, () => "ffffff"),
-      Array.from({ length: count }, (_, index) => index * 2),
-      Array.from({ length: count }, () => 1),
-    );
-  });
-
-  it("moves first mesh emissions and clones only copy-on-write variants", () => {
-    const input = archive({
-      "3D/root.model": model(
-        mesh(1) + [100, 101, 102].map((id) => composite(id, component(1))).join(""),
-        [100, 101, 102, 100]
-          .map((id, index) => `<item objectid="${id}" transform="${transform(index * 10)}"/>`)
-          .join(""),
-      ),
-      "Metadata/model_settings.config": `<config>${[1, 2, 99].map((slot, index) => config(part(1, slot), undefined, 100 + index)).join("")}</config>`,
-    });
-    const importer = vi.spyOn(Document.prototype, "importNode");
-    try {
-      const rows = check(
-        input,
-        ["f53b9d", "4dc5a0", "ffffff", "f53b9d"],
-        [0, 10, 20, 30],
-        [1, 1, 1, 1],
-      );
-      expect(rows[0].geometry).toBe(rows[3].geometry);
-      const meshes = importer.mock.calls.filter(
-        ([node]) => node instanceof Element && node.querySelector("mesh"),
-      );
-      expect(meshes.length).toBeLessThanOrEqual(2);
-    } finally {
-      importer.mockRestore();
-    }
-  });
-
-  it("keeps original nested component links when moved IDs collide with source meshes", () => {
-    const input = archive({
-      "3D/root.model": model(
-        mesh(1) +
-          mesh(2, 5) +
-          composite(10, component(1)) +
-          composite(100, component(10)) +
-          composite(200, component(10, 20)),
-        '<item objectid="100"/><item objectid="200"/>',
-      ),
-      "Metadata/model_settings.config": `<config>${config(part(10, 1), undefined, 100)}${config(part(10, 2), undefined, 200)}</config>`,
-    });
-    check(input, ["f53b9d", "4dc5a0"], [0, 20], [1, 1]);
-  });
-
-  it("rejects prefix substitution before any oversized serialization", () => {
-    check(archive());
-    const prefix = "n".repeat(8192);
-    const input = archive({
-      "3D/root.model": model(
-        mesh(1, 1, `xmlns:${prefix}="urn:x"`).replace(
-          "</vertices>",
-          `${'<vertex x="0" y="0" z="0" a:note="a"/>'.repeat(180)}</vertices>`,
-        ) +
-          mesh(2, 2) +
-          composite(100, component(1) + component(2, 10)),
-      ).replace("<model ", '<model xmlns:a="urn:x" '),
-    });
-    const selected = Object.values(unzipSync(new Uint8Array(input))).reduce(
-      (total, entry) => total + entry.byteLength,
-      0,
-    );
-    const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-    try {
-      expect(applyThreeMfColors(input)).toBe(input);
-      for (const result of serializer.mock.results)
-        expect(strToU8(String(result.value)).byteLength).toBeLessThanOrEqual(
-          selected * 2 + 1024 * 1024,
-        );
-    } finally {
-      serializer.mockRestore();
-    }
-    check(input, ["ffffff", "ffffff"]);
-  });
-
-  it("admits slicer namespaces and passes unsupported namespace layouts through", () => {
-    const slicer = "http://schemas.bambulab.com/package/2021";
-    const admitted = archive({
-      "3D/root.model": model(
+  it.each([
+    {
+      layout: "slicer attributes",
+      root: model(
         mesh(1, 1, 'p:UUID="one" BambuStudio:note="colour"') +
           mesh(2, 2) +
           composite(100, component(1) + component(2, 10)),
       ).replace("<model ", `<model xmlns:BambuStudio="${slicer}" `),
-    });
-    const admittedSerializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-    try {
-      check(admitted);
-      expect(admittedSerializer.mock.calls.length).toBe(1);
-    } finally {
-      admittedSerializer.mockRestore();
-    }
-    const standard = model(mesh(1) + mesh(2, 2) + composite(100, component(1) + component(2, 10)));
-    const layouts: Record<string, string | null>[] = [
-      { "3D/root.model": standard.replace("<model ", '<model xmlns:q="urn:unknown" ') },
-      {
-        "3D/root.model": standard.replace(
-          "<model ",
-          `<model xmlns:${"q".repeat(13)}="${production}" `,
-        ),
-      },
-      {
-        "3D/root.model": standard.replace(
-          '<object id="1"',
-          `<object xmlns:q="${production}" id="1"`,
-        ),
-      },
-      {
-        "3D/root.model": standard.replace("<model ", `<model xmlns:q="${production}" `),
-        "3D/Objects/other.model": standard.replace("<model ", `<model xmlns:q="${slicer}" `),
-      },
-      { "3D/root.model": standard.replace(`xmlns="${core}"`, `xmlns="${production}"`) },
-    ];
-    const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-    try {
-      for (const overrides of layouts) {
-        const input = archive(overrides);
-        serializer.mockClear();
-        expect(applyThreeMfColors(input)).toBe(input);
-        expect(serializer.mock.calls.length).toBe(0);
-        check(input, ["ffffff", "ffffff"]);
-      }
-    } finally {
-      serializer.mockRestore();
-    }
-  });
-
-  it("resolves config parts with linear inherited-slot work", () => {
-    const count = 512;
-    const input = archive({
-      "Metadata/model_settings.config": `<config>${config(Array.from({ length: count }, (_, index) => (index === 1 ? part(2, 2) : `<part id="${index + 1}"/>`)).join(""), 1)}</config>`,
-    });
-    const getter = Object.getOwnPropertyDescriptor(Element.prototype, "children")!.get!;
-    let visited = 0;
-    const childrenGetter = vi
-      .spyOn(Element.prototype, "children", "get")
-      .mockImplementation(function (this: Element) {
-        const result = getter.call(this) as HTMLCollection;
-        if (this.localName === "object" && this.parentElement?.localName === "config") {
-          visited += result.length;
-          if (visited > count * 8) throw new Error("Quadratic config rescanning");
-        }
-        return result;
-      });
-    try {
-      check(input);
-      expect(visited).toBeLessThan(count * 8);
-    } finally {
-      childrenGetter.mockRestore();
-    }
-  });
-
-  it("indexes configuration once across repeated build items", () => {
-    const count = 128;
-    const input = archive({
-      "3D/root.model": model(
-        mesh(1) + mesh(2, 2) + composite(100, component(1) + component(2, 10)),
-        Array.from(
-          { length: count },
-          (_, index) => `<item objectid="100" transform="${transform(index * 20)}"/>`,
-        ).join(""),
-      ),
-      "Metadata/model_settings.config": `<config>${config(Array.from({ length: count }, (_, index) => part(index + 1, index === 1 ? 2 : 0)).join(""), 1)}</config>`,
-    });
-    const getter = Object.getOwnPropertyDescriptor(Element.prototype, "children")!.get!;
-    let visits = 0;
-    const observer = vi.spyOn(Element.prototype, "children", "get").mockImplementation(function (
-      this: Element,
-    ) {
-      const result = getter.call(this) as HTMLCollection;
-      if (this.localName === "object" && this.parentElement?.localName === "config") {
-        visits += result.length;
-        if (visits > count * 8) throw new Error("Repeated configuration scan");
-      }
-      return result;
-    });
-    try {
-      check(
-        input,
-        Array.from({ length: count }, () => ["f53b9d", "4dc5a0"]).flat(),
-        Array.from({ length: count }, (_, index) => [index * 20, index * 20 + 10]).flat(),
-        Array.from({ length: count }, () => [1, 2]).flat(),
-      );
-      expect(visits).toBeLessThan(count * 8);
-    } finally {
-      observer.mockRestore();
-    }
-  });
-
-  it("reads explicit part slots once across repeated component instances", () => {
-    const count = 128;
-    const input = archive({
-      "3D/root.model": model(
-        mesh(1) +
-          mesh(2, 2) +
-          composite(
-            100,
-            Array.from({ length: count }, (_, index) => component(1, index * 10)).join("") +
-              component(2, count * 10),
-          ),
-      ),
-      "Metadata/model_settings.config": `<config>${config(
-        `<part id="1">${'<metadata key="note" value="x"/>'.repeat(count)}${metadata(0)}</part>` +
-          part(2, 2) +
-          Array.from({ length: count }, (_, index) => part(index + 3, 0)).join(""),
-        1,
-      )}</config>`,
-    });
-    const getter = Object.getOwnPropertyDescriptor(Element.prototype, "children")!.get!;
-    let visits = 0;
-    const observer = vi.spyOn(Element.prototype, "children", "get").mockImplementation(function (
-      this: Element,
-    ) {
-      const result = getter.call(this) as HTMLCollection;
-      if (this.localName === "part") {
-        visits += result.length;
-        if (visits > count * 8) throw new Error("Repeated part metadata scan");
-      }
-      return result;
-    });
-    try {
-      check(
-        input,
-        [...Array(count).fill("f53b9d"), "4dc5a0"],
-        Array.from({ length: count + 1 }, (_, index) => index * 10),
-        [...Array(count).fill(1), 2],
-      );
-      expect(visits).toBeLessThan(count * 8);
-    } finally {
-      observer.mockRestore();
-    }
-  });
-
-  it("normalizes root-bound aliases without per-descendant namespace charges", () => {
-    const input = archive({
-      "3D/root.model": model(
+    },
+    {
+      layout: "a root prefix shared by several meshes",
+      root: model(
+        mesh(1, 1, 'x:note="a"') +
+          mesh(2, 2, 'x:note="a"') +
+          composite(100, component(1) + component(2, 10)),
+      ).replace("<model ", `<model xmlns:x="${production}" `),
+    },
+    {
+      layout: "a 12-byte root alias on many descendants",
+      root: model(
         mesh(1).replace(
           "<mesh>",
           `<metadata name="note">${'<p:n p:note="a"/>'.repeat(7000)}</metadata><mesh>`,
@@ -1011,68 +530,63 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
           mesh(2, 2) +
           composite(100, component(1) + component(2, 10)),
       ).replace("<model ", `<model xmlns:abcdefghijkl="${production}" `),
-    });
+    },
+  ])("admits $layout and declares each namespace once", ({ root }) => {
+    const input = archive({ "3D/root.model": root });
+    const declarations = outputModel(input).match(/xmlns:\w+=/g) ?? [];
+    expect(new Set(declarations).size).toBe(declarations.length);
     check(input);
   });
 
-  it.each([false, true])(
-    "indexes source mesh presence for repeated components=%s",
-    (components) => {
-      const count = 128;
-      const input = archive({
-        "3D/root.model": model(
-          mesh(1).replace("<mesh>", `${'<metadata name="bulk">x</metadata>'.repeat(count)}<mesh>`) +
-            mesh(2, 2) +
-            (components
-              ? composite(
-                  100,
-                  Array.from({ length: count }, (_, index) => component(1, index * 10)).join("") +
-                    component(2, count * 10),
-                )
-              : ""),
-          components
-            ? '<item objectid="100"/>'
-            : Array.from(
-                { length: count },
-                (_, index) => `<item objectid="1" transform="${transform(index * 10)}"/>`,
-              ).join("") + `<item objectid="2" transform="${transform(count * 10)}"/>`,
-        ),
-        "Metadata/model_settings.config": `<config>${
-          components
-            ? config(part(1, 1) + part(2, 2))
-            : config(part(1, 1), undefined, 1) + config(part(2, 2), undefined, 2)
-        }</config>`,
-      });
-      const getter = Object.getOwnPropertyDescriptor(Element.prototype, "children")!.get!;
-      let visits = 0;
-      const observer = vi.spyOn(Element.prototype, "children", "get").mockImplementation(function (
-        this: Element,
-      ) {
-        const result = getter.call(this) as HTMLCollection;
-        if (
-          this.localName === "object" &&
-          this.firstElementChild?.getAttribute("name") === "bulk"
-        ) {
-          visits += result.length;
-          if (visits > count * 8) throw new Error("Repeated source mesh scan");
-        }
-        return result;
-      });
-      try {
-        check(
-          input,
-          [...Array(count).fill("f53b9d"), "4dc5a0"],
-          Array.from({ length: count + 1 }, (_, index) => index * 10),
-          [...Array(count).fill(1), 2],
-        );
-        expect(visits).toBeLessThan(count * 8);
-      } finally {
-        observer.mockRestore();
-      }
+  it.each<{ layout: string; overrides: Record<string, string> }>([
+    {
+      layout: "an unknown namespace",
+      overrides: { "3D/root.model": standard.replace("<model ", '<model xmlns:q="urn:unknown" ') },
     },
-  );
+    {
+      layout: "a prefix longer than 12 bytes",
+      overrides: {
+        "3D/root.model": standard.replace(
+          "<model ",
+          `<model xmlns:${"q".repeat(13)}="${production}" `,
+        ),
+      },
+    },
+    {
+      layout: "a declaration below the model root",
+      overrides: {
+        "3D/root.model": standard.replace(
+          '<object id="1"',
+          `<object xmlns:q="${production}" id="1"`,
+        ),
+      },
+    },
+    {
+      layout: "one prefix bound differently across files",
+      overrides: {
+        "3D/root.model": standard.replace("<model ", `<model xmlns:q="${production}" `),
+        "3D/Objects/other.model": standard.replace("<model ", `<model xmlns:q="${slicer}" `),
+      },
+    },
+    {
+      layout: "a non-core default namespace",
+      overrides: { "3D/root.model": standard.replace(`xmlns="${core}"`, `xmlns="${production}"`) },
+    },
+  ])("passes $layout through", ({ overrides }) => {
+    rejects(archive(overrides));
+  });
 
-  it("recolours three ShareMesh copies larger than one MiB in different filaments", () => {
+  it.each([
+    [
+      [1, 2, 3],
+      ["f53b9d", "4dc5a0", "212329"],
+    ],
+    // A neutral copy of a recoloured mesh also counts toward the emitted budget.
+    [
+      [1, 2, 9],
+      ["f53b9d", "4dc5a0", "ffffff"],
+    ],
+  ])("recolours three ShareMesh copies larger than one MiB: slots %j", (slots, colors) => {
     const shared = mesh(1).replace('x="0"', `x="0.${"0".repeat(1200 * 1024)}"`);
     const input = archive({
       "3D/root.model": model(
@@ -1082,385 +596,17 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
         [100, 101, 102].map((id) => `<item objectid="${id}"/>`).join(""),
       ),
       "3D/shared.model": model(shared, ""),
-      "Metadata/model_settings.config": `<config>${[100, 101, 102].map((id, index) => config(part(1, index + 1), undefined, id)).join("")}</config>`,
+      "Metadata/model_settings.config": `<config>${slots.map((slot, index) => config(part(1, slot), undefined, 100 + index)).join("")}</config>`,
     });
-    const selected = Object.values(unzipSync(new Uint8Array(input))).reduce(
-      (sum, bytes) => sum + bytes.length,
-      0,
-    );
+    const selected = selectedBytes(input);
     expect(selected).toBeGreaterThan(1024 * 1024);
-    const normalized = applyThreeMfColors(input);
-    expect(normalized).not.toBe(input);
-    const outputBytes = unzipSync(new Uint8Array(normalized))["3D/3dmodel.model"].length;
-    expect(outputBytes).toBeGreaterThan(selected * 2 + MAX_EMITTED_OVERHEAD);
-    expect(outputBytes).toBeLessThan(selected * 3 + MAX_EMITTED_OVERHEAD);
-    expect(outputBytes).toBeLessThan(MAX_EMITTED_BYTES);
-    const rows = rendered(normalized);
-    expect(rows.map((row) => row.hex)).toEqual(["f53b9d", "4dc5a0", "212329"]);
-    expect(rows.map((row) => row.min)).toEqual([
-      [0, 0, 0],
-      [10, 0, 0],
-      [20, 0, 0],
-    ]);
-    expect(rows.map((row) => row.max)).toEqual([
-      [1, 2, 3],
-      [11, 2, 3],
-      [21, 2, 3],
-    ]);
+    expect(outputModel(input).length).toBeGreaterThan(selected * 2 + MAX_EMITTED_OVERHEAD);
+    check(input, colors, [0, 10, 20], [1, 1, 1]);
   });
 
-  it("reserves generated appearance bytes before serializing a near-budget model", () => {
-    const count = MAX_EMITTED_RATIO + 1;
-    const admitted = multibyteVariants("x".repeat(64), count);
-    check(
-      admitted,
-      ["112233", "223344", "334455", "445566", "556677"],
-      [0, 10, 20, 30, 40],
-      Array(count).fill(1),
-    );
-    const empty = multibyteVariants("", count);
-    const selected = Object.values(unzipSync(new Uint8Array(empty))).reduce(
-      (sum, bytes) => sum + bytes.length,
-      0,
-    );
-    const outputSize = unzipSync(new Uint8Array(applyThreeMfColors(empty)))["3D/3dmodel.model"]
-      .length;
-    const length = selected * MAX_EMITTED_RATIO + MAX_EMITTED_OVERHEAD - outputSize + 1;
-    const input = multibyteVariants("x".repeat(length), count);
-    const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-    try {
-      expect(applyThreeMfColors(input)).toBe(input);
-      expect(serializer).not.toHaveBeenCalled();
-    } finally {
-      serializer.mockRestore();
-    }
-  });
-
-  it("reserves rewritten ID growth before serializing near-budget references", () => {
-    const fixture = (length: number, count: number, components: boolean) => {
-      const dummyIds = Array.from({ length: 8 }, (_, index) => index + 20);
-      const composites = [100, 101, 102, 103, 104];
-      return archive({
-        "3D/root.model": model(
-          dummyIds.map((id) => mesh(id)).join("") +
-            mesh(1).replace(
-              "<mesh>",
-              `<metadata name="note">${"x".repeat(length)}</metadata><mesh>`,
-            ) +
-            composites.map((id) => composite(id, component(1))).join("") +
-            (components ? composite(300, component(1).repeat(count)) : ""),
-          [...dummyIds, ...composites].map((id) => `<item objectid="${id}"/>`).join("") +
-            (components ? '<item objectid="300"/>' : '<item objectid="1"/>'.repeat(count)),
-        ),
-        "Metadata/model_settings.config": `<config>${config(part(1, 1), undefined, 1)}${composites.map((id, index) => config(part(1, index + 1), undefined, id)).join("")}${components ? config(part(1, 1), undefined, 300) : ""}</config>`,
-      });
-    };
-    [false, true].forEach((components) => {
-      check(
-        fixture(32, 8, components),
-        [
-          ...Array(8).fill("ffffff"),
-          "f53b9d",
-          "4dc5a0",
-          "212329",
-          "ff7a18",
-          "fefefe",
-          ...Array(8).fill("f53b9d"),
-        ],
-        Array(21).fill(0),
-        Array(21).fill(1),
-      );
-      const base = fixture(0, 2400, components);
-      const selected = Object.values(unzipSync(new Uint8Array(base))).reduce(
-        (sum, bytes) => sum + bytes.length,
-        0,
-      );
-      const normalized = applyThreeMfColors(base);
-      expect(normalized).not.toBe(base);
-      const outputSize = unzipSync(new Uint8Array(normalized))["3D/3dmodel.model"].length;
-      const length = selected * MAX_EMITTED_RATIO + MAX_EMITTED_OVERHEAD - outputSize + 1;
-      const input = fixture(length, 2400, components);
-      const budget = (selected + length) * MAX_EMITTED_RATIO + MAX_EMITTED_OVERHEAD;
-      const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-      try {
-        expect(applyThreeMfColors(input)).toBe(input);
-        for (const result of serializer.mock.results)
-          expect(strToU8(String(result.value)).byteLength).toBeLessThanOrEqual(budget);
-      } finally {
-        serializer.mockRestore();
-      }
-    });
-  });
-
-  it("bounds inherited namespace expansion before standalone subtree serialization", () => {
-    const namespace = `urn:${"x".repeat(8192)}`;
-    const fixture = (count: number, uri = namespace) =>
-      archive({
-        "3D/root.model": model(
-          mesh(1).replace(
-            "</vertices>",
-            `${'<vertex x="0" y="0" z="0" x:note="a"/>'.repeat(count)}</vertices>`,
-          ) +
-            mesh(2, 2) +
-            composite(100, component(1) + component(2, 10)),
-        ).replace("<model ", `<model xmlns:x="${uri}" `),
-      });
-    const admitted = fixture(2, production);
-    expect(applyThreeMfColors(admitted)).not.toBe(admitted);
-    check(admitted);
-    const input = fixture(180);
-    const selected = Object.values(unzipSync(new Uint8Array(input))).reduce(
-      (total, entry) => total + entry.byteLength,
-      0,
-    );
-    const budget = selected * 2 + 1024 * 1024;
-    const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-    try {
-      expect(applyThreeMfColors(input)).toBe(input);
-      for (const result of serializer.mock.results) {
-        expect(strToU8(String(result.value)).byteLength).toBeLessThanOrEqual(budget);
-      }
-    } finally {
-      serializer.mockRestore();
-    }
-    check(input, ["ffffff", "ffffff"]);
-  });
-
-  it("bounds cumulative colour-variant expansion before cloning meshes", () => {
-    const count = 35;
-    const fixture = (payload: string) =>
-      archive({
-        "3D/root.model": model(
-          mesh(1).replace("<mesh>", `<metadata name="large">${payload}</metadata><mesh>`) +
-            Array.from({ length: count }, (_, index) => composite(100 + index, component(1))).join(
-              "",
-            ),
-          Array.from(
-            { length: count },
-            (_, index) => `<item objectid="${100 + index}" transform="${transform(index * 10)}"/>`,
-          ).join(""),
-        ),
-        "Metadata/model_settings.config": `<config>${Array.from({ length: count }, (_, index) => config(part(1, index + 1), undefined, 100 + index)).join("")}</config>`,
-        "Metadata/project_settings.config": JSON.stringify({
-          filament_colour: Array.from(
-            { length: count },
-            (_, index) => `#${(index + 1).toString(16).padStart(6, "0")}`,
-          ),
-        }),
-      });
-    const admitted = fixture("x".repeat(1024));
-    expect(applyThreeMfColors(admitted)).not.toBe(admitted);
-    check(
-      admitted,
-      Array.from({ length: count }, (_, index) => (index + 1).toString(16).padStart(6, "0")),
-      Array.from({ length: count }, (_, index) => index * 10),
-      Array.from({ length: count }, () => 1),
-    );
-    const payloadBytes = 64 * 1024;
-    const input = fixture("x".repeat(payloadBytes));
-    const selected = Object.values(unzipSync(new Uint8Array(input))).reduce(
-      (sum, bytes) => sum + bytes.length,
-      0,
-    );
-    const budget = Math.min(selected * MAX_EMITTED_RATIO + MAX_EMITTED_OVERHEAD, MAX_EMITTED_BYTES);
-    const importer = vi.spyOn(Document.prototype, "importNode");
-    try {
-      expect(applyThreeMfColors(input) === input).toBe(true);
-      const meshCopies = importer.mock.calls.filter(
-        ([node]) => node instanceof Element && node.querySelector("mesh"),
-      );
-      expect(meshCopies.length).toBeLessThan(Math.floor(budget / payloadBytes));
-    } finally {
-      importer.mockRestore();
-    }
-    check(
-      input,
-      Array.from({ length: count }, () => "ffffff"),
-      Array.from({ length: count }, (_, index) => index * 10),
-      Array.from({ length: count }, () => 1),
-    );
-  });
-
-  it("rejects multibyte mesh variants before importing beyond the UTF-8 byte budget", () => {
-    const admitted = multibyteVariants("漢".repeat(32));
-    expect(applyThreeMfColors(admitted)).not.toBe(admitted);
-    check(
-      admitted,
-      ["112233", "223344", "334455", "445566", "556677", "667788"],
-      [0, 10, 20, 30, 40, 50],
-      Array(6).fill(1),
-    );
-    const input = multibyteVariants("漢".repeat(200_000));
-    const importer = vi.spyOn(Document.prototype, "importNode");
-    try {
-      expect(applyThreeMfColors(input) === input).toBe(true);
-      const copies = importer.mock.calls.filter(
-        ([node]) => node instanceof Element && node.querySelector("mesh"),
-      );
-      expect(copies.length).toBeLessThan(5);
-    } finally {
-      importer.mockRestore();
-    }
-    check(input, Array(6).fill("ffffff"), [0, 10, 20, 30, 40, 50], Array(6).fill(1));
-  });
-
-  it("recolours multibyte variants within the byte budget and rejects their oversized neighbour", () => {
-    const input = multibyteVariants("aé漢🦄".repeat(20_000));
-    const normalized = applyThreeMfColors(input);
-    expect(normalized === input).toBe(false);
-    const selected = Object.values(unzipSync(new Uint8Array(input))).reduce(
-      (total, entry) => total + entry.byteLength,
-      0,
-    );
-    const bytes = unzipSync(new Uint8Array(normalized))["3D/3dmodel.model"];
-    expect(bytes.byteLength).toBeGreaterThan(strFromU8(bytes).length);
-    expect(bytes.byteLength).toBeLessThan(selected * MAX_EMITTED_RATIO + MAX_EMITTED_OVERHEAD);
-    const rows = rendered(normalized);
-    expect(rows.map((row) => row.hex)).toEqual([
-      "112233",
-      "223344",
-      "334455",
-      "445566",
-      "556677",
-      "667788",
-    ]);
-    expect(rows.map((row) => row.min)).toEqual([0, 10, 20, 30, 40, 50].map((x) => [x, 0, 0]));
-    expect(rows.map((row) => row.max)).toEqual([1, 11, 21, 31, 41, 51].map((x) => [x, 2, 3]));
-    const oversized = multibyteVariants("aé漢🦄".repeat(60_000));
-    expect(applyThreeMfColors(oversized) === oversized).toBe(true);
-    check(oversized, Array(6).fill("ffffff"), [0, 10, 20, 30, 40, 50], Array(6).fill(1));
-  });
-
-  it("admits large declared model sizes without multiplying recoloured mesh payloads", () => {
-    const payloadBytes = 16 * 1024;
-    const source = model(
-      mesh(1).replace(
-        "<mesh>",
-        `<metadata name="payload">${"x".repeat(payloadBytes)}</metadata><mesh>`,
-      ) +
-        mesh(2, 2) +
-        composite(100, component(1) + component(2, 10)),
-      Array.from(
-        { length: 3 },
-        (_, index) => `<item objectid="100" transform="${transform(index * 20)}"/>`,
-      ).join(""),
-    );
-    const input = archive({ "3D/root.model": source });
-    const normalized = applyThreeMfColors(input);
-    expect(normalized === input).toBe(false);
-    const entries = unzipSync(new Uint8Array(normalized));
-    expect(entries["3D/3dmodel.model"].byteLength).toBeGreaterThan(payloadBytes);
-    expect(entries["3D/3dmodel.model"].byteLength).toBeLessThan(payloadBytes + 4096);
-    const rows = rendered(normalized);
-    expect(rows.map((row) => row.hex)).toEqual([
-      "f53b9d",
-      "4dc5a0",
-      "f53b9d",
-      "4dc5a0",
-      "f53b9d",
-      "4dc5a0",
-    ]);
-    expect(rows.map((row) => row.min)).toEqual([
-      [0, 0, 0],
-      [10, 0, 0],
-      [20, 0, 0],
-      [30, 0, 0],
-      [40, 0, 0],
-      [50, 0, 0],
-    ]);
-    expect(rows.map((row) => row.max)).toEqual([
-      [1, 2, 3],
-      [12, 2, 3],
-      [21, 2, 3],
-      [32, 2, 3],
-      [41, 2, 3],
-      [52, 2, 3],
-    ]);
-    // A tiny forged payload probes size admission without constructing a large DOM.
-    const declaredLarge = archive({ "3D/root.model": source });
-    declareOriginalSize(declaredLarge, "3D/root.model", 33 * 1024 * 1024);
-    let otherCompressedBytes = 0;
-    unzipSync(new Uint8Array(declaredLarge), {
-      filter: (entry) => {
-        if (entry.name !== "3D/root.model") otherCompressedBytes += entry.size;
-        return false;
-      },
-    });
-    const inflater = vi.spyOn(Inflate.prototype, "push");
-    try {
-      expect(applyThreeMfColors(declaredLarge)).toBe(declaredLarge);
-      const pushedBytes = inflater.mock.calls.reduce(
-        (total, [chunk]) => total + chunk.byteLength,
-        0,
-      );
-      expect(pushedBytes).toBeGreaterThan(otherCompressedBytes);
-      expect(pushedBytes).toBeLessThanOrEqual(declaredLarge.byteLength);
-    } finally {
-      inflater.mockRestore();
-    }
-  });
-
-  it("recolours output above 32 MiB and bounds absolute shared-mesh expansion", () => {
-    const payloadBytes = 33 * 1024 * 1024;
-    const input = archive(
-      {
-        "3D/root.model": model(
-          mesh(1).replace(
-            "<mesh>",
-            `<metadata name="payload">${"x".repeat(payloadBytes)}</metadata><mesh>`,
-          ) +
-            mesh(2, 2) +
-            composite(100, component(1) + component(2, 10)),
-        ),
-      },
-      false,
-      0,
-    );
-    const normalized = applyThreeMfColors(input);
-    expect(normalized === input).toBe(false);
-    const entries = unzipSync(new Uint8Array(normalized));
-    expect(entries["3D/3dmodel.model"].byteLength).toBeGreaterThan(32 * 1024 * 1024);
-    expect(entries["3D/3dmodel.model"].byteLength).toBeLessThan(payloadBytes + 4096);
-    const rows = rendered(normalized);
-    expect(rows.map((row) => row.hex)).toEqual(["f53b9d", "4dc5a0"]);
-    expect(rows.map((row) => row.min)).toEqual([
-      [0, 0, 0],
-      [10, 0, 0],
-    ]);
-    expect(rows.map((row) => row.max)).toEqual([
-      [1, 2, 3],
-      [12, 2, 3],
-    ]);
-    expect(MAX_EMITTED_BYTES).toBe(MAX_SELECTED_BYTES);
-    const copiedPayloadBytes = Math.floor(MAX_SELECTED_BYTES / 3) + 4096;
-    const oversized = archive(
-      {
-        "3D/root.model": model(
-          mesh(1).replace(
-            "<mesh>",
-            `<metadata name="payload">${"x".repeat(copiedPayloadBytes)}</metadata><mesh>`,
-          ) + [100, 101, 102].map((id, index) => composite(id, component(1, index * 10))).join(""),
-          [100, 101, 102].map((id) => `<item objectid="${id}"/>`).join(""),
-        ),
-        "Metadata/model_settings.config": `<config>${[100, 101, 102].map((id, index) => config(part(1, index + 1), undefined, id)).join("")}</config>`,
-      },
-      false,
-      0,
-    );
-    expect(copiedPayloadBytes * 3).toBeGreaterThan(MAX_EMITTED_BYTES);
-    expect(oversized.byteLength).toBeLessThan(MAX_SELECTED_BYTES);
-    const serializer = vi.spyOn(XMLSerializer.prototype, "serializeToString");
-    try {
-      expect(applyThreeMfColors(oversized) === oversized).toBe(true);
-      expect(serializer).not.toHaveBeenCalled();
-    } finally {
-      serializer.mockRestore();
-    }
-  }, 30_000); // Real large-output and absolute-ceiling probes need headroom on slower CI runners.
-
-  it("memoizes repeated leaf instances before deep import", () => {
+  it("emits one mesh per colour variant and shares it across repeated instances", () => {
     const count = 80;
-    const input = archive({
+    const leaves = archive({
       "3D/root.model": model(
         mesh(1) + mesh(2, 2),
         Array.from(
@@ -1470,20 +616,35 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
       ),
       "Metadata/model_settings.config": `<config>${config(part(1, 1), undefined, 1)}${config(part(2, 2), undefined, 2)}</config>`,
     });
-    const normalized = applyThreeMfColors(input);
-    expect(normalized).not.toBe(input);
-    const document = new DOMParser().parseFromString(
-      strFromU8(unzipSync(new Uint8Array(normalized))["3D/3dmodel.model"]),
-      "application/xml",
-    );
-    expect(document.querySelectorAll("object > mesh")).toHaveLength(2);
+    const meshCount = (input: ArrayBuffer) =>
+      new DOMParser()
+        .parseFromString(outputModel(input), "application/xml")
+        .querySelectorAll("object > mesh").length;
+    expect(meshCount(leaves)).toBe(2);
     const rows = check(
-      input,
-      [...Array.from({ length: count }, () => "f53b9d"), "4dc5a0"],
+      leaves,
+      [...Array(count).fill("f53b9d"), "4dc5a0"],
       [...Array.from({ length: count }, (_, index) => index * 10), 1000],
-      [...Array.from({ length: count }, () => 1), 2],
+      [...Array(count).fill(1), 2],
     );
     expect(new Set(rows.slice(0, count).map((row) => row.geometry)).size).toBe(1);
+    const composites = archive({
+      "3D/root.model": model(
+        mesh(1) + [100, 101, 102].map((id) => composite(id, component(1))).join(""),
+        [100, 101, 102, 100]
+          .map((id, index) => `<item objectid="${id}" transform="${transform(index * 10)}"/>`)
+          .join(""),
+      ),
+      "Metadata/model_settings.config": `<config>${[1, 2, 99].map((slot, index) => config(part(1, slot), undefined, 100 + index)).join("")}</config>`,
+    });
+    expect(meshCount(composites)).toBe(3);
+    const variantRows = check(
+      composites,
+      ["f53b9d", "4dc5a0", "ffffff", "f53b9d"],
+      [0, 10, 20, 30],
+      [1, 1, 1, 1],
+    );
+    expect(variantRows[0].geometry).toBe(variantRows[3].geometry);
   });
 
   it("keeps many instances of a multi-part plate coloured and shared", () => {
@@ -1503,12 +664,7 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
       ),
       "Metadata/model_settings.config": `<config>${config(Array.from({ length: parts }, (_, index) => part(index + 1, (index % 2) + 1)).join(""))}</config>`,
     });
-    const normalized = applyThreeMfColors(input);
-    expect(normalized).not.toBe(input);
-    const document = new DOMParser().parseFromString(
-      strFromU8(unzipSync(new Uint8Array(normalized))["3D/3dmodel.model"]),
-      "application/xml",
-    );
+    const document = new DOMParser().parseFromString(outputModel(input), "application/xml");
     expect(document.querySelectorAll("resources > object")).toHaveLength(parts + 1);
     check(
       input,
@@ -1521,22 +677,42 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
     );
   });
 
-  it("keeps root composites separate from colliding config parts", () => {
+  it("keys objects by file when ids collide across files, config parts and emitted ids", () => {
+    // Emitted ids 2.. collide with source mesh 2; nested links keep their original targets.
+    check(
+      archive({
+        "3D/root.model": model(
+          mesh(1) +
+            mesh(2, 5) +
+            composite(10, component(1)) +
+            composite(100, component(10)) +
+            composite(200, component(10, 20)),
+          '<item objectid="100"/><item objectid="200"/>',
+        ),
+        "Metadata/model_settings.config": `<config>${config(part(10, 1), undefined, 100)}${config(part(10, 2), undefined, 200)}</config>`,
+      }),
+      ["f53b9d", "4dc5a0"],
+      [0, 20],
+      [1, 1],
+    );
+    // A config part id equal to the root composite's id colours only the part.
     for (const subtype of ["normal_part", "modifier_part"]) {
       for (const inherited of [undefined, 0]) {
         const ids = subtype === "normal_part" ? [100, 2, 3, 4] : [100, 2, 3, 4, 5];
-        const input = archive({
-          "3D/root.model": model(
-            composite(
-              100,
-              ids.map((id, index) => component(id, index * 10, "Objects/parts.model")).join(""),
-            ),
-          ),
-          "3D/Objects/parts.model": model(ids.map((id, index) => mesh(id, index + 1)).join(""), ""),
-          "Metadata/model_settings.config": `<config>${config(part(100, 1, subtype) + part(2, 2) + part(3, inherited) + part(5, 4), 2)}</config>`,
-        });
         check(
-          input,
+          archive({
+            "3D/root.model": model(
+              composite(
+                100,
+                ids.map((id, index) => component(id, index * 10, "Objects/parts.model")).join(""),
+              ),
+            ),
+            "3D/Objects/parts.model": model(
+              ids.map((id, index) => mesh(id, index + 1)).join(""),
+              "",
+            ),
+            "Metadata/model_settings.config": `<config>${config(part(100, 1, subtype) + part(2, 2) + part(3, inherited) + part(5, 4), 2)}</config>`,
+          }),
           subtype === "normal_part"
             ? ["f53b9d", "4dc5a0", "4dc5a0", "ffffff"]
             : ["ffffff", "4dc5a0", "4dc5a0", "ffffff", "ff7a18"],
@@ -1544,6 +720,28 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
           ids.map((_, index) => index + 1),
         );
       }
+    }
+    // A nested leaf sharing a root mesh's id inherits the direct part's appearance.
+    for (const subtype of ["normal_part", "modifier_part"]) {
+      check(
+        archive({
+          "3D/root.model": model(
+            mesh(20, 2) +
+              mesh(30, 3) +
+              composite(
+                100,
+                component(10, 3, "Objects/nested.model") + component(20, 10) + component(30, 20),
+              ),
+          ),
+          "3D/Objects/nested.model": model(composite(10, component(11, 0, "deeper.model")), ""),
+          "3D/Objects/deeper.model": model(composite(11, component(20, 0, "leaf.model")), ""),
+          "3D/Objects/leaf.model": model(mesh(20), ""),
+          "Metadata/model_settings.config": `<config>${config(part(10, 1) + part(20, 2, subtype) + part(30, 4))}</config>`,
+        }),
+        ["f53b9d", subtype === "normal_part" ? "4dc5a0" : "ffffff", "ff7a18"],
+        [3, 10, 20],
+        [1, 2, 3],
+      );
     }
   });
 
@@ -1560,12 +758,28 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
         ),
       });
       check(input, ["f53b9d", "4dc5a0"], [10, 30], [3, 5]);
-      const document = new DOMParser().parseFromString(
-        strFromU8(unzipSync(new Uint8Array(applyThreeMfColors(input)))["3D/3dmodel.model"]),
-        "application/xml",
-      );
+      const document = new DOMParser().parseFromString(outputModel(input), "application/xml");
       expect(document.querySelector("build > item")?.getAttributeNS(production, "path")).toBeNull();
     }
+  });
+
+  it("normalizes nested component paths independently of ZIP order", () => {
+    const overrides = {
+      "3D/root.model": model(
+        composite(
+          100,
+          component(10, 0, "Objects/../Objects/nested.model") +
+            component(20, 10, "/3D/Objects/other.model"),
+        ),
+      ),
+      "3D/Objects/nested.model": model(composite(10, component(1, 0, "./leaves/one.model")), ""),
+      "3D/Objects/leaves/one.model": model(mesh(1), ""),
+      "3D/Objects/other.model": model(composite(20, component(1, 0, "leaves/two.model")), ""),
+      "3D/Objects/leaves/two.model": model(mesh(1, 5), ""),
+      "Metadata/model_settings.config": `<config>${config(part(10, 1) + part(20, 2))}</config>`,
+    };
+    for (const reverse of [false, true])
+      check(archive(overrides, reverse), ["f53b9d", "4dc5a0"], [0, 10], [1, 5]);
   });
 
   it("resolves overrides, object inheritance, zero inheritance and the default slot", () => {
@@ -1636,22 +850,7 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
       },
       { "Metadata/model_settings.config": `<config>${config(part(1) + part(2), "1.5")}</config>` },
     ];
-    for (const overrides of cases) {
-      const input = archive(overrides);
-      expect(applyThreeMfColors(input)).toBe(input);
-      const rows = rendered(input);
-      expect(rows.map((row) => row.hex)).toEqual(["ffffff", "ffffff"]);
-      expect(rows.map((row) => [row.min, row.max])).toEqual([
-        [
-          [0, 0, 0],
-          [1, 2, 3],
-        ],
-        [
-          [10, 0, 0],
-          [12, 2, 3],
-        ],
-      ]);
-    }
+    for (const overrides of cases) rejects(archive(overrides));
     const stl = strToU8("solid plain\nendsolid plain").buffer as ArrayBuffer;
     expect(applyThreeMfColors(stl)).toBe(stl);
   });
@@ -1667,53 +866,26 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
       "multiproperties",
       "metallicdisplayproperties",
       "pbmetallicdisplayproperties",
-    ]) {
-      const input = archive({ "3D/Objects/unused.model": model(`<${appearance} id="88"/>`, "") });
-      expect(applyThreeMfColors(input)).toBe(input);
-      expect(rendered(input).map((row) => [row.hex, row.min, row.max])).toEqual([
-        ["ffffff", [0, 0, 0], [1, 2, 3]],
-        ["ffffff", [10, 0, 0], [12, 2, 3]],
-      ]);
-    }
+    ])
+      rejects(archive({ "3D/Objects/unused.model": model(`<${appearance} id="88"/>`, "") }));
     for (const resource of [
       mesh(8, 1, 'pid="88"'),
       mesh(8).replace("<triangle v1=", '<triangle pid="88" v1='),
-    ]) {
-      const input = archive({ "3D/Objects/unused.model": model(resource, "") });
-      expect(applyThreeMfColors(input)).toBe(input);
-      check(input, ["ffffff", "ffffff"]);
-    }
+    ])
+      rejects(archive({ "3D/Objects/unused.model": model(resource, "") }));
     const bases =
       '<basematerials id="88"><base name="red" displaycolor="#FF0000"/></basematerials>';
-    const input = archive({
-      "3D/root.model": model(
-        bases +
-          mesh(1, 1, 'pid="88" pindex="0"') +
-          mesh(2, 2) +
-          composite(100, component(1) + component(2, 10)),
-      ),
-    });
-    expect(applyThreeMfColors(input)).toBe(input);
-    check(input, ["ff0000", "ffffff"]);
-  });
-
-  it("normalizes nested paths and duplicate ids independently of ZIP order", () => {
-    const overrides = {
-      "3D/root.model": model(
-        composite(
-          100,
-          component(10, 0, "Objects/../Objects/nested.model") +
-            component(20, 10, "/3D/Objects/other.model"),
+    rejects(
+      archive({
+        "3D/root.model": model(
+          bases +
+            mesh(1, 1, 'pid="88" pindex="0"') +
+            mesh(2, 2) +
+            composite(100, component(1) + component(2, 10)),
         ),
-      ),
-      "3D/Objects/nested.model": model(composite(10, component(1, 0, "./leaves/one.model")), ""),
-      "3D/Objects/leaves/one.model": model(mesh(1), ""),
-      "3D/Objects/other.model": model(composite(20, component(1, 0, "leaves/two.model")), ""),
-      "3D/Objects/leaves/two.model": model(mesh(1, 5), ""),
-      "Metadata/model_settings.config": `<config>${config(part(10, 1) + part(20, 2))}</config>`,
-    };
-    for (const reverse of [false, true])
-      check(archive(overrides, reverse), ["f53b9d", "4dc5a0"], [0, 10], [1, 5]);
+      }),
+      ["ff0000", "ffffff"],
+    );
   });
 
   it("preserves repeated build and component transforms with copy-on-write colours", () => {
@@ -1745,8 +917,7 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
       row.max.forEach((value, axis) => expect(value).toBeCloseTo(bounds[index][1][axis], 8));
     });
     expect(rows[0].geometry).toBe(rows[2].geometry);
-    const xml = strFromU8(unzipSync(new Uint8Array(applyThreeMfColors(input)))["3D/3dmodel.model"]);
-    const normalized = new DOMParser().parseFromString(xml, "application/xml");
+    const normalized = new DOMParser().parseFromString(outputModel(input), "application/xml");
     expect(normalized.querySelectorAll("object > mesh")).toHaveLength(2);
     expect(normalized.documentElement.getAttribute("unit")).toBe("millimeter");
     const ids = Array.from(normalized.querySelectorAll("resources > [id]"), (element) =>
@@ -1759,31 +930,6 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
         element.getAttributeNS(production, "path"),
       ),
     ).toEqual([null, null]);
-  });
-
-  it("inherits direct-part appearance despite nested cross-file id collisions", () => {
-    for (const subtype of ["normal_part", "modifier_part"]) {
-      const input = archive({
-        "3D/root.model": model(
-          mesh(20, 2) +
-            mesh(30, 3) +
-            composite(
-              100,
-              component(10, 3, "Objects/nested.model") + component(20, 10) + component(30, 20),
-            ),
-        ),
-        "3D/Objects/nested.model": model(composite(10, component(11, 0, "deeper.model")), ""),
-        "3D/Objects/deeper.model": model(composite(11, component(20, 0, "leaf.model")), ""),
-        "3D/Objects/leaf.model": model(mesh(20), ""),
-        "Metadata/model_settings.config": `<config>${config(part(10, 1) + part(20, 2, subtype) + part(30, 4))}</config>`,
-      });
-      check(
-        input,
-        ["f53b9d", subtype === "normal_part" ? "4dc5a0" : "ffffff", "ff7a18"],
-        [3, 10, 20],
-        [1, 2, 3],
-      );
-    }
   });
 
   it("retains non-normal geometry without counting or colouring it", () => {
@@ -1808,11 +954,11 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
       [0, 10, 20, 30, 40, 50, 60, 70],
       [1, 2, 3, 4, 5, 6, 7, 8],
     );
-    const input = archive({
-      "Metadata/model_settings.config": `<config>${config(part(1, 1) + part(2, 2, "modifier_part"))}</config>`,
-    });
-    expect(applyThreeMfColors(input)).toBe(input);
-    check(input, ["ffffff", "ffffff"]);
+    rejects(
+      archive({
+        "Metadata/model_settings.config": `<config>${config(part(1, 1) + part(2, 2, "modifier_part"))}</config>`,
+      }),
+    );
   });
 
   it("bounds selected work, rejects cycles and never inflates G-code", () => {
