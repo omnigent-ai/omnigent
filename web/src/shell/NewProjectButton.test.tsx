@@ -789,6 +789,36 @@ describe("NewProjectButton project repositories", () => {
     );
   });
 
+  // The warning needs Factory on and a sandbox Run on whose catalog lacks the repository.
+  it("warns when the chosen sandbox can't open the repository for Factory roles", () => {
+    mocks.serverInfo = {
+      ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
+      sandbox_provider_capabilities: {
+        modal: {
+          repo_catalog: [
+            { name: "example-repo", url: "https://github.com/example-org/example-repo" },
+          ],
+        },
+      },
+    };
+    renderButton([laptop]);
+    nameProject("Garden");
+    chooseRepositorySource();
+    typeRepository(repoUrl);
+    expect(screen.queryByTestId("new-project-repo-warning")).toBeNull();
+
+    selectRunOn("Modal Sandbox");
+    expect(screen.getByTestId("new-project-repo-warning")).toHaveTextContent(
+      "Modal Sandbox can't open this repository yet, so this project's roles will need a local host. Supported: example-repo.",
+    );
+    selectRunOn("Daytona Sandbox");
+    expect(screen.queryByTestId("new-project-repo-warning")).toBeNull();
+    selectRunOn("Modal Sandbox");
+    fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
+    expect(screen.queryByTestId("new-project-repo-warning")).toBeNull();
+  });
+
   it("offers no repository source when there is no host to run on", () => {
     mocks.serverInfo = projectServerInfo;
     render(projectButton(null, []));

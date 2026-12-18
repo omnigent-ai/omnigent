@@ -30,7 +30,11 @@ import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
+import {
+  isFeatureEnabled,
+  sandboxOptionLabel,
+  sandboxRepoCatalogWarning,
+} from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
@@ -43,6 +47,8 @@ import {
 } from "@/lib/factoryRuntimeConfig";
 import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
+import type { LastSandboxRepo } from "@/lib/repoPreferences";
+import { sandboxRepoProblem } from "@/lib/sandboxRepositories";
 import {
   clearProjectLaunchDefaults,
   projectConfigWithLaunch,
@@ -50,6 +56,7 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { AgentHarnessPicker, ConnectHostDialog } from "./NewChatDialog";
+import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
 const NONE = "__none__";
@@ -162,6 +169,11 @@ export function ProjectSettingsDialog({
   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryPending, setFactoryPending] = useState(false);
   const [placementChanged, setPlacementChanged] = useState(false);
+  // A Factory project's repository: the picked one, else a URL typed but not added.
+  const [repositories, setRepositories] = useState<LastSandboxRepo[]>([]);
+  const [pendingRepoUrl, setPendingRepoUrl] = useState("");
+  const [repositoryChanged, setRepositoryChanged] = useState(false);
+  const [repositoryProblem, setRepositoryProblem] = useState<string | null>(null);
   const reportFactoryEnabled = useCallback(
     (enabled: boolean) => {
       if (projectId !== null) setFactoryStatus({ projectId, enabled });
@@ -235,6 +247,21 @@ export function ProjectSettingsDialog({
     setModel(c.model ?? NONE);
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
+    // Likewise ignore a malformed repository.
+    const repository = c.repository;
+    setRepositories(
+      typeof repository?.url === "string" && repository.url
+        ? [
+            {
+              url: repository.url,
+              branch: typeof repository.branch === "string" ? repository.branch : "",
+            },
+          ]
+        : [],
+    );
+    setPendingRepoUrl("");
+    setRepositoryChanged(false);
+    setRepositoryProblem(null);
     setWorkspaceOpen(false);
     setConnectOpen(false);
     setRuntimeIssue(null);
@@ -247,6 +274,7 @@ export function ProjectSettingsDialog({
     if (
       !open ||
       placementChanged ||
+      repositoryChanged ||
       useWorktree !== (seeded.use_worktree ?? readAlwaysUseWorktree()) ||
       baseBranch !== (seeded.base_branch ?? "") ||
       agentId !== (seeded.agent_id ?? null) ||
@@ -316,6 +344,15 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
+    if (factoryEnabled && repositoryChanged) {
+      const url = repositoryDraft.url.trim();
+      const branch = repositoryDraft.branch.trim();
+      const problem = sandboxRepoProblem(url, branch);
+      setRepositoryProblem(problem?.message ?? null);
+      if (problem) return;
+      if (url) config.repository = branch ? { url, branch } : { url };
+      else delete config.repository;
+    }
 
     const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
     const workspaceChangedHosts =
@@ -420,6 +457,16 @@ export function ProjectSettingsDialog({
   // The host the agent picker's readiness badges check against (its config
   // hints show whether a harness is set up there). Null when no concrete host.
   const warningHost = onlineHosts.find((h) => h.host_id === browsableHostId) ?? null;
+  const repositoryDraft = repositories[0] ?? { url: pendingRepoUrl, branch: "" };
+  // Roles get a sandbox only on a sandbox host: the project's provider, else the server's default.
+  const repositoryWarning =
+    factoryEnabled && hostId === SANDBOX_HOST_CHOICE
+      ? sandboxRepoCatalogWarning(
+          info,
+          stored?.sandbox_provider ?? sandboxProvider,
+          repositoryDraft.url,
+        )
+      : null;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -585,6 +632,42 @@ export function ProjectSettingsDialog({
               </p>
             )}
           </Field>
+
+          {factoryEnabled && (
+            <Field label="Repository" hint="Cloned into new sandbox sessions">
+              <fieldset disabled={isLoading} className="contents">
+                <SandboxRepositoryPicker
+                  selections={repositories}
+                  onChange={(next) => {
+                    setRepositories(next);
+                    setRepositoryChanged(true);
+                    setRepositoryProblem(null);
+                  }}
+                  maxRepos={1}
+                  pendingUrl={pendingRepoUrl}
+                  onPendingUrlChange={(url) => {
+                    setPendingRepoUrl(url);
+                    setRepositoryChanged(true);
+                    setRepositoryProblem(null);
+                  }}
+                  testIdPrefix="project-settings-repo"
+                />
+              </fieldset>
+              {repositoryProblem && (
+                <p className="mt-1.5 text-destructive text-sm" role="alert">
+                  {repositoryProblem}
+                </p>
+              )}
+              {repositoryWarning && (
+                <p
+                  className="mt-1.5 text-sm text-warning"
+                  data-testid="project-settings-repo-warning"
+                >
+                  {repositoryWarning}
+                </p>
+              )}
+            </Field>
+          )}
 
           <Field
             label="Random worktree"

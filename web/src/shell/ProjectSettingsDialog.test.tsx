@@ -21,7 +21,7 @@ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
       managed_sandboxes_enabled: false,
       sandbox_provider: null,
       features: { factory: true },
-    },
+    } as Record<string, unknown>,
   },
 }));
 
@@ -1243,6 +1243,130 @@ describe("ProjectSettingsDialog", () => {
         effort: "high",
       }),
     );
+  });
+
+  describe("Factory repository", () => {
+    const repoUrl = "https://github.com/example-org/example-repo";
+    const catalog = [
+      { name: "universe", url: "https://github.com/example-org/universe" },
+      { name: "runtime", url: "https://github.com/example-org/runtime" },
+    ];
+
+    async function openSettings(config: ProjectConfig) {
+      projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+      renderDialog();
+      await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+    }
+
+    // An owner replaces a Factory project's repository and keeps the rest of its config.
+    it("saves an edited repository and branch with the stored config", async () => {
+      factoryEnabledMock.value = true;
+      await openSettings({
+        host_id: "__sandbox__",
+        sandbox_provider: "modal",
+        repository: { url: "https://github.com/example-org/old-repo", branch: "dev" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove old-repo" }));
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
+      fireEvent.click(screen.getByTestId("project-settings-repo-add"));
+      fireEvent.change(screen.getByLabelText("Branch for example-repo"), {
+        target: { value: "main" },
+      });
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          sandbox_provider: "modal",
+          repository: { url: repoUrl, branch: "main" },
+        }),
+      );
+    });
+
+    // An invalid URL blocks Save with the shared problem text; an empty field removes the repository.
+    it("blocks an invalid repository URL and removes a cleared repository", async () => {
+      factoryEnabledMock.value = true;
+      await openSettings({ host_id: "h1", workspace: "/work/repo", repository: { url: repoUrl } });
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove example-repo" }));
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: "not a url" } });
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      expect(
+        await screen.findByText("Enter a repository URL like https://github.com/org/repo."),
+      ).toBeInTheDocument();
+      expect(projectPatch).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: "" } });
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "h1",
+          workspace: "/work/repo",
+        }),
+      );
+    });
+
+    // Outside Factory there is no field or warning, and the stored repository saves untouched.
+    it("leaves a non-Factory project's dialog and saved repository unchanged", async () => {
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({ repository: { url: repoUrl } });
+
+      expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
+      expect(screen.queryByTestId("project-settings-repo-warning")).toBeNull();
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", { repository: { url: repoUrl } }),
+      );
+    });
+
+    // A stored sandbox provider names the warning, which never blocks Save and leaves with the sandbox.
+    it("warns when the project's sandbox provider can't open its repository", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "daytona",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      const config = {
+        host_id: "__sandbox__",
+        sandbox_provider: "modal",
+        repository: { url: repoUrl },
+      };
+      await openSettings(config);
+
+      expect(screen.getByTestId("project-settings-repo-warning")).toHaveTextContent(
+        "Modal Sandbox can't open this repository yet, so this project's roles will need a local host. Supported: universe, runtime.",
+      );
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", config));
+
+      // Roles on a local host clone any repository.
+      chooseHost("Laptop");
+      expect(screen.queryByTestId("project-settings-repo-warning")).toBeNull();
+    });
+
+    // A local host gets no warning; choosing the sandbox warns with the server's default provider.
+    it("warns once the sandbox is chosen as the project's host", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        managed_sandboxes_enabled: true,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({ host_id: "h1", workspace: "/work/repo", repository: { url: repoUrl } });
+      expect(screen.queryByTestId("project-settings-repo-warning")).toBeNull();
+
+      chooseHost("Modal Sandbox");
+      expect(screen.getByTestId("project-settings-repo-warning")).toHaveTextContent(
+        "Modal Sandbox can't open this repository yet, so this project's roles will need a local host. Supported: universe, runtime.",
+      );
+    });
   });
 
   it("leaves the last start in place when the filled-in dialog is cancelled", async () => {
