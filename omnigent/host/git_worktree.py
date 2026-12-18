@@ -12,7 +12,9 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
+import uuid
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -32,7 +34,8 @@ _GIT_TIMEOUT_S: float = 120.0
 WORKTREE_CREATE_BUDGET_S: float = 3600.0
 
 # Share of a create budget (at most _GIT_TIMEOUT_S) held back for rolling back a
-# failed pinned checkout, so even the failure reply arrives within the budget.
+# failed create's new branch or pinned checkout, so even the failure reply arrives
+# within the budget.
 _ROLLBACK_RESERVE_FRACTION: float = 0.25
 
 # ``(deadline, budget_s)`` of the create running in this context. Every git
@@ -40,6 +43,9 @@ _ROLLBACK_RESERVE_FRACTION: float = 0.25
 _CREATE_DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar(
     "_CREATE_DEADLINE", default=None
 )
+
+# Git's per-file checkout write error, e.g. on a full disk; it names no cause.
+_UNWRITABLE_FILE_PREFIX: str = "error: unable to write file "
 
 # Max directory-collision suffixes (``-2`` .. ``-N``) before giving up.
 _MAX_DIR_COLLISION_SUFFIX: int = 50
@@ -115,6 +121,13 @@ def _sanitize_dirname(branch_name: str) -> str:
     return branch_name.strip("/").replace("/", "-")
 
 
+def _git_environment() -> dict[str, str]:
+    """Return the environment git commands run with."""
+    # Keep failure diagnostics stable for repository classification, and
+    # fail a credential prompt at once instead of holding the create budget.
+    return {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
+
+
 def _exec_git(
     args: list[str], *, cwd: str, timeout: float, extra_env: Mapping[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
@@ -130,9 +143,7 @@ def _exec_git(
     return subprocess.run(
         ["git", *args],
         cwd=cwd,
-        # Keep failure diagnostics stable for repository classification, and
-        # fail a credential prompt at once instead of holding the create budget.
-        env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})},
+        env={**_git_environment(), **(extra_env or {})},
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -245,9 +256,33 @@ def _git_error(label: str, result: subprocess.CompletedProcess[str]) -> Worktree
     :param result: The completed process with a non-zero return code.
     :returns: A :class:`WorktreeError` with code + stderr detail.
     """
-    detail = result.stderr.strip()
+    detail = _summarize_unwritable_files(result.stderr.strip())
     suffix = f": {detail}" if detail else ""
     return WorktreeError(f"{label} (exit {result.returncode}){suffix}")
+
+
+def _summarize_unwritable_files(detail: str) -> str:
+    """Collapse git's per-file write errors into one line that names a likely cause.
+
+    A checkout that runs out of disk space reports ``unable to write file`` for
+    every file without saying why, burying the rest of git's message.
+
+    :param detail: Stripped git stderr.
+    :returns: ``detail`` with the write errors after the first one removed.
+    """
+    lines = detail.splitlines()
+    unwritable = [
+        index for index, line in enumerate(lines) if line.startswith(_UNWRITABLE_FILE_PREFIX)
+    ]
+    if not unwritable:
+        return detail
+    others = len(unwritable) - 1
+    summary = lines[unwritable[0]]
+    if others:
+        summary += f" (and {others} other file{'' if others == 1 else 's'})"
+    lines[unwritable[0]] = f"{summary}; the disk may be full"
+    duplicates = set(unwritable[1:])
+    return "\n".join(line for index, line in enumerate(lines) if index not in duplicates)
 
 
 def _main_work_tree(repo_path: str) -> str:
@@ -437,6 +472,210 @@ def _local_branch_exists(repo_root: str, branch_name: str) -> bool:
     )
 
 
+def _create_marker_key(branch_name: str) -> str:
+    """The config key that marks a branch as made by a create still in progress."""
+    return f"branch.{branch_name}.omnigent-create"
+
+
+def _create_branch(repo_path: str, branch_name: str, base_branch: str | None) -> tuple[str, str]:
+    """Create ``branch_name`` as ``git worktree add -b`` would, marked as this create's.
+
+    :param repo_path: Selected checkout whose ``HEAD`` is the default start point.
+    :param branch_name: Branch to create, e.g. ``"worktree-1a2b3c4d"``.
+    :param base_branch: Start point, e.g. ``"origin/main"``; ``None`` uses ``HEAD``.
+    :returns: The commit the start point resolved to before the branch existed, so
+        another command moving the new branch cannot change it, and the marker left
+        in the branch's config. ``git branch -d`` removes that config, so a branch
+        deleted and made again no longer carries the marker.
+    :raises WorktreeError: If git cannot resolve the start point or create the branch.
+    """
+    start = base_branch or "HEAD"
+    resolved = _run_git(
+        ["rev-parse", "--verify", "--end-of-options", f"{start}^{{commit}}"], cwd=repo_path
+    )
+    if resolved.returncode != 0:
+        raise _git_error("could not resolve the branch start point", resolved)
+    marker = uuid.uuid4().hex
+    # Marked first: marking afterwards could mark a branch that had just replaced this one.
+    marked = _run_git(["config", _create_marker_key(branch_name), marker], cwd=repo_path)
+    if marked.returncode != 0:
+        raise _git_error("could not mark the new branch", marked)
+    created = _run_git(["branch", "--end-of-options", branch_name, start], cwd=repo_path)
+    if created.returncode != 0:
+        _clear_create_marker(repo_path, branch_name, marker)
+        raise _git_error("could not create branch", created)
+    return resolved.stdout.strip(), marker
+
+
+def _clear_create_marker(repo_path: str, branch_name: str, marker: str) -> None:
+    """Remove this create's marker from a branch's config, if it is still there.
+
+    :param repo_path: Any checkout of the repository.
+    :param branch_name: The branch :func:`_create_branch` marked.
+    :param marker: The marker :func:`_create_branch` returned; another create's is left alone.
+    """
+    try:
+        _run_git(
+            ["config", "--unset", _create_marker_key(branch_name), f"^{marker}$"], cwd=repo_path
+        )
+    except WorktreeError:
+        _logger.warning("Could not clear the create marker of %s", branch_name, exc_info=True)
+
+
+def _delete_unused_branch(
+    repo_root: str, branch_name: str, created_commit: str, marker: str, *, deadline: float
+) -> None:
+    """Delete a branch this create made after its ``git worktree add`` failed.
+
+    Git keeps the branch when populating the worktree fails, so a retry with the
+    same name would be refused. A ref transaction locks the branch while it is
+    checked and its config removed, so other git commands cannot move, replace or
+    recreate it meanwhile, and a ``git worktree add`` checking it out fails. The
+    branch is kept if it no longer points at ``created_commit``, no longer carries
+    ``marker``, is now a symbolic ref, or a worktree has it checked out. A worktree
+    that took the branch without checking it out gets it back. Failures are logged;
+    the add error is what the caller reports.
+
+    :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
+    :param branch_name: The branch :func:`_create_branch` made, e.g. ``"worktree-1a2b3c4d"``.
+    :param created_commit: The commit :func:`_create_branch` returned.
+    :param marker: The marker :func:`_create_branch` returned.
+    :param deadline: :func:`time.monotonic` value by which the create must reply.
+    """
+    removed_config: list[tuple[str, str]] = []
+    try:
+        timeout = _rollback_timeout(deadline, _GIT_TIMEOUT_S)
+        with subprocess.Popen(
+            ["git", "update-ref", "--stdin"],
+            cwd=repo_root,
+            env=_git_environment(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as transaction:
+            # Ending git also ends a blocked read; on POSIX, git removes its locks on SIGTERM.
+            watchdog = threading.Timer(timeout, transaction.terminate)
+            watchdog.start()
+            try:
+                outcome, reason = _delete_branch_if_unused(
+                    transaction,
+                    repo_root,
+                    branch_name,
+                    created_commit,
+                    marker,
+                    removed_config,
+                    ends_at=time.monotonic() + timeout,
+                )
+            finally:
+                watchdog.cancel()
+        if outcome == "commit: ok\n":
+            _restore_branch_if_taken(repo_root, branch_name, created_commit, removed_config)
+    except (OSError, WorktreeError):
+        _logger.warning(
+            "Could not delete branch %s after a failed add", branch_name, exc_info=True
+        )
+        return
+    if outcome != "commit: ok\n":
+        _logger.warning("Kept branch %s after a failed add: %s", branch_name, reason)
+
+
+def _restore_branch_if_taken(
+    repo_root: str, branch_name: str, created_commit: str, removed_config: list[tuple[str, str]]
+) -> None:
+    """Give a just-deleted branch back to a worktree that took it during the cleanup.
+
+    ``git worktree add --no-checkout`` doesn't take the branch's lock, so it can
+    register the branch after the cleanup's check and before the deletion.
+
+    :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
+    :param branch_name: The branch the cleanup deleted.
+    :param created_commit: The commit it pointed at.
+    :param removed_config: The ``(key, value)`` config entries the cleanup removed.
+    :raises WorktreeError: If git cannot list the worktrees.
+    """
+    if all(worktree.branch != branch_name for worktree in list_worktrees(repo_path=repo_root)):
+        return
+    # The all-zero old value creates the branch only if nothing has made it again since.
+    restored = _run_git(
+        ["update-ref", f"refs/heads/{branch_name}", created_commit, "0" * len(created_commit)],
+        cwd=repo_root,
+    )
+    if restored.returncode != 0:
+        return
+    for key, value in removed_config:
+        _run_git(["config", key, value], cwd=repo_root)
+    _logger.warning("Restored branch %s: a worktree took it during the cleanup", branch_name)
+
+
+def _delete_branch_if_unused(
+    transaction: subprocess.Popen[str],
+    repo_root: str,
+    branch_name: str,
+    created_commit: str,
+    marker: str,
+    removed_config: list[tuple[str, str]],
+    *,
+    ends_at: float,
+) -> tuple[str, str]:
+    """Run a ``git update-ref --stdin`` session that deletes an unused branch.
+
+    :param transaction: The running ``git update-ref --stdin`` process.
+    :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
+    :param branch_name: Branch to delete, e.g. ``"worktree-1a2b3c4d"``.
+    :param created_commit: The commit the branch must still point at.
+    :param marker: The create's marker the branch's config must still carry.
+    :param removed_config: Receives the ``(key, value)`` config entries removed with the branch,
+        other than the marker.
+    :param ends_at: :func:`time.monotonic` value by which the session must end.
+    :returns: git's remaining stdout (``"commit: ok\n"`` once deleted) and why the branch
+        was kept otherwise.
+    :raises WorktreeError: If checking the branch fails.
+    """
+    if transaction.stdin is None or transaction.stdout is None:
+        raise WorktreeError("git update-ref --stdin has no pipes")
+    ref = f"refs/heads/{branch_name}"
+    transaction.stdin.write(f"start\noption no-deref\ndelete {ref} {created_commit}\nprepare\n")
+    transaction.stdin.flush()
+    ending, kept = "", "git update-ref ended before deleting it"
+    # From "prepare: ok" until the session ends, git holds the branch's ref lock.
+    if [transaction.stdout.readline(), transaction.stdout.readline()] == [
+        "start: ok\n",
+        "prepare: ok\n",
+    ]:
+        symbolic = _run_git(["symbolic-ref", "--quiet", ref], cwd=repo_root).returncode == 0
+        section = f"branch.{branch_name}"
+        marker_key = _create_marker_key(branch_name)
+        config = _run_git(["config", "--null", "--get-regexp", r"^branch\."], cwd=repo_root)
+        entries = [
+            (key, value)
+            for key, _, value in (entry.partition("\n") for entry in config.stdout.split("\0"))
+            # git lowercases a key's first and last parts, never the branch name between them.
+            if key.startswith(f"{section}.") and "." not in key[len(section) + 1 :]
+        ]
+        if (marker_key, marker) not in entries:
+            kept = "another command has made it again"
+        elif not symbolic and all(
+            worktree.branch != branch_name for worktree in list_worktrees(repo_path=repo_root)
+        ):
+            removed_config.extend(entry for entry in entries if entry[0] != marker_key)
+            _run_git(["config", "--remove-section", section], cwd=repo_root)
+            ending = "commit\n"
+        else:
+            kept = "it is checked out or no longer a plain branch"
+    # A session that ends without "commit" aborts and releases the lock.
+    try:
+        # A hook's leftover process can hold git's stderr open after git exits.
+        outcome, error = transaction.communicate(
+            ending, timeout=max(0.0, ends_at - time.monotonic())
+        )
+    except subprocess.TimeoutExpired as exc:
+        transaction.kill()
+        partial = exc.stdout.decode() if isinstance(exc.stdout, bytes) else exc.stdout or ""
+        return partial, kept
+    return outcome, error.strip() or kept
+
+
 def _resolve_worktree_path(repo_root: str, branch_name: str) -> Path:
     """Compute a collision-free sibling worktree directory path.
 
@@ -539,12 +778,12 @@ def create_worktree(
     """Create a git worktree with a new — or existing — branch checked out.
 
     Resolves the repo root, picks a collision-free sibling directory,
-    and runs ``git worktree add -b`` (fetching once if ``base_branch``
+    creates the branch and runs ``git worktree add`` (fetching once if ``base_branch``
     isn't locally resolvable). With ``existing_branch`` the branch must
     already exist and not be checked out in any live worktree; stale
     registrations (a worktree whose directory was deleted from disk)
-    are pruned first, and the branch is checked out without ``-b`` —
-    the recreate path for a deleted worktree.
+    are pruned first, and the branch is checked out without being
+    created — the recreate path for a deleted worktree.
 
     :param repo_path: Absolute path inside the source repo — the
         directory the user picked, e.g. ``"/Users/alice/myrepo"``.
@@ -560,14 +799,14 @@ def create_worktree(
     :param timeout_s: Seconds the whole create may take. Fetch,
         ``worktree add`` and ``checkout`` share what remains of it;
         metadata commands keep their own short bound within it. When a failed
-        pinned checkout may need rolling back, those commands stop early
-        so the rollback also finishes within ``timeout_s``. ``None`` uses
-        :data:`WORKTREE_CREATE_BUDGET_S`.
+        create may need rolling back (a new branch or a pinned checkout), those
+        commands stop early so the rollback also finishes within ``timeout_s``.
+        ``None`` uses :data:`WORKTREE_CREATE_BUDGET_S`.
     :returns: The worktree root, branch, and relocated selected directory.
     :raises WorktreeError: If the branch name is invalid, the path is
-        not a git repo, the base ref can't be resolved, or
-        ``git worktree add`` fails (e.g. the branch already exists in
-        create mode, is missing or still checked out in
+        not a git repo, the base ref can't be resolved, the branch can't
+        be created (e.g. it already exists), or ``git worktree add`` fails
+        (e.g. the branch is missing or still checked out in
         existing-branch mode).
     """
     budget_s = WORKTREE_CREATE_BUDGET_S if timeout_s is None else timeout_s
@@ -640,9 +879,9 @@ def _create_worktree(
         raise WorktreeError(
             f"a branch named {branch_name!r} already exists; choose a different branch name"
         )
-    # A pinned checkout (see below) is rolled back if it fails, inside the same budget.
+    # A failed create's new branch or pinned checkout is rolled back inside the same budget.
     work_deadline = deadline
-    if relative_directory:
+    if relative_directory or not existing_branch:
         work_deadline -= min(_GIT_TIMEOUT_S, budget_s * _ROLLBACK_RESERVE_FRACTION)
         _CREATE_DEADLINE.set((work_deadline, budget_s))
     if base_branch is not None:
@@ -673,23 +912,31 @@ def _create_worktree(
     worktree_path = _resolve_worktree_path(repo_root, branch_name)
     worktree_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if existing_branch:
-        # --end-of-options: treat the branch as a rev, never a git flag
-        # (argv-only, no shell). No ``-b`` — the branch already exists.
-        add_args = ["worktree", "add", str(worktree_path), "--end-of-options", branch_name]
-    else:
-        add_args = ["worktree", "add", "-b", branch_name, str(worktree_path)]
+    # --end-of-options: treat the branch as a rev, never a git flag (argv-only, no shell).
+    add_args = ["worktree", "add", str(worktree_path), "--end-of-options", branch_name]
+    created: tuple[str, str] | None = None
+    if not existing_branch:
+        # Creating the branch first shows it is this request's to delete if the add fails.
+        created = _create_branch(repo_path, branch_name, base_branch)
         if validated_commit is not None:
-            # Let Git set up tracking from the requested ref before checking out the pinned commit.
+            # The branch already tracks the requested ref; the pinned commit is checked out below.
             add_args.insert(2, "--no-checkout")
-        if base_branch is not None:
-            add_args += ["--end-of-options", base_branch]
-    # Resolve HEAD in the selected checkout; placement still uses the main repository.
-    result = _run_git_within_budget(
-        add_args, cwd=repo_path, deadline=work_deadline, budget_s=budget_s
-    )
-    if result.returncode != 0:
-        raise _git_error("git worktree add failed", result)
+    try:
+        result = _run_git_within_budget(
+            add_args, cwd=repo_path, deadline=work_deadline, budget_s=budget_s
+        )
+        if result.returncode != 0:
+            raise _git_error("git worktree add failed", result)
+    except WorktreeError:
+        if created is not None:
+            # The cleanup may use the reserve kept back for it.
+            _CREATE_DEADLINE.set((deadline, budget_s))
+            _delete_unused_branch(repo_root, branch_name, *created, deadline=deadline)
+        raise
+    finally:
+        if created is not None:
+            # The add has settled, so the branch is no longer this create's to delete.
+            _clear_create_marker(repo_root, branch_name, created[1])
     if validated_commit is not None:
         try:
             if existing_branch:
