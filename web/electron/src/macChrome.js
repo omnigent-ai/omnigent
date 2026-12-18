@@ -224,6 +224,37 @@ function disableNetworkPrediction(profileDir, profileDirectory) {
   });
 }
 
+// chrome://flags entries that could turn off Chrome's Local Network Access checks (or their
+// Private Network Access predecessors), which the agent relies on for what its own request
+// holds can't see, such as a worker's earliest responses.
+const LOCAL_NETWORK_FLAG_RE =
+  /local-network-access|private-network-access|insecure-private-network/i;
+
+/**
+ * Keep Chrome's Local Network Access checks at their default, on: drop any chrome://flags
+ * entry for them from the profile's Local State before Chrome starts (someone could set one
+ * in the sign-in window). Our command line never sets them; an admin's policy is Chrome's.
+ */
+function keepLocalNetworkAccessOn(userDataDir) {
+  const file = path.join(userDataDir, "Local State");
+  let stat;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new MacChromeError("unsafe_path", `Refusing Chrome Local State ${file}`);
+  }
+  const state = readJson(file);
+  const flags = state.browser?.enabled_labs_experiments;
+  if (!Array.isArray(flags)) return;
+  const kept = flags.filter((flag) => !LOCAL_NETWORK_FLAG_RE.test(String(flag)));
+  if (kept.length === flags.length) return;
+  writeJson(file, { ...state, browser: { ...state.browser, enabled_labs_experiments: kept } });
+}
+
 /**
  * The signed-in profile a managed Google sign-in moved into, read from
  * Chrome's `Local State`; `Default` when none other is signed in.
@@ -619,6 +650,7 @@ class MacChrome {
         );
       }
       ensureSafeDirectory(this.userDataPath, [...this.paths.parts, "profile"]);
+      keepLocalNetworkAccessOn(this.paths.profile);
       const profileDirectory = this.profileDirectory();
       // Every launch, headed sign-in too: a profile a sign-in created gets it before it runs headless.
       disableNetworkPrediction(this.paths.profile, DEFAULT_PROFILE_DIRECTORY);

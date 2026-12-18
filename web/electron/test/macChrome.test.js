@@ -285,6 +285,52 @@ describe("macChrome — preferences", () => {
   );
 });
 
+describe("macChrome — Local Network Access", () => {
+  it("launches with Chrome's Local Network Access checks left on", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake);
+    fs.mkdirSync(owner.paths.profile, { recursive: true });
+    // As if someone turned them off in chrome://flags in the sign-in window.
+    fs.writeFileSync(
+      path.join(owner.paths.profile, "Local State"),
+      JSON.stringify({
+        browser: {
+          enabled_labs_experiments: [
+            "local-network-access-check@2",
+            "private-network-access-send-preflights@2",
+            "block-insecure-private-network-requests@2",
+            "smooth-scrolling@1",
+          ],
+          other: true,
+        },
+        profile: { last_used: "Default" },
+      }),
+    );
+    await owner.ensure();
+    const state = JSON.parse(
+      fs.readFileSync(path.join(owner.paths.profile, "Local State"), "utf8"),
+    );
+    assert.deepEqual(state.browser.enabled_labs_experiments, ["smooth-scrolling@1"]);
+    assert.equal(state.browser.other, true);
+    assert.deepEqual(state.profile, { last_used: "Default" });
+    const [launch] = fake.launches();
+    assert.ok(
+      !launch.argv.some((arg) => /disable-features|LocalNetwork|PrivateNetwork/i.test(arg)),
+      launch.argv.join(" "),
+    );
+  });
+
+  it("refuses a Local State that is a symlink, leaving its target alone", async () => {
+    const owner = makeOwner(fakeChrome());
+    const elsewhere = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-state-")), "s");
+    fs.writeFileSync(elsewhere, "{}");
+    fs.mkdirSync(owner.paths.profile, { recursive: true });
+    fs.symlinkSync(elsewhere, path.join(owner.paths.profile, "Local State"));
+    await assert.rejects(owner.ensure(), { reason: "unsafe_path" });
+    assert.equal(fs.readFileSync(elsewhere, "utf8"), "{}");
+  });
+});
+
 describe("macChrome — the pipe launcher", () => {
   it("keeps listening for the child's errors, so a second one can't crash main", async () => {
     const { EventEmitter } = require("node:events");
