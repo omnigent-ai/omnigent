@@ -23,7 +23,7 @@ export function NewSessionGreeting({
   const greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
   return (
     <header className="new-session-home-heading">
-      <BrandLogo variant="eyes" className="h-12 w-auto shrink-0" />
+      <BrandLogo variant="eyes" className="h-[52px] w-auto shrink-0" />
       {/* An explicitly empty deployment heading hides only the text, never the logo. */}
       {heading ? (
         <h1 className="text-3xl font-normal">
