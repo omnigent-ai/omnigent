@@ -88,7 +88,7 @@ def test_opencode_native_startup_cancel_reaps_serve(
     live_server: str,
 ) -> None:
     """Delete during startup and verify the OpenCode server exits."""
-    resp = http_client.get("/v1/agents")
+    resp = http_client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     agent_id = next(
         (a["id"] for a in resp.json()["data"] if a["name"] == OPENCODE_NATIVE_AGENT_NAME), None
