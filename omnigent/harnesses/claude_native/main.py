@@ -34,7 +34,7 @@ from omnigent.runtime.tool_result_replay import (
     strip_unparseable_image_output,
     tool_result_content_blocks,
 )
-from omnigent.util.http_retry import retry_wait_seconds
+from omnigent.util.http_retry import retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 # termios/tty are POSIX-only and drive the native (tmux/PTY) Claude terminal,
@@ -7517,6 +7517,7 @@ async def _launch_claude_terminal(
     :returns: Terminal resource id.
     :raises click.ClickException: If terminal launch fails.
     """
+    framework_context_public_key = await _read_framework_context_public_key(client, session_id)
     body = _claude_terminal_request(
         claude_args,
         command=command,
@@ -7526,6 +7527,7 @@ async def _launch_claude_terminal(
         claude_config=claude_config,
         append_system_prompt=append_system_prompt,
         allowed_tools=allowed_tools,
+        framework_context_public_key=framework_context_public_key,
     )
     try:
         resp = await client.post(
@@ -7556,6 +7558,25 @@ async def _launch_claude_terminal(
         with contextlib.suppress(Exception):
             await asyncio.to_thread(ClaudeDebugLogFollower(bridge_dir).close, session_id)
         raise
+
+
+async def _read_framework_context_public_key(
+    client: httpx.AsyncClient, session_id: str
+) -> str | None:
+    """Read a runner's public verifier, falling back for older runners."""
+    try:
+        response = await wait_out_rate_limits(
+            lambda: client.get(
+                f"/v1/sessions/{url_component(session_id)}/resources/claude-framework-context-key",
+                timeout=10.0,
+            )
+        )
+    except httpx.HTTPError:
+        return None
+    if response.status_code != 200:
+        return None
+    public_key = response.json().get("public_key")
+    return public_key if isinstance(public_key, str) and public_key else None
 
 
 async def _find_running_claude_terminal(
@@ -7673,6 +7694,7 @@ def _claude_terminal_request(
     claude_config: ClaudeNativeUcodeConfig | None = None,
     append_system_prompt: str | None = None,
     allowed_tools: tuple[str, ...] = (),
+    framework_context_public_key: str | None = None,
 ) -> _JsonObject:
     """
     Build the terminal resource creation body for Claude Code.
@@ -7692,6 +7714,7 @@ def _claude_terminal_request(
         framework guidance to append to Claude Code's system prompt.
     :param allowed_tools: Optional narrowly scoped Claude tools preapproved
         for this native session.
+    :param framework_context_public_key: Public verifier issued by the runner.
     :returns: JSON body for ``POST /resources/terminals``.
     """
     claude_args = _merge_default_model_arg(
@@ -7708,6 +7731,7 @@ def _claude_terminal_request(
         model_overrides=claude_config.model_overrides if claude_config is not None else None,
         append_system_prompt=append_system_prompt,
         allowed_tools=allowed_tools,
+        framework_context_public_key=framework_context_public_key,
     )
     # Let a registered launcher plugin (e.g. a wrapper such as isaac) rewrite the
     # command/args to wrap the same fully-augmented Claude launch. Identity by

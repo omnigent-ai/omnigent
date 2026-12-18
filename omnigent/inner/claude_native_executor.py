@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import logging
 import os
+import secrets
 import shutil
 import threading
 from collections.abc import AsyncIterator, Callable
@@ -16,6 +17,7 @@ from pathlib import Path
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
@@ -28,12 +30,16 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeTerminalDialog,
     ClaudeTerminalExited,
     ClaudeUserPromptPending,
+    FrameworkContextUnavailable,
     TmuxSessionNotAdvertised,
+    add_pending_framework_context,
     cancellable_injection,
     claude_pane_ready,
+    framework_context_protocol_enabled,
     has_pending_user_prompt,
     inject_slash_command,
     inject_user_message,
+    injecting_entry,
     input_box_reads_clear,
     is_auth_slash_command,
     kill_session,
@@ -43,9 +49,13 @@ from omnigent.harnesses.claude_native.bridge import (
     read_model_env,
     read_model_picker_values,
     read_transcript_path,
+    remember_attachment_context,
+    remove_pending_framework_context,
     terminal_dialog_pending,
+    withdraw_pending_framework_sender,
 )
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.executor import (
     EnqueuedContent,
     Executor,
@@ -81,6 +91,10 @@ _STALE_SESSION_MESSAGE = (
     "Claude native session is no longer active after /clear; "
     "open the latest conversation and retry."
 )
+_FRAMEWORK_CONTEXT_FAILURE_NOTICE = (
+    "Omnigent could not attach trusted sender context because the local context queue "
+    "became unavailable. Attachment guidance below is still best effort."
+)
 
 # Hold refusals raised before typing until the person answers or frees the box.
 # Report the result before the server's 600 s pending-input lifetime ends.
@@ -107,6 +121,15 @@ def _can_hold_refusal(
     if isinstance(exc, ClaudeTerminalDialog):
         return isinstance(exc, ClaudeInputBoxOccupied) or exc.awaits_answer
     return True
+
+
+def _refused_before_submit(exc: BaseException) -> bool:
+    """Whether a refusal proves the prompt was never submitted."""
+    if isinstance(exc, ClaudeMessageNotAccepted):
+        return True
+    return isinstance(
+        exc, (ClaudeUserPromptPending, ClaudeTerminalDialog, ClaudeComposerNotCleared)
+    ) and _can_hold_refusal(exc)
 
 
 class ClaudeNativeExecutor(Executor):
@@ -146,6 +169,13 @@ class ClaudeNativeExecutor(Executor):
         # ``/model`` when the model actually changes. Seeded lazily from the
         # spawn ``launch_model`` on the first turn (``None`` = not yet known).
         self._applied_model: str | None = None
+        self._framework_context_key = os.environ.get(CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR)
+        self._framework_context_protocol = framework_context_protocol_enabled(
+            self._bridge_dir, self._framework_context_key
+        )
+        self._framework_context_disabled = False
+        self._framework_context_warning_logged = False
+        self._framework_context_failure_notice_pending = False
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` because output is emitted by the transcript forwarder."""
@@ -153,6 +183,10 @@ class ClaudeNativeExecutor(Executor):
 
     def supports_live_message_queue(self) -> bool:
         """:returns: ``True`` because messages can be injected mid-turn."""
+        return True
+
+    def preserves_framework_notices(self) -> bool:
+        """:returns: ``True`` because the prompt hook consumes trusted context blocks."""
         return True
 
     async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:
@@ -184,9 +218,7 @@ class ClaudeNativeExecutor(Executor):
             return False
         try:
             async with self._inject_lock:
-                # Claude queues a live message mid-turn and runs its prompt hook later,
-                # after other messages, so a sender named now could attach to another.
-                await self._inject_prompt(text, framework_notices(content, written=False))
+                await self._inject_prompt(text, content)
         except RuntimeError:
             return False
         return True
@@ -194,15 +226,13 @@ class ClaudeNativeExecutor(Executor):
     async def _inject_turn(
         self,
         text: str,
-        notices: list[str],
+        content: EnqueuedContent,
         wanted_model: str | None,
         wanted_model_arg: str | None,
     ) -> None:
         """Apply a routed ``/model`` switch, then inject the message, in one lock hold."""
         async with self._inject_lock:
             self._require_active_session()
-            context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
-            context_path.unlink(missing_ok=True)
             if wanted_model_arg is not None:
                 # Accepted trade-off: ``/model <id>`` also saves the
                 # pick as the person's global default for new Claude
@@ -221,7 +251,7 @@ class ClaudeNativeExecutor(Executor):
                 # Track the routed id, not the alias: the next turn's
                 # comparison is against what routing asked for.
                 self._applied_model = wanted_model
-            await self._inject_prompt(text, notices)
+            await self._inject_prompt(text, content)
 
     async def _hold_message(self, refusal: RuntimeError, deadline: float) -> bool:
         """
@@ -351,23 +381,121 @@ class ClaudeNativeExecutor(Executor):
             ),
         )
 
-    async def _inject_prompt(self, text: str, notices: list[str]) -> None:
-        """Inject user text with one-shot context while holding the injection lock."""
+    async def _inject_prompt(self, text: str, content: EnqueuedContent) -> None:
+        """Inject user text once, with best-effort one-shot framework context."""
         self._require_active_session()
-        context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
-        prompt_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
-        context_path.unlink(missing_ok=True)
-        prompt_path.unlink(missing_ok=True)
-        if notices:
-            # Written first: the hook only starts once the context file exists.
-            prompt_path.write_text(text, encoding="utf-8")
-            context_path.write_text("\n\n".join(notices), encoding="utf-8")
-        try:
-            await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
-        except BaseException:
+        if not self._framework_context_protocol:
+            self._framework_context_protocol = framework_context_protocol_enabled(
+                self._bridge_dir, self._framework_context_key
+            )
+        attachment_notice = "\n\n".join(framework_notices(content, written=False))
+        sender_notice = "\n\n".join(framework_notices(content, attachments=False))
+        if not self._framework_context_protocol:
+            # A live terminal retains the hook settings it launched with. Its legacy
+            # file can carry attachment guidance, but cannot prove sender identity.
+            context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
+            prompt_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
             context_path.unlink(missing_ok=True)
             prompt_path.unlink(missing_ok=True)
+            if attachment_notice:
+                prompt_path.write_text(text, encoding="utf-8")
+                context_path.write_text(attachment_notice, encoding="utf-8")
+            try:
+                await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
+            except BaseException:
+                context_path.unlink(missing_ok=True)
+                prompt_path.unlink(missing_ok=True)
+                raise
+            return
+
+        entry_id = secrets.token_hex(16)
+        failure_notice_saved = False
+        if self._framework_context_disabled:
+            fallback_notice = "\n\n".join(
+                filter(
+                    None,
+                    (
+                        _FRAMEWORK_CONTEXT_FAILURE_NOTICE
+                        if self._framework_context_failure_notice_pending
+                        else "",
+                        attachment_notice,
+                    ),
+                )
+            )
+            fallback_saved = await to_thread_joined(
+                remember_attachment_context,
+                self._bridge_dir,
+                text,
+                fallback_notice,
+                entry_id,
+                signing_key=self._framework_context_key,
+            )
+            failure_notice_saved = bool(
+                self._framework_context_failure_notice_pending and fallback_saved
+            )
+        else:
+            try:
+                await to_thread_joined(
+                    add_pending_framework_context,
+                    self._bridge_dir,
+                    text,
+                    sender_notice,
+                    entry_id,
+                    attachment_notice=attachment_notice,
+                    signing_key=self._framework_context_key,
+                )
+            except FrameworkContextUnavailable:
+                self._framework_context_disabled = True
+                self._framework_context_failure_notice_pending = True
+                fallback_notice = "\n\n".join(
+                    filter(
+                        None,
+                        (
+                            _FRAMEWORK_CONTEXT_FAILURE_NOTICE,
+                            attachment_notice,
+                        ),
+                    )
+                )
+                fallback_saved = await to_thread_joined(
+                    remember_attachment_context,
+                    self._bridge_dir,
+                    text,
+                    fallback_notice,
+                    entry_id,
+                    signing_key=self._framework_context_key,
+                )
+                failure_notice_saved = fallback_saved
+                if not self._framework_context_warning_logged:
+                    self._framework_context_warning_logged = True
+                    _logger.warning(
+                        "Claude sender context disabled for this launch after a queue failure",
+                        exc_info=True,
+                        extra={
+                            "session_id": self._request_session_id,
+                            "attachment_fallback_saved": fallback_saved,
+                        },
+                    )
+        try:
+            with injecting_entry(entry_id):
+                await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
+        except BaseException as exc:
+            if _refused_before_submit(exc):
+                await to_thread_joined(
+                    remove_pending_framework_context, self._bridge_dir, entry_id
+                )
+            else:
+                if failure_notice_saved:
+                    self._framework_context_failure_notice_pending = False
+                await to_thread_joined(
+                    withdraw_pending_framework_sender,
+                    self._bridge_dir,
+                    entry_id,
+                    signing_key=self._framework_context_key,
+                )
             raise
+        else:
+            if failure_notice_saved:
+                self._framework_context_failure_notice_pending = False
 
     def _require_active_session(self) -> None:
         """Reject queued input if /clear replaced its conversation while it waited."""
@@ -415,8 +543,8 @@ class ClaudeNativeExecutor(Executor):
         if not _session_is_active(self._bridge_dir, self._request_session_id):
             yield ExecutorError(message=_STALE_SESSION_MESSAGE, undelivered=True)
             return
-        text = _latest_user_text(messages, self._bridge_dir)
-        notices = _latest_framework_notices(messages)
+        content = _latest_user_content(messages)
+        text = _content_to_text(content, self._bridge_dir)
         if not text:
             yield ExecutorError(message="Claude native turn had no user text to send")
             return
@@ -468,7 +596,7 @@ class ClaudeNativeExecutor(Executor):
                 hold_deadline: float | None = None
                 while True:
                     try:
-                        await self._inject_turn(text, notices, wanted_model, wanted_model_arg)
+                        await self._inject_turn(text, content, wanted_model, wanted_model_arg)
                         break
                     except (
                         ClaudeUserPromptPending,
@@ -782,22 +910,11 @@ def _delivery_disk_full(bridge_dir: Path) -> bool:
     return False
 
 
-def _latest_user_text(messages: list[Message], bridge_dir: Path) -> str:
-    """
-    Return the latest user text from executor messages.
-
-    Multimodal content blocks (images, files) are materialized to the
-    session attachment cache and referenced by path in the returned text so
-    Claude Code can read them via its Read tool.
-
-    :param messages: Conversation history in executor message shape.
-    :param bridge_dir: Session bridge path identifying the attachment cache.
-    :returns: Concatenated latest user message text, or ``""`` when
-        no user text is present.
-    """
+def _latest_user_content(messages: list[Message]) -> EnqueuedContent:
+    """Keep the latest user text and its transient framework notices together."""
     for message in reversed(messages):
         if message.get("role") == "user":
-            return _content_to_text(message.get("content"), bridge_dir)
+            return message.get("content") or ""
     return ""
 
 
@@ -838,11 +955,3 @@ def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
         parts = attachment_lines + text_parts
         return "\n\n".join(parts)
     return ""
-
-
-def _latest_framework_notices(messages: list[Message]) -> list[str]:
-    """Return framework context attached to the latest user turn."""
-    for message in reversed(messages):
-        if message.get("role") == "user":
-            return framework_notices(message.get("content"))
-    return []

@@ -498,6 +498,35 @@ def test_claude_terminal_request_injects_claude_config(tmp_path, monkeypatch) ->
     assert all("sk-sentinel-do-not-use" not in arg for arg in args)
     assert settings["apiKeyHelper"] == "printf %s sk-sentinel-do-not-use"
     assert "hooks" in settings
+
+
+@pytest.mark.asyncio
+async def test_local_wrapper_reads_runner_public_key_before_building_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wrapper and runner may be different processes with different registries."""
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(200, json={"public_key": "runner-public-key"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://runner"
+    ) as client:
+        public_key = await claude_native._read_framework_context_public_key(client, "conv_test")
+
+    assert public_key == "runner-public-key"
+    assert seen_paths == ["/v1/sessions/conv_test/resources/claude-framework-context-key"]
+    body = claude_native._claude_terminal_request(
+        (),
+        command="claude",
+        bridge_dir=_test_bridge_dir(tmp_path, monkeypatch),
+        framework_context_public_key=public_key,
+    )
+    settings = _load_invocation_settings(body["spec"]["args"])
+    command = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    assert "runner-public-key" in command
     assert "modelOverrides" not in settings
 
 

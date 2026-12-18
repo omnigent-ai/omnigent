@@ -439,6 +439,25 @@ def register_resource_routes(
             order=order,
         )
 
+    @app.get("/v1/sessions/{session_id}/resources/claude-framework-context-key")
+    async def get_claude_framework_context_key(session_id: str) -> JSONResponse:
+        """Return only the public verifier owned by this session's runner."""
+        from omnigent.harnesses.claude_native.bridge import (
+            bridge_dir_for_bridge_id,
+            framework_context_public_key,
+        )
+
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=session_id,
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "public_key": framework_context_public_key(bridge_dir_for_bridge_id(bridge_id))
+            },
+        )
+
     @app.post("/v1/sessions/{session_id}/resources/terminals")
     async def create_session_terminal(
         session_id: str,

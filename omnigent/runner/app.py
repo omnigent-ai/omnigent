@@ -6712,9 +6712,11 @@ def create_runner_app(
             BRIDGE_ID_LABEL_KEY,
             TOOLS_CHANGED_READY_TIMEOUT_S,
             ClaudeBridgeNotReady,
+            FrameworkContextVerification,
             bridge_dir_for_bridge_id,
             post_tools_changed,
             start_tool_relay,
+            verify_pending_framework_context,
         )
 
         workflows_enabled = await server_workflows_enabled(server_client)
@@ -6983,6 +6985,20 @@ def create_runner_app(
                     extra={"session_id": _captured_session_id},
                 )
 
+        def _verify_framework_context(entry: dict[str, str]) -> FrameworkContextVerification:
+            terminal_registry = resource_registry.terminal_registry
+            instance = (
+                None
+                if terminal_registry is None
+                else terminal_registry.get(_captured_session_id, "claude", "main")
+            )
+            return verify_pending_framework_context(
+                bridge_dir,
+                entry,
+                instance.socket_path if instance is not None and instance.running else None,
+                instance.tmux_target if instance is not None and instance.running else None,
+            )
+
         try:
             if current is not None and current.bridge_dir == bridge_dir:
                 # Native policy hooks can cache the relay URL/token at startup.
@@ -7001,6 +7017,7 @@ def create_runner_app(
                         policy_client=server_client,
                         session_id=session_id,
                         file_change_observer=_observe_native_file_changes,
+                        framework_context_verifier=_verify_framework_context,
                     )
         except (OSError, RuntimeError):
             _logger.warning(

@@ -2730,6 +2730,7 @@ async def _capture_launch_argv(
     monkeypatch: pytest.MonkeyPatch,
     *,
     keep_alive_after_exit: bool,
+    name: str = "bash",
 ) -> list[str]:
     """
     Launch a terminal with mocked tmux and return the single setup argv.
@@ -2737,6 +2738,7 @@ async def _capture_launch_argv(
     :param tmp_path: Temporary directory for the fake tmux socket.
     :param monkeypatch: Pytest monkeypatch fixture.
     :param keep_alive_after_exit: Value for the instance's opt-in flag.
+    :param name: Harness name whose tmux session is launched.
     :returns: The flattened tmux launch argv.
     """
     captured: list[list[str]] = []
@@ -2762,7 +2764,7 @@ async def _capture_launch_argv(
     )
 
     instance = TerminalInstance(
-        name="bash",
+        name=name,
         session_key="s1",
         socket_path=tmp_path / "tmux.sock",
         private_dir=tmp_path,
@@ -3211,6 +3213,38 @@ async def test_launch_enables_tmux_mouse_mode(
     cmd = await _capture_launch_argv(tmp_path, monkeypatch, keep_alive_after_exit=False)
     assert contains_subsequence(cmd, ["set-option", "-g", "mouse", "on"])
     assert not contains_subsequence(cmd, ["set-option", "-g", "mouse", "off"])
+
+
+@pytest.mark.asyncio
+async def test_claude_launch_disables_sender_proof_after_outside_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cmd = await _capture_launch_argv(
+        tmp_path, monkeypatch, keep_alive_after_exit=False, name="claude"
+    )
+
+    assert contains_subsequence(cmd, ["set-option", "-g", "@other_writes", "0"])
+    assert contains_subsequence(
+        cmd,
+        [
+            "set-hook",
+            "-g",
+            "after-send-keys",
+            'set-option -gF @other_writes "#{e|+:#{@other_writes},1}"',
+        ],
+    )
+    assert contains_subsequence(
+        cmd,
+        [
+            "set-hook",
+            "-g",
+            "client-attached[1]",
+            "if-shell -F '#{client_control_mode}' '' "
+            "'set-option -gF @other_writes \"#{e|+:#{@other_writes},1}\"'",
+        ],
+    )
+    assert contains_subsequence(cmd, ["set-option", "-g", "@track_input", "1"])
 
 
 @pytest.mark.asyncio

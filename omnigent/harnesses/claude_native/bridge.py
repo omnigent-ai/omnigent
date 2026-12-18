@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import functools
 import hashlib
@@ -127,10 +128,102 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 # The prompt that context belongs to, so a prompt Claude queued earlier can't take it.
 CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
+CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE = "pending_framework_context.v2.json"
+CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE = "pending_attachment_context.v2.json"
+CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE = "framework_context_protocol.json"
+CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR = "HARNESS_CLAUDE_NATIVE_CONTEXT_KEY"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
 CLAUDE_INSTRUCTIONS_UPDATE_FILE = "instructions_update.txt"
 CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE = "startup_instructions_update.txt"
+
+_FRAMEWORK_CONTEXT_PROTOCOL = 2
+_FRAMEWORK_CONTEXT_MAX_RECORDS = 32
+_FRAMEWORK_CONTEXT_MAX_BYTES = 64 * 1024
+_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S = 0.25
+_FRAMEWORK_CONTEXT_KEYS_LOCK = threading.Lock()
+_FRAMEWORK_CONTEXT_KEYS: dict[str, str] = {}
+
+
+class FrameworkContextVerification(NamedTuple):
+    """Runner proof for one file-backed framework-context record."""
+
+    record_authenticated: bool
+    sender_verified: bool
+
+
+def _framework_context_key_for_runner(bridge_dir: Path) -> str:
+    """Return this runner process's secret for one bridge directory."""
+    key = os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+    with _FRAMEWORK_CONTEXT_KEYS_LOCK:
+        return _FRAMEWORK_CONTEXT_KEYS.setdefault(key, secrets.token_hex(32))
+
+
+def _registered_framework_context_key(bridge_dir: Path) -> str | None:
+    key = os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+    with _FRAMEWORK_CONTEXT_KEYS_LOCK:
+        return _FRAMEWORK_CONTEXT_KEYS.get(key)
+
+
+def _framework_context_private_key(signing_key: str):
+    """Derive one runner-owned signing key without persisting the secret."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    seed = hashlib.sha256(f"claude-framework-context:{signing_key}".encode()).digest()
+    return Ed25519PrivateKey.from_private_bytes(seed)
+
+
+def _framework_context_public_key_from_signing_key(signing_key: str) -> str:
+    from cryptography.hazmat.primitives import serialization
+
+    raw = (
+        _framework_context_private_key(signing_key)
+        .public_key()
+        .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    )
+    return base64.urlsafe_b64encode(raw).decode()
+
+
+def framework_context_public_key(bridge_dir: Path) -> str:
+    """Return the public verifier for one runner-owned bridge secret."""
+    return _framework_context_public_key_from_signing_key(
+        _framework_context_key_for_runner(bridge_dir)
+    )
+
+
+def _framework_context_signed_bytes(entry: Mapping[str, str]) -> bytes:
+    signed = {
+        key: entry.get(key, "") for key in ("id", "prompt", "retry_prompt", "attachment", "sender")
+    }
+    payload = json.dumps(signed, sort_keys=True, separators=(",", ":")).encode()
+    return b"record\0" + payload
+
+
+def _framework_context_signature(entry: Mapping[str, str], signing_key: str) -> str:
+    signature = _framework_context_private_key(signing_key).sign(
+        _framework_context_signed_bytes(entry)
+    )
+    return base64.urlsafe_b64encode(signature).decode()
+
+
+def _signed_hook_response(
+    bridge_dir: Path,
+    challenge: str,
+    payload: Mapping[str, object],
+    response: bytes,
+) -> bytes:
+    """Sign one non-empty hook response against its request and challenge."""
+    request = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    signed = b"response\0" + challenge.encode() + b"\0" + request + b"\0" + response
+    signing_key = _framework_context_key_for_runner(bridge_dir)
+    signature = _framework_context_private_key(signing_key).sign(signed)
+    return json.dumps(
+        {
+            "payload": base64.urlsafe_b64encode(response).decode(),
+            "signature": base64.urlsafe_b64encode(signature).decode(),
+        },
+        separators=(",", ":"),
+    ).encode()
 
 
 def write_instructions_update(bridge_dir: Path, text: str) -> None:
@@ -141,6 +234,378 @@ def write_instructions_update(bridge_dir: Path, text: str) -> None:
 def write_startup_instructions_update(bridge_dir: Path, text: str) -> None:
     """Replace the persistent project update without changing other startup context."""
     _write_private_file(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE, text)
+
+
+class FrameworkContextUnavailable(RuntimeError):
+    """A bounded framework-context queue could not accept another record."""
+
+
+def framework_context_protocol_enabled(bridge_dir: Path, signing_key: str | None = None) -> bool:
+    """Whether this terminal launched with the bounded runner-side protocol."""
+    try:
+        data = _read_json_file(bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE)
+    except OSError:
+        return False
+    return (
+        signing_key is not None
+        and data.get("version") == _FRAMEWORK_CONTEXT_PROTOCOL
+        and data.get("public_key") == _framework_context_public_key_from_signing_key(signing_key)
+    )
+
+
+def _framework_context_lock(bridge_dir: Path) -> FileLock:
+    return FileLock(str(bridge_dir / f"{CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE}.lock"), mode=0o600)
+
+
+def _attachment_context_lock(bridge_dir: Path) -> FileLock:
+    return FileLock(str(bridge_dir / f"{CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE}.lock"), mode=0o600)
+
+
+def _submitted_prompt_digest(submitted: str) -> str:
+    """Hash the actual bytes Claude receives after paste rewriting."""
+    payload = _paste_payload_bytes(submitted).rstrip(b"\r")
+    if payload.endswith(b"\\"):
+        payload += b"\r"
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _framework_prompt_digests(prompt: str) -> tuple[str, str]:
+    """Hash the first submission and the possible unknown-command retry."""
+    submitted = _escape_unsupported_slash_command(prompt)
+    retry = (
+        _escape_slash_command_text(prompt)
+        if _passthrough_slash_command_name(prompt)
+        else submitted
+    )
+    return _submitted_prompt_digest(submitted), _submitted_prompt_digest(retry)
+
+
+def _read_framework_context_queue(bridge_dir: Path) -> list[dict[str, str]]:
+    data = _read_json_file(bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE)
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        return []
+    return [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and all(isinstance(entry.get(key), str) for key in ("id", "prompt", "attachment"))
+        and isinstance(entry.get("retry_prompt", ""), str)
+        and isinstance(entry.get("sender", ""), str)
+    ]
+
+
+def _write_framework_context_queue(bridge_dir: Path, entries: list[dict[str, str]]) -> None:
+    path = bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE
+    if not entries:
+        path.unlink(missing_ok=True)
+        return
+    raw = json.dumps({"entries": entries}, separators=(",", ":"))
+    if len(raw.encode("utf-8")) > _FRAMEWORK_CONTEXT_MAX_BYTES:
+        raise FrameworkContextUnavailable("framework context queue reached 64 KiB")
+    _write_private_file(path, raw)
+
+
+def _read_attachment_context_queue(bridge_dir: Path) -> list[dict[str, str]]:
+    data = _read_json_file(bridge_dir / CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE)
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        return []
+    return [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and all(isinstance(entry.get(key), str) for key in ("id", "prompt", "attachment"))
+        and isinstance(entry.get("retry_prompt", ""), str)
+    ]
+
+
+def _write_attachment_context_queue(bridge_dir: Path, entries: list[dict[str, str]]) -> None:
+    path = bridge_dir / CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE
+    if not entries:
+        path.unlink(missing_ok=True)
+        return
+    raw = json.dumps({"entries": entries}, separators=(",", ":"))
+    if len(raw.encode("utf-8")) > _FRAMEWORK_CONTEXT_MAX_BYTES:
+        raise FrameworkContextUnavailable("attachment context queue reached 64 KiB")
+    _write_private_file(path, raw)
+
+
+def clear_pending_framework_context(bridge_dir: Path) -> None:
+    """Start a new protocol launch without records from an earlier process."""
+    if not bridge_dir.is_dir():
+        return
+    try:
+        with _framework_context_lock(bridge_dir).acquire(
+            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+        ):
+            _write_framework_context_queue(bridge_dir, [])
+        with _attachment_context_lock(bridge_dir).acquire(
+            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+        ):
+            _write_attachment_context_queue(bridge_dir, [])
+    except (FileLockTimeout, OSError) as exc:
+        raise FrameworkContextUnavailable("framework context queue could not be cleared") from exc
+
+
+def add_pending_framework_context(
+    bridge_dir: Path,
+    prompt: str,
+    sender_notice: str,
+    entry_id: str,
+    *,
+    attachment_notice: str = "",
+    signing_key: str | None = None,
+) -> None:
+    """Add one bounded record before its prompt is typed into Claude."""
+    prompt_digest, retry_digest = _framework_prompt_digests(prompt)
+    entry = {
+        "id": entry_id,
+        "prompt": prompt_digest,
+        "retry_prompt": retry_digest,
+        "attachment": attachment_notice,
+        "sender": sender_notice,
+    }
+    if signing_key is not None:
+        entry["signature"] = _framework_context_signature(entry, signing_key)
+    try:
+        with _framework_context_lock(bridge_dir).acquire(
+            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+        ):
+            entries = _read_framework_context_queue(bridge_dir)
+            if len(entries) >= _FRAMEWORK_CONTEXT_MAX_RECORDS:
+                raise FrameworkContextUnavailable("framework context queue reached 32 records")
+            _write_framework_context_queue(bridge_dir, [*entries, entry])
+    except FileLockTimeout as exc:
+        raise FrameworkContextUnavailable("framework context queue lock timed out") from exc
+    except OSError as exc:
+        raise FrameworkContextUnavailable("framework context queue write failed") from exc
+
+
+def remember_attachment_context(
+    bridge_dir: Path,
+    prompt: str,
+    attachment_notice: str,
+    entry_id: str,
+    *,
+    signing_key: str | None = None,
+) -> bool:
+    """Persist attachment-only guidance when the primary queue is unavailable."""
+    if not attachment_notice:
+        return True
+    prompt_digest, retry_digest = _framework_prompt_digests(prompt)
+    entry = {
+        "id": entry_id,
+        "prompt": prompt_digest,
+        "retry_prompt": retry_digest,
+        "attachment": attachment_notice,
+    }
+    if signing_key is not None:
+        entry["signature"] = _framework_context_signature(entry, signing_key)
+    try:
+        with _attachment_context_lock(bridge_dir).acquire(
+            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+        ):
+            entries = _read_attachment_context_queue(bridge_dir)
+            if len(entries) >= _FRAMEWORK_CONTEXT_MAX_RECORDS:
+                return False
+            _write_attachment_context_queue(bridge_dir, [*entries, entry])
+    except (FileLockTimeout, OSError, RuntimeError):
+        return False
+    return True
+
+
+def remove_pending_framework_context(bridge_dir: Path, entry_id: str) -> None:
+    """Remove a record after a refusal that proves its prompt was not submitted."""
+    try:
+        with _framework_context_lock(bridge_dir).acquire(
+            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+        ):
+            entries = _read_framework_context_queue(bridge_dir)
+            _write_framework_context_queue(
+                bridge_dir, [entry for entry in entries if entry.get("id") != entry_id]
+            )
+    except (FileLockTimeout, OSError, FrameworkContextUnavailable):
+        pass
+    try:
+        with _attachment_context_lock(bridge_dir).acquire(
+            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+        ):
+            entries = _read_attachment_context_queue(bridge_dir)
+            _write_attachment_context_queue(
+                bridge_dir, [entry for entry in entries if entry.get("id") != entry_id]
+            )
+    except (FileLockTimeout, OSError, FrameworkContextUnavailable):
+        pass
+
+
+def withdraw_pending_framework_sender(
+    bridge_dir: Path, entry_id: str, *, signing_key: str | None = None
+) -> None:
+    """Keep attachment guidance after an uncertain submit, but drop its sender."""
+    try:
+        with _framework_context_lock(bridge_dir).acquire(
+            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+        ):
+            entries = _read_framework_context_queue(bridge_dir)
+            withdrawn = []
+            for entry in entries:
+                if entry.get("id") != entry_id:
+                    withdrawn.append(entry)
+                    continue
+                updated = {**entry, "sender": ""}
+                if signing_key is None:
+                    updated.pop("signature", None)
+                else:
+                    updated["signature"] = _framework_context_signature(updated, signing_key)
+                withdrawn.append(updated)
+            if withdrawn != entries:
+                _write_framework_context_queue(bridge_dir, withdrawn)
+    except (FileLockTimeout, OSError, FrameworkContextUnavailable):
+        pass
+
+
+_INJECTED_ENTRY: ContextVar[str | None] = ContextVar("claude_injected_entry", default=None)
+
+
+@contextlib.contextmanager
+def injecting_entry(entry_id: str) -> Iterator[None]:
+    """Stamp the injector's submit without putting metadata in the prompt."""
+    token = _INJECTED_ENTRY.set(entry_id)
+    try:
+        yield
+    finally:
+        _INJECTED_ENTRY.reset(token)
+
+
+def _take_runner_submission_id(socket_path: str, tmux_target: str) -> str | None:
+    """Consume runner-side tmux proof; sandboxed hooks never open this socket."""
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                socket_path,
+                "display-message",
+                "-p",
+                "-t",
+                tmux_target,
+                "#{@track_input}:#{@other_writes}:#{@submitted_entry}",
+                ";",
+                "set-option",
+                "-gu",
+                "@submitted_entry",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=1.0,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    tracked, _, state = result.stdout.strip().partition(":")
+    other_writes, _, entry_id = state.partition(":")
+    return entry_id if tracked == "1" and other_writes == "0" and entry_id else None
+
+
+def verify_pending_framework_context(
+    bridge_dir: Path,
+    entry: dict[str, str],
+    socket_path: Path | str | None,
+    tmux_target: str | None,
+) -> FrameworkContextVerification:
+    """Verify an executor-signed record against the runner-owned pane."""
+    signing_key = _registered_framework_context_key(bridge_dir)
+    if signing_key is None or not verify_pending_framework_context_record(
+        entry, _framework_context_public_key_from_signing_key(signing_key)
+    ):
+        return FrameworkContextVerification(False, False)
+    sender_verified = (
+        socket_path is not None
+        and tmux_target is not None
+        and _take_runner_submission_id(str(socket_path), tmux_target) == entry.get("id")
+    )
+    return FrameworkContextVerification(True, sender_verified)
+
+
+def verify_pending_framework_context_record(
+    entry: Mapping[str, str], public_key_encoded: str
+) -> bool:
+    """Verify a whole queue record using the runner-issued public key."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    try:
+        public_key = base64.b64decode(public_key_encoded, altchars=b"-_", validate=True)
+        signature = base64.b64decode(entry.get("signature", ""), altchars=b"-_", validate=True)
+        Ed25519PublicKey.from_public_bytes(public_key).verify(
+            signature, _framework_context_signed_bytes(entry)
+        )
+    except (InvalidSignature, TypeError, ValueError):
+        return False
+    return True
+
+
+def take_pending_framework_context(
+    bridge_dir: Path,
+    prompt: str | None,
+    *,
+    context_verifier: Callable[[dict[str, str]], FrameworkContextVerification] | None = None,
+) -> str | None:
+    """Consume one prompt record, naming its sender only with runner-side proof."""
+    if prompt is None:
+        return None
+    digest = _submitted_prompt_digest(prompt)
+    entry: dict[str, str] | None = None
+    duplicate = False
+    try:
+        with _framework_context_lock(bridge_dir).acquire(
+            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+        ):
+            entries = _read_framework_context_queue(bridge_dir)
+            matches = [
+                candidate
+                for candidate in entries
+                if digest in (candidate["prompt"], candidate.get("retry_prompt"))
+            ]
+            if matches:
+                entry = matches[0]
+                duplicate = len(matches) != 1
+                entries.remove(entry)
+                _write_framework_context_queue(bridge_dir, entries)
+    except (FileLockTimeout, OSError, FrameworkContextUnavailable):
+        entry = None
+    if entry is None:
+        try:
+            with _attachment_context_lock(bridge_dir).acquire(
+                timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+            ):
+                entries = _read_attachment_context_queue(bridge_dir)
+                matches = [
+                    candidate
+                    for candidate in entries
+                    if digest in (candidate["prompt"], candidate.get("retry_prompt"))
+                ]
+                if matches:
+                    entry = matches[0]
+                    entries.remove(entry)
+                    _write_attachment_context_queue(bridge_dir, entries)
+        except (FileLockTimeout, OSError, FrameworkContextUnavailable):
+            entry = None
+    if entry is None:
+        return None
+    verification = FrameworkContextVerification(False, False)
+    if context_verifier is not None:
+        try:
+            verification = context_verifier(entry)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            verification = FrameworkContextVerification(False, False)
+    if not verification.record_authenticated:
+        return None
+    sender = entry.get("sender", "") if verification.sender_verified and not duplicate else ""
+    return "\n\n".join(filter(None, (entry.get("attachment", ""), sender))) or None
 
 
 _logger = logging.getLogger(__name__)
@@ -298,6 +763,8 @@ _connection_warning_folders: dict[Path, None] = {}
 # commands can discover the live relay without a JSON parser. Re-written
 # on every relay start, so hooks survive runner restarts (new port).
 _TOOL_RELAY_ENV_FILE = "tool_relay.env"
+# Inert coordinates for hook responses that can add model-visible context.
+_TOOL_RELAY_HOOK_COORDS_FILE = "tool_relay_hook.coords"
 # The terminal's launch ids, which hooks that post to the relay send as headers
 # because the runner records lifecycle evidence outside the terminal's environment.
 _TERMINAL_ENV_HEADERS = (
@@ -1985,9 +2452,11 @@ def build_claude_native_spawn_env(
         :class:`ClaudeNativeExecutor`.
     """
     resolved_bridge_id = bridge_id or conversation_id
+    bridge_dir = bridge_dir_for_bridge_id(resolved_bridge_id)
     return {
-        BRIDGE_DIR_ENV_VAR: str(bridge_dir_for_bridge_id(resolved_bridge_id)),
+        BRIDGE_DIR_ENV_VAR: str(bridge_dir),
         REQUEST_SESSION_ID_ENV_VAR: conversation_id,
+        CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR: _framework_context_key_for_runner(bridge_dir),
     }
 
 
@@ -2701,12 +3170,20 @@ def _python_hook_command(parts: list[str]) -> str:
     return _pin_runner_tmpdir(shlex.join(parts))
 
 
-def _relay_hook_command(bridge_dir: Path, path: str, python_command: str) -> str:
+def _relay_hook_command(
+    bridge_dir: Path,
+    path: str,
+    python_command: str,
+    *,
+    python_executable: str,
+    response_public_key: str | None = None,
+) -> str:
     """
     Build a hook command that posts its payload to the runner's relay at *path*.
 
-    The runner does the hook's work and curl prints its answer, so no Python
-    process starts. When the relay may already have recorded the event (curl
+    The runner does the hook's work and curl prints its answer. Authenticated
+    prompt hooks use pinned Python helpers for their challenge and verifier.
+    When the relay may already have recorded the event (curl
     sent the request, then got part of the answer, timed out, or lost the
     connection: exit 18, 28, 52 or 56), the command exits rather than record it
     twice. curl also exits 28 when the connection itself times out, so it
@@ -2719,17 +3196,67 @@ def _relay_hook_command(bridge_dir: Path, path: str, python_command: str) -> str
 
     relay_env = shlex.quote(str(bridge_dir / _TOOL_RELAY_ENV_FILE))
     headers = " ".join(f'-H "{header}: ${name}"' for name, header in _TERMINAL_ENV_HEADERS)
+    relay_setup = f". {relay_env}; "
+    relay_guard = f"[ -r {relay_env} ] && "
+    challenge_setup = ""
+    response_verifier = ""
+    if response_public_key is not None:
+        relay_coords = shlex.quote(str(bridge_dir / _TOOL_RELAY_HOOK_COORDS_FILE))
+        relay_setup = (
+            f"{{ IFS= read -r OMNIGENT_RELAY_URL && "
+            f"IFS= read -r OMNIGENT_RELAY_TOKEN && ! IFS= read -r relay_extra; }} "
+            f"< {relay_coords}; "
+            "case $OMNIGENT_RELAY_URL in http://*) ;; *) "
+            "OMNIGENT_RELAY_URL= ;; esac; "
+            "case $OMNIGENT_RELAY_URL in *[!A-Za-z0-9.:/_-]*) "
+            "OMNIGENT_RELAY_URL= ;; esac; "
+            "case $OMNIGENT_RELAY_TOKEN in ''|*[!A-Za-z0-9_-]*) "
+            "OMNIGENT_RELAY_TOKEN= ;; esac; "
+        )
+        challenge_command = _python_hook_command(
+            [
+                python_executable,
+                "-I",
+                "-m",
+                "omnigent.harnesses.claude_native.hook",
+                "relay-challenge",
+            ]
+        )
+        challenge_setup = f"challenge=$({challenge_command}); "
+        relay_guard = f'[ -r {relay_coords} ] && [ -n "$challenge" ] && '
+        headers += ' -H "X-Omnigent-Hook-Challenge: $challenge"'
+        verifier = _python_hook_command(
+            [
+                python_executable,
+                "-I",
+                "-m",
+                "omnigent.harnesses.claude_native.hook",
+                "verify-relay-response",
+                "--public-key",
+                response_public_key,
+            ]
+        )
+        response_verifier = (
+            'if [ -n "$out" ]; then '
+            f'verified=$(printf \'%s\\0%s\\0%s\' "$challenge" "$p" "$out" | '
+            f"{verifier}); verified_rc=$?; "
+            "if [ $verified_rc -eq 0 ]; then out=$verified; "
+            "else rc=1; sent=0; fi; fi; "
+        )
     options = f"-sf -w '\\n%{{size_request}}' {headers}"
     return (
         "p=$(cat); "
-        f"if [ -r {relay_env} ] && command -v curl >/dev/null 2>&1; then . {relay_env}; "
-        "out=$(printf '%s' \"$p\" | "
+        + challenge_setup
+        + f"if {relay_guard}command -v curl >/dev/null 2>&1; then {relay_setup} "
+        + 'if [ -n "$OMNIGENT_RELAY_URL" ] && [ -n "$OMNIGENT_RELAY_TOKEN" ]; then '
+        + "out=$(printf '%s' \"$p\" | "
         + relay_curl(path, max_time=10, options=options)
         # The last line of curl's output is the request size from -w.
         + "); rc=$?; nl='\n'; sent=${out##*$nl}; out=${out%$nl*}; "
-        "case $rc in 0) printf '%s' \"$out\"; exit 0 ;; "
-        '18|28|52|56) [ "$sent" = 0 ] || exit 0 ;; esac; fi; '
-        f"printf '%s' \"$p\" | {python_command}"
+        + response_verifier
+        + "case $rc in 0) printf '%s' \"$out\"; exit 0 ;; "
+        + '18|28|52|56) [ "$sent" = 0 ] || exit 0 ;; esac; fi; fi; '
+        + f"printf '%s' \"$p\" | {python_command}"
     )
 
 
@@ -2747,6 +3274,7 @@ def build_hook_settings(
     launch_effort: str | None = None,
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
+    framework_context_public_key: str | None = None,
 ) -> _JsonObject:
     """
     Build invocation-local Claude Code hook settings.
@@ -2803,6 +3331,9 @@ def build_hook_settings(
         routing round trip (25s worst case on a degraded server) in front of
         every prompt of every native session, to be told every time that the
         session does not route.
+    :param framework_context_public_key: Runner-issued public key when the
+        primary event hook returns authenticated context; ``None`` keeps the
+        legacy file hook.
     :returns: JSON-serializable Claude settings fragment.
     """
     python = python_executable or sys.executable
@@ -2823,8 +3354,29 @@ def build_hook_settings(
     # Persist it for the forwarder to relay with the Omnigent session id.
     observer_stderr = shlex.quote(str(bridge_dir / OBSERVER_HOOK_STDERR_FILE))
     python_command = f"{_python_hook_command(command_parts)} 2>> {observer_stderr}"
-    command = _relay_hook_command(bridge_dir, "/hook/claude/event", python_command)
+    response_public_key = framework_context_public_key
+    if framework_context_public_key is not None:
+        command_parts.extend(["--framework-record-public-key", framework_context_public_key])
+        python_command = f"{_python_hook_command(command_parts)} 2>> {observer_stderr}"
+    command = _relay_hook_command(
+        bridge_dir,
+        "/hook/claude/event",
+        python_command,
+        python_executable=python,
+    )
     hook = {"type": "command", "command": command}
+    prompt_command = (
+        _relay_hook_command(
+            bridge_dir,
+            "/hook/claude/event",
+            python_command,
+            python_executable=python,
+            response_public_key=response_public_key,
+        )
+        if response_public_key is not None
+        else command
+    )
+    prompt_hook = {"type": "command", "command": prompt_command}
     # Claude writes a turn's final message to the transcript while its Stop
     # hooks run, and the forwarder ends the turn with the text forwarded so
     # far. Python's start-up keeps that message ahead of the Stop record; a
@@ -2862,7 +3414,7 @@ def build_hook_settings(
         context_hooks[subcommand] = {"type": "command", "command": command_text}
     session_start_hook = {
         "type": "command",
-        "command": command,
+        "command": prompt_command,
     }
     # ``MessageDisplay`` fires once per streamed assistant-text chunk and
     # Claude blocks on the hook, so the hot path must not even pay an
@@ -2891,7 +3443,7 @@ def build_hook_settings(
         "UserPromptSubmit": [
             {
                 "hooks": [
-                    hook,
+                    prompt_hook,
                     context_hooks["framework-context"],
                     context_hooks["instructions-update"],
                 ]
@@ -3042,10 +3594,68 @@ def build_hook_settings(
             + ") && { printf '%s' \"$out\"; exit 0; }; fi; "
             f'printf \'%s\' "$p" | {evaluate_policy_python} --hook-started-at "$hook_started"'
         )
+        request_evaluate_policy_command = evaluate_policy_command
+        if framework_context_public_key is not None:
+            relay_coords = shlex.quote(str(bridge_dir / _TOOL_RELAY_HOOK_COORDS_FILE))
+            challenge_command = _python_hook_command(
+                [
+                    python,
+                    "-I",
+                    "-m",
+                    "omnigent.harnesses.claude_native.hook",
+                    "relay-challenge",
+                ]
+            )
+            verifier = _python_hook_command(
+                [
+                    python,
+                    "-I",
+                    "-m",
+                    "omnigent.harnesses.claude_native.hook",
+                    "verify-relay-response",
+                    "--public-key",
+                    framework_context_public_key,
+                ]
+            )
+            signed_policy_curl = relay_curl(
+                "/hook/claude/evaluate-policy",
+                max_time=policy_wait_s,
+                options=(
+                    '-sf -H "X-Omnigent-Policy-Started-At: $hook_started" '
+                    '-H "X-Omnigent-Hook-Challenge: $challenge"'
+                ),
+            )
+            request_evaluate_policy_command = (
+                "hook_started=$(date +%s); p=$(cat); "
+                f"challenge=$({challenge_command}); "
+                f'if [ -r {relay_coords} ] && [ -n "$challenge" ] '
+                "&& command -v curl >/dev/null 2>&1; then "
+                f"{{ IFS= read -r OMNIGENT_RELAY_URL && "
+                f"IFS= read -r OMNIGENT_RELAY_TOKEN; }} < {relay_coords}; "
+                "case $OMNIGENT_RELAY_URL in http://*) ;; *) OMNIGENT_RELAY_URL= ;; esac; "
+                "case $OMNIGENT_RELAY_URL in *[!A-Za-z0-9.:/_-]*) "
+                "OMNIGENT_RELAY_URL= ;; esac; "
+                "case $OMNIGENT_RELAY_TOKEN in ''|*[!A-Za-z0-9_-]*) "
+                "OMNIGENT_RELAY_TOKEN= ;; esac; "
+                'if [ -n "$OMNIGENT_RELAY_URL" ] && '
+                '[ -n "$OMNIGENT_RELAY_TOKEN" ]; then '
+                f"if out=$(printf '%s' \"$p\" | {signed_policy_curl}); then "
+                f'verified=$(printf \'%s\\0%s\\0%s\' "$challenge" "$p" "$out" | '
+                f"{verifier}) && {{ printf '%s' \"$verified\"; exit 0; }}; "
+                "fi; fi; fi; "
+                f"printf '%s' \"$p\" | {evaluate_policy_python} "
+                '--hook-started-at "$hook_started"'
+            )
         evaluate_policy_hook: _JsonObject = {
             "type": "command",
             "command": policy_allow_cache.guarded_hook_command(
                 bridge_dir, evaluate_policy_command
+            ),
+        }
+        request_evaluate_policy_hook: _JsonObject = {
+            "type": "command",
+            "command": policy_allow_cache.guarded_hook_command(
+                bridge_dir, request_evaluate_policy_command
             ),
         }
 
@@ -3080,7 +3690,7 @@ def build_hook_settings(
         # dropping the prompt before the model sees it; ASK is resolved
         # server-side. Covers both web-UI-injected and direct-terminal
         # prompts, since both fire UserPromptSubmit.
-        hooks["UserPromptSubmit"].append({"hooks": [evaluate_policy_hook]})
+        hooks["UserPromptSubmit"].append({"hooks": [request_evaluate_policy_hook]})
     if subagent_router_dir is not None:
         # Route natively spawned subagents (the Task/Agent tool) through
         # the runner's route-subagent endpoint. Settings-level hooks also
@@ -3409,6 +4019,7 @@ def augment_claude_args(
     turn_routing: bool = False,
     active_harnesses: Collection[str] | None = None,
     defer_inherited_mcp_discovery: bool = False,
+    framework_context_public_key: str | None = None,
 ) -> list[str]:
     """
     Return Claude CLI args with Omnigent MCP/hook/skill injection.
@@ -3470,8 +4081,29 @@ def augment_claude_args(
         launch cwd and environment later and then calls
         :func:`apply_claude_launch_mcp_policy`; otherwise settings discovery uses
         *workspace* and this process's environment.
+    :param framework_context_public_key: Public verifier issued by the runner
+        that owns this bridge. ``None`` keeps the legacy attachment-only hook.
     :returns: Augmented argument list for the terminal resource.
     """
+    protocol_path = bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE
+    try:
+        if framework_context_public_key is None:
+            raise FrameworkContextUnavailable("runner public key unavailable")
+        clear_pending_framework_context(bridge_dir)
+        _write_json_file(
+            protocol_path,
+            {
+                "version": _FRAMEWORK_CONTEXT_PROTOCOL,
+                "public_key": framework_context_public_key,
+            },
+        )
+        framework_context_protocol = True
+    except (FrameworkContextUnavailable, OSError):
+        framework_context_protocol = False
+        with contextlib.suppress(OSError):
+            protocol_path.unlink()
+        if framework_context_public_key is not None:
+            _logger.warning("Claude sender context disabled: protocol setup failed", exc_info=True)
     hook_settings = build_hook_settings(
         bridge_dir,
         python_executable=python_executable,
@@ -3485,6 +4117,9 @@ def augment_claude_args(
         launch_effort=_launch_effort_arg(claude_args),
         subagent_router_dir=subagent_router_dir,
         turn_routing=turn_routing,
+        framework_context_public_key=(
+            framework_context_public_key if framework_context_protocol else None
+        ),
     )
     hook_settings = _apply_native_mcp_settings(
         hook_settings,
@@ -7189,6 +7824,13 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
 
     _check_injection_cancelled()
     operation = args[0] if args else ""
+    if operation == "send-keys" and args[-1:] == ("Enter",):
+        entry_id = _INJECTED_ENTRY.get()
+        if entry_id:
+            args = ("set-option", "-g", "@submitted_entry", entry_id, ";", *args)
+    if operation in ("send-keys", "paste-buffer"):
+        # Terminal hooks count every pane writer; cancel only this runner command.
+        args = (*args, ";", "set-option", "-gF", "@other_writes", "#{e|-:#{@other_writes},1}")
     if operation == "send-keys" and "-t" in args:
         target = args[args.index("-t") + 1]
         args = ("copy-mode", "-q", "-t", target, ";", *args)
@@ -9213,6 +9855,8 @@ def start_tool_relay(
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    framework_context_verifier: Callable[[dict[str, str]], FrameworkContextVerification]
+    | None = None,
 ) -> ClaudeNativeToolRelay:
     """
     Start the shared relay for native-harness Omnigent tool calls.
@@ -9272,6 +9916,7 @@ def start_tool_relay(
         session_id=session_id,
         bridge_dir=bridge_dir,
         file_change_observer=file_change_observer,
+        framework_context_verifier=framework_context_verifier,
     )
     httpd, advertised_url = _start_bridge_http_server(handler_cls)
     relay_info: _JsonObject = {
@@ -9289,6 +9934,10 @@ def start_tool_relay(
     _write_private_file(
         bridge_dir / _TOOL_RELAY_ENV_FILE,
         f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n",
+    )
+    _write_private_file(
+        bridge_dir / _TOOL_RELAY_HOOK_COORDS_FILE,
+        f"{advertised_url}\n{token}\n",
     )
     relay = ClaudeNativeToolRelay(
         bridge_dir=bridge_dir,
@@ -9610,6 +10259,8 @@ def _tool_relay_handler_factory(
     session_id: str | None = None,
     bridge_dir: Path | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    framework_context_verifier: Callable[[dict[str, str]], FrameworkContextVerification]
+    | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create an HTTP handler class for active-turn tool calls.
@@ -9763,16 +10414,39 @@ def _tool_relay_handler_factory(
             # Failures go where the Python hook's stderr goes, which the
             # forwarder reports with the session id.
             with (bridge_dir / OBSERVER_HOOK_STDERR_FILE).open("a", encoding="utf-8") as stderr:
-                output = record_hook_payload(bridge_dir, payload, env=env, diagnostics=stderr)
-            self._respond_hook_output(output)
+                output = record_hook_payload(
+                    bridge_dir,
+                    payload,
+                    env=env,
+                    diagnostics=stderr,
+                    framework_context_verifier=framework_context_verifier,
+                )
+            self._respond_hook_output(
+                output,
+                challenge=self.headers.get("X-Omnigent-Hook-Challenge"),
+                request_payload=payload,
+            )
 
-        def _respond_hook_output(self, output: dict[str, object] | None) -> None:
+        def _respond_hook_output(
+            self,
+            output: dict[str, object] | None,
+            *,
+            challenge: str | None = None,
+            request_payload: Mapping[str, object] | None = None,
+        ) -> None:
             """Answer a hook-evaluate request with final hook output JSON.
 
             :param output: Hook output dict, or ``None`` for "no opinion"
                 (empty body — Claude proceeds).
             """
             raw = b"" if output is None else json.dumps(output).encode("utf-8")
+            if (
+                bridge_dir is not None
+                and request_payload is not None
+                and challenge is not None
+                and re.fullmatch(r"[0-9a-f]{32}", challenge)
+            ):
+                raw = _signed_hook_response(bridge_dir, challenge, request_payload, raw)
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
@@ -9806,6 +10480,13 @@ def _tool_relay_handler_factory(
                 policy_hook_deadline,
             )
 
+            def respond(output: dict[str, object] | None) -> None:
+                self._respond_hook_output(
+                    output,
+                    challenge=self.headers.get("X-Omnigent-Hook-Challenge"),
+                    request_payload=payload,
+                )
+
             active_session_id = (
                 read_active_session_id(bridge_dir) if bridge_dir is not None else None
             )
@@ -9822,11 +10503,11 @@ def _tool_relay_handler_factory(
             raw_event = payload.get("hook_event_name")
             hook_event = raw_event if isinstance(raw_event, str) else ""
             if policy_client is None or session_id is None:
-                self._respond_hook_output(None)
+                respond(None)
                 return
             eval_request = hook_payload_to_evaluation_request(hook_event, payload)
             if eval_request is None:
-                self._respond_hook_output(None)
+                respond(None)
                 return
             context = eval_request["event"]["context"]
             context["harness"] = "claude-native"
@@ -9938,7 +10619,7 @@ def _tool_relay_handler_factory(
                     last_error,
                     extra={"session_id": session_id},
                 )
-                self._respond_hook_output(fail_ask_hook_output(hook_event, last_error))
+                respond(fail_ask_hook_output(hook_event, last_error))
                 return
             if bridge_dir is not None and relay_session_active:
                 policy_allow_cache.record(bridge_dir, cache_generation, verdict, requested_at)
@@ -9960,7 +10641,7 @@ def _tool_relay_handler_factory(
                     verdict.get("reason"),
                     extra={"session_id": session_id},
                 )
-            self._respond_hook_output(hook_output)
+            respond(hook_output)
 
         def _handle_policy_evaluate(self, payload: _JsonObject) -> None:
             self._proxy_parked_request(payload, "/policies/evaluate")
