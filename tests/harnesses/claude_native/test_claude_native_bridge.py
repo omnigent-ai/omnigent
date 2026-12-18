@@ -90,6 +90,7 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
 from tests._helpers.native_bridge import isolated_subprocess_bridge_root, write_dead_owner_marker
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
+from tests.harnesses.claude_native._tmux import _tmux_input_command
 
 
 @pytest.fixture(autouse=True)
@@ -6126,15 +6127,6 @@ def test_inject_user_message_rejects_a_message_with_nothing_to_paste(
 # Each send-keys first leaves copy mode in the same tmux call; without it,
 # a pane the reader scrolled back hands the keys to tmux instead of Claude.
 _LEAVE_COPY_MODE = ["copy-mode", "-q", "-t", "claude:0.0", ";"]
-
-
-def _tmux_input_command(cmd: list[str]) -> list[str]:
-    """Let the fake pane see the keystroke or paste before tmux updates its options."""
-    if cmd[-5:] == [";", "set-option", "-gF", "@other_writes", "#{e|-:#{@other_writes},1}"]:
-        cmd = cmd[:-5]
-    if cmd[-4:] == [";", "set-option", "-gu", "@submitted_entry"]:
-        cmd = cmd[:-4]
-    return cmd
 
 
 @pytest.mark.parametrize(

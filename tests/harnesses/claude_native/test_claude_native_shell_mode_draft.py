@@ -22,6 +22,7 @@ from omnigent.harnesses.claude_native.bridge import (
     inject_user_message,
     write_tmux_target,
 )
+from tests.harnesses.claude_native._tmux import _tmux_input_command
 
 _RULE = "──────────────────────────────"
 _CTRL_U = "\x1b[117;5u"
@@ -129,6 +130,7 @@ def _patch_tmux(
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=box.pane(), stderr="")
         calls.append(cmd)

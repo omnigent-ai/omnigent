@@ -24,6 +24,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.util.http_retry import RateLimitGate
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
+from tests.harnesses.claude_native._tmux import _tmux_input_command
 from tests.harnesses.claude_native.forwarder._support import (
     _CapturedRequest,
 )
@@ -1144,7 +1145,7 @@ def _fake_tmux_pane(
             send_keys_attempts += 1
             if send_keys_attempts <= failed_send_keys:
                 return SimpleNamespace(returncode=1, stdout="", stderr="no client")
-            sent_keys.append(cmd)
+            sent_keys.append(_tmux_input_command(cmd))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
