@@ -1116,13 +1116,21 @@ async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(
     )
 
     if shutil.which("sh") is not None:
-        monkeypatch.setenv("DATABRICKS_BEARER", "tok-from-bearer")
-        assert (
-            await pi_executor._fetch_shell_command_token(
-                databricks_bearer_token_command("https://example.invalid")
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        for tool_name in ("databricks", "jq"):
+            fake_tool = fake_bin / tool_name
+            fake_tool.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_tool.chmod(0o755)
+        with monkeypatch.context() as bearer_env:
+            bearer_env.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+            bearer_env.setenv("DATABRICKS_BEARER", "tok-from-bearer")
+            assert (
+                await pi_executor._fetch_shell_command_token(
+                    databricks_bearer_token_command("https://example.invalid")
+                )
+                == "tok-from-bearer"
             )
-            == "tok-from-bearer"
-        )
 
     py = f'"{sys.executable}"'
     assert (
@@ -1176,9 +1184,47 @@ async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(
                 timeout_s=1.5,
             )
         assert time.monotonic() - started < 10.0
+        orphan_pid = int(exited_pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _proc.process_alive(orphan_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _proc.process_alive(orphan_pid)
     finally:
         if exited_pid_file.exists():
             orphan_pid = int(exited_pid_file.read_text(encoding="utf-8").strip())
             if _proc.process_alive(orphan_pid):
                 with contextlib.suppress(psutil.Error, OSError):
                     psutil.Process(orphan_pid).kill()
+
+
+@pytest.mark.windows_only
+def test_claude_bridge_accepts_long_path_when_tempdir_is_short_alias(tmp_path: Path) -> None:
+    """Claude bridge normalizes an 8.3 short TEMP root to match resolved long bridge paths."""
+    import ctypes
+
+    long_temp = (tmp_path / "long_temp_directory_name").resolve()
+    long_temp.mkdir()
+    buf = ctypes.create_unicode_buffer(1024)
+    kernel32 = ctypes.windll.kernel32
+    length = kernel32.GetShortPathNameW(str(long_temp), buf, len(buf))
+    short_temp = buf.value if length else ""
+    if not short_temp or short_temp == str(long_temp):
+        pytest.skip("volume does not expose an 8.3 short alias for temp paths")
+
+    target = long_temp / "bridge-root" / "case"
+    env = {**os.environ, "TEMP": short_temp, "TMP": short_temp}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; "
+            "from omnigent.harnesses.claude_native import bridge; "
+            f"bridge._ensure_secure_dir(Path(r'{target}'))",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert target.is_dir()

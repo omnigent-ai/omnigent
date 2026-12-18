@@ -216,12 +216,20 @@ async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = 
             stderr=asyncio.subprocess.DEVNULL,
             **spawn_kwargs(),
         )
+    job_handle = None
+    if IS_WINDOWS and process.pid is not None:
+        from .windows_jobobject_sandbox import assign_pid_to_kill_on_close_job
+
+        job_handle = assign_pid_to_kill_on_close_job(process.pid)
     remember_process_group(process)
     try:
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout_s)
         except (TimeoutError, asyncio.CancelledError):
             # Children may still hold stdout open after the helper shell exits.
+            if job_handle is not None:
+                job_handle.close()
+                job_handle = None
             kill_tree(process)
             with contextlib.suppress(TimeoutError, OSError):
                 await asyncio.wait_for(process.communicate(), timeout=1.0)
@@ -235,6 +243,8 @@ async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = 
     except TimeoutError:
         raise _GatewayAuthTimeout("Pi gateway auth command timed out") from None
     finally:
+        if job_handle is not None:
+            job_handle.close()
         close_subprocess_transport(process)
 
 
