@@ -4792,6 +4792,31 @@ async def _build_qwen_fork_recording(
     return qwen_session_id
 
 
+def _qwen_settings_env_inherited(agent_os_env: OSEnvSpec | None) -> dict[str, str]:
+    """Return the Qwen settings variables the launched Qwen process would inherit.
+
+    An active sandbox passes a parent variable only when ``env_passthrough``
+    names it (see :func:`omnigent.inner.os_env.build_helper_env`); ``type: none``
+    passes everything.
+
+    :param agent_os_env: The agent's os_env, or ``None`` for the platform sandbox.
+    :returns: e.g. ``{"QWEN_CODE_SYSTEM_SETTINGS_PATH": "/etc/ci/settings.json"}``.
+    """
+    from omnigent.harnesses.qwen_native.bridge import (
+        QWEN_SYSTEM_DEFAULTS_ENV_VAR,
+        QWEN_SYSTEM_SETTINGS_ENV_VAR,
+    )
+
+    sandbox = agent_os_env.sandbox if agent_os_env is not None else None
+    unsandboxed = sandbox is not None and sandbox.type == "none"
+    passthrough = set((sandbox.env_passthrough or []) if sandbox is not None else [])
+    return {
+        name: os.environ[name]
+        for name in (QWEN_SYSTEM_SETTINGS_ENV_VAR, QWEN_SYSTEM_DEFAULTS_ENV_VAR)
+        if os.environ.get(name) and (unsandboxed or name in passthrough)
+    }
+
+
 async def _auto_create_qwen_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -4828,11 +4853,11 @@ async def _auto_create_qwen_terminal(
     # drop the prior terminal's stale forward cursor + queued input.
     await _cancel_auto_forwarder_task(session_id)
     from omnigent.harnesses.qwen_native.bridge import (
-        QWEN_SYSTEM_SETTINGS_ENV_VAR,
         bridge_dir_for_session_id,
         events_file_path,
         input_file_path,
         prepare_bridge_files,
+        qwen_default_system_settings_path,
         qwen_session_id_for_conversation,
         qwen_session_recording_exists,
         write_mcp_config,
@@ -4950,24 +4975,26 @@ async def _auto_create_qwen_terminal(
     # Qwen Code has no CLI flag for the context window; it reads it from a
     # System-scope settings file instead (see write_qwen_system_settings). An
     # absent or zero window leaves qwen on its own model default.
+    agent_os_env = _agent_os_env_from_spec(agent_spec)
     qwen_env: dict[str, str] = {}
     if launch_config.context_window:
         try:
-            settings_path = write_qwen_system_settings(
-                bridge_dir,
-                context_window=launch_config.context_window,
-                inherited_path=os.environ.get(QWEN_SYSTEM_SETTINGS_ENV_VAR),
+            qwen_env.update(
+                write_qwen_system_settings(
+                    bridge_dir,
+                    context_window=launch_config.context_window,
+                    inherited=_qwen_settings_env_inherited(agent_os_env),
+                    default_settings_path=qwen_default_system_settings_path(),
+                )
             )
         except (RuntimeError, OSError, ValueError):
-            # Keep any inherited settings file rather than launch without it.
+            # Keep whatever settings Qwen would load anyway rather than fail the launch.
             _logger.warning(
                 "qwen-native: could not write the context-window settings for "
                 "session %s; Qwen Code keeps its own default.",
                 session_id,
                 exc_info=True,
             )
-        else:
-            qwen_env[QWEN_SYSTEM_SETTINGS_ENV_VAR] = str(settings_path)
 
     # The dual-output + input-file flags wire qwen to the bridge; any user
     # ``terminal_launch_args`` (e.g. ``-m <model>``) precede them. Approval stays
@@ -4986,7 +5013,6 @@ async def _auto_create_qwen_terminal(
     # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
     # and ``parent_os_env`` below, launch_required_terminal falls back to
     # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
-    agent_os_env = _agent_os_env_from_spec(agent_spec)
     terminal_view = await resource_registry.launch_required_terminal(
         session_id=session_id,
         terminal_name="qwen",

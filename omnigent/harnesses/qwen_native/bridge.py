@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -87,6 +88,9 @@ _QWEN_SYNTH_CONTEXT_WINDOW = 131072
 #: Env var Qwen Code reads for its *System*-scope settings file, whose values
 #: have the highest merge precedence (above the user's ``~/.qwen`` and workspace).
 QWEN_SYSTEM_SETTINGS_ENV_VAR = "QWEN_CODE_SYSTEM_SETTINGS_PATH"
+#: Env var for Qwen Code's System-scope defaults file; unset, Qwen reads
+#: ``system-defaults.json`` beside the System settings file.
+QWEN_SYSTEM_DEFAULTS_ENV_VAR = "QWEN_CODE_SYSTEM_DEFAULTS_PATH"
 #: Per-session Qwen Code system-settings file. Lives in the bridge dir, like the
 #: MCP config, so Omnigent never touches the user's ``~/.qwen`` or the workspace.
 _QWEN_SETTINGS_FILE = "qwen_system_settings.json"
@@ -586,31 +590,47 @@ def qwen_system_settings_path(bridge_dir: Path) -> Path:
     return bridge_dir / _QWEN_SETTINGS_FILE
 
 
+def qwen_default_system_settings_path() -> Path:
+    """Return the System settings file Qwen Code reads when no env var names one."""
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/QwenCode/settings.json")
+    if sys.platform == "win32":
+        return Path("C:\\ProgramData\\qwen-code\\settings.json")
+    return Path("/etc/qwen-code/settings.json")
+
+
 def write_qwen_system_settings(
-    bridge_dir: Path, *, context_window: int, inherited_path: str | None
-) -> Path:
-    """Write a Qwen Code system-settings file conveying the agent's context window.
+    bridge_dir: Path,
+    *,
+    context_window: int,
+    inherited: Mapping[str, str],
+    default_settings_path: Path,
+) -> dict[str, str]:
+    """Point Qwen Code at System settings that add the agent's context window.
 
     Qwen Code reads ``model.generationConfig.contextWindowSize`` from its merged
-    settings. The *System* scope wins that merge, and ``QWEN_CODE_SYSTEM_SETTINGS_PATH``
-    selects it. A deployment may already own that file (CI uses it for its model
-    providers), so the window is merged into a copy of the inherited settings
-    rather than replacing them. The copy lives in the owner-only bridge dir.
+    settings, and the System scope wins that merge. The new file starts from the
+    System settings Qwen would otherwise load (the inherited
+    ``QWEN_CODE_SYSTEM_SETTINGS_PATH``, else the platform default if present), so
+    a deployment's own keys, such as CI's model providers, are kept. The System
+    defaults file stays where Qwen would have found it.
 
     :param context_window: Positive context-window size in tokens.
-    :param inherited_path: The ``QWEN_CODE_SYSTEM_SETTINGS_PATH`` the launch would
-        otherwise inherit, or ``None``.
-    :returns: Path to the written settings file.
+    :param inherited: The Qwen variables the launched process would inherit.
+    :param default_settings_path: Qwen's System settings path when none is set.
+    :returns: The env vars to set on the Qwen launch.
     :raises RuntimeError: If the bridge dir fails owner-only validation.
-    :raises OSError: If the inherited settings file cannot be read.
-    :raises ValueError: If the inherited settings are not a JSON object.
+    :raises OSError: If an inherited settings file cannot be read.
+    :raises ValueError: If the source settings are not a JSON object.
     """
     _ensure_secure_bridge_dir(bridge_dir)
+    named = inherited.get(QWEN_SYSTEM_SETTINGS_ENV_VAR)
+    source = Path(named) if named else default_settings_path
     settings: dict[str, Any] = {}
-    if inherited_path:
-        loaded = json.loads(Path(inherited_path).read_text(encoding="utf-8"))
+    if named or source.is_file():
+        loaded = json.loads(source.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
-            raise ValueError(f"{inherited_path} is not a JSON object")
+            raise ValueError(f"{source} is not a JSON object")
         settings = loaded
     model = settings.get("model")
     model = dict(model) if isinstance(model, dict) else {}
@@ -621,9 +641,14 @@ def write_qwen_system_settings(
     settings = {**settings, "model": model}
     path = qwen_system_settings_path(bridge_dir)
     tmp = path.with_name(f"{_QWEN_SETTINGS_FILE}.{secrets.token_hex(8)}.tmp")
-    tmp.write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(settings, indent=2, sort_keys=True) + "\n")
     os.replace(tmp, path)
-    return path
+    defaults = inherited.get(QWEN_SYSTEM_DEFAULTS_ENV_VAR) or str(
+        source.parent / "system-defaults.json"
+    )
+    return {QWEN_SYSTEM_SETTINGS_ENV_VAR: str(path), QWEN_SYSTEM_DEFAULTS_ENV_VAR: defaults}
 
 
 def _append_command(bridge_dir: Path, command: _JsonObject) -> None:

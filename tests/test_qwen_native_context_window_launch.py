@@ -5,11 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from omnigent.harnesses.qwen_native import main as qn_main
-from omnigent.harnesses.qwen_native.bridge import QWEN_SYSTEM_SETTINGS_ENV_VAR
+from omnigent.harnesses.qwen_native.bridge import (
+    QWEN_SYSTEM_DEFAULTS_ENV_VAR,
+    QWEN_SYSTEM_SETTINGS_ENV_VAR,
+    qwen_default_system_settings_path,
+    write_qwen_system_settings,
+)
+from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.runner.native import orchestration as orch
 from tests._helpers.native_bridge import isolate_native_bridge_roots
 
@@ -33,8 +40,10 @@ class _FakeRegistry:
         raise _CapturedLaunch()
 
 
-def _launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
-    """Run the qwen auto-create path up to the terminal spec, in an isolated bridge root."""
+def _launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandbox: OSEnvSandboxSpec
+) -> dict[str, str]:
+    """Run the qwen auto-create path up to the terminal spec; return its env overrides."""
     workspace = tmp_path / "ws"
     workspace.mkdir()
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -46,6 +55,7 @@ def _launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
 
     monkeypatch.setattr(orch, "_fetch_native_launch_snapshot", _fake_snapshot)
     registry = _FakeRegistry()
+    agent = SimpleNamespace(os_env=OSEnvSpec(type="caller_process", sandbox=sandbox))
 
     async def _run() -> None:
         with pytest.raises(_CapturedLaunch):
@@ -55,11 +65,12 @@ def _launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
                 lambda *a, **k: None,
                 server_client=None,
                 ensure_comment_relay=None,
+                agent_spec=agent,  # type: ignore[arg-type]
             )
 
     asyncio.run(_run())
     assert registry.spec is not None, "qwen terminal launch was never attempted"
-    return registry.spec
+    return dict(getattr(registry.spec, "env", None) or {})
 
 
 @pytest.fixture
@@ -77,42 +88,88 @@ _CI_SETTINGS = {
 }
 
 
-@pytest.mark.parametrize("inherited", [None, _CI_SETTINGS], ids=["no-inherited", "ci-settings"])
-def test_qwen_native_launch_merges_the_context_window_into_system_settings(
+def _with_window(settings: dict[str, object]) -> dict[str, object]:
+    merged = json.loads(json.dumps(settings))
+    merged.setdefault("model", {}).setdefault("generationConfig", {})["contextWindowSize"] = (
+        _CONTEXT_WINDOW
+    )
+    return merged
+
+
+@pytest.mark.parametrize(
+    ("sandbox", "child_sees_ci_file"),
+    [
+        pytest.param(OSEnvSandboxSpec(type="none"), True, id="unsandboxed"),
+        pytest.param(
+            OSEnvSandboxSpec(type="linux_bwrap", env_passthrough=[QWEN_SYSTEM_SETTINGS_ENV_VAR]),
+            True,
+            id="sandbox-passes-it-through",
+        ),
+        pytest.param(OSEnvSandboxSpec(type="linux_bwrap"), False, id="sandbox-filters-it"),
+    ],
+)
+def test_qwen_native_launch_adds_the_window_to_the_settings_qwen_would_load(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     bridge_root: Path,
-    inherited: dict[str, object] | None,
+    sandbox: OSEnvSandboxSpec,
+    child_sees_ci_file: bool,
 ) -> None:
-    """Qwen Code reads the window from System-scope settings, keeping an inherited file's keys."""
-    if inherited is None:
-        monkeypatch.delenv(QWEN_SYSTEM_SETTINGS_ENV_VAR, raising=False)
-    else:
-        ci_file = tmp_path / "ci-settings.json"
-        ci_file.write_text(json.dumps(inherited))
-        monkeypatch.setenv(QWEN_SYSTEM_SETTINGS_ENV_VAR, str(ci_file))
+    """The System-scope file starts from what the launched Qwen would read, plus the window."""
+    ci_file = tmp_path / "ci" / "settings.json"
+    ci_file.parent.mkdir()
+    ci_file.write_text(json.dumps(_CI_SETTINGS))
+    monkeypatch.setenv(QWEN_SYSTEM_SETTINGS_ENV_VAR, str(ci_file))
+    monkeypatch.delenv(QWEN_SYSTEM_DEFAULTS_ENV_VAR, raising=False)
 
-    spec = _launch(tmp_path, monkeypatch)
+    env = _launch(tmp_path, monkeypatch, sandbox)
 
-    settings_path = Path(dict(getattr(spec, "env", None) or {})[QWEN_SYSTEM_SETTINGS_ENV_VAR])
+    settings_path = Path(env[QWEN_SYSTEM_SETTINGS_ENV_VAR])
     assert settings_path.is_relative_to(bridge_root)
-    expected = json.loads(json.dumps(inherited or {}))
-    expected.setdefault("model", {}).setdefault("generationConfig", {})["contextWindowSize"] = (
-        _CONTEXT_WINDOW
-    )
+    source = ci_file if child_sees_ci_file else qwen_default_system_settings_path()
+    expected = _with_window(_CI_SETTINGS if child_sees_ci_file else {})
     assert json.loads(settings_path.read_text()) == expected
-    if inherited is not None:
-        assert json.loads(ci_file.read_text()) == inherited
+    # Qwen looks for its System defaults beside the settings file it would have read.
+    assert env[QWEN_SYSTEM_DEFAULTS_ENV_VAR] == str(source.parent / "system-defaults.json")
+    assert json.loads(ci_file.read_text()) == _CI_SETTINGS
+
+
+def test_qwen_system_settings_start_from_the_platform_default_and_keep_named_defaults(
+    tmp_path: Path, bridge_root: Path
+) -> None:
+    """With no settings variable, the platform's System settings file is the merge base."""
+    platform_default = tmp_path / "etc" / "settings.json"
+    platform_default.parent.mkdir()
+    platform_default.write_text(json.dumps(_CI_SETTINGS))
+
+    env = write_qwen_system_settings(
+        bridge_root / "qwen-native" / "session",
+        context_window=_CONTEXT_WINDOW,
+        inherited={QWEN_SYSTEM_DEFAULTS_ENV_VAR: "/opt/qwen/defaults.json"},
+        default_settings_path=platform_default,
+    )
+
+    settings_path = Path(env[QWEN_SYSTEM_SETTINGS_ENV_VAR])
+    assert json.loads(settings_path.read_text()) == _with_window(_CI_SETTINGS)
+    assert settings_path.stat().st_mode & 0o777 == 0o600
+    assert env[QWEN_SYSTEM_DEFAULTS_ENV_VAR] == "/opt/qwen/defaults.json"
 
 
 def test_qwen_native_launch_keeps_inherited_settings_when_the_bridge_dir_is_unsafe(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge_root: Path
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A bridge root others can write to gets no System-scope settings file."""
-    bridge_root.chmod(0o777)
-    monkeypatch.setenv(QWEN_SYSTEM_SETTINGS_ENV_VAR, str(tmp_path / "ci-settings.json"))
+    """A symlinked bridge root gets no System-scope settings file; Qwen keeps what it inherits."""
+    real_root = tmp_path / "elsewhere"
+    real_root.mkdir(mode=0o700)
+    linked_root = tmp_path / "bridges"
+    linked_root.symlink_to(real_root, target_is_directory=True)
+    isolate_native_bridge_roots(linked_root, monkeypatch)
+    ci_file = tmp_path / "ci-settings.json"
+    ci_file.write_text(json.dumps(_CI_SETTINGS))
+    monkeypatch.setenv(QWEN_SYSTEM_SETTINGS_ENV_VAR, str(ci_file))
 
-    spec = _launch(tmp_path, monkeypatch)
+    env = _launch(tmp_path, monkeypatch, OSEnvSandboxSpec(type="none"))
 
-    assert QWEN_SYSTEM_SETTINGS_ENV_VAR not in dict(getattr(spec, "env", None) or {})
-    assert not any(bridge_root.rglob("qwen_system_settings.json"))
+    assert QWEN_SYSTEM_SETTINGS_ENV_VAR not in env
+    assert QWEN_SYSTEM_DEFAULTS_ENV_VAR not in env
+    assert not any(real_root.rglob("qwen_system_settings.json"))
