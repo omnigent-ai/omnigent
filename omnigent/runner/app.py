@@ -6740,6 +6740,7 @@ def create_runner_app(
                 and binding.workflows_enabled == workflows_enabled
                 and (memory_suppressed is None or binding.memory_suppressed == memory_suppressed)
             ):
+                binding.relay.refresh_signed_hook_coords()
                 return
             spec_entry = binding.spec_entry if binding is not None else None
 
@@ -6788,6 +6789,7 @@ def create_runner_app(
             and current.memory_suppressed == memory_suppressed
             and known_bridge_dir is None
         ):
+            current.relay.refresh_signed_hook_coords()
             return
 
         bridge_dir = known_bridge_dir
@@ -6813,6 +6815,7 @@ def create_runner_app(
             and current.memory_suppressed == memory_suppressed
             and current.bridge_dir == bridge_dir
         ):
+            current.relay.refresh_signed_hook_coords()
             return
 
         from omnigent.runner.tool_dispatch import (
@@ -6870,6 +6873,7 @@ def create_runner_app(
                 and current.memory_suppressed == memory_suppressed
                 and current.bridge_dir == bridge_dir
             ):
+                current.relay.refresh_signed_hook_coords()
                 return
 
         _captured_session_id = session_id

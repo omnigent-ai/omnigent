@@ -244,12 +244,33 @@ def framework_context_protocol_enabled(bridge_dir: Path, signing_key: str | None
     """Whether this terminal launched with the bounded runner-side protocol."""
     try:
         data = _read_json_file(bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE)
-    except OSError:
+    except (OSError, UnicodeError):
         return False
     return (
         signing_key is not None
         and data.get("version") == _FRAMEWORK_CONTEXT_PROTOCOL
         and data.get("public_key") == _framework_context_public_key_from_signing_key(signing_key)
+    )
+
+
+def _terminal_accepts_runner_hook_signatures(bridge_dir: Path) -> bool:
+    """Whether hook settings are new or carry this runner's verifier key."""
+    protocol_path = bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE
+    try:
+        raw = protocol_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        # The relay starts before the first terminal writes its hook settings.
+        return True
+    except (OSError, UnicodeError):
+        return False
+    try:
+        protocol = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    return (
+        isinstance(protocol, dict)
+        and protocol.get("version") == _FRAMEWORK_CONTEXT_PROTOCOL
+        and protocol.get("public_key") == framework_context_public_key(bridge_dir)
     )
 
 
@@ -281,7 +302,10 @@ def _framework_prompt_digests(prompt: str) -> tuple[str, str]:
 
 
 def _read_framework_context_queue(bridge_dir: Path) -> list[dict[str, str]]:
-    data = _read_json_file(bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE)
+    try:
+        data = _read_json_file(bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE)
+    except UnicodeError:
+        return []
     entries = data.get("entries")
     if not isinstance(entries, list):
         return []
@@ -307,7 +331,10 @@ def _write_framework_context_queue(bridge_dir: Path, entries: list[dict[str, str
 
 
 def _read_attachment_context_queue(bridge_dir: Path) -> list[dict[str, str]]:
-    data = _read_json_file(bridge_dir / CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE)
+    try:
+        data = _read_json_file(bridge_dir / CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE)
+    except UnicodeError:
+        return []
     entries = data.get("entries")
     if not isinstance(entries, list):
         return []
@@ -356,6 +383,7 @@ def add_pending_framework_context(
     *,
     attachment_notice: str = "",
     signing_key: str | None = None,
+    before_existing: bool = False,
 ) -> None:
     """Add one bounded record before its prompt is typed into Claude."""
     prompt_digest, retry_digest = _framework_prompt_digests(prompt)
@@ -375,7 +403,8 @@ def add_pending_framework_context(
             entries = _read_framework_context_queue(bridge_dir)
             if len(entries) >= _FRAMEWORK_CONTEXT_MAX_RECORDS:
                 raise FrameworkContextUnavailable("framework context queue reached 32 records")
-            _write_framework_context_queue(bridge_dir, [*entries, entry])
+            ordered = [entry, *entries] if before_existing else [*entries, entry]
+            _write_framework_context_queue(bridge_dir, ordered)
     except FileLockTimeout as exc:
         raise FrameworkContextUnavailable("framework context queue lock timed out") from exc
     except OSError as exc:
@@ -453,6 +482,10 @@ def withdraw_pending_framework_sender(
                 if entry.get("id") != entry_id:
                     withdrawn.append(entry)
                     continue
+                if signing_key is not None and not verify_pending_framework_context_record(
+                    entry, _framework_context_public_key_from_signing_key(signing_key)
+                ):
+                    continue
                 updated = {**entry, "sender": ""}
                 if signing_key is None:
                     updated.pop("signature", None)
@@ -463,6 +496,54 @@ def withdraw_pending_framework_sender(
                 _write_framework_context_queue(bridge_dir, withdrawn)
     except (FileLockTimeout, OSError, FrameworkContextUnavailable):
         pass
+
+
+def withdraw_pending_framework_senders_for_prompt(
+    bridge_dir: Path,
+    prompt: str,
+    *,
+    signing_key: str | None,
+    attachment_notice: str = "",
+) -> bool:
+    """Drop matching sender claims when a clean-prompt fence cannot be queued."""
+    if signing_key is None:
+        raise FrameworkContextUnavailable("framework context signing key unavailable")
+    digest = _submitted_prompt_digest(prompt)
+    queue_changed = False
+    notice_saved = False
+    try:
+        with _framework_context_lock(bridge_dir).acquire(
+            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+        ):
+            entries = _read_framework_context_queue(bridge_dir)
+            withdrawn = []
+            for entry in entries:
+                if digest not in (entry["prompt"], entry.get("retry_prompt")):
+                    withdrawn.append(entry)
+                    continue
+                if not verify_pending_framework_context_record(
+                    entry, _framework_context_public_key_from_signing_key(signing_key)
+                ):
+                    queue_changed = True
+                    continue
+                existing_attachment = entry.get("attachment", "")
+                next_notice = "" if notice_saved else attachment_notice
+                updated = {
+                    **entry,
+                    "sender": "",
+                    "attachment": "\n\n".join(filter(None, (existing_attachment, next_notice))),
+                }
+                updated["signature"] = _framework_context_signature(updated, signing_key)
+                withdrawn.append(updated)
+                queue_changed = True
+                notice_saved = notice_saved or bool(next_notice)
+            if queue_changed:
+                _write_framework_context_queue(bridge_dir, withdrawn)
+    except FileLockTimeout as exc:
+        raise FrameworkContextUnavailable("framework context queue lock timed out") from exc
+    except (OSError, FrameworkContextUnavailable) as exc:
+        raise FrameworkContextUnavailable("framework context queue write failed") from exc
+    return notice_saved
 
 
 _INJECTED_ENTRY: ContextVar[str | None] = ContextVar("claude_injected_entry", default=None)
@@ -478,10 +559,13 @@ def injecting_entry(entry_id: str) -> Iterator[None]:
         _INJECTED_ENTRY.reset(token)
 
 
-def _take_runner_submission_id(socket_path: str, tmux_target: str) -> str | None:
+def _take_runner_submission_id(socket_path: str, tmux_target: str, entry_id: str) -> bool:
     """Consume runner-side tmux proof; sandboxed hooks never open this socket."""
     import subprocess
 
+    if re.fullmatch(r"[0-9a-f]{32}", entry_id) is None:
+        return False
+    option = f"@submitted_entry_{entry_id}"
     try:
         result = subprocess.run(
             [
@@ -492,11 +576,11 @@ def _take_runner_submission_id(socket_path: str, tmux_target: str) -> str | None
                 "-p",
                 "-t",
                 tmux_target,
-                "#{@track_input}:#{@other_writes}:#{@submitted_entry}",
+                f"#{{@track_input}}:#{{@other_writes}}:#{{{option}}}",
                 ";",
                 "set-option",
                 "-gu",
-                "@submitted_entry",
+                option,
             ],
             capture_output=True,
             text=True,
@@ -504,10 +588,10 @@ def _take_runner_submission_id(socket_path: str, tmux_target: str) -> str | None
             timeout=1.0,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+        return False
     tracked, _, state = result.stdout.strip().partition(":")
-    other_writes, _, entry_id = state.partition(":")
-    return entry_id if tracked == "1" and other_writes == "0" and entry_id else None
+    other_writes, _, submitted_entry = state.partition(":")
+    return tracked == "1" and other_writes == "0" and submitted_entry == entry_id
 
 
 def verify_pending_framework_context(
@@ -525,7 +609,7 @@ def verify_pending_framework_context(
     sender_verified = (
         socket_path is not None
         and tmux_target is not None
-        and _take_runner_submission_id(str(socket_path), tmux_target) == entry.get("id")
+        and _take_runner_submission_id(str(socket_path), tmux_target, entry.get("id", ""))
     )
     return FrameworkContextVerification(True, sender_verified)
 
@@ -2019,6 +2103,7 @@ class ClaudeNativeToolRelay:
         tool_executor: ToolExecutor,
         closed: threading.Event,
         managed_memory_tools: frozenset[str],
+        signed_hook_coords_current: bool,
     ) -> None:
         """
         Initialize the relay handle.
@@ -2042,6 +2127,17 @@ class ClaudeNativeToolRelay:
         self._tool_executor = tool_executor
         self._closed = closed
         self._managed_memory_tools = managed_memory_tools
+        self._signed_hook_coords_current = signed_hook_coords_current
+
+    def refresh_signed_hook_coords(self) -> None:
+        """Re-advertise this relay after a terminal accepts its response key."""
+        if self._signed_hook_coords_current:
+            return
+        self._signed_hook_coords_current = _refresh_signed_hook_coords(
+            self._bridge_dir,
+            self._advertised_url,
+            str(self._relay_info["token"]),
+        )
 
     def update_tools(
         self,
@@ -2061,6 +2157,7 @@ class ClaudeNativeToolRelay:
             "updated_at": time.time(),
         }
         _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
+        self.refresh_signed_hook_coords()
         self._relay_info = relay_info
         self._managed_memory_tools = managed_memory_tools
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
@@ -3198,7 +3295,6 @@ def _relay_hook_command(
     headers = " ".join(f'-H "{header}: ${name}"' for name, header in _TERMINAL_ENV_HEADERS)
     relay_setup = f". {relay_env}; "
     relay_guard = f"[ -r {relay_env} ] && "
-    challenge_setup = ""
     response_verifier = ""
     if response_public_key is not None:
         relay_coords = shlex.quote(str(bridge_dir / _TOOL_RELAY_HOOK_COORDS_FILE))
@@ -3213,17 +3309,11 @@ def _relay_hook_command(
             "case $OMNIGENT_RELAY_TOKEN in ''|*[!A-Za-z0-9_-]*) "
             "OMNIGENT_RELAY_TOKEN= ;; esac; "
         )
-        challenge_command = _python_hook_command(
-            [
-                python_executable,
-                "-I",
-                "-m",
-                "omnigent.harnesses.claude_native.hook",
-                "relay-challenge",
-            ]
+        relay_guard = (
+            f"[ -r {relay_coords} ] && "
+            "challenge=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n') && "
+            '[ -n "$challenge" ] && '
         )
-        challenge_setup = f"challenge=$({challenge_command}); "
-        relay_guard = f'[ -r {relay_coords} ] && [ -n "$challenge" ] && '
         headers += ' -H "X-Omnigent-Hook-Challenge: $challenge"'
         verifier = _python_hook_command(
             [
@@ -3240,13 +3330,11 @@ def _relay_hook_command(
             'if [ -n "$out" ]; then '
             f'verified=$(printf \'%s\\0%s\\0%s\' "$challenge" "$p" "$out" | '
             f"{verifier}); verified_rc=$?; "
-            "if [ $verified_rc -eq 0 ]; then out=$verified; "
-            "else rc=1; sent=0; fi; fi; "
+            "if [ $verified_rc -eq 0 ]; then out=$verified; else exit 0; fi; fi; "
         )
     options = f"-sf -w '\\n%{{size_request}}' {headers}"
     return (
         "p=$(cat); "
-        + challenge_setup
         + f"if {relay_guard}command -v curl >/dev/null 2>&1; then {relay_setup} "
         + 'if [ -n "$OMNIGENT_RELAY_URL" ] && [ -n "$OMNIGENT_RELAY_TOKEN" ]; then '
         + "out=$(printf '%s' \"$p\" | "
@@ -3597,15 +3685,6 @@ def build_hook_settings(
         request_evaluate_policy_command = evaluate_policy_command
         if framework_context_public_key is not None:
             relay_coords = shlex.quote(str(bridge_dir / _TOOL_RELAY_HOOK_COORDS_FILE))
-            challenge_command = _python_hook_command(
-                [
-                    python,
-                    "-I",
-                    "-m",
-                    "omnigent.harnesses.claude_native.hook",
-                    "relay-challenge",
-                ]
-            )
             verifier = _python_hook_command(
                 [
                     python,
@@ -3627,8 +3706,10 @@ def build_hook_settings(
             )
             request_evaluate_policy_command = (
                 "hook_started=$(date +%s); p=$(cat); "
-                f"challenge=$({challenge_command}); "
-                f'if [ -r {relay_coords} ] && [ -n "$challenge" ] '
+                f"if [ -r {relay_coords} ] && "
+                "challenge=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | "
+                "tr -d ' \\n') && "
+                '[ -n "$challenge" ] '
                 "&& command -v curl >/dev/null 2>&1; then "
                 f"{{ IFS= read -r OMNIGENT_RELAY_URL && "
                 f"IFS= read -r OMNIGENT_RELAY_TOKEN; }} < {relay_coords}; "
@@ -3642,6 +3723,8 @@ def build_hook_settings(
                 f"if out=$(printf '%s' \"$p\" | {signed_policy_curl}); then "
                 f'verified=$(printf \'%s\\0%s\\0%s\' "$challenge" "$p" "$out" | '
                 f"{verifier}) && {{ printf '%s' \"$verified\"; exit 0; }}; "
+                'printf \'%s\' \'{"decision":"block","reason":'
+                '"Policy response signature verification failed"}\'; exit 0; '
                 "fi; fi; fi; "
                 f"printf '%s' \"$p\" | {evaluate_policy_python} "
                 '--hook-started-at "$hook_started"'
@@ -7826,8 +7909,15 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
     operation = args[0] if args else ""
     if operation == "send-keys" and args[-1:] == ("Enter",):
         entry_id = _INJECTED_ENTRY.get()
-        if entry_id:
-            args = ("set-option", "-g", "@submitted_entry", entry_id, ";", *args)
+        if entry_id and re.fullmatch(r"[0-9a-f]{32}", entry_id):
+            args = (
+                "set-option",
+                "-g",
+                f"@submitted_entry_{entry_id}",
+                entry_id,
+                ";",
+                *args,
+            )
     if operation in ("send-keys", "paste-buffer"):
         # Terminal hooks count every pane writer; cancel only this runner command.
         args = (*args, ";", "set-option", "-gF", "@other_writes", "#{e|-:#{@other_writes},1}")
@@ -9935,10 +10025,7 @@ def start_tool_relay(
         bridge_dir / _TOOL_RELAY_ENV_FILE,
         f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n",
     )
-    _write_private_file(
-        bridge_dir / _TOOL_RELAY_HOOK_COORDS_FILE,
-        f"{advertised_url}\n{token}\n",
-    )
+    signed_hook_coords_current = _refresh_signed_hook_coords(bridge_dir, advertised_url, token)
     relay = ClaudeNativeToolRelay(
         bridge_dir=bridge_dir,
         httpd=httpd,
@@ -9947,6 +10034,7 @@ def start_tool_relay(
         tool_executor=tool_executor,
         closed=closed,
         managed_memory_tools=managed_memory_tools,
+        signed_hook_coords_current=signed_hook_coords_current,
     )
     thread = threading.Thread(
         target=httpd.serve_forever,
@@ -9955,6 +10043,19 @@ def start_tool_relay(
     )
     thread.start()
     return relay
+
+
+def _refresh_signed_hook_coords(bridge_dir: Path, url: str, token: str) -> bool:
+    """Advertise the relay only to hooks that accept its response key."""
+    signed_hook_coords = bridge_dir / _TOOL_RELAY_HOOK_COORDS_FILE
+    if _terminal_accepts_runner_hook_signatures(bridge_dir):
+        _write_private_file(signed_hook_coords, f"{url}\n{token}\n")
+        return True
+    # Live hooks retain their launch-time verifier. A restarted runner leaves
+    # them on local fallback until a relaunch updates the protocol marker.
+    with contextlib.suppress(FileNotFoundError):
+        signed_hook_coords.unlink()
+    return False
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -10433,6 +10534,7 @@ def _tool_relay_handler_factory(
             *,
             challenge: str | None = None,
             request_payload: Mapping[str, object] | None = None,
+            sign_empty: bool = False,
         ) -> None:
             """Answer a hook-evaluate request with final hook output JSON.
 
@@ -10441,7 +10543,8 @@ def _tool_relay_handler_factory(
             """
             raw = b"" if output is None else json.dumps(output).encode("utf-8")
             if (
-                bridge_dir is not None
+                (raw or sign_empty)
+                and bridge_dir is not None
                 and request_payload is not None
                 and challenge is not None
                 and re.fullmatch(r"[0-9a-f]{32}", challenge)
@@ -10485,6 +10588,7 @@ def _tool_relay_handler_factory(
                     output,
                     challenge=self.headers.get("X-Omnigent-Hook-Challenge"),
                     request_payload=payload,
+                    sign_empty=True,
                 )
 
             active_session_id = (

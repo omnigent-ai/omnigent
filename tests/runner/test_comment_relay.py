@@ -625,11 +625,11 @@ async def test_sender_verifier_uses_the_registered_terminal_instance(
     registry.terminal_registry._by_conversation[session_id] = {("claude", "main"): instance}
     bridge_dir = bridge_dir_for_bridge_id(session_id)
     prepare_bridge_dir(session_id, workspace=tmp_path)
-    tmux_queries: list[tuple[str, str]] = []
+    tmux_queries: list[tuple[str, str, str]] = []
 
-    def take_submission(socket_path: str, tmux_target: str) -> str:
-        tmux_queries.append((socket_path, tmux_target))
-        return "entry"
+    def take_submission(socket_path: str, tmux_target: str, entry_id: str) -> bool:
+        tmux_queries.append((socket_path, tmux_target, entry_id))
+        return True
 
     monkeypatch.setattr(bridge, "_take_runner_submission_id", take_submission)
     real_start = bridge.start_tool_relay
@@ -662,7 +662,7 @@ async def test_sender_verifier_uses_the_registered_terminal_instance(
             assert len(verifiers) == 1
             signing_key = bridge._framework_context_key_for_runner(bridge_dir)
             entry = {
-                "id": "entry",
+                "id": "a" * 32,
                 "prompt": "prompt-digest",
                 "retry_prompt": "",
                 "attachment": "attachment guidance",
@@ -671,11 +671,11 @@ async def test_sender_verifier_uses_the_registered_terminal_instance(
             entry["signature"] = bridge._framework_context_signature(entry, signing_key)
 
             assert verifiers[0](entry) == bridge.FrameworkContextVerification(True, True)
-            assert tmux_queries == [(str(instance.socket_path), "main")]
+            assert tmux_queries == [(str(instance.socket_path), "main", "a" * 32)]
 
             instance.running = False
             assert verifiers[0](entry) == bridge.FrameworkContextVerification(True, False)
-            assert tmux_queries == [(str(instance.socket_path), "main")]
+            assert tmux_queries == [(str(instance.socket_path), "main", "a" * 32)]
             await client.delete(f"/v1/sessions/{session_id}")
     finally:
         for relay in relays:

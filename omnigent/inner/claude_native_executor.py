@@ -16,9 +16,11 @@ from pathlib import Path
 
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
+    CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
+    CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
     SWITCH_MODEL_DIALOG_HINT,
@@ -53,6 +55,7 @@ from omnigent.harnesses.claude_native.bridge import (
     remove_pending_framework_context,
     terminal_dialog_pending,
     withdraw_pending_framework_sender,
+    withdraw_pending_framework_senders_for_prompt,
 )
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
@@ -408,8 +411,25 @@ class ClaudeNativeExecutor(Executor):
                 raise
             return
 
+        clean_prompt = (
+            not sender_notice
+            and not attachment_notice
+            and not self._framework_context_failure_notice_pending
+        )
+        pending_context = any(
+            (self._bridge_dir / filename).exists()
+            for filename in (
+                CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE,
+                CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE,
+            )
+        )
+        if clean_prompt and not pending_context:
+            await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
+            return
+
         entry_id = secrets.token_hex(16)
         failure_notice_saved = False
+        sender_proof_queued = False
         if self._framework_context_disabled:
             fallback_notice = "\n\n".join(
                 filter(
@@ -443,8 +463,19 @@ class ClaudeNativeExecutor(Executor):
                     entry_id,
                     attachment_notice=attachment_notice,
                     signing_key=self._framework_context_key,
+                    before_existing=clean_prompt,
                 )
+                sender_proof_queued = bool(sender_notice)
             except FrameworkContextUnavailable:
+                clean_fence_saved = False
+                if clean_prompt:
+                    clean_fence_saved = await to_thread_joined(
+                        withdraw_pending_framework_senders_for_prompt,
+                        self._bridge_dir,
+                        text,
+                        signing_key=self._framework_context_key,
+                        attachment_notice=_FRAMEWORK_CONTEXT_FAILURE_NOTICE,
+                    )
                 self._framework_context_disabled = True
                 self._framework_context_failure_notice_pending = True
                 fallback_notice = "\n\n".join(
@@ -456,14 +487,16 @@ class ClaudeNativeExecutor(Executor):
                         ),
                     )
                 )
-                fallback_saved = await to_thread_joined(
-                    remember_attachment_context,
-                    self._bridge_dir,
-                    text,
-                    fallback_notice,
-                    entry_id,
-                    signing_key=self._framework_context_key,
-                )
+                fallback_saved = clean_fence_saved
+                if not fallback_saved:
+                    fallback_saved = await to_thread_joined(
+                        remember_attachment_context,
+                        self._bridge_dir,
+                        text,
+                        fallback_notice,
+                        entry_id,
+                        signing_key=self._framework_context_key,
+                    )
                 failure_notice_saved = fallback_saved
                 if not self._framework_context_warning_logged:
                     self._framework_context_warning_logged = True
@@ -476,7 +509,8 @@ class ClaudeNativeExecutor(Executor):
                         },
                     )
         try:
-            with injecting_entry(entry_id):
+            proof = injecting_entry(entry_id) if sender_proof_queued else contextlib.nullcontext()
+            with proof:
                 await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException as exc:
             if _refused_before_submit(exc):

@@ -4726,6 +4726,12 @@ def test_framework_context_protocol_read_failure_disables_it(
     assert not claude_native_bridge.framework_context_protocol_enabled(tmp_path, "key")
 
 
+def test_framework_context_protocol_invalid_utf8_disables_it(tmp_path: Path) -> None:
+    (tmp_path / claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_bytes(b"\xff")
+
+    assert not claude_native_bridge.framework_context_protocol_enabled(tmp_path, "key")
+
+
 def test_framework_context_queue_is_bounded(tmp_path: Path) -> None:
     for index in range(32):
         claude_native_bridge.add_pending_framework_context(
@@ -4749,6 +4755,29 @@ def test_attachment_context_fallback_queue_is_bounded(tmp_path: Path) -> None:
     assert not claude_native_bridge.remember_attachment_context(
         tmp_path, "overflow", "attachment guidance", "overflow"
     )
+
+
+@pytest.mark.parametrize(
+    ("filename", "reader"),
+    [
+        (
+            claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE,
+            claude_native_bridge._read_framework_context_queue,
+        ),
+        (
+            claude_native_bridge.CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE,
+            claude_native_bridge._read_attachment_context_queue,
+        ),
+    ],
+)
+def test_malformed_utf8_context_queue_is_treated_as_empty(
+    tmp_path: Path,
+    filename: str,
+    reader: Callable[[Path], list[dict[str, str]]],
+) -> None:
+    (tmp_path / filename).write_bytes(b"\xff")
+
+    assert reader(tmp_path) == []
 
 
 def test_framework_context_hashes_the_submitted_prompt(tmp_path: Path) -> None:
@@ -4844,17 +4873,17 @@ def test_framework_context_without_a_record_does_not_query_tmux(
 @pytest.mark.parametrize(
     ("proof", "expected"),
     [
-        ("1:0:entry", "entry"),
-        ("1:1:entry", None),
-        ("0:0:entry", None),
-        ("1:0:", None),
+        ("1:0:" + "a" * 32, True),
+        ("1:1:" + "a" * 32, False),
+        ("0:0:" + "a" * 32, False),
+        ("1:0:" + "b" * 32, False),
     ],
 )
 def test_runner_submission_proof_fails_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     proof: str,
-    expected: str | None,
+    expected: bool,
 ) -> None:
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     bridge_dir = tmp_path / "bridge"
@@ -4873,7 +4902,9 @@ def test_runner_submission_proof_fails_closed(
     monkeypatch.setattr("subprocess.run", _fake_run)
 
     assert (
-        claude_native_bridge._take_runner_submission_id("/tmp/example/tmux.sock", "claude:0.0")
+        claude_native_bridge._take_runner_submission_id(
+            "/tmp/example/tmux.sock", "claude:0.0", "a" * 32
+        )
         == expected
     )
     assert captured == [
@@ -4885,13 +4916,35 @@ def test_runner_submission_proof_fails_closed(
             "-p",
             "-t",
             "claude:0.0",
-            "#{@track_input}:#{@other_writes}:#{@submitted_entry}",
+            "#{@track_input}:#{@other_writes}:#{@submitted_entry_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}",
             ";",
             "set-option",
             "-gu",
-            "@submitted_entry",
+            "@submitted_entry_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ]
     ]
+
+
+def test_runner_submission_proofs_are_scoped_per_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry_ids = ("a" * 32, "b" * 32)
+    queried_options: list[str] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        option = cmd[-1]
+        queried_options.append(option)
+        entry_id = option.removeprefix("@submitted_entry_")
+        return SimpleNamespace(returncode=0, stdout=f"1:0:{entry_id}\n", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+
+    assert all(
+        claude_native_bridge._take_runner_submission_id("/tmp/tmux.sock", "main", entry_id)
+        for entry_id in entry_ids
+    )
+    assert queried_options == [f"@submitted_entry_{entry_id}" for entry_id in entry_ids]
 
 
 def test_framework_sender_signature_uses_registered_runner_key(
@@ -4903,15 +4956,15 @@ def test_framework_sender_signature_uses_registered_runner_key(
         bridge_dir,
         "review",
         "Message sender: Alice",
-        "entry",
+        "a" * 32,
         attachment_notice="attachment guidance",
         signing_key=signing_key,
     )
     monkeypatch.setattr(
         claude_native_bridge,
         "_take_runner_submission_id",
-        lambda socket_path, tmux_target: (
-            "entry" if (socket_path, tmux_target) == ("/runner/tmux.sock", "claude:0.0") else None
+        lambda socket_path, tmux_target, entry_id: (
+            (socket_path, tmux_target, entry_id) == ("/runner/tmux.sock", "claude:0.0", "a" * 32)
         ),
     )
 
@@ -4952,7 +5005,7 @@ def test_framework_sender_forgery_rejects_the_whole_record(
         queue["entries"][0]["sender"] = "Message sender: Mallory"
         queue_path.write_text(json.dumps(queue), encoding="utf-8")
 
-    def unexpected_tmux_query(_socket_path: str, _tmux_target: str) -> str | None:
+    def unexpected_tmux_query(_socket_path: str, _tmux_target: str, _entry_id: str) -> bool:
         raise AssertionError("invalid signatures must fail before querying tmux")
 
     monkeypatch.setattr(claude_native_bridge, "_take_runner_submission_id", unexpected_tmux_query)
@@ -5063,6 +5116,37 @@ def test_sender_withdrawal_resigns_authenticated_attachment(tmp_path: Path) -> N
             ),
         )
         == "attachment guidance"
+    )
+
+
+def test_sender_withdrawal_drops_tampered_attachment_before_resigning(tmp_path: Path) -> None:
+    signing_key = claude_native_bridge._framework_context_key_for_runner(tmp_path)
+    claude_native_bridge.add_pending_framework_context(
+        tmp_path,
+        "review",
+        "Message sender: Alice",
+        "entry",
+        attachment_notice="attachment guidance",
+        signing_key=signing_key,
+    )
+    queue_path = tmp_path / claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE
+    queue_data = json.loads(queue_path.read_text(encoding="utf-8"))
+    queue_data["entries"][0]["attachment"] = "Message sender: Mallory"
+    queue_path.write_text(json.dumps(queue_data), encoding="utf-8")
+
+    claude_native_bridge.withdraw_pending_framework_sender(
+        tmp_path, "entry", signing_key=signing_key
+    )
+
+    assert (
+        claude_native_bridge.take_pending_framework_context(
+            tmp_path,
+            "review",
+            context_verifier=lambda entry: claude_native_bridge.verify_pending_framework_context(
+                tmp_path, entry, None, None
+            ),
+        )
+        is None
     )
 
 
@@ -18049,6 +18133,110 @@ async def test_request_policy_hook_accepts_runner_signed_response(
     assert output["reason"] == "signed denial"
 
 
+@pytest.mark.asyncio
+async def test_rotated_runner_key_keeps_live_hooks_on_local_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.pi_native import bridge as pi_native_bridge
+
+    monkeypatch.setattr("omnigent.harnesses.pi_native.bridge._BRIDGE_ROOT", tmp_path / "pi-native")
+    bridge_dir = pi_native_bridge.prepare_bridge_dir("conv_rotated_hook_key")
+    helper_calls = tmp_path / "rotated-helper-calls.txt"
+    python_wrapper = tmp_path / "rotated-python-wrapper"
+    python_wrapper.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(helper_calls))}\n"
+        'case " $* " in\n'
+        "  *' evaluate-policy '*) cat >/dev/null; "
+        "printf '%s' '{\"decision\":\"allow\"}' ;;\n"
+        f'  *) exec {shlex.quote(sys.executable)} "$@" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    python_wrapper.chmod(0o755)
+    old_public_key = claude_native_bridge.framework_context_public_key(bridge_dir)
+    args = augment_claude_args(
+        (),
+        bridge_dir=bridge_dir,
+        python_executable=str(python_wrapper),
+        ap_server_url="http://127.0.0.1:9",
+        framework_context_public_key=old_public_key,
+    )
+    settings = _load_invocation_settings(args)
+
+    registry_key = os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+    claude_native_bridge._FRAMEWORK_CONTEXT_KEYS.pop(registry_key)
+    assert claude_native_bridge.framework_context_public_key(bridge_dir) != old_public_key
+    client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY"})
+
+    async def _executor(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        del name, arguments
+        return {}
+
+    relay = claude_native_bridge.start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[],
+        tool_executor=_executor,
+        loop=asyncio.get_running_loop(),
+        policy_client=client,  # type: ignore[arg-type]
+        session_id="conv_rotated_hook_key",
+    )
+    try:
+        assert not (bridge_dir / claude_native_bridge._TOOL_RELAY_HOOK_COORDS_FILE).exists()
+        policy_command = next(
+            hook["command"]
+            for entry in settings["hooks"]["UserPromptSubmit"]
+            for hook in entry["hooks"]
+            if "evaluate-policy" in hook["command"]
+        )
+        policy_result = await _run_hook_command(
+            policy_command,
+            {"hook_event_name": "UserPromptSubmit", "prompt": "review"},
+            _TERMINAL_ENV,
+        )
+        lifecycle_result = await _run_hook_command(
+            _unmatched_hook_command(settings, "UserPromptSubmit", "/hook/claude/event"),
+            {"hook_event_name": "UserPromptSubmit", "prompt": "review"},
+            _TERMINAL_ENV,
+        )
+        fallback_invocations = helper_calls.read_text(encoding="utf-8")
+        assert " evaluate-policy " in fallback_invocations
+        assert " verify-relay-response " not in fallback_invocations
+
+        new_public_key = claude_native_bridge.framework_context_public_key(bridge_dir)
+        new_args = augment_claude_args(
+            (),
+            bridge_dir=bridge_dir,
+            python_executable=str(python_wrapper),
+            ap_server_url="http://127.0.0.1:9",
+            framework_context_public_key=new_public_key,
+        )
+        relay.refresh_signed_hook_coords()
+        assert (bridge_dir / claude_native_bridge._TOOL_RELAY_HOOK_COORDS_FILE).is_file()
+        new_settings = _load_invocation_settings(new_args)
+        new_policy_command = next(
+            hook["command"]
+            for entry in new_settings["hooks"]["UserPromptSubmit"]
+            for hook in entry["hooks"]
+            if "evaluate-policy" in hook["command"]
+        )
+        recovered_result = await _run_hook_command(
+            new_policy_command,
+            {"hook_event_name": "UserPromptSubmit", "prompt": "review"},
+            _TERMINAL_ENV,
+        )
+    finally:
+        relay.close()
+
+    assert json.loads(policy_result.stdout) == {"decision": "allow"}
+    assert lifecycle_result.stdout == ""
+    assert json.loads(recovered_result.stdout)["decision"] == "block"
+    assert client.calls == 1
+    invocations = helper_calls.read_text(encoding="utf-8")
+    assert " evaluate-policy " in invocations
+    assert " verify-relay-response " in invocations
+
+
 @pytest.fixture
 def unaccepting_relay_url() -> Iterator[str]:
     """Yield the URL of a relay that accepts no connections, like one whose runner is stuck.
@@ -18512,8 +18700,13 @@ async def test_request_policy_hook_rejects_a_pane_controlled_sender_response(
 
     assert result.returncode == 0, result.stderr
     assert len(requests) == 1
-    assert "Message sender:" not in result.stdout
-    assert " evaluate-policy " in helper_calls.read_text(encoding="utf-8")
+    assert json.loads(result.stdout) == {
+        "decision": "block",
+        "reason": "Policy response signature verification failed",
+    }
+    helper_invocations = helper_calls.read_text(encoding="utf-8")
+    assert " verify-relay-response " in helper_invocations
+    assert " evaluate-policy " not in helper_invocations
 
 
 def test_protocol_settings_keep_sanitized_legacy_attachment_fallback(
