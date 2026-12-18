@@ -428,6 +428,41 @@ async def test_forwarder_does_not_echo_the_name_claude_was_launched_with(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_forwarder_told_no_name_takes_the_one_in_the_history_it_skips(
+    tmp_path: Path,
+) -> None:
+    """
+    A reattach doesn't post the name the running Claude already holds.
+
+    A reattached forwarder starts at the end of the transcript without
+    being told Claude's name. Claude writes that name again with its next
+    prompt; posting it would revert a web-UI rename made while detached.
+    """
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(_name_records("auth-refactor"), encoding="utf-8")
+    end = transcript_path.stat().st_size
+    with transcript_path.open("a", encoding="utf-8") as handle:
+        handle.write(_name_records("auth-refactor"))
+    dedupe = forwarder._ForwardDedupeState()
+
+    assert (
+        await _title_posts_after_forwarding(
+            transcript_path, byte_offset=end, dedupe=dedupe, bridge_dir=bridge_dir
+        )
+        == []
+    )
+
+    end = transcript_path.stat().st_size
+    with transcript_path.open("a", encoding="utf-8") as handle:
+        handle.write(_name_records("payments"))
+    assert await _title_posts_after_forwarding(
+        transcript_path, byte_offset=end, dedupe=dedupe, bridge_dir=bridge_dir
+    ) == ["payments"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "rotation", ["_maybe_rotate_session_on_clear", "_maybe_rotate_session_on_fork"]
 )
@@ -468,6 +503,7 @@ async def test_forwarder_keeps_claudes_name_across_a_rotation(
 
     monkeypatch.setattr(forwarder, rotation, _rotate_once)
     server, thread, base_url = _start_recording_server()
+    name_memory = forwarder.ClaudeNameMemory("auth-refactor")
     task = asyncio.create_task(
         forwarder.forward_claude_transcript_to_session(
             base_url=base_url,
@@ -478,6 +514,7 @@ async def test_forwarder_keeps_claudes_name_across_a_rotation(
             start_at_end=False,
             poll_interval_s=0.01,
             launch_name="auth-refactor",
+            name_memory=name_memory,
         )
     )
     try:
@@ -492,6 +529,11 @@ async def test_forwarder_keeps_claudes_name_across_a_rotation(
             request = await _get_recorded_request(server)
             if request["body"].get("type") == "external_session_title":
                 break
+        # A restart starts from the name posted last.
+        for _ in range(500):
+            if name_memory.name == "payments":
+                break
+            await asyncio.sleep(0.01)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -502,6 +544,7 @@ async def test_forwarder_keeps_claudes_name_across_a_rotation(
 
     assert request["path"] == "/v1/sessions/conv_new/events"
     assert request["body"]["data"] == {"title": "payments"}
+    assert name_memory.name == "payments"
 
 
 @pytest.mark.asyncio

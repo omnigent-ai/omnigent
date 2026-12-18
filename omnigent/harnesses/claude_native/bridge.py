@@ -10846,6 +10846,37 @@ def _custom_title_from_transcript_entry(entry: _JsonObject) -> str | None:
     return None
 
 
+def read_last_custom_title(transcript_path: Path, byte_offset: int) -> str | None:
+    """
+    Return the last ``custom-title`` name among a transcript's first bytes.
+
+    :param transcript_path: Claude JSONL transcript.
+    :param byte_offset: Length of the prefix to scan, e.g. ``5920``; a record
+        that crosses it is not read.
+    :returns: The name, e.g. ``"auth-refactor"``, or ``None`` when the prefix
+        holds none or the file can't be read.
+    """
+    title: str | None = None
+    consumed = 0
+    try:
+        with transcript_path.open("rb") as handle:
+            for line in handle:
+                consumed += len(line)
+                if consumed > byte_offset:
+                    break
+                if b'"custom-title"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict):
+                    title = _custom_title_from_transcript_entry(entry) or title
+    except OSError:
+        return None
+    return title
+
+
 def read_claude_context_state(bridge_dir: Path) -> _JsonObject | None:
     """
     Read the most recent statusLine snapshot from ``context.json``.
