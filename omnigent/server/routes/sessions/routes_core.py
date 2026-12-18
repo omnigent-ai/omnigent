@@ -249,6 +249,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
+    _spec_harness,
     _start_managed_launch_task,
     _stop_superseded_loops,
     _surface_model_change_forward_failure,
@@ -270,6 +271,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_native_terminal_ready,
     _ensure_runner_relay_ready,
     _ensure_runner_session_initialized,
+    _factory_parent_harness_match,
     _get_session_snapshot,
     _host_row_offline,
     _labels_for_viewer,
@@ -284,6 +286,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _session_is_starting,
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
+    _spec_leaves_permission_mode_open,
     _validate_session_model_selection,
     agent_home_factory_active,
     ensure_runner_connected,
@@ -2871,14 +2874,22 @@ def register_core_routes(
 
         inherited_runner_id: str | None = None
         parent_conv = None
+        factory = getattr(request.app.state, "factory", None)
         if parsed_metadata.parent_session_id is not None:
-            parent_conv, inherited_runner_id = await _authorize_bundled_parent_and_inherit_runner(
-                parsed_metadata.parent_session_id,
-                user_id=user_id,
-                permission_store=permission_store,
-                conversation_store=conversation_store,
-                runner_router=runner_router,
-            )
+            from omnigent.factory.runtime import capture_parent_project
+
+            with capture_parent_project(request):
+                (
+                    parent_conv,
+                    inherited_runner_id,
+                ) = await _authorize_bundled_parent_and_inherit_runner(
+                    parsed_metadata.parent_session_id,
+                    user_id=user_id,
+                    permission_store=permission_store,
+                    conversation_store=conversation_store,
+                    runner_router=runner_router,
+                    reuse_authorized_parent=factory is not None and factory.may_be_enabled(),
+                )
 
         sandbox_profile = await prepare_profile(
             request,
@@ -2995,12 +3006,28 @@ def register_core_routes(
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 
+        # Join the agent row to the inference read. Spec I/O waits for the live Factory gate.
+        inference_parent = None
+        parent_agent = None
+        if (
+            parent_conv is not None
+            and _factory_parent_harness_match(parent_conv, _spec_harness(spec)) == "needs-spec"
+            and parsed_metadata.terminal_launch_args is None
+            and _spec_leaves_permission_mode_open(spec)
+            and factory is not None
+            and factory.may_be_enabled()
+        ):
+            inference_parent, parent_agent = await asyncio.to_thread(
+                conversation_store.get_parent_launch_context, parent_conv
+            )
+
         inference_snapshot, inference_model = await prepare_create_inference(
             request,
             parsed_metadata,
             spec,
             user_id,
             conversation_store,
+            parent=inference_parent,
             model_override=parsed_metadata.model_override,
         )
         from omnigent.models.model_catalog import spec_harness
@@ -3103,6 +3130,10 @@ def register_core_routes(
                         created_by=user_id,
                         agent_store=agent_store,
                         parent=parent_conv,
+                        parent_agent=parent_agent,
+                        agent_cache=agent_cache,
+                        request=request,
+                        project=project_resolution.project,
                     )
                 )
                 try:

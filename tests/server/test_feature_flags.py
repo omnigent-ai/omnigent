@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from unittest import mock
 
 import pytest
 
+from omnigent.server import feature_flags
 from omnigent.server.feature_flags import (
     FEATURE_DEFINITIONS,
     FEATURES_ENV_VAR,
@@ -665,3 +667,32 @@ def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.Monkey
     # A failing provider stamps the default: off, which adds no calls.
     monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
     assert feature_flags.github_etag_reads_stamp() is False
+
+
+def test_import_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
+    gates = {
+        Feature.IMPORT_PROGRESS: feature_flags.import_progress_enabled,
+        Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
+        Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
+    }
+    definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
+    for feature in gates:
+        assert definitions[feature].default_enabled is False
+        assert definitions[feature].frontend_visible is False
+        assert feature not in resolve_feature_flags({}).enabled_features
+
+    def serving(enabled: frozenset[Feature]) -> object:
+        return lambda: FeatureFlags(enabled_features=enabled)
+
+    def broken() -> FeatureFlags:
+        raise RuntimeError("no flags yet")
+
+    with mock.patch.object(feature_flags, "_serving_feature_flags", None):
+        assert not any(gate() for gate in gates.values())
+    for feature in gates:
+        with mock.patch.object(
+            feature_flags, "_serving_feature_flags", serving(frozenset({feature}))
+        ):
+            assert {f: gate() for f, gate in gates.items()} == {f: f == feature for f in gates}
+    with mock.patch.object(feature_flags, "_serving_feature_flags", broken):
+        assert not any(gate() for gate in gates.values())

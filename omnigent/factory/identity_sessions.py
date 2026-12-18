@@ -289,14 +289,22 @@ async def _adopt_role_session(
 
 
 def default_project_agent(
-    request: Request,
+    request: Request | None,
     factory: FactoryRuntime,
     host_id: str | None,
     *,
     configured_harnesses: Mapping[str, object] | None,
+    by_name: dict[str, Agent | None] | None = None,
 ) -> tuple[Agent | None, list[str]]:
-    """Choose a native agent and report registered defaults blocked by the host."""
-    suppressed = getattr(request.app.state, "suppressed_agent_names", ())
+    """Choose a registered default, sharing name lookups across hosts on one page."""
+    suppressed = getattr(request.app.state, "suppressed_agent_names", ()) if request else ()
+    cache = by_name if by_name is not None else {}
+
+    def lookup(name: str) -> Agent | None:
+        if name not in cache:
+            cache[name] = factory.agent_store.get_by_name(name) if factory.agent_store else None
+        return cache[name]
+
     unavailable = []
     for native in NATIVE_CODING_AGENTS:
         if native.agent_name in suppressed:
@@ -307,12 +315,12 @@ def default_project_agent(
         if available is False:
             unavailable.append(native)
             continue
-        agent = factory.agent_store.get_by_name(native.agent_name) if factory.agent_store else None
+        agent = lookup(native.agent_name)
         if agent is not None and agent.operator_authored:
             return agent, []
     blocked_harnesses = []
     for native in unavailable:
-        agent = factory.agent_store.get_by_name(native.agent_name) if factory.agent_store else None
+        agent = lookup(native.agent_name)
         if agent is not None and agent.operator_authored:
             blocked_harnesses.append(native.display_name)
     return None, blocked_harnesses

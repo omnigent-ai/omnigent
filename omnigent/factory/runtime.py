@@ -41,8 +41,9 @@ from omnigent.factory.agent_rules import (
     agent_owner,
     find_agent,
     require_agent_keeps_approval,
-    resolved_agent_id,
+    resolved_agent,
 )
+from omnigent.factory.background import OwnedProjects, ProjectFilter, ProjectOwnership
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     ROUTER_SETTING,
@@ -100,7 +101,6 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
     from sqlalchemy.orm import Session
 
-    from omnigent.factory.background import OwnsProject
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
     from omnigent.runtime.agent_cache import AgentCache
@@ -176,6 +176,23 @@ class IdentitySessionLive(OmnigentError):
             code=ErrorCode.CONFLICT,
         )
         self.session_id = session_id
+
+
+_PARENT_PROJECT_OWNERS: contextvars.ContextVar[dict[str, str | None] | None] = (
+    contextvars.ContextVar("factory_parent_project_owners", default=None)
+)
+
+
+@contextmanager
+def capture_parent_project(request: Request) -> Iterator[None]:
+    """Reuse the active project checked for a collaborator during parent authorization."""
+    owners: dict[str, str | None] = {}
+    token = _PARENT_PROJECT_OWNERS.set(owners)
+    try:
+        yield
+    finally:
+        _PARENT_PROJECT_OWNERS.reset(token)
+    request.state.parent_project_owners = owners
 
 
 _TICKET_WRITE_CHANGES: contextvars.ContextVar[list[TicketActivityChange] | None] = (
@@ -376,7 +393,7 @@ class FactoryRuntime:
             Callable[[str | None, str | None, str, str], Awaitable[ManagerPlacement | None]] | None
         ) = None
         self.slack_manager_create_session: (
-            Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
+            Callable[[ScheduledTask, Project], PreparedManagerSession] | None
         ) = None
         # Terminates the sandbox under a watcher's own automation host; refuses any other host.
         self.slack_manager_teardown: Callable[[ScheduledTask], None] | None = None
@@ -396,12 +413,14 @@ class FactoryRuntime:
         )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.identity_spec_failures: dict[tuple[int, str], tuple[int, str]] = {}
         self.artifact_store = artifact_store
         self.file_store = file_store
         self.comment_store = comment_store
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
+        self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
@@ -1507,14 +1526,13 @@ class FactoryRuntime:
         )
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
-        agent_id = None
+        agent = None
         if "agent_id" not in explicit:
-            agent_id = resolved_agent_id(self, project, identity.agent_id)
-            if agent_id is not None:
-                fields["agent_id"] = agent_id
-        if agent_id is None and "agent_id" not in explicit:
-            agent_id = project.config.get("agent_id")
-        agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None
+            agent = resolved_agent(self, project, identity.agent_id)
+            if agent is not None:
+                fields["agent_id"] = agent.id
+            elif isinstance(project_agent := project.config.get("agent_id"), str):
+                agent = find_agent(self, project_agent)
         return IdentityStart(identity.id, fields, identity.active_session_id), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
@@ -1559,11 +1577,14 @@ class FactoryRuntime:
         ``MAX_LEVELS_BATCH`` per provider call. Levels other than READ, EDIT and
         MANAGE are dropped.
         """
-        asked = list(self._session_projects(user_id, sessions))
-        if not asked or user_id is None:
+        projects = self._session_projects(user_id, sessions)
+        if not projects or user_id is None:
             return {}
+        owners = _PARENT_PROJECT_OWNERS.get()
+        if owners is not None:
+            owners.update((project.id, project.user_id) for project in projects.values())
         levels: dict[str, int] = {}
-        for chunk in batched(asked, MAX_LEVELS_BATCH):
+        for chunk in batched(projects, MAX_LEVELS_BATCH):
             answer = self._access_provider.session_levels(user_id, chunk)
             levels.update(
                 (session_id, answer[session_id])
@@ -2119,7 +2140,7 @@ class FactoryRuntime:
         self,
         *,
         enabled: Callable[[], bool],
-        owns_project: OwnsProject | None = None,
+        owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
@@ -2128,7 +2149,7 @@ class FactoryRuntime:
         """
         return asyncio.create_task(
             self.run_beta_retention(
-                enabled=enabled, owns_project=owns_project, interval_seconds=interval_seconds
+                enabled=enabled, owned_projects=owned_projects, interval_seconds=interval_seconds
             )
         )
 
@@ -2136,7 +2157,7 @@ class FactoryRuntime:
         self,
         *,
         enabled: Callable[[], bool],
-        owns_project: OwnsProject | None = None,
+        owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
@@ -2152,8 +2173,13 @@ class FactoryRuntime:
             await asyncio.sleep(interval_seconds)
             if not enabled():
                 continue
+            filter_projects = (
+                self.project_ownership.for_sweep(owned_projects)
+                if owned_projects is not None
+                else None
+            )
             run = asyncio.ensure_future(
-                asyncio.to_thread(self._retention_run, holder, owns_project=owns_project)
+                asyncio.to_thread(self._retention_run, holder, filter_projects=filter_projects)
             )
             try:
                 await asyncio.shield(run)
@@ -2161,7 +2187,7 @@ class FactoryRuntime:
                 await asyncio.wait([run])
                 raise
 
-    def _retention_run(self, holder: str, *, owns_project: OwnsProject | None = None) -> None:
+    def _retention_run(self, holder: str, *, filter_projects: ProjectFilter | None = None) -> None:
         from omnigent.factory.beta.workers import run_purge, run_sweep
 
         try:
@@ -2171,7 +2197,7 @@ class FactoryRuntime:
             run_sweep(
                 self.beta,
                 holder=holder,
-                owns_project=owns_project,
+                filter_projects=filter_projects,
                 before_delete=lambda project: stop_deleted_project_managers(self, project),
             )
         except Exception:

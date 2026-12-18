@@ -9,12 +9,14 @@ import random
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 import sqlalchemy as sa
@@ -32,7 +34,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
-from omnigent.factory import notifications, ticket_store, tickets
+from omnigent.factory import background, notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, QUESTION, Ask, normalize_question
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -2349,7 +2351,9 @@ async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bo
         return await board.sent(*args, **kwargs)
 
     worker = FactoryNotifications(
-        board.factory, deliver, owns_project=(lambda key: key == project.id) if hook else None
+        board.factory,
+        deliver,
+        owned_projects=AsyncMock(return_value={project.id}) if hook else None,
     )
     await worker.run_pass()
     assert rejected == ([ErrorCode.UNAUTHORIZED] if revoke else [])
@@ -2360,43 +2364,106 @@ async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("throws", [False, True])
-async def test_project_owners_split_delivery(board: _Board, throws: bool) -> None:
-    first, second = board.project("1" * 32), board.project("2" * 32)
-    first_lead, second_lead = board.lead(first), board.lead(second)
-    board.comment(first, board.ticket(first), "First")
+@pytest.mark.parametrize("mode", ["split", "exception", "timeout", "no-hook"])
+async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: str) -> None:
+    first, second, third = (board.project(digit * 32) for digit in "123")
+    first_lead, second_lead, third_lead = map(board.lead, (first, second, third))
+    ticket = board.ticket(first)
+    for text in ("First", "Again"):
+        board.comment(first, ticket, text)
     tickets.create_ticket(board.factory, board.person(second), title="Second")
-    checked = []
-
-    def owns_second(project_id: str) -> bool:
-        checked.append(project_id)
-        if throws and project_id == first.id:
-            raise RuntimeError("ownership unavailable")
-        return project_id == second.id
-
-    other = _Sessions()
-    worker = FactoryNotifications(
-        board.factory, other, owns_project=owns_second, batch_writes_enabled=lambda: True
+    board.comment(third, board.ticket(third), "Third")
+    with workspace_scope(7):
+        away = board.project(first.id)
+        away_lead = board.lead(away)
+        board.comment(away, board.ticket(away), "Away")
+    store = board.factory.tickets
+    monkeypatch.setattr(
+        store, "pending_notifications", partial(store.pending_notifications, limit=3)
     )
-    with recorded_statements(board.db_uri, own_work_only=True) as statements:
-        await worker.run_pass()
-    assert other.to() == [second_lead]
-    assert checked == [first.id, second.id]
-    assert sum("FROM projects " in sql for sql in statements) == 2  # immediate and digest
-    assert sum("FROM users " in sql for sql in statements) == 2
+    checked = []
+    release = asyncio.Event()
+
+    async def owned_projects(project_ids):
+        checked.append(list(project_ids))
+        if mode == "exception":
+            if first.id in project_ids:
+                raise RuntimeError("ownership unavailable")
+            return {third.id}
+        if mode == "timeout":
+            await release.wait()
+        return {second.id, third.id} if second.id in project_ids else set()
+
+    if mode == "timeout":
+        monkeypatch.setattr(background, "OWNED_PROJECTS_TIMEOUT_SECONDS", 0.01)
+    other = _Sessions()
+    now = time.time() - notifications.RELAY_WINDOW_SECONDS - 1
+    worker = FactoryNotifications(
+        board.factory,
+        other,
+        clock=lambda: now,
+        owned_projects=None if mode == "no-hook" else owned_projects,
+        batch_writes_enabled=lambda: True,
+    )
+    expired = (0, first.id, "expired")
+    fresh = (0, first.id, ticket)
+    worker._relays[expired] = deque([("old", now)])
+    now += notifications.RELAY_WINDOW_SECONDS + 1
+    worker._relays[fresh] = deque([("recent", now)])
+    retry = (0, first.id, "input")
+    worker._defer_batch(retry)
+    second_retry = (0, second.id, "input")
+    worker._defer_batch(second_retry)
+    backoff = worker._retry_at[retry]
+    delivery = asyncio.create_task(asyncio.Event().wait())
+    worker._delivery_tasks[delivery] = first.id
+    try:
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            await worker.run_pass()
+        if mode == "no-hook":
+            assert set(other.to()) == {first_lead, second_lead, third_lead, away_lead}
+            return
+        assert second_retry in worker._retry_at
+        assert expired not in worker._relays
+        if mode == "split":
+            assert fresh not in worker._relays
+            assert retry not in worker._retry_at
+            assert delivery not in worker._delivery_tasks
+            assert delivery.cancelled()
+        else:
+            assert worker._relays[fresh] == deque([("recent", now)])
+            assert worker._retry_at[retry] == backoff
+            assert worker._delivery_tasks[delivery] == first.id
+            assert not delivery.done()
+        if mode == "timeout":
+            now += notifications.RELAY_WINDOW_SECONDS
+            await worker.run_pass()  # The previous lookup is still outstanding.
+            assert fresh not in worker._relays
+            assert worker._retry_at[retry] == backoff
+            assert worker._delivery_tasks[delivery] == first.id
+            assert not delivery.done()
+    finally:
+        release.set()
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+    expected = [[first.id, second.id], [third.id]]
+    assert checked == (expected[:1] if mode == "timeout" else expected)
+    assert board.states(first, ticket) == [NOTIFICATION_PENDING] * 2
+    assert other.to() == {"split": [second_lead], "exception": [third_lead], "timeout": []}[mode]
+    reads = {"split": 2, "exception": 1, "timeout": 0}[mode]  # immediate and digest
+    assert sum("FROM projects " in sql for sql in statements) == reads
+    assert sum("FROM users " in sql for sql in statements) == reads
     replica = FactoryNotifications(
-        board.factory, board.sent, owns_project=lambda key: key == first.id
+        board.factory, board.sent, owned_projects=AsyncMock(return_value={first.id})
     )
     await replica.run_pass()
-    assert board.sent.to() == [first_lead]
+    assert set(board.sent.to()) == {first_lead, away_lead}
 
 
 @pytest.mark.asyncio
 async def test_quiet_project_loss_and_gate(board: _Board) -> None:
-    checked = []
-    worker = FactoryNotifications(
-        board.factory, board.sent, owns_project=lambda key: checked.append(key) or key == "kept"
-    )
+    checked = AsyncMock(return_value={"kept"})
+    worker = FactoryNotifications(board.factory, board.sent, owned_projects=checked)
     lost, kept = (0, "lost", "input"), (0, "kept", "input")
     for key in (lost, kept):
         worker._defer_batch(key)
@@ -2405,10 +2472,11 @@ async def test_quiet_project_loss_and_gate(board: _Board) -> None:
     worker._enabled = lambda: False
     with recorded_statements(engines=[sa.Engine]) as statements:
         await worker.run_pass()
-    assert statements == checked == []
+    assert statements == []
+    checked.assert_not_called()
     worker._enabled = lambda: True
     await worker.run_pass()
-    assert sorted(checked) == ["kept", "lost"]
+    checked.assert_awaited_once_with(("lost", "kept"))
     for cache in (worker._retry_at, worker._latest_delivery, worker._candidate_cursors):
         assert list(cache) == [kept]
 
@@ -2425,7 +2493,9 @@ async def test_foreign_page_advances_without_retry(board: _Board, monkeypatch: p
         store, "pending_notifications", partial(store.pending_notifications, limit=1)
     )
     monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
-    worker = FactoryNotifications(board.factory, board.sent, owns_project=lambda _: False)
+    worker = FactoryNotifications(
+        board.factory, board.sent, owned_projects=AsyncMock(return_value=set())
+    )
     assert not await worker.run_pass()
     assert worker._lane_cursors[0] is not None
     assert board.states(project, ticket) == [NOTIFICATION_PENDING] * 2
@@ -2444,11 +2514,11 @@ async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, s
     monkeypatch.setattr(
         notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
     )
-    checked = []
+    checked = AsyncMock(return_value={"quiet"})
     worker = FactoryNotifications(
         board.factory,
         board.sent,
-        owns_project=lambda key: checked.append(key) or True,
+        owned_projects=checked,
         elect_scanner=lambda: True,
         batch_writes_enabled=lambda: digests,
     )
@@ -2459,9 +2529,10 @@ async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, s
             worker.wake()
             assert await asyncio.wait_for(interval, 5) == 60
         if not scans:
-            assert statements == checked == []
+            assert statements == []
+            checked.assert_not_called()
             return
-        assert checked == ["quiet"]
+        checked.assert_awaited_once_with(("quiet",))
         assert sum("project_ticket_events" in sql for sql in statements) == scans
         assert sum("beta_factory_queue" in sql for sql in statements) == (2 if digests else 0)
     finally:

@@ -7,7 +7,7 @@ import contextlib
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -643,15 +643,15 @@ async def test_retention_asks_the_gate_before_each_run(
             pass_finished.set()
         return False
 
-    checked: set[str] = set()
+    checked = []
 
-    def owns_project(project_id: str) -> bool:
-        checked.add(project_id)
-        return project_id == orphan and owned is True
+    async def owned_projects(project_ids: Sequence[str]) -> set[str]:
+        checked.append(list(project_ids))
+        return {orphan} if owned else set()
 
     task = runtime.start_beta_retention(
         enabled=enabled,
-        owns_project=owns_project if owned is not None else None,
+        owned_projects=owned_projects if owned is not None else None,
         interval_seconds=0.01,
     )
     try:
@@ -689,7 +689,7 @@ async def test_retention_asks_the_gate_before_each_run(
             )
         )
     swept = opens_later and owned is not False
-    assert checked == ({orphan} if opens_later and owned is not None else set())
+    assert checked == ([[orphan]] if opens_later and owned is not None else [])
     assert remaining == int(not opens_later) + 2 * int(not swept)
     assert (event is None) == swept
     assert (claim is None) == opens_later
@@ -701,9 +701,11 @@ async def test_retention_asks_the_gate_before_each_run(
     assert task is not None and task.cancelled()
 
 
-def test_owned_sweep_resumes_after_foreign_pages(
+@pytest.mark.asyncio
+async def test_owned_sweep_resumes_after_foreign_pages(
     db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.factory.background import ProjectOwnership
     from omnigent.factory.beta import store as beta_store
     from omnigent.factory.beta.workers import PROJECT_PAGES_PER_PASS, run_sweep
     from tests.factory._beta_helpers import FakeClock
@@ -718,28 +720,34 @@ def test_owned_sweep_resumes_after_foreign_pages(
     assert store.acquire_lease("sweep", "other", 120, state=legacy) == legacy
     checked: list[str] = []
 
-    def owns_project(project_id: str) -> bool:
-        checked.append(project_id)
-        if project_id == projects[0]:
-            raise RuntimeError("ownership unavailable")
-        if project_id == projects[1]:
-            return cast(bool, 1)
-        return project_id == projects[-1]
+    ownership = ProjectOwnership()
 
-    def sweep() -> None:
-        run_sweep(store, holder="local", owns_project=owns_project, sleep=lambda _: None)
+    async def owned_projects(project_ids: Sequence[str]) -> set[str]:
+        checked.extend(project_ids)
+        if projects[0] in project_ids:
+            raise RuntimeError("ownership unavailable")
+        return {projects[-1]}
+
+    async def sweep() -> None:
+        await asyncio.to_thread(
+            run_sweep,
+            store,
+            holder="local",
+            filter_projects=ownership.for_sweep(owned_projects),
+            sleep=lambda _: None,
+        )
 
     with recorded_statements(db_uri) as statements:
-        sweep()
+        await sweep()
     assert checked == projects[:-1]
     assert not any("FROM projects" in sql for sql in statements)
     store.release_lease("sweep", "other")
-    sweep()
+    await sweep()
     assert checked == projects
     assert store.get_doc(projects[-1], beta_doc_kind, "k") is None
     clock.now += runtime_module.BETA_RETENTION_INTERVAL_SECONDS
     assert store.acquire_lease("sweep", "other", 120) == legacy
-    sweep()
+    await sweep()
     assert checked == projects + projects[:-1]
 
 

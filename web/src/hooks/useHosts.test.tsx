@@ -164,9 +164,10 @@ describe("harness account routes", () => {
   it("uses the shared API error parser for non-string FastAPI detail", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ detail: [{ msg: "invalid" }] }, 422));
 
+    // The shared parser reads a validation error's first message.
     await expect(startHarnessLogin("host_1", "codex-native")).rejects.toMatchObject({
       status: 422,
-      message: "422 Error",
+      message: "invalid",
     });
   });
 
