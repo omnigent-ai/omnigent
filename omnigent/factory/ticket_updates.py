@@ -232,46 +232,54 @@ class SocketTickets:
         swept, self._swept = self._swept, {}
         if read:
             self._generation += 1
-        for project_id, ticket_ids in self.watched_projects().items():
+        try:
+            for project_id, ticket_ids in self.watched_projects().items():
+                if read:
+                    try:
+                        positions, owner = await asyncio.to_thread(
+                            self._read_positions, project_id, ticket_ids
+                        )
+                    except Exception as error:
+                        if self.sweep_mode and project_id not in self._owners:
+                            # With the rescan off, nothing would read this project again: the
+                            # sweep skips a project with no owner observed. Closing lets the
+                            # client's reconnect resend the watch, which reads it again.
+                            raise OwnerUnresolvedError(project_id) from error
+                        _logger.warning(
+                            "Ticket activity read failed; retrying next scan", exc_info=True
+                        )
+                        continue
+                    # Recorded here on the loop: the worker never touches this socket's state.
+                    self.saw_owner(project_id, owner)
+                    covered = frozenset(ticket_ids)
+                elif project_id in swept and swept[project_id][2] == self._generation:
+                    covered, positions, _generation = swept[project_id]
+                else:
+                    continue
+                for ticket_id in ticket_ids:
+                    key = (project_id, ticket_id)
+                    # A ticket watched after the sweep read its project waits for the next read.
+                    if ticket_id not in covered or key not in self._watched:
+                        continue
+                    previous = self._watched[key]
+                    position = positions.get(ticket_id)
+                    frame: dict[str, Any] = {"project_id": project_id, "ticket_id": ticket_id}
+                    if position is None:
+                        yield {"type": "ticket_removed", **frame}
+                        del self._watched[key]
+                        # A project with nothing left to watch leaves the sweep's index.
+                        if self._sweep is not None:
+                            self._sweep.rewatched(self)
+                    elif snapshot or previous is None or position > previous:
+                        yield {"type": "ticket_activity", **frame, "position": position}
+                        self._watched[key] = position
+        finally:
             if read:
-                try:
-                    positions, owner = await asyncio.to_thread(
-                        self._read_positions, project_id, ticket_ids
-                    )
-                except Exception as error:
-                    if self.sweep_mode and project_id not in self._owners:
-                        # With the rescan off, nothing would read this project again: the
-                        # sweep skips a project with no owner observed. Closing lets the
-                        # client's reconnect resend the watch, which reads it again.
-                        raise OwnerUnresolvedError(project_id) from error
-                    _logger.warning(
-                        "Ticket activity read failed; retrying next scan", exc_info=True
-                    )
-                    continue
-                # Recorded here on the loop: the worker never touches this socket's state.
-                self.saw_owner(project_id, owner)
-                covered = frozenset(ticket_ids)
-            elif project_id in swept and swept[project_id][2] == self._generation:
-                covered, positions, _generation = swept[project_id]
-            else:
-                continue
-            for ticket_id in ticket_ids:
-                key = (project_id, ticket_id)
-                # A ticket watched after the sweep read its project waits for the next read.
-                if ticket_id not in covered or key not in self._watched:
-                    continue
-                previous = self._watched[key]
-                position = positions.get(ticket_id)
-                frame: dict[str, Any] = {"project_id": project_id, "ticket_id": ticket_id}
-                if position is None:
-                    yield {"type": "ticket_removed", **frame}
-                    del self._watched[key]
-                    # A project with nothing left to watch leaves the sweep's index.
-                    if self._sweep is not None:
-                        self._sweep.rewatched(self)
-                elif snapshot or previous is None or position > previous:
-                    yield {"type": "ticket_activity", **frame, "position": position}
-                    self._watched[key] = position
+                # A sweep pass that captured the generation while this read was in flight
+                # read older state; bumping again drops it, including anything it already
+                # handed over.
+                self._generation += 1
+                self._swept = {}
 
     def _read_positions(
         self, project_id: str, ticket_ids: list[str]

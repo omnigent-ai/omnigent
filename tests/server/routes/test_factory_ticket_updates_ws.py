@@ -855,6 +855,52 @@ async def test_a_stale_sweep_denial_does_not_remove_a_fresh_watch(
     assert watcher.watched_ids(project) == [ticket]
 
 
+@pytest.mark.asyncio
+async def test_a_sweep_captured_during_a_full_read_does_not_remove_its_watch(
+    board: Any, db_uri: str
+) -> None:
+    # Bob loses access, and his socket starts a full read that waits at the database
+    # boundary. A sweep pass runs meanwhile and reads the denial. Access comes back before
+    # the full read checks it, so that read sends the fresh ticket. The sweep's earlier
+    # denial must not then remove the watch.
+    import asyncio
+
+    app, _client, project, ticket = board
+    sweep = ticket_updates.TicketSweep(app.state)
+    watcher = ticket_updates.SocketTickets(app.state.factory, BOB)
+    started, release = threading.Event(), threading.Event()
+    _shares(db_uri, project, LEVEL_READ)
+    read_positions = watcher._read_positions
+
+    def held(*args: Any) -> Any:
+        started.set()
+        assert release.wait(10)
+        return read_positions(*args)
+
+    async def full_read() -> list[str]:
+        return [frame["type"] async for frame in watcher.frames(snapshot=True)]
+
+    try:
+        _watch(watcher, project, [ticket])
+        sweep.join(watcher)
+        _shares(db_uri, project, None)
+        watcher._read_positions = held  # type: ignore[method-assign]
+        reading = asyncio.create_task(full_read())
+        assert await asyncio.to_thread(started.wait, 10)
+        await sweep.sweep()
+        _shares(db_uri, project, LEVEL_READ)
+        release.set()
+        fresh = await reading
+        sent = await _sent(watcher)
+    finally:
+        release.set()
+        sweep.leave(watcher)
+        watcher.close()
+    assert fresh == ["ticket_activity"]
+    assert sent == []
+    assert watcher.watched_ids(project) == [ticket]
+
+
 @pytest.mark.usefixtures("factory_fast_rescan")
 def test_the_sweep_removes_tickets_after_a_revocation_no_hint_announced(
     swept: Any, db_uri: str
