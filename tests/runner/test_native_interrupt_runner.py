@@ -476,6 +476,13 @@ async def test_pi_interrupt_uses_enqueue_without_timeout(
     assert isinstance(resp, Response) and resp.status_code == 204
     assert calls == ["dir/conv_p"]
 
+    # omp shares pi's bridge entry: its interrupt is pi's enqueue_interrupt.
+    calls.clear()
+    resp = await runner.interrupt("omp-native", "conv_omp")
+
+    assert isinstance(resp, Response) and resp.status_code == 204
+    assert calls == ["dir/conv_omp"]
+
 
 @pytest.mark.asyncio
 async def test_uniform_interrupt_bridge_error_returns_503(
@@ -575,6 +582,13 @@ async def test_codex_and_pi_stop_route_to_interrupt(
     assert isinstance(resp, Response) and resp.status_code == 204
     # The interrupt path ran (enqueue_interrupt), not a kill_session.
     assert calls == ["conv_p"]
+
+    # omp rides pi's bridge, so its stop routes to the same interrupt handler.
+    calls.clear()
+    resp = await runner.stop("omp-native", "conv_omp")
+
+    assert isinstance(resp, Response) and resp.status_code == 204
+    assert calls == ["conv_omp"]
 
 
 @pytest.mark.asyncio

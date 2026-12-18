@@ -1974,6 +1974,36 @@ async def test_turn_catalog_uses_pi_native_pushed_registry() -> None:
         _pushed_model_options_cache.pop(session_id, None)
 
 
+async def test_turn_catalog_uses_omp_native_pushed_registry() -> None:
+    """An omp-native pane routes within the registry its extension pushed.
+
+    omp (oh-my-pi) rides pi's bridge and pushes its catalog through the same
+    ``external_model_options`` seam under its OWN wrapper label, so the
+    picker gate must read the pushed cache for ``omp-native-ui`` too —
+    otherwise an omp turn routes outside a vocabulary the pane cannot name.
+    """
+    from omnigent.harness_plugins import OMP_NATIVE_CODING_AGENT
+    from omnigent.server.routes._sessions.orchestration import (
+        _native_turn_catalog,
+        _pushed_model_options_cache,
+    )
+
+    session_id = "conv_omp_vocab"
+    conv = SimpleNamespace(
+        id=session_id, labels={"omnigent.wrapper": OMP_NATIVE_CODING_AGENT.wrapper_label}
+    )
+    assert await _native_turn_catalog(session_id, conv) is None
+    _pushed_model_options_cache[session_id] = [
+        {"id": "omnigent/databricks-claude-opus-4-8", "displayName": "Opus"},
+    ]
+    try:
+        assert await _native_turn_catalog(session_id, conv) == [
+            "omnigent/databricks-claude-opus-4-8",
+        ]
+    finally:
+        _pushed_model_options_cache.pop(session_id, None)
+
+
 async def test_turn_catalog_spells_managed_models_outside_claude_families() -> None:
     from omnigent.server.routes._sessions.orchestration import (
         _model_options_cache,

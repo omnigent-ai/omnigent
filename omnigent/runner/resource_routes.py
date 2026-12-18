@@ -530,10 +530,10 @@ def register_resource_routes(
                     "and could not be closed."
                 )
 
-            elif terminal_name in ("pi", "opencode"):
-                # pi/opencode resolve the spec unwrapped — a resolution error
-                # surfaces as a terminal-start error (the resolver does not
-                # swallow it).
+            elif terminal_name in ("pi", "opencode", "omp"):
+                # pi/opencode/omp resolve the spec unwrapped — a resolution
+                # error surfaces as a terminal-start error (the resolver does
+                # not swallow it).
                 async def _spec_ensure_build(
                     ctx: NativeLaunchContext,
                 ) -> NativeLaunchContext:

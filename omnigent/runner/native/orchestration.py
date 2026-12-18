@@ -117,6 +117,7 @@ from omnigent.runner.resource_registry import (
     KIMI_NATIVE_TERMINAL_ROLE,
     KIRO_NATIVE_TERMINAL_ROLE,
     OMNIGENT_REPL_TERMINAL_ROLE,
+    OMP_NATIVE_TERMINAL_ROLE,
     OPENCODE_NATIVE_TERMINAL_ROLE,
     PI_NATIVE_TERMINAL_ROLE,
     QWEN_NATIVE_TERMINAL_ROLE,
@@ -3267,11 +3268,20 @@ async def _auto_create_pi_terminal(
     # and ``parent_os_env`` below, launch_required_terminal falls back to
     # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
     agent_os_env = _agent_os_env_from_spec(agent_spec)
+    # omp rides the pi bridge but its terminal must be keyed under its own
+    # name: the CLI ensure path (OMP_IDENTITY) waits for terminal_omp_main,
+    # so registering this pane as terminal_pi_main makes every omp resume
+    # hang on a terminal that exists only under the wrong id. The harness
+    # identity is the single source: _launch_omp passes harness="omp-native".
+    terminal_name = "omp" if harness == "omp-native" else "pi"
+    resource_role = (
+        OMP_NATIVE_TERMINAL_ROLE if harness == "omp-native" else PI_NATIVE_TERMINAL_ROLE
+    )
     terminal_view = await resource_registry.launch_required_terminal(
         session_id=session_id,
-        terminal_name="pi",
+        terminal_name=terminal_name,
         session_key="main",
-        resource_role=PI_NATIVE_TERMINAL_ROLE,
+        resource_role=resource_role,
         parent_os_env=agent_os_env,
         spec=TerminalEnvSpec(
             os_env=OSEnvSpec(

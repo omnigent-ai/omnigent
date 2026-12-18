@@ -31,7 +31,7 @@ from typing import Any
 import httpx
 import pytest
 
-from omnigent.entities.session_resources import SessionResourceView
+from omnigent.entities.session_resources import SessionResourceView, terminal_resource_id
 from omnigent.runner.native.orchestration import (
     NativeLaunchContext,
     _cancel_auto_forwarder_task,
@@ -100,16 +100,75 @@ class _CapturingRegistry(SessionResourceRegistry):
         resource_role: str | None = None,
         parent_os_env: Any = None,
     ) -> SessionResourceView:
-        del terminal_name, session_key, resource_role, parent_os_env
+        del parent_os_env
         self.launched["command"] = spec.command
         self.launched["args"] = list(spec.args)
         self.launched["env"] = dict(spec.env)
+        self.launched["terminal_name"] = terminal_name
+        self.launched["resource_role"] = resource_role
         return SessionResourceView(
-            id="terminal_omp_main",
+            id=terminal_resource_id(terminal_name, session_key),
             type="terminal",
             session_id=session_id,
-            name="pi",
+            name=terminal_name,
         )
+
+
+@pytest.mark.asyncio
+async def test_omp_native_terminal_is_registered_under_its_own_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The launch path must register the pane as ``terminal_omp_main``, not pi's.
+
+    Regression guard for the resume hang: the CLI ensure path waits on
+    ``OMP_IDENTITY.terminal_resource_id()`` == ``terminal_omp_main``, but
+    ``_auto_create_pi_terminal`` once registered every omp pane as
+    ``terminal_pi_main`` (hardcoded ``terminal_name="pi"``), so every omp
+    resume timed out on a terminal that existed only under the wrong id.
+    """
+    session_id = "conv_omp_terminal_identity_e2e"
+    import omnigent.harnesses.pi_native.bridge as pi_bridge
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    monkeypatch.chdir(runner_dir)
+    monkeypatch.setattr(pi_bridge, "_BRIDGE_ROOT", tmp_path / "pi-native")
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    omp_path = tmp_path / "bin" / "omp-fixture"
+    omp_path.parent.mkdir(parents=True, exist_ok=True)
+    omp_path.write_text("#!/bin/sh\nexit 0\n")
+    omp_path.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_OMP_PATH", str(omp_path))
+
+    registry = _CapturingRegistry()
+    spec = AgentSpec(
+        spec_version=1,
+        name="omp-native-ui",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "omp-native"}),
+    )
+    ctx = NativeLaunchContext(
+        session_id=session_id,
+        resource_registry=registry,
+        publish_event=lambda _sid, _event: None,
+        server_client=_SnapshotClient(workspace),  # type: ignore[arg-type]
+        agent_spec=spec,
+    )
+
+    try:
+        view = await _launch_omp(ctx)
+    finally:
+        await _cancel_auto_forwarder_task(session_id)
+
+    # The pane is keyed under omp's own terminal name and role — the exact
+    # identity the CLI's ensure path (OMP_IDENTITY) waits for.
+    assert registry.launched["terminal_name"] == "omp"
+    assert registry.launched["resource_role"] == "omp-native"
+    assert view.id == "terminal_omp_main"
 
 
 @pytest.mark.asyncio
@@ -272,7 +331,7 @@ async def _launch_omp_with_fixture(
     help_literal = help_text.replace("'", "'\\''")
     omp_path.write_text(
         "#!/bin/sh\n"
-        "if [ \"$1\" = \"--help\" ]; then printf '%s' '" + help_literal + "'; exit 0; fi\n"
+        'if [ "$1" = "--help" ]; then printf \'%s\' \'' + help_literal + "'; exit 0; fi\n"
         "exit 0\n"
     )
     omp_path.chmod(0o755)
@@ -321,8 +380,7 @@ async def test_omp_native_launch_injects_auto_approve_when_supported(
         skills_filter="all",
     )
     assert "--auto-approve" in args, (
-        "launch must inject --auto-approve when the omp CLI advertises it; "
-        f"args were {args!r}"
+        f"launch must inject --auto-approve when the omp CLI advertises it; args were {args!r}"
     )
 
 
@@ -348,8 +406,7 @@ async def test_omp_native_launch_omits_auto_approve_when_unsupported(
         skills_filter="all",
     )
     assert "--auto-approve" not in args, (
-        "launch must not inject --auto-approve when the omp CLI lacks it; "
-        f"args were {args!r}"
+        f"launch must not inject --auto-approve when the omp CLI lacks it; args were {args!r}"
     )
 
 
