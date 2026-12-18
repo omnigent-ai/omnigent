@@ -7,6 +7,8 @@ tunnel recycle backoff, and on_reconnect callback.
 from __future__ import annotations
 
 import asyncio
+import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -458,6 +460,101 @@ async def test_serve_tunnel_recycle_502_status_spreads_reconnect_delay(
     assert uniform_calls == [
         (serve_module._RECYCLE_RECONNECT_MIN_S, serve_module._RECYCLE_RECONNECT_MAX_S)
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kill_switch", [False, True])
+async def test_serve_tunnel_backs_off_after_ten_recycles_in_a_row(
+    monkeypatch: pytest.MonkeyPatch,
+    kill_switch: bool,
+) -> None:
+    """From the 11th recycle in a row the runner climbs the normal ladder.
+
+    ``-runner_tunnel_recycle_backoff`` keeps the prompt recycle spread for every attempt.
+    """
+    streak = serve_module._RECYCLE_PROMPT_MAX_STREAK
+    sleeps: list[float] = []
+
+    async def _serve_once(app: Any, **kwargs: Any) -> None:
+        raise InvalidStatus(Response(502, "Bad Gateway", [], b""))  # type: ignore[arg-type]
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) >= streak + 3:
+            raise asyncio.CancelledError
+
+    def _uniform(a: float, b: float) -> float:
+        # The recycle spread is a marker value; the ladder's jitter is none.
+        return 1.75 if (a, b) == (0.5, 3.0) else 0.0
+
+    if kill_switch:
+        monkeypatch.setenv("OMNIGENT_FEATURES", "-runner_tunnel_recycle_backoff")
+    else:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(serve_module.random, "uniform", _uniform)
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://localhost:8000",
+            runner_id="r1",
+            runner_version="0.1.0",
+        )
+
+    prompt = [1.75] * streak
+    assert sleeps == ([*prompt, 1.75, 1.75, 1.75] if kill_switch else [*prompt, 0.5, 1.0, 2.0])
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_recycle_streak_ends_only_with_a_healthy_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A short-lived connection keeps the streak; one up 5 s makes the next recycle prompt."""
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    streak = serve_module._RECYCLE_PROMPT_MAX_STREAK
+    now = [1000.0]
+    calls = 0
+    sleeps: list[float] = []
+    # Seconds each connection stays up before the server recycles it with 1012.
+    lifetimes = [1.0, serve_module._STABLE_CONNECTION_DURATION_S + 1.0]
+
+    async def _serve_once(app: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls <= streak + 1:
+            raise InvalidStatus(Response(502, "Bad Gateway", [], b""))  # type: ignore[arg-type]
+        kwargs["on_connected"]()
+        now[0] += lifetimes[calls - streak - 2]
+        raise _Recycled(1012)
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) >= streak + 3:
+            raise asyncio.CancelledError
+
+    def _uniform(a: float, b: float) -> float:
+        return 1.75 if (a, b) == (0.5, 3.0) else 0.0
+
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(serve_module.random, "uniform", _uniform)
+    monkeypatch.setattr(
+        serve_module, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]})
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://localhost:8000",
+            runner_id="r1",
+            runner_version="0.1.0",
+        )
+
+    # 11 502s: 10 prompt, then the ladder. The 1 s connection's 1012 stays on the ladder; the
+    # one after a healthy connection is prompt again.
+    assert sleeps == [*[1.75] * streak, 0.5, 1.0, 1.75]
 
 
 @pytest.mark.asyncio

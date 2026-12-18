@@ -114,6 +114,7 @@ class Feature(StrEnum):
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
+    RUNNER_TUNNEL_RECYCLE_BACKOFF = "runner_tunnel_recycle_backoff"
 
 
 class FeatureIntent(StrEnum):
@@ -802,6 +803,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.RUNNER_TUNNEL_RECYCLE_BACKOFF,
+        description=(
+            "After 10 recycles in a row (a 502 upgrade, or a 1001 or 1012 close) with no "
+            "healthy tunnel between them, the runner reconnects on its normal backoff instead "
+            "of every 0.5-3 s"
+        ),
+        owner="runner",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=True,
     ),
 )
 

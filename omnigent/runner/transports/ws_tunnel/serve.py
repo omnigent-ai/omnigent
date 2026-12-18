@@ -82,6 +82,7 @@ from omnigent.runtime.websocket_metrics import (
     websocket_close_reason,
     websocket_rate_limit_hint,
 )
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
 from omnigent.util.tunnel_limits import (
@@ -145,6 +146,12 @@ _TUNNEL_RECYCLE_HTTP_STATUSES = {502}
 # while staying far inside the server's 10-20s disconnect grace window.
 _RECYCLE_RECONNECT_MIN_S = 0.5
 _RECYCLE_RECONNECT_MAX_S = 3.0
+# Consecutive recycles before the prompt redial gives way to the normal backoff,
+# as on the host tunnel (``_RECYCLE_PROMPT_MAX_STREAK`` in ``omnigent/host/connect.py``).
+# An ingress cycle takes one or two tries; a longer run of 502s is an outage, and
+# redialing every 0.5-3 s through it multiplies across every runner. A connection
+# that stays up ``_STABLE_CONNECTION_DURATION_S`` ends the streak.
+_RECYCLE_PROMPT_MAX_STREAK = 10
 # A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute with
 # jitter, waiting at least the server's hint plus up to 20%.
 _RATE_LIMIT_BACKOFF_BASE_S = 1.0
@@ -502,6 +509,8 @@ async def serve_tunnel(
     delay_s = _INITIAL_RECONNECT_DELAY_S
     # Separate from delay_s: only a healthy connection resets it, not an unrelated failure.
     rate_limit_delay_s = 0.0
+    # Server recycles since the last healthy connection; see _RECYCLE_PROMPT_MAX_STREAK.
+    recycle_streak = 0
     renewal_interval_s = _tunnel_renewal_interval_s()
     auth_prepared = False
     tunnel_url = _tunnel_url(server_url, runner_id)
@@ -631,6 +640,8 @@ async def serve_tunnel(
         reconnecting = ever_connected
         retry_reason = "connection closed cleanly"
         recycle = False
+        # The backoff this attempt started from; a recycle resets delay_s below.
+        ladder_delay_s = delay_s
         # Set when this attempt's upgrade was refused with 401/403 after the runner had
         # connected; a runner that never connected keeps its quick fatal exit.
         auth_refused = False
@@ -936,6 +947,21 @@ async def serve_tunnel(
             # not delay a reconnect after an abrupt drop (e.g. close 1006).
             delay_s = _INITIAL_RECONNECT_DELAY_S
             rate_limit_delay_s = 0.0
+            recycle_streak = 0
+        if server_recycle:
+            recycle_streak += 1
+            if (
+                recycle_streak > _RECYCLE_PROMPT_MAX_STREAK
+                and not resumed_from_suspend
+                and _recycle_backoff_enabled()
+            ):
+                # A recycle takes a try or two; this many in a row is an outage. Climb the
+                # normal ladder from where it stood instead of redialing every 0.5-3 s.
+                recycle = server_recycle = False
+                delay_s = ladder_delay_s
+                retry_reason = retry_reason.replace(
+                    "reconnecting promptly", f"{recycle_streak} in a row, backing off"
+                )
         auth_wait_s = (
             tunnel_auth_retry_delay_s(http_auth_rejection_streak) if auth_refused else None
         )
@@ -1012,6 +1038,7 @@ async def serve_tunnel(
                 close_rcvd_code=close.rcvd_code,
                 close_sent_code=close.sent_code,
                 recycle=recycle,
+                recycle_streak=recycle_streak,
                 backoff_reset=backoff_reset,
                 delay_s=delay_s,
                 retry_in_s=round(jittered, 3),
@@ -1028,6 +1055,14 @@ async def serve_tunnel(
         # promptly at the base delay instead of doubling toward the cap.
         if not recycle and not rate_limited:
             delay_s = min(delay_s * 2, _MAX_RECONNECT_DELAY_S)
+
+
+def _recycle_backoff_enabled() -> bool:
+    """Whether this runner's ``OMNIGENT_FEATURES`` leaves ``runner_tunnel_recycle_backoff`` on."""
+    try:
+        return resolve_feature_flags().enabled(Feature.RUNNER_TUNNEL_RECYCLE_BACKOFF)
+    except ValueError:
+        return True  # an unreadable OMNIGENT_FEATURES keeps the default
 
 
 async def _sign_in_pending(factory: Callable[[], str | None] | None) -> bool:

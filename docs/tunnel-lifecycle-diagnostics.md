@@ -89,8 +89,10 @@ session impact or changes KPI eligibility.
   close handshake broke; `scheduled_renewal` for a planned renewal),
   `close_code`, `close_reason`, `close_rcvd_code` and
   `close_sent_code` (which side sent a close frame; a 1006 has neither),
-  `error_type`, `connected`, `connection_age_s`, `recycle`, `backoff_reset`,
-  `delay_s`, `retry_in_s`. A clean 1000/1001 close ends the read loop without
+  `error_type`, `connected`, `connection_age_s`, `recycle`, `recycle_streak`
+  (server recycles since the last connection that stayed up 5 s; from the 11th the
+  runner backs off normally and `recycle` is false), `backoff_reset`, `delay_s`,
+  `retry_in_s`. A clean 1000/1001 close ends the read loop without
   an exception, so its codes and reason come from the connection's own close
   frames.
 - `runner_session_initialized`: `recovery_turn` (`history_resume`,
