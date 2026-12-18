@@ -9051,6 +9051,7 @@ def _build_claude_native_base_args(
     terminal_launch_args: list[str] | None,
     resume_external_session_id: str | None = None,
     skip_initial_prompt: bool = False,
+    launch_name: str | None = None,
 ) -> tuple[str, ...]:
     """
     Assemble the base ``claude`` CLI args for a native-terminal launch.
@@ -9095,6 +9096,10 @@ def _build_claude_native_base_args(
         could be synthesized) adds nothing.
     :param skip_initial_prompt: Omit a legacy leading prompt that the
         session already ran (see :func:`_claude_legacy_prompt_consumed`).
+    :param launch_name: Name to launch Claude with, e.g. ``"auth-refactor"``,
+        from :func:`~omnigent.harnesses.claude_native.main.claude_launch_name`.
+        Added as ``--name=<name>`` after any ``--resume``, on a fresh launch
+        and a resume alike. ``None`` adds nothing.
     :returns: The assembled base args, e.g.
         ``("--resume", "<sid>", "--effort", "high")``.
     """
@@ -9104,6 +9109,8 @@ def _build_claude_native_base_args(
     args: list[str] = []
     if resume_external_session_id:
         args.extend(("--resume", resume_external_session_id))
+    if launch_name:
+        args.append(f"--name={launch_name}")
     passed_effort = any(
         arg == "--effort" or arg.startswith("--effort=") for arg in terminal_launch_args or ()
     )
@@ -9944,6 +9951,8 @@ class _ClaudeSessionLaunchMetadata:
     fork_carry_history: bool = False
     #: The session's own recorded cost, which a cold resume restores into Claude.
     resume_cost_usd: float | None = None
+    #: The name Claude is launched with, from the session's title.
+    session_name: str | None = None
     #: Both routing fields come from ``routing_class_from_snapshot``, so an
     #: auto-harness session always reads as routing-enabled too. Deriving them
     #: separately was the bug: a sub-agent child of a routed parent carries the
@@ -9971,6 +9980,7 @@ def _claude_launch_metadata_from_envelope(
     session_init: RunnerSessionInitEnvelope,
 ) -> _ClaudeSessionLaunchMetadata:
     """Project Claude launch metadata without server callbacks."""
+    from omnigent.harnesses.claude_native.main import claude_session_name
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
@@ -9998,6 +10008,9 @@ def _claude_launch_metadata_from_envelope(
         ),
         fork_carry_history=snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=snapshot.own_cost_usd,
+        session_name=claude_session_name(
+            snapshot.title, parent_session_id=snapshot.parent_session_id
+        ),
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10008,7 +10021,10 @@ async def _load_legacy_claude_launch_metadata(
     session_id: str,
 ) -> _ClaudeSessionLaunchMetadata:
     """Fetch Claude launch metadata for servers predating the init envelope."""
-    from omnigent.harnesses.claude_native.main import _claude_resume_cost_from_snapshot
+    from omnigent.harnesses.claude_native.main import (
+        _claude_resume_cost_from_snapshot,
+        claude_session_name,
+    )
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
@@ -10070,6 +10086,9 @@ async def _load_legacy_claude_launch_metadata(
         ),
         fork_carry_history=labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
+        session_name=claude_session_name(
+            snapshot.get("title"), parent_session_id=snapshot.get("parent_session_id")
+        ),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10918,6 +10937,9 @@ async def _auto_create_claude_terminal(
         launch_model,
         extra={"session_id": session_id},
     )
+    from omnigent.harnesses.claude_native.main import claude_launch_name
+
+    launch_name = claude_launch_name(launch_metadata.session_name, session_launch_args or ())
     base_claude_args = _build_claude_native_base_args(
         reasoning_effort=session_effort,
         # Precedence: per-session ``/model`` override > agent-spec pin
@@ -10927,6 +10949,7 @@ async def _auto_create_claude_terminal(
         model_override=launch_model,
         terminal_launch_args=session_launch_args,
         resume_external_session_id=resume_external_session_id,
+        launch_name=launch_name,
         skip_initial_prompt=await _claude_legacy_prompt_consumed(
             server_client=server_client,
             session_id=session_id,
@@ -11454,6 +11477,7 @@ async def _auto_create_claude_terminal(
                 start_at_offset=resume_prefix_bytes,
                 auth=_runner_auth,
                 event_dispatcher=event_dispatcher,
+                launch_name=launch_name,
             )
         finally:
             if hook_auth_task is not None:

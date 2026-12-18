@@ -4088,6 +4088,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
     snapshot: dict[str, Any] = {
         "terminal_launch_args": [initial_prompt, "--permission-mode", "auto", "--verbose"],
         "native_usage_baseline": {"cumulative_cost_usd": 1.25},
+        "title": "auth-refactor",
     }
     if snapshot_external_id is not None:
         snapshot["external_session_id"] = snapshot_external_id
@@ -4171,6 +4172,10 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         assert len(synth_calls) == int(fork_carry_history)
         # A fork's rebuild starts its own count.
         assert synth_costs == [None] * int(fork_carry_history)
+    # Every launch, fresh or resumed, is named after the session, and the
+    # forwarder knows that name is not a rename.
+    assert "--name=auth-refactor" in launched_args
+    assert forwarder_kwargs.get("launch_name") == "auth-refactor"
 
     # Startup gets image guidance; session-title metadata stays out of it. A
     # resumed conversation can replay its recorded system prompt, so a resume

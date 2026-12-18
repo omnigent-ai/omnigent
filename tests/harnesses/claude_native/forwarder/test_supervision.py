@@ -341,6 +341,51 @@ async def test_supervise_forwarder_restarts_after_crash(
 
 
 @pytest.mark.asyncio
+async def test_supervise_forwarder_restarts_from_the_name_claude_holds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A restarted forwarder starts from the last name it posted, not the launch name.
+
+    After a ``/rename`` in the pane and a later web-UI rename, Claude still
+    holds the ``/rename``d name and writes it again. A restart that started
+    from the launch name would post that name over the web-UI title.
+    """
+    launch_names: list[str | None] = []
+
+    async def fake_forwarder(**kwargs: Any) -> None:
+        """
+        Record the launch name; post a rename and crash once, then stop.
+
+        :param kwargs: The supervisor's arguments.
+        """
+        launch_names.append(kwargs["launch_name"])
+        if len(launch_names) == 1:
+            kwargs["name_memory"].name = "payments"
+            raise RuntimeError("simulated unrecoverable crash")
+        raise asyncio.CancelledError()
+
+    async def fake_sleep(seconds: float) -> None:
+        """
+        Skip the restart backoff.
+
+        :param seconds: Backoff the supervisor asked for.
+        """
+        del seconds
+
+    monkeypatch.setattr(forwarder, "forward_claude_transcript_to_session", fake_forwarder)
+    monkeypatch.setattr(forwarder, "_supervisor_sleep", fake_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await forwarder.supervise_forwarder(
+            **_supervisor_kwargs(tmp_path), launch_name="auth-refactor"
+        )
+
+    assert launch_names == ["auth-refactor", "payments"]
+
+
+@pytest.mark.asyncio
 async def test_supervise_forwarder_propagates_cancellation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
