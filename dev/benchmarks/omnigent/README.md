@@ -67,6 +67,9 @@ uv run --no-sync python -m dev.benchmarks.omnigent.shell_request \
 The sampler uses a temporary workspace and starts no server or provider calls.
 It reports individual timings and medians without a performance threshold.
 Helper reuse and retirement are covered separately by runner correctness tests.
+On macOS, add `--backend none` or `--backend darwin_seatbelt` to compare the
+standalone runner launcher with the previous full-helper startup path. Both
+modes include request cleanup and verify the command's output.
 
 ### HTTP/API (server + DB, runner-free)
 

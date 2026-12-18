@@ -27,7 +27,6 @@ MAX_TITLE_CHARACTERS = 1024
 MAX_REF_BYTES = 255
 MAX_REPOSITORY_CHARACTERS = 256
 MAX_STACK_SIZE = 10_000
-_UNKNOWN_HOST = "Sign in to this GitHub host with gh before reading its stacks"
 _UNREADABLE = "GitHub couldn't read this pull request's stack. Try again."
 
 # A user's login, or a GitHub App's, which ends in ``[bot]``.
@@ -296,9 +295,12 @@ def _member(node: Any, reference: PullRequestRef, hidden: set[tuple[str, ...]]) 
         found = None
     if found is None or found.provider != "github":
         return {"pullRequest": None}
+    number = _count(node["number"], least=1, most=_INT_MAX)
+    # Only a member whose number agrees with its URL is named, even as outside the repository.
+    if number != found.number:
+        return {"pullRequest": None}
     if found.host != reference.host or found.repository.lower() != reference.repository.lower():
         return {"pullRequest": None, "outside_repository": True}
-    number = _count(node["number"], least=1, most=_INT_MAX)
     head_ref = _ref_name(node["headRefName"])
     state = _one_of(node["state"], _STATES)
     if number != found.number or head_ref is None or state is None:
@@ -377,7 +379,7 @@ def pull_request_native_stack(root: str, reference: PullRequestRef) -> dict[str,
         any ``gh`` call, or when GitHub's answer can't be read; never with GitHub's text.
     """
     if not github._known_github_host(reference.host):
-        raise PullRequestError(_UNKNOWN_HOST)
+        raise PullRequestError(github.unknown_github_host_message(reference.host))
     owner, name = reference.repository.split("/", 1)
     with github._gh_deadline_scope(time.monotonic() + github._PR_EDIT_REQUEST_SECONDS):
         token = github._pr_token(root, reference)

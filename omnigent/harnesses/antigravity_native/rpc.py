@@ -155,6 +155,9 @@ _LSOF_TIMEOUT_S = 5.0
 # monkeypatching ``os``.
 _PROC_FS = "/proc"
 
+# Shared with pgrep, so use POSIX extended regex syntax.
+_HOMEBREW_AGY_PATH = r"Caskroom/antigravity-cli/[^/]+/antigravity"
+
 # Upper bound on how many loopback listeners ``_candidate_agy_rpc_ports`` will
 # Heartbeat-probe in the ``/proc/net/tcp`` fallback, so a host with an unusual
 # number of loopback services cannot make turn injection block for
@@ -236,7 +239,7 @@ def _logged_rpc_ports(pid: int) -> list[int]:
     try:
         process = psutil.Process(pid)
         args = process.cmdline()
-        if not args or Path(args[0]).name != "agy":
+        if not args or not _is_agy_executable(args[0]):
             return []
         filename = _flag_value(args, "--log-file")
         if not filename:
@@ -279,7 +282,7 @@ def _csrf_token_from_process(port: int, process: psutil.Process) -> str | None:
         if not process.is_running():
             return None
         args = process.cmdline()
-        if not args or Path(args[0]).name != "agy":
+        if not args or not _is_agy_executable(args[0]):
             return None
         token = _flag_value(args, "--csrf_token")
         if token and port in _pid_rpc_ports(process.pid) and process.is_running():
@@ -1183,19 +1186,20 @@ def _list_agy_pids() -> list[int]:
     """
     Return pids of running ``agy`` processes (best-effort).
 
-    Isolated as a seam so tests can stub it. Matches the agy binary path
-    (``.../bin/agy``) to avoid matching unrelated commands that merely mention
-    "agy". Prefers ``pgrep -f`` (portable across Linux + macOS); when ``pgrep``
-    is unavailable — e.g. a minimal container image without ``procps`` — falls
-    back to a ``/proc`` cmdline scan (:func:`_list_agy_pids_from_proc`) so
-    discovery still works rather than silently yielding no candidates (which
-    surfaces to the user as the misleading "is the agy terminal still open?").
+    Matches ``agy`` and the staged binary that Homebrew's launcher execs.
+    Checks argv[0] to exclude wrappers that pass either path as an argument.
+    Prefers ``pgrep -f`` (portable across Linux + macOS). When ``pgrep`` is
+    unavailable (e.g. a minimal container image without ``procps``), it falls
+    back to a ``/proc`` cmdline scan
+    (:func:`_list_agy_pids_from_proc`) so discovery still works rather than
+    silently yielding no candidates (which surfaces to the user as the
+    misleading "is the agy terminal still open?").
 
     :returns: Candidate agy pids, newest-not-guaranteed order.
     """
     try:
         completed = subprocess.run(
-            ["pgrep", "-f", r"bin/agy"],
+            ["pgrep", "-f", rf"(^|/)(agy|{_HOMEBREW_AGY_PATH})( |$)"],
             capture_output=True,
             text=True,
             timeout=_LSOF_TIMEOUT_S,
@@ -1223,7 +1227,10 @@ def _list_agy_pids() -> list[int]:
 
 
 def _is_agy_executable(executable: str) -> bool:
-    return executable == "bin/agy" or executable.endswith("/bin/agy")
+    return (
+        Path(executable).name == "agy"
+        or re.search(rf"(^|/){_HOMEBREW_AGY_PATH}\Z", executable) is not None
+    )
 
 
 def _list_agy_pids_from_proc() -> list[int]:
@@ -1231,10 +1238,8 @@ def _list_agy_pids_from_proc() -> list[int]:
     Enumerate agy pids by scanning ``/proc/<pid>/cmdline`` (no ``pgrep`` needed).
 
     The Linux-only fallback for :func:`_list_agy_pids`. Matches the executable
-    rather than wrapper arguments containing ``bin/agy``. The launcher satisfies this because
-    :func:`omnigent.harnesses.antigravity_native.launch.agy_binary_path` resolves to an
-    absolute ``.../bin/agy`` path. Unreadable or vanished ``/proc`` entries are
-    skipped; a missing ``/proc`` (non-Linux) yields ``[]``.
+    rather than wrapper arguments naming ``agy``. Unreadable or vanished ``/proc``
+    entries are skipped; a missing ``/proc`` (non-Linux) yields ``[]``.
 
     :returns: Candidate agy pids.
     """
@@ -1408,7 +1413,7 @@ def _agy_pid_in_pane_subtree(pane_pid: int) -> int | None:
     sandboxed launch. So: if the pane pid is itself a live agy pid, return it;
     otherwise breadth-first walk the pane pid's descendants and return the first
     that is a live agy pid. The walk is intersected with :func:`_list_agy_pids`
-    (the same ``bin/agy`` cmdline match used everywhere) so a non-agy descendant
+    (the same executable-name match used everywhere) so a non-agy descendant
     is never mistaken for agy, and is depth- and visited-bounded so a cyclic or
     pathological process table cannot hang it.
 

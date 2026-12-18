@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { STACK_READ_AHEAD_INTENT_DELAY_MS } from "./useStackReadAheadIntent";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { EXAMPLE_STACK_FORMAT, withPullRequestIntegrations } from "@/test/pullRequestIntegrations";
 import { parseStack } from "@/lib/pullRequestStacks/stackFormats";
@@ -116,12 +116,19 @@ interface ViewOptions {
   read?: StackMembersRead;
   selectInPlace?: (url: string) => boolean;
   dependency?: number | string;
+  /** Changes the parsed stack before it's shown, for members a description can't list. */
+  extend?: (parse: NonNullable<ReturnType<typeof parseStack>>) => void;
 }
 
 function viewOf(
   entries: Entry[],
   self: number,
-  { read = { kind: "unavailable" }, selectInPlace = () => true, dependency }: ViewOptions = {},
+  {
+    read = { kind: "unavailable" },
+    selectInPlace = () => true,
+    dependency,
+    extend,
+  }: ViewOptions = {},
 ) {
   const parse = parseStack(STACK_FORMATS, bodyOf(entries, self, dependency), {
     host: "github.com",
@@ -129,6 +136,7 @@ function viewOf(
     number: self,
   });
   if (!parse) throw new Error("not a stack");
+  extend?.(parse);
   return pullRequestStackView(parse, read, selectInPlace);
 }
 
@@ -168,11 +176,22 @@ describe("PullRequestStackMenu", () => {
         member(101, { title: "Add auth API" }),
         member(103, { title: "Add login UI", is_draft: true }),
       ),
+      // A member GitHub's stack names in another repository, with no link: still a PR.
+      extend: (parse) => {
+        parse.nodes.push({
+          depth: 2,
+          parentIndex: 1,
+          branch: "",
+          ref: null,
+          external: true,
+          markers: { current: false, merged: false },
+        });
+      },
     });
     renderRouted(<PullRequestStackMenu stack={stack} active />);
     await userEvent.click(screen.getByRole("button", { name: "Stack: level 2 of 3" }));
     const menu = screen.getByRole("menu");
-    expect(within(menu).getByText("Stack · 3 PRs")).toBeTruthy();
+    expect(within(menu).getByText("Stack · 4 PRs")).toBeTruthy();
     const items = stackRows(menu);
     expect(items[0].textContent).toContain("Add auth backend");
     expect(items[0].textContent).toContain("Approved");
@@ -184,6 +203,7 @@ describe("PullRequestStackMenu", () => {
     expect(items[2].textContent).toContain("Draft");
     expect(items[3].textContent).toContain("Not pushed yet");
     expect(items[3].getAttribute("aria-disabled")).toBe("true");
+    expect(items[4].textContent).toContain("In another repository");
   });
 
   it("opens a member where this PR shows when that view can show it", async () => {
@@ -1012,6 +1032,7 @@ describe("the dependency", () => {
     expect(screen.getByRole("button").getAttribute("aria-label")).toBe(
       "Depends on #99: dep · Status unavailable",
     );
+    expect(document.body.textContent).not.toMatch(/merge first/i);
   });
 });
 
@@ -1451,42 +1472,52 @@ describe("reading a member ahead from its row", () => {
     });
     return { stack: { ...viewOf(entries, self), readAhead }, events, readAhead };
   }
-  const rest = (ms = 150) =>
+  /** Runs this test on a clock it moves itself, so resting on a row takes no real time. */
+  function intentClock() {
+    // The clock still ticks on its own, since the menu's open and focus wait on real time.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    return userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  }
+  /** Rests just past the delay after which a row's interest starts a read. */
+  const rest = () =>
     act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, ms);
-      });
+      await vi.advanceTimersByTimeAsync(STACK_READ_AHEAD_INTENT_DELAY_MS + 1);
     });
 
   it("reads a member ahead while the pointer rests on its menu row, until it leaves", async () => {
+    const user = intentClock();
     const { stack, events } = watchedStack();
     renderRouted(<PullRequestStackMenu stack={stack} active />);
-    await userEvent.click(screen.getByRole("button", { name: "Stack: level 2 of 3" }));
+    await user.click(screen.getByRole("button", { name: "Stack: level 2 of 3" }));
     const row = screen.getByRole("menuitem", { name: /stack\/100/ });
-    await userEvent.hover(row);
+    await user.hover(row);
     await rest();
     expect(events).toEqual(["start 100"]);
     // As the pointer moves to the next row, it leaves this one.
     fireEvent.pointerLeave(row);
-    await userEvent.hover(screen.getByRole("menuitem", { name: /stack\/103/ }));
+    await user.hover(screen.getByRole("menuitem", { name: /stack\/103/ }));
     await rest();
     expect(events).toEqual(["start 100", "end 100", "start 103"]);
   });
 
   it("reads the member the keyboard moves to, as focus rests on its row", async () => {
+    const user = intentClock();
     const { stack, events } = watchedStack();
     renderRouted(<PullRequestStackMenu stack={stack} active />);
     screen.getByRole("button", { name: "Stack: level 2 of 3" }).focus();
-    await userEvent.keyboard("{Enter}");
+    await user.keyboard("{Enter}");
     // The keyboard opens on this PR's own row, which has nothing to read ahead.
     await waitFor(() => expect(document.activeElement).toHaveAttribute("aria-current", "page"));
     await rest();
     expect(events).toEqual([]);
-    await userEvent.keyboard("{ArrowUp}");
+    await user.keyboard("{ArrowUp}");
     await rest();
     expect(events).toEqual(["start 100"]);
     // Past this PR's own row again, to the member stacked on it.
-    await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+    await user.keyboard("{ArrowDown}{ArrowDown}");
     await rest();
     expect(events).toEqual(["start 100", "end 100", "start 103"]);
   });
@@ -1510,12 +1541,13 @@ describe("reading a member ahead from its row", () => {
     }
     expect(events).toEqual(["start 103"]);
     await userEvent.keyboard("{Escape}");
-    await rest(0);
+    await act(async () => {});
     expect(screen.queryByRole("menu")).toBeNull();
     expect(events).toEqual(["start 103", "end 103"]);
   });
 
   it("reads nothing for this PR's row, a branch not pushed yet or a PR elsewhere", async () => {
+    const user = intentClock();
     const { stack, readAhead } = watchedStack(
       [
         [0, 100, EXTERNAL_LIB],
@@ -1525,17 +1557,18 @@ describe("reading a member ahead from its row", () => {
       101,
     );
     renderRouted(<PullRequestStackMenu stack={stack} active />);
-    await userEvent.click(screen.getByRole("button", { name: /^Stack: level 2 of/ }));
+    await user.click(screen.getByRole("button", { name: /^Stack: level 2 of/ }));
     await screen
       .getAllByRole("menuitem")
       .reduce<Promise<unknown>>(
-        (done, item) => done.then(() => userEvent.hover(item)).then(() => rest()),
+        (done, item) => done.then(() => user.hover(item)).then(() => rest()),
         Promise.resolve(),
       );
     expect(readAhead).not.toHaveBeenCalled();
   });
 
   it("reads a member ahead from the Overview's card, and still opens it on a click", async () => {
+    const user = intentClock();
     const selected: string[] = [];
     const { stack, events } = watchedStack();
     const shown = {
@@ -1547,13 +1580,13 @@ describe("reading a member ahead from its row", () => {
     };
     renderRouted(<PullRequestStackCard stack={shown} />);
     const link = screen.getByRole("link", { name: /stack\/103/ });
-    await userEvent.hover(link);
+    await user.hover(link);
     await rest();
     expect(events).toEqual(["start 103"]);
-    await userEvent.click(link);
+    await user.click(link);
     expect(selected).toEqual([prUrl(103)]);
     // The click left focus on the link, so its interest lasts until both leave.
-    await userEvent.unhover(link);
+    await user.unhover(link);
     expect(events).toEqual(["start 103"]);
     act(() => link.blur());
     expect(events).toEqual(["start 103", "end 103"]);

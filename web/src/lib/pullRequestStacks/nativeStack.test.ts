@@ -164,10 +164,10 @@ describe("readNativeStack", () => {
       gaps: ["self-missing"],
     },
     {
-      cause: "a member in another repository",
+      cause: "a member whose link names another number",
       input: answer([101, 102], {
         nodes: [
-          { position: 1, pullRequest: member(101, { url: url(101, "other/app") }) },
+          { position: 1, pullRequest: member(101, { url: url(99) }) },
           { position: 2, pullRequest: member(102) },
         ],
       }),
@@ -184,6 +184,65 @@ describe("readNativeStack", () => {
       expect(entry.ref.repository).toBe("acme/app");
       expect(entry.member.number).toBe(entry.ref.number);
     }
+  });
+
+  it("keeps a member in another repository in the stack as external, not a gap", () => {
+    const read = readNativeStack(
+      answer([101, 102], {
+        nodes: [
+          { position: 1, pullRequest: member(101, { url: url(101, "other/app") }) },
+          { position: 2, pullRequest: member(102) },
+        ],
+      }),
+      SELF,
+    );
+    expect(read.kind).toBe("stacked");
+    if (read.kind !== "stacked") return;
+    expect(read.parse.nodes.map((node) => [node.ref?.repository, node.external])).toEqual([
+      ["other/app", true],
+      ["acme/app", false],
+    ]);
+    expect(read.parse.selfIndex).toBe(1);
+    // Only this repository's members stand for the stack's statuses.
+    expect(read.entries.map((entry) => entry.ref.number)).toEqual([102]);
+  });
+
+  it("keeps no member in another repository that GitHub lists twice", () => {
+    const elsewhere = member(101, { url: url(101, "other/app") });
+    const read = readNativeStack(
+      answer([101, 101, 102], {
+        nodes: [
+          { position: 1, pullRequest: elsewhere },
+          { position: 2, pullRequest: elsewhere },
+          { position: 3, pullRequest: member(102) },
+        ],
+      }),
+      SELF,
+    );
+    expect(read.kind).toBe("stacked-partial");
+    if (read.kind !== "stacked-partial") return;
+    expect(read.gaps).toContain("duplicate-member");
+  });
+
+  it("keeps a member the host left out as outside the repository as external, with no link", () => {
+    const outside = answer([101, 102], {
+      nodes: [
+        { position: 1, pullRequest: null, outsideRepository: true },
+        { position: 2, pullRequest: member(102) },
+      ],
+    });
+    const read = readNativeStack(outside, SELF);
+    expect(read.kind).toBe("stacked");
+    if (read.kind !== "stacked") return;
+    expect(read.parse.nodes[0]).toMatchObject({ ref: null, external: true });
+    expect(read.entries.map((entry) => entry.ref.number)).toEqual([102]);
+    const invisible = answer([101, 102], {
+      nodes: [
+        { position: 1, pullRequest: null },
+        { position: 2, pullRequest: member(102) },
+      ],
+    });
+    expect(nativeStackFingerprint(outside)).not.toBe(nativeStackFingerprint(invisible));
   });
 
   it("keeps no entry whose position repeats or falls outside the stack", () => {
@@ -341,7 +400,7 @@ describe("nativeStackFingerprint", () => {
 
     const elsewhere = answer([100, 101, 102], {
       nodes: [
-        { position: 1, pullRequest: member(100, { url: url(100, "other/app") }) },
+        { position: 1, pullRequest: member(100, { url: url(99) }) },
         { position: 2, pullRequest: member(101) },
         { position: 3, pullRequest: member(102) },
       ],

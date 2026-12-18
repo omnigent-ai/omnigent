@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { type ComponentProps, type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Comment } from "@/hooks/useComments";
 import type { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import {
   downloadWorkspaceFile,
@@ -13,22 +14,41 @@ import {
 } from "@/hooks/useFileContent";
 import type { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { readFileViewPreferences, writeStickyScroll } from "@/lib/fileViewPreferences";
 import type { FileViewer } from "@/shell/FileViewer";
 import { useFileFinderStore } from "@/store/fileFinder";
 
-import { type FilesPageLeaveGuard, FilesPageViewer, showsInFileViewer } from "./FilesPageViewer";
+import { type FilesPageLeaveGuard, FilesPageViewer } from "./FilesPageViewer";
 
 const captured = vi.hoisted(() => ({
   editor: null as ComponentProps<typeof CodeMirrorFileEditor> | null,
   viewer: null as ComponentProps<typeof FileViewer> | null,
+}));
+const sandboxResume = vi.hoisted(() => ({
+  view: {
+    status: "none" as "none" | "asleep" | "resuming" | "failed",
+    failure: null as string | null,
+    availability: { available: false } as { available: boolean; reason?: string },
+    resume: vi.fn(),
+  },
 }));
 
 vi.mock("@/hooks/useFileContent", () => ({
   useFileContent: vi.fn(),
   downloadWorkspaceFile: vi.fn(),
 }));
+vi.mock("@/hooks/useSandboxResume", () => ({
+  useSandboxResume: () => sandboxResume.view,
+}));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+const sessionComments = vi.hoisted(() => ({ data: undefined as Comment[] | undefined }));
+vi.mock("@/hooks/useComments", () => ({
+  useComments: (_sessionId: string, path?: string) => ({
+    data: sessionComments.data?.filter((comment) => comment.path === path),
+  }),
+}));
 const comparison = vi.hoisted(() => ({
   diff: { base: "head" } as ReturnType<typeof useComparisonFileDiff>,
   useDiff: vi.fn(),
@@ -103,6 +123,11 @@ function renderViewer(
 beforeEach(() => {
   captured.editor = null;
   captured.viewer = null;
+  sessionComments.data = undefined;
+  sandboxResume.view.status = "none";
+  sandboxResume.view.failure = null;
+  sandboxResume.view.availability = { available: false };
+  sandboxResume.view.resume.mockReset();
   comparison.useDiff.mockClear();
   vi.mocked(useFileContent).mockReset();
 });
@@ -113,17 +138,36 @@ afterEach(() => {
   useFileFinderStore.setState({ request: null });
 });
 
-describe("showsInFileViewer", () => {
-  it("sends Markdown, images, PDFs, 3D models and binary files to the app's viewer, and other text to the editor", () => {
-    expect(showsInFileViewer("logo.png", null)).toBe(true);
-    expect(showsInFileViewer("guide.pdf", null)).toBe(true);
-    expect(showsInFileViewer("part.stl", null)).toBe(true);
-    expect(showsInFileViewer("README.md", null)).toBe(true);
-    expect(showsInFileViewer("src/a.ts", null)).toBe(false);
-  });
-});
-
 describe("FilesPageViewer", () => {
+  it.each(["charts/sales.vl.json", "charts/sales.vega-lite.json"])(
+    "routes %s to the chart-capable viewer only while charts are on",
+    (path) => {
+      const content = '{"mark":"bar","data":{"values":[]}}';
+      vi.mocked(useFileContent).mockReturnValue({
+        isFetching: false,
+        data: file(path, content),
+      } as FileResult);
+      const chartViewer = (enabled: boolean) => (
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { vega_lite_charts: enabled } }}
+        >
+          <FilesPageViewer conversationId="conv_1" path={path} active onClose={() => {}} />
+        </CapabilitiesProvider>
+      );
+      const { rerender } = render(chartViewer(false), { wrapper: Providers });
+      expect(screen.getByTestId("editor")).toHaveTextContent(content);
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+
+      rerender(chartViewer(true));
+      expect(screen.getByTestId("file-viewer")).toHaveTextContent(path);
+      expect(screen.queryByTestId("editor")).toBeNull();
+
+      rerender(chartViewer(false));
+      expect(screen.getByTestId("editor")).toHaveTextContent(content);
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+    },
+  );
+
   it("gives the app's viewer the diff under the session's comparison, and leaves the text editor out of it", () => {
     const diff = { base: "comparison", changed: true, deleted: false, query: {} } as ReturnType<
       typeof useComparisonFileDiff
@@ -142,6 +186,22 @@ describe("FilesPageViewer", () => {
   it("reads the file only while its tab is on screen", () => {
     renderViewer("a.ts", { data: file("a.ts", "x") }, { active: false });
     expect(useFileContent).toHaveBeenCalledWith("conv_1", "a.ts", { visible: false });
+  });
+
+  it("shows resume progress and retry instead of spinning while the sandbox is stopped", () => {
+    sandboxResume.view.status = "resuming";
+    renderViewer("artifacts/report.md", {});
+    expect(screen.getByRole("status")).toHaveTextContent("Resuming sandbox…");
+    expect(screen.queryByLabelText("Loading artifacts/report.md")).toBeNull();
+
+    cleanup();
+    sandboxResume.view.status = "failed";
+    sandboxResume.view.failure = "The sandbox didn't come online.";
+    sandboxResume.view.availability = { available: true };
+    renderViewer("artifacts/report.md", {});
+    expect(screen.getByRole("alert")).toHaveTextContent("The sandbox didn't come online.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(sandboxResume.view.resume).toHaveBeenCalledOnce();
   });
 
   it("edits text in CodeMirror at the cited position, with Show changes and no Close in its toolbar", async () => {
@@ -191,8 +251,8 @@ describe("FilesPageViewer", () => {
       "Copy link to file",
       "Download file",
       "Sticky scroll",
-      "Go to File in Workspace…",
-      "Search Text in Workspace…",
+      "Go to file in workspace…",
+      "Search text in workspace…",
     ]);
     expect(captured.editor!.searchOpen).toBe(false);
     await userEvent.click(within(menu).getByRole("menuitem", { name: "Find in file" }));
@@ -254,16 +314,16 @@ describe("FilesPageViewer", () => {
     renderViewer("src/a.ts", { data: file("src/a.ts", "x") });
     await userEvent.click(screen.getByRole("button", { name: "File actions" }));
     expect(screen.getByRole("menuitem", { name: "Find in file" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Go to File in Workspace…" })).toBeNull();
-    expect(screen.queryByRole("menuitem", { name: "Search Text in Workspace…" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Go to file in workspace…" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Search text in workspace…" })).toBeNull();
   });
 
   it("offers Go to File but not Search Text where the session's files can't be searched for text", async () => {
     useFileFinderStore.getState().setAvailableSession("conv_1");
     renderViewer("src/a.ts", { data: file("src/a.ts", "x") });
     await userEvent.click(screen.getByRole("button", { name: "File actions" }));
-    expect(screen.getByRole("menuitem", { name: "Go to File in Workspace…" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Search Text in Workspace…" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Go to file in workspace…" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Search text in workspace…" })).toBeNull();
   });
 
   it("opens a finder from File actions only once focus is back on ⋯", async () => {
@@ -282,8 +342,8 @@ describe("FilesPageViewer", () => {
       stop();
       expect(focusedOnRequest).toBe(trigger);
     };
-    await openFromMenu("Go to File in Workspace…", "files");
-    await openFromMenu("Search Text in Workspace…", "text");
+    await openFromMenu("Go to file in workspace…", "files");
+    await openFromMenu("Search text in workspace…", "text");
   });
 
   it("shows the editor's save status in the toolbar", () => {
@@ -307,6 +367,21 @@ describe("FilesPageViewer", () => {
     expect(screen.queryByTestId("editor")).toBeNull();
   });
 
+  it.each([
+    ["site/index.html", "<h1>Hi</h1>"],
+    ["analysis.ipynb", '{"cells":[]}'],
+    ["data/rows.csv", "a,b\n1,2"],
+  ])(
+    "opens %s, which is text, in the app's preview with the tab's leave question",
+    (path, content) => {
+      const registerLeaveGuard = vi.fn(() => () => {});
+      renderViewer(path, { data: file(path, content) }, { registerLeaveGuard });
+      expect(screen.getByTestId("file-viewer")).toHaveTextContent(path);
+      expect(screen.queryByTestId("editor")).toBeNull();
+      expect(captured.viewer).toMatchObject({ path, registerLeaveGuard });
+    },
+  );
+
   it("opens Markdown in the app's rich preview, which asks the tab's leave question for its edits", () => {
     const registerLeaveGuard = vi.fn(() => () => {});
     const position = { line: 4 };
@@ -327,6 +402,76 @@ describe("FilesPageViewer", () => {
     });
     captured.viewer!.onClose();
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks a text file's open comments in the editor, and opens a mark's thread on a click", () => {
+    const comment = (id: string, extra: Partial<Comment>): Comment => ({
+      id,
+      conversation_id: "conv_1",
+      path: "src/app.ts",
+      start_index: 6,
+      end_index: 7,
+      body: "Rename",
+      status: "draft",
+      created_at: 1,
+      updated_at: 1,
+      anchor_content: "a",
+      created_by: null,
+      ...extra,
+    });
+    sessionComments.data = [
+      comment("open", {}),
+      comment("addressed", { status: "addressed" }),
+      comment("review", {
+        anchor_metadata: {
+          pr_url: "https://github.example.com/o/r/pull/1",
+          side: "RIGHT",
+          line: 1,
+          start_line: null,
+          head_sha: "abc",
+          base_sha: "def",
+        },
+      }),
+      comment("other", { path: "src/other.ts" }),
+    ];
+    const onOpenComment = vi.fn();
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") }, { onOpenComment });
+
+    const options = captured.editor!.commentOptions!;
+    expect(options.comments.map((each) => each.id)).toEqual(["open"]);
+    expect(options.canComment).toBe(false);
+    act(() =>
+      options.onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "const" }),
+    );
+    expect(onOpenComment).not.toHaveBeenCalled();
+    // The editor reports a click on a mark as the comment's range, without its ID.
+    act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
+    expect(onOpenComment).toHaveBeenCalledWith("open");
+  });
+
+  it("drops the marks and ignores a click on one while the file has unsaved edits", () => {
+    sessionComments.data = [
+      {
+        id: "open",
+        conversation_id: "conv_1",
+        path: "src/app.ts",
+        start_index: 6,
+        end_index: 7,
+        body: "Rename",
+        status: "draft",
+        created_at: 1,
+        updated_at: 1,
+        anchor_content: "a",
+        created_by: null,
+      },
+    ];
+    const onOpenComment = vi.fn();
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") }, { onOpenComment });
+    act(() => captured.editor!.onDirtyChange!(true));
+    const options = captured.editor!.commentOptions!;
+    expect(options.comments).toEqual([]);
+    act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
+    expect(onOpenComment).not.toHaveBeenCalled();
   });
 
   it("shows a text file at a linked comment's thread in the app's viewer, afresh for each comment", () => {

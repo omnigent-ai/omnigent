@@ -19,6 +19,7 @@ import {
   type PullRequestChecks,
   type PullRequestInfo,
 } from "@/hooks/usePullRequests";
+import { selectedPullRequestPollMs } from "@/lib/pullRequestRefreshPreference";
 
 const FORGE_DISPLAY = {
   id: "example_forge",
@@ -510,22 +511,16 @@ describe("computePullRequestPollInterval", () => {
     const tracked = (pr: Partial<NonNullable<PullRequestInfo["pr"]>> = {}): PullRequestInfo =>
       ready({ tracking_available: true, pr: { ...ready().pr!, ...pr } });
 
-    it("polls every 10 s while there is something to watch", () => {
-      expect(
-        computePanelPullRequestPollInterval(tracked({ checks: checks({ total: 2, pending: 1 }) })),
-      ).toBe(10_000);
-      expect(computePanelPullRequestPollInterval(tracked({ checks: checks() }))).toBe(10_000);
-      expect(computePanelPullRequestPollInterval(tracked({ comments_partial: true }))).toBe(10_000);
-      expect(
-        computePanelPullRequestPollInterval(ready({ tracking_available: true, pr: null })),
-      ).toBe(10_000);
-    });
-
-    it("keeps watching an open PR whose checks settled for outside pushes, reviews and merges", () => {
-      expect(computePanelPullRequestPollInterval(tracked())).toBe(30_000);
-      expect(
-        computePanelPullRequestPollInterval(tracked({ checks: checks({ total: 2, failing: 2 }) })),
-      ).toBe(30_000);
+    it("polls an open PR, or none yet, at the selected cadence", () => {
+      for (const info of [
+        tracked(),
+        tracked({ checks: checks({ total: 2, pending: 1 }) }),
+        tracked({ checks: checks({ total: 2, failing: 2 }) }),
+        tracked({ comments_partial: true }),
+        ready({ tracking_available: true, pr: null }),
+      ]) {
+        expect(computePanelPullRequestPollInterval(info)).toBe(selectedPullRequestPollMs());
+      }
     });
 
     it("rests a merged or closed PR, even while its details are partial", () => {

@@ -56,23 +56,28 @@ vi.mock("@/components/icons/AntigravityIcon", () => ({
 // scroll APIs that jsdom doesn't implement. Stub them so component tests
 // that open a Radix menu don't throw. No-ops are sufficient — the tests
 // assert on the resulting DOM, not on capture/scroll side effects.
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false;
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {};
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {};
-}
-if (!Element.prototype.scrollIntoView) {
-  Element.prototype.scrollIntoView = () => {};
+// Files that run in the node environment have no DOM to patch.
+if (typeof Element !== "undefined") {
+  if (!Element.prototype.hasPointerCapture) {
+    Element.prototype.hasPointerCapture = () => false;
+  }
+  if (!Element.prototype.setPointerCapture) {
+    Element.prototype.setPointerCapture = () => {};
+  }
+  if (!Element.prototype.releasePointerCapture) {
+    Element.prototype.releasePointerCapture = () => {};
+  }
+  if (!Element.prototype.scrollIntoView) {
+    Element.prototype.scrollIntoView = () => {};
+  }
 }
 
 // jsdom has no layout. CodeMirror measures its text through Range.getClientRects, so an
 // empty list lets it measure without a rect. Tests that need a rect stub it themselves.
-if (typeof Range.prototype.getClientRects !== "function") {
-  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+if (typeof Range !== "undefined") {
+  if (typeof Range.prototype.getClientRects !== "function") {
+    Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+  }
 }
 
 // jsdom doesn't implement IntersectionObserver (used by the sidebar's
@@ -148,19 +153,21 @@ vi.mock("@tanstack/react-virtual", async (importOriginal) => ({
   ),
 }));
 
-Object.defineProperty(window, "matchMedia", {
-  writable: true,
-  value: (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener: () => {},
-    removeListener: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    dispatchEvent: () => false,
-  }),
-});
+if (typeof window !== "undefined") {
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    value: (query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }),
+  });
+}
 
 // Uploads report progress through XMLHttpRequest; route them through the test's fetch mock.
 globalThis.XMLHttpRequest = FetchBackedXhr as unknown as typeof XMLHttpRequest;

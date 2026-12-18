@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Every key of a PR read is built by `pullRequestRecord`, so each names its session and PR in
 // the same places, and every write patches exactly its own session's entries.
 

@@ -333,9 +333,8 @@ export function listedStackView(
 ): PullRequestStackView | null {
   const native = readNativeStack(listed.native, self);
   if (native.kind === "stacked" || native.kind === "stacked-partial") {
-    const urls = (listed.native?.stack?.entries.nodes ?? []).flatMap(({ pullRequest }) =>
-      pullRequest ? [pullRequest.url] : [],
-    );
+    // Only this repository's members, as the read kept them: one elsewhere can share a number.
+    const urls = native.entries.map((entry) => entry.ref.url);
     return nativeStackView(native, self, headRef, listedStackMembers(listed, urls), selectInPlace);
   }
   const parse = parseStack(stackFormats(), body, self);

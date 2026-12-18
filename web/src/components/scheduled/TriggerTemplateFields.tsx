@@ -153,6 +153,7 @@ export function TriggerTemplateFields({
     fields.event === "pr" &&
     fields.conditions.some((c) => c.field === "reviewer");
   const scope = triggerScope(source, fields.event);
+  const scopeOperators = triggerScopeOperators(source);
   const conditionFields = triggerConditionFields(source, fields.event);
   const scopeEntries = triggerScopeEntries(source, fields);
   const instructionsTooLong =
@@ -409,8 +410,10 @@ export function TriggerTemplateFields({
                     />
                   </>
                 )}
-                <span className="text-muted-foreground">where {scope.label}</span>
-                {!scope.isGroup && (
+                <span className="text-muted-foreground">
+                  {scope.word} {scope.label}
+                </span>
+                {!scope.isGroup && scopeOperators.length > 1 && (
                   <Select
                     value={fields.scopeOperator ?? "in"}
                     onValueChange={(operator) =>
@@ -427,7 +430,7 @@ export function TriggerTemplateFields({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent position="popper" align="start">
-                      {triggerScopeOperators(source).map((operator) => (
+                      {scopeOperators.map((operator) => (
                         <SelectItem key={operator} value={operator}>
                           {TRIGGER_SCOPE_OPERATOR_LABELS[operator]}
                         </SelectItem>
@@ -503,7 +506,8 @@ export function TriggerTemplateFields({
                     data-testid={`task-trigger-condition-${index}`}
                   >
                     <span className="mr-1.5 w-8 shrink-0 text-center text-muted-foreground">
-                      and
+                      {/* A scope that reads as part of the event leaves "where" to the first row. */}
+                      {index === 0 && scope.word !== "where" ? "where" : "and"}
                     </span>
                     <Select
                       value={field.id}

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, renderHook } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { StickToBottom } from "use-stick-to-bottom";
@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type { Bubble } from "@/lib/renderItems";
+import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
 import {
   type PaletteCommand,
@@ -16,12 +17,13 @@ import {
   usePaletteCommandsStore,
 } from "@/store/paletteCommands";
 
-import type { UserMessageBlock } from "@/lib/blocks";
+import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import type * as HotkeysModule from "@/lib/hotkeys";
 import { writePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import { useChatStore } from "@/store/chatStore";
 
 import { useStopResponsePaletteCommand } from "./stopResponse";
+import { ApprovalAnswerableContext } from "@/components/blocks/ApprovalCard";
 import { Transcript } from "./Transcript";
 import { NO_PROMPT_YET } from "./latestMessageCommands";
 import { AT_NEWEST_MESSAGE, TranscriptPaletteCommands } from "./TranscriptPaletteCommands";
@@ -86,9 +88,10 @@ const command = (label: string) => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   scroll.state = null;
   vi.clearAllMocks();
-  useChatStore.setState({ blocks: [], conversationId: null });
+  useChatStore.setState({ blocks: [], loadedItemIds: [], failedInputs: [], conversationId: null });
   writePeerSessionMessageDisplay("collapse");
   usePaletteCommandsStore.setState({ groups: {} });
 });
@@ -221,6 +224,67 @@ function userBlock(itemId: string, content: UserMessageBlock["content"]): UserMe
 }
 
 describe("TranscriptPaletteCommands in the transcript", () => {
+  it("renders a failed send between visible messages around hydrated hidden neighbors", () => {
+    const item = (id: string, text: string, isMeta = false) => ({
+      id,
+      response_id: `response_${id}`,
+      type: "message" as const,
+      role: "user" as const,
+      status: "completed" as const,
+      content: [{ type: "input_text" as const, text }],
+      ...(isMeta ? { is_meta: true } : {}),
+    });
+    const items = [
+      item("before", "Before history"),
+      item("hidden_before", "Hidden before", true),
+      item("hidden_after", "Hidden after", true),
+      item("after", "After history"),
+    ];
+    useChatStore.setState({
+      conversationId: "c1",
+      blocks: itemsToBlocks(items),
+      loadedItemIds: items.map((entry) => entry.id),
+      failedInputs: [
+        {
+          pendingId: "pending_first",
+          content: [{ type: "input_text", text: "Lost send" }],
+          precedingItemIds: ["hidden_before"],
+          followingItemIds: ["hidden_after"],
+        },
+      ],
+    });
+    const FlagOn = withFlag(true);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={["/c/c1"]}>
+          <FlagOn>
+            <Transcript
+              setConversationEl={vi.fn()}
+              containerEl={null}
+              scroller={null}
+              setScroller={vi.fn()}
+              sendScrollNonce={0}
+              hasMoreHistory={false}
+              loadingMoreHistory={false}
+              isMobileViewport={false}
+              showsWorking={false}
+              agentsError={null}
+              sandboxLaunching={false}
+              spacerMeasureRef={{ current: null }}
+            />
+          </FlagOn>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const before = screen.getByText("Before history");
+    const copy = screen.getByTestId("message-undelivered");
+    const after = screen.getByText("After history");
+    expect(before.compareDocumentPosition(copy) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(copy.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(screen.queryByText("Hidden before")).toBeNull();
+    expect(screen.queryByText("Hidden after")).toBeNull();
+  });
+
   it("copies the latest prompt the transcript shows, not a hidden message from another session", async () => {
     writePeerSessionMessageDisplay("hide");
     useChatStore.setState({
@@ -297,26 +361,29 @@ describe("useStopResponsePaletteCommand", () => {
 });
 
 /** The real transcript of conversation c1, holding whatever `useChatStore` holds. */
-function renderTranscript(quickPick: boolean) {
+function renderTranscript(quickPick: boolean, readOnly = false, answerable = true) {
   const Flag = withFlag(quickPick);
   render(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter initialEntries={["/c/c1"]}>
         <Flag>
-          <Transcript
-            setConversationEl={vi.fn()}
-            containerEl={null}
-            scroller={null}
-            setScroller={vi.fn()}
-            sendScrollNonce={0}
-            hasMoreHistory={false}
-            loadingMoreHistory={false}
-            isMobileViewport={false}
-            showsWorking={false}
-            agentsError={null}
-            sandboxLaunching={false}
-            spacerMeasureRef={{ current: null }}
-          />
+          <ApprovalAnswerableContext.Provider value={answerable}>
+            <Transcript
+              setConversationEl={vi.fn()}
+              containerEl={null}
+              scroller={null}
+              setScroller={vi.fn()}
+              sendScrollNonce={0}
+              hasMoreHistory={false}
+              loadingMoreHistory={false}
+              isMobileViewport={false}
+              showsWorking={false}
+              agentsError={null}
+              sandboxLaunching={false}
+              spacerMeasureRef={{ current: null }}
+              readOnly={readOnly}
+            />
+          </ApprovalAnswerableContext.Provider>
         </Flag>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -355,7 +422,8 @@ describe("Transcript message steps", () => {
     },
   );
 
-  it("steps from ⌘K and the keyboard through one shared position", () => {
+  it("steps from ⌘K and the keyboard before the deferred rail is ready", () => {
+    vi.useFakeTimers();
     useChatStore.setState({
       conversationId: "c1",
       blocks: [
@@ -368,6 +436,7 @@ describe("Transcript message steps", () => {
       landedOn.push(this.closest<HTMLElement>("[data-user-message-id]")?.dataset.userMessageId);
     });
     renderTranscript(true);
+    expect(screen.queryByLabelText("Jump to: Fix the parser")).not.toBeInTheDocument();
 
     act(() => command("Go to previous message").run());
     act(() => {
@@ -375,5 +444,43 @@ describe("Transcript message steps", () => {
     });
     act(() => command("Go to next message").run());
     expect(landedOn).toEqual(["u2", "u1", "u2"]);
+  });
+});
+
+describe("Transcript pending approvals", () => {
+  it.each([
+    [
+      "a read-only session",
+      true,
+      true,
+      "This session is read only, so this request can't be answered here.",
+    ],
+    [
+      "a viewer without edit access",
+      false,
+      false,
+      "Only people with edit access can answer this request.",
+    ],
+  ])("hides a pending approval's verdict actions for %s", (_case, readOnly, answerable, notice) => {
+    // WHY: the chat passes session state and viewer access apart, each with its own text.
+    const pending: ElicitationBlock = {
+      type: "elicitation",
+      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r1", itemId: null },
+      elicitationId: "elic_1",
+      targetSessionId: null,
+      message: "Allow shell command?",
+      phase: "tool_call",
+      policyName: "ask-before-shell",
+      contentPreview: "{}",
+      requestedSchema: {},
+      url: null,
+      status: "pending",
+      response: null,
+    };
+    useChatStore.setState({ conversationId: "c1", blocks: [pending] });
+    renderTranscript(false, readOnly, answerable);
+
+    expect(screen.getByText(notice)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
   });
 });

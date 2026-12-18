@@ -9,6 +9,7 @@ the PR reads that get past the host's scope check. The callers' gates are in
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -1474,6 +1475,31 @@ async def test_a_malformed_review_change_is_refused_before_the_vouch_as_invalid_
     assert host_calls == []
 
 
+@pytest.mark.parametrize("method", host_tests._BODY_METHODS)
+async def test_a_body_over_githubs_limit_is_refused_before_the_vouch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_calls: list[HostWorkspaceCallFrame],
+    method: str,
+) -> None:
+    store = _Store(_linked(_PR))
+    client = _client(tmp_path, monkeypatch, store)
+    valid, _function, _kwargs = host_tests._GITHUB_CHANGE_CALLS[method]
+    request = type(valid)()
+    request.CopyFrom(valid)
+    request.body = "x" * 65_537
+    call = getattr(client, re.sub(r"(?<!^)(?=[A-Z])", "_", method).lower())
+
+    with pytest.raises(ConnectError) as refused:
+        await call(request)
+
+    assert refused.value.code == Code.INVALID_ARGUMENT
+    assert refused.value.message == "A comment can be at most 65536 characters"
+    assert _failure_reasons(refused.value) == ["invalid_input"]
+    assert store.reads == 0
+    assert host_calls == []
+
+
 async def test_a_hosts_refusal_reason_reaches_the_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_calls: list[HostWorkspaceCallFrame]
 ) -> None:
@@ -1500,12 +1526,23 @@ async def test_a_hosts_refusal_reason_reaches_the_client(
         ("pull_request_changed", ["pull_request_changed"]),
         ("invalid_input", ["invalid_input"]),
         ("read_only_code_host", ["read_only_code_host"]),
+        ("sandbox_account", ["sandbox_account"]),
         ("merge_queue_full", []),
         ("<b>Click here</b>", []),
         ("", []),
         (None, []),
     ],
-    ids=["comment", "head", "input", "read-only", "other-known", "arbitrary", "empty", "none"],
+    ids=[
+        "comment",
+        "head",
+        "input",
+        "read-only",
+        "sandbox",
+        "other-known",
+        "arbitrary",
+        "empty",
+        "none",
+    ],
 )
 async def test_only_an_allowed_reason_from_the_host_is_attached(
     tmp_path: Path, reason: str | None, attached: list[str]
@@ -1541,6 +1578,7 @@ def test_a_pull_request_failure_carries_only_its_reason() -> None:
         "pull_request_changed",
         "invalid_input",
         "read_only_code_host",
+        "sandbox_account",
         *github_images.IMAGE_REFUSAL_REASONS,
     } == workspace_api.PULL_REQUEST_FAILURE_REASONS
 

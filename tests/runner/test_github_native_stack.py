@@ -276,6 +276,20 @@ def test_a_member_outside_the_repository_is_blanked(fake: FakeGraphQL, url: str)
     assert entry == {"position": 3, "pullRequest": None, "outside_repository": True}
 
 
+@pytest.mark.parametrize("number", [99, "3"], ids=["other-number", "not-a-number"])
+def test_a_member_outside_the_repository_its_url_contradicts_is_a_gap(
+    fake: FakeGraphQL, number: Any
+) -> None:
+    """A member whose URL names another number isn't named, even as outside the repository."""
+    url = "https://github.com/example-org/other-repo/pull/3"
+    member = {**_member(3, url=url), "number": number}
+    fake.answer = _answer([{"position": 3, "pullRequest": member}])
+
+    (entry,) = _entries(_read())
+
+    assert entry == {"position": 3, "pullRequest": None}
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -786,7 +800,7 @@ def test_a_pr_on_a_host_never_set_up_runs_no_gh_with_an_enterprise_token(
     """gh would treat every enterprise host as signed in and send it this token."""
     monkeypatch.setenv("GH_ENTERPRISE_TOKEN", TOKEN)
 
-    with pytest.raises(PullRequestError, match="Sign in to this GitHub host with gh"):
+    with pytest.raises(PullRequestError, match="isn't set up for GitHub"):
         _read(f"https://{GHES}/{REPOSITORY}/pull/2")
 
     assert fake.calls == []

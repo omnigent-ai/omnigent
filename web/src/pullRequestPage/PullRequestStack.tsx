@@ -267,7 +267,7 @@ function StackSummary({
   // A stack read in part counts what GitHub says it has, not just the rows shown.
   const pullRequests = stack.partial
     ? stack.partial.size
-    : stack.parse.nodes.filter((node) => node.ref).length;
+    : stack.parse.nodes.filter((node) => node.ref || node.external).length;
   const coverage = stackCoverage(stack.statuses);
   const count =
     pullRequests === null ? "" : ` · ${pullRequests} ${pullRequests === 1 ? "PR" : "PRs"}`;
