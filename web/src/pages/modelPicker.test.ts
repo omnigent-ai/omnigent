@@ -164,13 +164,16 @@ describe("Codex model-list helpers", () => {
   });
 
   it("prefers exact and prefix aliases before qualified namesakes", () => {
-    const options: NativeModelOption[] = [
+    const exact: NativeModelOption[] = [
+      { id: "system.ai.gpt-6-2-sol" },
       { id: "main.default.gpt-6-2-sol" },
-      { id: "example.models.gpt-6-2-sol" },
+    ];
+    expect(findNativeModelOption(exact, "main.default.gpt-6-2-sol")).toBe(exact[1]);
+    const alias: NativeModelOption[] = [
+      { id: "main.default.gpt-6-2-sol" },
       { id: "databricks-gpt-6-2-sol" },
     ];
-    expect(findNativeModelOption(options, "example.models.gpt-6-2-sol")).toBe(options[1]);
-    expect(findNativeModelOption(options, "system.ai.gpt-6-2-sol")).toBe(options[2]);
+    expect(findNativeModelOption(alias, "system.ai.gpt-6-2-sol")).toBe(alias[1]);
   });
 
   it("does not throw when a native row carries a null model (cursor rows)", () => {

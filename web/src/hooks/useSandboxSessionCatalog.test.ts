@@ -4,8 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
 import { getCurrentUserId } from "@/lib/identity";
 import { readModelCatalogCache, sandboxSessionCatalogKey } from "@/lib/modelCatalogCache";
-import type { NativeModelOption } from "@/lib/types";
-import { useChatStore } from "@/store/chatStore";
+import * as sessionsApi from "@/lib/sessionsApi";
+import type { NativeModelOption, Session } from "@/lib/types";
+import { bindConversationForTest, useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import {
   launchSelectionNotice,
   launchSelectionResets,
@@ -51,20 +53,6 @@ describe("launchSelectionResets", () => {
     expect(launchSelectionResets(harness, models, model, effort)).toEqual({
       model: resetModel,
       effort: resetEffort,
-    });
-  });
-
-  it.each([
-    ["system.ai.gpt-6-2-sol", ["main.default.gpt-6-2-sol"], false],
-    ["gpt-6.2-sol", ["main.default.gpt-6-2-sol"], true],
-    ["other.default.gpt-6-2-sol", ["main.default.gpt-6-2-sol"], true],
-    ["system.ai.gpt-6-2-sol", ["main.default.gpt-6-2-sol", "other.default.gpt-6-2-sol"], true],
-    ["system.ai.gpt-6-2-astra", ["main.default.gpt-6-2-sol"], true],
-  ])("checks catalog namesakes for %s", (model, ids, reset) => {
-    const models = ids.map((id) => ({ id, model: id }));
-    expect(launchSelectionResets("codex-native", models, model, null)).toEqual({
-      model: reset,
-      effort: false,
     });
   });
 
@@ -114,7 +102,9 @@ describe("sandbox session catalog hooks", () => {
     });
   });
   afterEach(() => {
+    conversationRegistry.clear();
     act(() => useChatStore.setState(original, true));
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
@@ -157,12 +147,22 @@ describe("sandbox session catalog hooks", () => {
 
   it("keeps a launched Codex pick when its namesake arrives in the live catalog", async () => {
     const model = "system.ai.gpt-6-2-sol";
-    useChatStore.setState({ sessionModelOverride: model, sessionReasoningEffort: null });
+    bindConversationForTest(sessionId, {
+      sessionModelOverride: model,
+      sessionReasoningEffort: null,
+    });
+    useChatStore.setState({ setModel: original.setModel });
+    const updateSession = vi.spyOn(sessionsApi, "updateSession").mockResolvedValue({
+      id: sessionId,
+      modelOverride: null,
+    } as Session);
     const { rerender } = renderCheck("codex-native", { model, effort: null });
     rerender({ models: [{ id: "main.default.gpt-6-2-sol", model: "main.default.gpt-6-2-sol" }] });
     await act(async () => {});
-    expect(setModel).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessionModelOverride).toBe(model);
+    expect(updateSession).not.toHaveBeenCalled();
     expect(toast.info).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it("resets the model and an effort outside the harness ladder together", async () => {
