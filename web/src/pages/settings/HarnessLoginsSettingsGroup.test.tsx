@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { HarnessLoginsSettingsGroup } from "./HarnessLoginsSettingsGroup";
+import { HarnessLoginsSettingsGroup, parsePastedExpiry } from "./HarnessLoginsSettingsGroup";
 import type * as HarnessLoginsModule from "@/lib/harnessLogins";
 
 const api = vi.hoisted(() => ({
@@ -107,6 +107,30 @@ describe("HarnessLoginsSettingsGroup", () => {
       refresh_token: "claude-refresh",
       subscription_type: "max",
     });
+  });
+
+  it("accepts expiry pasted as epoch-ms / ISO text, rejects garbage", async () => {
+    api.statuses = { claude: status() };
+    api.connect.mockResolvedValue(undefined);
+    render(<HarnessLoginsSettingsGroup />);
+    const expiry = await screen.findByTestId("harness-login-claude-expires_at");
+    expect((expiry as HTMLInputElement).type).toBe("text");
+    fireEvent.change(screen.getByTestId("harness-login-claude-access_token"), {
+      target: { value: "claude-access" },
+    });
+    // Claude expiresAt pasted as-is: epoch milliseconds.
+    fireEvent.change(expiry, { target: { value: "1797584400000" } });
+    fireEvent.click(screen.getByTestId("harness-login-claude-connect"));
+    await waitFor(() =>
+      expect(api.connect).toHaveBeenCalledWith("claude", {
+        access_token: "claude-access",
+        expires_at: 1797584400,
+      }),
+    );
+    // ISO text parses too; garbage shows an inline error and blocks submit.
+    expect(parsePastedExpiry("2026-12-18T09:00:00Z")).toBe(1797584400);
+    expect(parsePastedExpiry("2026-12-18 09:00:00")).not.toBeNull();
+    expect(parsePastedExpiry("next Tuesday-ish")).toBeNull();
   });
 
   it("shows expiring and revoked states from connection_status", async () => {

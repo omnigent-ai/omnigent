@@ -20,7 +20,8 @@ import {
 interface ConnectField {
   key: string;
   label: string;
-  type: "password" | "datetime-local" | "select";
+  type: "password" | "text" | "select";
+  hint?: string;
   required?: boolean;
   placeholder?: string;
   options?: { value: string; label: string }[];
@@ -47,12 +48,40 @@ const REFRESH_TOKEN: ConnectField = {
   type: "password",
   placeholder: "Paste refresh token",
 };
+/**
+ * Parse an expiry exactly as pasted from a credential file: epoch seconds,
+ * epoch milliseconds (Claude expiresAt), ISO-8601 (agy expiry), or
+ * "YYYY-MM-DD HH:MM:SS". Returns epoch seconds, or null if unparseable.
+ */
+export function parsePastedExpiry(value: string): number | null {
+  const text = value.trim().replace(/^["']|["']$/g, "");
+  if (!text) return null;
+  if (/^-?\d+(\.\d+)?$/.test(text)) {
+    const numeric = Number(text);
+    const magnitude = Math.abs(numeric);
+    if (magnitude >= 1e15) return numeric / 1_000_000;
+    if (magnitude >= 1e12) return numeric / 1000;
+    return numeric;
+  }
+  // "YYYY-MM-DD HH:MM:SS" (space separator) -> ISO; naive = local time.
+  const normalized = text.replace(/^(\d{4}-\d{2}-\d{2})[ ](?=\d{2}:)/, "$1T");
+  const parsed = Date.parse(normalized);
+  return Number.isNaN(parsed) ? null : parsed / 1000;
+}
+
 const EXPIRY: ConnectField = {
   key: "expires_at",
   label: "Access token expiry (optional)",
-  type: "datetime-local",
-  validate: (value) =>
-    value && new Date(value).getTime() <= Date.now() ? "Expiry is in the past." : null,
+  type: "text",
+  placeholder: "Paste as-is, e.g. 1797600000000 or 2026-12-18T09:00:00Z",
+  hint: "Paste as-is — epoch ms, ISO, or YYYY-MM-DD HH:MM:SS.",
+  validate: (value) => {
+    if (!value.trim()) return null;
+    const parsed = parsePastedExpiry(value);
+    if (parsed === null)
+      return "Couldn't parse that expiry — paste epoch ms, ISO, or YYYY-MM-DD HH:MM:SS.";
+    return parsed * 1000 <= Date.now() ? "Expiry is in the past." : null;
+  },
 };
 
 const CLI_COPY: Record<HarnessLoginCli, CliCopy> = {
@@ -175,8 +204,7 @@ function HarnessLoginCard({ cli }: { cli: HarnessLoginCli }) {
       for (const field of copy.fields) {
         const value = (fieldValues[field.key] ?? "").trim();
         if (!value) continue;
-        credential[field.key] =
-          field.type === "datetime-local" ? new Date(value).getTime() / 1000 : value;
+        credential[field.key] = field.key === "expires_at" ? parsePastedExpiry(value) : value;
       }
       await connectHarnessLogin(cli, credential);
       setFieldValues({});
@@ -450,6 +478,9 @@ function HarnessLoginCard({ cli }: { cli: HarnessLoginCli }) {
                     className={inputClass}
                   />
                 )}
+                {field.hint && !invalid && (
+                  <span className="text-xs text-muted-foreground">{field.hint}</span>
+                )}
                 {invalid && (
                   <span role="alert" className="text-xs text-destructive">
                     {invalid}
@@ -497,8 +528,8 @@ export function HarnessLoginsSettingsGroup() {
     <SettingsGroup title="Harness logins for server-launched sessions" className="pt-8">
       <p className="pb-4 text-sm text-muted-foreground">
         Connect your enterprise harness logins once. They are stored encrypted per user and vended
-        to your server-launched sessions as access tokens only — personal accounts are rejected when your
-        operator configured an enterprise allowlist.
+        to your server-launched sessions as access tokens only — personal accounts are rejected when
+        your operator configured an enterprise allowlist.
       </p>
       <div className="grid grid-cols-1 gap-3 @[520px]:grid-cols-2">
         {HARNESS_LOGIN_CLIS.map((cli) => (

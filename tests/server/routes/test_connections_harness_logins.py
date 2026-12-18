@@ -574,3 +574,40 @@ def test_flag_off_and_allowlist_tightening_every_harness(
     assert client.get(f"/v1/connections/{case.cli}/status", headers=_ALICE).status_code == 404
     vend_off = client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST)
     assert vend_off.json() == {"connected": False}
+
+
+@pytest.mark.parametrize(
+    "pasted",
+    [
+        1797584400,  # epoch seconds
+        1797584400000,  # epoch milliseconds (Claude expiresAt)
+        "1797584400",
+        "1797584400000",
+        "2026-12-18T09:00:00Z",  # ISO-8601 (agy expiry)
+        "2026-12-18T17:00:00+08:00",
+        "2026-12-18 09:00:00",  # space-separated, naive = UTC
+        "Fri, 18 Dec 2026 09:00:00 GMT",  # RFC 2822
+    ],
+)
+def test_connect_accepts_pasted_expiry_formats(db_uri: str, pasted: object) -> None:
+    """Expiry pasted as-is from credential files, any common format."""
+    client, _ = _app(db_uri, HarnessLoginConfig(cli="claude"))
+    response = client.post(
+        "/v1/connections/claude/connect",
+        json={"credential": {"access_token": "claude-access", "expires_at": pasted}},
+        headers=_ALICE,
+    )
+    assert response.status_code == 200
+    # Every format above is 2026-12-18T09:00:00Z.
+    assert abs(response.json()["expires_at"] - 1797584400) < 1
+
+
+def test_connect_rejects_unparseable_expiry(db_uri: str) -> None:
+    client, store = _app(db_uri, HarnessLoginConfig(cli="antigravity"))
+    response = client.post(
+        "/v1/connections/antigravity/connect",
+        json={"credential": {"access_token": "agy-access", "expires_at": "next Tuesday-ish"}},
+        headers=_ALICE,
+    )
+    assert response.status_code == 422
+    assert store.get("alice@example.com") is None

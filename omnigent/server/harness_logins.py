@@ -48,7 +48,8 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 _logger = logging.getLogger(__name__)
@@ -278,13 +279,12 @@ def _parse_claude(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str,
     if isinstance(oauth, dict):
         access_token = _require_string(oauth, "accessToken", label="Claude access token")
         refresh_token = oauth.get("refreshToken")
-        expires_at_ms = oauth.get("expiresAt")
-        expires_at = expires_at_ms / 1000 if isinstance(expires_at_ms, (int, float)) else None
+        expires_at = _parse_expiry_field(oauth.get("expiresAt"))
         subscription_type = oauth.get("subscriptionType")
     else:
         access_token = _require_string(payload, "access_token", label="Claude access token")
         refresh_token = payload.get("refresh_token")
-        expires_at = _expiry_epoch(payload.get("expires_at"))
+        expires_at = _parse_expiry_field(payload.get("expires_at"))
         subscription_type = payload.get("subscription_type")
     tenant: dict[str, Any] = {}
     if isinstance(subscription_type, str) and subscription_type:
@@ -310,11 +310,11 @@ def _parse_antigravity(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict
     if isinstance(token, dict):
         access_token = _require_string(token, "access_token", label="Antigravity access token")
         refresh_token = token.get("refresh_token")
-        expires_at = _expiry_epoch(token.get("expiry"))
+        expires_at = _parse_expiry_field(token.get("expiry"))
     else:
         access_token = _require_string(payload, "access_token", label="Antigravity access token")
         refresh_token = payload.get("refresh_token")
-        expires_at = _expiry_epoch(payload.get("expires_at", payload.get("expiry")))
+        expires_at = _parse_expiry_field(payload.get("expires_at", payload.get("expiry")))
     auth_method = payload.get("auth_method")
     tenant: dict[str, Any] = {}
     if isinstance(auth_method, str) and auth_method:
@@ -346,7 +346,7 @@ def _parse_copilot(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str
     if isinstance(refresh_token, str) and refresh_token:
         secret["refresh_token"] = refresh_token
     return secret, {
-        "expires_at": _expiry_epoch(payload.get("expires_at")),
+        "expires_at": _parse_expiry_field(payload.get("expires_at")),
         "status": "connected",
         _TENANT_METADATA_KEY: {},
     }
@@ -456,15 +456,58 @@ async def parse_and_validate_connect(
 
 
 def _expiry_epoch(value: Any) -> float | None:
-    """Normalize an expiry (epoch seconds or ISO-8601 string) to epoch seconds."""
+    """Normalize a pasted expiry to epoch seconds, or None if unparseable.
+
+    Accepts whatever users actually copy out of credential files: epoch
+    seconds, epoch milliseconds (Claude ``expiresAt``), epoch microseconds,
+    ISO-8601 (agy ``expiry``, with/without ``Z``/offset), space-separated
+    ``YYYY-MM-DD HH:MM:SS``, and RFC 2822 dates. Naive datetimes are
+    treated as UTC. Numeric strings work too.
+    """
+    if isinstance(value, bool):
+        return None
     if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str) and value:
+        return _epoch_number_to_seconds(float(value))
+    if isinstance(value, str) and value.strip():
+        text = value.strip().strip("\"'")
         try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            return _epoch_number_to_seconds(float(text))
         except ValueError:
-            return None
+            pass
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+        except ValueError:
+            try:
+                parsed = parsedate_to_datetime(text)
+            except (TypeError, ValueError):
+                return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
     return None
+
+
+def _epoch_number_to_seconds(value: float) -> float:
+    """Scale an epoch number (s/ms/us, by magnitude) to epoch seconds."""
+    magnitude = abs(value)
+    if magnitude >= 1e15:
+        return value / 1_000_000
+    if magnitude >= 1e12:
+        return value / 1000
+    return value
+
+
+def _parse_expiry_field(value: Any) -> float | None:
+    """Strict connect-payload expiry: absent is fine, garbage is an error."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    expires_at = _expiry_epoch(value)
+    if expires_at is None:
+        raise HarnessLoginError(
+            "expires_at could not be parsed; paste epoch seconds, epoch "
+            "milliseconds, an ISO-8601 timestamp, or YYYY-MM-DD HH:MM:SS"
+        )
+    return expires_at
 
 
 def _is_expired(metadata: Mapping[str, Any], *, now: float | None = None) -> bool:
