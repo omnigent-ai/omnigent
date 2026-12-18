@@ -263,8 +263,11 @@ the header menu), and each place is a separate entry point.
   member can start from a role template (**Blank**, **Reviewer**, **Designer**,
   **PM**, **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
-  fold under **Agent & model**, marked **Project defaults** or **Custom**. Human
-  Managers can also use that section for owner-authorized placement and
+  fold under **Agent & model**, marked **Project defaults** or **Custom**.
+  This section shows the effective harness and permission mode when available.
+  The owner can use **Permission mode** to replace an unsupported choice or
+  **Remove permission_mode** to inherit the default.
+  Human Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
   With beta available, a selected role other than the Lead also shows its own KPI
@@ -421,7 +424,11 @@ the header menu), and each place is a separate entry point.
   decides so), archiving also stops the managed sandbox when no other session
   uses it (another session on the host, or a side chat or sub-agent of the
   session, keeps it running); the next message after an unarchive resumes it,
-  unless the managed sandbox reaper has terminated it by then.
+  unless the managed sandbox reaper has terminated it by then. Each archive
+  shows an "Archived N sessions" pill with Undo and View archived; archives in
+  quick succession merge into it. It closes within 5 seconds of the first
+  archive, even while the pointer rests on it, and its × closes it at once
+  without undoing.
 - `row-quick-actions`: on non-touch desktop clients with a sidebar narrower than
   320px, hovering a row immediately opens Pin, Archive and the "…" menu in a
   panel beside it. The same panel expands to session details after the usual
@@ -631,8 +638,9 @@ the header menu), and each place is a separate entry point.
   SDK sub-agents reuse their loaded session state.
 - `import-progress`: import recent sessions or one session by ID from an online
   machine. Settings shows a spinner and count; the sidebar heading retains
-  progress after leaving Settings. Results stay compact, with expandable failure
-  details and retry of the original selection.
+  progress after leaving Settings. Results list every session saved in the run as
+  it is saved, failures stay visible with their reasons, and sessions with no
+  history sit in a collapsed skipped notice. Retry re-runs the original selection.
 - `resume-imported`: an imported session can be resumed onto a chosen local host.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
@@ -1114,10 +1122,30 @@ Quoted replies recover as serialized text.
 sessions** on the empty landing. The X beside the landing button dismisses the
 suggestion and keeps it hidden after reload in this browser; Settings → Import
 sessions remains available. Choose a machine, harness, and recent count
-or session ID. After starting, go Back to the session list; its heading shows
-progress and links back to Settings. Imported sessions appear in the normal list,
-except Codex threads archived in Codex, which land in Archived, so the list can
-show fewer sessions than the import count.
+or session ID. If no machine is online, the pickers are replaced by the command
+to run on the machine you want to import from, `omnigent host --server <url>`
+with this server's address; a deployment can replace it with its own connect
+command. The pickers return once a machine is online. After starting, go Back to
+the session list; its heading shows progress and links back to Settings.
+Imported sessions appear in the normal list, except Codex threads archived in
+Codex, which land in Archived, so the list can show fewer sessions than the
+import count.
+While the run is going, the panel shows a count such as "Importing 7 of 20…", and
+each session is added under "Newly imported sessions" as it is saved. The summary
+then reads, for example, "Imported 12 · 2 failed", "Nothing new to import", or
+"Imported 3 · stopped early" when the run stopped early; sessions saved before the
+stop are kept. Each session that could not be imported has its own row under
+"N couldn't be imported", with its reason, harness and session ID and, when the
+server gives them, a Details disclosure showing the code and error id. Sessions
+with no history are not failures: they sit under a collapsed "N sessions skipped:
+no history to import" notice, one line each, and are not retried.
+"Retry failed (N)" counts only failures a re-run can fix without any change on
+your side. If none qualify but the whole import stopped on a retryable error, such
+as a dropped connection or the time limit, the button reads "Import again".
+Otherwise there is no button: the reasons on the failed rows and any fix commands
+on the error banner say what to change first. Retry needs an online machine,
+re-runs the import, and skips sessions already imported. A whole-import error
+shows its message, any copyable fix commands, and Details when known.
 On phones, the progress link opens the Import panel directly; its header arrow
 returns to the Settings menu.
 For a local Pi session, the CLI also accepts
@@ -1811,7 +1839,8 @@ feature overrides cannot enable unavailable ticket routes.
 - **`unarchive`, Undo toast:**
   `tests/e2e_ui/sessions/test_sidebar_lifecycle.py::test_sidebar_session_organization_round_trip`
   archives two sessions and restores both to Mine through Undo, including after
-  a reload.
+  a reload. The pill's × and its 5-second close while hovered have web unit
+  coverage in `web/src/shell/archiveUndoToast.test.tsx`.
 - **`delete`:**
   `tests/e2e_ui/sessions/test_sidebar_delete.py::test_delete_session_removes_row_and_from_store`,
   `tests/e2e_ui/sessions/test_sidebar_bulk_actions.py::test_bulk_delete_removes_sessions`
@@ -2232,8 +2261,9 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/e2e_ui/sessions/test_import_oversized_session.py` verifies recent and
   exact-ID imports through a real host when a transcript exceeds the tunnel's
   message cap; the batch summary links to all three sessions in the sidebar.
-  Component coverage checks compact large batches, failure expansion, retry
-  after navigation, and collapsed headings. `web/src/shell/NewChatDialog.test.tsx`
+  Component coverage checks the full saved-session list for large batches, the
+  visible failure list, the collapsed skipped notice, retry after navigation,
+  and the "Import again" retry of a whole-import error. `web/src/shell/NewChatDialog.test.tsx`
   covers the landing import link and dismissal, including persistence after
   remount and unavailable storage.
 

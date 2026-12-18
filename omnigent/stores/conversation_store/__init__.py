@@ -74,6 +74,11 @@ class BoundedSessionOwner:
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
+# The move claim a startup was withdrawn or failed under. A move settles while
+# it still holds the session, so a message held for it can be saved after; this
+# tells that message the startup is settled, while a later move's claim, held
+# before that move marks its own startup pending, isn't taken for it.
+STARTUP_SETTLED_BY_LABEL = "omnigent.startup.settled_by"
 # A withdrawn launch no longer accepts queued inputs.
 STARTUP_WITHDRAWN = "withdrawn"
 MAX_PENDING_INPUTS = 100
@@ -84,6 +89,7 @@ SPAWN_TREE_READ_CAP = 2000
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
     from omnigent.session_import.errors import LocalImportError
+    from omnigent.stores.host_store import Host
 
 # Label set on a fork of a session that had a working directory, or a
 # runner-bound native session whose working-directory metadata was lost.
@@ -760,9 +766,16 @@ class ConversationStore(ABC):
     """
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
-        """Find saved inputs among at most 200 sessions in the current workspace."""
-        del session_ids
-        return []
+        """Find undelivered saved inputs among at most 200 sessions in the current workspace."""
+        # Callers skip sessions this omits, so the default reads each session's queue.
+        return [
+            session_id
+            for session_id in session_ids
+            if any(
+                item.status in ("in_progress", "incomplete")
+                for item in self.list_pending_inputs(session_id)
+            )
+        ]
 
     def list_pending_inputs_page(
         self,
@@ -1075,6 +1088,10 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
+        """Refresh the authorized parent's inference snapshot with its agent when available."""
+        return parent, None
+
     @abstractmethod
     def find_conversation_by_external_session_id(
         self,
@@ -1090,6 +1107,19 @@ class ConversationStore(ABC):
         :returns: The matching conversation, or ``None``.
         """
         ...
+
+    def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
+        """
+        Return which of these external (harness) session ids a conversation still records.
+
+        A bounded probe per id, so a caller can check a remembered id set against
+        persistence before trusting it. A backend that does not override this
+        raises ``NotImplementedError``, and the caller then trusts nothing.
+
+        :param external_session_ids: Source harness session ids, e.g. ``["ses_abc"]``.
+        :returns: The subset that some conversation records.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def get_runner_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
@@ -2604,6 +2634,27 @@ class ConversationStore(ABC):
         """
         ...
 
+    def has_runner_dependents(self, session_id: str) -> bool:
+        """Side chats and children can use the runner without a host binding."""
+        return bool(
+            self.list_side_chat_ids(session_id, limit=1)
+            or self.list_child_conversation_ids_page(session_id, limit=1)
+        )
+
+    def handoff_archived_host(
+        self,
+        previous: Conversation,
+        successor: Conversation,
+        host: "Host",
+        *,
+        reuse: bool,
+        to_stored: Callable[[str], str | None] | None = None,
+        locally_busy: Callable[[Conversation], bool] | None = None,
+    ) -> bool:
+        """Move an exclusive host to the successor or detach it after another host bound."""
+        del previous, successor, host, reuse, to_stored, locally_busy
+        return False
+
     @abstractmethod
     def clear_host_binding(
         self,
@@ -2876,6 +2927,22 @@ class ConversationStore(ABC):
         :raises StaleCursorError: If *after* is no longer in the tree.
         """
         return None
+
+    def list_host_ids_for_runner(self, runner_id: str) -> set[str]:
+        """
+        Return the distinct host ids of the sessions bound to *runner_id*.
+
+        Stores should override this with a metadata-only read; the default
+        loads the bound sessions without labels.
+
+        :param runner_id: Runner identifier, e.g. ``"runner_token_a1b2c3d4..."``.
+        :returns: Host ids, e.g. ``{"host_a1b2c3d4..."}``; empty when none is bound.
+        """
+        return {
+            conversation.host_id
+            for conversation in self.list_conversations_by_runner_id(runner_id, label_keys=())
+            if conversation.host_id
+        }
 
     @abstractmethod
     def list_conversations_by_runner_id(

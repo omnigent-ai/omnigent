@@ -75,7 +75,6 @@ export type FeatureKey =
   | "automations_v2"
   | "automation_run_history_chart"
   | "splittable_terminal_view_ui"
-  | "sidebar_windowed_rows"
   | "sidebar_owner_filter_all_default"
   | "chat_composer_codemirror"
   | "session_orchestration"
@@ -88,6 +87,7 @@ export type FeatureKey =
   | "workspace_api_server_access"
   | "quick_pick_palette"
   | "floating_composer"
+  | "factory_home_ideas"
   | "workspace_sidebar_v2"
   | "chrome_browser"
   | "spaces"
@@ -1110,6 +1110,7 @@ export function isSharingOff(info: ServerInfo | "loading"): boolean {
  * provider still reads sensibly without a frontend change.
  */
 const SANDBOX_PROVIDER_NAMES: Record<string, string> = {
+  agent_sandbox: "Agent",
   modal: "Modal",
   lakebox: "Databricks",
   daytona: "Daytona",
@@ -1127,7 +1128,8 @@ const SANDBOX_PROVIDER_NAMES: Record<string, string> = {
 export function sandboxOptionLabel(provider: string | null): string {
   if (!provider) return "New Sandbox";
   const name =
-    SANDBOX_PROVIDER_NAMES[provider] ?? provider.charAt(0).toUpperCase() + provider.slice(1);
+    SANDBOX_PROVIDER_NAMES[provider] ??
+    provider.replace(/(?:^|_)+([^_]|$)/g, (_, c, i) => `${i && c ? " " : ""}${c.toUpperCase()}`);
   return `${name} Sandbox`;
 }
 

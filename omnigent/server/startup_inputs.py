@@ -52,6 +52,7 @@ from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     STARTUP_WITHDRAWN,
     ConversationNotFoundError,
     ConversationStore,
@@ -63,11 +64,6 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
 
 _logger = logging.getLogger(__name__)
-# The move claim a startup was withdrawn or failed under. A move settles while
-# it still holds the session, so a message held for it can be saved after; this
-# tells that message the startup is settled, while a later move's claim, held
-# before that move marks its own startup pending, isn't taken for it.
-STARTUP_SETTLED_BY_LABEL = "omnigent.startup.settled_by"
 _WITHDRAWN_INPUT_NOTE = (
     "The message wasn't sent: the sandbox launch it was waiting for was withdrawn. Send it again."
 )
@@ -1290,12 +1286,13 @@ class ManagedStartupInputs:
 
     def drains_here(self, app: Any, conv: Conversation) -> bool:
         """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
-        of the session's managed host, or else of its runner."""
+        of the session's host, or else of its runner."""
         if conv.archived or conv.agent_id is None:
             return False
         if conv.host_id is not None:
-            connection = self.hosts.get(conv.host_id)
-            if connection is not None and connection.registered_with_managed_token:
+            # A host that restarted doesn't relaunch an idle session's runner. Delivery
+            # goes through the session's event route, which relaunches it like a message.
+            if self.hosts.get(conv.host_id) is not None:
                 return True
         tunnels = getattr(app.state, "tunnel_registry", None)
         return (
@@ -1625,6 +1622,26 @@ class ManagedStartupInputs:
                 sent = True
                 log_prompt_sent(session_id, input_id=item.id, dispatch_id=dispatch_id)
                 start_fire_stage("post_delivery", session_id=session_id)
+                if (
+                    item.id == initial_input_id(session_id)
+                    and conv.labels.get(MANAGER_TARGET_LABEL)
+                    and factory_may_be_enabled(app.state.feature_flags)
+                ):
+                    from omnigent.factory.slack_manager_fire import clear_manager_initializing
+
+                    tasks = getattr(app.state, "scheduled_task_store", None)
+                    if tasks is not None:
+                        try:
+                            watcher = await asyncio.to_thread(
+                                tasks.get, conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+                            )
+                            if watcher is not None and watcher.session_id == session_id:
+                                await clear_manager_initializing(app.state, watcher)
+                        except Exception:
+                            _logger.exception(
+                                "Unable to clear manager initializing marker for session %s",
+                                session_id,
+                            )
                 if not response.get("pending_id") and not response.get("item_id"):
                     # Native overlays such as /btw have no transcript echo.
                     from omnigent.server.routes.sessions import (

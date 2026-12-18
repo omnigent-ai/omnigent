@@ -249,6 +249,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
+    _spec_harness,
     _start_managed_launch_task,
     _stop_superseded_loops,
     _surface_model_change_forward_failure,
@@ -270,6 +271,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_native_terminal_ready,
     _ensure_runner_relay_ready,
     _ensure_runner_session_initialized,
+    _factory_parent_harness_match,
     _get_session_snapshot,
     _host_row_offline,
     _labels_for_viewer,
@@ -284,6 +286,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _session_is_starting,
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
+    _spec_leaves_permission_mode_open,
     _validate_session_model_selection,
     agent_home_factory_active,
     ensure_runner_connected,
@@ -345,6 +348,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    STARTUP_LABEL,
     ConversationNotFoundError,
     muted_label_key,
     pinned_label_key,
@@ -1320,7 +1324,8 @@ def register_core_routes(
         requested_host_id: str | None = None,
         caller_slice_keyed: bool = False,
         held_runner_id: str | None = None,
-        before_start: Callable[[], Awaitable[None]] | None = None,
+        before_start: Callable[[], Awaitable[bool | None]] | None = None,
+        stopped_session_id: str | None = None,
     ) -> None:
         """
         Provision a managed sandbox host for a session that has no host.
@@ -1365,8 +1370,8 @@ def register_core_routes(
             until the sandbox binds; see :func:`_run_managed_launch`.
         :param before_start: Run once the launch is visible to message
             handling (startup label and tracker entry) and before it starts,
-            e.g. a move detaching the old host. If it raises, the launch never
-            starts and the error propagates; the caller withdraws it.
+            e.g. a move detaching the old host. A role that lost its bind
+            returns False to withdraw the launch.
         :raises OmnigentError: If managed hosts aren't configured or the
             provider isn't offered.
         """
@@ -1452,9 +1457,8 @@ def register_core_routes(
             await _settled_write(
                 session_id, conversation_store.set_labels, session_id, managed_labels
             )
-        if getattr(request.app.state, "startup_inputs", None) is not None:
-            from omnigent.server.startup_inputs import STARTUP_LABEL
-
+        startup = getattr(request.app.state, "startup_inputs", None)
+        if startup is not None:
             await _settled_write(
                 session_id, conversation_store.set_labels, session_id, {STARTUP_LABEL: "pending"}
             )
@@ -1469,7 +1473,23 @@ def register_core_routes(
             provider=sandbox_provider or sandbox_config.default.provider,
         )
         if before_start is not None:
-            await before_start()
+            if held_runner_id is not None:
+                await before_start()
+            else:
+                # Let the bind settle before a cancelled create rolls back its session.
+                try:
+                    bound = await await_joined(before_start())
+                except (Exception, asyncio.CancelledError):
+                    managed_launches.finish(session_id)
+                    raise
+                if bound is False:
+                    managed_launches.finish(session_id)
+                    _publish_sandbox_status(session_id, "ready")
+                    if startup is not None:
+                        await _settled_write(
+                            session_id, conversation_store.delete_label, session_id, STARTUP_LABEL
+                        )
+                    return
         launch = _run_managed_launch(
             session_id=session_id,
             # On auth-disabled servers user_id is None; the sandbox
@@ -1488,6 +1508,10 @@ def register_core_routes(
             host_id=requested_host_id,
             sandbox_profiles=profile_catalog,
             held_runner_id=held_runner_id,
+            stopped_session_id=stopped_session_id,
+            role_session_ids=getattr(request.app.state, "factory_session_ids", None)
+            if stopped_session_id
+            else None,
         )
         _start_managed_launch_task(
             session_id,
@@ -1496,7 +1520,7 @@ def register_core_routes(
             host_store=host_store_for_managed,
             sandbox_config=sandbox_config,
             tracker=managed_launches,
-            startup=getattr(request.app.state, "startup_inputs", None),
+            startup=startup,
             held_runner_id=held_runner_id,
             sandbox_profiles=profile_catalog,
         )
@@ -2593,6 +2617,9 @@ def register_core_routes(
             launch_host_id = resolved_body.host_id
             try:
                 if resolved_body.host_type == "managed" and resp.runner_id is None:
+                    bind_role = (
+                        getattr(request.state, "bind_role_session", None) if role_session else None
+                    )
                     await _schedule_managed_launch(
                         request,
                         session_id=resp.id,
@@ -2604,6 +2631,10 @@ def register_core_routes(
                         caller_slice_keyed=(
                             role_session is not None and role_session.caller_slice_keyed
                         ),
+                        before_start=functools.partial(bind_role, resp.id) if bind_role else None,
+                        stopped_session_id=role_session.stopped_session_id
+                        if role_session
+                        else None,
                     )
             finally:
                 # Push the new session to this user's other open tabs (see the
@@ -2863,14 +2894,22 @@ def register_core_routes(
 
         inherited_runner_id: str | None = None
         parent_conv = None
+        factory = getattr(request.app.state, "factory", None)
         if parsed_metadata.parent_session_id is not None:
-            parent_conv, inherited_runner_id = await _authorize_bundled_parent_and_inherit_runner(
-                parsed_metadata.parent_session_id,
-                user_id=user_id,
-                permission_store=permission_store,
-                conversation_store=conversation_store,
-                runner_router=runner_router,
-            )
+            from omnigent.factory.runtime import capture_parent_project
+
+            with capture_parent_project(request):
+                (
+                    parent_conv,
+                    inherited_runner_id,
+                ) = await _authorize_bundled_parent_and_inherit_runner(
+                    parsed_metadata.parent_session_id,
+                    user_id=user_id,
+                    permission_store=permission_store,
+                    conversation_store=conversation_store,
+                    runner_router=runner_router,
+                    reuse_authorized_parent=factory is not None and factory.may_be_enabled(),
+                )
 
         sandbox_profile = await prepare_profile(
             request,
@@ -2987,12 +3026,28 @@ def register_core_routes(
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 
+        # Join the agent row to the inference read. Spec I/O waits for the live Factory gate.
+        inference_parent = None
+        parent_agent = None
+        if (
+            parent_conv is not None
+            and _factory_parent_harness_match(parent_conv, _spec_harness(spec)) == "needs-spec"
+            and parsed_metadata.terminal_launch_args is None
+            and _spec_leaves_permission_mode_open(spec)
+            and factory is not None
+            and factory.may_be_enabled()
+        ):
+            inference_parent, parent_agent = await asyncio.to_thread(
+                conversation_store.get_parent_launch_context, parent_conv
+            )
+
         inference_snapshot, inference_model = await prepare_create_inference(
             request,
             parsed_metadata,
             spec,
             user_id,
             conversation_store,
+            parent=inference_parent,
             model_override=parsed_metadata.model_override,
         )
         from omnigent.models.model_catalog import spec_harness
@@ -3095,6 +3150,10 @@ def register_core_routes(
                         created_by=user_id,
                         agent_store=agent_store,
                         parent=parent_conv,
+                        parent_agent=parent_agent,
+                        agent_cache=agent_cache,
+                        request=request,
+                        project=project_resolution.project,
                     )
                 )
                 try:
@@ -3265,15 +3324,17 @@ def register_core_routes(
                 if agent_scope_enabled(request)
                 else None
             )
-            project_ids = (
-                {project_id for _, project_id in source.sessions} if source is not None else None
-            )
             # First-class first so its id wins when a name exists in both.
             by_name: dict[str, SessionProjectSummary] = {}
             if project_store is not None:
-                for proj in project_store.list(user_id=user_id):
-                    if project_ids is not None and proj.id not in project_ids:
-                        continue
+                if source is None:
+                    projects = project_store.list(user_id=user_id)
+                else:
+                    projects = project_store.get_many(
+                        [project_id for _, project_id in source.sessions if project_id],
+                        user_id=user_id,
+                    )
+                for proj in projects:
                     icon = proj.config.get("icon")
                     by_name[proj.name] = SessionProjectSummary(
                         id=proj.id,
@@ -3664,6 +3725,9 @@ def register_core_routes(
         # with 401 instead (user_id stays None only when auth is
         # disabled entirely — no auth_provider).
         user_id = _require_user(request, auth_provider)
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         normalized_query = search_query if search_query else None
         # Map the visibility filter to store-level ACL params.
         # "mine": only sessions the caller owns — no accessible_by needed

@@ -332,6 +332,93 @@ def test_list_include_unscoped_false_excludes_global_files(
     assert "global.txt" not in filenames
 
 
+def _capture_selects(file_store: SqlAlchemyFileStore) -> tuple[list[tuple[str, Any]], Any]:
+    """Start recording the store's SELECT statements with their parameters."""
+    selects: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append((statement, parameters))
+
+    event.listen(file_store._engine, "before_cursor_execute", capture)
+    return selects, capture
+
+
+def _sqlite_plan(file_store: SqlAlchemyFileStore, statement: str, parameters: Any) -> str:
+    with file_store._engine.connect() as connection:
+        return str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_include_unscoped_pages_follow_one_merged_order(
+    file_store: SqlAlchemyFileStore, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Session and global files page in one (created_at, id) order, each leg index-ordered."""
+    other_session = "1dacb16c401901ed250049177f59e84e"
+    # Shared timestamps across the legs force the id tie-break in the merge.
+    timestamps = iter([100, 100, 100, 200, 200, 300, 300, 300, 400, 500, 500, 600])
+    monkeypatch.setattr(
+        "omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: next(timestamps)
+    )
+    owners = [_SID, None, other_session, None, _SID, None, _SID, _SID, None, other_session]
+    owners += [None, _SID]
+    created = [
+        file_store.create(f"f{i}.txt", 1, session_id=owner) for i, owner in enumerate(owners)
+    ]
+    expected = [
+        f.id
+        for f in sorted(
+            (f for f in created if f.session_id in (_SID, None)),
+            key=lambda f: (f.created_at, f.id),
+            reverse=order == "desc",
+        )
+    ]
+    assert len(expected) == 10
+
+    walked: list[str] = []
+    after: str | None = None
+    while True:
+        page = file_store.list(_SID, limit=3, after=after, order=order, include_unscoped=True)
+        walked.extend(f.id for f in page.data)
+        assert page.has_more is (len(walked) < len(expected))
+        if not page.has_more:
+            break
+        after = page.last_id
+    assert walked == expected
+
+    before_page = file_store.list(
+        _SID, limit=3, before=expected[5], order=order, include_unscoped=True
+    )
+    assert [f.id for f in before_page.data] == expected[:3]
+    assert before_page.has_more is True
+    before_all = file_store.list(
+        _SID, limit=10, before=expected[5], order=order, include_unscoped=True
+    )
+    assert [f.id for f in before_all.data] == expected[:5]
+    assert before_all.has_more is False
+
+    selects, capture = _capture_selects(file_store)
+    try:
+        page = file_store.list(
+            _SID, limit=3, after=expected[2], order=order, include_unscoped=True
+        )
+    finally:
+        event.remove(file_store._engine, "before_cursor_execute", capture)
+    assert [f.id for f in page.data] == expected[3:6]
+    listing_selects = [(sql, params) for sql, params in selects if "ORDER BY" in sql]
+    assert len(listing_selects) == 2
+    for statement, parameters in listing_selects:
+        # Each leg returns at most limit + 1 rows.
+        with file_store._engine.connect() as connection:
+            assert len(connection.exec_driver_sql(statement, parameters).all()) <= 4
+        if file_store._engine.dialect.name == "sqlite":
+            plan = _sqlite_plan(file_store, statement, parameters)
+            # The cursor bounds the index range itself, so a deep page still seeks.
+            assert "ix_files_session_id_created_at" in plan
+            assert "session_id=? AND (created_at,id)" in plan
+            assert "TEMP B-TREE" not in plan
+
+
 # ── list edge cases ───────────────────────────────────────────────
 
 

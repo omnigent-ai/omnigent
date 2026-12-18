@@ -41,8 +41,9 @@ from omnigent.factory.agent_rules import (
     agent_owner,
     find_agent,
     require_agent_keeps_approval,
-    resolved_agent_id,
+    resolved_agent,
 )
+from omnigent.factory.background import OwnedProjects, ProjectFilter, ProjectOwnership
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     ROUTER_SETTING,
@@ -175,6 +176,23 @@ class IdentitySessionLive(OmnigentError):
             code=ErrorCode.CONFLICT,
         )
         self.session_id = session_id
+
+
+_PARENT_PROJECT_OWNERS: contextvars.ContextVar[dict[str, str | None] | None] = (
+    contextvars.ContextVar("factory_parent_project_owners", default=None)
+)
+
+
+@contextmanager
+def capture_parent_project(request: Request) -> Iterator[None]:
+    """Reuse the active project checked for a collaborator during parent authorization."""
+    owners: dict[str, str | None] = {}
+    token = _PARENT_PROJECT_OWNERS.set(owners)
+    try:
+        yield
+    finally:
+        _PARENT_PROJECT_OWNERS.reset(token)
+    request.state.parent_project_owners = owners
 
 
 _TICKET_WRITE_CHANGES: contextvars.ContextVar[list[TicketActivityChange] | None] = (
@@ -375,7 +393,7 @@ class FactoryRuntime:
             Callable[[str | None, str | None, str, str], Awaitable[ManagerPlacement | None]] | None
         ) = None
         self.slack_manager_create_session: (
-            Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
+            Callable[[ScheduledTask, Project], PreparedManagerSession] | None
         ) = None
         # Terminates the sandbox under a watcher's own automation host; refuses any other host.
         self.slack_manager_teardown: Callable[[ScheduledTask], None] | None = None
@@ -395,12 +413,14 @@ class FactoryRuntime:
         )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.identity_spec_failures: dict[tuple[int, str], tuple[int, str]] = {}
         self.artifact_store = artifact_store
         self.file_store = file_store
         self.comment_store = comment_store
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
+        self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
@@ -704,25 +724,18 @@ class FactoryRuntime:
                 self._gate_cache.move_to_end(key)
         if entry is None or self._monotonic() - entry[2] >= BETA_GATE_TTL_SECONDS:
             project = self.project(scope_id, refresh_gate=False)
-            active = project is not None and self.project_active(project)
-            # Records this check, so the Lead witness is queried once per read.
-            self._note_gate(scope_id, project, turned_on=active)
+            active = self.refresh_project_gate(scope_id, project)
         else:
             owner_id, turned_on, _ = entry
             active = turned_on and self._enabled_for(owner_id)
         return active and self.beta_ready()
 
-    def _remember(self, project_id: str, project: Project | None) -> None:
-        """Note for the beta gate what a read found; ``None`` closes it until the next read."""
-        if parse_id(project_id) is not None:
-            turned_on = project is not None and self.project_active(project)
-            self._note_gate(project_id, project, turned_on=turned_on)
-
-    def _note_gate(self, project_id: str, project: Project | None, *, turned_on: bool) -> None:
-        """Cache a gate check of *project*, as read for *project_id*."""
+    def refresh_project_gate(self, project_id: str, project: Project | None) -> bool:
+        """Check activity once for the caller and the beta gate using the same project read."""
         parsed = parse_id(project_id)
         if parsed is None:
-            return
+            return False
+        turned_on = project is not None and self.project_active(project)
         owner_id = project.user_id if project is not None else None
         key = (current_workspace_id(), parsed)
         with self._lock:
@@ -730,6 +743,7 @@ class FactoryRuntime:
             self._gate_cache.move_to_end(key)
             if len(self._gate_cache) > BETA_GATE_CACHE_MAX:
                 self._gate_cache.popitem(last=False)
+        return turned_on
 
     # ── Tools ───────────────────────────────────────────────────────────────
 
@@ -1506,14 +1520,13 @@ class FactoryRuntime:
         )
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
-        agent_id = None
+        agent = None
         if "agent_id" not in explicit:
-            agent_id = resolved_agent_id(self, project, identity.agent_id)
-            if agent_id is not None:
-                fields["agent_id"] = agent_id
-        if agent_id is None and "agent_id" not in explicit:
-            agent_id = project.config.get("agent_id")
-        agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None
+            agent = resolved_agent(self, project, identity.agent_id)
+            if agent is not None:
+                fields["agent_id"] = agent.id
+            elif isinstance(project_agent := project.config.get("agent_id"), str):
+                agent = find_agent(self, project_agent)
         return IdentityStart(identity.id, fields, identity.active_session_id), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
@@ -1558,11 +1571,14 @@ class FactoryRuntime:
         ``MAX_LEVELS_BATCH`` per provider call. Levels other than READ, EDIT and
         MANAGE are dropped.
         """
-        asked = list(self._session_projects(user_id, sessions))
-        if not asked or user_id is None:
+        projects = self._session_projects(user_id, sessions)
+        if not projects or user_id is None:
             return {}
+        owners = _PARENT_PROJECT_OWNERS.get()
+        if owners is not None:
+            owners.update((project.id, project.user_id) for project in projects.values())
         levels: dict[str, int] = {}
-        for chunk in batched(asked, MAX_LEVELS_BATCH):
+        for chunk in batched(projects, MAX_LEVELS_BATCH):
             answer = self._access_provider.session_levels(user_id, chunk)
             levels.update(
                 (session_id, answer[session_id])
@@ -1617,24 +1633,33 @@ class FactoryRuntime:
         self._access_provider.revoke(project, user_id, actor=actor)
 
     def project_level(
-        self, project: Project, user_id: str | None, *, session: Session | None = None
+        self,
+        project: Project,
+        user_id: str | None,
+        *,
+        session: Session | None = None,
+        known_active: bool = False,
     ) -> int | None:
         """*user_id*'s level on *project*: MANAGE for its owner, else what its shares give.
 
         The provider is asked only for a user sharing applies to (see
         :meth:`shared_projects`); everyone else gets ``None``. With *session*,
         providers supporting transactional reads reuse the locked write connection.
+        Set *known_active* only after checking this project's activity in the same read.
         """
         if project.user_id == user_id:
             return LEVEL_MANAGE
         if not self._sharing_on_for(user_id):
             return None
-        reader = getattr(self._access_provider, "level_in_transaction", None)
-        level = (
-            reader(project, user_id, session=session)
-            if session is not None and reader is not None
-            else self._access_provider.level(project, user_id)
-        )
+        provider = self._access_provider
+        transactional = getattr(provider, "level_in_transaction", None)
+        if session is not None and transactional is not None:
+            level = transactional(project, user_id, session=session)
+        elif session is None and known_active:
+            reader = getattr(provider, "level_for_active_project", provider.level)
+            level = reader(project, user_id)
+        else:
+            level = provider.level(project, user_id)
         return level if level in GRANTABLE_LEVELS else None
 
     def project_cleanup_level(self, project: Project, user_id: str | None) -> int | None:
@@ -1828,7 +1853,7 @@ class FactoryRuntime:
         reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
         project = reader.get(project_id)
         if refresh_gate:
-            self._remember(project_id, project)
+            self.refresh_project_gate(project_id, project)
         return project
 
     @property
@@ -1996,7 +2021,7 @@ class FactoryRuntime:
                         self.project_cleanup_users(project) if user_ids is None else user_ids,
                     )
         finally:
-            self._remember(project.id, None)
+            self.refresh_project_gate(project.id, None)
             self._notify_project_deleted(
                 project, tables_ready=tables_ready and self._sql_grants_ready()
             )
@@ -2118,6 +2143,7 @@ class FactoryRuntime:
         self,
         *,
         enabled: Callable[[], bool],
+        owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
@@ -2125,35 +2151,46 @@ class FactoryRuntime:
         Each tick checks the gate before doing work; no user or workspace scope is needed.
         """
         return asyncio.create_task(
-            self.run_beta_retention(enabled=enabled, interval_seconds=interval_seconds)
+            self.run_beta_retention(
+                enabled=enabled, owned_projects=owned_projects, interval_seconds=interval_seconds
+            )
         )
 
     async def run_beta_retention(
         self,
         *,
         enabled: Callable[[], bool],
+        owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
         The loop always runs, but each tick does nothing while *enabled*, the server's
         background gate, is closed. The default interval is ten minutes.
-        Every process may run it: the workers' leases let one run at a time. When
-        cancelled mid-run, it lets that bounded run finish and release its lease.
+        Purge and claims always use global leases. Each pod with an ownership hook
+        walks its own project cursor. Cancellation waits for the bounded run to
+        finish and release its lease.
         """
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         while True:
             await asyncio.sleep(interval_seconds)
             if not enabled():
                 continue
-            run = asyncio.ensure_future(asyncio.to_thread(self._retention_run, holder))
+            filter_projects = (
+                self.project_ownership.for_sweep(owned_projects)
+                if owned_projects is not None
+                else None
+            )
+            run = asyncio.ensure_future(
+                asyncio.to_thread(self._retention_run, holder, filter_projects=filter_projects)
+            )
             try:
                 await asyncio.shield(run)
             except asyncio.CancelledError:
                 await asyncio.wait([run])
                 raise
 
-    def _retention_run(self, holder: str) -> None:
+    def _retention_run(self, holder: str, *, filter_projects: ProjectFilter | None = None) -> None:
         from omnigent.factory.beta.workers import run_purge, run_sweep
 
         try:
@@ -2163,6 +2200,7 @@ class FactoryRuntime:
             run_sweep(
                 self.beta,
                 holder=holder,
+                filter_projects=filter_projects,
                 before_delete=lambda project: stop_deleted_project_managers(self, project),
             )
         except Exception:
