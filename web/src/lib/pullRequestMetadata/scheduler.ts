@@ -798,6 +798,9 @@ export class PullRequestMetadataScheduler {
     this.inFlight.add(key);
     let answer: unknown = null;
     let failed = false;
+    // When the call went, on this tab's clock: a host the session moved away from since
+    // answers it late, and that answer is refused.
+    const sentAt = this.now();
     try {
       answer = await this.options.transport.listStats(sessionId, call);
     } catch {
@@ -805,7 +808,7 @@ export class PullRequestMetadataScheduler {
     }
     this.inFlight.delete(key);
     if (!this.closed && !failed)
-      this.recordAnswer(mode, sessionId, githubHost, answer, batch, sent);
+      this.recordAnswer(mode, sessionId, githubHost, answer, batch, sent, sentAt);
     for (const state of batch) {
       state.inFlight = false;
       if (failed) state.askedAt = this.now();
@@ -829,6 +832,7 @@ export class PullRequestMetadataScheduler {
     answer: unknown,
     batch: TargetState[],
     sent: Map<string, SentValidators>,
+    sentAt: number,
   ): void {
     const stamp = answerStamp(answer);
     const rows = answerRows(answer, mode);
@@ -846,7 +850,15 @@ export class PullRequestMetadataScheduler {
       const refresh = state.refresh;
       let outcome: RowOutcome;
       if (mode === "cold_fill") {
-        outcome = recordColdFillRow(this.client, sessionId, githubHost, stamp, row, refresh);
+        outcome = recordColdFillRow(
+          this.client,
+          sessionId,
+          githubHost,
+          stamp,
+          row,
+          refresh,
+          sentAt,
+        );
       } else {
         const recorded = recordRevalidateRow(
           this.client,
@@ -856,6 +868,7 @@ export class PullRequestMetadataScheduler {
           row,
           sent.get(state.target.url) ?? {},
           refresh,
+          sentAt,
         );
         outcome = recorded.outcome;
         const entry = this.client.lookup(sessionId, githubHost, state.target.url);

@@ -179,6 +179,8 @@ export function recordColdFillRow(
   stamp: AnswerStamp,
   row: Json,
   refresh: boolean,
+  /** When this tab sent the call, on the browser's clock. */
+  sentAt?: number,
 ): RowOutcome {
   const early = statusOutcome(row);
   if (early) return early;
@@ -187,7 +189,7 @@ export function recordColdFillRow(
   const readAt = readAtOf(row.read_at) ?? stamp.readAt;
   if (!reader || !url) return "unresolved";
   if (row.status === "missing") {
-    client.recordMissing(reader, url, readAt);
+    client.recordMissing(reader, url, readAt, sentAt);
     return "missing";
   }
   const fields = record(row.fields);
@@ -203,6 +205,7 @@ export function recordColdFillRow(
     fields: keepCi ? covered : covered.filter((field) => field !== "ci"),
     readAt,
     refresh,
+    sentAt,
   });
   return "recorded";
 }
@@ -231,6 +234,8 @@ export function recordRevalidateRow(
   row: Json,
   sent: SentValidators,
   refresh: boolean,
+  /** When this tab sent the call, on the browser's clock. */
+  sentAt?: number,
 ): { outcome: RowOutcome; ciDisagrees: boolean } {
   const early = statusOutcome(row);
   if (early) return { outcome: early, ciDisagrees: false };
@@ -239,14 +244,14 @@ export function recordRevalidateRow(
   if (!reader || !url) return { outcome: "unresolved", ciDisagrees: false };
   const pull = record(row.pull);
   if (row.status === "missing") {
-    client.recordMissing(reader, url, readAtOf(pull?.read_at) ?? stamp.readAt);
+    client.recordMissing(reader, url, readAtOf(pull?.read_at) ?? stamp.readAt, sentAt);
     return { outcome: "missing", ciDisagrees: false };
   }
   const answers: ReadAnswer[] = [];
   const confirm = (group: Json | null, validators: GroupValidators | undefined) => {
     const readAt = readAtOf(group?.read_at);
     if (group?.unchanged === true && validators && readAt !== undefined)
-      client.recordNotModified(reader, url, validators, readAt);
+      client.recordNotModified(reader, url, validators, readAt, sentAt);
   };
   confirm(pull, sent.pull);
   const pullReadAt = readAtOf(pull?.read_at);
@@ -299,6 +304,6 @@ export function recordRevalidateRow(
     });
     ciDisagrees = ci.agrees === false;
   }
-  for (const answer of answers) client.recordRead(reader, url, answer);
+  for (const answer of answers) client.recordRead(reader, url, { ...answer, sentAt });
   return { outcome: "recorded", ciDisagrees };
 }
