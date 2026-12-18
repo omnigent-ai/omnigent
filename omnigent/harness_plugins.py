@@ -34,6 +34,7 @@ from omnigent._wrapper_labels import (
     WRAPPER_LABEL_KEY,
 )
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.claude_slash_commands import CLAUDE_SDK_PASSTHROUGH_COMMANDS
 from omnigent.harness_capabilities import (
     AuthModel,
     EffortFamily,
@@ -614,6 +615,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         streaming=True,
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
+        # claude-native's terminal takes every Claude Code command as typed.
+        vendor_slash_commands=CLAUDE_SDK_PASSTHROUGH_COMMANDS,
     ),
     "codex": _C(
         _IM.CLI_SUBPROCESS,

@@ -328,6 +328,9 @@ vi.mock("@/lib/agentLabels", async (importOriginal) => ({
     grok: "Grok Build",
   }),
   useFileMentionHarnesses: () => new Set<string>(),
+  useHarnessVendorSlashCommands: () => ({
+    "claude-sdk": { "/init": "Initialize a new CLAUDE.md file with codebase documentation" },
+  }),
 }));
 vi.mock("@/lib/goalApi", async (importOriginal) => ({
   ...(await importOriginal<typeof GoalApiModule>()),
@@ -1911,6 +1914,37 @@ describe("Composer goal slash command", () => {
     expect(onSendSlashCommand).toHaveBeenCalledWith("goal", args);
     expect(onSend).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog", { name: "Goal" })).toBeNull();
+  });
+});
+
+describe("Composer vendor slash commands", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("lists a claude-sdk passthrough command and sends it as typed text", () => {
+    const onSend = vi.fn();
+    const onSendSlashCommand = vi.fn();
+    setComposerState({ conversationId: "conv_sdk", sessionHarness: "claude-sdk", skills: [] });
+    renderWithTooltips(<Composer {...composerProps({ onSend, onSendSlashCommand })} />);
+    fireEvent.change(textarea(), { target: { value: "/in" } });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /^\/init\s*Initialize a new CLAUDE\.md file with codebase documentation$/,
+      }),
+    );
+    expect(textarea().value).toBe("/init ");
+    fireEvent.change(textarea(), { target: { value: "/init focus on the web app" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend.mock.calls[0]?.[0]).toBe("/init focus on the web app");
+    expect(onSendSlashCommand).not.toHaveBeenCalled();
+  });
+
+  it("offers no passthrough command for a harness that declares none", () => {
+    setComposerState({ conversationId: "conv_codex", sessionHarness: "codex", skills: [] });
+    renderWithTooltips(<Composer {...composerProps({ onSend: vi.fn() })} />);
+    fireEvent.change(textarea(), { target: { value: "/in" } });
+    expect(screen.queryByRole("button", { name: /^\/init/ })).toBeNull();
   });
 });
 

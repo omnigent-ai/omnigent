@@ -110,6 +110,21 @@ def test_workspace_file_mentions_cover_native_agents_and_claude_sdk() -> None:
     assert declared == {agent.harness for agent in native_agents()} | {"claude-sdk"}
 
 
+def test_only_claude_sdk_offers_vendor_slash_commands() -> None:
+    # claude-native's terminal takes every Claude Code command as typed.
+    declared = {
+        harness: [command.name for command in capability.vendor_slash_commands]
+        for harness, capability in harness_capabilities().items()
+        if capability.vendor_slash_commands
+    }
+    assert declared == {"claude-sdk": ["init", "review", "security-review", "usage", "insights"]}
+    catalog = harness_capabilities()["claude-sdk"].as_dict()["vendor_slash_commands"]
+    assert catalog[0] == {
+        "name": "init",
+        "description": "Initialize a new CLAUDE.md file with codebase documentation",
+    }
+
+
 def test_p0_bench_harnesses_declare_interrupt_and_streaming() -> None:
     # The harness bench live-probes these four and declares them SUPPORTED for
     # interrupt + streaming; the capability declaration must match so the bench
@@ -173,6 +188,7 @@ def test_optional_bench_capabilities_default_to_unknown() -> None:
         "shell_tool_prompt": None,
         "instruction_delivery": "unknown",
         "workspace_file_mentions": None,
+        "vendor_slash_commands": [],
     }
 
 
@@ -210,7 +226,12 @@ def test_catalog_rows_include_capabilities() -> None:
         if row["id"] in caps:
             assert "capabilities" in row, row["id"]
             # JSON-serializable: values are primitives, not enums.
-            for value in row["capabilities"].values():
+            for key, value in row["capabilities"].items():
+                if key == "vendor_slash_commands":
+                    assert all(
+                        type(field) is str for command in value for field in command.values()
+                    )
+                    continue
                 assert value is None or isinstance(value, (str, bool))
 
 

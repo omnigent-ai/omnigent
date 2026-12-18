@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import sys
@@ -721,6 +722,53 @@ def _has_replayable_history(messages: list[Message]) -> bool:
     return sum(msg.get("role") == "user" for msg in messages) > 1
 
 
+_SLASH_COMMAND_RE = re.compile(r"^/([A-Za-z0-9][\w:-]*)(?:\s|$)")
+
+
+def _slash_command_name(prompt: str | list[_JsonObject]) -> str | None:
+    """The command a text-only prompt opens with, e.g. ``"init"`` for ``"/init docs"``."""
+    if isinstance(prompt, list):
+        if len(prompt) != 1 or prompt[0].get("type") != "text":
+            return None
+        text = prompt[0].get("text")
+        if not isinstance(text, str):
+            return None
+        prompt = text
+    match = _SLASH_COMMAND_RE.match(prompt.strip())
+    return match.group(1) if match else None
+
+
+async def _cli_runs_command(client: _ClaudeClient, prompt: str | list[_JsonObject]) -> bool:
+    """
+    Whether the CLI runs *prompt* as one of the commands it reports for SDK use.
+
+    ``/compact`` is excluded: it would compact a client that has none of the history.
+
+    :param client: A connected SDK client.
+    :param prompt: The latest user content, e.g. ``"/security-review"``.
+    :returns: ``True`` when the CLI lists the command or one of its aliases.
+    """
+    name = _slash_command_name(prompt)
+    get_server_info = getattr(client, "get_server_info", None)
+    if name is None or name == "compact" or get_server_info is None:
+        return False
+    try:
+        info = await get_server_info()
+    except Exception:
+        logger.debug("Claude SDK server info unavailable", exc_info=True)
+        return False
+    commands = info.get("commands") if isinstance(info, dict) else None
+    if not isinstance(commands, list):
+        return False
+    for command in commands:
+        if not isinstance(command, dict):
+            continue
+        aliases = command.get("aliases")
+        if name == command.get("name") or (isinstance(aliases, list) and name in aliases):
+            return True
+    return False
+
+
 def _resolve_replay_context_window(
     declared_window: int | None, model: str | None, model_override: str | None
 ) -> int:
@@ -1370,6 +1418,8 @@ class _ClaudeClientState:
     interrupted: bool = False
     # Whether the next query must carry the runner's interruption marker.
     interruption_marker_pending: bool = False
+    # Launched for a bare CLI command without the history, so the next turn relaunches.
+    history_replay_pending: bool = False
     # Last measured window fill, reported again for a turn whose provider gives
     # only a multi-call total, which is not a context measurement.
     last_context_tokens: int | None = None
@@ -4670,11 +4720,15 @@ class ClaudeSDKExecutor(Executor):
             # The busy CLI would hold the command, and a new one has nothing to compact.
             yield ExecutorError(message=_MCP_BUSY_COMPACT_MESSAGE)
             return
-        if state is not None and prompt != "/compact":
+        if state is not None and (prompt != "/compact" or state.history_replay_pending):
             # Effort is a launch option, and a CLI busy with a timed-out MCP reconnect
             # holds the prompt. Rebuild with history for conversational turns, but let
-            # /compact operate on the existing client's context.
-            rebuild = state.effort != reasoning_effort or state.mcp_control_timed_out
+            # /compact operate on the existing client's context unless it lacks history.
+            rebuild = (
+                state.effort != reasoning_effort
+                or state.mcp_control_timed_out
+                or state.history_replay_pending
+            )
             if not rebuild:
                 try:
                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
@@ -5052,6 +5106,15 @@ class ClaudeSDKExecutor(Executor):
             raise
         client = client_state.client
         runtime_connection = client_state.runtime_connection
+        if not resume_session:
+            # The CLI runs a command only when it opens the prompt, so the history
+            # replay waits for the next turn, which relaunches the client.
+            latest = self._extract_latest_user_content(messages)
+            client_state.history_replay_pending = _has_replayable_history(
+                messages
+            ) and await _cli_runs_command(client, latest)
+            if client_state.history_replay_pending:
+                prompt = latest
         if mcp_relay is not None or cli_launcher is not None:
             client_state.mcp_relay, client_state.cli_launcher = mcp_relay, cli_launcher
 
