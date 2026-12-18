@@ -25,8 +25,6 @@ from omnigent.inner.credential_proxy import (
     prepare_credential_proxy_runtime,
 )
 from omnigent.inner.datamodel import (
-    CredentialProxyEntry,
-    CredentialProxySpec,
     CredentialSourceSpec,
     MtlsCredentialEntry,
 )
@@ -49,7 +47,6 @@ from omnigent.inner.tcp_egress_policy import parse_allowed_cidrs
 from omnigent.runner._entry import _apply_host_credential_sources
 from omnigent.server.bundles import validate_agent_bundle
 from omnigent.spec.parser import _parse_credential_proxy, _parse_os_env_sandbox
-from tests._helpers.egress_ca import prepare_isolated_egress_ca
 from tests._helpers.egress_h2 import (
     h2_client_exchange,
     h2_client_multi_stream_exchange,
@@ -593,7 +590,27 @@ def test_mtls_context_provider_reloads_on_rotation_and_fails_closed_on_corruptio
     ctx2 = provider.get_ssl_context()
     assert ctx2 is not ctx1
 
-    # Corrupting the rotated file must fail closed rather than falling back to stale ctx2.
+    # CA-only rotation reloads trust anchors; corrupting or removing ca_file fails closed.
+    _, _, ca2_path = generate_mtls_ca(tmp_path / "ca2", "rotated-ca")
+    tmp_ca = tmp_path / "ca.pem.new"
+    tmp_ca.write_bytes(ca2_path.read_bytes())
+    tmp_ca.replace(ca_path)
+    ctx3 = provider.get_ssl_context()
+    assert ctx3 is not ctx2
+
+    ca_path.write_text("corrupt-ca", encoding="utf-8")
+    with pytest.raises(CredentialSourceUnavailable):
+        provider.get_ssl_context()
+
+    ca_path.unlink()
+    with pytest.raises(CredentialSourceUnavailable):
+        provider.get_ssl_context()
+
+    # Restore valid ca_file, then verify corrupting cert_file also fails closed.
+    ca_path.write_bytes(ca2_path.read_bytes())
+    ctx4 = provider.get_ssl_context()
+    assert ctx4 is not ctx3
+
     active_cert.write_text("corrupt", encoding="utf-8")
     with pytest.raises(CredentialSourceUnavailable):
         provider.get_ssl_context()
@@ -1620,10 +1637,14 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
     )
     reset_seen = asyncio.Event()
     goaway_seen = asyncio.Event()
+    goaway_upstream_conns = 0
     buffered_upstream_closed = threading.Event()
     buffered_payload = b"D" * (16 * 1024)
 
     async def _goaway_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal goaway_upstream_conns
+        goaway_upstream_conns += 1
+        conn_num = goaway_upstream_conns
         srv = h2.connection.H2Connection(
             config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
         )
@@ -1659,13 +1680,34 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
                                 [(":status", "200"), ("content-type", "application/grpc")],
                                 end_stream=False,
                             )
-                            srv.send_data(event.stream_id, b"drained-ok", end_stream=False)
+                            srv.send_data(
+                                event.stream_id,
+                                f"drained-ok:{conn_num}".encode(),
+                                end_stream=False,
+                            )
                             srv.send_headers(
                                 event.stream_id,
                                 [("grpc-status", "0"), ("grpc-message", "ok")],
                                 end_stream=True,
                             )
                             goaway_seen.set()
+                            done_conn = True
+                        elif path == "/pkg.Svc/AfterGoAway":
+                            srv.send_headers(
+                                event.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            srv.send_data(
+                                event.stream_id,
+                                f"replaced-ok:{conn_num}".encode(),
+                                end_stream=False,
+                            )
+                            srv.send_headers(
+                                event.stream_id,
+                                [("grpc-status", "0"), ("grpc-message", "replaced")],
+                                end_stream=True,
+                            )
                             done_conn = True
                         elif path == "/pkg.Svc/GoAwayClosedWhileBuffered":
                             # Complete response + trailers, then send GOAWAY(NO_ERROR) and
@@ -1744,25 +1786,48 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         assert reset_seen.is_set()
         assert reset_codes == [int(h2.errors.ErrorCodes.CANCEL)]
 
-        # Graceful GOAWAY(NO_ERROR) must let the accepted stream complete its response.
-        hdrs_ga, body_ga, trailers_ga = await asyncio.to_thread(
-            h2_client_exchange,
-            proxy_goaway_port,
-            f"{host}:{goaway_port}",
-            host,
-            proxy_bundle,
-            [
-                (":method", "POST"),
-                (":scheme", "https"),
-                (":authority", f"{host}:{goaway_port}"),
-                (":path", "/pkg.Svc/GoAwayGraceful"),
-                ("content-type", "application/grpc"),
-            ],
+        # Graceful GOAWAY(NO_ERROR) drains the accepted stream, and a subsequent RPC on
+        # the same downstream H2 connection dials a fresh replacement upstream connection.
+        conns_before_ga = goaway_upstream_conns
+        seq_results = await asyncio.to_thread(
+            lambda: h2_client_multi_stream_exchange(
+                proxy_goaway_port,
+                f"{host}:{goaway_port}",
+                host,
+                proxy_bundle,
+                [
+                    (
+                        [
+                            (":method", "POST"),
+                            (":scheme", "https"),
+                            (":authority", f"{host}:{goaway_port}"),
+                            (":path", "/pkg.Svc/GoAwayGraceful"),
+                            ("content-type", "application/grpc"),
+                        ],
+                        b"",
+                    ),
+                    (
+                        [
+                            (":method", "POST"),
+                            (":scheme", "https"),
+                            (":authority", f"{host}:{goaway_port}"),
+                            (":path", "/pkg.Svc/AfterGoAway"),
+                            ("content-type", "application/grpc"),
+                        ],
+                        b"",
+                    ),
+                ],
+                sequential=True,
+            )
         )
         assert goaway_seen.is_set()
+        (hdrs_ga, body_ga, trailers_ga), (hdrs_rep, body_rep, trailers_rep) = seq_results
         assert hdrs_ga[":status"] == "200"
-        assert body_ga == b"drained-ok"
+        assert body_ga == f"drained-ok:{conns_before_ga + 1}".encode()
         assert trailers_ga["grpc-status"] == "0"
+        assert hdrs_rep[":status"] == "200"
+        assert body_rep == f"replaced-ok:{conns_before_ga + 2}".encode()
+        assert trailers_rep["grpc-status"] == "0"
 
         # Upstream finishes response + trailers, sends GOAWAY, and closes TCP while the
         # client withholds window credit; reopening the window must drain data + trailers.
@@ -1886,6 +1951,15 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
             body = f"CHUNKED:{received}:{cn}".encode()
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+                + str(len(body)).encode("ascii")
+                + b"\r\nConnection: close\r\n\r\n"
+                + body
+            )
+        elif req_path == "/api/v1/early-reject":
+            # Reply immediately with a final 401 before reading the large upload body.
+            body = b"EARLY_DENIED"
+            writer.write(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: "
                 + str(len(body)).encode("ascii")
                 + b"\r\nConnection: close\r\n\r\n"
                 + body
@@ -2090,6 +2164,45 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
         )
         assert hdrs_post[":status"] == "200"
         assert body_post == f"CHUNKED:{len(chunked_payload)}:h1-client-v2".encode()
+
+        # 7. Early final 401 response during an in-progress upload reaches the client
+        # without hanging, terminates upload work, and leaves the H2 tunnel usable.
+        early_upload_size = 512 * 1024
+        early_results = await asyncio.to_thread(
+            lambda: h2_client_multi_stream_exchange(
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                proxy_bundle,
+                [
+                    (
+                        [
+                            (":method", "PUT"),
+                            (":scheme", "https"),
+                            (":authority", f"{host}:{upstream_port}"),
+                            (":path", "/api/v1/early-reject"),
+                            ("content-length", str(early_upload_size)),
+                        ],
+                        b"E" * early_upload_size,
+                    ),
+                    (
+                        [
+                            (":method", "GET"),
+                            (":scheme", "https"),
+                            (":authority", f"{host}:{upstream_port}"),
+                            (":path", "/api/v1/items"),
+                        ],
+                        b"",
+                    ),
+                ],
+                sequential=True,
+            )
+        )
+        (hdrs_401, body_401, _), (hdrs_after_401, body_after_401, _) = early_results
+        assert hdrs_401[":status"] == "401"
+        assert body_401 == b"EARLY_DENIED"
+        assert hdrs_after_401[":status"] == "200"
+        assert body_after_401 == b"H1_OK:h1-client-v2"
     finally:
         await proxy.stop()
         upstream.close()
@@ -2097,7 +2210,7 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
 
 
 @pytest.mark.asyncio
-async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recovery(
+async def test_proxy_h2_fallback_cancellation_truncation_and_window_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify RST_STREAM cancellation during HTTP/1.1 fallback head wait, truncated
@@ -2302,110 +2415,154 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
 
 
 def test_terminal_bootstrap_egress_proxy_wires_mtls_http_creds_and_credential_free(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    from omnigent.inner.terminal import TerminalInstance
+    """Exercise TerminalInstance._bootstrap_egress_proxy with real CA discovery in an
+    isolated HOME subprocess (no monkeypatching of project CA functions).
+    """
+    import subprocess
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("egress proxy terminal bootstrap requires POSIX")
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     secrets_dir = tmp_path / "secrets"
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
     ca_cert, ca_key, ca_path = generate_mtls_ca(secrets_dir)
     cert_path, key_path = issue_mtls_leaf(
         secrets_dir, ca_cert, ca_key, common_name="term-client", client_auth=True
     )
 
-    prepare_isolated_egress_ca(tmp_path / "proxy-ca", monkeypatch)
-    monkeypatch.setenv("OA_TERM_TEST_TOKEN", "real-term-secret")
+    script = """
+import os
+from pathlib import Path
+from omnigent.inner.datamodel import (
+    CredentialProxyEntry,
+    CredentialProxySpec,
+    CredentialSourceSpec,
+    MtlsCredentialEntry,
+)
+from omnigent.inner.sandbox import SandboxPolicy
+from omnigent.inner.terminal import TerminalInstance
 
-    # 1. Credential-free terminal keeps require_auth=False.
-    plain_policy = SandboxPolicy(
-        backend_type="darwin_seatbelt",
-        active=True,
-        read_roots=[],
-        write_roots=[workspace],
-        write_files=[],
-        allow_network=False,
-    )
-    plain_term = TerminalInstance(
-        name="plain-term",
-        session_key="test",
-        socket_path=workspace / "plain.sock",
-        private_dir=workspace,
-        command="/bin/sh",
-        args=[],
-        egress_rules=["GET api.example.com/**"],
-        sandbox_policy=plain_policy,
-    )
-    plain_term.launch_cwd = str(workspace)
-    plain_env: dict[str, str] = {}
-    try:
-        plain_term._bootstrap_egress_proxy(plain_policy, plain_env)
-        assert plain_term._egress_handle is not None
-        assert plain_term._egress_handle.auth_token is None
-        assert "@" not in plain_env["HTTPS_PROXY"]
-    finally:
-        plain_term._stop_network_brokers()
+workspace = Path(os.environ["TEST_WORKSPACE"])
+cert_path = Path(os.environ["TEST_CERT_PATH"])
+key_path = Path(os.environ["TEST_KEY_PATH"])
+ca_path = Path(os.environ["TEST_CA_PATH"])
+expected_ca_root = (Path(os.environ["HOME"]) / ".cache" / "omnigent-egress").resolve()
 
-    # 2. Terminal with mTLS + HTTP credential_proxy requires auth, protects keys, and scrubs env.
-    cred_policy = SandboxPolicy(
-        backend_type="darwin_seatbelt",
-        active=True,
-        read_roots=[],
-        write_roots=[workspace],
-        write_files=[],
-        allow_network=False,
-        credential_proxy=CredentialProxySpec(
-            entries=[
-                CredentialProxyEntry(
-                    host="api.internal.example.com",
-                    scheme="bearer",
-                    source=CredentialSourceSpec(kind="env", env="OA_TERM_TEST_TOKEN"),
-                )
-            ],
-            mtls=[
-                MtlsCredentialEntry(
-                    host="cache.internal.example.com",
-                    port=444,
-                    cert_file=str(cert_path),
-                    key_file=str(key_path),
-                    ca_file=str(ca_path),
-                    allowed_cidrs=("10.0.0.0/8",),
-                )
-            ],
-        ),
-    )
+# 1. Credential-free terminal keeps require_auth=False and uses real CA discovery.
+plain_policy = SandboxPolicy(
+    backend_type="darwin_seatbelt",
+    active=True,
+    read_roots=[],
+    write_roots=[workspace],
+    write_files=[],
+    allow_network=False,
+)
+plain_term = TerminalInstance(
+    name="plain-term",
+    session_key="test",
+    socket_path=workspace / "plain.sock",
+    private_dir=workspace,
+    command="/bin/sh",
+    args=[],
+    egress_rules=["GET api.example.com/**"],
+    sandbox_policy=plain_policy,
+)
+plain_term.launch_cwd = str(workspace)
+plain_env = {}
+try:
+    plain_term._bootstrap_egress_proxy(plain_policy, plain_env)
+    assert plain_term._egress_handle is not None
+    assert plain_term._egress_handle.auth_token is None
+    assert "@" not in plain_env["HTTPS_PROXY"]
+    assert (expected_ca_root / "ca.pem").is_file()
+    assert plain_term._egress_handle.ca_bundle_path.is_file()
+finally:
+    plain_term._stop_network_brokers()
 
-    terminal = TerminalInstance(
-        name="mtls-term",
-        session_key="test",
-        socket_path=workspace / "tmux.sock",
-        private_dir=workspace,
-        command="/bin/sh",
-        args=[],
-        egress_rules=[
-            "GET api.internal.example.com/**",
-            {"grpc": "cache.internal.example.com:444", "methods": ["pkg.Svc/*"]},
+# 2. Terminal with mTLS + HTTP credential_proxy requires auth, protects keys, and scrubs env.
+cred_policy = SandboxPolicy(
+    backend_type="darwin_seatbelt",
+    active=True,
+    read_roots=[],
+    write_roots=[workspace],
+    write_files=[],
+    allow_network=False,
+    credential_proxy=CredentialProxySpec(
+        entries=[
+            CredentialProxyEntry(
+                host="api.internal.example.com",
+                scheme="bearer",
+                source=CredentialSourceSpec(kind="env", env="OA_TERM_TEST_TOKEN"),
+            )
         ],
-        sandbox_policy=cred_policy,
+        mtls=[
+            MtlsCredentialEntry(
+                host="cache.internal.example.com",
+                port=444,
+                cert_file=str(cert_path),
+                key_file=str(key_path),
+                ca_file=str(ca_path),
+                allowed_cidrs=("10.0.0.0/8",),
+            )
+        ],
+    ),
+)
+terminal = TerminalInstance(
+    name="mtls-term",
+    session_key="test",
+    socket_path=workspace / "tmux.sock",
+    private_dir=workspace,
+    command="/bin/sh",
+    args=[],
+    egress_rules=[
+        "GET api.internal.example.com/**",
+        {"grpc": "cache.internal.example.com:444", "methods": ["pkg.Svc/*"]},
+    ],
+    sandbox_policy=cred_policy,
+)
+terminal.launch_cwd = str(workspace)
+env = {"OA_TERM_TEST_TOKEN": "should-be-scrubbed"}
+try:
+    updated_policy = terminal._bootstrap_egress_proxy(cred_policy, env)
+    assert terminal._egress_handle is not None
+    assert terminal._egress_handle.auth_token is not None
+    assert f"omnigent:{terminal._egress_handle.auth_token}@" in env["HTTPS_PROXY"]
+    assert "OA_TERM_TEST_TOKEN" not in env
+    assert env["GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"] == str(
+        terminal._egress_handle.ca_bundle_path
     )
-    terminal.launch_cwd = str(workspace)
-    env: dict[str, str] = {"OA_TERM_TEST_TOKEN": "should-be-scrubbed"}
-    try:
-        updated_policy = terminal._bootstrap_egress_proxy(cred_policy, env)
-        assert terminal._egress_handle is not None
-        assert terminal._egress_handle.auth_token is not None
-        assert f"omnigent:{terminal._egress_handle.auth_token}@" in env["HTTPS_PROXY"]
-        assert "OA_TERM_TEST_TOKEN" not in env
-        assert env["GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"] == str(
-            terminal._egress_handle.ca_bundle_path
-        )
-        assert updated_policy.credential_source_paths is not None
-        assert cert_path.resolve() in updated_policy.credential_source_paths
-        assert key_path.resolve() in updated_policy.credential_source_paths
-        assert (
-            "cache.internal.example.com",
-            444,
-        ) in terminal._egress_handle._proxy._mtls_by_target
-        assert set(terminal._egress_handle._proxy._cred_by_host) == {"api.internal.example.com"}
-    finally:
-        terminal._stop_network_brokers()
+    assert updated_policy.credential_source_paths is not None
+    assert cert_path.resolve() in updated_policy.credential_source_paths
+    assert key_path.resolve() in updated_policy.credential_source_paths
+    assert (
+        "cache.internal.example.com",
+        444,
+    ) in terminal._egress_handle._proxy._mtls_by_target
+    assert set(terminal._egress_handle._proxy._cred_by_host) == {"api.internal.example.com"}
+finally:
+    terminal._stop_network_brokers()
+"""
+    sub_env = {
+        **os.environ,
+        "HOME": str(isolated_home),
+        "OA_TERM_TEST_TOKEN": "real-term-secret",
+        "TEST_WORKSPACE": str(workspace),
+        "TEST_CERT_PATH": str(cert_path),
+        "TEST_KEY_PATH": str(key_path),
+        "TEST_CA_PATH": str(ca_path),
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

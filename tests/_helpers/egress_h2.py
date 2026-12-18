@@ -12,6 +12,7 @@ import h2.config
 import h2.connection
 import h2.errors
 import h2.events
+import h2.exceptions
 import h2.settings
 
 
@@ -262,6 +263,8 @@ def h2_client_multi_stream_exchange(
     server_hostname: str,
     ca_bundle_path: Path,
     requests: Sequence[tuple[list[tuple[str, str]], bytes]],
+    *,
+    sequential: bool = False,
 ) -> list[tuple[dict[str, str], bytes, dict[str, str]]]:
     """Send multiple requests over one persistent HTTP/2 CONNECT MITM tunnel."""
     with _open_tls_connect_tunnel(
@@ -271,49 +274,89 @@ def h2_client_multi_stream_exchange(
             config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
         )
         conn.initiate_connection()
-        stream_order: list[int] = []
-        headers_by_sid: dict[int, dict[str, str]] = {}
-        bodies_by_sid: dict[int, bytearray] = {}
-        trailers_by_sid: dict[int, dict[str, str]] = {}
-        remaining: set[int] = set()
-        for req_headers, req_body in requests:
-            sid = conn.get_next_available_stream_id()
-            stream_order.append(sid)
-            remaining.add(sid)
-            headers_by_sid[sid] = {}
-            bodies_by_sid[sid] = bytearray()
-            trailers_by_sid[sid] = {}
-            conn.send_headers(sid, req_headers, end_stream=not req_body)
-            if req_body:
-                conn.send_data(sid, req_body, end_stream=True)
-        tls.sendall(conn.data_to_send())
+        results: list[tuple[dict[str, str], bytes, dict[str, str]]] = []
+        batches: Sequence[Sequence[tuple[list[tuple[str, str]], bytes]]] = (
+            [[req] for req in requests] if sequential else [requests]
+        )
 
-        while remaining:
-            data = tls.recv(65536)
-            if not data:
-                break
-            for event in conn.receive_data(data):
-                if isinstance(event, h2.events.ResponseReceived):
-                    headers_by_sid[event.stream_id] = dict(event.headers)
-                elif isinstance(event, h2.events.DataReceived):
-                    bodies_by_sid[event.stream_id].extend(event.data)
-                    if event.flow_controlled_length > 0:
-                        conn.acknowledge_received_data(
-                            event.flow_controlled_length, event.stream_id
-                        )
-                elif isinstance(event, h2.events.TrailersReceived):
-                    trailers_by_sid[event.stream_id] = dict(event.headers)
-                elif isinstance(event, (h2.events.StreamEnded, h2.events.StreamReset)):
-                    remaining.discard(event.stream_id)
-                elif isinstance(event, h2.events.ConnectionTerminated):
-                    remaining.clear()
+        def _pump_batch(pending_out: dict[int, bytearray], remaining: set[int]) -> None:
+            for sid, buf in list(pending_out.items()):
+                if sid not in remaining:
+                    pending_out.pop(sid, None)
+                    continue
+                while buf:
+                    try:
+                        win = conn.local_flow_control_window(sid)
+                    except h2.exceptions.H2Error:
+                        pending_out.pop(sid, None)
+                        break
+                    if win <= 0:
+                        break
+                    n = min(len(buf), win, conn.max_outbound_frame_size)
+                    piece = bytes(buf[:n])
+                    del buf[:n]
+                    try:
+                        conn.send_data(sid, piece, end_stream=not buf)
+                    except h2.exceptions.H2Error:
+                        pending_out.pop(sid, None)
+                        break
+                if not buf:
+                    pending_out.pop(sid, None)
+
+        for batch in batches:
+            stream_order: list[int] = []
+            headers_by_sid: dict[int, dict[str, str]] = {}
+            bodies_by_sid: dict[int, bytearray] = {}
+            trailers_by_sid: dict[int, dict[str, str]] = {}
+            pending_out: dict[int, bytearray] = {}
+            remaining: set[int] = set()
+
+            for req_headers, req_body in batch:
+                sid = conn.get_next_available_stream_id()
+                stream_order.append(sid)
+                remaining.add(sid)
+                headers_by_sid[sid] = {}
+                bodies_by_sid[sid] = bytearray()
+                trailers_by_sid[sid] = {}
+                conn.send_headers(sid, req_headers, end_stream=not req_body)
+                if req_body:
+                    pending_out[sid] = bytearray(req_body)
+            _pump_batch(pending_out, remaining)
             out = conn.data_to_send()
             if out:
                 tls.sendall(out)
-        return [
-            (headers_by_sid[sid], bytes(bodies_by_sid[sid]), trailers_by_sid[sid])
-            for sid in stream_order
-        ]
+
+            while remaining:
+                data = tls.recv(65536)
+                if not data:
+                    break
+                for event in conn.receive_data(data):
+                    if isinstance(event, h2.events.ResponseReceived):
+                        headers_by_sid[event.stream_id] = dict(event.headers)
+                    elif isinstance(event, h2.events.DataReceived):
+                        bodies_by_sid[event.stream_id].extend(event.data)
+                        if event.flow_controlled_length > 0:
+                            conn.acknowledge_received_data(
+                                event.flow_controlled_length, event.stream_id
+                            )
+                    elif isinstance(event, h2.events.TrailersReceived):
+                        trailers_by_sid[event.stream_id] = dict(event.headers)
+                    elif isinstance(event, h2.events.WindowUpdated):
+                        _pump_batch(pending_out, remaining)
+                    elif isinstance(event, (h2.events.StreamEnded, h2.events.StreamReset)):
+                        remaining.discard(event.stream_id)
+                        pending_out.pop(event.stream_id, None)
+                    elif isinstance(event, h2.events.ConnectionTerminated):
+                        remaining.clear()
+                _pump_batch(pending_out, remaining)
+                out = conn.data_to_send()
+                if out:
+                    tls.sendall(out)
+            results.extend(
+                (headers_by_sid[sid], bytes(bodies_by_sid[sid]), trailers_by_sid[sid])
+                for sid in stream_order
+            )
+        return results
 
 
 def h2_client_reset_and_continue(
