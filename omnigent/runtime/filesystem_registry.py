@@ -508,45 +508,19 @@ def _is_readable_git_repo(git_root: Path) -> bool:
         return False
 
 
-def _lacks_checkout(git_root: Path) -> bool:
-    """Return whether *git_root* has no index but a HEAD that resolves, as after ``--no-checkout``.
+def _lacks_index(git_root: Path) -> bool:
+    """Return whether *git_root* has no index, as after ``git init`` or ``--no-checkout``.
 
-    ``git status`` would then list every committed path as a staged deletion. A new
-    repository has no index either, but its HEAD names no ref yet. The commit isn't read.
+    ``git status`` then lists every file in HEAD's commit, if there is one, as a staged deletion.
 
     :param git_root: A repository root :func:`_is_git_repo` accepts.
     """
     try:
         git_entry = git_root / ".git"
         git_dir = git_entry if git_entry.is_dir() else _resolve_gitfile(git_entry)
-        if git_dir is None or os.path.lexists(git_dir / "index"):
-            return False
-        head = _read_git_marker(git_dir / "HEAD")
-        if head is None or not head.startswith("ref:"):
-            # Anything but a symbolic ref is a detached HEAD naming a commit.
-            return head is not None
-        ref = head.removeprefix("ref:").strip()
-        common_dir = _git_common_dir(git_root)
-        return (common_dir / ref).is_file() or _has_packed_ref(common_dir / "packed-refs", ref)
+        return git_dir is not None and not os.path.lexists(git_dir / "index")
     except (OSError, ValueError, RuntimeError):
         return False
-
-
-def _has_packed_ref(packed_refs: Path, ref: str) -> bool:
-    """Return whether the ``packed-refs`` file *packed_refs* records *ref*.
-
-    :raises OSError: When the file exists but can't be read.
-    """
-    try:
-        fd = os.open(packed_refs, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
-        return False
-    with open(fd, "rb") as records:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return False
-        # Each record is "<object id> <ref>", and ref names hold no spaces.
-        suffix = b" " + os.fsencode(ref)
-        return any(record.rstrip(b"\r\n").endswith(suffix) for record in records)
 
 
 def _normalize_path(path: str, cwd: Path) -> str | None:
@@ -1483,9 +1457,9 @@ class GitFilesystemRegistry(FilesystemRegistry):
     def _require_checkout(self) -> None:
         """Raise rather than report every committed file as deleted when nothing is checked out.
 
-        :raises GitStatusUnavailable: When HEAD names a readable commit but there is no index.
+        :raises GitStatusUnavailable: When there is no index but git can read HEAD's commit.
         """
-        if _lacks_checkout(self._git_root) and self._head_commit_is_readable():
+        if _lacks_index(self._git_root) and self._head_commit_is_readable():
             raise GitStatusUnavailable(
                 "The repository has no checked-out files; check out a branch to list its changes"
             )
@@ -1895,7 +1869,8 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         for root in list(self._repository_verdicts):
             if root not in checked:
                 self._repository_verdicts.pop(root, None)
-        return roots
+        # Asked only after the scan, whose time budget leaves no room for Git.
+        return {name: root for name, root in roots.items() if self._has_checkout(root)}
 
     def _owner(self, path: str) -> tuple[str, Path] | None:
         norm = _normalize_path(path, self._cwd)
@@ -1907,14 +1882,14 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         if len(parts) < 2 or parts[0] in _SKIP_DIRS:
             return None
         root = self._cwd / parts[0]
-        return (parts[0], root) if not root.is_symlink() and self._is_repository(root) else None
+        owned = not root.is_symlink() and self._is_repository(root) and self._has_checkout(root)
+        return (parts[0], root) if owned else None
 
     def _is_repository(self, root: Path, *, revalidate: bool = False) -> bool:
-        """Return whether *root* is a checked-out repository git can read.
+        """Return whether *root* is a repository git can read.
 
         The verdict is kept until *root*'s ``.git`` entry changes; *revalidate*
-        checks again regardless, as discovery does for every listing. A missing checkout
-        is checked each time: a linked worktree's checkout leaves its ``.git`` link as is.
+        checks again regardless, as discovery does for every listing.
 
         :param root: A direct child of the workspace.
         :param revalidate: Ignore a kept verdict.
@@ -1927,12 +1902,21 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         kept = self._repository_verdicts.get(root)
         if not revalidate and kept is not None and kept[0] == signature:
             return kept[1]
-        readable = _is_readable_git_repo(root)
-        if readable and _lacks_checkout(root):
-            self._repository_verdicts.pop(root, None)
-            return False
-        self._repository_verdicts[root] = (signature, readable)
-        return readable
+        verdict = _is_readable_git_repo(root)
+        self._repository_verdicts[root] = (signature, verdict)
+        return verdict
+
+    def _has_checkout(self, root: Path) -> bool:
+        """Return whether repository *root* has an index, or no commit to list as deleted.
+
+        Only the session's Git reads the commit, so without it a repository with no index,
+        like a ``--no-checkout`` clone, is a plain folder.
+        """
+        if not _lacks_index(root):
+            return True
+        return self._run_repository_git is not None and not (
+            self._reader(root)._head_commit_is_readable()
+        )
 
     def _reader(self, root: Path) -> GitFilesystemRegistry:
         if self._run_repository_git is None:
