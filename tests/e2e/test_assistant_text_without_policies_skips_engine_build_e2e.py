@@ -44,14 +44,9 @@ from tests.e2e.conftest import (
 )
 
 _REPO = Path(__file__).resolve().parents[2]
-# Installed before the CLI imports the server, so every module that imports
-# ``build_policy_engine`` gets the counting wrapper.
-# Installed before the CLI imports the server, so every module that imports
-# ``build_policy_engine`` gets the counting wrapper. Each build runs in a worker
-# thread, and the wrapper records the function that thread was started for. The
-# output check starts ``_build_policy_engine_from_spec`` itself; tool-call checks
-# reach it through ``_build_policy_engine_for_context``, and the hook route through
-# its own ``_build_engine``, so only the output check's builds are named for it.
+# Installed before the CLI imports the server. Each build runs in a worker thread;
+# the wrapper records the function that thread was started for, so only the output
+# check's builds (started as ``_build_policy_engine_from_spec``) are counted.
 _COUNT_ENGINE_BUILDS_BOOTSTRAP = """
 import functools
 import os
@@ -148,7 +143,7 @@ def _turn(client: httpx.Client, session_id: str, mock_llm: str, token: str) -> s
     return all_message_text(body)
 
 
-@pytest.mark.min_server_version("0.26.0")
+@pytest.mark.min_server_version("0.27.0")
 @pytest.mark.timeout(600)
 def test_assistant_text_without_policies_builds_no_engine_and_a_new_policy_still_denies(
     tmp_path: Path, isolated_mock_llm_server_url: str
