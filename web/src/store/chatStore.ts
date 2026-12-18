@@ -1940,7 +1940,14 @@ function waitForInitialDispatch(conversationId: string, tempId: string): Promise
           .then(() => {
             check();
             // A launch during the read re-armed the deadlines; the newer one applies.
-            if (armedDeadlines === armed) finish(false, new Error(message));
+            if (settled || armedDeadlines !== armed) return;
+            finish(false, new Error(message));
+            // Stop waiting for a report that never came, as a reload would: the runner
+            // waits for the CLI itself, so a retry posts instead of failing again.
+            const entry = conversationRegistry.peek(conversationId);
+            if (entry !== undefined && !entry.disposed) {
+              entrySetter(entry)({ sessionModelSeeded: false });
+            }
           });
       }, ms);
     };

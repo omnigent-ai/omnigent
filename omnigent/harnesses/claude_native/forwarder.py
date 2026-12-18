@@ -5033,6 +5033,24 @@ async def _forward_available_status_events(
                             hook_recorded_at=record.recorded_at,
                         ),
                     )
+            if (
+                record.event_name == "SessionStart"
+                and record.source == "startup"
+                and record.model is not None
+                and dedupe.observed_model is None
+                and not _is_subagent_hook_record(
+                    record, parent_claude_session_ids=parent_claude_session_ids
+                )
+            ):
+                # Launch report for panes whose statusLine never runs; later
+                # statusLine or transcript observations still win.
+                await _post_model_change_if_new(
+                    client,
+                    session_id=session_id,
+                    dedupe=dedupe,
+                    model=record.model,
+                    rate_limit_gate=retry_tracker.rate_limit_gate,
+                )
             # Compaction boundary (PreCompact / SessionStart source=compact)
             # → forward as a compaction-status event so the web UI brackets
             # Claude's real terminal compaction with its spinner. Best-effort:
@@ -7691,9 +7709,8 @@ async def _forward_model_from_status(
     :param dedupe: Shared per-session model dedupe state.
     """
     status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
-    if status_state is None:
-        return
-    model = status_state.get("model")
+    # Without a statusLine, still retry a model a hook observed but failed to post.
+    model = status_state.get("model") if status_state is not None else None
     await _post_model_change_if_new(
         client,
         session_id=session_id,
