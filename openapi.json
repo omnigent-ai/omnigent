@@ -22100,7 +22100,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 512,
+                  "maxLength": 8192,
                   "type": "string"
                 },
                 {
