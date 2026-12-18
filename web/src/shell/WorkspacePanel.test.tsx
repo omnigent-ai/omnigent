@@ -3516,9 +3516,9 @@ describe("WorkspacePanel resize handle geometry", () => {
       parseFloat(separator.style.paddingLeft) + parseFloat(separator.style.paddingRight);
     const margins =
       parseFloat(separator.style.marginLeft) + parseFloat(separator.style.marginRight);
-    expect(painted + padding).toBeGreaterThanOrEqual(24);
-    expect(painted + padding + margins).toBeGreaterThanOrEqual(10);
-    expect(painted + padding + margins).toBeLessThanOrEqual(12);
+    expect(painted + padding).toBe(14);
+    // Panes are flush: the handle's hit area overhangs both sides and takes no width.
+    expect(painted + padding + margins).toBe(0);
     expect(-parseFloat(separator.style.marginLeft)).toBeLessThanOrEqual(6);
     expect(-parseFloat(separator.style.marginRight)).toBeLessThanOrEqual(8);
   });

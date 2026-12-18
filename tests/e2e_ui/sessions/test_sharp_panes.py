@@ -195,7 +195,9 @@ def test_a_narrow_desktop_window_keeps_the_header_toggle_reachable(
     _workspace_width(page)
     close = page.locator(_WORKSPACE).get_by_role("button", name="Close right panel", exact=True)
     shown_by_sidebar_width: dict[int, bool] = {}
-    for width in range(800, 1201, 40):
+    # Below the chat's comfort minimum the chat cedes width so the sidebar stays usable,
+    # so the scan starts where even that leaves the sidebar too narrow for its own button.
+    for width in range(640, 1201, 40):
         page.set_viewport_size({"width": width, "height": 900})
         page.wait_for_timeout(120)  # custom-lint: disable=sleep-then-assert -- a resize's layout
         assert page.evaluate(_HEADER_TOGGLE_JS), width

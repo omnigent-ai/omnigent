@@ -19,7 +19,6 @@ import {
   createResizableWidthStore,
   useResizableWidthSnapshot,
 } from "@/hooks/resizableWidthStore";
-import { useInputCapabilities } from "@/hooks/useInputCapabilities";
 import { useResizeDrag } from "@/hooks/useResizeDrag";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 
@@ -31,23 +30,21 @@ const CHAT_MIN_WIDTH_PX = 480;
 const CHAT_HARD_MIN_WIDTH_PX = 240;
 /** Drag travel the rail keeps above its own floor before the chat stops ceding. */
 const MIN_DRAG_RANGE_PX = 120;
-// The handle is a dedicated flex gutter between chat and panel, outside both
-// scroll containers. The painted `w-1` strip is centered in a real layout
-// gutter, with tightly bounded overhangs that avoid owning either surface.
+// The handle sits between chat and panel, outside both scroll containers, but takes
+// no layout width: its padding overhangs each neighbor by a capped sliver and the
+// negative margins cancel the whole box, so the painted `w-1` strip sits on the seam.
 const PAINTED_STRIP_PX = 4;
-const COARSE_GUTTER_PX = 12;
-const FINE_GUTTER_PX = 10;
 const CHAT_SLIVER_PX = 6;
 const PANEL_SLIVER_PX = 8;
 
-function gutterStyle(isCoarse: boolean): React.CSSProperties {
-  const gutter = isCoarse ? COARSE_GUTTER_PX : FINE_GUTTER_PX;
-  const inset = (gutter - PAINTED_STRIP_PX) / 2;
+/** Shared with the grid workspace, whose handle renders in the same gutter slot. */
+export function resizeGutterStyle(): React.CSSProperties {
+  const half = PAINTED_STRIP_PX / 2;
   return {
     touchAction: "none",
     boxSizing: "content-box",
-    paddingLeft: CHAT_SLIVER_PX + inset,
-    paddingRight: PANEL_SLIVER_PX + inset,
+    paddingLeft: CHAT_SLIVER_PX - half,
+    paddingRight: PANEL_SLIVER_PX - half,
     marginLeft: -CHAT_SLIVER_PX,
     marginRight: -PANEL_SLIVER_PX,
     backgroundClip: "content-box",
@@ -66,15 +63,10 @@ function defaultWidthPx(): number {
   return Math.max(DEFAULT_MIN_PX, Math.min(DEFAULT_MAX_PX, candidate));
 }
 
-/**
- * The default width once the window grows by it plus `extraPx` (the gutter that opens
- * with the panel), which keeps the chat's width unchanged.
- */
-function defaultWidthInWiderWindowPx(extraPx = 0): number {
+/** The default width once the window grows by it, which keeps the chat's width unchanged. */
+function defaultWidthInWiderWindowPx(): number {
   if (typeof window === "undefined") return DEFAULT_SSR_PX;
-  const candidate = Math.round(
-    ((window.innerWidth + extraPx) * DEFAULT_RATIO) / (1 - DEFAULT_RATIO),
-  );
+  const candidate = Math.round((window.innerWidth * DEFAULT_RATIO) / (1 - DEFAULT_RATIO));
   return Math.max(DEFAULT_MIN_PX, Math.min(DEFAULT_MAX_PX, candidate));
 }
 
@@ -91,9 +83,7 @@ function clamp(
   // No viewport ceiling available off the DOM (SSR / node test env) — this runs
   // during render, so guard before reading `window` to avoid a hard throw.
   if (typeof window === "undefined") return Math.max(minPx, w);
-  // Reserve the largest possible gutter footprint so a pointer-capability
-  // change cannot pull the chat below its floor.
-  const available = window.innerWidth - reservedPx - COARSE_GUTTER_PX;
+  const available = window.innerWidth - reservedPx;
   // On cramped (tablet-width) rows the chat cedes below its comfort minimum,
   // down to its hard floor, before the rail loses MIN_DRAG_RANGE_PX of travel.
   const chatReserve = Math.min(
@@ -181,7 +171,6 @@ export function useResizableInlinePanel(
   persistEnabled = true,
   chatMinWidthPx?: number,
 ) {
-  const { anyCoarse } = useInputCapabilities();
   const chatMinPx = chatMinWidthPx ?? CHAT_MIN_WIDTH_PX;
   const chatHardMinPx = chatMinWidthPx ?? CHAT_HARD_MIN_WIDTH_PX;
   const raw = useResizableWidthSnapshot(widthStore);
@@ -338,7 +327,7 @@ export function useResizableInlinePanel(
     () => ({
       ...resizeDrag.handleProps,
       onKeyDown,
-      style: gutterStyle(anyCoarse),
+      style: resizeGutterStyle(),
       role: "separator" as const,
       "aria-orientation": "vertical" as const,
       "aria-label": "Resize panel",
@@ -350,7 +339,6 @@ export function useResizableInlinePanel(
       tabIndex: resizeEnabled ? 0 : -1,
     }),
     [
-      anyCoarse,
       ariaValueMax,
       enabled,
       minWidthPx,
@@ -365,16 +353,14 @@ export function useResizableInlinePanel(
   // The store holds the choice clamped to this viewport; a wider window can fit all of it.
   const widthInWiderWindow = useCallback(() => {
     const chosen = sessionId === currentSessionId ? widthStore.getPreferred() : effectiveRaw;
-    // The resize gutter opens with the panel and takes width too, so the window grows by both.
-    const gutterPx = anyCoarse ? COARSE_GUTTER_PX : FINE_GUTTER_PX;
-    return Math.max(minWidthPx, chosen ?? defaultWidthInWiderWindowPx(gutterPx)) + gutterPx;
-  }, [sessionId, effectiveRaw, minWidthPx, anyCoarse]);
+    return Math.max(minWidthPx, chosen ?? defaultWidthInWiderWindowPx());
+  }, [sessionId, effectiveRaw, minWidthPx]);
 
   return {
     panelWidth: resolvedWidth,
     /** How much wider the window must get for the panel to leave the chat its width. */
     widthInWiderWindow,
-    preferredContentWidth: preferredPanelWidth + chatMinPx + COARSE_GUTTER_PX,
+    preferredContentWidth: preferredPanelWidth + chatMinPx,
     handleProps,
     isDragging,
   };

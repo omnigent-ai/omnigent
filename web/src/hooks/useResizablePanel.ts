@@ -5,7 +5,6 @@ import {
   useResizableWidthSnapshot,
 } from "@/hooks/resizableWidthStore";
 import { useElementWidth } from "@/hooks/useElementWidth";
-import { useInputCapabilities } from "@/hooks/useInputCapabilities";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizeDrag } from "@/hooks/useResizeDrag";
 import type { PanelSizePreferenceKey } from "@/lib/panelSizePreferences";
@@ -15,17 +14,15 @@ const MAX_WIDTH_RATIO = 0.8; // 80% of viewport
 const PAINTED_HANDLE_WIDTH_PX = 4;
 export const HANDLE_OUTWARD_SLIVER_PX = 6;
 export const HANDLE_INWARD_SLIVER_PX = 8;
-export const HANDLE_COARSE_GUTTER_PX = 12;
-export const HANDLE_FINE_GUTTER_PX = 10;
 
-function handleGutterStyle(isCoarse: boolean): React.CSSProperties {
-  const gutter = isCoarse ? HANDLE_COARSE_GUTTER_PX : HANDLE_FINE_GUTTER_PX;
-  const inset = (gutter - PAINTED_HANDLE_WIDTH_PX) / 2;
+/** Zero layout width: the hit slivers overhang both neighbors and the strip sits on the seam. */
+function handleGutterStyle(): React.CSSProperties {
+  const half = PAINTED_HANDLE_WIDTH_PX / 2;
   return {
     touchAction: "none",
     boxSizing: "content-box",
-    paddingInlineStart: HANDLE_OUTWARD_SLIVER_PX + inset,
-    paddingInlineEnd: HANDLE_INWARD_SLIVER_PX + inset,
+    paddingInlineStart: HANDLE_OUTWARD_SLIVER_PX - half,
+    paddingInlineEnd: HANDLE_INWARD_SLIVER_PX - half,
     marginInlineStart: -HANDLE_OUTWARD_SLIVER_PX,
     marginInlineEnd: -HANDLE_INWARD_SLIVER_PX,
     backgroundClip: "content-box",
@@ -98,7 +95,6 @@ export function useResizablePanel(
     label: string;
   },
 ) {
-  const { anyCoarse } = useInputCapabilities();
   // Desktop layout (`md`+, or any width in the desktop app): only there does
   // the panel take an inline width and a drag handle.
   const mobileViewport = useIsMobileViewport();
@@ -231,7 +227,7 @@ export function useResizablePanel(
     handleProps: {
       ...resizeDrag.handleProps,
       onKeyDown,
-      style: handleGutterStyle(anyCoarse),
+      style: handleGutterStyle(),
       role: "separator" as const,
       "aria-orientation": "vertical" as const,
       "aria-label": bounds?.label ?? "Resize panel",
