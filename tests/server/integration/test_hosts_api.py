@@ -588,7 +588,8 @@ async def test_profile_setup_is_resolved_in_each_host_connections_workspace(db_u
                 workspace.reset(token)
 
     app.add_middleware(WorkspaceContext)
-    for index, current in enumerate(("enabled", "disabled", "error", "enabled")):
+    steps = (("enabled", setting), ("disabled", None), ("error", None), ("enabled", setting))
+    for index, (current, expected) in enumerate(steps):
         host_id = str(uuid.uuid4())
         workspaces[f"/v1/hosts/{host_id}/tunnel"] = current
         comm = await _connect_host(
@@ -598,14 +599,13 @@ async def test_profile_setup_is_resolved_in_each_host_connections_workspace(db_u
             name=f"profile-host-{index}",
             capabilities=[CAP_CHROME_PROFILE_SETUP],
         )
-        if current == "enabled" and settings[current] is not None:
+        if expected is not None:
             frame = decode_host_frame((await comm.receive_output(timeout=1))["text"])
             assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
-            assert frame.profile_setup == setting.to_json_object()
+            assert frame.profile_setup == expected.to_json_object()
         else:
             assert await comm.receive_nothing(timeout=0.2)
-        assert calls == ["enabled", "disabled", "error", "enabled"][: index + 1]
-        settings["enabled"] = None
+        assert calls == [step[0] for step in steps[: index + 1]]
 
 
 async def test_hosts_api_surfaces_gateway_inference(

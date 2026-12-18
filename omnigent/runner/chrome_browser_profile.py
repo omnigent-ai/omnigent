@@ -12,6 +12,7 @@ URL or title above debug level.
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import logging
@@ -20,7 +21,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -58,6 +59,11 @@ _MATCH_FIELDS: Final[dict[str, str]] = {
     "first_setup_match": "first_setup_patterns",
 }
 _MAX_COPY_SIGN_IN_DOMAINS: Final[int] = 50
+_MAX_PROFILE_SETUP_TEXT: Final[int] = 16_384
+_MAX_PROFILE_SETUP_ITEMS: Final[int] = 256
+_MAX_PROFILE_SETUP_DEPTH: Final[int] = 8
+_MAX_PROFILE_PATTERNS: Final[int] = 64
+_MAX_PROFILE_PATTERN_LENGTH: Final[int] = 4_096
 _DOMAIN_LABEL: Final[re.Pattern[str]] = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _SINGLE_LABEL_DOMAINS: Final[frozenset[str]] = frozenset({"localhost"})
 # Common shared suffixes, under which unrelated sites live. Not the whole public
@@ -136,19 +142,25 @@ class ChromeBrowserProfileSetup(BaseModel):
     does not match ``https://sso.example.com.evil.test/``. A field whose
     ``*_match`` is ``"prefix"`` holds plain addresses instead, matched as prefixes
     (:func:`address_prefix_matches`).
+
+    Settings, including forward-compatible JSON extras, are limited to 256 items,
+    eight nesting levels and 16,384 text characters. Each pattern list has at most
+    64 entries, and each pattern or start URL has at most 4,096 characters.
     """
 
     # Keys a newer version understands are kept, so passing the setting on keeps them.
     model_config = ConfigDict(extra="allow", frozen=True)
 
-    setup_start_url: str | None = Field(default=None, min_length=1)
+    setup_start_url: str | None = Field(
+        default=None, min_length=1, max_length=_MAX_PROFILE_PATTERN_LENGTH
+    )
     """Opened in the visible setup window to start setup. Without it, the setting
     only lists :attr:`copy_sign_in_domains`, and the tab covers no page."""
-    setup_done_pattern: str | None = None
+    setup_done_pattern: str | None = Field(default=None, max_length=_MAX_PROFILE_PATTERN_LENGTH)
     """A page that loads only for a fully signed-in profile."""
-    needs_setup_patterns: list[str] = []
+    needs_setup_patterns: list[str] = Field(default=[], max_length=_MAX_PROFILE_PATTERNS)
     """Pages meaning the profile needs setup, before or after setup."""
-    first_setup_patterns: list[str] = []
+    first_setup_patterns: list[str] = Field(default=[], max_length=_MAX_PROFILE_PATTERNS)
     """Pages meaning "needs setup" only until setup has completed once."""
     setup_done_match: PatternSyntax = "regex"
     """How ``setup_done_pattern`` matches: a regex, or a plain address prefix."""
@@ -171,6 +183,7 @@ class ChromeBrowserProfileSetup(BaseModel):
         """Check prefix-mode addresses and lower-case their scheme and host, as Chrome does."""
         if not isinstance(data, Mapping):
             return data
+        _check_profile_setup_size(data)
         normalized = dict(data)
         for match_field, patterns_field in _MATCH_FIELDS.items():
             value = normalized.get(patterns_field)
@@ -190,6 +203,11 @@ class ChromeBrowserProfileSetup(BaseModel):
         if self.setup_start_url is None and not self.copy_sign_in_domains:
             raise ValueError("setup_start_url is required unless copy_sign_in_domains is set")
         for match_field, patterns_field in _MATCH_FIELDS.items():
+            if any(
+                len(pattern) > _MAX_PROFILE_PATTERN_LENGTH
+                for pattern in _field_patterns(self, patterns_field)
+            ):
+                raise ValueError(f"{patterns_field} entries must be at most 4096 characters")
             if getattr(self, match_field) != "regex":
                 continue
             for pattern in _field_patterns(self, patterns_field):
@@ -246,6 +264,16 @@ class ChromeBrowserProfileSetup(BaseModel):
         A peer that predates ``*_match`` or ``copy_sign_in_domains`` then sees
         exactly the keys it knows.
         """
+        return copy.deepcopy(self._json_object)
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        """Copy the setting without inheriting another instance's prepared JSON."""
+        copied = super().model_copy(update=update, deep=deep)
+        copied.__dict__.pop("_json_object", None)
+        return copied
+
+    @functools.cached_property
+    def _json_object(self) -> dict[str, Any]:
         payload = self.model_dump(mode="json")
         for match_field in _MATCH_FIELDS:
             if payload.get(match_field) == "regex":
@@ -255,6 +283,38 @@ class ChromeBrowserProfileSetup(BaseModel):
         if payload.get("setup_start_url") is None:
             payload.pop("setup_start_url", None)
         return payload
+
+
+def _check_profile_setup_size(data: Mapping[str, Any]) -> None:
+    """Bound serialization of known fields and JSON extras, including nested containers."""
+    remaining_text = _MAX_PROFILE_SETUP_TEXT
+    remaining_items = _MAX_PROFILE_SETUP_ITEMS
+    pending: list[tuple[Any, int]] = [(data, 0)]
+    while pending:
+        value, depth = pending.pop()
+        remaining_items -= 1
+        if remaining_items < 0 or depth > _MAX_PROFILE_SETUP_DEPTH:
+            raise ValueError("profile setup has too many items or nesting levels")
+        if isinstance(value, str):
+            remaining_text -= len(value)
+            if remaining_text < 0:
+                raise ValueError("profile setup text must be at most 16384 characters in total")
+        elif isinstance(value, Mapping):
+            if len(value) * 2 > remaining_items - len(pending):
+                raise ValueError("profile setup has too many items")
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise ValueError("profile setup keys must be strings")
+                pending.extend(((key, depth + 1), (item, depth + 1)))
+        elif isinstance(value, (list, tuple)):
+            if len(value) > remaining_items - len(pending):
+                raise ValueError("profile setup has too many items")
+            pending.extend((item, depth + 1) for item in value)
+        elif isinstance(value, int):
+            if value.bit_length() > 64:
+                raise ValueError("profile setup integers must fit within 64 bits")
+        elif value is not None and not isinstance(value, (bool, float)):
+            raise ValueError("profile setup extras must contain only JSON values")
 
 
 def profile_setup_error(exc: ValidationError) -> str:

@@ -173,7 +173,7 @@ def create_chrome_browser_setup_router(
         return resolve_chrome_browser_profile_setup(deployment_profile_setup)
 
     deployment_dependency = Depends(current_deployment_profile_setup)
-    router = APIRouter(dependencies=[Depends(require_chrome_browser), deployment_dependency])
+    router = APIRouter(dependencies=[Depends(require_chrome_browser)])
 
     async def owned_host(request: Request, session_id: str) -> HostConnection | JSONResponse:
         user_id = require_user(request, auth_provider)

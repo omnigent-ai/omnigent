@@ -141,7 +141,12 @@ async def _reconnect(
 
 
 async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri: str) -> None:
-    app, registry, session_id = _app(db_uri)
+    calls: list[None] = []
+
+    def profile_setup() -> None:
+        calls.append(None)
+
+    app, registry, session_id = _app(db_uri, deployment=profile_setup)
     host = await _connect_host(
         app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
     )
@@ -233,6 +238,7 @@ async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri
         busy = await reset
         assert busy.status_code == 409
         assert busy.json()["status"] == "busy"
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -801,9 +807,13 @@ async def test_profile_setup_routes_resolve_once_per_request_in_the_workspace(db
 
     host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        for current in ("enabled", "disabled", "error", "enabled"):
+        for current, expected in (
+            ("enabled", setting),
+            ("disabled", None),
+            ("error", None),
+            ("enabled", setting),
+        ):
             headers = {**_OWNER, "x-workspace": current}
-            expected = settings.get(current)
             for method in ("GET", "PUT"):
                 before = len(calls)
                 pending = asyncio.create_task(
@@ -832,4 +842,3 @@ async def test_profile_setup_routes_resolve_once_per_request_in_the_workspace(db
                         expected.to_json_object() if expected is not None else None
                     )
                 assert calls[before:] == [current]
-            settings["enabled"] = None
