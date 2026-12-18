@@ -22,6 +22,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import set_current_user_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, project_access
+from omnigent.factory.board_scan import positive_seconds
 from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -116,6 +117,23 @@ class SocketTickets:
         self._unsubscribe()
 
 
+async def _rescan_seconds(state: Any) -> float:
+    """The deployment's rescan interval, read off the event loop, or ``RESCAN_INTERVAL_S``.
+
+    A deployment may set ``app.state.factory_updates_rescan_seconds`` to a callable. Each
+    socket reads it when it starts and again every ``HEARTBEAT_INTERVAL_S``. Anything but
+    a positive finite number, or a failed read, keeps the default.
+    """
+    read = getattr(state, "factory_updates_rescan_seconds", None)
+    if read is None:
+        return RESCAN_INTERVAL_S
+    try:
+        return positive_seconds(await asyncio.to_thread(read), RESCAN_INTERVAL_S)
+    except Exception:
+        _logger.warning("Could not read the Factory updates rescan interval", exc_info=True)
+        return RESCAN_INTERVAL_S
+
+
 def create_updates_router(access: FactoryAccess) -> APIRouter:
     """Serve bounded ticket watches independently of session-list reads.
 
@@ -170,12 +188,21 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                         await emit(snapshot=True)
 
         async def ticker() -> None:
+            interval = await _rescan_seconds(websocket.app.state)
+            read_at = last_scan = time.monotonic()
             while True:
-                await asyncio.sleep(RESCAN_INTERVAL_S)
+                # A slow rescan must not hold back the heartbeat the client's watchdog expects.
+                due = min(last_scan + interval, last_sent + HEARTBEAT_INTERVAL_S)
+                await asyncio.sleep(max(0.0, due - time.monotonic()))
                 async with emit_lock:
-                    await emit()
+                    if time.monotonic() - last_scan >= interval:
+                        await emit()
+                        last_scan = time.monotonic()
                     if time.monotonic() - last_sent >= HEARTBEAT_INTERVAL_S:
                         await send({"type": "heartbeat"})
+                if time.monotonic() - read_at >= HEARTBEAT_INTERVAL_S:
+                    interval = await _rescan_seconds(websocket.app.state)
+                    read_at = time.monotonic()
 
         async def wakes() -> None:
             while True:
