@@ -837,8 +837,9 @@ def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) 
     :raises RuntimeError: If the tmux target is not advertised or kill-session fails.
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    # Pending Stops stay: the forwarder may still read the stopped turn's end before it
+    # is cancelled, and a relaunch clears them (``clear_qwen_bridge_state``).
     _run_tmux(info["socket_path"], "kill-session", "-t", info["tmux_target"])
-    clear_turn_interrupted(bridge_dir)
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:

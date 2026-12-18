@@ -1239,17 +1239,27 @@ async def test_restart_drops_in_memory_stop_marks(
     assert _status_bodies(client)[0]["turn_completed"] is True
 
 
-def test_kill_session_drops_pending_stop_marks(
+async def test_a_hard_stop_after_escape_keeps_the_stopped_turn_unconfirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Hard-stopping the session forgets its pending Stops."""
+    """Escape then a hard stop: the stopped turn end, read late, is not confirmed."""
     write_tmux_target(tmp_path, socket_path=Path("/tmp/q.sock"), tmux_target="sess:0.0")
     monkeypatch.setattr(qnb.subprocess, "run", lambda *_a, **_k: _FakeProc(0))
-    qnb.mark_turn_interrupted(tmp_path)
+    client = _RecordingClient()
+    state = fwd._ForwardState(offset=0, seen_uuids=[])
 
+    qnb.inject_interrupt(tmp_path, timeout_s=1.0)
     qnb.kill_session(tmp_path, timeout_s=1.0)
+    await fwd._deliver_forward_actions(  # type: ignore[arg-type]
+        client,
+        session_id="conv_1",
+        bridge_dir=tmp_path,
+        state=state,
+        actions=[fwd._TerminalStatus(uuid="stopped", status="idle", output=None, response_id="s")],
+    )
 
-    assert qnb.take_turn_interrupted(tmp_path, record_offset=0) is False
+    (stopped,) = _status_bodies(client)
+    assert "turn_completed" not in stopped
 
 
 def test_clearing_forward_state_drops_pending_stop_marks(tmp_path: Path) -> None:
