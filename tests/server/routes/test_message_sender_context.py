@@ -926,10 +926,10 @@ async def test_route_names_only_verified_senders(
         await runner.aclose()
 
 
-async def test_verified_parent_keeps_native_sender_gate_off(
-    sender_session: Any, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("from_parent", [False, True], ids=["without-parent", "with-parent"])
+async def test_ordinary_project_runner_post_adds_no_sender_reads(
+    sender_session: Any, monkeypatch: pytest.MonkeyPatch, from_parent: bool
 ) -> None:
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
@@ -945,9 +945,26 @@ async def test_verified_parent_keeps_native_sender_gate_off(
     store.set_runner_id(parent.id, token_bound_runner_id(token))
     store.set_runner_id(child.id, token_bound_runner_id(token))
     event = _message("review")
-    event["from_session_id"] = parent.id
-    dispatch = AsyncMock(
-        return_value=SimpleNamespace(item_id="item", pending_id=None, accepted=True, rejected=None)
+    if from_parent:
+        event["from_session_id"] = parent.id
+
+    sender_context_reads = 0
+
+    async def ordinary_sender_context(*_args: Any, **_kwargs: Any) -> bool:
+        nonlocal sender_context_reads
+        sender_context_reads += 1
+        return False
+
+    def unexpected_parent_sender(*_args: Any, **_kwargs: Any) -> str | None:
+        raise AssertionError("ordinary runner posts must not read parent sender context")
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events.parent_sender",
+        unexpected_parent_sender,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events.session_sender_context",
+        ordinary_sender_context,
     )
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready", AsyncMock()
@@ -955,10 +972,6 @@ async def test_verified_parent_keeps_native_sender_gate_off(
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
         AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_events._dispatch_session_event_to_runner",
-        dispatch,
     )
     runner = _stub_runner(monkeypatch, sent)
     try:
@@ -971,9 +984,81 @@ async def test_verified_parent_keeps_native_sender_gate_off(
                 headers={"X-Forwarded-Email": ALICE, RUNNER_TUNNEL_TOKEN_HEADER: token},
             )
         assert response.is_success, response.text
-        kwargs = dispatch.await_args.kwargs
-        assert kwargs["sender_context"] is False
-        assert kwargs["sdk_sender_context"] is True
-        assert kwargs["notice_sender"].startswith(f"session {parent.id}")
+        # The runtime-origin gate is main's one existing read. Sender decoration
+        # must reuse the ordinary-project result rather than adding another.
+        assert sender_context_reads == 1
+        assert framework_notices(sent[-1]["content"]) == []
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.parametrize("lookup_fails", [False, True], ids=["valid", "store-error"])
+async def test_factory_parent_sender_lookup_is_bounded_and_best_effort(
+    sender_session: Any, monkeypatch: pytest.MonkeyPatch, lookup_fails: bool
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    app, store, parent, _, sent = sender_session
+    child = store.create_conversation(
+        parent_conversation_id=parent.id, project_id=parent.project_id
+    )
+    store.update_conversation(child.id, harness_override="openai-agents")
+    store.set_labels(
+        parent.id,
+        {
+            PROJECT_IDENTITY_LABEL_KEY: "reviewer",
+            _TURN_ACTOR_LABEL: BOB,
+            "unrelated": "must not be selected",
+        },
+    )
+    token = "runner-token"
+    store.set_runner_id(parent.id, token_bound_runner_id(token))
+    store.set_runner_id(child.id, token_bound_runner_id(token))
+    event = _message("review")
+    event["from_session_id"] = parent.id
+    parent_label_keys: list[tuple[str, ...] | None] = []
+    sender_label_keys = (PROJECT_IDENTITY_LABEL_KEY, _TURN_ACTOR_LABEL)
+    store_type = type(store)
+    get_conversation = store_type.get_conversation
+
+    def track_parent_read(self: Any, conversation_id: str, **kwargs: Any) -> Any:
+        if conversation_id == parent.id and kwargs.get("label_keys") == sender_label_keys:
+            parent_label_keys.append(sender_label_keys)
+            if lookup_fails:
+                raise OSError("parent labels unavailable")
+        return get_conversation(self, conversation_id, **kwargs)
+
+    monkeypatch.setattr(store_type, "get_conversation", track_parent_read)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
+    )
+    runner = _stub_runner(monkeypatch, sent)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as client:
+            response = await client.post(
+                f"/v1/sessions/{child.id}/events",
+                json=event,
+                headers={"X-Forwarded-Email": ALICE, RUNNER_TUNNEL_TOKEN_HEADER: token},
+            )
+        assert response.is_success, response.text
+        assert parent_label_keys == [sender_label_keys]
+        expected = (
+            []
+            if lookup_fails
+            else [sender_notice(f"session {parent.id}, role reviewer, acts for Bob ({BOB})")]
+        )
+        assert framework_notices(sent[-1]["content"]) == expected
     finally:
         await runner.aclose()

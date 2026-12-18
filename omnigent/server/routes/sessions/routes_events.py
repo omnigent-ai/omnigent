@@ -207,6 +207,7 @@ from omnigent.server.routes._sessions.common import (
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
+    _TURN_ACTOR_LABEL,
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
     _logger,
@@ -366,6 +367,7 @@ from omnigent.session_event_batch import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -2006,19 +2008,11 @@ def register_events_routes(
             )
         )
         human_input = authenticated_person_input and body.workflow_run_id is None
+        runner_post = _has_runner_created_by_authority(request, conv)
+        project_sender_context: bool | None = None
         notice_sender = request.notice_sender if isinstance(request, StartupInputContext) else None
         if authenticated_person_input:
             notice_sender = person_sender(user_id)
-        elif (
-            body.type == "message"
-            and body.from_session_id is not None
-            and body.from_session_id == conv.parent_conversation_id
-            and _has_runner_created_by_authority(request, conv)
-        ):
-            parent = await asyncio.to_thread(
-                conversation_store.get_conversation, body.from_session_id
-            )
-            notice_sender = parent_sender(parent, _reporting_runner_id(request))
         interactive_run_id = (
             conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
@@ -2188,14 +2182,15 @@ def register_events_routes(
         if body.type == "message":
             # The runtime origin is server-set provenance, used only where sender
             # context is on: stamped on what a runner posts, refused from anyone else.
-            runner_post = _has_runner_created_by_authority(request, conv)
             origin = body.data.get("origin")
             # A saved input replays from the server itself, after this check let it be saved.
             replayed = isinstance(request, StartupInputContext)
             claims = origin == RUNTIME_MESSAGE_ORIGIN and not runner_post and not replayed
             stamps = runner_post and origin is None and body.data.get("role", "user") == "user"
             # The gate is read only for a post that would be stamped or refused.
-            if (claims or stamps) and await session_sender_context(request.app, conv):
+            if claims or stamps:
+                project_sender_context = await session_sender_context(request.app, conv)
+            if (claims or stamps) and project_sender_context:
                 if claims:
                     raise OmnigentError(
                         f"origin {RUNTIME_MESSAGE_ORIGIN!r} is reserved for runner-originated "
@@ -2205,6 +2200,22 @@ def register_events_routes(
                 body = body.model_copy(
                     update={"data": {**body.data, "origin": RUNTIME_MESSAGE_ORIGIN}}
                 )
+            if (
+                project_sender_context
+                and body.from_session_id is not None
+                and body.from_session_id == conv.parent_conversation_id
+                and runner_post
+            ):
+                try:
+                    parent = await asyncio.to_thread(
+                        conversation_store.get_conversation,
+                        body.from_session_id,
+                        label_keys=(PROJECT_IDENTITY_LABEL_KEY, _TURN_ACTOR_LABEL),
+                    )
+                except Exception:  # A sender label must not block message delivery.
+                    notice_sender = None
+                else:
+                    notice_sender = parent_sender(parent, _reporting_runner_id(request))
         elif body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
             body = await _without_claimed_runtime_origin(request, conv, body)
         # Validate event type at the route boundary. Anything not in
@@ -5034,7 +5045,9 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
-        project_sender_context = await session_sender_context(request.app, conv)
+        if project_sender_context is None and (not runner_post or notice_sender is not None):
+            project_sender_context = await session_sender_context(request.app, conv)
+        project_sender_context = bool(project_sender_context)
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -5065,8 +5078,7 @@ def register_events_routes(
             notice_sender=notice_sender,
             # Native runner posts remain uncredited; SDK delivery can use the
             # separately verified notice sender inside an active Factory.
-            sender_context=not _has_runner_created_by_authority(request, conv)
-            and project_sender_context,
+            sender_context=not runner_post and project_sender_context,
             sdk_sender_context=project_sender_context,
         )
         if pending_background_title is not None:
