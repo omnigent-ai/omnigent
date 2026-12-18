@@ -75,6 +75,7 @@ from omnigent.extensions.assets import (
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
+from omnigent.factory.background import OwnedProjects
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -579,6 +580,9 @@ class ServerInfoResponse(BaseModel):
     # Scheduled tasks accept ``max_retries`` above 0. Needs the database scheduler and
     # the ``automation_retries`` release feature; absent on older servers.
     scheduled_task_retries: bool = False
+    # Scheduled tasks accept ``policies``. Needs a policy store and the
+    # ``automation_policies`` release feature; absent on older servers.
+    scheduled_task_policies: bool = False
     # The ``overlap_mode`` values scheduled tasks accept; more than ``allow`` needs the
     # ``automation_overlap_mode`` release feature. Empty on older servers.
     scheduled_task_overlap_modes: list[str] = Field(default_factory=list)
@@ -2640,11 +2644,13 @@ def create_app(
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
     factory_sharing_allowed: Callable[[str | None], bool] | None = None,
+    factory_owned_projects: OwnedProjects | None = None,
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
     mount_factory_gateway: bool = False,
+    import_save_concurrency: int | Callable[[], int] | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2705,10 +2711,18 @@ def create_app(
         and Slack channel links, called with the owner's id on each create. ``None`` allows
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
+    :param factory_owned_projects: Async batch ownership lookup for the Factory outbox
+        and deleted-project sweep. It must resolve deleted ids too. With it each replica
+        polls the outbox every minute and sweeps its projects every ten minutes. Without
+        it all projects are eligible and the usual scanner election and local wakes apply.
     :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
+    :param import_save_concurrency: Saves one local-session import runs at once, a value or
+        a callable read per request (clamped to 1..32). Takes effect only while the
+        ``import_concurrent_saves`` release feature is on; otherwise imports save one at a
+        time. ``None`` keeps them serial.
     :param mount_factory_gateway: Mount the Factory MCP gateway (``/v1/factory/mcp``)
         whenever Factory exists, even if Factory reads off when the app is built. For a
         deployment that turns Factory on per request, where nothing is known at build
@@ -3283,7 +3297,9 @@ def create_app(
             if factory_inputs is not None:
                 factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
-            app.state.factory.start_beta_retention(enabled=factory_background_open)
+            app.state.factory.start_beta_retention(
+                enabled=factory_background_open, owned_projects=factory_owned_projects
+            )
             if app.state.factory is not None
             else None
         )
@@ -3311,7 +3327,9 @@ def create_app(
                 build_on_fire,
                 build_on_missed,
                 build_run_now,
+                build_session_awaits_answer,
                 build_session_busy,
+                cleanup_deleted_watcher,
             )
 
             fire_deps = FireDeps(
@@ -3358,6 +3376,7 @@ def create_app(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
                     on_expired=dispatch_hooks.on_expired or executor.recover,
+                    on_purge=partial(cleanup_deleted_watcher, fire_deps),
                     owned_hosts=dispatch_hooks.owned_hosts,
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
@@ -3368,6 +3387,7 @@ def create_app(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
+                    session_awaits_answer=build_session_awaits_answer(fire_deps),
                     groups_events=dispatch_hooks.groups_events,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
@@ -3478,6 +3498,7 @@ def create_app(
                 app.state.factory,
                 deliver_factory_turn,
                 owner_scope=factory_owner_scope,
+                owned_projects=factory_owned_projects,
                 elect_scanner=lambda: (
                     host_sharded
                     and deployment_gate_enabled(
@@ -3777,6 +3798,8 @@ def create_app(
     if project_store is not None:
         project_store.set_access_provider(app.state.project_access_provider)
     app.state.harness_install = app_harness_install
+    # Read by the import route per request.
+    app.state.import_save_concurrency = import_save_concurrency
     app.state.sidebar_owner_filter_all_default = sidebar_owner_filter_all_default
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
@@ -3861,6 +3884,14 @@ def create_app(
     app.state.factory_forwarded_caps_enabled = lambda: app.state.feature_flags.enabled_for(
         Feature.FACTORY_FORWARDED_TURN_CAPS, None
     )
+    # The personal agent listing filters project agents out in SQL, but only
+    # while Factory is on for the owner whose agents it reads: resolved live
+    # and per owner, the same gate Factory's own runtime reads — never a
+    # "might be enabled" answer, which would run the listing's orphan
+    # recovery for owners Factory is off for. Recovery rides the same gate,
+    # since only a filtered listing can hide an agent whose project is
+    # already gone.
+    agent_store.set_factory_available(factory_enabled_for)
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(
@@ -3987,6 +4018,8 @@ def create_app(
     )
 
     app.state.scheduled_task_store = scheduled_task_store
+    # Read when a run's session launches another, which gets the automation's policies.
+    app.state.policy_store = policy_store
     app.state.proactive_provisioner = ProactiveProvisioner()
 
     def reseed_proactive_agent(*, only_if_overridden: bool = False) -> None:
@@ -5367,6 +5400,9 @@ def create_app(
                 and bool(app.state.scheduled_task_dispatch_enabled),
                 "scheduled_task_retries": automations_enabled
                 and bool(app.state.automation_retries_enabled),
+                "scheduled_task_policies": automations_enabled
+                and policy_store is not None
+                and resolved_feature_flags.enabled(Feature.AUTOMATION_POLICIES),
                 "scheduled_task_overlap_modes": [
                     mode
                     for mode, enabled in (
@@ -5800,6 +5836,7 @@ def create_app(
                 artifact_store=artifact_store,
                 file_store=file_store,
                 project_store=project_store,
+                policy_store=policy_store,
                 automations=app.state.automations_available,
                 liveness_lookup=_bulk_session_liveness,
             ),

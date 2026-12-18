@@ -2884,6 +2884,14 @@
             ],
             "title": "Permission Mode"
           },
+          "policies": {
+            "items": {
+              "$ref": "#/components/schemas/ScheduledTaskPolicyInput"
+            },
+            "maxItems": 16,
+            "title": "Policies",
+            "type": "array"
+          },
           "project_id": {
             "anyOf": [
               {
@@ -4631,7 +4639,7 @@
         "type": "object"
       },
       "ImportFailureRef": {
-        "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint.",
+        "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint, and of\neach skipped session (`{\"event\": \"skipped\", ...}`, code `session_empty`): one\nthat wasn't imported because it has no history.",
         "properties": {
           "code": {
             "default": "session_unreadable",
@@ -4659,6 +4667,17 @@
               }
             ],
             "title": "External Session Id"
+          },
+          "read_failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read Failure"
           },
           "reason": {
             "title": "Reason",
@@ -5179,7 +5198,7 @@
             "title": "Scope"
           },
           "status": {
-            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, or `\"disabled\"`; other harness values pass through.",
+            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, `\"disabled\"`, or `\"enabled\"` (on, connection unknown); other harness values pass through.",
             "title": "Status",
             "type": "string"
           }
@@ -5278,6 +5297,19 @@
               "$ref": "#/components/schemas/ImportedSessionRef"
             },
             "title": "Sessions",
+            "type": "array"
+          },
+          "skipped": {
+            "default": 0,
+            "format": "int64",
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "skipped_sessions": {
+            "items": {
+              "$ref": "#/components/schemas/ImportFailureRef"
+            },
+            "title": "Skipped Sessions",
             "type": "array"
           }
         },
@@ -8736,6 +8768,42 @@
         "title": "ScheduledTaskPermissionObject",
         "type": "object"
       },
+      "ScheduledTaskPolicyInput": {
+        "additionalProperties": false,
+        "description": "One policy a task gives the sessions its runs start.",
+        "properties": {
+          "factory_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Factory Params"
+          },
+          "handler": {
+            "maxLength": 512,
+            "pattern": "^[a-zA-Z_]\\w*(\\.[a-zA-Z_]\\w*)+$",
+            "title": "Handler",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "handler"
+        ],
+        "title": "ScheduledTaskPolicyInput",
+        "type": "object"
+      },
       "ScheduledTaskRunStats": {
         "description": "A scheduled task's runs per day over a range of days ending today.",
         "properties": {
@@ -9178,6 +9246,11 @@
             },
             "title": "Scheduled Task Overlap Modes",
             "type": "array"
+          },
+          "scheduled_task_policies": {
+            "default": false,
+            "title": "Scheduled Task Policies",
+            "type": "boolean"
           },
           "scheduled_task_projects": {
             "default": false,
@@ -12635,6 +12708,12 @@
       "SessionLiveMCPServers": {
         "description": "The MCP connections a session's running harness reports.",
         "properties": {
+          "can_toggle": {
+            "default": false,
+            "description": "`True` when the harness can enable and disable servers in place.",
+            "title": "Can Toggle",
+            "type": "boolean"
+          },
           "detail": {
             "anyOf": [
               {
@@ -12650,6 +12729,12 @@
           "live": {
             "description": "`True` when the harness answered; `servers` is then current.",
             "title": "Live",
+            "type": "boolean"
+          },
+          "partial": {
+            "default": false,
+            "description": "`True` when `servers` lists only some servers, e.g. claude-native's disabled ones and those it has already seen enabled; an omitted server is then enabled with no known connection state, not unloaded.",
+            "title": "Partial",
             "type": "boolean"
           },
           "reason": {
@@ -15945,6 +16030,29 @@
         "title": "SetDefaultTimezoneRequest",
         "type": "object"
       },
+      "SetLiveMCPServerEnabledRequest": {
+        "additionalProperties": false,
+        "description": "Body for enabling or disabling one MCP server in a session's running harness.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "enabled"
+        ],
+        "title": "SetLiveMCPServerEnabledRequest",
+        "type": "object"
+      },
       "SetProactiveAgentPrompt": {
         "additionalProperties": false,
         "description": "Body of a prompt change; `null` restores the bundled prompt.",
@@ -17390,6 +17498,21 @@
               }
             ],
             "title": "Permission Mode"
+          },
+          "policies": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ScheduledTaskPolicyInput"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policies"
           },
           "project_id": {
             "anyOf": [
@@ -21558,7 +21681,7 @@
     },
     "/v1/imports/local/stream": {
       "post": {
-        "description": "Stream local transcripts from a chosen host.\n\nSame import as the buffered `POST /v1/imports/local`, but responds with\nNDJSON: one `{\"event\": \"session\", ...}` line per newly imported session\nas its frame lands, so the caller lists sessions as they arrive rather\nthan waiting out the whole batch. Each session that could not be imported\nemits one `{\"event\": \"failed\", \"external_session_id\", \"source\", \"reason\", \"code\", \"retryable\"}` line (after the successes), and a\nterminal `{\"event\": \"done\", ...}` carries the tally plus the full\n`failures` list. A mid-stream failure emits `{\"event\": \"error\", \"error_id\", \"message\", \"code\", \"retryable\"}` before `done` (the\nsessions read so far are already committed and a retry is idempotent).\nRequest validation still fails ahead of the stream with the usual HTTP\nerror.",
+        "description": "Stream local transcripts from a chosen host.\n\nSame import as the buffered `POST /v1/imports/local`, but responds with\nNDJSON: one `{\"event\": \"session\", ...}` line per newly imported session\nas its save finishes (several may save at once, so not in the host's\norder), so the caller lists sessions as they arrive rather than waiting out\nthe whole batch. While `import_progress` is on, `{\"event\": \"progress\", \"done\", \"total\"}` lines report how far the host has got. Each session that\ncould not be imported emits one `{\"event\": \"failed\", \"external_session_id\", \"source\", \"reason\", \"code\", \"retryable\"}` line (after the successes), and a\nterminal `{\"event\": \"done\", ...}` carries the tally plus the full\n`failures` list. A mid-stream failure emits `{\"event\": \"error\", \"error_id\", \"message\", \"code\", \"retryable\"}` before `done` (the\nsessions read so far are already committed and a retry is idempotent). A\nstream that reaches its time limit ends this way with `code`\n`time_limit_reached`, and `done` carries `\"complete\": false`.\nRequest validation still fails ahead of the stream with the usual HTTP\nerror.",
         "operationId": "import_local_sessions_stream_v1_imports_local_stream_post",
         "requestBody": {
           "content": {
@@ -23306,7 +23429,7 @@
     },
     "/v1/scheduled-tasks": {
       "get": {
-        "description": "List the caller's scheduled tasks.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.",
+        "description": "List the caller's scheduled tasks, oldest first.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nWith *limit* or *after*, returns one page (default 50) and its `next_cursor`;\na page can be short, or empty while `next_cursor` is set. Without either it\nreturns every task, read in bounded batches, and `next_cursor` is `null`.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.",
         "operationId": "list_scheduled_tasks_v1_scheduled_tasks_get",
         "parameters": [
           {
@@ -23322,6 +23445,43 @@
               "title": "Kind",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "description": "Cursor: a previous page's next_cursor",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cursor: a previous page's next_cursor",
+              "title": "After"
+            }
           }
         ],
         "responses": {
@@ -23329,13 +23489,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": {
-                    "items": {
-                      "additionalProperties": true,
-                      "type": "object"
-                    },
-                    "type": "array"
-                  },
+                  "additionalProperties": true,
                   "title": "Response List Scheduled Tasks V1 Scheduled Tasks Get",
                   "type": "object"
                 }
@@ -23513,7 +23667,7 @@
     },
     "/v1/scheduled-tasks/shared": {
       "get": {
-        "description": "List one page of the automations other users shared with the caller.\n\nA grant to the caller or to any of their groups counts, and each automation is\nlisted once, ordered by ID. Deleted automations, reminders and the caller's own\nautomations are left out, so a page can be short, or empty while\n`next_cursor` is set. Each item has the list's shape with `viewer_role`\n`\"viewer\"` and the owner's `owner_display_name`. Empty on a server that\ncannot share automations and for the local user. Unlike the owner's list, this\ndoesn't fail stale running runs, so it reads one run per automation.\n\n**Returns:** `{\"scheduled_tasks\": [...], \"next_cursor\": str|null}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent's request; 422 for a malformed cursor.",
+        "description": "List one page of the automations other users shared with the caller.\n\nWith project_id, list the project's owner-filed automations using live project\nread access. Each page examines at most limit physical owner rows, including\ndeleted and unrelated rows; empty pages can have a continuation.\n\nA grant to the caller or to any of their groups counts, and each automation is\nlisted once, ordered by ID. Deleted automations, reminders and the caller's own\nautomations are left out, so a page can be short, or empty while\n`next_cursor` is set. Each item has the list's shape with `viewer_role`\n`\"viewer\"` and the owner's `owner_display_name`. Empty on a server that\ncannot share automations and for the local user. Unlike the owner's list, this\ndoesn't fail stale running runs, so it reads one run per automation.\n\n**Returns:** `{\"scheduled_tasks\": [...], \"next_cursor\": str|null}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent's request; 422 for a malformed cursor.",
         "operationId": "list_shared_scheduled_tasks_v1_scheduled_tasks_shared_get",
         "parameters": [
           {
@@ -23530,6 +23684,23 @@
             }
           },
           {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
             "description": "Cursor: a previous page's next_cursor",
             "in": "query",
             "name": "after",
@@ -23537,7 +23708,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 64,
+                  "maxLength": 256,
                   "type": "string"
                 },
                 {
@@ -26818,6 +26989,59 @@
           }
         },
         "summary": "Get Live Mcp Servers",
+        "tags": [
+          "session_mcp_servers"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/live-mcp-servers/enabled": {
+      "post": {
+        "description": "Enable or disable one MCP server in the session's running harness.\n\nclaude-native runs Claude Code's own `/mcp enable|disable`, which saves\nthe choice for the session's project folder.",
+        "operationId": "set_live_mcp_server_enabled_v1_sessions__session_id__live_mcp_servers_enabled_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetLiveMCPServerEnabledRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLiveMCPServers"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Live Mcp Server Enabled",
         "tags": [
           "session_mcp_servers"
         ]

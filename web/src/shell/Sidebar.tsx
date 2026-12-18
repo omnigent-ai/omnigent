@@ -45,6 +45,7 @@ import { apiRoleId, personName } from "@/projectHome/factoryTicketLabels";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
   useFactorySessionRole,
+  useSidebarTeamSessions,
   useFactorySessionProjectFixed,
 } from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
@@ -2302,7 +2303,7 @@ function ProjectFolder({
     if (expanded) registerFolder(name, watchedRows);
   }, [expanded, name, watchedRows, registerFolder]);
   useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
-  const conversations = useMemo(() => {
+  const mergedRows = useMemo(() => {
     // Union the folder's own pages with its members from the globally-loaded
     // window, window rows winning: those carry the move overlay
     // (useMoveToProject), so a just-filed session shows here immediately
@@ -2312,10 +2313,14 @@ function ProjectFolder({
     for (const row of applyLocalResolutions(query.data?.pages.flatMap((page) => page.data) ?? []))
       byId.set(row.id, row);
     for (const c of windowConversations) byId.set(c.id, c);
+    return [...byId.values()];
+  }, [query.data, windowConversations, applyLocalResolutions]);
+  const visibleRows = useSidebarTeamSessions(mergedRows);
+  const conversations = useMemo(() => {
     // Pins take precedence over live folders.
     return orderSessionFamilies(
       sortConversations(
-        [...byId.values()].filter(
+        visibleRows.filter(
           (c) =>
             (c.archived === true) === archived &&
             sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns) &&
@@ -2328,9 +2333,7 @@ function ProjectFolder({
       ),
     );
   }, [
-    query.data,
-    windowConversations,
-    applyLocalResolutions,
+    visibleRows,
     pinnedSet,
     activeOverride,
     frozenSortKeys,
@@ -3206,11 +3209,14 @@ function ConversationList({
   // sessions render in their own group at the bottom (below "Shared with
   // me"); a pinned-then-archived session shows under Archived, not Pinned.
   const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
-  const loadedSections = useMemo(() => {
+  const mergedRows = useMemo(() => {
     // Merge the server pinned set in, so a pinned session outside the loaded
     // paginated window still renders. Dedupe by id: a pinned session is usually
     // also present in the paginated list, and merging both would render it twice.
-    const allWithPinned = dedupeConversationsById([...allConversations, ...pinnedConversations]);
+    return dedupeConversationsById([...allConversations, ...pinnedConversations]);
+  }, [allConversations, pinnedConversations]);
+  const allWithPinned = useSidebarTeamSessions(mergedRows);
+  const loadedSections = useMemo(() => {
     const notArchived = allWithPinned.filter((c) => c.archived !== true);
     // An archived open session lists on the live views too, wherever its row
     // came from; Pinned and project folders keep showing only live sessions.
@@ -3383,9 +3389,8 @@ function ConversationList({
     // status buckets read.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    allConversations,
+    allWithPinned,
     activeRootSessionId,
-    pinnedConversations,
     pinnedSet,
     activeOverride,
     frozenKeys,
@@ -7535,10 +7540,8 @@ function ConversationRowImpl({
   const isProvisionalLabel =
     pendingTitle === null && conversation.title == null && optimisticTitle !== undefined;
   const hasDraft = useHasSessionDraft(conversation.id);
-  const { sessionState, unread, hasUnseenMessages, isMuted } = useSessionIndicatorState(
-    conversation,
-    isActive,
-  );
+  const { sessionState, unread, hasUnseenMessages, isMuted, isIdleStopped } =
+    useSessionIndicatorState(conversation, isActive);
   const canMarkUnread = !unread;
   // Drafts share the row's trailing indicator slot, but the active session's
   // composer already makes its draft visible. Live session state wins while
@@ -7584,6 +7587,7 @@ function ConversationRowImpl({
     TRAILING_SLOT_LAYOUT[trailingSlotKind(sessionState, hasSessionIndicator, showUpdated)];
   const showHarness = show.includes("harness");
   const factoryRole = useFactorySessionRole({
+    sidebar: true,
     sessionId: conversation.id,
     projectId: conversation.project_id,
     labels: conversation.labels,
@@ -7794,11 +7798,12 @@ function ConversationRowImpl({
             (conversation.nested_draft_source_id ||
               conversation.project_draft_name !== undefined) &&
               "italic",
-            isMuted && "text-muted-foreground",
+            (isMuted || isIdleStopped) && "text-muted-foreground",
           )}
         >
           {label}
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
+          {isIdleStopped && <span className="sr-only">Agent stopped after being idle</span>}
         </span>
         {familyMenuCount !== undefined && (
           <span
@@ -8524,7 +8529,10 @@ function ConversationRowImpl({
 // these (not object identity), so a live-updates merge that only touches an
 // unrendered field (e.g. an updated_at bump) doesn't re-render the row.
 // Keep in sync with the row + its helpers (conversationDisplayLabel,
-// getSessionState, isOwnedByViewer, isSessionStoppable).
+// getSessionState, isOwnedByViewer, isSessionStoppable, isSessionIdleStopped).
+// Liveness and `created_at` are rendered indirectly — the idle-stopped
+// dimming reads them — and a runner's idle shutdown changes them without any
+// other field moving.
 const RENDERED_CONVERSATION_FIELDS: readonly (keyof Conversation)[] = [
   "id",
   "title",
@@ -8544,6 +8552,9 @@ const RENDERED_CONVERSATION_FIELDS: readonly (keyof Conversation)[] = [
   "project_draft_name",
   "shared_with_others",
   "family",
+  "runner_online",
+  "host_online",
+  "created_at",
 ];
 
 function conversationRenderEqual(a: Conversation, b: Conversation): boolean {

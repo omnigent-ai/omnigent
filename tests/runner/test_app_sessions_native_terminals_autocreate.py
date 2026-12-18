@@ -4855,7 +4855,7 @@ async def test_auto_create_claude_side_chat_boundary_follows_copied_history_that
         if "message" in record
     ]
     assert texts == [
-        ("Use the parent's skill to run the checks.", False),
+        ("Use the parent's skill to run the checks.", True),
         (SIDE_REFERENCE_ONLY_INSTRUCTIONS, True),
         ("Hi", False),
     ]
