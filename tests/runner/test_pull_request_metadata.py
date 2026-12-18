@@ -463,6 +463,7 @@ def test_the_capability_check_runs_on_its_own_thread_and_lists_nothing_until_it_
     assert metadata.capability_features() == (
         metadata.CAPABILITY,
         metadata.REVALIDATE_CAPABILITY,
+        metadata.COLD_FILL_CAPABILITY,
     )
     assert threads == ["pull-request-metadata-check"]
     assert gh.calls == [["auth", "token", "--help"]]
@@ -496,6 +497,7 @@ def test_a_capability_check_gh_couldnt_answer_isnt_kept(
     assert metadata.capability_features() == (
         metadata.CAPABILITY,
         metadata.REVALIDATE_CAPABILITY,
+        metadata.COLD_FILL_CAPABILITY,
     )
     assert len(gh.calls) == 2
 
@@ -507,6 +509,7 @@ def test_the_capability_is_listed_only_where_logins_can_be_named(
     assert metadata.capability_features() == (
         metadata.CAPABILITY,
         metadata.REVALIDATE_CAPABILITY,
+        metadata.COLD_FILL_CAPABILITY,
     )
 
     monkeypatch.setattr(github, "_in_sandbox", lambda: True)

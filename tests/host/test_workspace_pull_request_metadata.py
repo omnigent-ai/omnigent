@@ -129,6 +129,7 @@ def test_the_capability_is_listed_with_pull_requests_where_logins_can_be_named(
 
     assert metadata.CAPABILITY in workspace_service.capabilities(pull_requests=True)
     assert metadata.REVALIDATE_CAPABILITY in workspace_service.capabilities(pull_requests=True)
+    assert metadata.COLD_FILL_CAPABILITY in workspace_service.capabilities(pull_requests=True)
     assert metadata.CAPABILITY not in workspace_service.capabilities(pull_requests=False)
     monkeypatch.setattr(github, "_in_sandbox", lambda: True)
     assert metadata.CAPABILITY not in workspace_service.capabilities(pull_requests=True)
