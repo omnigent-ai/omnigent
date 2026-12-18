@@ -1243,7 +1243,9 @@ Cross-harness journeys:
   `tests/e2e/test_pi_extension_ui_round_trip.py::test_real_pi_dialog_answers_and_continues`
   runs real SDK and native Pi through an isolated server/runner with a scripted
   provider, sandbox disabled: all four dialog types, confirmation decline,
-  literal editor text, editor rejection and later-turn history. Pending cards
+  literal editor text, editor rejection and later-turn history. Native Pi first
+  asks in Chat to trust the workspace; that answer resolves Pi's own startup
+  trust picker before the project extension loads. Pending cards
   and the API sidebar count must clear after answers and native cancellation
   (after the reconnect grace period).
   `tests/e2e_ui/approvals/test_pi_extension_ui.py` checks confirmation layout

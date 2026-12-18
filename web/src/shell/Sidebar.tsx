@@ -45,6 +45,7 @@ import { apiRoleId, personName } from "@/projectHome/factoryTicketLabels";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
   useFactorySessionRole,
+  useSidebarTeamSessions,
   useFactorySessionProjectFixed,
 } from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
@@ -2302,7 +2303,7 @@ function ProjectFolder({
     if (expanded) registerFolder(name, watchedRows);
   }, [expanded, name, watchedRows, registerFolder]);
   useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
-  const conversations = useMemo(() => {
+  const mergedRows = useMemo(() => {
     // Union the folder's own pages with its members from the globally-loaded
     // window, window rows winning: those carry the move overlay
     // (useMoveToProject), so a just-filed session shows here immediately
@@ -2312,10 +2313,14 @@ function ProjectFolder({
     for (const row of applyLocalResolutions(query.data?.pages.flatMap((page) => page.data) ?? []))
       byId.set(row.id, row);
     for (const c of windowConversations) byId.set(c.id, c);
+    return [...byId.values()];
+  }, [query.data, windowConversations, applyLocalResolutions]);
+  const visibleRows = useSidebarTeamSessions(mergedRows);
+  const conversations = useMemo(() => {
     // Pins take precedence over live folders.
     return orderSessionFamilies(
       sortConversations(
-        [...byId.values()].filter(
+        visibleRows.filter(
           (c) =>
             (c.archived === true) === archived &&
             sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns) &&
@@ -2328,9 +2333,7 @@ function ProjectFolder({
       ),
     );
   }, [
-    query.data,
-    windowConversations,
-    applyLocalResolutions,
+    visibleRows,
     pinnedSet,
     activeOverride,
     frozenSortKeys,
@@ -3206,11 +3209,14 @@ function ConversationList({
   // sessions render in their own group at the bottom (below "Shared with
   // me"); a pinned-then-archived session shows under Archived, not Pinned.
   const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
-  const loadedSections = useMemo(() => {
+  const mergedRows = useMemo(() => {
     // Merge the server pinned set in, so a pinned session outside the loaded
     // paginated window still renders. Dedupe by id: a pinned session is usually
     // also present in the paginated list, and merging both would render it twice.
-    const allWithPinned = dedupeConversationsById([...allConversations, ...pinnedConversations]);
+    return dedupeConversationsById([...allConversations, ...pinnedConversations]);
+  }, [allConversations, pinnedConversations]);
+  const allWithPinned = useSidebarTeamSessions(mergedRows);
+  const loadedSections = useMemo(() => {
     const notArchived = allWithPinned.filter((c) => c.archived !== true);
     // An archived open session lists on the live views too, wherever its row
     // came from; Pinned and project folders keep showing only live sessions.
@@ -3383,9 +3389,8 @@ function ConversationList({
     // status buckets read.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    allConversations,
+    allWithPinned,
     activeRootSessionId,
-    pinnedConversations,
     pinnedSet,
     activeOverride,
     frozenKeys,
@@ -7582,6 +7587,7 @@ function ConversationRowImpl({
     TRAILING_SLOT_LAYOUT[trailingSlotKind(sessionState, hasSessionIndicator, showUpdated)];
   const showHarness = show.includes("harness");
   const factoryRole = useFactorySessionRole({
+    sidebar: true,
     sessionId: conversation.id,
     projectId: conversation.project_id,
     labels: conversation.labels,

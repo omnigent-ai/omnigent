@@ -336,11 +336,13 @@ class SqlAlchemyAgentStore(AgentStore):
         """
         with self._session("select_agent_by_name") as session:
             row = session.execute(
-                select(SqlAgent).where(
+                select(SqlAgent)
+                .where(
                     SqlAgent.workspace_id == current_workspace_id(),
                     SqlAgent.name == name,
                     SqlAgent.kind == encode_agent_kind("server"),
                 )
+                .limit(2)
             ).scalar_one_or_none()
             return sql_agent_to_entity(row) if row else None
 
@@ -412,18 +414,22 @@ class SqlAlchemyAgentStore(AgentStore):
                 has_more=has_more,
             )
 
-    def get_many(self, agent_ids: builtins.list[str]) -> dict[str, Agent]:
+    def get_many(
+        self, agent_ids: builtins.list[str], *, include_project: bool = False
+    ) -> dict[str, Agent]:
         """Batch-fetch agents in the current workspace, omitting missing ids."""
         if not agent_ids:
             return {}
+        statement = select(SqlAgent).where(
+            SqlAgent.workspace_id == current_workspace_id(),
+            SqlAgent.id.in_(agent_ids),
+        )
+        if include_project:
+            from sqlalchemy.orm import undefer
+
+            statement = statement.options(undefer(SqlAgent.project_id))
         with self._session("load_agents") as session:
-            rows = session.execute(
-                select(SqlAgent).where(
-                    SqlAgent.workspace_id == current_workspace_id(),
-                    SqlAgent.id.in_(agent_ids),
-                )
-            ).scalars()
-            return {row.id: sql_agent_to_entity(row) for row in rows}
+            return {row.id: sql_agent_to_entity(row) for row in session.scalars(statement)}
 
     def get_names(self, agent_ids: builtins.list[str]) -> dict[str, str]:
         """

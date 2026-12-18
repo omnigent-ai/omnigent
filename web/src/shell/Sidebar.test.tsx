@@ -561,10 +561,19 @@ describe("Sidebar session list", () => {
     const lead = conv("lead_session", "claude-native-ui", {
       project_id: projectId,
       labels: { "omnigent.project_identity_id": "00000000000000000000000000000001" },
+      family: { id: "team", representative_id: "lead_session", pinned: false },
     });
-    const ordinary = conv("ordinary_session", "codex-native-ui", { project_id: projectId });
+    const ordinary = conv("ordinary_session", "codex-native-ui", {
+      project_id: projectId,
+      family: { id: "ordinary", representative_id: "ordinary_session", pinned: false },
+    });
+    const child = (parent: Conversation) =>
+      conv(parent.id + "_child", "codex-native-ui", {
+        project_id: projectId,
+        family: parent.family,
+      });
     const personal = conv("personal_session", "codex-native-ui", { labels: roleLabels });
-    mockConversations([role, lead, ordinary, personal]);
+    mockConversations([role, lead, child(lead), ordinary, child(ordinary), personal]);
     let roleName = "Reviewer";
     let projectEnabled = true;
     let unavailable = false;
@@ -604,7 +613,18 @@ describe("Sidebar session list", () => {
     const row = (title: string) => screen.getByText(title).closest("li")!;
     const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
     await waitFor(() => expect(rowAvatar()).toHaveTextContent("R"));
-    expect(within(row(lead.id)).getByTestId("factory-avatar")).toHaveTextContent("L");
+    // The old reviewer session stays visible. Only the current Lead's family belongs in Team.
+    await waitFor(() => expect(screen.queryByText(lead.id)).toBeNull());
+    expect(screen.queryByText(child(lead).id)).toBeNull();
+    expect(screen.getByText(child(ordinary).id)).toBeVisible();
+    const newRole = conv("new_review_session", "codex-native-ui", {
+      project_id: projectId,
+      labels: roleLabels,
+    });
+    mockConversations([role, lead, ordinary, personal, newRole]);
+    sidebar.refresh();
+    expect(screen.queryByText(newRole.id)).toBeNull();
+    expect(rowAvatar()).toHaveTextContent("R");
     for (const session of [ordinary, personal]) {
       expect(within(row(session.id)).queryByTestId("factory-avatar")).not.toBeInTheDocument();
     }
@@ -787,6 +807,66 @@ describe("Sidebar session list", () => {
     await act(async () => {});
     expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
     expect(requests).toHaveLength(0);
+  });
+
+  it("checks missing heads once per known Factory project and remembers a refused roster", async () => {
+    const child = (projectId: string, id: string) =>
+      conv(id, "worker", {
+        project_id: projectId,
+        family: { id: projectId, representative_id: projectId + "-head", pinned: false },
+      });
+    const reads: string[] = [];
+    const original = identity.authenticatedFetch;
+    const fetch = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementation(async (path, init) => {
+        if (path === "/v1/projects/order") return original(path, init);
+        reads.push(String(path));
+        if (String(path).includes("/refused/")) return new Response(null, { status: 403 });
+        return Response.json({
+          data: [{ id: "orchestrator", is_lead: true, active_session_id: "team-head" }],
+          next_cursor: null,
+        });
+      });
+    onTestFinished(() => fetch.mockRestore());
+    const rows = [
+      conv("grandchild", "worker", { project_id: "team", parent_session_id: "middle" }),
+      conv("middle", "worker", { project_id: "team", parent_session_id: "team-head" }),
+      child("team", "first"),
+      child("team", "second"),
+      child("refused", "visible"),
+      child("ordinary", "ordinary-child"),
+      child("complete", "complete-child"),
+      conv("complete-head", "agent", { project_id: "complete" }),
+    ];
+    const info = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    mockConversations(rows);
+    const sidebar = renderSidebar(true, "/", undefined, info);
+    act(() => {
+      for (const id of ["team", "refused", "complete"]) {
+        sidebar.queryClient.setQueryData(factoryKeys.settings(id), { enabled: true });
+      }
+    });
+    await waitFor(() => expect(screen.queryByText("first")).toBeNull());
+    expect(screen.queryByText("second")).toBeNull();
+    expect(screen.queryByText("grandchild")).toBeNull();
+    expect(screen.getByText("ordinary-child")).toBeVisible();
+    expect(screen.getByText("visible")).toBeVisible();
+    await waitFor(() =>
+      expect(sidebar.queryClient.getQueryState(factoryKeys.identities("refused"))?.status).toBe(
+        "error",
+      ),
+    );
+    sidebar.unmount();
+    mockConversations([child("refused", "later")]);
+    const remounted = renderSidebar(true, "/", undefined, info);
+    remounted.queryClient.setQueryData(factoryKeys.settings("refused"), { enabled: true });
+    remounted.refresh();
+    expect(screen.getByText("later")).toBeVisible();
+    expect(reads.sort()).toEqual([
+      "/v1/projects/refused/identities?limit=100",
+      "/v1/projects/team/identities?limit=100",
+    ]);
   });
 
   it("does not mark sessions shared with the viewer, in the list or under Pinned", () => {

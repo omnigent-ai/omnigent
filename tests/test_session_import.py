@@ -34,7 +34,11 @@ from omnigent.session_import.local import (
     load_pi_session,
     load_qwen_session,
 )
-from omnigent.session_import.models import LocalSessionImport, SessionImportNotFoundError
+from omnigent.session_import.models import (
+    LocalSessionImport,
+    SessionImportEmptyError,
+    SessionImportNotFoundError,
+)
 from tests._helpers.claude_compaction import claude_record, retained_compaction_transcript
 from tests._helpers.codex_rollout import (
     CodexRollout,
@@ -640,6 +644,31 @@ def test_load_opencode_session_without_history(monkeypatch: pytest.MonkeyPatch) 
     _use_import_client(monkeypatch, fake)
     with pytest.raises(SessionImportNotFoundError, match="no importable history"):
         load_opencode_session("ses_empty")
+
+
+def test_load_opencode_session_with_a_message_type_that_is_not_a_string_is_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeImportClient(
+        session=OpenCodeSession(id="ses_bad", raw={"id": "ses_bad"}),
+        messages=[{"id": "msg_b", "type": 5, "text": "kept", "time": {"created": 1}}],
+    )
+    _use_import_client(monkeypatch, fake)
+    with pytest.raises(json.JSONDecodeError):
+        load_opencode_session("ses_bad")
+
+
+def test_load_opencode_session_with_an_unrecognised_message_type_is_skipped_as_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A decodable message of a type the loader doesn't convert is skipped, as before."""
+    fake = _FakeImportClient(
+        session=OpenCodeSession(id="ses_mystery", raw={"id": "ses_mystery"}),
+        messages=[{"id": "msg_m", "type": "mystery", "text": "kept", "time": {"created": 1}}],
+    )
+    _use_import_client(monkeypatch, fake)
+    with pytest.raises(SessionImportEmptyError):
+        load_opencode_session("ses_mystery")
 
 
 def test_load_claude_session_normalizes_parent_transcript(tmp_path: Path) -> None:
@@ -2681,6 +2710,140 @@ def test_load_codex_session_ignores_a_history_base_with_an_invalid_cutoff(
     assert _codex_item_texts(imported) == ["child question", "child answer"]
 
 
+def test_a_malformed_base_record_does_not_shift_the_fork_cutoff(tmp_path: Path) -> None:
+    """A malformed record before the cutoff keeps its place, so a later record stays past it."""
+    base_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child_id = "019f680e-3edc-7fa3-9d50-1c4be395fa27"
+    stamp = "2026-10-02T00:00:00.000Z"
+
+    def user(text: str) -> dict[str, object]:
+        message = {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+        return {"timestamp": stamp, "type": "response_item", "payload": message}
+
+    base_lines = [
+        {"timestamp": stamp, "type": "session_meta", "payload": {"id": base_id, "cwd": "/repo"}},
+        # No top-level type: malformed, and it occupies position 1.
+        {"timestamp": stamp, "payload": {"type": "message", "role": "user", "content": []}},
+        # Position 2 is past the cutoff of 2.
+        user("inherited past cutoff"),
+    ]
+    child_lines = [
+        {
+            "timestamp": stamp,
+            "type": "session_meta",
+            "payload": {
+                "id": child_id,
+                "cwd": "/repo",
+                "history_base": {"thread_id": base_id, "end_ordinal_exclusive": 2},
+            },
+        },
+        user("own question"),
+    ]
+    sessions = tmp_path / "sessions" / "2026" / "10" / "02"
+    sessions.mkdir(parents=True)
+    base_path = sessions / f"rollout-2026-10-02T00-00-00-{base_id}.jsonl"
+    fork_path = sessions / f"rollout-2026-10-02T10-30-00-{child_id}.jsonl"
+    base_path.write_text("".join(json.dumps(line) + "\n" for line in base_lines), encoding="utf-8")
+    fork_path.write_text(
+        "".join(json.dumps(line) + "\n" for line in child_lines), encoding="utf-8"
+    )
+
+    imported = load_codex_session(child_id, codex_home=tmp_path)
+
+    assert _codex_item_texts(imported) == ["own question"]
+
+
+_FORK_STAMP = "2026-10-02T00:00:00.000Z"
+_FORK_DAMAGE = {
+    "payload-only": json.dumps(
+        {"timestamp": _FORK_STAMP, "payload": {"type": "message", "role": "user", "content": []}}
+    ).encode()
+    + b"\n",
+    "not-json": b"not-json\n",
+}
+# An unfinished last line, as a writer leaves it when it is cut off mid-record.
+_FORK_TORN_TAIL = (
+    b'{"timestamp": "2026-10-02T00:00:00.000Z", "type": "response_item", '
+    b'"payload": {"type": "message", "role": "user", "content": [{"text": "hel'
+)
+
+
+_FORK_TURN = (
+    json.dumps(
+        {
+            "timestamp": _FORK_STAMP,
+            "type": "turn_context",
+            "payload": {"turn_id": "t0", "cwd": "/repo"},
+        }
+    ).encode()
+    + b"\n"
+)
+
+
+def _write_fork_pair(tmp_path: Path, base_after_meta: list[bytes], cutoff: int) -> str:
+    """A base whose first record is its metadata, then ``base_after_meta`` (each element with
+    its own newline), and a metadata-only child inheriting it up to ``cutoff``."""
+    base_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child_id = "019f680e-3edc-7fa3-9d50-1c4be395fa27"
+    meta = json.dumps(
+        {"timestamp": _FORK_STAMP, "type": "session_meta", "payload": {"id": base_id}}
+    ).encode()
+    child = json.dumps(
+        {
+            "timestamp": _FORK_STAMP,
+            "type": "session_meta",
+            "payload": {
+                "id": child_id,
+                "cwd": "/repo",
+                "history_base": {"thread_id": base_id, "end_ordinal_exclusive": cutoff},
+            },
+        }
+    ).encode()
+    sessions = tmp_path / "sessions" / "2026" / "10" / "02"
+    sessions.mkdir(parents=True, exist_ok=True)
+    # Each element carries its own newline, so a torn tail really is unterminated.
+    base_lines = [meta + b"\n", *base_after_meta]
+    (sessions / f"rollout-2026-10-02T00-00-00-{base_id}.jsonl").write_bytes(b"".join(base_lines))
+    (sessions / f"rollout-2026-10-02T10-30-00-{child_id}.jsonl").write_bytes(child + b"\n")
+    return child_id
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param([_FORK_TURN, _FORK_DAMAGE["payload-only"]], id="payload-only-record"),
+        pytest.param([_FORK_TURN, _FORK_DAMAGE["not-json"]], id="not-json-line"),
+        pytest.param([_FORK_TURN, _FORK_TORN_TAIL], id="torn-tail"),
+    ],
+)
+def test_damage_at_or_past_a_fork_cutoff_leaves_a_metadata_only_child_empty(
+    tmp_path: Path, tail: list[bytes]
+) -> None:
+    """Damage at position 2 is past a cutoff of 2, so the child never reads it."""
+    child_id = _write_fork_pair(tmp_path, tail, cutoff=2)
+    with pytest.raises(SessionImportEmptyError):
+        load_codex_session(child_id, codex_home=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(_FORK_DAMAGE["payload-only"], id="payload-only-record"),
+        pytest.param(_FORK_DAMAGE["not-json"], id="not-json-line"),
+    ],
+)
+def test_damage_before_a_fork_cutoff_still_counts(tmp_path: Path, damage: bytes) -> None:
+    """Damage the child inherits is malformed history, so it isn't reported as empty."""
+    # Position 2 is the cutoff; the damage sits at position 1, inside it.
+    child_id = _write_fork_pair(tmp_path, [damage], cutoff=2)
+    with pytest.raises(json.JSONDecodeError):
+        load_codex_session(child_id, codex_home=tmp_path)
+
+
 def test_load_codex_session_imports_fork_alone_when_base_rollout_is_missing(
     tmp_path: Path,
 ) -> None:
@@ -2831,7 +2994,7 @@ def test_load_codex_session_rejects_empty_history(tmp_path: Path) -> None:
     rollout.parent.mkdir(parents=True)
     rollout.write_text("not-json\n", encoding="utf-8")
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(json.JSONDecodeError):
         load_codex_session(session_id, codex_home=tmp_path)
 
 
@@ -3332,7 +3495,7 @@ def test_load_qwen_session_rejects_malformed_links(
         "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
     )
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(FileNotFoundError, match="broken parent chain"):
         load_qwen_session(session_id, qwen_home=tmp_path)
 
 
@@ -3602,7 +3765,7 @@ def test_load_pi_session_rejects_an_orphaned_active_leaf(tmp_path: Path) -> None
         "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
     )
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(FileNotFoundError, match="broken parent chain"):
         load_pi_session(session_id, pi_home=tmp_path)
 
 
