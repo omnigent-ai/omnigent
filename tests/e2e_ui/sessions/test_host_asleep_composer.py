@@ -30,7 +30,7 @@ The same view also offers **Reconnect host**, which asks the real server to
 wake the host with a ``retry_session`` event instead of sending a message.
 Merely opening a session to read messages does not wake the sandbox. The
 wake's progress shows only in the composer's host status dot, which spins until
-the host is online; there is no toast unless the wake fails.
+the host is online; there is no toast unless the wake fails or times out.
 """
 
 from __future__ import annotations
@@ -345,7 +345,7 @@ def test_failed_wake_restores_dot_and_reports_error(
         ),
     )
     expect(
-        page.get_by_text("Couldn't reconnect the sandbox: Arclet sandbox didn't start.")
+        page.get_by_text(re.compile(r"^Couldn't resume the sandbox: \w+ sandbox didn't start\.$"))
     ).to_be_visible(timeout=15_000)
     _expect_host_status(page, "offline", tooltip="Asleep — wakes on next message")
     # The failed wake isn't retried on its own; Reconnect host sends a new one.
@@ -395,15 +395,15 @@ def test_session_opened_mid_wake_spins_dot_through_server_stage(
     _expect_host_status(page, "online", tooltip="Connected")
 
 
-def test_wake_stuck_on_stage_brings_reconnect_host_back(
+def test_wake_stuck_on_stage_times_out_and_brings_reconnect_host_back(
     request: pytest.FixtureRequest,
     seeded_session: tuple[str, str],
 ) -> None:
-    """A wake stuck on launch progress lets Reconnect host return, with no toast.
+    """A wake stuck on launch progress times out with Retry, and Reconnect host returns.
 
     The server keeps reporting ``provisioning`` and never answers the wake, as
     when an Arclet box never dials in. The page clock jumps past the wake's
-    stage limit instead of waiting it out.
+    time limit instead of waiting it out.
 
     :param request: Supplies the recorded ``page`` after server setup.
     :param seeded_session: ``(base_url, session_id)`` for a real server-backed
@@ -432,20 +432,24 @@ def test_wake_stuck_on_stage_brings_reconnect_host_back(
     page.keyboard.press("Escape")
 
     page.clock.fast_forward("05:01")
+    expect(toasts).to_have_count(1)
+    expect(
+        toasts.filter(has_text="The sandbox didn't come online. Try resuming it again.")
+    ).to_be_visible()
+    expect(toasts.get_by_role("button", name="Retry")).to_be_visible()
+    # The server's stage keeps the dot spinning.
     _expect_host_status(page, "starting", tooltip="Provisioning sandbox")
     _open_host_menu(page, "starting")
     expect(page.get_by_role("menuitem", name="Reconnect host")).to_be_visible()
     page.wait_for_timeout(_HOLD_MS)
     page.keyboard.press("Escape")
-    expect(toasts).to_have_count(0)
 
-    # The released wake's late answer doesn't start it again: Reconnect host stays.
+    # The timed-out wake's late answer doesn't start it again: Reconnect host stays.
     wake.fulfill(status=200, json={"queued": False, "recovered": True})
     _expect_host_status(page, "starting", tooltip="Provisioning sandbox")
     _open_host_menu(page, "starting")
     expect(page.get_by_role("menuitem", name="Reconnect host")).to_be_visible()
     page.keyboard.press("Escape")
-    expect(toasts).to_have_count(0)
 
 
 # Slows typing to a readable pace, only when recording.

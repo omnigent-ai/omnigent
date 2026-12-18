@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   reduceSandboxResume,
   sandboxResumeDisplay,
+  SANDBOX_RESUME_OFFLINE_POLLS,
   SANDBOX_RESUME_QUIET_LIMIT_MS,
   SANDBOX_RESUME_TIMED_OUT,
   SANDBOX_RESUME_TOTAL_LIMIT_MS,
@@ -111,10 +112,15 @@ describe("reduceSandboxResume", () => {
 
   it("times out when the host stays offline with no launch progress", () => {
     const awaiting = run([start(null, 0), answered(1_000)]);
-    expect(run([{ type: "tick", now: 1_000 + SANDBOX_RESUME_QUIET_LIMIT_MS - 1 }], awaiting)).toBe(
-      awaiting,
-    );
-    expect(run([{ type: "tick", now: 1_000 + SANDBOX_RESUME_QUIET_LIMIT_MS }], awaiting)).toEqual({
+    expect(
+      run(
+        [{ type: "tick", now: 1_000 + SANDBOX_RESUME_QUIET_LIMIT_MS - 1, watched: true }],
+        awaiting,
+      ),
+    ).toBe(awaiting);
+    expect(
+      run([{ type: "tick", now: 1_000 + SANDBOX_RESUME_QUIET_LIMIT_MS, watched: true }], awaiting),
+    ).toEqual({
       phase: "failed",
       attempt: 1,
       message: SANDBOX_RESUME_TIMED_OUT,
@@ -127,16 +133,16 @@ describe("reduceSandboxResume", () => {
       start(),
       answered(),
       { type: "launch", launch: { stage: "provisioning" }, now: 10 },
-      { type: "tick", now: later },
+      { type: "tick", now: later, watched: true },
     ]);
     expect(progressing).toMatchObject({ phase: "awaiting_online" });
     // `ready` clears the stage: the host gets a full quiet window from there.
     const ready = run([{ type: "launch", launch: null, now: later }], progressing);
-    expect(run([{ type: "tick", now: later + SANDBOX_RESUME_QUIET_LIMIT_MS - 1 }], ready)).toBe(
-      ready,
-    );
     expect(
-      run([{ type: "tick", now: later + SANDBOX_RESUME_QUIET_LIMIT_MS }], ready),
+      run([{ type: "tick", now: later + SANDBOX_RESUME_QUIET_LIMIT_MS - 1, watched: true }], ready),
+    ).toBe(ready);
+    expect(
+      run([{ type: "tick", now: later + SANDBOX_RESUME_QUIET_LIMIT_MS, watched: true }], ready),
     ).toMatchObject({ phase: "failed" });
   });
 
@@ -147,19 +153,54 @@ describe("reduceSandboxResume", () => {
         { type: "launch", launch: { stage: "provisioning" }, now: 1 },
         { type: "launch", launch: { stage: "connecting" }, now: SANDBOX_RESUME_TOTAL_LIMIT_MS - 1 },
       ]);
-      expect(run([{ type: "tick", now: SANDBOX_RESUME_TOTAL_LIMIT_MS - 1 }], state)).toBe(state);
-      expect(run([{ type: "tick", now: SANDBOX_RESUME_TOTAL_LIMIT_MS }], state)).toMatchObject({
+      expect(
+        run([{ type: "tick", now: SANDBOX_RESUME_TOTAL_LIMIT_MS - 1, watched: true }], state),
+      ).toBe(state);
+      expect(
+        run([{ type: "tick", now: SANDBOX_RESUME_TOTAL_LIMIT_MS, watched: true }], state),
+      ).toMatchObject({
         phase: "failed",
         message: SANDBOX_RESUME_TIMED_OUT,
       });
     }
   });
 
+  it("ends an unwatched session's resume quietly at its time limit", () => {
+    // Nothing on screen reports its host, so it may well have come online.
+    const awaiting = run([start(null, 0), answered(1_000)]);
+    const at = 1_000 + SANDBOX_RESUME_QUIET_LIMIT_MS;
+    expect(run([{ type: "tick", now: at, watched: false }], awaiting)).toBeUndefined();
+    expect(run([{ type: "tick", now: at - 1, watched: false }], awaiting)).toBe(awaiting);
+  });
+
+  it("fails after the scheduled polls find the host offline, counting from the answer", () => {
+    const poll = { type: "offline_poll" } as const;
+    const polls = (count: number) => Array.from({ length: count }, () => poll);
+    // Polls before the answer, or while a launch reports progress, don't count.
+    const awaiting = run([
+      start(),
+      ...polls(SANDBOX_RESUME_OFFLINE_POLLS),
+      answered(),
+      ...polls(SANDBOX_RESUME_OFFLINE_POLLS - 1),
+      { type: "launch", launch: { stage: "provisioning" }, now: 1 },
+      ...polls(SANDBOX_RESUME_OFFLINE_POLLS),
+      // `ready` clears the stage, and the count starts from zero.
+      { type: "launch", launch: null, now: 2 },
+      ...polls(SANDBOX_RESUME_OFFLINE_POLLS - 1),
+    ]);
+    expect(awaiting).toMatchObject({ phase: "awaiting_online" });
+    expect(run([poll], awaiting)).toEqual({
+      phase: "failed",
+      attempt: 1,
+      message: SANDBOX_RESUME_TIMED_OUT,
+    });
+  });
+
   it("doesn't apply the quiet limit before the server answers", () => {
     const requesting = run([start()]);
-    expect(run([{ type: "tick", now: SANDBOX_RESUME_QUIET_LIMIT_MS * 2 }], requesting)).toBe(
-      requesting,
-    );
+    expect(
+      run([{ type: "tick", now: SANDBOX_RESUME_QUIET_LIMIT_MS * 2, watched: true }], requesting),
+    ).toBe(requesting);
   });
 
   it("ignores an outcome for an attempt whose state was cleared, once a new one starts", () => {
@@ -181,7 +222,7 @@ describe("reduceSandboxResume", () => {
 
   it("does nothing while idle", () => {
     expect(run([{ type: "host_online" }])).toBeUndefined();
-    expect(run([{ type: "tick", now: 1 }])).toBeUndefined();
+    expect(run([{ type: "tick", now: 1, watched: true }])).toBeUndefined();
     expect(run([{ type: "launch", launch: timedOut, now: 1 }])).toBeUndefined();
     expect(run([answered()])).toBeUndefined();
   });

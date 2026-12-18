@@ -35,7 +35,11 @@ import {
 } from "react";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { isTempConvId } from "@/store/chatStore";
-import { type RunnerHealthInput, useRunnerHealth } from "@/hooks/useRunnerHealth";
+import {
+  publishHostHealth,
+  type RunnerHealthInput,
+  useRunnerHealth,
+} from "@/hooks/useRunnerHealth";
 import { useSession } from "@/hooks/useSession";
 
 const RunnerHealthContext = createContext<Map<string, boolean>>(new Map());
@@ -183,6 +187,8 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
       return merged;
     }, [polledHealth, streamHost]),
   );
+  // A sandbox resume for a session no view shows ends when this map sees its host online.
+  useEffect(() => publishHostHealth(hostHealth), [hostHealth]);
   // Host version is poll-only: the version doesn't ride the sidebar stream,
   // and the popover that reads it only ever shows the open session, which is
   // always in the fallback poll set above.
