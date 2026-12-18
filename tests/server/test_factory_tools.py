@@ -153,9 +153,6 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
         assert not any(action in name for action in OWNER_IN_PERSON), name
     # Choosing reviewers stays a person's too, but for the Lead's one first choice.
     assert [name for name in names if "reviewer" in name] == ["reviewer_set"]
-    # Linking Home takes only a space id and never an unlink value.
-    home = next(tool for tool in TOOLS if tool.name == "home_space_set")
-    assert home.arguments.model_json_schema()["required"] == ["space_id"]
     for tool in TOOLS:
         if tool.name.startswith("identity_") and tool.name != "identity_session":
             text = tool.description + json.dumps(tool.arguments.model_json_schema())

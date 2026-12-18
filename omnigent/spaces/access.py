@@ -118,15 +118,8 @@ def account_space_registration(store: PermissionStore | None, user_id: str) -> s
         registered again since): its writes would land where no cleanup looks, or under
         the new account.
     """
-    raw = store.account_registrations([user_id]).get(user_id) if store is not None else None
-    if (
-        raw is None
-        and store is not None
-        and (
-            user_id in store.outlived_accounts([user_id])
-            or user_id in store.deleted_accounts([user_id])
-        )
-    ):
+    raw, gone = store.account_registration_state(user_id) if store is not None else (None, False)
+    if gone:
         raise OmnigentError("This account was deleted; sign in again", code=ErrorCode.UNAUTHORIZED)
     return workspace_registration(raw)
 

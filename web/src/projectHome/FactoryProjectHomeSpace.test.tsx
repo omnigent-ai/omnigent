@@ -18,7 +18,7 @@ import { ProjectHomeTitle } from "./ProjectHomeHeader";
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
 
-const ownership = vi.hoisted(() => ({ owned: true }));
+const ownership = vi.hoisted(() => ({ owned: true, real: false }));
 const actions = vi.hoisted(() => ({
   openRename: () => undefined,
   openSettings: () => undefined,
@@ -33,15 +33,22 @@ vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
   useIsMobileViewport: () => false,
 }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "owner@example.com" }));
-vi.mock("@/hooks/useConversations", async (importOriginal) => ({
-  ...(await importOriginal<typeof ConversationsModule>()),
-  useProjects: () => ({
-    data: ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : [],
-    isPending: false,
-    isSuccess: true,
-  }),
-  useProjectConfig: () => ({ data: {} }),
-}));
+vi.mock("@/hooks/useConversations", async (importOriginal) => {
+  const actual = await importOriginal<typeof ConversationsModule>();
+  return {
+    ...actual,
+    // The refresh cases read the real hook against the stubbed HTTP list; the rest fake it.
+    useProjects: (...args: Parameters<typeof actual.useProjects>) =>
+      ownership.real
+        ? actual.useProjects(...args)
+        : {
+            data: ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : [],
+            isPending: false,
+            isSuccess: true,
+          },
+    useProjectConfig: () => ({ data: {} }),
+  };
+});
 vi.mock("@/components/ProjectIconPicker", () => ({ ProjectLandingIcon: () => null }));
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: () => ({ actions, dialogs: null }) }));
 vi.mock("@/spaces/ui/SpaceView", () => ({
@@ -152,6 +159,9 @@ function stubServer({
           next_cursor: null,
         });
       }
+      if (url.pathname === "/v1/sessions/projects" && method === "GET") {
+        return Response.json(ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : []);
+      }
       if (url.pathname === `${PROJECT}/factory` && method === "GET") {
         return Response.json(settings());
       }
@@ -254,6 +264,7 @@ function renderWithProviders(
 afterEach(() => {
   cleanup();
   ownership.owned = true;
+  ownership.real = false;
   vi.unstubAllGlobals();
 });
 
@@ -300,6 +311,7 @@ describe("Factory Home Space", () => {
 
   it("shows the Home tab on an open page once the Lead links a space, with no reload", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    ownership.real = true;
     try {
       const server = stubServer({ homeSpaceId: null });
       renderWithProviders(
@@ -342,6 +354,7 @@ describe("Factory Home Space", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       ownership.owned = scenario.owned;
+      ownership.real = true;
       const server = stubServer({ homeSpaceId: scenario.linked });
       renderWithProviders(
         <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,

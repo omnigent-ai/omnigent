@@ -4,6 +4,7 @@ import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,12 @@ import sqlalchemy as sa
 
 from omnigent import debug_logging as dl
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.home_space import link_home_space
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
+from omnigent.factory.tools import TOOLS, parse_tool_arguments
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
@@ -183,21 +186,36 @@ async def test_the_call_reads_the_project_once_before_the_locked_write(
     assert not failed, result
     reads = [sql for sql in statements if re.search(r"\bFROM projects\b", sql)]
     assert len(reads) == 3, reads
+    # One read of the owner's account serves registration and validity; the write's own
+    # validation under the lock is a different statement.
+    accounts = [
+        sql
+        for sql in statements
+        if sql.lstrip().startswith("SELECT")
+        and "users.created_at" in sql
+        and "users.deleted_at" in sql
+    ]
+    assert len(accounts) == 1, accounts
 
 
-async def test_the_tool_cannot_unlink(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    tmp_path: Path,
-) -> None:
-    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    space = _space(store)
-    failed, _ = await _call(client, lead, "home_space_set", space_id=space)
-    assert not failed
-    for value in (None, "", "Not A Space!"):
-        failed, _ = await _call(client, lead, "home_space_set", parse_json=False, space_id=value)
-        assert failed, value
-    assert _linked(client, project) == space
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"space_id": None},
+        {"space_id": ""},
+        {"space_id": "Not A Space!"},
+        {"space_id": "a" * 65},
+        {"space_id": "overview_1", "unlink": True},
+    ],
+    ids=["missing", "null", "empty", "malformed", "too long", "extra key"],
+)
+def test_the_tool_takes_only_a_space_id_and_cannot_unlink(arguments: dict[str, Any]) -> None:
+    tool = next(tool for tool in TOOLS if tool.name == "home_space_set")
+    assert tool.arguments.model_json_schema()["required"] == ["space_id"]
+    assert parse_tool_arguments("home_space_set", {"space_id": "overview_1"}) is not None
+    with pytest.raises(OmnigentError, match="Invalid arguments"):
+        parse_tool_arguments("home_space_set", arguments)
 
 
 async def test_only_the_leads_own_session_may_call(
@@ -316,6 +334,27 @@ async def test_a_closed_gate_refuses(
     assert _linked(client, project) is None
 
 
+def _link(client: Any, project: str, lead: dict[str, str], store: Any, space_id: str) -> Any:
+    """Link through the service with the real stores, as the tool does after authorizing."""
+    factory = client._transport.app.state.factory
+    stored = factory.project(project)
+    caller = FactoryCaller(
+        user_id=ALICE,
+        project=stored,
+        level=LEVEL_MANAGE,
+        source_session_id=lead[ORCHESTRATION_SOURCE_HEADER],
+    )
+    return link_home_space(
+        factory,
+        caller,
+        stored,
+        space_id=space_id,
+        space_store=store,
+        spaces_on=True,
+        registration=None,
+    )
+
+
 @pytest.mark.parametrize("kind", ["missing", "not owned", "template", "unpublished"])
 async def test_the_space_must_be_the_owners_published_non_template(
     client_for: Any,  # noqa: F811
@@ -324,12 +363,64 @@ async def test_the_space_must_be_the_owners_published_non_template(
     kind: str,
 ) -> None:
     client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    good = _space(store)
+    _link(client, project, lead, store, good)
     space = {
         "missing": NO_SPACE,
         "not owned": _space(store, owner=BOB),
         "template": _space(store, template=True),
         "unpublished": _space(store, published=False),
     }[kind]
-    failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
-    assert failed and "published Space of the owner's" in message, message
+    with pytest.raises(OmnigentError, match="published Space of the owner's"):
+        _link(client, project, lead, store, space)
+    assert _linked(client, project) == good
+
+
+async def test_a_space_owned_under_an_earlier_registration_is_refused(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """The owner is a registered account; a Space under the same user ID's earlier
+    registration is another account's."""
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.spaces.access import account_space_registration
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    factory = client._transport.app.state.factory
+    owner = "erin@example.com"
+    SqlAlchemyAccountStore(db_uri).create_user_with_password(owner, "hash")
+    registration = account_space_registration(SqlAlchemyPermissionStore(db_uri), owner)
+    assert registration is not None
+    earlier = store.create(owner, "old overview", owner_registration="r1")
+    current = store.create(owner, "overview", owner_registration=registration)
+    for space in (earlier, current):
+        _state(store, space.id).create("publication", "current", {"revision_id": "r1"}, "p", owner)
+    stored = replace(factory.project(project), user_id=owner)
+    caller = FactoryCaller(
+        user_id=owner,
+        project=stored,
+        level=LEVEL_MANAGE,
+        source_session_id=lead[ORCHESTRATION_SOURCE_HEADER],
+    )
+
+    def link(space_id: str) -> Any:
+        return link_home_space(
+            factory,
+            caller,
+            stored,
+            space_id=space_id,
+            space_store=store,
+            spaces_on=True,
+            registration=registration,
+        )
+
+    with pytest.raises(OmnigentError, match="published Space of the owner's"):
+        link(earlier.id)
+    # The current registration's Space passes the ownership check; only the real project's
+    # own owner, who is someone else here, stops the write.
+    with pytest.raises(OmnigentError) as stopped:
+        link(current.id)
+    assert "published Space" not in stopped.value.message
     assert _linked(client, project) is None
