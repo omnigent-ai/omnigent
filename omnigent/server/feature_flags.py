@@ -115,6 +115,7 @@ class Feature(StrEnum):
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
+    LARGE_SESSION_JOURNALS = "large_session_journals"
 
 
 class FeatureIntent(StrEnum):
@@ -816,6 +817,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.LARGE_SESSION_JOURNALS,
+        description=(
+            "A session's journal may hold more than 10,000 entries, up to the server's "
+            "OMNIGENT_SESSION_JOURNAL_MAX_ENTRIES"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
 )
 
 
@@ -938,14 +949,14 @@ def github_etag_reads_stamp() -> bool | None:
         return False
 
 
-def _import_feature_enabled(feature: Feature) -> bool:
-    """A local-import gate's live value; off outside a server, and when the provider fails."""
+def _live_feature_enabled(feature: Feature) -> bool:
+    """A server gate's live value; off outside a server, and when the provider fails."""
     current = _serving_feature_flags
     if current is None:
         return False
     try:
         return current().enabled(feature)
-    except Exception:  # every import gate is off unless it is known to be on
+    except Exception:  # these gates are off unless they are known to be on
         _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
         return False
 
@@ -957,7 +968,7 @@ def import_progress_enabled() -> bool:
     Read on each import request, and again as the host's frames arrive, so turning it
     off stops the heartbeats of imports already running.
     """
-    return _import_feature_enabled(Feature.IMPORT_PROGRESS)
+    return _live_feature_enabled(Feature.IMPORT_PROGRESS)
 
 
 def import_concurrent_saves_enabled() -> bool:
@@ -967,7 +978,7 @@ def import_concurrent_saves_enabled() -> bool:
     Read per request and at each admission of a concurrent save, so turning it off admits
     no new overlap while the saves already running finish.
     """
-    return _import_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
+    return _live_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
 
 
 def import_skip_known_enabled() -> bool:
@@ -975,7 +986,17 @@ def import_skip_known_enabled() -> bool:
     Whether a re-run of an interrupted local import probes its remembered sessions and has
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
-    return _import_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+    return _live_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def large_session_journals_enabled() -> bool:
+    """
+    Whether a session's journal may grow past 10,000 entries, right now.
+
+    Read on each journal append before its transaction, so turning it off refuses the
+    next entry past the old limit while every entry already written stays readable.
+    """
+    return _live_feature_enabled(Feature.LARGE_SESSION_JOURNALS)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

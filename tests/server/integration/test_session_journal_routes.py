@@ -23,6 +23,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.stores import session_journal_store
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -646,8 +647,11 @@ async def test_a_missing_session_is_not_found(client: httpx.AsyncClient) -> None
 
 
 async def test_a_full_journal_refuses_new_entries_with_journal_full(
-    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The server reads its flags on each append, so this takes effect without a restart.
+    enabled = app.state.feature_flags.enabled_features | {Feature.LARGE_SESSION_JOURNALS}
+    monkeypatch.setattr(app.state, "feature_flags", FeatureFlags(enabled))
     monkeypatch.setenv(JOURNAL_MAX_ENTRIES_ENV, "1")
     session_id = _session(db_uri)
     url = f"/v1/sessions/{session_id}/journal"

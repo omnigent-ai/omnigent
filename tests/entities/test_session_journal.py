@@ -11,6 +11,8 @@ from omnigent.entities.session_journal import (
     JOURNAL_MAX_ENTRIES,
     JOURNAL_MAX_ENTRIES_CEILING,
     JOURNAL_MAX_ENTRIES_ENV,
+    LARGE_JOURNAL_MAX_ENTRIES,
+    LARGE_JOURNALS_FEATURE,
     NOTE_BODY_MAX_BYTES,
     PLAN_DESCRIPTION_MAX_CHARS,
     PLAN_MAX_RAW_BYTES,
@@ -199,16 +201,16 @@ def test_contents_only_for_kinds_with_a_writer() -> None:
 @pytest.mark.parametrize(
     ("raw", "limit", "warns"),
     [
-        (None, JOURNAL_MAX_ENTRIES, False),
-        (" ", JOURNAL_MAX_ENTRIES, False),
+        (None, LARGE_JOURNAL_MAX_ENTRIES, False),
+        (" ", LARGE_JOURNAL_MAX_ENTRIES, False),
         (" 1 ", 1, False),
         (str(JOURNAL_MAX_ENTRIES_CEILING), JOURNAL_MAX_ENTRIES_CEILING, False),
-        ("0", JOURNAL_MAX_ENTRIES, True),
-        (str(JOURNAL_MAX_ENTRIES_CEILING + 1), JOURNAL_MAX_ENTRIES, True),
-        ("lots", JOURNAL_MAX_ENTRIES, True),
+        ("0", LARGE_JOURNAL_MAX_ENTRIES, True),
+        (str(JOURNAL_MAX_ENTRIES_CEILING + 1), LARGE_JOURNAL_MAX_ENTRIES, True),
+        ("lots", LARGE_JOURNAL_MAX_ENTRIES, True),
     ],
 )
-def test_the_server_setting_sets_the_journal_entry_limit(
+def test_the_server_setting_sets_the_journal_entry_limit_while_large_journals_are_on(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     raw: str | None,
@@ -221,10 +223,16 @@ def test_the_server_setting_sets_the_journal_entry_limit(
         monkeypatch.setenv(JOURNAL_MAX_ENTRIES_ENV, raw)
     session_journal._parse_journal_max_entries.cache_clear()
     with caplog.at_level(logging.WARNING, logger=session_journal.__name__):
-        assert [journal_max_entries(), journal_max_entries()] == [limit, limit]
+        assert [journal_max_entries(large=True), journal_max_entries(large=True)] == [
+            limit,
+            limit,
+        ]
+        # Off, the old limit holds whatever the setting says.
+        assert journal_max_entries(large=False) == JOURNAL_MAX_ENTRIES
     assert len(caplog.records) == int(warns)
     assert (JOURNAL_MAX_ENTRIES_ENV in caplog.text) == warns
     # At the ceiling, no setting raises the limit further.
-    assert (JOURNAL_MAX_ENTRIES_ENV in str(JournalFullError(limit))) == (
+    assert (JOURNAL_MAX_ENTRIES_ENV in str(JournalFullError(limit, large=True))) == (
         limit < JOURNAL_MAX_ENTRIES_CEILING
     )
+    assert LARGE_JOURNALS_FEATURE in str(JournalFullError(JOURNAL_MAX_ENTRIES, large=False))
