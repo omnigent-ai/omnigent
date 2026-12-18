@@ -85,21 +85,6 @@ def _write_task_policies(
         invalidate_session_policy_specs_cache(session_id)
 
 
-def _kept_task_policies(
-    policy_store: Any, task_id: str, session_id: str
-) -> tuple[ScheduledTaskPolicy, ...]:
-    """The policies *task_id* keeps on *session_id* now. Blocking."""
-    return tuple(
-        ScheduledTaskPolicy(
-            name=policy.name, handler=policy.handler, factory_params=policy.factory_params
-        )
-        for policy in policy_store.list_managed(
-            session_id,
-            manages=lambda policy_id, name: policy_id == task_policy_id(task_id, session_id, name),
-        )
-    )
-
-
 async def sync_task_policies(
     policy_store: Any | None,
     task_id: str,
@@ -161,11 +146,15 @@ async def keep_task_policies_on_session(
 
     The label passes the policies on to the sessions launched from this one, so
     it only ever names an automation whose policies the session already has. A
-    task taking the label writes its policies first and takes the label after,
-    in one conditional write from *held_by*; until then launches follow whoever
-    held it. When the label cannot be taken, the task's policies go back to what
-    they were. The whole takeover runs to its end even when the caller is
-    cancelled. With no policies left, the label comes off last.
+    task taking the label checks that it is still *held_by*, writes its policies,
+    and only then takes the label in one conditional write; until then launches
+    follow whoever held it. A label that changed before the check stops the
+    takeover with nothing written. One that changes between the check and the
+    write leaves the task's policies on the session, where they only restrict,
+    and the task's next run takes the label from its new holder. Nothing is
+    undone, so a takeover that loses cannot remove what another one wrote. The
+    steps run to their end even when the caller is cancelled. With no policies
+    left, the label comes off last.
 
     :param held_by: The label's value the caller read for the session: the
         automation that keeps policies on it, the cleared marker, or ``None``.
@@ -173,6 +162,7 @@ async def keep_task_policies_on_session(
     :raises TaskPoliciesNotSet: The policies could not be set, or the label
         changed since the caller read it.
     """
+    key = SCHEDULED_TASK_POLICIES_LABEL_KEY
     if not policies or held_by == task_id:
         await sync_task_policies(policy_store, task_id, policies, session_id)
         if not policies:
@@ -184,23 +174,13 @@ async def keep_task_policies_on_session(
         raise TaskPoliciesNotSet
 
     def take_over() -> bool:
-        before = _kept_task_policies(policy_store, task_id, session_id)
+        session = conversation_store.get_conversation(session_id, label_keys=(key,))
+        if session is None or session.labels.get(key) != held_by:
+            return False
         _write_task_policies(policy_store, task_id, policies, session_id)
-        try:
-            taken = bool(
-                conversation_store.replace_label_if(
-                    session_id,
-                    SCHEDULED_TASK_POLICIES_LABEL_KEY,
-                    expected=held_by,
-                    value=task_id,
-                )
-            )
-        except Exception:
-            _write_task_policies(policy_store, task_id, before, session_id)
-            raise
-        if not taken:
-            _write_task_policies(policy_store, task_id, before, session_id)
-        return taken
+        return bool(
+            conversation_store.replace_label_if(session_id, key, expected=held_by, value=task_id)
+        )
 
     try:
         taken = await to_thread_joined(take_over)
@@ -340,7 +320,16 @@ def launch_policies(tree: LaunchTree, policy_store: Any | None) -> tuple[Schedul
         return tree.policy_task.policies
     if policy_store is None:
         raise TaskPoliciesNotSet
-    return _kept_task_policies(policy_store, tree.policy_task_id, tree.root.id)
+    root_id, task_id = tree.root.id, tree.policy_task_id
+    return tuple(
+        ScheduledTaskPolicy(
+            name=policy.name, handler=policy.handler, factory_params=policy.factory_params
+        )
+        for policy in policy_store.list_managed(
+            root_id,
+            manages=lambda policy_id, name: policy_id == task_policy_id(task_id, root_id, name),
+        )
+    )
 
 
 async def set_launched_session_policies(

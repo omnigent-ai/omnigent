@@ -712,9 +712,6 @@ class FakePolicyStore:
         self.deleted.append(policy_id)
         return True
 
-    def list_managed(self, session_id: str, *, manages: Any) -> list[Any]:
-        return [row for row in self._live(session_id) if manages(row.id, row.name)]
-
     def sync_managed(self, session_id: str, policies: list[Any], *, manages: Any) -> int:
         """All or nothing, like the real store: a failure leaves every row as it was."""
         self.sync_failures -= 1
@@ -3459,7 +3456,7 @@ class _ExistingConversationStore(FakeConversationStore):
         super().__init__()
         self.existing = {conv.id: conv for conv in conversations}
 
-    def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+    def get_conversation(self, conversation_id: str, **_: Any) -> _FakeConversation | None:
         return self.existing.get(conversation_id)
 
     def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:

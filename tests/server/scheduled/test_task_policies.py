@@ -316,14 +316,17 @@ async def test_a_refused_takeover_leaves_the_session_and_its_launches_with_the_f
 
     # What a launch would follow at the moment each write of policies starts.
     followed: list[str | None] = []
+    # Each entry holds the next write of policies until ``release`` is set.
+    holds: list[bool] = []
     started, release = threading.Event(), threading.Event()
-    release.set()
     sync_managed = SqlAlchemyPolicyStore.sync_managed
 
     def observed(policy_store: SqlAlchemyPolicyStore, *args: Any, **kwargs: Any) -> int:
         followed.append(label())
-        started.set()
-        assert release.wait(timeout=30)
+        if holds:
+            holds.pop()
+            started.set()
+            assert release.wait(timeout=30)
         return sync_managed(policy_store, *args, **kwargs)
 
     monkeypatch.setattr(SqlAlchemyPolicyStore, "sync_managed", observed)
@@ -352,18 +355,19 @@ async def test_a_refused_takeover_leaves_the_session_and_its_launches_with_the_f
         (policy.name, policy.factory_params) for policy in store.list_for_session(launched)
     ] == [("no_deploy", {"blocked": ["deploy"]})]
 
-    # A caller whose read of the label is out of date takes nothing over.
+    # A caller whose read of the label is out of date takes nothing over and writes
+    # nothing, so a policy the owner disabled is not switched back on.
+    followed.clear()
     with pytest.raises(TaskPoliciesNotSet):
         await keep_task_policies_on_session(
             *stores, second.id, (_ASK_POLICY,), session_id, held_by=None
         )
+    assert followed == []
     assert label() == first.id
     assert _saved(store, session_id) == enforced
     # Policies under other names are added, and then the label follows them, even
     # when the caller is cancelled while they are being written.
-    followed.clear()
-    started.clear()
-    release.clear()
+    holds.append(True)
     takeover = asyncio.create_task(
         keep_task_policies_on_session(
             *stores, second.id, (_ASK_POLICY,), session_id, held_by=first.id
@@ -377,6 +381,27 @@ async def test_a_refused_takeover_leaves_the_session_and_its_launches_with_the_f
     assert followed == [first.id]
     assert label() == second.id
     assert set(_saved(store, session_id)) == {"no_deploy", "ask"}
+
+    # Two takeovers by one automation overlap, as a run and an edit can. The one
+    # that loses the label leaves the policies the winner wrote.
+    third = _task(tasks, "e" * 32, ScheduledTaskPolicy("ask_shell", _ASK))
+    started.clear()
+    release.clear()
+    holds.append(True)
+    loser = asyncio.create_task(
+        keep_task_policies_on_session(
+            *stores, third.id, third.policies, session_id, held_by=second.id
+        )
+    )
+    assert await asyncio.to_thread(started.wait, 30)
+    await keep_task_policies_on_session(
+        *stores, third.id, third.policies, session_id, held_by=second.id
+    )
+    release.set()
+    with pytest.raises(TaskPoliciesNotSet):
+        await loser
+    assert label() == third.id
+    assert set(_saved(store, session_id)) == {"no_deploy", "ask", "ask_shell"}
 
 
 class _NeverRead:
