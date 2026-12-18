@@ -1653,6 +1653,8 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
     goaway_seen = asyncio.Event()
     goaway_upstream_conns = 0
     buffered_upstream_closed = threading.Event()
+    delayed_goaway_sent = threading.Event()
+    delayed_goaway_eof = asyncio.Event()
     buffered_payload = b"D" * (16 * 1024)
 
     async def _goaway_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -1747,6 +1749,37 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
                             )
                             await writer.drain()
                             signal_closed = True
+                            done_conn = True
+                        elif path == "/pkg.Svc/GoAwayKeepOpenWhileBuffered":
+                            # Send GOAWAY(NO_ERROR) + complete response + trailers while
+                            # client withholds credit, then leave TCP open without further
+                            # frames; once client reopens credit, the proxy must close us.
+                            import hyperframe.frame
+
+                            writer.write(
+                                hyperframe.frame.GoAwayFrame(
+                                    0, last_stream_id=event.stream_id, error_code=0
+                                ).serialize()
+                            )
+                            srv.send_headers(
+                                event.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            srv.send_data(event.stream_id, buffered_payload, end_stream=False)
+                            srv.send_headers(
+                                event.stream_id,
+                                [("grpc-status", "0"), ("grpc-message", "keepopen-ok")],
+                                end_stream=True,
+                            )
+                            writer.write(srv.data_to_send())
+                            await writer.drain()
+                            delayed_goaway_sent.set()
+                            # Wait for the proxy to retire and close this draining socket
+                            # once downstream credit drains the final stream.
+                            while chunk := await asyncio.wait_for(reader.read(65536), timeout=5):
+                                srv.receive_data(chunk)
+                            delayed_goaway_eof.set()
                             done_conn = True
                 out = srv.data_to_send()
                 if out:
@@ -1869,6 +1902,34 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         assert body_buf == buffered_payload
         assert trailers_buf["grpc-status"] == "0"
         assert trailers_buf["grpc-message"] == "buffered-ok"
+
+        # Draining GOAWAY connection that stays open after completing the final stream
+        # must be retired and closed promptly once downstream credit finishes draining.
+        keepopen_resets: list[int] = []
+        hdrs_ko, body_ko, trailers_ko = await asyncio.to_thread(
+            lambda: h2_client_exchange(
+                proxy_goaway_port,
+                f"{host}:{goaway_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{goaway_port}"),
+                    (":path", "/pkg.Svc/GoAwayKeepOpenWhileBuffered"),
+                    ("content-type", "application/grpc"),
+                ],
+                initial_window_size=0,
+                wait_before_open_window=lambda: _require_event(delayed_goaway_sent),
+                reset_code_out=keepopen_resets,
+            )
+        )
+        assert keepopen_resets == []
+        assert hdrs_ko[":status"] == "200"
+        assert body_ko == buffered_payload
+        assert trailers_ko["grpc-status"] == "0"
+        assert trailers_ko["grpc-message"] == "keepopen-ok"
+        await asyncio.wait_for(delayed_goaway_eof.wait(), timeout=5)
     finally:
         await proxy_goaway.stop()
         goaway_srv.close()
@@ -1982,6 +2043,19 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
                 + str(len(body)).encode("ascii")
                 + b"\r\nConnection: close\r\n\r\n"
                 + body
+            )
+        elif req_path == "/api/v1/te-header":
+            # Misbehaving HTTP/1.1 upstream echoing request-only TE: gzip must have TE
+            # stripped rather than failing h2 response-header encoding.
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nTE: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+        elif req_path == "/api/v1/bad-h2-header":
+            # Response containing an HTTP/2-illegal header name must promptly reset the
+            # downstream stream instead of leaving it unanswered until timeout.
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nBad Header: 1\r\n"
+                b"Content-Length: 2\r\nConnection: close\r\n\r\nok"
             )
         elif req_path == "/api/v1/early-hints":
             writer.write(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n")
@@ -2244,6 +2318,41 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
         assert hdrs_after_401[":status"] == "200"
         assert body_after_401 == b"H1_OK:h1-client-v2"
         assert dual_alpn_handshakes == 1
+
+        # 8. TE: gzip response header is stripped cleanly; HTTP/2-illegal response header
+        # promptly resets the stream rather than hanging.
+        offer_dual_alpn = False
+        hdrs_te, body_te, _ = await asyncio.to_thread(
+            h2_client_exchange,
+            proxy_port,
+            f"{host}:{upstream_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{upstream_port}"),
+                (":path", "/api/v1/te-header"),
+            ],
+        )
+        assert hdrs_te[":status"] == "200"
+        assert "te" not in hdrs_te
+        assert body_te == b"ok"
+
+        hdrs_bad, _, _ = await asyncio.to_thread(
+            h2_client_exchange,
+            proxy_port,
+            f"{host}:{upstream_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{upstream_port}"),
+                (":path", "/api/v1/bad-h2-header"),
+            ],
+        )
+        assert hdrs_bad[":status"] == "502"
     finally:
         await proxy.stop()
         upstream.close()
@@ -2351,26 +2460,30 @@ async def test_proxy_h2_fallback_cancellation_truncation_and_window_recovery(
         assert hdrs_ok[":status"] == "200"
         assert body_ok == b"EDGE_OK"
 
-        # 2. Truncated chunked response resets stream with INTERNAL_ERROR instead of clean EOF.
-        trunc_resets: list[int] = []
-        hdrs_t, body_t, _ = await asyncio.to_thread(
-            lambda: h2_client_exchange(
-                proxy_h1_port,
-                f"{host}:{h1_port}",
-                host,
-                proxy_bundle,
-                [
-                    (":method", "GET"),
-                    (":scheme", "https"),
-                    (":authority", f"{host}:{h1_port}"),
-                    (":path", "/truncated-chunk"),
-                ],
-                reset_code_out=trunc_resets,
+        # 2. Truncated chunked response (including under zero downstream window) resets
+        # with INTERNAL_ERROR and does not leak retained outbound response state.
+        for initial_win in (None, 0, 0):
+            trunc_resets: list[int] = []
+            hdrs_t, body_t, _ = await asyncio.to_thread(
+                lambda w=initial_win, resets=trunc_resets: h2_client_exchange(
+                    proxy_h1_port,
+                    f"{host}:{h1_port}",
+                    host,
+                    proxy_bundle,
+                    [
+                        (":method", "GET"),
+                        (":scheme", "https"),
+                        (":authority", f"{host}:{h1_port}"),
+                        (":path", "/truncated-chunk"),
+                    ],
+                    initial_window_size=w,
+                    reset_code_out=resets,
+                )
             )
-        )
-        assert hdrs_t[":status"] == "200"
-        assert body_t == b"hello"
-        assert trunc_resets == [int(h2.errors.ErrorCodes.INTERNAL_ERROR)]
+            assert hdrs_t[":status"] == "200"
+            if initial_win is None:
+                assert body_t == b"hello"
+            assert trunc_resets == [int(h2.errors.ErrorCodes.INTERNAL_ERROR)]
     finally:
         await proxy_h1.stop()
         h1_srv.close()

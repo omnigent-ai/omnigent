@@ -17,24 +17,27 @@ from omnigent.inner.egress.rules import (
 
 
 @pytest.mark.parametrize(
-    "rule_str,expected_methods,expected_host,expected_path",
+    "rule_str,expected_methods,expected_host,expected_port,expected_path",
     [
         (
             "GET api.github.com/repos/org/**",
             frozenset({"GET"}),
             "api.github.com",
+            None,
             "/repos/org/**",
         ),
         (
             "GET,POST pypi.org/**",
             frozenset({"GET", "POST"}),
             "pypi.org",
+            None,
             "/**",
         ),
         (
             "* *.amazonaws.com/**",
             frozenset({"*"}),
             "*.amazonaws.com",
+            None,
             "/**",
         ),
         # Host-only (no path) defaults to /**
@@ -42,6 +45,7 @@ from omnigent.inner.egress.rules import (
             "GET example.com",
             frozenset({"GET"}),
             "example.com",
+            None,
             "/**",
         ),
         # Leading/trailing whitespace stripped
@@ -49,7 +53,30 @@ from omnigent.inner.egress.rules import (
             "  DELETE  api.example.com/v1/items/*  ",
             frozenset({"DELETE"}),
             "api.example.com",
+            None,
             "/v1/items/*",
+        ),
+        # Explicit ports with paths, host-only, and wildcard hosts
+        (
+            "POST cache.internal.example.com:444/build.bazel.remote.asset.v1.Fetch/**",
+            frozenset({"POST"}),
+            "cache.internal.example.com",
+            444,
+            "/build.bazel.remote.asset.v1.Fetch/**",
+        ),
+        (
+            "* grpc.example.com:8443",
+            frozenset({"*"}),
+            "grpc.example.com",
+            8443,
+            "/**",
+        ),
+        (
+            "GET *.internal.example.com:9000/v1/**",
+            frozenset({"GET"}),
+            "*.internal.example.com",
+            9000,
+            "/v1/**",
         ),
     ],
 )
@@ -57,12 +84,14 @@ def test_parse_rule_valid(
     rule_str: str,
     expected_methods: frozenset[str],
     expected_host: str,
+    expected_port: int | None,
     expected_path: str,
 ) -> None:
     rule = parse_rule(rule_str)
     # Methods are uppercased and stored as frozenset
     assert rule.methods == expected_methods
     assert rule.host_pattern == expected_host
+    assert rule.port == expected_port
     assert rule.path_pattern == expected_path
 
 
@@ -82,6 +111,13 @@ def test_parse_rule_valid(
         ("GET, api.github.com/**", "Empty HTTP method"),
         ("GET,,POST api.github.com/**", "Empty HTTP method"),
         ("POST! api.github.com/**", "Invalid HTTP method"),
+        ("POST cache.example.com:0/**", "out of range"),
+        ("POST cache.example.com:65536/**", "out of range"),
+        ("POST cache.example.com:abc/**", "Invalid port"),
+        ("POST cache.example.com:/**", "Invalid port"),
+        ("POST :444/**", "Empty host"),
+        ("POST cache.example.com:443:444/**", "Invalid"),
+        ("POST cache.example.com:+444/**", "Invalid port"),
     ],
 )
 def test_parse_rule_invalid(rule_str: str, expected_fragment: str) -> None:
@@ -357,55 +393,6 @@ def test_str_endswith_would_have_matched_smuggled_hosts() -> None:
             f"against. If this assertion now fails, the threat model "
             f"has shifted and the defense rationale needs revisiting."
         )
-
-
-@pytest.mark.parametrize(
-    "rule_str,expected_host,expected_port,expected_path",
-    [
-        (
-            "POST cache.internal.example.com:444/build.bazel.remote.asset.v1.Fetch/**",
-            "cache.internal.example.com",
-            444,
-            "/build.bazel.remote.asset.v1.Fetch/**",
-        ),
-        (
-            "* grpc.example.com:8443",
-            "grpc.example.com",
-            8443,
-            "/**",
-        ),
-        (
-            "GET *.internal.example.com:9000/v1/**",
-            "*.internal.example.com",
-            9000,
-            "/v1/**",
-        ),
-    ],
-)
-def test_parse_rule_with_explicit_port(
-    rule_str: str, expected_host: str, expected_port: int, expected_path: str
-) -> None:
-    rule = parse_rule(rule_str)
-    assert rule.host_pattern == expected_host
-    assert rule.port == expected_port
-    assert rule.path_pattern == expected_path
-
-
-@pytest.mark.parametrize(
-    "bad_rule",
-    [
-        "POST cache.example.com:0/**",
-        "POST cache.example.com:65536/**",
-        "POST cache.example.com:abc/**",
-        "POST cache.example.com:/**",
-        "POST :444/**",
-        "POST cache.example.com:443:444/**",
-        "POST cache.example.com:+444/**",
-    ],
-)
-def test_parse_rule_rejects_invalid_port(bad_rule: str) -> None:
-    with pytest.raises(ValueError):
-        parse_rule(bad_rule)
 
 
 def test_rule_port_matching() -> None:

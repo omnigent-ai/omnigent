@@ -457,8 +457,10 @@ async def _read_http1_head(
             content_length = int(value)
         elif name == b"transfer-encoding" and b"chunked" in value.lower():
             chunked = True
-        if name in _HOP_BY_HOP_HEADERS:
+        if name in _HOP_BY_HOP_HEADERS or name == b"te":
             continue
+        if not _HTTP_HEADER_NAME_BYTES_RE.fullmatch(name) or not _is_safe_header_value(value):
+            raise OSError("upstream returned malformed HTTP/1.1 header")
         raw_headers.append((name, value))
 
     if chunked:
@@ -562,6 +564,14 @@ async def forward_http2_tunnel(
             dropped_c2u.pending_ack = 0
         if client_stream_conn.get(client_stream_id) is conn:
             client_stream_conn.pop(client_stream_id, None)
+        if conn.draining and not conn.up_to_client:
+            draining_upstreams.discard(conn)
+            if (
+                conn.task is not None
+                and not conn.task.done()
+                and conn.task is not asyncio.current_task()
+            ):
+                conn.task.cancel()
 
     def _cleanup_stream_pair(
         conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int
@@ -885,6 +895,7 @@ async def forward_http2_tunnel(
         writer: asyncio.StreamWriter | None = None
         upload_task: asyncio.Task[None] | None = None
         headers_sent = False
+        response_completed = False
         current_task = asyncio.current_task()
         window_event = asyncio.Event()
         h1_window_events[stream_id] = window_event
@@ -957,6 +968,11 @@ async def forward_http2_tunnel(
                                 end_stream=False,
                             )
                         except h2.exceptions.H2Error:
+                            if h1_tasks.get(stream_id) is current_task:
+                                _safe_reset(
+                                    client_h2, stream_id, h2.errors.ErrorCodes.INTERNAL_ERROR
+                                )
+                                await flush_client()
                             return None
                         await flush_client()
                     head_item = await _read_http1_head(reader, timeout=timeout)
@@ -1016,10 +1032,14 @@ async def forward_http2_tunnel(
                     end_stream=no_body,
                 )
             except h2.exceptions.H2Error:
+                if h1_tasks.get(stream_id) is current_task:
+                    _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.INTERNAL_ERROR)
+                    await flush_client()
                 return
             headers_sent = True
             await flush_client()
             if no_body:
+                response_completed = True
                 return
 
             if h1_tasks.get(stream_id) is not current_task:
@@ -1083,6 +1103,7 @@ async def forward_http2_tunnel(
 
             if stream_id in u2c_states and h1_tasks.get(stream_id) is current_task:
                 state.end_stream_pending = True
+                response_completed = True
                 _flush_outbound_stream(client_h2, stream_id, state, ack_h2=None, ack_stream_id=0)
                 if state.ended:
                     u2c_states.pop(stream_id, None)
@@ -1091,6 +1112,7 @@ async def forward_http2_tunnel(
             u2c_states.pop(stream_id, None)
         except PermissionError as exc:
             logger.warning("BLOCKED-DEST h2->h1://%s:%d - %s", host, port, exc)
+            u2c_states.pop(stream_id, None)
             if h1_tasks.get(stream_id) is current_task:
                 if not headers_sent:
                     await _send_client_error(
@@ -1101,6 +1123,7 @@ async def forward_http2_tunnel(
                     await flush_client()
         except ValueError as exc:
             logger.warning("HTTP/2-to-HTTP/1.1 framing error %s:%d - %s", host, port, exc)
+            u2c_states.pop(stream_id, None)
             if h1_tasks.get(stream_id) is current_task:
                 if not headers_sent:
                     await _send_client_error(
@@ -1111,6 +1134,7 @@ async def forward_http2_tunnel(
                     await flush_client()
         except Exception as exc:  # noqa: BLE001 — upstream failure maps to 502 or RST_STREAM
             logger.warning("HTTP/2-to-HTTP/1.1 upstream error %s:%d - %s", host, port, exc)
+            u2c_states.pop(stream_id, None)
             if h1_tasks.get(stream_id) is current_task:
                 if not headers_sent:
                     await _send_client_error(
@@ -1120,6 +1144,8 @@ async def forward_http2_tunnel(
                     _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.INTERNAL_ERROR)
                     await flush_client()
         finally:
+            if not response_completed:
+                u2c_states.pop(stream_id, None)
             if upload_task is not None and not upload_task.done():
                 upload_task.cancel()
                 with contextlib.suppress(BaseException):

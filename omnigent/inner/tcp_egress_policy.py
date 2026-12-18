@@ -115,7 +115,7 @@ def is_blocked_tcp_address(
 
 
 def is_public_tcp_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Site-local and NAT64 IPv6 need an explicit grant despite ipaddress.is_global."""
+    """Site-local IPv6 needs an explicit grant; NAT64 ranges are always blocked."""
     if isinstance(address, ipaddress.IPv6Address):
         if address.is_site_local or any(address in net for net in _BLOCKED_NAT64):
             return False
