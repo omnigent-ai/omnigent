@@ -79,7 +79,7 @@ _KINDS = (
     (
         "session_read",
         re.compile(
-            r"^\\s*SELECT\\b.*\\bFROM\\s+omnigent_conversation_metadata\\b",
+            r"^\\s*SELECT\\b.*\\b(?:FROM|JOIN)\\s+omnigent_conversation_metadata\\b",
             re.IGNORECASE | re.DOTALL,
         ),
     ),

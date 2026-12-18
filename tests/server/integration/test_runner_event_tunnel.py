@@ -387,7 +387,8 @@ async def test_http_delta_runs_have_a_fixed_read_budget(
         selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
         labels = [sql for sql in selects if "FROM conversation_labels" in sql]
         print(f"HTTP split={split_run}: {len(selects)} SELECTs, {len(labels)} label reads")
-        assert len(selects) == (7 if split_run else 2)
+        # One binding read per delta run. The interruption also reads the session and labels.
+        assert len(selects) == (4 if split_run else 1)
         assert len(labels) == int(split_run)
     finally:
         await stream.aclose()
@@ -434,7 +435,7 @@ async def test_tunnel_delta_budget_rechecks_binding_on_the_next_batch(
         ] == [str(i) for i in range(10)]
         selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
         print(f"tunnel: {len(selects)} SELECTs")
-        assert len(selects) == 2
+        assert len(selects) == 1
         assert not any("FROM conversation_labels" in sql for sql in selects)
         assert store.replace_runner_id(
             session_id, "replacement-runner", expected_runner_id=_RUNNER_ID

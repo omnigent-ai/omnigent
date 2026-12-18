@@ -3981,7 +3981,7 @@ async def test_host_pass_and_drain_keep_their_sql_budget_without_housekeeping(
         await startup._drain(env.app, (current_workspace_id(), conversation.id), asyncio.Event())
     host_selects = sum(statement.startswith("SELECT ") for statement in host_statements)
     drain_selects = sum(statement.startswith("SELECT ") for statement in drain_statements)
-    assert (host_selects, drain_selects) == (5, 7), (host_statements, drain_statements)
+    assert (host_selects, drain_selects) == (4, 6), (host_statements, drain_statements)
     assert not any(
         statement.startswith("SELECT conversation_labels.value")
         for statement in [*host_statements, *drain_statements]
