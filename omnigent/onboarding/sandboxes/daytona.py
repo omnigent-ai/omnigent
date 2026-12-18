@@ -747,10 +747,26 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             raise _unusable_state_error(handle, sandbox_id, "stopped")
         handle.stop(timeout=_RESUME_TIMEOUT_S)
 
-    def _extend_lifetime(self, handle: DaytonaSandbox) -> None:
-        """Re-anchor the stop timer and restart the idle-delete clock."""
-        handle.update_lifecycle_policy(timeout_seconds=self._stop_after_s())
+    def _extend_lifetime(self, handle: DaytonaSandbox) -> int:
+        """
+        Restart the stop timer with the sandbox's own length, and the idle-delete clock.
+
+        The idle-delete length was derived from the stop length at creation, so
+        a stop length from a since-changed config could outlast it and let Daytona
+        delete a running sandbox before it stops.
+
+        :param handle: A freshly read sandbox handle.
+        :returns: The stop timer's length in seconds.
+        """
+        policy = handle.lifecycle_policy
+        stop_after_s = (
+            policy.timeout_seconds
+            if policy is not None and policy.timeout_seconds
+            else self._stop_after_s()
+        )
+        handle.update_lifecycle_policy(timeout_seconds=stop_after_s)
         handle.reset_idle_timer()
+        return stop_after_s
 
     def attach(self, sandbox_id: str) -> None:
         """
@@ -816,8 +832,9 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         """
         Keep the host alive across idle gaps between turns.
 
-        Re-anchors the sandbox's stop timer to ``auto_stop_minutes`` (24
-        hours when unset) and restarts its idle-delete clock. Soft-fail per
+        Restarts the sandbox's stop timer with the length it was created with
+        (``auto_stop_minutes``, 24 hours when unset) and its idle-delete clock,
+        so a later config change applies only to new sandboxes. Soft-fail per
         the launcher contract: a rejected call warns rather than aborting.
 
         :param sandbox_id: The sandbox to extend.
@@ -825,11 +842,11 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         """
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
-        handle = self._resolve(sandbox_id)
+        handle = self._resolve(sandbox_id, refresh=True)
         from daytona import v2
 
         try:
-            self._extend_lifetime(handle)
+            stop_after_s = self._extend_lifetime(handle)
         except v2.DaytonaError as exc:
             ui.console.print(
                 f"  → warning: could not keep sandbox '{sandbox_id}' alive ({exc}); "
@@ -838,7 +855,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                 markup=False,
             )
             return False
-        click.echo(f"  → sandbox stops {self._stop_after_s() // 60} minutes after this keepalive")
+        click.echo(f"  → sandbox stops {stop_after_s // 60} minutes after this keepalive")
         return None
 
     def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
