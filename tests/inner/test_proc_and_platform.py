@@ -1211,7 +1211,7 @@ def test_claude_bridge_accepts_long_path_when_tempdir_is_short_alias(tmp_path: P
     if not short_temp or short_temp == str(long_temp):
         pytest.skip("volume does not expose an 8.3 short alias for temp paths")
 
-    target = long_temp / "bridge-root" / "case"
+    target = long_temp / f"omnigent-{_platform.stable_user_id()}" / "claude-native" / "case"
     env = {**os.environ, "TEMP": short_temp, "TMP": short_temp}
     result = subprocess.run(
         [
