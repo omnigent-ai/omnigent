@@ -1816,6 +1816,10 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("worker", "Don\u2019t review this again yet.", "info"),
         ("worker", "No need for re-review please.", "info"),
         ("worker", "The retry didn't stop before and it's ready for re-review", "review"),
+        ("worker", "Fixed it and review now.", "review"),
+        ("worker", "Fixed it; review now.", "review"),
+        ("worker", "I will review this patch myself.", "info"),
+        ("worker", "The failure happens when you review this output.", "info"),
     ],
 )
 def test_relay_ask_reads_the_request_in_a_comment(author: str, text: str, ask: str) -> None:

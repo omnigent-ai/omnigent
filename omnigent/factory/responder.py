@@ -287,15 +287,18 @@ _NEGATION = re.compile(
     re.IGNORECASE,
 )
 # Clauses end at punctuation or a joining word: "didn't stop, and it's ready" holds two.
-_CLAUSE_BREAK = re.compile(r"[.;,!?:\n]|\b(?:and|but|or|so|then)\b", re.IGNORECASE)
+_CLAUSE_BREAK_TEXT = r"[.;,!?:\n]|\b(?:and|but|or|so|then)\b"
+_CLAUSE_BREAK = re.compile(_CLAUSE_BREAK_TEXT, re.IGNORECASE)
+_CLAUSE_OPENING = re.compile(rf"(?:{_CLAUSE_BREAK_TEXT})?\s*", re.IGNORECASE)
 _REVIEW_ASK = re.compile(
     r"\b(?:please (?:re-?)?review|ready for (?:another |a )?(?:re-?)?review|"
     r"(?:can|could) you (?:re-?)?review|review (?:it |this )?again|re-?review please|"
-    r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal|review (?:this|that|these|those|it))\b"
-    # A clause that opens with an imperative review: "Re-review this patch.", "Review, please."
-    r"|(?:^|[.!?;,:\n])\s*(?:re-?)?review\b(?=\s+(?:this|that|these|those|it|again|now|please)\b)"
+    r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal)\b"
+    # A clause that opens with an imperative review: "Fixed it and review now.", "Review, please."
+    rf"|(?:^|{_CLAUSE_BREAK_TEXT})\s*(?:re-?)?review\b"
+    r"(?=\s+(?:this|that|these|those|it|again|now|please)\b)"
     # "Review this patch, please."
-    r"|(?:^|[.!?;,:\n])\s*(?:re-?)?review\b[^.;!?\n]*,\s*please\b",
+    rf"|(?:^|{_CLAUSE_BREAK_TEXT})\s*(?:re-?)?review\b[^.;!?\n]*,\s*please\b",
     re.IGNORECASE,
 )
 _NOT_BLOCKING = re.compile(
@@ -329,7 +332,8 @@ def _is_acknowledgement_only(text: str) -> bool:
 def _asks_for_review(text: str) -> bool:
     """True when *text* holds a review ask that no negation in its own clause governs."""
     for ask in _REVIEW_ASK.finditer(text):
-        start = ask.end() - len(ask.group().lstrip(".!?;,:\n \t"))
+        opening = _CLAUSE_OPENING.match(text, ask.start(), ask.end())
+        start = opening.end() if opening else ask.start()
         clause_start = 0
         for boundary in _CLAUSE_BREAK.finditer(text, 0, start):
             clause_start = boundary.end()

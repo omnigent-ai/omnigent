@@ -1927,9 +1927,8 @@ class FactoryNotifications:
         kind = "co_reviewer" if author in also_reviewing else "the_reviewer"
         assignee = _assigned_identity_id(ticket)
         mentions = mentioned_roles(text, names)
-        if kind == "co_reviewer" and any(role_id != assignee for role_id in mentions):
-            # As on main, another reviewer's mention of a role other than the worker's goes
-            # to the router's digest, which delivers the mention.
+        if kind == "co_reviewer" and router_id in mentions:
+            # As on main, another reviewer's mention of the router goes to the router's digest.
             return NOTIFICATION_DIGEST_PENDING
         ask = relay_ask(
             text,
