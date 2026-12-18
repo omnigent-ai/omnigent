@@ -2956,8 +2956,6 @@ class ClaudeSDKExecutor(Executor):
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
         self._pending_framework_context: dict[str, str] = {}
-        # Session keys whose Claude harness process crashed and must not be reused.
-        self._crashed_sessions: dict[str, str] = {}
         # Force-close tasks for clients evicted on turn cancellation and
         # safety-check interrupts, kept referenced so they are not GC'd mid-run.
         self._cancel_close_tasks: set[asyncio.Task[None]] = set()
@@ -3345,7 +3343,6 @@ class ClaudeSDKExecutor(Executor):
                 mcp_auth=mcp_auth,
             )
             self._clients[session_key] = state
-            self._crashed_sessions.pop(session_key, None)
             return state
 
         if state.model != model:
@@ -3496,9 +3493,6 @@ class ClaudeSDKExecutor(Executor):
     async def close_session(
         self, session_key: str, *, expected_client: _ClaudeClient | None = None
     ) -> None:
-        current = self._clients.get(session_key)
-        if expected_client is None or (current is not None and current.client is expected_client):
-            self._crashed_sessions.pop(session_key, None)
         await self._close_live_client(session_key, expected_client=expected_client)
 
     def _detach_client_state(
@@ -4635,15 +4629,6 @@ class ClaudeSDKExecutor(Executor):
             return
 
         session_key = self._session_key(messages)
-        crashed_reason = self._crashed_sessions.get(session_key)
-        if crashed_reason is not None:
-            yield ExecutorError(
-                message=(
-                    "Claude SDK session crashed and cannot continue in this Session. "
-                    f"Start a new Session. Cause: {crashed_reason}"
-                )
-            )
-            return
         await self._evict_terminated_client(session_key)
         resume_session = session_key in self._clients
         # A live client already holds earlier turns, so only new input is delivered.
@@ -5569,12 +5554,12 @@ class ClaudeSDKExecutor(Executor):
 
         except asyncio.CancelledError:
             # CancelledError is a BaseException, so a watchdog-cancelled turn
-            # skips the boundary below. Evict the wedged client (no crash
-            # mark) so the next turn rebuilds a fresh one and replays history
-            # instead of reusing it and re-tripping the watchdog (#2109).
+            # skips the boundary below. Evict the wedged client so the next
+            # turn rebuilds a fresh one and replays history instead of reusing
+            # it and re-tripping the watchdog.
             self._evict_client_on_cancel(session_key, expected_client=client)
             raise
-        except Exception as exc:  # noqa: BLE001 — top-level executor error boundary; records crash and surfaces to caller
+        except Exception as exc:  # noqa: BLE001 — top-level executor error boundary; retires the client and surfaces to caller
             self._pending_framework_context.pop(session_key, None)
             if (
                 client_state is not None
@@ -5591,8 +5576,7 @@ class ClaudeSDKExecutor(Executor):
                     runtime_connection,
                 )
                 return
-            if client_state is not None and self._clients.get(session_key) is client_state:
-                self._crashed_sessions[session_key] = str(exc)
+            # The next turn launches a fresh client that replays this Session's history.
             await self._close_live_client(session_key, expected_client=client)
             stderr_text = "\n".join(stderr_lines) if stderr_lines else "(no stderr captured)"
             diagnostics_text = (
