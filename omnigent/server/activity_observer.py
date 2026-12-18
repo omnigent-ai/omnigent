@@ -229,6 +229,12 @@ class ActivityObserver(ABC):
     @abstractmethod
     def on_set_session_model(self, event: SetSessionModelActivity) -> None: ...
 
+    def on_activity_emit_failed(  # noqa: B027 — optional hook; the default is a no-op
+        self, activity: str, error_class: type[BaseException]
+    ) -> None:
+        """Called when emitting ``activity`` raised ``error_class``. The default
+        does nothing; override it to count or report lost events. Must not raise."""
+
 
 # Inert until a host installs one; otherwise ``get_activity_observer()`` returns
 # None and the call sites skip.

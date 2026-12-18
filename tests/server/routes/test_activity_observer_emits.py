@@ -295,6 +295,38 @@ async def test_relay_turn_completion_carries_timing_and_tool_count(
 
 
 @pytest.mark.asyncio
+async def test_undelivered_failure_without_response_id_emits_no_turn_completion(
+    db_uri: str, recorder: _RecordingObserver
+) -> None:
+    """An undelivered failure for a turn that never started is not a turn end."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+    from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    release = asyncio.Event()
+    release.set()
+    events = [
+        {
+            "type": "response.failed",
+            "response": {"status": "failed", "error": {"undelivered": True, "message": "no"}},
+        },
+        {"type": "session.status", "status": "idle"},
+    ]
+    try:
+        await _relay_runner_stream_once(
+            session.id,
+            _ScriptedRunnerClient(release, events),
+            store,  # type: ignore[arg-type]
+        )
+    finally:
+        session_stream.close(session.id)
+
+    assert [e for e in recorder.events if isinstance(e, tuple) and e[0] == "turn"] == []
+
+
+@pytest.mark.asyncio
 async def test_native_turn_without_in_progress_reports_unknown_timing(
     db_uri: str, recorder: _RecordingObserver
 ) -> None:

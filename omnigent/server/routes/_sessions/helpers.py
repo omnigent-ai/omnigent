@@ -2794,11 +2794,9 @@ async def _emit_turn_completion(
         )
     except Exception as exc:  # noqa: BLE001 - activity logging must never break the relay
         _logger.warning("activity: on_turn_completion emit failed: %s", type(exc).__name__)
-        # Guarded: an observer's attribute access may itself raise.
+        # Guarded: the observer's own failure hook must not break the relay either.
         try:
-            on_emit_failed = getattr(observer, "on_activity_emit_failed", None)
-            if on_emit_failed is not None:
-                on_emit_failed("turn_completion", type(exc))
+            observer.on_activity_emit_failed("turn_completion", type(exc))
         except Exception:  # noqa: BLE001
             _logger.debug("activity: on_activity_emit_failed failed", exc_info=True)
 

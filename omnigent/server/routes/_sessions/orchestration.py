@@ -12440,30 +12440,6 @@ async def _relay_runner_stream_once(
                         _latency_ms: float | None = None
                         if _turn_start_s is not None:
                             _latency_ms = (time.monotonic() - _turn_start_s) * 1000
-                        _activity_duration_ms: int | None = None
-                        _activity_ttft_ms: int | None = None
-                        _activity_tool_count: int | None = None
-                        if _activity_turn_started_s is not None:
-                            _activity_duration_ms = int(
-                                (time.monotonic() - _activity_turn_started_s) * 1000
-                            )
-                            if _activity_first_token_s is not None:
-                                _activity_ttft_ms = int(
-                                    (_activity_first_token_s - _activity_turn_started_s) * 1000
-                                )
-                            _activity_tool_count = _activity_tool_call_count
-                        await _emit_turn_completion(
-                            session_id,
-                            evt_type,
-                            event,
-                            conversation_store,
-                            duration_ms=_activity_duration_ms,
-                            time_to_first_token_ms=_activity_ttft_ms,
-                            tool_call_count=_activity_tool_count,
-                        )
-                        _activity_turn_started_s = None
-                        _activity_first_token_s = None
-                        _activity_tool_call_count = 0
                         _turn_start_s = None
                         _response = event.get("response")
                         _resp_usage = (
@@ -12612,6 +12588,30 @@ async def _relay_runner_stream_once(
                         ):
                             _session_response_opener_cache.pop(session_id, None)
                         conversation_events.response_id = None
+                        _activity_duration_ms: int | None = None
+                        _activity_ttft_ms: int | None = None
+                        _activity_tool_count: int | None = None
+                        if _activity_turn_started_s is not None:
+                            _activity_duration_ms = int(
+                                (time.monotonic() - _activity_turn_started_s) * 1000
+                            )
+                            if _activity_first_token_s is not None:
+                                _activity_ttft_ms = int(
+                                    (_activity_first_token_s - _activity_turn_started_s) * 1000
+                                )
+                            _activity_tool_count = _activity_tool_call_count
+                        await _emit_turn_completion(
+                            session_id,
+                            evt_type,
+                            event,
+                            conversation_store,
+                            duration_ms=_activity_duration_ms,
+                            time_to_first_token_ms=_activity_ttft_ms,
+                            tool_call_count=_activity_tool_count,
+                        )
+                        _activity_turn_started_s = None
+                        _activity_first_token_s = None
+                        _activity_tool_call_count = 0
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps
