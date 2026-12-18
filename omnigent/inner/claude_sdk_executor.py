@@ -1651,6 +1651,28 @@ _OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
 # Permission modes in which Omnigent's tools are pre-approved (``allowed_tools``), so the
 # CLI asks no consent for them.
 _OMNIGENT_TOOLS_PREAPPROVED_MODES = ("auto", "bypassPermissions")
+# Companions of native Bash for commands run in the background, under current and
+# older CLI names (``BashOutput``/``KillShell`` became ``TaskOutput``/``TaskStop``).
+# A CLI ignores the names it lacks.
+_NATIVE_BACKGROUND_SHELL_TOOLS = ("TaskOutput", "TaskStop", "BashOutput", "KillShell", "Monitor")
+# Claude Code built-ins that act on files, as claude-native offers them. They run inside
+# the CLI, so they are offered only when the CLI runs in the agent's OS environment.
+# ``NotebookEdit`` edits only files the native ``Read`` has read in the session.
+_NATIVE_WORKSPACE_TOOLS = (
+    "Read",
+    "Glob",
+    "Grep",
+    "NotebookEdit",
+    "EnterWorktree",
+    "ExitWorktree",
+)
+# WebSearch runs at the model provider, past any egress filter, so web tools also
+# need the OS environment's network to be unrestricted.
+_NATIVE_WEB_TOOLS = ("WebFetch", "WebSearch")
+# Native tools whose calls must pass Omnigent TOOL_CALL policy before they run.
+_POLICY_HOOKED_NATIVE_TOOLS = frozenset(
+    ("Bash", *_NATIVE_BACKGROUND_SHELL_TOOLS, *_NATIVE_WORKSPACE_TOOLS, *_NATIVE_WEB_TOOLS)
+)
 
 
 class _RelayConsents:
@@ -2025,6 +2047,7 @@ def _claude_settings_payload(
     model_overrides: dict[str, str],
     *,
     disable_claude_ai_connectors: bool = False,
+    ask_rules: Sequence[str] = (),
 ) -> str | None:
     """Serialize the invocation-local settings Claude Code launches with.
 
@@ -2032,6 +2055,8 @@ def _claude_settings_payload(
     :param model_overrides: Canonical-to-served model id rewrites.
     :param disable_claude_ai_connectors: Stop the CLI from auto-fetching the
         logged-in account's claude.ai MCP connectors.
+    :param ask_rules: Permission rules the CLI must ask about, e.g.
+        ``"Edit(.claude/agents/**)"``.
     :returns: Compact JSON for ``ClaudeAgentOptions.settings``, or ``None``
         when there is nothing to configure.
     """
@@ -2042,6 +2067,8 @@ def _claude_settings_payload(
         settings["modelOverrides"] = model_overrides
     if disable_claude_ai_connectors:
         settings["disableClaudeAiConnectors"] = True
+    if ask_rules:
+        settings["permissions"] = {"ask": list(ask_rules)}
     return json.dumps(settings, separators=(",", ":")) if settings else None
 
 
@@ -4243,13 +4270,32 @@ class ClaudeSDKExecutor(Executor):
         definitions can be discovered on demand. ``AskUserQuestion`` is added
         only when :meth:`_ask_user_question_enabled` — the tool would hang
         headless without the PreToolUse intercept, so it's never exposed
-        without the bridge that answers it. OS-environment operations route
+        without the bridge that answers it. File reads and writes route
         through Omnigent ``sys_os_*`` MCP tools, not the SDK's native
-        Bash/Read/Edit/Write.
+        Read/Edit/Write. Workspace and web built-ins are offered when the CLI
+        runs in the agent's OS environment and the SDK supports the PreToolUse
+        hook that applies policy to them; web tools also need that
+        environment's network to be unrestricted. Bash and its background
+        companions are offered only when the whole CLI is sandboxed, and yield
+        to ``sys_os_shell`` under :meth:`_gated_shell_via_os_tool`.
         """
         tools = ["Skill", "ToolSearch"]
         if self._ask_user_question_enabled(sdk):
             tools.append("AskUserQuestion")
+        if self._os_env and getattr(sdk, "HookMatcher", None) is not None:
+            tools.extend(_NATIVE_WORKSPACE_TOOLS)
+            sandbox = self._os_env_spec.sandbox if self._os_env_spec is not None else None
+            if (
+                sandbox is None
+                or sandbox.type == "none"
+                or (sandbox.allow_network and not sandbox.egress_rules)
+            ):
+                tools.extend(_NATIVE_WEB_TOOLS)
+        # Skill interpolation needs Bash, contained with the entire CLI. Without hook
+        # support the policy hook's installation fails the turn rather than dropping it.
+        prepared = getattr(self, "_prepared_cli", None)
+        if prepared is not None and prepared.sandboxed and not self._gated_shell_via_os_tool():
+            tools.extend(("Bash", *_NATIVE_BACKGROUND_SHELL_TOOLS))
         return tools
 
     # The SDK awaits hook callbacks with no cap, so this is the human-answer
@@ -4365,12 +4411,13 @@ class ClaudeSDKExecutor(Executor):
         hooks["PreToolUse"] = entries
         options.hooks = hooks
 
-    def _install_bash_policy_hook(
+    def _install_native_tool_policy_hook(
         self,
         sdk: _ClaudeSDK,
         options: Any,  # type: ignore[explicit-any]  # ClaudeAgentOptions
+        tool_names: Collection[str],
     ) -> None:
-        """Enforce Bash policies even when Claude skips permission prompts."""
+        """Enforce policies on native tools even when Claude skips permission prompts."""
         from omnigent.native.native_policy_hook import (
             evaluation_response_to_hook_output,
             fail_closed_hook_output,
@@ -4378,21 +4425,32 @@ class ClaudeSDKExecutor(Executor):
 
         hook_matcher = getattr(sdk, "HookMatcher", None)
         if hook_matcher is None:
-            raise RuntimeError("Native Bash requires SDK PreToolUse hook support")
+            raise RuntimeError("Native tools require SDK PreToolUse hook support")
+        gated = frozenset(tool_names)
         consents = _RelayConsents()
         evaluated = _RelayConsents()
 
-        async def gate_bash(payload: object, tool_use_id: str | None, _context: object) -> object:
+        async def gate_native_tool(
+            payload: object, tool_use_id: str | None, _context: object
+        ) -> object:
+            tool_name = payload.get("tool_name") if isinstance(payload, dict) else None
+            if isinstance(tool_name, str) and tool_name not in gated:
+                # Another tool's call; its own gates apply.
+                return {}
             agent_id = payload.get("agent_id") if isinstance(payload, dict) else None
             key = json.dumps((agent_id, tool_use_id))
             consents.discard(key)
             evaluated.discard(key)
-            if not isinstance(payload, dict) or not isinstance(payload.get("tool_input"), dict):
-                return fail_closed_hook_output("PreToolUse", "Invalid Bash tool input")
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(tool_name, str)
+                or not isinstance(payload.get("tool_input"), dict)
+            ):
+                return fail_closed_hook_output("PreToolUse", "Invalid native tool input")
             try:
-                result = await self._evaluate_tool_call_policy("Bash", payload["tool_input"])
+                result = await self._evaluate_tool_call_policy(tool_name, payload["tool_input"])
             except Exception:
-                logger.exception("Bash policy hook failed; denying the call")
+                logger.exception("%s policy hook failed; denying the call", tool_name)
                 return fail_closed_hook_output("PreToolUse")
             if getattr(result, "behavior", None) == "deny":
                 return evaluation_response_to_hook_output(
@@ -4410,7 +4468,9 @@ class ClaudeSDKExecutor(Executor):
         entries = list(hooks.get("PreToolUse") or [])
         entries.append(
             hook_matcher(
-                matcher="Bash", timeout=self._ASK_QUESTION_HOOK_TIMEOUT_S, hooks=[gate_bash]
+                matcher="|".join(sorted(gated)),
+                timeout=self._ASK_QUESTION_HOOK_TIMEOUT_S,
+                hooks=[gate_native_tool],
             )
         )
         hooks["PreToolUse"] = entries
@@ -4422,7 +4482,7 @@ class ClaudeSDKExecutor(Executor):
             async def can_use_tool(
                 tool_name: str, tool_input: ToolArgs, perm_ctx: object
             ) -> object:
-                if tool_name == "Bash":
+                if tool_name in gated:
                     tool_use_id = getattr(perm_ctx, "tool_use_id", None)
                     key = json.dumps((getattr(perm_ctx, "agent_id", None), tool_use_id))
                     # Another hook can rewrite input after our policy evaluation.
@@ -4448,8 +4508,8 @@ class ClaudeSDKExecutor(Executor):
         Route a Claude SDK permission request through the Omnigent elicitation system.
 
         Called when Claude requests permission. Bypass mode or an absent
-        elicitation handler allows without prompting. Bash reaches this
-        method directly because its PreToolUse hook already evaluated policy.
+        elicitation handler allows without prompting. Native tools reach this
+        method directly because their PreToolUse hook already evaluated policy.
 
         :param tool_name: Name of the tool Claude wants to call,
             e.g. ``"Bash"``.
@@ -4588,7 +4648,7 @@ class ClaudeSDKExecutor(Executor):
         1. **TOOL_CALL policy** (when a ``_policy_evaluator`` is
            wired): a hard DENY short-circuits to
            :class:`~claude_agent_sdk.PermissionResultDeny`. Claude only calls
-           this callback for permission prompts; native Bash uses a separate
+           this callback for permission prompts; native tools use a separate
            PreToolUse policy hook to cover calls Claude approves automatically.
         2. **Human-consent elicitation** (only when the permission mode is
            NOT ``bypassPermissions`` and an elicitation handler is wired):
@@ -4796,13 +4856,25 @@ class ClaudeSDKExecutor(Executor):
         if hermetic:
             # Claude Code builds older than that setting honor only this knob.
             env[_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV] = "false"
+        from omnigent.harnesses.claude_native.bridge import (
+            _claude_config_edit_guard_enabled,
+            _claude_config_edit_rules,
+        )
         from omnigent.mcp_disabled_servers import apply_claude_settings
 
+        base_tools: list[str] = self._base_tools(sdk)
+        # Native file edits ask before touching Claude Code configuration, as on claude-native.
+        config_edit_rules = (
+            _claude_config_edit_rules()
+            if "NotebookEdit" in base_tools and _claude_config_edit_guard_enabled()
+            else []
+        )
         settings_payload = apply_claude_settings(
             _claude_settings_payload(
                 None if brokered else api_key_helper,
                 model_overrides,
                 disable_claude_ai_connectors=hermetic,
+                ask_rules=config_edit_rules,
             ),
             executor="claude-sdk",
             active_harnesses=self._mcp_active_harnesses,
@@ -4849,14 +4921,6 @@ class ClaudeSDKExecutor(Executor):
         # they explicitly opted into. ``no-session-persistence``
         # stays because omnigent owns conversation persistence
         # via its own conversation store.
-        # Skill interpolation needs Bash, contained with the entire CLI.
-        base_tools: list[str] = self._base_tools(sdk)
-        if (
-            self._prepared_cli is not None
-            and self._prepared_cli.sandboxed
-            and not self._gated_shell_via_os_tool()
-        ):
-            base_tools.append("Bash")
         # Bundle skills are exposed via the SDK's plugin mechanism.
         # The bundle's ``<bundle>/skills/<dir>/SKILL.md`` files are
         # discovered as plugin skills (no ``.claude/`` prefix needed
@@ -4943,7 +5007,7 @@ class ClaudeSDKExecutor(Executor):
         if self._cwd:
             options.cwd = self._cwd
         # The permission callback only handles calls Claude would prompt for.
-        # Bash also needs PreToolUse policy enforcement in every mode.
+        # Native tools also need PreToolUse policy enforcement in every mode.
         if (
             getattr(self, "_policy_evaluator", None) is not None
             or self._elicitation_handler is not None
@@ -4954,8 +5018,9 @@ class ClaudeSDKExecutor(Executor):
         self._install_framework_context_hook(sdk, options, session_key)
         self._install_safety_check_retry_hook(sdk, options, session_key)
         self._install_ask_user_question_hook(sdk, options)
-        if "Bash" in base_tools:
-            self._install_bash_policy_hook(sdk, options)
+        native_tools = [name for name in base_tools if name in _POLICY_HOOKED_NATIVE_TOOLS]
+        if native_tools:
+            self._install_native_tool_policy_hook(sdk, options, native_tools)
 
         # Log the full configuration for debugging
         logger.info(
