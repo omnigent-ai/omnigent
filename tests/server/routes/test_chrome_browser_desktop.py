@@ -23,13 +23,27 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_READ,
+    RESERVED_USER_PUBLIC,
+    UnifiedAuthProvider,
+)
 from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.permissions import project_session_access_scope
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes.chrome_browser_desktop import ChromeBrowserDesktopBinding
 from omnigent.server.routes.sessions import routes_browser
-from omnigent.server.routes.sessions.routes_browser import BrowserActionClaimRequest
-from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+from omnigent.server.routes.sessions.routes_browser import (
+    BrowserActionClaimRequest,
+    session_takes_only_owner_input,
+)
+from omnigent.stores.conversation_store import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import recorded_statements
@@ -88,7 +102,10 @@ async def _owned_session(
 
 @pytest_asyncio.fixture()
 async def session_id(auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str) -> str:
-    """A session owned by the owner on its runner, shared with an editor, with an admin."""
+    """An owner-private session on its owner's runner, on a server with an admin.
+
+    Only its owner can add input, as Mac Chrome needs; tests that need an editor share it.
+    """
     _set_flags(auth_app, *_ALL_ON)
     session = await _owned_session(
         auth_client, db_uri, runner_token=_RUNNER_TOKEN, name="test-desktop-chrome"
@@ -96,9 +113,16 @@ async def session_id(auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: 
     permissions = SqlAlchemyPermissionStore(db_uri)
     for user in (_EDITOR, _ADMIN, _STRANGER):
         permissions.ensure_user(user["X-Forwarded-Email"])
-    permissions.grant(_EDITOR["X-Forwarded-Email"], session, LEVEL_EDIT)
     permissions.set_admin(_ADMIN["X-Forwarded-Email"], True)
     return session
+
+
+def _share(
+    db_uri: str, session: str, user: str = _EDITOR["X-Forwarded-Email"], level: int = LEVEL_EDIT
+) -> None:
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(user)
+    permissions.grant(user, session, level)
 
 
 def _binding_path(session: str) -> str:
@@ -196,6 +220,7 @@ async def test_only_the_owner_reaches_the_binding(
     headers: dict[str, str],
     status: int,
 ) -> None:
+    _share(db_uri, session_id)
     await _bind(auth_client, session_id, "device-1")
     path = _binding_path(session_id)
 
@@ -275,8 +300,9 @@ async def test_malformed_request_bodies_are_refused(
 
 @pytest.mark.parametrize("headers", [_OWNER, _EDITOR])
 async def test_clients_cannot_write_the_binding_label(
-    auth_client: httpx.AsyncClient, session_id: str, headers: dict[str, str]
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str, headers: dict[str, str]
 ) -> None:
+    _share(db_uri, session_id)
     patched = await auth_client.patch(
         f"/v1/sessions/{session_id}",
         json={"labels": {CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: "device-9"}},
@@ -328,10 +354,15 @@ async def test_a_session_created_with_a_copied_binding_is_not_bound(
 async def test_only_a_true_stamp_from_the_session_runner_is_eligible(
     auth_client: httpx.AsyncClient,
     session_id: str,
+    db_uri: str,
     headers: dict[str, str],
     eligible: Any,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    # An editor can reach the route only on a session shared with them.
+    shared = headers["X-Forwarded-Email"] == _EDITOR["X-Forwarded-Email"]
+    if shared:
+        _share(db_uri, session_id)
     await _bind(auth_client, session_id, "device-1")
     caplog.set_level(logging.INFO, logger=routes_browser.__name__)
     request_task, event = await _park(auth_client, session_id, headers=headers, eligible=eligible)
@@ -341,7 +372,7 @@ async def test_only_a_true_stamp_from_the_session_runner_is_eligible(
         assert event["mac_chrome_eligible"] is False
         assert event["bound_device"] is None
         refused = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
-        assert refused == {"claimed": False, "refused": "not_eligible"}
+        assert refused == {"claimed": False, "refused": "shared" if shared else "not_eligible"}
     finally:
         await _abandon(request_task)
 
@@ -456,6 +487,126 @@ async def test_with_chrome_browser_off_a_stamp_is_ignored_with_no_extra_sql(
     assert stamped == plain
 
 
+# ── owner-private sessions only ──────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("grants", "eligible"),
+    [
+        pytest.param([], True, id="owner-private"),
+        pytest.param([(_EDITOR["X-Forwarded-Email"], LEVEL_READ)], True, id="reader"),
+        pytest.param([(_EDITOR["X-Forwarded-Email"], LEVEL_EDIT)], False, id="editor"),
+        pytest.param([(_EDITOR["X-Forwarded-Email"], LEVEL_MANAGE)], False, id="manager"),
+        pytest.param([(RESERVED_USER_PUBLIC, LEVEL_EDIT)], False, id="public-edit"),
+        pytest.param([(RESERVED_USER_PUBLIC, LEVEL_READ)], True, id="public-read"),
+        # More grants than the bounded read takes, all readers: counted as shared.
+        pytest.param(
+            [(f"reader-{index}@example.com", LEVEL_READ) for index in range(60)],
+            False,
+            id="too-many-grants",
+        ),
+    ],
+)
+async def test_only_a_session_no_one_else_can_add_input_to_offers_mac_chrome(
+    auth_client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+    grants: list[tuple[str, int]],
+    eligible: bool,
+) -> None:
+    for user, level in grants:
+        _share(db_uri, session_id, user, level)
+    await _bind(auth_client, session_id, "device-1")
+    request_task, event = await _park(auth_client, session_id)
+    try:
+        assert event is not None
+        assert event["mac_chrome_eligible"] is eligible
+        assert event["bound_device"] == ("device-1" if eligible else None)
+        if not eligible:
+            refused = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
+            assert refused == {"claimed": False, "refused": "shared"}
+            # A shared session keeps today's embedded browser, with no head start.
+            started = time.monotonic()
+            embedded = await _claim(auth_client, session_id, event["action_id"])
+            assert embedded["claimed"] is True
+            assert time.monotonic() - started < 1.0
+    finally:
+        await _abandon(request_task)
+
+
+async def test_sharing_a_session_revokes_its_pending_mac_chrome_action(
+    auth_client: httpx.AsyncClient,
+    bound_action: tuple[str, dict[str, Any]],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
+    session, event = bound_action
+    _share(db_uri, session)
+
+    refused = await _claim(auth_client, session, event["action_id"], body=_MAC_CHROME)
+    assert refused == {"claimed": False, "refused": "shared"}
+    # The refusal ends the bound device's head start, so the embedded browser takes it now.
+    started = time.monotonic()
+    embedded = await _claim(auth_client, session, event["action_id"], headers=_EDITOR)
+    assert embedded["claimed"] is True
+    assert time.monotonic() - started < 1.0
+
+
+async def test_a_side_chat_of_a_shared_session_keeps_the_embedded_browser(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    _share(db_uri, session_id)
+    side_chat = await _owned_session(
+        auth_client, db_uri, runner_token=_RUNNER_TOKEN, name="test-desktop-chrome-side-chat"
+    )
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        side_chat, {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: session_id}
+    )
+    await _bind(auth_client, side_chat, "device-1")
+    request_task, event = await _park(auth_client, side_chat)
+    await _abandon(request_task)
+
+    assert event is not None
+    assert event["mac_chrome_eligible"] is False
+    assert event["bound_device"] is None
+
+
+class _ProjectShares:
+    """A server's projects, sharing input on every session or none."""
+
+    def __init__(self, shares_input: bool) -> None:
+        self._shares_input = shares_input
+
+    def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
+        del user_id, sessions
+        return {}
+
+    def shares_input(self, user_id: str, session: Any) -> bool:
+        del user_id, session
+        return self._shares_input
+
+
+@pytest.mark.parametrize("project_shares_input", [False, True])
+async def test_a_project_that_shares_a_sessions_input_rules_out_mac_chrome(
+    session_id: str, db_uri: str, project_shares_input: bool
+) -> None:
+    owner = _OWNER["X-Forwarded-Email"]
+
+    def only_owner_input() -> bool:
+        return session_takes_only_owner_input(
+            session_id,
+            owner,
+            auth_provider=UnifiedAuthProvider(source="header"),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            permission_store=SqlAlchemyPermissionStore(db_uri),
+            conversation_cache={},
+        )
+
+    with project_session_access_scope(_ProjectShares(project_shares_input)):
+        assert only_owner_input() is not project_shares_input
+
+
 # ── mac_chrome claim ─────────────────────────────────────────────
 
 
@@ -483,7 +634,6 @@ async def test_the_owners_bound_device_claims_and_resolves(
 @pytest.mark.parametrize(
     ("headers", "body", "refused"),
     [
-        (_EDITOR, _MAC_CHROME, "not_owner"),
         (_ADMIN, _MAC_CHROME, "not_owner"),
         (_OWNER, {"executor": "mac_chrome", "device_id": "device-2"}, "wrong_device"),
         (_OWNER, {"executor": "mac_chrome"}, "wrong_device"),
@@ -563,7 +713,7 @@ async def test_unbinding_or_rebinding_revokes_a_pending_action(
         )
         assert new == {"claimed": False, "refused": "wrong_device"}
     # The refusals took no lease, so the embedded browser can still run it.
-    embedded = await _claim(auth_client, session, event["action_id"], headers=_EDITOR)
+    embedded = await _claim(auth_client, session, event["action_id"])
     assert embedded["claimed"] is True
 
 
@@ -657,9 +807,7 @@ async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
 ) -> None:
     session, event = bound_action
     head_start = _observe_head_start(event["action_id"])
-    embedded = asyncio.create_task(
-        _claim(auth_client, session, event["action_id"], headers=_EDITOR)
-    )
+    embedded = asyncio.create_task(_claim(auth_client, session, event["action_id"]))
     await asyncio.wait_for(head_start.waiting.wait(), 5)
     assert not embedded.done()
 
@@ -673,12 +821,10 @@ async def test_a_non_owner_naming_the_bound_device_keeps_the_head_start(
 ) -> None:
     session, event = bound_action
     refused = await _claim(
-        auth_client, session, event["action_id"], headers=_EDITOR, body=_MAC_CHROME
+        auth_client, session, event["action_id"], headers=_ADMIN, body=_MAC_CHROME
     )
     assert refused == {"claimed": False, "refused": "not_owner"}
-    embedded = asyncio.create_task(
-        _claim(auth_client, session, event["action_id"], headers=_EDITOR)
-    )
+    embedded = asyncio.create_task(_claim(auth_client, session, event["action_id"]))
     mac = await _claim(auth_client, session, event["action_id"], body=_MAC_CHROME)
     assert mac["claimed"] is True
     assert await asyncio.wait_for(embedded, 1.0) == {"claimed": False}
@@ -697,7 +843,7 @@ async def test_an_embedded_claim_takes_the_action_after_the_head_start(
     try:
         assert event is not None
         mac_action = sessions_routes._browser_action_mac_chrome[event["action_id"]]
-        claim = await _claim(auth_client, session_id, event["action_id"], headers=_EDITOR)
+        claim = await _claim(auth_client, session_id, event["action_id"])
         assert claim["claimed"] is True
         assert asyncio.get_running_loop().time() >= mac_action.head_start_ends_at
         assert "didn't claim within its head start" in caplog.text
@@ -725,7 +871,7 @@ async def test_an_embedded_claim_takes_the_action_after_the_head_start(
             id="another-device",
         ),
         pytest.param(
-            _EDITOR,
+            _ADMIN,
             {**_MAC_CHROME, "decline": True},
             {"claimed": False, "refused": "not_owner"},
             False,
@@ -785,9 +931,7 @@ async def test_a_refused_bound_device_ends_the_head_start(
         assert event is not None
         head_start = _observe_head_start(event["action_id"])
         started = time.monotonic()
-        embedded = asyncio.create_task(
-            _claim(auth_client, session_id, event["action_id"], headers=_EDITOR)
-        )
+        embedded = asyncio.create_task(_claim(auth_client, session_id, event["action_id"]))
         await asyncio.wait_for(head_start.waiting.wait(), 5)
         await _bind(auth_client, session_id, None)
         refused = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
@@ -821,9 +965,7 @@ async def test_other_actions_keep_todays_embedded_claim(
     try:
         assert event is not None
         started = time.monotonic()
-        claim = await _claim(
-            auth_client, session_id, event["action_id"], headers=_EDITOR, body=body
-        )
+        claim = await _claim(auth_client, session_id, event["action_id"], body=body)
         assert claim["claimed"] is True
         assert time.monotonic() - started < 1.0
         loser = await _claim(auth_client, session_id, event["action_id"])

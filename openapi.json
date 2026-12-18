@@ -1061,7 +1061,7 @@
           },
           "mac_chrome_eligible": {
             "default": false,
-            "description": "Whether the owner's Mac Chrome may run this action: the session's own runner marked it eligible while `chrome_browser` was on. `False` for an older runner, or a request from anyone else.",
+            "description": "Whether the owner's Mac Chrome may run this action: the session's own runner marked it eligible while `chrome_browser` was on and no one else could add input to the session. `False` for an older runner, or a request from anyone else.",
             "title": "Mac Chrome Eligible",
             "type": "boolean"
           },

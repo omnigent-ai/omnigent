@@ -37,6 +37,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import (
     LEVEL_EDIT,
+    RESERVED_USER_LOCAL,
     AuthProvider,
 )
 from omnigent.server.feature_flags import (
@@ -69,6 +70,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.schemas import (
     BrowserActionRequestEvent,
 )
+from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
@@ -81,14 +83,14 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 
-# What a stamped request reads of its session once, for both the binding and the
-# ownership check of ``runner_hosts_session``, which reads the closed and side-chat labels.
-_MAC_CHROME_SESSION_LABEL_KEYS = (
-    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
-    CLOSED_LABEL_KEY,
-    SIDE_CHAT_LABEL_KEY,
-    SIDE_CHAT_SOURCE_LABEL_KEY,
-)
+# The labels the ownership walks read (``runner_hosts_session`` and the owner-private
+# check), so rows authorization already read can serve them.
+_OWNERSHIP_LABEL_KEYS = (CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+# What a stamped request reads of its session once: the binding and the ownership labels.
+_MAC_CHROME_SESSION_LABEL_KEYS = (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY, *_OWNERSHIP_LABEL_KEYS)
+# The owner-private check reads at most this many of a session's grants; a session with
+# more counts as shared, so the read stays bounded and fails closed.
+_OWNER_PRIVATE_GRANT_PAGE = 50
 
 
 class MacChromeRefusal(StrEnum):
@@ -100,6 +102,7 @@ class MacChromeRefusal(StrEnum):
     NOT_BOUND = "not_bound"
     WRONG_DEVICE = "wrong_device"
     BINDING_CHANGED = "binding_changed"
+    SHARED = "shared"
 
 
 class BrowserActionClaimRequest(BaseModel):
@@ -111,6 +114,46 @@ class BrowserActionClaimRequest(BaseModel):
     decline: bool = False
     """With ``mac_chrome``: the bound device won't run this action, so embedded
     claims stop waiting for it at once. Takes no lease."""
+
+
+def session_takes_only_owner_input(
+    session_id: str,
+    owner: str | None,
+    *,
+    auth_provider: AuthProvider | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    conversation_cache: dict[str, Conversation | None],
+) -> bool:
+    """
+    Whether only *owner* can add input to the session, so its agent acts for them alone.
+
+    The existing owner-private boundary: no one else holds edit access (a grant, public
+    edit or a project share) to its root, nor to the source of a side chat it belongs to.
+    Grants are read one bounded page at a time, failing closed.
+
+    :param conversation_cache: Rows this request already read, with the ownership labels.
+    """
+    if auth_provider is None or owner == RESERVED_USER_LOCAL:
+        return True
+    if owner is None or permission_store is None:
+        return False
+    try:
+        require_owned_session(
+            session_id,
+            owner,
+            conversation_store,
+            permission_store,
+            private=True,
+            owner_private=True,
+            allow_inactive=True,
+            label_keys=(),
+            conversation_cache=conversation_cache,
+            grant_page_limit=_OWNER_PRIVATE_GRANT_PAGE,
+        )
+    except OmnigentError:
+        return False
+    return True
 
 
 def _mac_chrome_on(request: Request) -> bool:
@@ -160,8 +203,9 @@ def register_browser_routes(
             <bool>}`` where ``action`` is the ``browser_`` tool name minus the
             prefix, and ``mac_chrome_eligible`` says the runner allows the
             owner's Mac Chrome to run it. It counts only from the session's own
-            runner (its tunnel token, on the owner's behalf); a missing stamp or
-            any other caller is not eligible.
+            runner (its tunnel token, on the owner's behalf), and only while no one
+            else can add input to the session; a missing stamp, any other caller or
+            a shared session is not eligible.
         :returns: The renderer's action-result JSON, or the timeout result.
         :raises OmnigentError: 404 if no session exists.
         """
@@ -200,7 +244,10 @@ def register_browser_routes(
             )
             # Editors, admins and other sessions' agents can reach this route too; the
             # result of an owner's signed-in Chrome must go only to the owner's runner.
-            mac_chrome = conversation is not None and await asyncio.to_thread(
+            cache = {**(ancestry or {})}
+            if conversation is not None:
+                cache[conversation.id] = conversation
+            from_own_runner = conversation is not None and await asyncio.to_thread(
                 runner_hosts_session,
                 request,
                 conversation,
@@ -208,10 +255,26 @@ def register_browser_routes(
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
-                conversation_cache={**(ancestry or {}), conversation.id: conversation},
+                conversation_cache=cache,
+            )
+            # Mac Chrome is signed in as the owner, so only their own input may steer it;
+            # a session others can add input to keeps the embedded browser.
+            mac_chrome = from_own_runner and await asyncio.to_thread(
+                session_takes_only_owner_input,
+                session_id,
+                user_id,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                conversation_cache=cache,
             )
             if mac_chrome and conversation is not None:
                 binding = conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
+            elif from_own_runner:
+                _logger.info(
+                    "Not offering Mac Chrome on session %s: others can add input to it",
+                    session_id,
+                )
             else:
                 _logger.info(
                     "Ignoring mac_chrome_eligible on session %s: not from its own runner",
@@ -310,7 +373,8 @@ def register_browser_routes(
 
         A ``mac_chrome`` claim is refused, without taking the lease, unless
         ``chrome_browser`` is on, the caller owns the session (no admin bypass),
-        the session's runner marked the action eligible, and ``device_id`` is the device the session was bound
+        still no one else can add input to it, the session's runner marked the
+        action eligible, and ``device_id`` is the device the session was bound
         to when the action was issued and still is. A refusal names its
         :class:`MacChromeRefusal` in ``refused``.
 
@@ -334,18 +398,21 @@ def register_browser_routes(
         """
         user_id = _get_user_id(request, auth_provider)
         claim = body or BrowserActionClaimRequest()
+        mac_claim = claim.executor == "mac_chrome"
+        ancestry: dict[str, Conversation | None] | None = {} if mac_claim else None
         access = await _require_access_and_level(
             user_id,
             session_id,
             LEVEL_EDIT,
             permission_store,
             conversation_store,
-            # The owner check needs no labels; an embedded claim reads as before.
-            label_keys=() if claim.executor == "mac_chrome" else None,
+            # The owner checks read only the ownership labels; an embedded claim reads as before.
+            label_keys=_OWNERSHIP_LABEL_KEYS if mac_claim else None,
+            ancestry=ancestry,
         )
-        if claim.executor == "mac_chrome":
+        if mac_claim:
             refusal = await mac_chrome_refusal(
-                request, user_id, session_id, action_id, claim, access.conversation
+                request, user_id, session_id, action_id, claim, access.conversation, ancestry or {}
             )
             if refusal is not None or claim.decline:
                 mac_action = _mac_chrome_action(session_id, action_id)
@@ -410,6 +477,7 @@ def register_browser_routes(
         action_id: str,
         claim: BrowserActionClaimRequest,
         conversation: Conversation | None,
+        ancestry: dict[str, Conversation | None],
     ) -> MacChromeRefusal | None:
         """Why this ``mac_chrome`` claim can't take the lease; ``None`` when it may.
 
@@ -420,12 +488,13 @@ def register_browser_routes(
 
         :param conversation: The session as authorization read it; ``None`` (for admins
             and servers without permissions) reads it here.
+        :param ancestry: The parents authorization read, for the owner-private walk.
         """
         if not _mac_chrome_on(request):
             return MacChromeRefusal.TURNED_OFF
         if conversation is None:
             conversation = await asyncio.to_thread(
-                conversation_store.get_conversation, session_id, label_keys=()
+                conversation_store.get_conversation, session_id, label_keys=_OWNERSHIP_LABEL_KEYS
             )
         # The Mac Chrome is signed in as its owner, so editors and admins can't claim.
         if conversation is None or not await asyncio.to_thread(
@@ -436,6 +505,17 @@ def register_browser_routes(
             permission_store=permission_store,
         ):
             return MacChromeRefusal.NOT_OWNER
+        # Checked again here: a share added since the action was issued revokes it.
+        if not await asyncio.to_thread(
+            session_takes_only_owner_input,
+            session_id,
+            user_id,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            conversation_cache={**ancestry, conversation.id: conversation},
+        ):
+            return MacChromeRefusal.SHARED
         live_binding = (
             await asyncio.to_thread(
                 conversation_store.get_labels,

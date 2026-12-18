@@ -31,15 +31,26 @@ from omnigent.tools.builtins.session_message import (
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 
-def _shared_with_editors(session_id: str, user_id: str, permissions: PermissionStore) -> bool:
-    """Whether anyone besides the owner holds a stored grant that can add input."""
+def _shared_with_editors(
+    session_id: str, user_id: str, permissions: PermissionStore, *, page_limit: int | None = None
+) -> bool:
+    """Whether anyone besides the owner holds a stored grant that can add input.
+
+    With *page_limit*, reads one page of at most that many grants and counts a session
+    with more as shared, so the read stays bounded and fails closed.
+    """
     cursor: str | None = None
     while True:
-        grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
+        if page_limit is None:
+            grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
+        else:
+            grants, cursor = permissions.list_for_session(session_id, limit=page_limit)
         if any(g.user_id != user_id and g.level >= LEVEL_EDIT for g in grants):
             return True
         if cursor is None:
             return False
+        if page_limit is not None:
+            return True
 
 
 def _unusable_session_error(
@@ -72,6 +83,7 @@ def require_owned_session(
     return_root: bool = False,
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
     owner_private: bool = False,
+    grant_page_limit: int | None = None,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -81,7 +93,8 @@ def require_owned_session(
     destination check passes a lower level. A destination may return its root for
     project comparison. Only peer messaging supplies a project-share exception.
     A conversation cache may be shared within one request when every ownership
-    check uses the same label projection.
+    check uses the same label projection. With *owner_private*, *grant_page_limit*
+    bounds the read of each session's grants, counting a session with more as shared.
     """
     if label_keys is not None:
         label_keys = tuple(
@@ -131,7 +144,7 @@ def require_owned_session(
         if private:
             # Owner-private data stays closed to editors of a shared session.
             if owner_private and (
-                _shared_with_editors(current.id, user_id, permissions)
+                _shared_with_editors(current.id, user_id, permissions, page_limit=grant_page_limit)
                 or project_shares_input(user_id, current)
             ):
                 raise OmnigentError(

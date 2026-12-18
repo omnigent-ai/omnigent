@@ -5818,7 +5818,8 @@ class BrowserActionRequestEvent(_SSEEventBase):
         ``{"url": "https://example.com"}``.
     :param mac_chrome_eligible: Whether the owner's Mac Chrome may run this
         action: the session's own runner marked it eligible while
-        ``chrome_browser`` was on. ``False``
+        ``chrome_browser`` was on and no one else could add input to the
+        session. ``False``
         for an older runner, or a request from anyone else.
     :param bound_device: The desktop device a ``mac_chrome`` claim must come from,
         e.g. ``"device-1"``; ``None`` unless the action is eligible and the
