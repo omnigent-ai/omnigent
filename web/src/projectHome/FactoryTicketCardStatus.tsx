@@ -126,7 +126,9 @@ function waitText(
       ask ?? { reason: "question", question: null, responders: wait.responders },
       viewerId,
     );
-    return audience.kind === "none" ? "Waiting on a response" : waitingOnText(audience);
+    return audience.kind === "none" && ask && ask.reason !== "question"
+      ? "Sign-off needed"
+      : waitingOnText(audience);
   }
   if (wait.kind === "sign_off") {
     if (wait.reason === "product-ok") return "Waiting on product approval";
