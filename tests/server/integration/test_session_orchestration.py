@@ -4113,10 +4113,16 @@ async def test_managed_creation_requires_launchable_provider(
     assert "Managed sandboxes are unavailable" in result["detail"]
 
 
-async def test_orchestrated_endpoint_requires_source(auth_client, peers, monkeypatch):
+# The Chrome browser's session-write middleware must let these collection routes through.
+@pytest.mark.parametrize("chrome_browser", [False, True])
+async def test_orchestrated_endpoint_requires_source(
+    auth_client, auth_app, peers, monkeypatch, chrome_browser
+):
     from omnigent.server.routes.sessions import routes_core
 
     source, _, _ = peers
+    if chrome_browser:
+        auth_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "chrome_browser"})
 
     async def unexpected_creation(*args, **kwargs):
         pytest.fail("Missing source must not create a session")
@@ -5327,13 +5333,15 @@ async def test_scripted_pr_link_checks_source_and_target(
     assert captured[0]["params"]["reply"] == "association"
 
 
+@pytest.mark.parametrize("chrome_browser", [False, True])
 @pytest.mark.parametrize("enabled,source_header", [(False, True), (True, False)])
 async def test_explicit_host_endpoint_refuses_without_capability_or_source(
-    auth_client, auth_app, peers, db_uri, enabled, source_header
+    auth_client, auth_app, peers, db_uri, enabled, source_header, chrome_browser
 ):
     source, _, _ = peers
+    features = "scripted_sessions" if enabled else "-scripted_sessions"
     auth_app.state.feature_flags = resolve_feature_flags(
-        {FEATURES_ENV_VAR: "scripted_sessions" if enabled else "-scripted_sessions"}
+        {FEATURES_ENV_VAR: f"{features},chrome_browser" if chrome_browser else features}
     )
     store = SqlAlchemyConversationStore(db_uri)
     before = {session.id for session in store.list_conversations().data}

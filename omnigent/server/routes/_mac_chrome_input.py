@@ -34,7 +34,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
 from omnigent.errors import OmnigentError
-from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags, deployment_gate_enabled
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import is_session_owner
@@ -42,6 +42,7 @@ from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import Conversation
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 # Stands in for a server's auth provider where only "users sign in" matters.
@@ -202,32 +203,38 @@ async def foreign_child_labels(
     )
     if not foreign:
         return {}
-    await mark_foreign_input(conversation_store, parent.id, reason="a child session")
+    await mark_foreign_input(conversation_store, parent, reason="a child session")
     return {FOREIGN_INPUT_LABEL_KEY: "1"}
 
 
 async def mark_foreign_input(
-    conversation_store: ConversationStore, session_id: str, *, reason: str
+    conversation_store: ConversationStore, session: Conversation, *, reason: str
 ) -> None:
     """Record for good that someone other than the owner reached the session's agent.
 
     Marks the session and the root of its tree: what a child's agent took in reaches its
     parents through its results and history, so the whole tree loses Mac Chrome. The
-    session's own mark keeps a fork of it marked too.
+    session's own mark keeps a fork of it marked too. A mark already there isn't rewritten.
+
+    :param session: The session as the caller read it; its labels say whether it's marked
+        when they were read with the mark.
     """
-    session = await asyncio.to_thread(
-        conversation_store.get_conversation, session_id, label_keys=()
-    )
-    targets = {session_id}
-    if session is not None:
-        targets.add(session.root_conversation_id)
+    targets: list[str] = []
+    if not foreign_input_marked(session.labels):
+        targets.append(session.id)
+    root = session.root_conversation_id
+    if root != session.id and not foreign_input_marked(
+        await asyncio.to_thread(conversation_store.get_labels, root, (FOREIGN_INPUT_LABEL_KEY,))
+    ):
+        targets.append(root)
     for target in targets:
         await asyncio.to_thread(
             conversation_store.set_labels, target, {FOREIGN_INPUT_LABEL_KEY: "1"}
         )
-    _logger.info(
-        "Session %s took input from %s; Mac Chrome is off for its tree", session_id, reason
-    )
+    if targets:
+        _logger.info(
+            "Session %s took input from %s; Mac Chrome is off for its tree", session.id, reason
+        )
 
 
 _SESSION_WRITE_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -279,8 +286,10 @@ class ForeignSessionWriteMiddleware:
         self._auth_provider = auth_provider
         self._conversations = conversation_store
         self._permissions = permission_store
-        # Session id -> its root owner, which never changes. Per process.
-        self._owners: cachetools.LRUCache[str, str | None] = cachetools.LRUCache(maxsize=4096)
+        # (session id, user) pairs whose writes are the owner's own; ownership doesn't move.
+        self._owners: cachetools.LRUCache[tuple[str, str], bool] = cachetools.LRUCache(
+            maxsize=4096
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (
@@ -291,9 +300,11 @@ class ForeignSessionWriteMiddleware:
             and (match := _SESSION_PATH.match(_routed_path(scope))) is not None
             and _feeds_the_session(match["rest"] or "")
         ):
+            # Collection routes such as ``/v1/sessions/orchestrated`` name no session.
+            session_id = parse_uuid(match["session_id"])
             request = Request(scope)
-            if mac_chrome_on(request):
-                await self._mark_if_foreign(request, match["session_id"])
+            if session_id is not None and mac_chrome_on(request):
+                await self._mark_if_foreign(request, session_id)
         await self._app(scope, receive, send)
 
     async def _mark_if_foreign(self, request: Request, session_id: str) -> None:
@@ -304,8 +315,22 @@ class ForeignSessionWriteMiddleware:
             return
         if user_id is None or user_id == RESERVED_USER_LOCAL:
             return
-        owner = await self._owner(session_id)
-        if owner is None or user_id == owner:
+        if (session_id, user_id) in self._owners:
+            return
+        session = await asyncio.to_thread(
+            self._conversations.get_conversation,
+            session_id,
+            label_keys=(FOREIGN_INPUT_LABEL_KEY,),
+        )
+        if session is None:
+            return
+        # The caller's own grant on the root, by primary key: an owner's writes, the
+        # runner's event posts among them, are theirs.
+        grant = await asyncio.to_thread(
+            self._permissions.get, user_id, session.root_conversation_id
+        )
+        if grant is not None and grant.level >= LEVEL_OWNER:
+            self._owners[(session_id, user_id)] = True
             return
         if await asyncio.to_thread(
             check_session_access,
@@ -314,26 +339,6 @@ class ForeignSessionWriteMiddleware:
             LEVEL_EDIT,
             self._permissions,
             self._conversations,
+            session,
         ):
-            await mark_foreign_input(
-                self._conversations, session_id, reason=f"a write by {user_id}"
-            )
-
-    async def _owner(self, session_id: str) -> str | None:
-        if session_id in self._owners:
-            return self._owners[session_id]
-        conversation = await asyncio.to_thread(
-            self._conversations.get_conversation, session_id, label_keys=()
-        )
-        owner = (
-            await asyncio.to_thread(
-                self._conversations.get_session_owner,
-                conversation.root_conversation_id,
-                owner_only=True,
-            )
-            if conversation is not None
-            else None
-        )
-        if owner is not None:
-            self._owners[session_id] = owner
-        return owner
+            await mark_foreign_input(self._conversations, session, reason=f"a write by {user_id}")

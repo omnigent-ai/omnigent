@@ -1535,7 +1535,7 @@ def register_events_routes(
         ):
             reason = "someone other than its owner"
         if reason is not None:
-            await mark_foreign_input(conversation_store, conv.id, reason=reason)
+            await mark_foreign_input(conversation_store, conv, reason=reason)
 
     async def _delta_run_authorization(
         request: Request | _RunnerEventContext,

@@ -15,7 +15,7 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY, new_desktop_binding
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.routes._sessions.common import _ALLOWED_EVENT_TYPES
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -333,6 +333,42 @@ async def test_a_fork_of_an_unmarked_child_in_a_marked_tree_keeps_the_mark(
     assert _marked(db_uri, forked.json()["id"])
 
 
+@pytest.mark.parametrize(
+    ("forker", "grant"),
+    [
+        pytest.param("alice", None, id="owner"),
+        pytest.param("reader", "reader", id="reader"),
+        pytest.param("stranger", RESERVED_USER_PUBLIC, id="public-link"),
+    ],
+)
+async def test_a_fork_by_anyone_but_the_owner_is_marked(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+    forker: str,
+    grant: str | None,
+) -> None:
+    """Its history is another person's input, e.g. a published session's instructions."""
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(forker)
+    if grant is not None:
+        permissions.grant(grant, target["id"], LEVEL_READ)
+    assert not _marked(db_uri, target["id"])
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
+    ) as person:
+        forked = await person.post(
+            f"/v1/sessions/{target['id']}/fork", json={}, headers={"X-Forwarded-Email": forker}
+        )
+    assert forked.status_code == 201, forked.text
+
+    assert _marked(db_uri, forked.json()["id"]) is (forker != "alice")
+    # Forking reads the source; it reaches no one's agent there.
+    assert not _marked(db_uri, target["id"])
+
+
 async def test_writes_are_marked_under_a_mount_prefix(
     auth_app: FastAPI,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
@@ -471,6 +507,68 @@ async def test_with_chrome_browser_off_nothing_is_marked(
     assert posted.status_code < 300, posted.text
 
     assert not _marked(db_uri, target["id"])
+
+
+async def test_the_write_middleware_reads_little_and_writes_a_mark_once(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.routes._mac_chrome_input import ForeignSessionWriteMiddleware
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("admin")
+    permissions.set_admin("admin", True)
+    reached: list[str] = []
+
+    async def route(scope: Any, _receive: Any, _send: Any) -> None:
+        reached.append(scope["path"])
+
+    middleware = ForeignSessionWriteMiddleware(
+        route,
+        auth_provider=UnifiedAuthProvider(source="header"),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        permission_store=permissions,
+    )
+
+    async def write(path: str, user: str) -> list[str]:
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "root_path": "",
+            "headers": [(b"x-forwarded-email", user.encode())],
+            "app": auth_app,
+        }
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            await middleware(scope, None, None)
+        return list(statements)
+
+    def reads_of(table: str, statements: list[str]) -> int:
+        return sum(1 for statement in statements if f"FROM {table} " in statement + " ")
+
+    events = f"/v1/sessions/{target['id']}/events"
+    # A collection route names no session and costs nothing.
+    assert await write("/v1/sessions/orchestrated", "admin") == []
+    # The owner's first write: their session row and their own root grant, by key.
+    owner_first = await write(events, "alice")
+    assert reads_of("conversations", owner_first) == 1
+    assert reads_of("session_permissions", owner_first) == 1
+    assert not any(is_write_statement(statement) for statement in owner_first)
+    # Later ones are remembered.
+    assert await write(events, "alice") == []
+    # An admin's write reads the row once and marks the session (here its own root).
+    admin_first = await write(events, "admin")
+    assert reads_of("conversations", admin_first) == 1
+    assert sum(1 for statement in admin_first if is_write_statement(statement)) >= 1
+    assert _marked(db_uri, target["id"])
+    # A mark already there isn't written again.
+    admin_again = await write(events, "admin")
+    assert not any(is_write_statement(statement) for statement in admin_again)
+    assert reached == ["/v1/sessions/orchestrated", events, events, events, events]
 
 
 async def test_a_client_cannot_clear_the_mark(

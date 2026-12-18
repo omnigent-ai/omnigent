@@ -441,6 +441,7 @@ async def _mark_writable_attach_by_non_owner(
     conversation_store: ConversationStore,
 ) -> None:
     """Anyone but the owner typing into a session's terminal reaches its agent."""
+    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
     from omnigent.server.routes._mac_chrome_input import (
         is_foreign_author,
         mac_chrome_on,
@@ -450,7 +451,7 @@ async def _mark_writable_attach_by_non_owner(
     if not mac_chrome_on(websocket):
         return
     conversation = await asyncio.to_thread(
-        conversation_store.get_conversation, session_id, label_keys=()
+        conversation_store.get_conversation, session_id, label_keys=(FOREIGN_INPUT_LABEL_KEY,)
     )
     if conversation is not None and await asyncio.to_thread(
         is_foreign_author,
@@ -459,7 +460,7 @@ async def _mark_writable_attach_by_non_owner(
         multi_user=auth_provider is not None,
         permission_store=permission_store,
     ):
-        await mark_foreign_input(conversation_store, session_id, reason="a terminal attach")
+        await mark_foreign_input(conversation_store, conversation, reason="a terminal attach")
 
 
 def _log_attach_first_output(session_id: str, terminal_id: str, started_at: float) -> None:

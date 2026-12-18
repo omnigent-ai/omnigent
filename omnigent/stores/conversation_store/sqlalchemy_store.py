@@ -9045,7 +9045,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param created_by: Identity of the forking user, recorded on the
             cloned session-scoped agent (when a clone is created) so its
             code can only be mutated by the owner. ``None`` in single-user
-            mode, or when the fork binds an existing agent (no clone).
+            mode, or when the fork binds an existing agent (no clone). A fork
+            by someone other than the source tree's owner gets the
+            foreign-input mark, since its history is another person's input.
         :param conversation_id: Id for the fork, chosen by a caller that must
             be able to remove it even if this call is interrupted; ``None``
             generates one.
@@ -9585,6 +9587,26 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             ):
                 fork_labels[FOREIGN_INPUT_LABEL_KEY] = "1"
+            # A fork by someone other than the source tree's owner (a reader, or anyone a
+            # public link lets in) holds another person's input from its first turn.
+            if FOREIGN_INPUT_LABEL_KEY not in fork_labels and created_by is not None:
+                from omnigent.server.auth import LEVEL_OWNER
+
+                # The root's owner grants, a handful at most; none on a server without
+                # permissions, where every caller is the owner.
+                source_owners = (
+                    session.execute(
+                        select(SqlSessionPermission.user_id)
+                        .where(SqlSessionPermission.workspace_id == current_workspace_id())
+                        .where(SqlSessionPermission.conversation_id == source.root_conversation_id)
+                        .where(SqlSessionPermission.level >= LEVEL_OWNER)
+                        .limit(8)
+                    )
+                    .scalars()
+                    .all()
+                )
+                if source_owners and created_by not in source_owners:
+                    fork_labels[FOREIGN_INPUT_LABEL_KEY] = "1"
             source_workspace = source_meta_ref.workspace if source_meta_ref else None
             source_ext_session = source_meta_ref.external_session_id if source_meta_ref else None
             # ``terminal_launch_args`` are CLI-specific launch flags. A fork
