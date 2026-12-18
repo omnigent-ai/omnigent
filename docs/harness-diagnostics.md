@@ -64,7 +64,7 @@ while its stderr contains only the listener banner. Omnigent selects warnings
 plus targeted HTTP, engine-client, MCP, and tool-timing diagnostics:
 
 ```text
-warn,codex_core::client=info,codex_core::tools::parallel=debug,codex_core::mcp=info,codex_http_client=debug,codex_client::default_client=debug,codex_mcp_client=info,codex_code_mode::timing=debug
+warn,codex_core::client=info,codex_core::tools::parallel=debug,codex_core::mcp=info,codex_http_client=debug,codex_client::default_client=debug,codex_rmcp_client::stdio_server_launcher=info,codex_code_mode::timing=debug
 ```
 
 An explicit subprocess `RUST_LOG` takes precedence, then a runner/CLI environment
@@ -79,6 +79,17 @@ boundary: warnings and request context can still contain sensitive data, and
 redaction remains pattern-based. Module names and available detail depend on the
 installed Codex version. User-selected filters can increase volume or suppress
 otherwise useful diagnostics.
+
+The filter also forwards stderr from every stdio MCP server the session runs,
+including servers a user configures. Some servers print tokens or URLs there,
+so enable capture only where its logs are kept private, such as CI.
+
+For host- and runner-launched Codex sessions, enabled capture also writes
+timestamped, payload-free MCP bridge phases to
+`<data-dir>/logs/mcp-bridge/bridge-<pid>-<timestamp>.log` and stderr, starting before
+the shared bridge imports; the first relay connection is recorded when a tool
+call makes it, since initialization and tool listing read local files.
+Standalone `omnigent codex` sessions do not produce this bridge startup trace.
 
 The HTTP targets cover both older `codex_client::default_client` and newer
 `codex_http_client` implementations; they do not enable transport-level body

@@ -10,8 +10,9 @@ const CLAUSE_END = /(?:\.{3}|…|[.!?:;,])(?=\s|$)/g;
 // A dot that ends an abbreviation ("e.g.", "etc.") or an initial ("U.S."), not a sentence.
 const ABBREVIATION =
   /(?:^|[\s(])(?:e\.g|i\.e|etc|vs|approx|incl|cf|esp|dr|mr|mrs|ms|st|no)\.$|(?:^|[\s.])[a-z]\.$/i;
+// Words that can't end a name: a name cut or taken from a clause often stops on one of these.
 const TRAILING_STOP_WORDS =
-  /\s+(?:a|an|the|and|or|for|my|our|your|with|of|to|from|in|on|by|at|that|which|as)$/i;
+  /\s+(?:a|an|the|and|or|for|my|our|your|with|of|to|from|in|on|by|at|that|which|as|who|whom|whose|each|every|is|are|was|be|this|these|its|their|all|any|some|into|about|than|if|when|while|so|how|what|where|via|per|not)$/i;
 const TRAILING_PUNCTUATION = /[\s.,;:!?…\-–—'"]+$/;
 const URL_START = /^(?:[a-z][a-z0-9+.-]*:\/\/|www\.)/i;
 // The server allows longer names; a derived one only has to read well in the list and tabs.
@@ -42,7 +43,7 @@ export function spaceNameFrom(description: string): string {
     .replace(TRAILING_PUNCTUATION, "")
     .trim();
   if (name.length > MAX_DERIVED_NAME) {
-    // Stop at the last whole word that fits, without a dangling "for" or "and".
+    // Stop at the last whole word that fits, without a dangling word.
     const cut = name.slice(0, MAX_DERIVED_NAME + 1);
     const lastSpace = cut.lastIndexOf(" ");
     name = lastSpace > 0 ? cut.slice(0, lastSpace) : cut.slice(0, MAX_DERIVED_NAME);

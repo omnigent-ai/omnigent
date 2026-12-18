@@ -2,7 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { launchDesktop } = require("./desktopHarness");
+const { desktopBrowserWindow, launchDesktop } = require("./desktopHarness");
 
 const THIS_MACHINE_HOST_ID = "a".repeat(32);
 
@@ -60,12 +60,91 @@ async function launchThisMachineDesktop({ backend, scratch, recordDir, preload =
   };
 }
 
+async function sessionRailDiagnostics(window) {
+  const state = {};
+  let deadline;
+  const nativeState = (async () => {
+    const nativeWindow = await desktopBrowserWindow(window);
+    try {
+      state.native = await nativeWindow.evaluate((win) => ({
+        windowId: win.id,
+        webContentsId: win.webContents.id,
+        visible: win.isVisible(),
+        minimized: win.isMinimized(),
+        focused: win.isFocused(),
+        bounds: win.getBounds(),
+      }));
+    } finally {
+      await nativeWindow.dispose();
+    }
+  })().catch((error) => {
+    state.nativeError = error.message;
+  });
+  const rendererState = (async () => {
+    state.renderer = await window.evaluate(() => {
+      const toggle = document.querySelector('[data-component-id="chat.header.toggle_right_panel"]');
+      const style = toggle && getComputedStyle(toggle);
+      return {
+        visibilityState: document.visibilityState,
+        focused: document.hasFocus(),
+        viewport: { width: innerWidth, height: innerHeight },
+        toggle: toggle && {
+          name: toggle.getAttribute("aria-label"),
+          display: style.display,
+          visibility: style.visibility,
+          rect: toggle.getBoundingClientRect().toJSON(),
+          isConnected: toggle.isConnected,
+        },
+      };
+    });
+  })().catch((error) => {
+    state.rendererError = error.message;
+  });
+  const animationFrame = (async () => {
+    state.animationFrame = await window.evaluate(
+      () =>
+        new Promise((resolve) => {
+          const frame = requestAnimationFrame(() => {
+            clearTimeout(timer);
+            resolve("fired");
+          });
+          const timer = setTimeout(() => {
+            cancelAnimationFrame(frame);
+            resolve("none within 1 s");
+          }, 1000);
+        }),
+    );
+  })().catch((error) => {
+    state.animationFrame = `probe failed: ${error.message}`;
+  });
+  try {
+    await Promise.race([
+      Promise.all([nativeState, rendererState, animationFrame]),
+      new Promise((resolve) => {
+        deadline = setTimeout(resolve, 1250);
+      }),
+    ]);
+  } finally {
+    clearTimeout(deadline);
+  }
+  state.animationFrame ??= "not finished within 1.25 s";
+  return state;
+}
+
 /** Open a session with its workspace rail expanded. */
 async function openSessionRail(window, serverUrl, sessionId) {
-  await window.goto(`${serverUrl}/c/${sessionId}`);
-  await window.getByRole("button", { name: /^(Expand|Collapse) right panel$/ }).waitFor();
-  const expand = window.getByRole("button", { name: "Expand right panel", exact: true });
-  if (await expand.isVisible()) await expand.click();
+  try {
+    await window.goto(`${serverUrl}/c/${sessionId}`);
+    await window.getByRole("button", { name: /^(Expand|Collapse) right panel$/ }).waitFor();
+    const expand = window.getByRole("button", { name: "Expand right panel", exact: true });
+    if (await expand.isVisible()) await expand.click();
+  } catch (error) {
+    const details = `\nSession rail state: ${JSON.stringify(await sessionRailDiagnostics(window))}`;
+    const stack = error.stack;
+    error.message += details;
+    if (stack) error.stack = stack + details;
+    throw error;
+  }
 }
 
 /** Open a session and add a Browser tab from the workspace rail's "Open new" menu. */

@@ -251,7 +251,7 @@ main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
 .sugg.tried { opacity: 0.85; }
 .group-title { margin: 22px 0 10px; font-size: 13px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.05em; }
 .stepper { display: flex; gap: 0; margin: 12px 0 16px; }
-.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--muted); font-size: 13px; }
+.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--text-2); font-size: 13px; }
 .step.done { border-color: var(--accent); color: var(--text-2); }
 .step.current { border-color: var(--accent); color: var(--text); font-weight: 600; }
 .step.failed { border-color: var(--crit); color: var(--crit-ink); font-weight: 600; }
@@ -521,7 +521,7 @@ const PAGE_SCRIPT = `
     const node = h(attrs && attrs.multiline ? "textarea" : "input", Object.assign({}, attrs, { id: fieldId, value: drafts[draftKey] || "" }));
     node.addEventListener("input", () => { drafts[draftKey] = node.value; }); return node;
   }
-  function errLine(key) { const e = errs.get(key); if (!e) return null; const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key, e.binding) : ""; const permission = ["scan", "eval", "rev", "go", "control", "refresh"].includes(key) ? "action" : "write"; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": permission, disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
+  function errLine(key) { const e = errs.get(key); if (!e) return null; if (e.neutral) return h("p", { class: "sub small-text", role: "status" }, e.message); const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key, e.binding) : ""; const permission = ["scan", "eval", "rev", "go", "control", "refresh"].includes(key) ? "action" : "write"; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": permission, disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
   function detailsBox(key, title, content) { const node = h("details", { class: "card" }, h("summary", {}, title), content); node.open = !!ui.open[key]; node.addEventListener("toggle", () => { ui.open[key] = node.open; }); return node; }
   const refAttrs = (doc, label) => ui.demo ? {} : { "data-omnigent-ref": "tasks/" + doc.id, "data-omnigent-label": label };
   const openSessionBtn = (sessionId) => sessionId && !ui.demo ? h("button", { type: "button", class: "small", onclick: () => client.navigation.openSession(sessionId, { display: "tab" }).catch(() => {}) }, "Open session") : null;
@@ -529,7 +529,7 @@ const PAGE_SCRIPT = `
   const mine = (name, c) => [...store()[name].values()].filter((doc) => c && doc.value.queue_id === c.id);
   // A waiting task's session asks the person; Answer shows that session's own question there.
   const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
-  const waiting = (task) => NEEDS.includes(task.value.status) && taskIssueActive(task, store());
+  const waiting = (task) => pendingInput.taskWaits(task, NEEDS.includes(task.value.status)) && taskIssueActive(task, store());
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks: (c) => mine("tasks", c), getRelated: (task) => task.value.issue_id && store().issues.get(task.value.issue_id), waiting, rel, openSessionBtn, detailsBox, pending: pendingInput });
   async function addFeedback(c, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "feedback", errorPrefix: "Sent, but saving feedback failed: ", save: async () => {
@@ -578,7 +578,7 @@ const PAGE_SCRIPT = `
   }
   function discardControl(c, pending) {
     const blocked = pending || busy.has("discard") || !!pendingCreate || !client.can("write");
-    return ui.confirm === "discard" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Discard this queue?", "Discard", () => discard(c), blocked) : h("button", { type: "button", "data-omnigent-requires": "write", disabled: blocked, onclick: () => { ui.confirm = "discard"; scheduleRender(); } }, "Pick a different queue");
+    return ui.confirm === "discard" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Delete this queue?", "Delete", () => discard(c), blocked) : h("button", { type: "button", "data-omnigent-requires": "write", disabled: blocked, onclick: () => { ui.confirm = "discard"; scheduleRender(); } }, "Delete this queue");
   }
   function feasibilityCard(value) {
     const f = value.feasibility; if (!f) return null;
@@ -635,9 +635,9 @@ const PAGE_SCRIPT = `
     const label = labels[name] || "Action";
     if (OPEN.includes(action.status)) return h("div", { class: "row sub small-text", role: "status" }, h("span", { class: "spinner", "aria-hidden": "true" }), label + " in progress");
     if (action.status === "done" && !action.summary && !action.reason) return null;
+    const reasonText = actionReasonText(action);
     return h("section", { class: "card stack", role: "status" },
-      h("div", { class: action.status === "done" ? "sub small-text" : "error" }, label + (action.status === "done" ? " finished" : " ended: " + String(action.status || "unknown").replace(/_/g, " "))),
-      action.reason ? h("p", { class: "sub small-text" }, action.reason) : null,
+      h("div", { class: action.status === "done" ? "sub small-text" : "error" }, label + (action.status === "done" ? " finished" : reasonText ? ": " + reasonText : " ended: " + String(action.status || "unknown").replace(/_/g, " "))),
       action.summary ? md(action.summary, "small-text") : null);
   }
   function render() {
@@ -667,7 +667,7 @@ const PAGE_SCRIPT = `
       const v = c.value, pre = ["new", "evaluating", "planned", "not_feasible"].includes(v.stage), pending = protectedBusy();
       out.push(h("div", { class: "row" }, stageBadge(v.stage, STAGE), h("span", { class: "muted small-text" }, v.source === "suggested" ? "Suggested from your sessions" : "Your queue"), v.updated_at ? h("span", { class: "muted small-text" }, "· updated " + rel(v.updated_at)) : null), h("h2", { style: "margin-top:6px" }, v.title));
       if (v.description) out.push(h("p", { class: "sub" }, v.description));
-      out.push(stepper(v.stage));
+      if (pre) out.push(stepper(v.stage));
       if (pre && v.status_note) out.push(h("p", { class: "sub" }, v.status_note));
       if (v.owner_space_id && v.owner_space_id !== client.context.app.id) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the queue here."));
       const needs = mine("tasks", c).filter(waiting);
@@ -702,7 +702,7 @@ const PAGE_SCRIPT = `
 })();
 `;
 
-export const BUG_BURNDOWN_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bug burndown</title><style>${STYLE}</style></head><body><div class="topbar"><h1 class="row" style="gap:6px"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9h8v5a4 4 0 0 1-8 0V9Zm1-3 1 3m5-3-1 3M5 10h3m8 0h3M5 15h3m8 0h3M12 9v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>Bug burndown</h1><span id="crumb" class="crumb">Reproduce bugs and bring fixes to review</span><span class="spacer"></span><span id="conn" class="sub" role="status"></span><span id="needs-top"></span></div><main id="main"><p>Connecting…</p></main><script>${PAGE_SCRIPT}</script></body></html>`;
+export const BUG_BURNDOWN_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bug burndown</title><style>${STYLE}</style></head><body><div class="topbar"><h1 class="row" style="gap:6px"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9h8v5a4 4 0 0 1-8 0V9Zm1-3 1 3m5-3-1 3M5 10h3m8 0h3M5 15h3m8 0h3M12 9v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>Bug burndown</h1><span id="crumb" class="crumb">Reproduce bugs and bring fixes to review</span><span class="spacer"></span><span id="conn" class="sub" role="status"></span><span id="needs-top"></span></div><main id="main"><p>Connecting…</p></main><script>${PAGE_SCRIPT}</script></body></html>`;
 
 const FINISHED_ISSUE_ANSWER_GUARD =
   "When an answer comes for a task with issue_id, re-read that issue before acting on it; if it is missing or its stage is done or skipped, do no work and mark the task skipped with a short reason. Queue-level tasks without issue_id stay answerable.";

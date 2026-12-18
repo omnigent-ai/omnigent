@@ -37,11 +37,12 @@ def test_terminate_joins_the_reader_before_releasing_its_descriptor(
         reader = readers[0]
         real_join = reader.join
 
-        def release_and_join() -> None:
+        def release_and_join(timeout: float | None = None) -> None:
             # The descriptor must remain open until the reader has stopped using it.
             os.fstat(read_fd)
             release.set()
-            real_join(5)
+            assert timeout == 5
+            real_join(timeout)
 
         monkeypatch.setattr(reader, "join", release_and_join)
         handle.terminate()

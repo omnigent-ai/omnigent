@@ -9,8 +9,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 - **Scopes and keys:** a kind's documents live only in its declared scope (a
   project, a user's own scope or the workspace's), and every key, written or read,
   must match its kind's opaque key format.
-- **Pool:** the store has a small engine of its own, so beta load can't starve the
-  core pool.
+- **Pool:** the store uses the shared database engine and its connection settings.
 - **Bounded queries:** every query names a primary-key prefix and has a limit.
 - **Document caps:** exact, per (project, kind) and per project, kept in counter
   rows updated in the write's transaction.
@@ -75,6 +74,7 @@ from omnigent.db.db_models import (
     SqlPreference,
     SqlProject,
     current_workspace_id,
+    workspace_scope,
 )
 from omnigent.db.envelope import (
     DEFAULT_ENVELOPE_DOMAIN,
@@ -92,16 +92,18 @@ from omnigent.db.preference_rows import (
     upsert_preference_row,
 )
 from omnigent.db.utils import (
-    create_small_pool_engine,
+    get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.factory.background import ProjectFilter
 from omnigent.factory.beta.kinds import (
     COUNTER_KIND_CODE,
     DOC_KINDS,
     EVENT_STREAMS,
     ID,
     LEASE_QUEUE_CODE,
+    PROJECT_DOC_CAP,
     DocKind,
     EventStream,
     HeldBy,
@@ -113,6 +115,9 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
+
+#: Maximum admitted requests from one source project to one target in a rolling hour.
+TICKET_INTAKES_PER_HOUR = 10
 
 #: The workspace's own scope id, for documents no project owns.
 WORKSPACE_SCOPE = "0" * 32
@@ -128,13 +133,8 @@ APPEND_MAX = 50
 ADD_MAX = 100
 #: Most days one event read covers.
 DAY_RANGE_MAX = 31
-#: Most documents one project keeps across its kinds.
-PROJECT_DOC_CAP = 50_000
 #: Most rows one project-delete call removes.
 DELETE_BATCH = 200
-#: The beta pool's connections per pod, and how long a checkout waits.
-POOL_SIZE = 2
-POOL_TIMEOUT_SECONDS = 2.0
 #: Most buckets and day counts a pod keeps; the least recently used go first.
 TRACKED_KEYS_MAX = 10_000
 #: Events of streams no longer registered are purged after this many days.
@@ -165,8 +165,28 @@ class BetaStoreError(ValueError):
     """A beta read or write the store refuses."""
 
 
+class BetaUnreadableDocumentError(BetaStoreError):
+    """A present document cannot be decoded safely."""
+
+
+class BetaKpiDefinitionsUnreadableError(BetaStoreError):
+    """An unreadable KPI head prevents a safe append."""
+
+
 class BetaRevisionConflictError(BetaStoreError):
     """A revision changed since the caller read it."""
+
+
+class BetaNotCalculatedError(BetaRevisionConflictError):
+    """The merged-PR list has no finished snapshot; ``building`` says a build is underway."""
+
+    def __init__(self, message: str, *, building: bool) -> None:
+        super().__init__(message)
+        self.building = building
+
+
+class BetaRefreshBusyError(BetaRevisionConflictError):
+    """Another refresh holds the project's merged-PR build lease."""
 
 
 class _KpiHeadAdvanced(BetaRevisionConflictError):
@@ -256,11 +276,13 @@ class BetaClaimTakenError(BetaStoreError):
     """Another document, which isn't known to be gone, holds the claim a write asked for.
 
     :param kind: The claim's kind.
+    :param holder_project_id: The holding project, if the claim identifies it reliably.
     """
 
-    def __init__(self, kind: str) -> None:
+    def __init__(self, kind: str, holder_project_id: str | None = None) -> None:
         super().__init__(f"another document holds this {kind}")
         self.kind = kind
+        self.holder_project_id = holder_project_id
 
 
 @dataclass(frozen=True)
@@ -268,11 +290,13 @@ class Page(Generic[_ItemT]):
     """One keyset page; pass ``next_cursor`` back as ``after``, ``None`` on the last.
 
     ``unreadable`` counts the rows in the page that couldn't be read and were left out.
+    Document pages also return all physical keys in ``raw_keys`` for reconciliation.
     """
 
     items: list[_ItemT]
     next_cursor: str | None = None
     unreadable: int = 0
+    raw_keys: tuple[bytes, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -292,6 +316,15 @@ class Additions:
     unreadable: tuple[str, ...] = ()
     refused: tuple[str, ...] = ()
     deferred: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkerLease:
+    """The owner token and workspace of an acquired worker lease."""
+
+    name: str
+    holder: str
+    workspace_id: int = DEFAULT_WORKSPACE_ID
 
 
 @dataclass(frozen=True)
@@ -331,6 +364,7 @@ class DocReservation:
     created: bool
     existing: dict[str, Any] | None = None
     full: str | None = None
+    payload: dict[str, Any] | None = None
 
 
 def is_reserved_scope(scope_id: str) -> bool:
@@ -684,7 +718,7 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
 
 
 class SqlAlchemyBetaFactoryStore:
-    """Beta Factory documents and events, through a small connection pool of their own.
+    """Beta Factory documents and events, through the shared database engine.
 
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     :param gate: Whether beta work may run now for a project id or reserved scope id.
@@ -698,9 +732,7 @@ class SqlAlchemyBetaFactoryStore:
         gate: Callable[[str], bool],
         clock: Callable[[], float] = time.time,
     ) -> None:
-        self._engine = create_small_pool_engine(
-            storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
-        )
+        self._engine = get_or_create_engine(storage_location)
         prefix = "omnigent.factory.beta.store"
         # Each read returns its connection at once, so a shared read scope can't hold the pool.
         self._session = make_named_managed_session_maker(
@@ -712,10 +744,10 @@ class SqlAlchemyBetaFactoryStore:
         self._gate = gate
         self._clock = clock
         self._limits = _PodLimits(clock)
+        self.project_sweep_cursor: list[Any] | None = None
 
     def close(self) -> None:
-        """Close the beta pool's connections."""
-        self._engine.dispose()
+        """Leave the shared database engine open for other stores."""
 
     def now(self) -> float:
         """The store's clock, used for feature timestamps as well as expiry."""
@@ -794,6 +826,7 @@ class SqlAlchemyBetaFactoryStore:
         payload: dict[str, Any],
         *,
         insert_only: bool = False,
+        lease: WorkerLease | None = None,
     ) -> bool:
         """Write a document, replacing one with the same key; ``False`` when gated off.
 
@@ -802,6 +835,7 @@ class SqlAlchemyBetaFactoryStore:
 
         With ``insert_only``, an existing key is left untouched and returns False.
         A concurrent insert replays the transaction and checks the key again.
+        A leased write raises if its project gate closes.
 
         :raises BetaRateLimitError: When this pod's rate for (project, kind) is spent.
         :raises BetaCapError: When a new key would pass a cap. Don't retry it in a loop.
@@ -813,12 +847,15 @@ class SqlAlchemyBetaFactoryStore:
         _refuse_paired(kind)
         _require_version(payload)
         if not self._gate(project):
+            if lease is not None:
+                raise BetaStoreError("Factory is off for this project")
             return False
         workspace = current_workspace_id()
         self._take_write(workspace, project, kind, spec)
         now = int(self._clock())
 
         def write(session: Session) -> bool:
+            self._assert_lease(session, lease)
             if (
                 insert_only
                 and session.execute(
@@ -882,11 +919,12 @@ class SqlAlchemyBetaFactoryStore:
                 doc = self._doc(project, "kpi_head", row)
                 if (
                     doc is None
-                    or doc.payload.get("v") != 1
+                    or type(doc.payload.get("v")) is not int
+                    or doc.payload["v"] != 1
                     or type(doc.payload.get("revision")) is not int
                     or not 1 <= doc.payload["revision"] < 10**18
                 ):
-                    raise BetaStoreError("The KPI head cannot be read safely")
+                    raise BetaKpiDefinitionsUnreadableError("The KPI head cannot be read safely")
                 revision = doc.payload["revision"]
             if base_revision is not None and base_revision != revision:
                 raise BetaRevisionConflictError("The KPIs changed; read them before saving again")
@@ -945,9 +983,12 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("append_kpi_revision", write)
 
-    def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
+    def get_doc(
+        self, project_id: str, kind: str, key: str, *, require_readable: bool = False
+    ) -> Doc | None:
         """The document, or ``None`` when missing, permanently damaged or gated off.
 
+        :param require_readable: Refuse a present damaged document instead of returning ``None``.
         :raises EnvelopeCipherUnavailableError: A temporary cipher outage prevents the read.
         """
         project = _project(project_id)
@@ -955,9 +996,11 @@ class SqlAlchemyBetaFactoryStore:
         _key(spec, key)
         if not self._gate(project):
             return None
-        return self.get_doc_after_gate(project, kind, key)
+        return self.get_doc_after_gate(project, kind, key, require_readable=require_readable)
 
-    def get_doc_after_gate(self, project_id: str, kind: str, key: str) -> Doc | None:
+    def get_doc_after_gate(
+        self, project_id: str, kind: str, key: str, *, require_readable: bool = False
+    ) -> Doc | None:
         """Read one primary key after the caller has freshly checked availability.
 
         Forwarding checks core opt-in before these reads and resolves the router
@@ -971,7 +1014,10 @@ class SqlAlchemyBetaFactoryStore:
         )
         with self._session("select_doc") as session:
             row = session.execute(stmt).first()
-        return self._doc(project, kind, row) if row is not None else None
+        doc = self._doc(project, kind, row) if row is not None else None
+        if row is not None and doc is None and require_readable:
+            raise BetaUnreadableDocumentError("The document cannot be read safely")
+        return doc
 
     def get_docs(self, project_id: str, kind: str, keys: Sequence[str]) -> dict[str, Doc]:
         """Read at most one page of exact keys in one query and cipher call.
@@ -979,13 +1025,20 @@ class SqlAlchemyBetaFactoryStore:
         Missing and permanently damaged documents are omitted. A temporary
         cipher outage raises, just as it does for :meth:`get_doc`.
         """
+        return {doc.key: doc for doc in self.get_docs_page(project_id, kind, keys).items}
+
+    def get_docs_page(self, project_id: str, kind: str, keys: Sequence[str]) -> Page[Doc]:
+        """Read exact keys in one query and cipher call, counting present damaged rows.
+
+        Missing keys are absent from both ``items`` and ``raw_keys``. Cipher outages raise.
+        """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         if len(keys) > PAGE_MAX:
             raise BetaStoreError(f"At most {PAGE_MAX} document keys may be read together")
         raw_keys = list(dict.fromkeys(_key(spec, key) for key in keys))
         if not raw_keys or not self._gate(project):
-            return {}
+            return Page([])
         workspace = current_workspace_id()
         stmt = (
             select(*_DOC_COLUMNS)
@@ -1002,11 +1055,16 @@ class SqlAlchemyBetaFactoryStore:
         with self._session("get_docs") as session:
             rows = list(session.execute(stmt))
         payloads = _open_page(workspace, [row[1] for row in rows])
-        return {
-            doc.key: doc
+        docs = [
+            doc
             for row, payload in zip(rows, payloads, strict=True)
             if (doc := self._doc(project, kind, row, payload)) is not None
-        }
+        ]
+        return Page(
+            docs,
+            unreadable=len(rows) - len(docs),
+            raw_keys=tuple(row.doc_key for row in rows),
+        )
 
     def list_docs(
         self,
@@ -1018,6 +1076,7 @@ class SqlAlchemyBetaFactoryStore:
         last_prefix: str = "",
         after: str | None = None,
         limit: int = 50,
+        require_enabled: bool = False,
     ) -> Page[Doc]:
         """A kind's documents in key order, optionally only keys starting with *prefix*.
 
@@ -1025,13 +1084,42 @@ class SqlAlchemyBetaFactoryStore:
         one that starts with *first_prefix* through the last one that starts with
         *last_prefix*. Leave either out to leave that end of the range open. However
         many prefixes the range spans, each page is one read of a primary-key range.
+        With *require_enabled*, a closed gate raises instead of returning an empty page.
         """
+        project, limit = _project(project_id), _limit(limit)
+        _doc_kind(kind, project)
+        if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
+            raise BetaStoreError("a key prefix holds only characters keys may hold")
+        if not self._gate(project):
+            if require_enabled:
+                raise BetaStoreError("Factory is off for this project")
+            return Page([])
+        return self.list_docs_after_gate(
+            project,
+            kind,
+            prefix=prefix,
+            first_prefix=first_prefix,
+            last_prefix=last_prefix,
+            after=after,
+            limit=limit,
+        )
+
+    def list_docs_after_gate(
+        self,
+        project_id: str,
+        kind: str,
+        *,
+        prefix: str = "",
+        first_prefix: str = "",
+        last_prefix: str = "",
+        after: str | None = None,
+        limit: int = 50,
+    ) -> Page[Doc]:
+        """Read a bounded document page after a caller has checked access or deletion."""
         project, limit = _project(project_id), _limit(limit)
         spec = _doc_kind(kind, project)
         if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
             raise BetaStoreError("a key prefix holds only characters keys may hold")
-        if not self._gate(project):
-            return Page([])
         key = SqlBetaFactoryDoc.doc_key
         stmt = (
             select(*_DOC_COLUMNS)
@@ -1071,7 +1159,12 @@ class SqlAlchemyBetaFactoryStore:
             if (doc := self._doc(project, kind, row, payload)) is not None
         ]
         next_cursor = page[-1].doc_key.hex() if len(rows) > limit else None
-        return Page(docs, next_cursor, unreadable=len(page) - len(docs))
+        return Page(
+            docs,
+            next_cursor,
+            unreadable=len(page) - len(docs),
+            raw_keys=tuple(row.doc_key for row in page),
+        )
 
     def delete_doc(self, project_id: str, kind: str, key: str) -> bool:
         """Delete a document, freeing its place under the caps. A claim, or a kind that
@@ -1081,15 +1174,36 @@ class SqlAlchemyBetaFactoryStore:
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
-        raw_key = _key(spec, key)
         _refuse_paired(kind)
+        return self._delete_doc(project, spec, _key(spec, key))
+
+    def delete_doc_by_raw_key(
+        self, project_id: str, kind: str, key: bytes, *, lease: WorkerLease | None = None
+    ) -> bool:
+        """Delete a physical key from ``list_docs``, including one that cannot be decoded."""
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        _refuse_paired(kind)
+        if not isinstance(key, bytes) or len(key) > BETA_FACTORY_DOC_KEY_MAX_BYTES:
+            raise BetaStoreError(
+                "a physical document key must be bytes no longer than "
+                f"{BETA_FACTORY_DOC_KEY_MAX_BYTES} bytes"
+            )
+        return self._delete_doc(project, spec, key, lease=lease)
+
+    def _delete_doc(
+        self, project: str, spec: DocKind, raw_key: bytes, *, lease: WorkerLease | None = None
+    ) -> bool:
         if not self._gate(project):
+            if lease is not None:
+                raise BetaStoreError("Factory is off for this project")
             return False
         workspace = current_workspace_id()
         pk = _doc_pk(workspace, project, spec.code, raw_key)
         now = int(self._clock())
 
         def write(session: Session) -> bool:
+            self._assert_lease(session, lease)
             found = select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
             if session.execute(found).first() is None:
                 return False
@@ -1108,6 +1222,7 @@ class SqlAlchemyBetaFactoryStore:
         *,
         marker: str,
         limits: Sequence[tuple[str, int]],
+        reopen: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     ) -> DocReservation | None:
         """Reserve a new key and its marker atomically, under the kind counter's lock.
 
@@ -1115,6 +1230,8 @@ class SqlAlchemyBetaFactoryStore:
         limit counts marker keys only, bounded to ``most + 1`` rows. A full prefix
         returns without writing either document. Both new documents count toward
         the normal caps and expire under the kind's TTL. A closed gate returns None.
+        ``reopen`` may return a replacement payload for an existing key, keeping its
+        expiry and reusing its marker. It must have no effects and may run again on retry.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
@@ -1136,15 +1253,44 @@ class SqlAlchemyBetaFactoryStore:
 
         def write(session: Session) -> DocReservation:
             self._lock_kind(session, workspace, project, spec, now)
-            row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk)).first()
+            row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
+            reserved_payload = payload
             if row is not None:
-                return DocReservation(created=False, existing=_readable(row[0]))
-            for prefix, most in limits:
-                if self._key_count(session, workspace, project, spec, prefix, most + 1) >= most:
-                    return DocReservation(created=False, full=prefix)
-            self._upsert(session, workspace, project, spec, raw_key, now, payload, exists=False)
-            self._upsert(session, workspace, project, spec, raw_marker, now, {"v": 1})
-            return DocReservation(created=True)
+                current = _readable(row[0])
+                replacement = reopen(current) if reopen is not None and current else None
+                if replacement is None:
+                    return DocReservation(created=False, existing=current)
+                _require_version(replacement)
+                reserved_payload = replacement
+            marker_exists = (
+                row is not None
+                and session.execute(
+                    select(SqlBetaFactoryDoc.doc_key).where(
+                        *_doc_pk(workspace, project, spec.code, raw_marker)
+                    )
+                ).first()
+                is not None
+            )
+            if not marker_exists:
+                for prefix, most in limits:
+                    if (
+                        self._key_count(session, workspace, project, spec, prefix, most + 1)
+                        >= most
+                    ):
+                        return DocReservation(created=False, full=prefix)
+            if row is None:
+                self._upsert(
+                    session, workspace, project, spec, raw_key, now, reserved_payload, exists=False
+                )
+            else:
+                session.execute(
+                    update(SqlBetaFactoryDoc)
+                    .where(*pk)
+                    .values(payload=reserved_payload, updated_at=now)
+                )
+            if not marker_exists:
+                self._upsert(session, workspace, project, spec, raw_marker, now, {"v": 1})
+            return DocReservation(created=True, payload=reserved_payload)
 
         return self._write("reserve_doc", write)
 
@@ -1154,12 +1300,15 @@ class SqlAlchemyBetaFactoryStore:
         kind: str,
         key: str,
         change: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        matches: Callable[[dict[str, Any]], bool] | None = None,
     ) -> bool:
         """Change an existing payload under its row lock, keeping its original expiry.
 
         The callback may run again after a transaction retry and must have no other
         effect. None leaves the document alone. Missing or damaged documents are
         left untouched. Returns whether it changed a document; False when gated off.
+        ``matches`` compares the current payload under the same lock before changing it.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
@@ -1174,6 +1323,8 @@ class SqlAlchemyBetaFactoryStore:
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if not current:
+                return False
+            if matches is not None and not matches(current):
                 return False
             changed = change(current)
             if changed is None:
@@ -1196,8 +1347,57 @@ class SqlAlchemyBetaFactoryStore:
         metadata: dict[str, Any],
         *,
         claim_kind: str,
+        expected_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Update an existing holder without changing its channel or recreating it."""
+        return self._update_claim_metadata(
+            project_id,
+            kind,
+            key,
+            metadata,
+            claim_kind=claim_kind,
+            expected_metadata=expected_metadata,
+            take_quota=True,
+        )
+
+    def cleanup_claim_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any],
+    ) -> bool:
+        """Guard deletion, release or roll back metadata without consuming a write token.
+
+        Cleanup only changes an existing holder after checking its expected metadata.
+        Like deleting a holder, it remains available when the write quota is exhausted.
+        """
+        if not expected_metadata:
+            raise BetaStoreError("Claim cleanup requires expected metadata")
+        return self._update_claim_metadata(
+            project_id,
+            kind,
+            key,
+            metadata,
+            claim_kind=claim_kind,
+            expected_metadata=expected_metadata,
+            take_quota=False,
+        )
+
+    def _update_claim_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any] | None,
+        take_quota: bool,
+    ) -> bool:
         project = _project(project_id)
         pair = _pair(kind, project, claim_kind)
         if pair.key_field in metadata or "v" in metadata:
@@ -1206,12 +1406,17 @@ class SqlAlchemyBetaFactoryStore:
         if not self._gate(project):
             return False
         workspace, now = current_workspace_id(), int(self._clock())
-        self._take_write(workspace, project, kind, pair.holder)
+        if take_quota:
+            self._take_write(workspace, project, kind, pair.holder)
         pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
 
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if current is None or current.get("v") != 1:
+                return False
+            if expected_metadata is not None and any(
+                current.get(key) != value for key, value in expected_metadata.items()
+            ):
                 return False
             changed = {**current, **metadata}
             _require_version(changed)
@@ -1270,7 +1475,9 @@ class SqlAlchemyBetaFactoryStore:
             holder = None if held is None else _claim_holder(pair, held)
             if held is not None and holder != (project, key):
                 if holder is None or self._holds(session, workspace, pair, holder, target):
-                    raise BetaClaimTakenError(claim_kind)
+                    raise BetaClaimTakenError(
+                        claim_kind, holder_project_id=holder[0] if holder is not None else None
+                    )
                 took_over = True
             previous = (current or {}).get(pair.key_field)
             if previous != target:
@@ -1306,14 +1513,21 @@ class SqlAlchemyBetaFactoryStore:
             raise
 
     def delete_with_claim(
-        self, project_id: str, kind: str, key: str, *, claim_kind: str
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Delete a project's *kind* document and, in the same transaction, the
         workspace-wide *claim_kind* claim its payload names, while that claim still
         names this document.
 
         A damaged document is deleted without its claim, which the retention sweep
-        then releases.
+        then releases. Expected metadata is compared under the document lock before
+        releasing its claim; a mismatch raises :class:`BetaRevisionConflictError`.
 
         :returns: The deleted document's payload (``{}`` when it was damaged), or
             ``None`` when there was none or the gate is closed.
@@ -1332,6 +1546,10 @@ class SqlAlchemyBetaFactoryStore:
             current = _locked_payload(session, pk)
             if current is None:
                 return None
+            if expected_metadata is not None and any(
+                current.get(name) != value for name, value in expected_metadata.items()
+            ):
+                raise BetaRevisionConflictError("The document changed before deletion")
             self._release(
                 session, workspace, (project, key), pair, current.get(pair.key_field), now
             )
@@ -1550,6 +1768,79 @@ class SqlAlchemyBetaFactoryStore:
             return True
 
         return self._write("record_board_read", write)
+
+    def record_ticket_intake(
+        self, project_id: str, source_project_id: str, payload: dict[str, Any]
+    ) -> bool:
+        """Atomically reserve one of 10 intakes per hour and write its audit entry.
+
+        The target project row serializes writers across replicas, including the
+        first intake from a source project. Unlike usage events, these admissions cannot
+        be dropped: a quota, storage or encryption failure refuses the intake.
+        """
+        project, source = _project(project_id), _project(source_project_id)
+        spec = _doc_kind("ticket_intake_window", project)
+        stream = _stream("ticket_intakes")
+        key = _key(spec, source)
+        _require_version(payload)
+        if not self._gate(project):
+            return False
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            exists = session.execute(
+                select(SqlProject.id)
+                .with_hint(SqlProject, "FORCE INDEX (PRIMARY)", "mysql")
+                .where(SqlProject.workspace_id == workspace, SqlProject.id == project)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if exists is None:
+                return False
+            now = int(self._clock())
+            stored = session.execute(
+                select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
+                .with_hint(SqlBetaFactoryDoc, "FORCE INDEX (PRIMARY)", "mysql")
+                .where(*_doc_pk(workspace, project, spec.code, key))
+                .with_for_update()
+            ).scalar_one_or_none()
+            previous = _payload(stored) if stored is not None else {"v": 1, "times": []}
+            times = previous.get("times")
+            if (
+                previous.get("v") != 1
+                or not isinstance(times, list)
+                or len(times) > TICKET_INTAKES_PER_HOUR
+                or any(type(value) is not int or value < 0 for value in times)
+            ):
+                raise BetaStoreError("the ticket intake quota cannot be read")
+            recent = [value for value in times if value > now - 3600]
+            if len(recent) >= TICKET_INTAKES_PER_HOUR:
+                raise BetaRateLimitError(
+                    f"{TICKET_INTAKES_PER_HOUR} ticket intakes per hour", retry_after_seconds=3600
+                )
+            self._upsert(
+                session,
+                workspace,
+                project,
+                spec,
+                key,
+                now,
+                {"v": 1, "times": [*recent, now]},
+                exists=stored is not None,
+            )
+            session.add(
+                SqlBetaFactoryEvent(
+                    workspace_id=workspace,
+                    project_id=project,
+                    stream=stream.code,
+                    day=day_of(now),
+                    id=f"{now * 1000:012x}{os.urandom(10).hex()}",
+                    created_at=now,
+                    payload=payload,
+                )
+            )
+            return True
+
+        return self._write("record_ticket_intake", write)
 
     def append_events(
         self,
@@ -1816,6 +2107,26 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Worker leases ───────────────────────────────────────────────────────
 
+    def _assert_lease(self, session: Session, lease: WorkerLease | None) -> None:
+        """Check ownership under a row lock held until the document mutation commits."""
+        if lease is None:
+            return
+        with workspace_scope(lease.workspace_id):
+            found = session.execute(
+                select(SqlBetaFactoryQueue.lease_until, _RAW_QUEUE_PAYLOAD)
+                .where(*_lease_pk(lease.name))
+                .with_for_update()
+            ).first()
+            if (
+                found is None
+                or found.lease_until is None
+                or found.lease_until <= int(self._clock())
+                or (_opened_lease(found[1]) or {}).get("holder") != lease.holder
+            ):
+                raise BetaRateLimitError(
+                    "The worker lease is no longer held", retry_after_seconds=5
+                )
+
     def acquire_lease(
         self,
         name: str,
@@ -1891,6 +2202,39 @@ class SqlAlchemyBetaFactoryStore:
             return saved
 
         return self._write("acquire_worker_lease", write)
+
+    def checkpoint_lease(
+        self, name: str, holder: str, seconds: int, *, state: dict[str, Any]
+    ) -> None:
+        """Save state only while the existing, unexpired lease still belongs to holder."""
+        if not isinstance(state, dict):
+            raise BetaStoreError("worker lease state must be a dict")
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> None:
+            self._assert_lease(session, WorkerLease(name, holder, workspace))
+            [sealed] = seal_envelopes(
+                workspace,
+                [{"v": 1, "holder": holder, "state": state}],
+                max_stored_bytes=BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES,
+                domain=DEFAULT_ENVELOPE_DOMAIN,
+            )
+            now = int(self._clock())
+            result = session.execute(
+                update(SqlBetaFactoryQueue)
+                .where(*_lease_pk(name), SqlBetaFactoryQueue.lease_until > now)
+                .values(
+                    payload=type_coerce(sealed, LargeBinary),
+                    lease_until=now + seconds,
+                    due_at=now + seconds,
+                )
+            )
+            if int(getattr(result, "rowcount", 0)) != 1:
+                raise BetaRateLimitError(
+                    "The worker lease is no longer held", retry_after_seconds=5
+                )
+
+        self._write("checkpoint_worker_lease", write)
 
     def release_lease(self, name: str, holder: str, *, completed: bool = False) -> None:
         """Release an owned lease; delete completed work, otherwise keep its resume state."""
@@ -2176,7 +2520,7 @@ class SqlAlchemyBetaFactoryStore:
         return self._write("purge_events", write)
 
     def deleted_projects(
-        self, after: list[Any] | None = None
+        self, after: list[Any] | None = None, *, filter_projects: ProjectFilter | None = None
     ) -> tuple[list[tuple[int, str]], list[Any] | None]:
         """A page of ``(workspace, project)`` pairs whose beta rows outlive their project.
 
@@ -2185,6 +2529,7 @@ class SqlAlchemyBetaFactoryStore:
         ``projects`` by primary key. Reserved scopes are never reported. Not gated.
 
         :param after: The cursor the previous page returned.
+        :param filter_projects: Filter only the existence checks, keeping the raw page cursor.
         :returns: The missing projects, and the next cursor, ``None`` once both tables
             are walked.
         """
@@ -2220,16 +2565,26 @@ class SqlAlchemyBetaFactoryStore:
                     continue
                 cursor = (row.workspace_id, row.project_id)
                 page.append(cursor)
-            for workspace in sorted({workspace for workspace, _ in page}):
-                ids = [
-                    project
-                    for owner, project in page
-                    if owner == workspace and not is_reserved_scope(project)
-                ]
+
+        # Release the discovery connection before waiting for the ownership hook.
+        page = [
+            (workspace, project) for workspace, project in page if not is_reserved_scope(project)
+        ]
+        owned = (
+            filter_projects([project for _, project in page])
+            if filter_projects is not None and page
+            else None
+        )
+        candidates: defaultdict[int, list[str]] = defaultdict(list)
+        for workspace, project in page:
+            if owned is None or project in owned:
+                candidates[workspace].append(project)
+        with self._session("find_deleted_projects") as session:
+            for workspace, ids in sorted(candidates.items()):
                 existing = select(SqlProject.id).where(
                     SqlProject.workspace_id == workspace, SqlProject.id.in_(ids)
                 )
-                found = set(session.execute(existing).scalars()) if ids else set()
+                found = set(session.execute(existing).scalars())
                 missing += [(workspace, project) for project in ids if project not in found]
         if table_index >= len(tables):
             return missing, None
@@ -2638,7 +2993,15 @@ class SqlAlchemyBetaFactoryStore:
         """
         kind_key = spec.code.to_bytes(2, "big")
         self._move_counter(session, workspace, project, kind_key, delta, spec.cap, now)
-        self._move_counter(session, workspace, project, _TOTAL_KEY, delta, PROJECT_DOC_CAP, now)
+        self._move_counter(
+            session,
+            workspace,
+            project,
+            _TOTAL_KEY,
+            delta,
+            min(PROJECT_DOC_CAP, spec.project_total_cap),
+            now,
+        )
 
     def _room(self, session: Session, workspace: int, project: str, spec: DocKind) -> int:
         """How many more documents of *spec* both caps allow, read under the counters' locks.
@@ -2646,7 +3009,10 @@ class SqlAlchemyBetaFactoryStore:
         It locks the kind's counter before the total, the order :meth:`_count` uses.
         """
         left = []
-        for key, cap in ((spec.code.to_bytes(2, "big"), spec.cap), (_TOTAL_KEY, PROJECT_DOC_CAP)):
+        for key, cap in (
+            (spec.code.to_bytes(2, "big"), spec.cap),
+            (_TOTAL_KEY, min(PROJECT_DOC_CAP, spec.project_total_cap)),
+        ):
             stored = session.execute(
                 select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
                 .where(*_doc_pk(workspace, project, COUNTER_KIND_CODE, key))

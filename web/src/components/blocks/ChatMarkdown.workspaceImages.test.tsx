@@ -117,6 +117,7 @@ function renderMarkdown(
   const result = render(element(markdown));
   return {
     ...result,
+    client,
     update: (text: string, viewer = VIEWER) => result.rerender(element(text, viewer)),
   };
 }
@@ -296,6 +297,109 @@ describe("assistant workspace markdown images", () => {
 
     expect(VIEWER.openFile).toHaveBeenCalledOnce();
     expect(VIEWER.openFile).toHaveBeenCalledWith("shots/shot.png");
+  });
+
+  describe("a relative image missing at the workspace root", () => {
+    const NESTED_VIEWER = { ...VIEWER, sessionHostId: "host-1" };
+    const FILES = "/v1/sessions/session-main/resources/environments/default/filesystem";
+    const FEATURE_SHOT = ".worktrees/feature/.artifacts/shot.png";
+    const OTHER_SHOT = ".claude/worktrees/other/.artifacts/shot.png";
+    const FEATURE_CONTROL = ".worktrees/feature/.artifacts/control.png";
+    // The control image takes the same reads, so once it shows, the screenshot's have settled.
+    const WITH_CONTROL = "![Screenshot](.artifacts/shot.png)\n\n![Control](.artifacts/control.png)";
+    const worktree = (path: string, branch: string) => ({
+      path,
+      branch,
+      is_main: path === "/workspace/project",
+      detached: false,
+    });
+    const WORKTREES = [
+      worktree("/workspace/project", "main"),
+      worktree("/workspace/project/.worktrees/feature", "feature"),
+      worktree("/workspace/project/.claude/worktrees/other", "other"),
+      worktree("/workspace/project-worktrees/sibling", "sibling"),
+    ];
+
+    /** Serve `worktrees`, and each file read at its status in `reads` (404 when unlisted). */
+    function serveReads(reads: Record<string, 200 | 503>, worktrees = WORKTREES) {
+      fetchMock.mockImplementation((url: string) => {
+        if (url.startsWith("/v1/hosts/host-1/worktrees?")) {
+          return Promise.resolve(new Response(JSON.stringify({ object: "list", data: worktrees })));
+        }
+        const status = reads[url.slice(FILES.length + 1).split("?")[0]] ?? 404;
+        return Promise.resolve(
+          status === 200 ? imageResponse() : new Response("unavailable", { status }),
+        );
+      });
+    }
+
+    const fileReads = () =>
+      fetchMock.mock.calls.map(([url]) => url as string).filter((url) => url.startsWith(FILES));
+
+    it("loads it from the one nested worktree that has it", async () => {
+      serveReads({ [FEATURE_SHOT]: 200 });
+      renderMarkdown("![Screenshot](.artifacts/shot.png)", { viewer: NESTED_VIEWER });
+
+      expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute(
+        "src",
+        "blob:workspace-image-1",
+      );
+      // Worktrees outside the workspace root are never read.
+      expect(fileReads()).toEqual([
+        `${FILES}/.artifacts/shot.png?scope=workspace`,
+        `${FILES}/${FEATURE_SHOT}?scope=workspace`,
+        `${FILES}/${OTHER_SHOT}?scope=workspace`,
+      ]);
+    });
+
+    it("keeps a loaded image when the worktree list changes", async () => {
+      serveReads({ [FEATURE_SHOT]: 200 });
+      const { client } = renderMarkdown(
+        "![Screenshot](.artifacts/shot.png)\n\n![Late](.artifacts/late.png)",
+        { viewer: NESTED_VIEWER },
+      );
+      await screen.findByRole("img", { name: "Screenshot" });
+
+      // A new worktree holds a second screenshot and the only copy of the late image.
+      const added = ".worktrees/added/.artifacts";
+      serveReads({ [FEATURE_SHOT]: 200, [`${added}/shot.png`]: 200, [`${added}/late.png`]: 200 }, [
+        ...WORKTREES,
+        worktree("/workspace/project/.worktrees/added", "added"),
+      ]);
+      await act(() => client.invalidateQueries({ queryKey: ["session-git-worktrees"] }));
+      await screen.findByRole("img", { name: "Late" });
+
+      expect(screen.getByRole("img", { name: "Screenshot" })).toHaveAttribute(
+        "src",
+        "blob:workspace-image-1",
+      );
+      expect(fileReads().filter((url) => url.includes("/shot.png?"))).toHaveLength(3);
+    });
+
+    it.each([
+      ["two nested worktrees have it", { [FEATURE_SHOT]: 200, [OTHER_SHOT]: 200 } as const],
+      [
+        "another nested worktree can't be read",
+        { [FEATURE_SHOT]: 200, [OTHER_SHOT]: 503 } as const,
+      ],
+    ])("keeps the chip when %s", async (_name, reads) => {
+      serveReads({ ...reads, [FEATURE_CONTROL]: 200 });
+      renderMarkdown(WITH_CONTROL, { viewer: NESTED_VIEWER });
+
+      await screen.findByRole("img", { name: "Control" });
+      expect(screen.getByText("shot.png")).toBeVisible();
+      expect(screen.queryByRole("img", { name: "Screenshot" })).toBeNull();
+      expect(createObjectURL).toHaveBeenCalledOnce();
+    });
+
+    it("never searches the worktrees when the root read fails for another reason", async () => {
+      serveReads({ ".artifacts/shot.png": 503, [FEATURE_SHOT]: 200, [FEATURE_CONTROL]: 200 });
+      renderMarkdown(WITH_CONTROL, { viewer: NESTED_VIEWER });
+
+      await screen.findByRole("img", { name: "Control" });
+      expect(screen.getByText("shot.png")).toBeVisible();
+      expect(fileReads()).not.toContain(`${FILES}/${FEATURE_SHOT}?scope=workspace`);
+    });
   });
 
   it("names the open button by its filename when the image has no alt text", async () => {

@@ -16,10 +16,12 @@ import { useOpenSessionWindow } from "@/hooks/useOpenSessionWindow";
 import { markConversationRead, markConversationUnread } from "@/hooks/useUnseenConversations";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { useNavigate } from "@/lib/routing";
+import { useNavigate, useRebasePath } from "@/lib/routing";
+import { getShareableSessionLink } from "@/lib/shareLink";
 
 import { isOpenSession } from "../openSession";
 import { RenameSessionDialog } from "../RenameSessionDialog";
+import { copyLinkWithToast } from "../copyLinkWithToast";
 import { conversationDisplayLabel } from "../sidebarNav";
 import { unpinWithUndo } from "../unpinUndoToast";
 import { SessionActionsProvider, useSessionActions } from "../useSessionActions";
@@ -74,6 +76,7 @@ function SessionActionRunner({
   const viewerId = useViewerId();
   const serverInfo = useServerInfo();
   const navigate = useNavigate();
+  const rebasePath = useRebasePath();
   const queryClient = useQueryClient();
   const togglePinned = useTogglePinnedConversation();
   const setMuted = useSetConversationMuted();
@@ -95,6 +98,7 @@ function SessionActionRunner({
     reportsAfterUnmount: true,
   });
   const [picker, setPicker] = useState<"rename" | "move-to-project" | "move-to-nest" | null>(null);
+  const commandAvailable = facts != null && sessionCommand(facts, command).availability.available;
   const latest = useRef({ actions, facts });
   latest.current = { actions, facts };
   useEffect(() => {
@@ -127,6 +131,9 @@ function SessionActionRunner({
         return;
       case "share":
         run.setShareOpen(true);
+        return;
+      case "copy-link":
+        copyLinkWithToast(getShareableSessionLink(id, rebasePath));
         return;
       case "fork":
         run.setForkOpen(true);
@@ -171,6 +178,7 @@ function SessionActionRunner({
     conversation,
     facts,
     navigate,
+    rebasePath,
     queryClient,
     togglePinned,
     setMuted,
@@ -189,20 +197,25 @@ function SessionActionRunner({
           }}
         />
       )}
-      {picker === "move-to-project" && (
+      {picker === "move-to-project" && commandAvailable && (
         <MoveToProjectPicker
           currentProject={facts?.currentProject ?? null}
           onPick={(project) => {
+            const current = latest.current.facts;
+            if (!current || !sessionCommand(current, "move-to-project").availability.available)
+              return;
             moveToProject.mutate({ id: conversation.id, project });
             setPicker(null);
           }}
           onClose={() => setPicker(null)}
         />
       )}
-      {picker === "move-to-nest" && (
+      {picker === "move-to-nest" && commandAvailable && (
         <MoveToNestPicker
           conversation={conversation}
           onPick={(destination) => {
+            const current = latest.current.facts;
+            if (!current || !sessionCommand(current, "move-to-nest").availability.available) return;
             moveToNest.mutate({ id: conversation.id, destination });
             setPicker(null);
           }}

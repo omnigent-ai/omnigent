@@ -4,22 +4,29 @@
 import type { TicketEvent, TicketLabel } from "@/lib/factoryApi";
 import { ASSIGNEE_LABEL, NEEDS_HUMAN_LABEL, labelText } from "./factoryTicketLabels";
 
-/** A note an agent session wrote for other agents; the timeline folds each run of them. */
+/**
+ * A note an agent session wrote for other agents; the timeline folds each run of them. A
+ * comment that asks a question stays in view, whoever it's written for.
+ */
 export function isAgentNote(event: TicketEvent): boolean {
   return (
     event.session_id !== null &&
     (event.kind === "comment" || event.kind === "execution") &&
-    event.payload.audience === "agents"
+    event.payload.audience === "agents" &&
+    event.payload.ask !== true
   );
 }
 
 /** The entries in order, with each run of consecutive agent notes collected into one array. */
-export function groupAgentNotes(events: readonly TicketEvent[]): (TicketEvent | TicketEvent[])[] {
+export function groupAgentNotes(
+  events: readonly TicketEvent[],
+  breakBeforePosition: number | null = null,
+): (TicketEvent | TicketEvent[])[] {
   const entries: (TicketEvent | TicketEvent[])[] = [];
   for (const event of events) {
     const last = entries.at(-1);
     if (!isAgentNote(event)) entries.push(event);
-    else if (Array.isArray(last)) last.push(event);
+    else if (Array.isArray(last) && event.position !== breakBeforePosition) last.push(event);
     else entries.push([event]);
   }
   return entries;
@@ -33,13 +40,77 @@ export function agentNoteFoldKeys(
   groups: readonly (TicketEvent | TicketEvent[])[],
   previous: ReadonlyMap<string, string>,
 ): Map<string, string> {
+  const folds = groups.filter((group): group is TicketEvent[] => Array.isArray(group));
   const keys = new Map<string, string>();
-  for (const group of groups) {
-    if (!Array.isArray(group)) continue;
-    const kept = group.map((note) => previous.get(note.id)).find((key) => key !== undefined);
-    for (const note of group) keys.set(note.id, kept ?? group[0].id);
+  const claimed = new Set<string>();
+  const selected = new Map<TicketEvent[], string>();
+
+  // After a remembered run splits, the fold containing its anchor keeps that key.
+  for (const group of folds) {
+    const anchor = group.find((note) => previous.get(note.id) === note.id)?.id;
+    if (anchor !== undefined && !claimed.has(anchor)) {
+      selected.set(group, anchor);
+      claimed.add(anchor);
+    }
+  }
+  for (const group of folds) {
+    if (selected.has(group)) continue;
+    const remembered = group
+      .map((note) => previous.get(note.id))
+      .find((key) => key !== undefined && !claimed.has(key));
+    const availableNote = group.find((note) => !claimed.has(note.id))?.id;
+    let key = remembered ?? availableNote ?? group[0].id;
+    for (let suffix = 1; claimed.has(key); suffix += 1) key = `${group[0].id}#${suffix}`;
+    selected.set(group, key);
+    claimed.add(key);
+  }
+  for (const group of folds) {
+    const key = selected.get(group)!;
+    for (const note of group) keys.set(note.id, key);
   }
   return keys;
+}
+
+/**
+ * The ask each question comment raised, by the comment's id. One write stores the comment,
+ * then its ask with the comment's text capped as the question; the feed shows them as one.
+ */
+export function askingComments(events: readonly TicketEvent[]): Map<string, TicketEvent> {
+  const asks = new Map<string, TicketEvent>();
+  for (const [index, ask] of events.entries()) {
+    const comment = events[index - 1];
+    const { question } = ask.payload;
+    const { text } = comment?.payload ?? {};
+    if (
+      comment !== undefined &&
+      ask.kind === "ask" &&
+      comment.kind === "comment" &&
+      comment.payload.ask === true &&
+      ask.position === comment.position + 1 &&
+      ask.user_id === comment.user_id &&
+      ask.session_id === comment.session_id &&
+      typeof question === "string" &&
+      typeof text === "string" &&
+      text.trim().startsWith(question)
+    )
+      asks.set(comment.id, ask);
+  }
+  return asks;
+}
+
+/** The loaded comment that raised the ask at *askPosition*, which the timeline shows in its place. */
+export function askComment(
+  events: readonly TicketEvent[],
+  askPosition: number,
+): TicketEvent | undefined {
+  const asks = askingComments(events);
+  return events.find((event) => asks.get(event.id)?.position === askPosition);
+}
+
+/** The whole text of the comment that raised the ask at *askPosition*, once it has loaded. */
+export function askCommentText(events: readonly TicketEvent[], askPosition: number): string | null {
+  const text = askComment(events, askPosition)?.payload.text;
+  return typeof text === "string" ? text.trim() : null;
 }
 
 /** The text an entry shows under its summary: a comment, an update or a question. */
@@ -150,6 +221,8 @@ export function eventSummary(event: TicketEvent, labelsBefore?: readonly TicketL
       return payload.audience === "agents" ? "left a note for agents" : "commented";
     case "execution":
       return "posted an update";
+    case "output":
+      return payload.type === "pull_request" ? "linked a pull request" : "added output";
     case "ask":
       return payload.reason === "question" ? "asked a question" : "asked for a person";
     case "updated": {

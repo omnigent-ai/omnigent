@@ -59,13 +59,14 @@ const ImportContextPreview = import.meta.env.DEV
   : null;
 
 export interface AppShellOverlaysProps {
-  isEmbedded: boolean;
   serverInfo: ServerInfo | "loading";
   sessionSearch: boolean;
   commandPaletteOpen: boolean;
   setCommandPaletteOpen: (open: boolean) => void;
   toggleLeftSidebar: () => void;
   toggleRightPanel: () => void;
+  /** Hides a transient left sidebar after the palette jumps to Inbox or Automations. */
+  dismissTransientSidebar: () => void;
   /** Switches the open palette to searching sessions only. */
   goToSession: () => void;
   gridRoute: boolean;
@@ -79,13 +80,13 @@ export interface AppShellOverlaysProps {
  * switcher and the toast stack.
  */
 export const AppShellOverlays = memo(function AppShellOverlays({
-  isEmbedded,
   serverInfo,
   sessionSearch,
   commandPaletteOpen,
   setCommandPaletteOpen,
   toggleLeftSidebar,
   toggleRightPanel,
+  dismissTransientSidebar,
   goToSession,
   gridRoute,
   serverConversationId,
@@ -101,7 +102,7 @@ export const AppShellOverlays = memo(function AppShellOverlays({
           ⌘/Ctrl+/ opener); ungated so it works on every route. */}
       <KeyboardShortcutsDialog />
       {/* Opens the import modal once per newly connected host. */}
-      {!isEmbedded && <ImportReviewGate />}
+      <ImportReviewGate />
       {/* Dev-only `?import-preview` for the post-setup import modal. */}
       {ImportContextPreview && (
         <Suspense fallback={null}>
@@ -122,6 +123,7 @@ export const AppShellOverlays = memo(function AppShellOverlays({
           onToggleRightSidebar={toggleRightPanel}
           rightSidebarShortcutEnabled={!gridRoute}
           onGoToSession={goToSession}
+          onDismissTransientSidebar={dismissTransientSidebar}
         />
       </Suspense>
       {pullRequestsV2 && (
