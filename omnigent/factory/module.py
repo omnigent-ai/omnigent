@@ -42,6 +42,7 @@ from omnigent.factory.stages import (
     stage_settings_fingerprint,
 )
 from omnigent.factory.work_rules import WorkRules, project_work_rules, work_rules_fingerprint
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._auth_helpers import require_user
@@ -291,13 +292,22 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                 user_id=caller.user_id,
                 host_store=getattr(request.app.state, "host_store", None),
             )
-        project = await asyncio.to_thread(
-            factory.settings.update,
-            caller.project.id,
-            actor_user_id=caller.user_id,
-            changes={"enabled": body.enabled},
-            expected_config=caller.project.config if body.enabled else None,
-        )
+
+        def update() -> Project | None:
+            updated = factory.settings.update(
+                caller.project.id,
+                actor_user_id=caller.user_id,
+                changes={"enabled": body.enabled},
+                expected_config=caller.project.config if body.enabled else None,
+            )
+            if updated is not None:
+                # Open panels recheck access once: turning Factory off removes their
+                # tickets. In the same joined worker as the commit, so a cancelled request
+                # still sends it.
+                factory.ticket_activity_hinted(updated.id)
+            return updated
+
+        project = await to_thread_joined(update)
         if project is None:
             raise not_found()
         if body.enabled and not had_lead:

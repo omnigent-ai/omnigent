@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from contextlib import closing
@@ -13,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import omnigent.factory.ticket_updates as ticket_updates
+from omnigent.db.db_models import current_workspace_id
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore, TicketChange
 from omnigent.planes.routes import iter_effective_routes
@@ -459,3 +461,124 @@ def test_writes_no_ticket_listener_sees_still_reach_open_panels(
                 "project_id": project,
                 "ticket_id": ticket,
             }
+
+
+def _watching(client: Any, project: str, ticket: str) -> tuple[Any, dict[str, Any]]:
+    socket = client.websocket_connect("/v1/factory/updates", headers=AS_BOB).__enter__()
+    socket.send_json(
+        {
+            "type": "watch",
+            "session_ids": [],
+            "tickets": [{"project_id": project, "ticket_id": ticket}],
+        }
+    )
+    _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 15)
+    return socket, _next_ticket(socket)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_received_hint_delivers_another_servers_write_without_a_rescan(
+    board: Any, db_uri: str
+) -> None:
+    # The deployment that forwards hints turns the rescan off; only the hint delivers.
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    app.state.factory_updates_rescan_seconds = lambda: -1
+    seen: list[Any] = []
+    stop = app.state.factory.on_ticket_activity(seen.append)
+    socket, initial = _watching(client, project, ticket)
+    try:
+        _remote_comment(db_uri, project, ticket)
+        frame = _recv_until(
+            socket,
+            {"heartbeat", "ticket_activity"},
+            max_frames=30,
+            deadline=time.monotonic() + 5,
+        )
+        assert frame["type"] == "heartbeat"
+        app.state.factory.ticket_activity_received(current_workspace_id(), project, [ticket])
+        changed = _next_ticket(socket, deadline=time.monotonic() + 5)
+        assert changed == {**initial, "position": initial["position"] + 1}
+    finally:
+        socket.__exit__(None, None, None)
+        stop()
+    assert [hint.remote for hint in seen] == [True]
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize("change", ["revoke_share", "factory_off"])
+def test_access_changes_remove_open_tickets_without_a_rescan(
+    board: Any, db_uri: str, change: str
+) -> None:
+    # Revocation used to reach an idle panel only through the rescan's access check.
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    app.state.factory_updates_rescan_seconds = lambda: -1
+    socket, _initial = _watching(client, project, ticket)
+    try:
+        if change == "revoke_share":
+            response = client.delete(
+                f"/v1/projects/{project}/factory/shares/{BOB}", headers=AS_ALICE
+            )
+        else:
+            response = client.put(
+                f"/v1/projects/{project}/factory", json={"enabled": False}, headers=AS_ALICE
+            )
+        assert response.status_code < 300, response.text
+        assert _next_ticket(socket, deadline=time.monotonic() + 5) == {
+            "type": "ticket_removed",
+            "project_id": project,
+            "ticket_id": ticket,
+        }
+    finally:
+        socket.__exit__(None, None, None)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_cancelled_factory_off_still_removes_open_tickets(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The client leaves while the disable is committing; its hint must still go out.
+    import anyio
+
+    from tests._helpers.asgi import cancel_request_task
+
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    app.state.factory_updates_rescan_seconds = lambda: -1
+    settings = app.state.factory.settings
+    update = settings.update
+    held, release = threading.Event(), threading.Event()
+
+    def held_update(*args: Any, **kwargs: Any) -> Any:
+        held.set()
+        assert release.wait(10)
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(settings, "update", held_update)
+    socket, _initial = _watching(client, project, ticket)
+    try:
+        with anyio.from_thread.start_blocking_portal() as portal:
+            client.portal = portal
+            try:
+                cancel_request_task(
+                    client,
+                    f"/v1/projects/{project}/factory",
+                    method="PUT",
+                    json={"enabled": False},
+                    held=held,
+                    release=release,
+                    headers=AS_ALICE,
+                )
+            finally:
+                client.portal = None
+        assert _next_ticket(socket, deadline=time.monotonic() + 5) == {
+            "type": "ticket_removed",
+            "project_id": project,
+            "ticket_id": ticket,
+        }
+    finally:
+        socket.__exit__(None, None, None)
+    # The cancelled request's disable committed: the project now reads as Factory off.
+    view = client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE)
+    assert view.status_code == 404, view.text
