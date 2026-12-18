@@ -383,7 +383,9 @@ function OwnerSettings({
   const projectConfig = project.data;
   const ownAgent = ownAgentId ?? "";
   const agentId = ownAgent || projectConfig?.agent_id || "";
-  const available = useAvailableAgents({ pinnedAgentIds: agentId ? [agentId] : [] });
+  const available = useAvailableAgents({
+    pinnedAgentIds: [ownAgent, projectConfig?.agent_id || ""].filter(Boolean),
+  });
   const agents = available.data ?? [];
   const resolved = project.isSuccess && available.isSuccess && !available.isPlaceholderData;
   const settingsFailed = project.isError || available.isError;
@@ -401,17 +403,25 @@ function OwnerSettings({
     ({ value }) => permission?.available_permission_modes?.includes(value) ?? true,
   );
   const mode = typeof overrides.permission_mode === "string" ? overrides.permission_mode : "";
-  const projectMode = projectConfig?.permission_mode;
-  const inherited = modes.find((option) => option.value === projectMode);
-  const needsExplicitMode =
-    !projectMode && (harness === "cursor-native" || harness === "devin-native");
+  const projectHarness = canonicalNativeHarness(
+    projectConfig?.harness || harnessOf(projectConfig?.agent_id || "") || "",
+  );
+  const projectModeFor = (target: string) =>
+    target && target === projectHarness ? projectConfig?.permission_mode : undefined;
+  const needsExplicitMode = (target: string) =>
+    !projectModeFor(target) && (target === "cursor-native" || target === "devin-native");
+  const inherited = modes.find((option) => option.value === projectModeFor(harness));
   const displayedMode = harness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
-  const modeOptions = needsExplicitMode
+  const modeOptions = needsExplicitMode(harness)
     ? modes
     : [
         {
           value: INHERIT,
-          label: inherited ? `Project default · ${inherited.label}` : "Project / agent default",
+          label: inherited
+            ? `Project default · ${inherited.label}`
+            : projectConfig?.permission_mode && harness !== projectHarness
+              ? "Agent / harness default"
+              : "Project / agent default",
         },
         ...modes,
       ];
@@ -455,9 +465,11 @@ function OwnerSettings({
     const comparableMode =
       nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
     if (!offered.some((option) => option.value === comparableMode)) {
-      const needsMode =
-        !projectMode && (nextHarness === "cursor-native" || nextHarness === "devin-native");
-      changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
+      changed = withOverride(
+        changed,
+        "permission_mode",
+        needsExplicitMode(nextHarness) ? offered[0]?.value : "",
+      );
     }
     onChange(changed);
   }
@@ -497,11 +509,11 @@ function OwnerSettings({
           This harness has no supported permission mode for Factory role sessions.
         </p>
       )}
-      {(unsupportedMode || (resolved && needsExplicitMode && !mode)) && (
+      {(unsupportedMode || (resolved && needsExplicitMode(harness) && !mode)) && (
         <p role="alert" className="text-destructive">
           {unsupportedMode
             ? "This permission mode is not offered for the selected harness. New sessions may be refused until it is changed."
-            : "No role permission mode is set. New sessions use the project’s settings and may be refused if those settings are unsupported."}
+            : "Choose a permission mode before starting a session on this harness."}
         </p>
       )}
       {others.length > 0 && (

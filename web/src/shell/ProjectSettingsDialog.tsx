@@ -693,7 +693,7 @@ export function ProjectSettingsDialog({
             <Field
               label="Default permission mode"
               htmlFor="project-settings-permission-mode"
-              hint="New role sessions inherit this unless the role sets its own mode."
+              hint="Roles on this harness inherit this mode unless they set their own."
             >
               <Select
                 value={modeUnavailable ? "" : permissionMode}

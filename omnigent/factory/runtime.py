@@ -40,7 +40,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     agent_owner,
     find_agent,
-    require_agent_keeps_approval,
+    require_cached_agent_keeps_approval,
     resolved_agent,
 )
 from omnigent.factory.background import OwnedProjects, ProjectFilter, ProjectOwnership
@@ -103,6 +103,7 @@ if TYPE_CHECKING:
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+    from omnigent.factory.identities import RoleAgents
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
@@ -1452,10 +1453,14 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
             )
+        from omnigent.factory.identities import RoleAgents
+
         identity = identity or self.identities.get_identity(project.id, identity_id)
+        agents = RoleAgents(self, project, None)
         start, agent = self.identity_session_settings(
             project,
             identity_id,
+            agents=agents,
             explicit=explicit,
             source_session_id=source_session_id,
             from_agent=from_agent,
@@ -1464,9 +1469,33 @@ class FactoryRuntime:
             check_live=check_live,
             project_checked=True,
         )
-        if agent is not None:
-            require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
-        return start
+        if agent is None or identity is None:
+            return start
+        # Session create resolves caller-supplied routing choices after authorization.
+        if set(explicit) & {
+            "harness_override",
+            "sub_agent_name",
+            "model_override",
+            "cost_control_mode_override",
+        }:
+            require_cached_agent_keeps_approval(self.agent_cache, agent, identity.name)
+            return start
+        return self.checked_identity_start(start, identity, agent, agents)
+
+    def checked_identity_start(
+        self,
+        start: IdentityStart,
+        identity: ProjectIdentity,
+        agent: Agent,
+        agents: RoleAgents,
+    ) -> IdentityStart:
+        """Check the final agent outside the role lock, after any default copy selection."""
+        spec = require_cached_agent_keeps_approval(self.agent_cache, agent, identity.name)
+        if not start.inherits_project_mode:
+            return start
+        settings = with_project_defaults(identity.session_overrides, agents.project.config)
+        mode = agents.project_mode_fields(agents.launch_harness(agent, spec, settings))
+        return replace(start, fields={**start.fields, **mode}, inherits_project_mode=bool(mode))
 
     def identity_session_settings(
         self,
@@ -1480,6 +1509,7 @@ class FactoryRuntime:
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
         project_checked: bool = False,
+        agents: RoleAgents | None = None,
     ) -> tuple[IdentityStart, Agent | None]:
         """Return the identity's create fields and agent without loading the agent artifact.
 
@@ -1525,21 +1555,31 @@ class FactoryRuntime:
         launch_settings = with_project_defaults(
             identity.session_overrides, project.config, managed=managed
         )
+        # Only validate a project mode once the final launch harness is known.
+        project_mode = None
+        if "permission_mode" not in identity.session_overrides:
+            project_mode = launch_settings.pop("permission_mode", None)
+        inherits_mode = project_mode is not None and not (
+            "permission_mode" in explicit or "terminal_launch_args" in explicit
+        )
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
         agent = None
         if "agent_id" not in explicit:
-            agent = resolved_agent(self, project, identity.agent_id)
-            if agent is not None:
+            project_agent = project.config.get("agent_id")
+            if agents is not None and inherits_mode and agents.prefetch_for_mode(identity):
+                agent = agents.resolve(identity.agent_id, launch_settings)
+            else:
+                agent = resolved_agent(self, project, identity.agent_id)
+            if agent is not None and agent.id == identity.agent_id:
                 fields["agent_id"] = agent.id
-            elif isinstance(project_agent := project.config.get("agent_id"), str):
-                agent = find_agent(self, project_agent)
+            elif agent is None and isinstance(project_agent, str):
+                agent = agents.get(project_agent) if agents else find_agent(self, project_agent)
         return IdentityStart(
             identity.id,
             fields,
             identity.active_session_id,
-            inherits_project_mode=fields.get("permission_mode") is not None
-            and "permission_mode" not in identity.session_overrides,
+            inherits_project_mode=inherits_mode,
         ), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:

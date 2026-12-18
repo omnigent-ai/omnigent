@@ -1114,7 +1114,7 @@ describe("a role's session settings", () => {
     ]);
   });
 
-  it("inherits Plan when switching to Cursor instead of saving an explicit mode", async () => {
+  it("inherits Plan only on the project harness when switching agents", async () => {
     const recorded = serve({
       owned: true,
       projectConfig: { agent_id: "ag_claude", permission_mode: "plan" },
@@ -1122,13 +1122,22 @@ describe("a role's session settings", () => {
     renderHome();
     const dialog = await openTeam();
     pick(dialog, "Designer");
-    await pickOption(dialog, "Agent", "Cursor");
+    await pickOption(dialog, "Agent", "Claude Code");
     expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
       "Project default · Plan",
     );
+    await pickOption(dialog, "Agent", "Codex");
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
+      "Agent / harness default",
+    );
+    await pickOption(dialog, "Agent", "Cursor");
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent("Ask");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({ agent_id: "ag_cursor" });
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      agent_id: "ag_cursor",
+      session_overrides: { permission_mode: "ask" },
+    });
   });
 
   it.each([

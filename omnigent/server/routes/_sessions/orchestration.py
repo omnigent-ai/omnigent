@@ -15195,6 +15195,18 @@ async def _create_session_from_existing_agent(
         labels=body.labels,
         host_registry=getattr(request.app.state, "host_registry", None),
     )
+    # A direct create can supply its own agent or override the role's harness.
+    inherited_mode = project_resolution.inherits_project_mode
+    if inherited_mode and role_session is None and body.permission_mode is None:
+        from omnigent.factory.identities import RoleAgents
+
+        assert launch_project is not None and factory is not None
+        role_agents = RoleAgents(factory, launch_project, request)
+        role_agents.agents[agent.id] = agent
+        mode_fields = await asyncio.to_thread(role_agents.project_mode_fields, selected_harness)
+        inherited_mode = bool(mode_fields)
+        body = body.model_copy(update=mode_fields)
+
     # Checked before a worktree exists, so a refused mode leaves nothing behind.
     permission_launch_args: list[str] | None = None
     if body.permission_mode is not None:
@@ -15211,7 +15223,7 @@ async def _create_session_from_existing_agent(
             permission_launch_args = role_create_permission_args(
                 selected_harness,
                 body.permission_mode,
-                inherited=project_resolution.inherits_project_mode,
+                inherited=inherited_mode,
             )
         else:
             try:
