@@ -6194,19 +6194,25 @@ def _claude_cost_state_record(external_session_id: str, cost_usd: float) -> _Jso
 
 def _claude_resume_title(title: object, *, parent_session_id: object) -> str | None:
     """
-    Pick the Omnigent title a cold-resumed Claude session takes as its name.
+    Pick the name a cold-resumed Claude session takes from its Omnigent title.
 
-    Only a top-level session is named: a child's title is a structural key
-    such as ``"<agent>:<label>"``, not a display name.
+    A child spawned as ``"<agent>:<label>"`` (or ``"ui:<agent>:<label>"``) is
+    named after its label. Whitespace collapses to single spaces, as the
+    server stores a terminal rename, so the name is one line.
 
     :param title: The session's title, e.g. ``"auth-refactor"``.
     :param parent_session_id: The parent session's id, e.g. ``"conv_parent"``,
         or ``None`` for a top-level session.
-    :returns: The title, or ``None`` for a child or a blank or missing title.
+    :returns: The name, or ``None`` for a blank or missing title.
     """
-    if parent_session_id or not isinstance(title, str) or not title.strip():
+    if not isinstance(title, str):
         return None
-    return title
+    if parent_session_id:
+        from omnigent.runner.tool_dispatch import _parse_session_title
+        from omnigent.util.session_lifecycle import title_without_closed_marker
+
+        title = _parse_session_title(title).title or title_without_closed_marker(title) or ""
+    return " ".join(title.split()) or None
 
 
 def _claude_session_name_records(external_session_id: str, title: str) -> list[_JsonObject]:
@@ -6283,9 +6289,9 @@ async def _ensure_local_claude_resume_transcript(
         to restore, such as for a fork, which starts its own.
     :param resume_title: The session's Omnigent title, e.g. ``"auth-refactor"``,
         which the rebuilt transcript gives the resumed Claude as its name.
-        Claude re-appends it after the forwarder's start offset, so the
-        forwarder posts the same title back, and the server ignores an
-        unchanged title. ``None`` leaves the session unnamed.
+        Claude writes it again with later prompts; the forwarder takes the
+        name in the prefix it skips as already posted, so it never mirrors
+        it back as a rename. ``None`` leaves the session unnamed.
     :param reference_boundary: Hidden note placed after the history a side chat
         copied from its parent, e.g. the reference-only instruction. ``None``
         for sessions that inherited nothing.

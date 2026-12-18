@@ -48,6 +48,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_claude_session_id,
     read_hook_events_from_offset,
     read_hook_events_since_with_position,
+    read_last_custom_title,
     read_message_deltas_from_offset,
     read_pane_signals,
     read_resume_cost_baseline,
@@ -1018,14 +1019,17 @@ class _ForwardDedupeState:
         sub-agent spend) while ``S`` stays frozen. ``None`` until first
         post.
     :param observed_title: Last ``custom-title`` seen in the transcript,
-        sticky across polls, e.g. ``"auth-refactor"``. ``None`` until the
-        operator runs ``/rename``.
-    :param posted_title: Last title POSTed via
-        ``external_session_title``. Unlike ``posted_model`` this is NOT
-        seeded without a POST — a ``custom-title`` record only exists
-        because the operator renamed the session, so the first
-        observation is a real change worth mirroring. Left behind
-        ``observed_title`` on a failed POST so the next poll retries.
+        sticky across polls, e.g. ``"auth-refactor"``. ``None`` until one
+        is seen.
+    :param posted_title: The name the session's Claude already holds:
+        the last title POSTed via ``external_session_title``, or the last
+        ``custom-title`` in the history this forwarder starts past (a cold
+        resume's rebuilt prefix, or what an earlier run read). Claude writes
+        that name again with later prompts and after ``/clear``, and posting
+        it back would overwrite a newer Omnigent title. Kept across
+        ``/clear`` and ``/fork`` rotations, since the name belongs to the
+        Claude process. Left behind ``observed_title`` on a failed POST so
+        the next poll retries.
     :param recorded_token_usage: Last token counters recorded on a
         ``claude_native.usage`` span as ``gen_ai.usage.*``. Deduped
         separately from ``usage`` because that snapshot also moves on
@@ -1044,6 +1048,8 @@ class _ForwardDedupeState:
     )
     observed_title: str | None = None
     posted_title: str | None = None
+    # Transcript whose skipped history already seeded ``posted_title``.
+    title_seeded_transcript: Path | None = None
     # Last DISPLAY cost (USD) POSTed as ``cumulative_cost_usd`` — the
     # statusLine total ``S`` verbatim (matches /cost in the Claude TUI).
     # Kept to suppress duplicate posts when S hasn't advanced.
@@ -1730,7 +1736,7 @@ async def forward_claude_transcript_to_session(
                         # A rotated session is a fresh dedupe context — reseed
                         # so the new session's first model observation doesn't
                         # post against the prior session's baseline.
-                        dedupe = _ForwardDedupeState()
+                        dedupe = _rotated_dedupe(dedupe)
                         # The rotated session resolves to a new transcript +
                         # subagents/ dir, so prior cost entries are dead; drop
                         # them so cost is recomputed fresh for the new session.
@@ -1776,7 +1782,7 @@ async def forward_claude_transcript_to_session(
                         # A rotated session is a fresh dedupe context — reseed
                         # so the new session's first model observation doesn't
                         # post against the prior session's baseline.
-                        dedupe = _ForwardDedupeState()
+                        dedupe = _rotated_dedupe(dedupe)
                         # The rotated session resolves to a new transcript +
                         # subagents/ dir, so prior cost entries are dead; drop
                         # them so cost is recomputed fresh for the new session.
@@ -5863,6 +5869,47 @@ async def _handle_compact_summary_item(
     return True
 
 
+def _rotated_dedupe(dedupe: _ForwardDedupeState) -> _ForwardDedupeState:
+    """
+    Start a ``/clear`` or ``/fork`` replacement session's dedupe state.
+
+    The Claude process keeps its name across the rotation and opens the new
+    transcript with it, so the name it holds carries over.
+
+    :param dedupe: The rotated-away session's dedupe state.
+    :returns: Fresh state that keeps only ``posted_title``.
+    """
+    return _ForwardDedupeState(
+        observed_title=dedupe.posted_title, posted_title=dedupe.posted_title
+    )
+
+
+async def _seed_title_dedupe(dedupe: _ForwardDedupeState, state: TranscriptForwardState) -> None:
+    """
+    Record the name in the history this forwarder skips as already posted.
+
+    Runs once per transcript. A cold resume's rebuilt prefix names the session
+    after its Omnigent title, and Claude writes that name again after the
+    cursor; it is not a rename to mirror.
+
+    :param dedupe: Per-session dedupe state; mutated in place.
+    :param state: The transcript cursor, whose ``byte_offset`` ends the
+        skipped history.
+    """
+    if dedupe.title_seeded_transcript == state.transcript_path:
+        return
+    # Mark it even with nothing skipped: later polls must not seed from what they read.
+    dedupe.title_seeded_transcript = state.transcript_path
+    if not state.byte_offset:
+        return
+    title = await asyncio.to_thread(
+        read_last_custom_title, state.transcript_path, state.byte_offset
+    )
+    if title is not None:
+        dedupe.observed_title = title
+        dedupe.posted_title = title
+
+
 async def _forward_available_items(
     *,
     client: httpx.AsyncClient,
@@ -5898,6 +5945,7 @@ async def _forward_available_items(
     """
     if compaction_retry_tracker is None:
         compaction_retry_tracker = retry_tracker
+    await _seed_title_dedupe(dedupe, state)
     if dedupe.settled_response_id is None and state.settled_response_id is not None:
         # Restart recovery: adopt the persisted settle so a forwarder
         # restart inside a scheduled-wake gap still marks the wake.
@@ -7542,9 +7590,9 @@ async def _post_title_change_if_new(
     Mirror an observed ``/rename`` title to the session, deduped.
 
     Unlike :func:`_post_model_change_if_new`, the FIRST observation is
-    posted rather than used to seed the baseline silently: a
-    ``custom-title`` record exists only because the operator ran
-    ``/rename``, so there is no passive spawn default to protect.
+    posted rather than used to seed the baseline silently: past the
+    history :func:`_seed_title_dedupe` records, a ``custom-title`` that
+    differs from the name Claude already holds comes from ``/rename``.
 
     A steady-state poll reads only records past its byte cursor, so the
     dedupe is not for the ordinary case — it covers the cursor rewind /

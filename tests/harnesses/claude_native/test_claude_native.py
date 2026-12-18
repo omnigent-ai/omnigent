@@ -6824,19 +6824,41 @@ async def test_ensure_local_claude_resume_transcript_restores_the_session_name(
     ("title", "parent_session_id", "expected"),
     [
         ("auth-refactor", None, "auth-refactor"),
-        ("claude-native:auth-refactor", "conv_parent", None),
+        ("claude-native:auth-refactor", "conv_parent", "auth-refactor"),
+        ("ui:claude-native-ui:auth-refactor", "conv_parent", "auth-refactor"),
+        ("auth-refactor", "conv_parent", "auth-refactor"),
+        ("auth-refactor:closed:conv_old", "conv_parent", "auth-refactor"),
+        ("Fix: auth", None, "Fix: auth"),
+        (" auth \n refactor  now ", None, "auth refactor now"),
         ("   ", None, None),
         (None, None, None),
         (42, None, None),
     ],
-    ids=["top-level", "child", "blank", "missing", "not-a-string"],
+    ids=[
+        "top-level",
+        "sub-agent-child",
+        "ui-added-child",
+        "plain-child",
+        "closed-child",
+        "top-level-with-colon",
+        "whitespace",
+        "blank",
+        "missing",
+        "not-a-string",
+    ],
 )
-def test_claude_resume_title_names_only_top_level_sessions(
+def test_claude_resume_title_picks_the_display_name(
     title: object,
     parent_session_id: str | None,
     expected: str | None,
 ) -> None:
-    """A child's structural title, or a blank one, gives the resumed Claude no name."""
+    """
+    A resumed Claude takes the session's display name, on one line.
+
+    A child is named after its label, as the session list shows it. A newline
+    would break the name, and the server collapses whitespace in a terminal
+    rename, so the name is collapsed the same way.
+    """
     assert (
         claude_native._claude_resume_title(title, parent_session_id=parent_session_id) == expected
     )
@@ -6872,12 +6894,9 @@ async def test_resolve_cold_resume_args_restores_the_session_cost_and_name(
     records = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines()]
     assert records[-1]["type"] == "cost-state"
     assert records[-1]["totalCostUSD"] == 2.5
-    name_record = {
-        "type": "agent-name",
-        "agentName": "auth-refactor",
-        "sessionId": "claude-uuid-abc",
-    }
-    assert name_record in records
+    assert records[-3:-1] == claude_native._claude_session_name_records(
+        "claude-uuid-abc", "auth-refactor"
+    )
 
 
 @pytest.mark.parametrize(

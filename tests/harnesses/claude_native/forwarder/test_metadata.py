@@ -329,6 +329,134 @@ async def test_forwarder_mirrors_tui_rename_on_first_observation(tmp_path: Path)
     assert [r for r in requests if r["type"] == "external_session_title"] == []
 
 
+def _name_records(name: str) -> str:
+    """
+    Render the ``custom-title`` and ``agent-name`` lines ``/rename`` writes.
+
+    :param name: Session name, e.g. ``"auth-refactor"``.
+    :returns: Two JSONL lines.
+    """
+    return "".join(
+        json.dumps(record) + "\n"
+        for record in (
+            {"type": "custom-title", "customTitle": name, "sessionId": "s1"},
+            {"type": "agent-name", "agentName": name, "sessionId": "s1"},
+        )
+    )
+
+
+async def _title_posts_after_forwarding(
+    transcript_path: Path,
+    *,
+    byte_offset: int,
+    dedupe: forwarder._ForwardDedupeState,
+    bridge_dir: Path,
+) -> list[str]:
+    """
+    Forward a transcript from *byte_offset* and return the titles it posted.
+
+    :param transcript_path: Transcript to read.
+    :param byte_offset: Where the forwarder starts, e.g. the end of a rebuilt prefix.
+    :param dedupe: Dedupe state carried between calls.
+    :param bridge_dir: Native Claude bridge directory.
+    :returns: Posted ``external_session_title`` titles, e.g. ``["auth-refactor"]``.
+    """
+    requests: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        """
+        Accept every forwarder POST and record its payload.
+
+        :param request: Outbound HTTP request from the forwarder.
+        :returns: 202 for every event.
+        """
+        requests.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(202, json={})
+
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript_path,
+        line_cursor=0,
+        byte_offset=byte_offset,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript_path, byte_offset),
+    )
+    transport = httpx.MockTransport(_handle_request)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            state=state,
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=dedupe,
+        )
+    return [r["data"]["title"] for r in requests if r["type"] == "external_session_title"]
+
+
+@pytest.mark.asyncio
+async def test_forwarder_does_not_echo_the_name_a_cold_resume_gave_claude(tmp_path: Path) -> None:
+    """
+    The name in the skipped history is the one Claude holds, not a rename.
+
+    A cold resume's rebuilt prefix names Claude after the Omnigent title,
+    and Claude writes that name again with each prompt. Posting it back would
+    overwrite a title renamed in the web UI since the resume; a ``/rename``
+    typed in the pane afterwards is still mirrored.
+    """
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript_path = tmp_path / "session.jsonl"
+    prefix = _name_records("auth-refactor")
+    transcript_path.write_text(prefix + _name_records("auth-refactor"), encoding="utf-8")
+    dedupe = forwarder._ForwardDedupeState()
+
+    assert (
+        await _title_posts_after_forwarding(
+            transcript_path,
+            byte_offset=len(prefix.encode()),
+            dedupe=dedupe,
+            bridge_dir=bridge_dir,
+        )
+        == []
+    )
+    assert dedupe.posted_title == "auth-refactor"
+
+    end = transcript_path.stat().st_size
+    with transcript_path.open("a", encoding="utf-8") as handle:
+        handle.write(_name_records("payments"))
+    assert await _title_posts_after_forwarding(
+        transcript_path, byte_offset=end, dedupe=dedupe, bridge_dir=bridge_dir
+    ) == ["payments"]
+
+
+@pytest.mark.asyncio
+async def test_forwarder_keeps_claudes_name_across_a_rotation(tmp_path: Path) -> None:
+    """
+    A ``/clear`` or ``/fork`` replacement starts knowing the name Claude holds.
+
+    Claude opens the cleared transcript with its name. The replacement session
+    takes the current Omnigent title, which may be newer, and posting the
+    name back would revert it.
+    """
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    cleared_path = tmp_path / "cleared.jsonl"
+    cleared_path.write_text(_name_records("auth-refactor"), encoding="utf-8")
+    dedupe = forwarder._ForwardDedupeState(
+        observed_title="auth-refactor", posted_title="auth-refactor", observed_model="m"
+    )
+
+    rotated = forwarder._rotated_dedupe(dedupe)
+
+    assert rotated.observed_model is None
+    assert (
+        await _title_posts_after_forwarding(
+            cleared_path, byte_offset=0, dedupe=rotated, bridge_dir=bridge_dir
+        )
+        == []
+    )
+
+
 @pytest.mark.asyncio
 async def test_forwarder_retries_title_post_after_transient_failure(tmp_path: Path) -> None:
     """
