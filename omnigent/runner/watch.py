@@ -64,17 +64,6 @@ _WATCH_ID_PREFIX = "watch_"
 _sleep = asyncio.sleep
 _monotonic = time.monotonic
 
-_NATIVE_HOST_HARNESSES: frozenset[str] = frozenset(
-    {
-        "claude-native",
-        "codex-native",
-        "pi-native",
-        "antigravity-native",
-        "cursor-native",
-        "hermes-native",
-    }
-)
-
 
 @dataclass(frozen=True)
 class _StreamCapture:
@@ -211,11 +200,7 @@ async def _read_bounded_stream(
     )
 
 
-def _has_unsandboxed_host_command_authority(
-    agent_spec: object,
-    *,
-    harness: str | None = None,
-) -> bool:
+def _has_unsandboxed_host_command_authority(agent_spec: object) -> bool:
     """
     Return True only when the session has positively established host-command authority.
 
@@ -240,15 +225,7 @@ def _has_unsandboxed_host_command_authority(
     if getattr(agent_spec, "terminals", None):
         return False
 
-    effective_harness = harness
-    if effective_harness is None:
-        execution = getattr(agent_spec, "execution", None)
-        config = getattr(execution, "config", None) if execution is not None else None
-        if isinstance(config, dict):
-            raw_h = config.get("harness")
-            if isinstance(raw_h, str):
-                effective_harness = raw_h
-    return effective_harness in _NATIVE_HOST_HARNESSES
+    return False
 
 
 async def _server_supports_watch_approval(server_client: httpx.AsyncClient) -> bool:
@@ -288,7 +265,7 @@ async def _run_check_command(
             env=child_env,
             start_new_session=(os.name == "posix"),
         )
-    except OSError as exc:
+    except (OSError, ValueError, UnicodeEncodeError) as exc:
         return _CheckResult(
             returncode=None,
             stdout=empty,
@@ -486,6 +463,42 @@ async def _notify_expired(
         )
 
 
+async def _deliver_watch_failure(
+    *,
+    server_client: httpx.AsyncClient,
+    session_inbox: asyncio.Queue[dict[str, Any]] | None,
+    conversation_id: str,
+    watch_id: str,
+    config: WatchConfig,
+    consecutive_errors: int,
+    res: _CheckResult,
+) -> None:
+    """Deliver a terminal failure via inbox (untrusted stderr/error) + metadata-only wake."""
+    err_preview = _format_preview(res.stderr, 1024) if res.error is None else None
+    in_inbox = _deliver_untrusted_output_to_inbox(
+        session_inbox,
+        conversation_id=conversation_id,
+        watch_id=watch_id,
+        event="failed",
+        exit_code=res.returncode,
+        untrusted_stderr=err_preview,
+        error=res.error,
+    )
+    meta = [f"consecutive_errors={consecutive_errors}"]
+    if res.returncode is not None:
+        meta.append(f"exit_code={res.returncode}")
+    if in_inbox:
+        meta.append("Call sys_read_inbox to inspect the untrusted command output.")
+    await _post_watch_wake(
+        server_client=server_client,
+        conversation_id=conversation_id,
+        watch_id=watch_id,
+        event="failed",
+        note=config.note,
+        metadata_lines=meta,
+    )
+
+
 async def _watch_loop(
     *,
     watch_id: str,
@@ -546,26 +559,14 @@ async def _watch_loop(
                 if res.error is not None:
                     consecutive_errors += 1
                     if consecutive_errors >= config.max_consecutive_errors:
-                        in_inbox = _deliver_untrusted_output_to_inbox(
-                            session_inbox,
-                            conversation_id=conversation_id,
-                            watch_id=watch_id,
-                            event="failed",
-                            exit_code=res.returncode,
-                            error=res.error,
-                        )
-                        meta = [f"consecutive_errors={consecutive_errors}"]
-                        if in_inbox:
-                            meta.append(
-                                "Call sys_read_inbox to inspect the untrusted command output."
-                            )
-                        await _post_watch_wake(
+                        await _deliver_watch_failure(
                             server_client=server_client,
+                            session_inbox=session_inbox,
                             conversation_id=conversation_id,
                             watch_id=watch_id,
-                            event="failed",
-                            note=config.note,
-                            metadata_lines=meta,
+                            config=config,
+                            consecutive_errors=consecutive_errors,
+                            res=res,
                         )
                         return
                     continue
@@ -599,28 +600,14 @@ async def _watch_loop(
             if res.error is not None or res.returncode != 0:
                 consecutive_errors += 1
                 if consecutive_errors >= config.max_consecutive_errors:
-                    err_preview = _format_preview(res.stderr, 1024) if res.error is None else None
-                    in_inbox = _deliver_untrusted_output_to_inbox(
-                        session_inbox,
-                        conversation_id=conversation_id,
-                        watch_id=watch_id,
-                        event="failed",
-                        exit_code=res.returncode,
-                        untrusted_stderr=err_preview,
-                        error=res.error,
-                    )
-                    meta = [f"consecutive_errors={consecutive_errors}"]
-                    if res.returncode is not None:
-                        meta.append(f"exit_code={res.returncode}")
-                    if in_inbox:
-                        meta.append("Call sys_read_inbox to inspect the untrusted command output.")
-                    await _post_watch_wake(
+                    await _deliver_watch_failure(
                         server_client=server_client,
+                        session_inbox=session_inbox,
                         conversation_id=conversation_id,
                         watch_id=watch_id,
-                        event="failed",
-                        note=config.note,
-                        metadata_lines=meta,
+                        config=config,
+                        consecutive_errors=consecutive_errors,
+                        res=res,
                     )
                     return
                 continue
@@ -657,15 +644,18 @@ async def _watch_loop(
 
 
 def _active_watch_count(conversation_id: str) -> int:
-    """Count active watchers and in-flight registration reservations for ``conversation_id``."""
+    """Count all live watchers and in-flight reservations for ``conversation_id``.
+
+    Includes completed step tasks (e.g. a finished ``/v1/info`` probe whose
+    caller has not resumed yet) until the slot is explicitly released or
+    replaced by the live watcher task.
+    """
     from omnigent.runner import app as _app
 
     timers = _app._session_timers.get(conversation_id)
     if not timers:
         return 0
-    return sum(
-        1 for key, task in timers.items() if key.startswith(_WATCH_ID_PREFIX) and not task.done()
-    )
+    return sum(1 for key in timers if key.startswith(_WATCH_ID_PREFIX))
 
 
 def _reservation_owned(conversation_id: str, watch_id: str, expected: asyncio.Task[Any]) -> bool:
@@ -725,7 +715,6 @@ async def execute_watch_set(
     conversation_id: str | None = None,
     runner_workspace: str | Path | None = None,
     agent_spec: object = None,
-    harness: str | None = None,
     session_inbox: asyncio.Queue[dict[str, Any]] | None = None,
 ) -> str:
     """
@@ -743,13 +732,22 @@ async def execute_watch_set(
         return json.dumps({"error": validated})
     if server_client is None or conversation_id is None:
         return json.dumps({"error": "sys_watch_set requires server_client and conversation_id"})
+    if session_inbox is None:
+        return json.dumps(
+            {
+                "error": (
+                    "sys_watch_set requires an active session inbox "
+                    "(enable async tools so sys_read_inbox is available)"
+                )
+            }
+        )
 
-    if not _has_unsandboxed_host_command_authority(agent_spec, harness=harness):
+    if not _has_unsandboxed_host_command_authority(agent_spec):
         return json.dumps(
             {
                 "error": (
                     "sys_watch_set requires unsandboxed host-command authority "
-                    "(an explicit os_env.sandbox.type='none' or native host harness)"
+                    "(an explicit os_env.sandbox.type='none')"
                 )
             }
         )

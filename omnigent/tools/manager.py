@@ -360,12 +360,10 @@ class ToolManager:
         """
         if not self._spec.timers:
             return
-        for tool in (
-            SysTimerSetTool(),
-            SysTimerCancelTool(),
-            SysWatchSetTool(),
-            SysWatchCancelTool(),
-        ):
+        tools: list[Tool] = [SysTimerSetTool(), SysTimerCancelTool()]
+        if self._spec.async_enabled:
+            tools.extend((SysWatchSetTool(), SysWatchCancelTool()))
+        for tool in tools:
             if tool.name() in self._tools:
                 raise ValueError(
                     f"timer/watch tool {tool.name()!r} collides with an already-registered tool"

@@ -105,6 +105,12 @@ def validate_watch_set_args(args: dict[str, Any]) -> WatchConfig | str:
     command = command_raw.strip()
     if len(command) > MAX_WATCH_COMMAND_CHARS:
         return f"command must be at most {MAX_WATCH_COMMAND_CHARS} characters"
+    if "\x00" in command:
+        return "command must not contain NUL bytes"
+    try:
+        command.encode("utf-8")
+    except UnicodeEncodeError:
+        return "command must be valid UTF-8 (no lone surrogates)"
 
     mode_raw = args.get("mode", "on_change")
     if not isinstance(mode_raw, str) or mode_raw not in VALID_WATCH_MODES:
