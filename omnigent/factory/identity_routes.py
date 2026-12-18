@@ -128,7 +128,7 @@ class ReviewerChoice(BaseModel):
         max_length=REVIEWER_IDENTITY_MAX + 1,
         description=(
             f"Up to {REVIEWER_IDENTITY_MAX} identities, any of which may approve changes. "
-            "A ticket that moves into review goes to the first one. An empty list or "
+            "A ticket that moves into review goes to each of them. An empty list or "
             "null leaves approving to the owner alone."
         ),
     )

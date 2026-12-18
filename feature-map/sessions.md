@@ -275,8 +275,8 @@ the header menu), and each place is a separate entry point.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
-  Any selected reviewer can approve changes; tickets entering review go to the
-  first listed role. Additional reviewers must be roles created by a person.
+  Any selected reviewer can approve changes; tickets entering review go to every
+  listed reviewer. Additional reviewers must be roles created by a person.
   On a project whose Factory was first turned on since the Lead could, the Lead's
   own session can also choose them, once, with its `reviewer_set` tool, as
   `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
