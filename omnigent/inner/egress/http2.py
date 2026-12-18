@@ -1205,7 +1205,13 @@ async def forward_http2_tunnel(
         task.add_done_callback(_cleanup_unclaimed_upstream)
         h1_tasks[stream_id] = task
 
-    async def _ensure_upstream() -> tuple[
+    def _upstream_has_capacity(conn: _UpstreamH2Conn) -> bool:
+        limit = conn.h2_conn.remote_settings.max_concurrent_streams
+        return conn.h2_conn.open_outbound_streams < limit
+
+    async def _ensure_upstream(
+        *, force_new: bool = False
+    ) -> tuple[
         _UpstreamH2Conn | None,
         tuple[asyncio.StreamReader, asyncio.StreamWriter] | None,
     ]:
@@ -1219,7 +1225,16 @@ async def forward_http2_tunnel(
                 and active_upstream.task is not None
                 and not active_upstream.task.done()
             ):
-                return active_upstream, None
+                if not force_new and _upstream_has_capacity(active_upstream):
+                    return active_upstream, None
+                # Upstream reached MAX_CONCURRENT_STREAMS (or caller forced a fresh
+                # connection): let its in-flight streams drain cleanly and open a new one.
+                if active_upstream.up_to_client:
+                    active_upstream.draining = True
+                    draining_upstreams.add(active_upstream)
+                else:
+                    active_upstream.task.cancel()
+                active_upstream = None
             reader, writer = await open_upstream()
             ssl_obj = writer.get_extra_info("ssl_object")
             selected_alpn = ssl_obj.selected_alpn_protocol() if ssl_obj is not None else None
@@ -1346,16 +1361,51 @@ async def forward_http2_tunnel(
                     await _spawn_h1_fallback(stream_id, pending_h1)
                     continue
 
+                outbound_headers = build_upstream_h2_headers(
+                    req, regular_headers=rewritten_headers
+                )
                 try:
                     up_stream_id = up_conn.h2_conn.get_next_available_stream_id()
-                    outbound_headers = build_upstream_h2_headers(
-                        req, regular_headers=rewritten_headers
-                    )
                     up_conn.h2_conn.send_headers(
                         up_stream_id,
                         outbound_headers,
                         end_stream=event.stream_ended is not None,
                     )
+                except h2.exceptions.TooManyStreamsError:
+                    try:
+                        retry_conn, retry_h1 = await _ensure_upstream(force_new=True)
+                    except PermissionError as exc:
+                        logger.warning("BLOCKED-DEST h2://%s:%d - %s", host, port, exc)
+                        _mark_denied()
+                        await _send_client_error(stream_id, 403, str(exc), is_grpc=req.is_grpc)
+                        continue
+                    except Exception as exc:  # noqa: BLE001 — upstream dial failure maps to 502
+                        logger.warning(
+                            "Cannot open overflow HTTP/2 upstream %s:%d - %s", host, port, exc
+                        )
+                        _mark_denied()
+                        await _send_client_error(stream_id, 502, str(exc), is_grpc=req.is_grpc)
+                        continue
+                    if retry_conn is None:
+                        if retry_h1 is not None:
+                            retry_h1[1].close()
+                        _mark_denied()
+                        _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
+                        await flush_client()
+                        continue
+                    up_conn = retry_conn
+                    try:
+                        up_stream_id = up_conn.h2_conn.get_next_available_stream_id()
+                        up_conn.h2_conn.send_headers(
+                            up_stream_id,
+                            outbound_headers,
+                            end_stream=event.stream_ended is not None,
+                        )
+                    except h2.exceptions.H2Error:
+                        _mark_denied()
+                        _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
+                        await flush_client()
+                        continue
                 except h2.exceptions.H2Error as exc:
                     logger.warning(
                         "Upstream HTTP/2 stream start failed %s:%d - %s", host, port, exc

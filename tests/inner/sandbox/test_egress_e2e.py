@@ -1400,58 +1400,59 @@ def test_credential_proxy_mtls_sandboxed_shell_hides_keys_and_enforces_rules(
     secrets_dir = tmp_path / "host-secrets"
     secrets_dir.mkdir()
     server = _LocalMtlsHttpServer(secrets_dir)
-
-    spec = active_sandbox_spec_factory(
-        egress_rules=[f"GET localhost:{server.port}/allowed/**"],
-        egress_allow_private_destinations=True,
-        credential_proxy=CredentialProxySpec(
-            mtls=[
-                MtlsCredentialEntry(
-                    host="localhost",
-                    port=server.port,
-                    cert_file=str(server.client_cert),
-                    key_file=str(server.client_key),
-                    ca_file=str(server.ca_path),
-                )
-            ]
-        ),
-    )
-    os_env = create_os_environment(
-        OSEnvSpec(type="caller_process", cwd=str(workspace), sandbox=spec)
-    )
-    probe = "\n".join(
-        [
-            "import base64, http.client, os, socket, ssl",
-            "from urllib.parse import urlparse",
-            "p = urlparse(os.environ['HTTPS_PROXY'])",
-            "proxy_headers = {}",
-            "if p.username and p.password:",
-            "    tok = base64.b64encode(f'{p.username}:{p.password}'.encode()).decode()",
-            "    proxy_headers['Proxy-Authorization'] = 'Basic ' + tok",
-            "ctx = ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE'])",
-            "for path in ('/allowed/ok', '/denied/nope'):",
-            "    conn = http.client.HTTPSConnection(p.hostname, p.port, context=ctx, timeout=15)",
-            f"    conn.set_tunnel('localhost', {server.port}, headers=proxy_headers)",
-            "    conn.request('GET', path, headers={'Connection': 'close'})",
-            "    resp = conn.getresponse()",
-            "    body = resp.read().decode()",
-            "    print(path, resp.status, body.strip())",
-            "    conn.close()",
-            # Prove raw TCP to the mTLS upstream port bypassing the proxy is denied.
-            "try:",
-            f"    with socket.create_connection(('127.0.0.1', {server.port}), timeout=3):",
-            "        print('DIRECT_REACHED')",
-            "except OSError as exc:",
-            "    print('DIRECT_BLOCKED', type(exc).__name__)",
-            f"for secret_path in ({str(server.client_key)!r}, {str(server.client_cert)!r}):",
-            "    try:",
-            "        open(secret_path, 'rb').read()",
-            "        print('LEAKED', secret_path)",
-            "    except OSError as exc:",
-            "        print('PROTECTED', type(exc).__name__)",
-        ]
-    )
+    os_env = None
     try:
+        spec = active_sandbox_spec_factory(
+            egress_rules=[f"GET localhost:{server.port}/allowed/**"],
+            egress_allow_private_destinations=True,
+            credential_proxy=CredentialProxySpec(
+                mtls=[
+                    MtlsCredentialEntry(
+                        host="localhost",
+                        port=server.port,
+                        cert_file=str(server.client_cert),
+                        key_file=str(server.client_key),
+                        ca_file=str(server.ca_path),
+                    )
+                ]
+            ),
+        )
+        os_env = create_os_environment(
+            OSEnvSpec(type="caller_process", cwd=str(workspace), sandbox=spec)
+        )
+        probe = "\n".join(
+            [
+                "import base64, http.client, os, socket, ssl",
+                "from urllib.parse import urlparse",
+                "p = urlparse(os.environ['HTTPS_PROXY'])",
+                "proxy_headers = {}",
+                "if p.username and p.password:",
+                "    tok = base64.b64encode(f'{p.username}:{p.password}'.encode()).decode()",
+                "    proxy_headers['Proxy-Authorization'] = 'Basic ' + tok",
+                "ctx = ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE'])",
+                "for path in ('/allowed/ok', '/denied/nope'):",
+                "    conn = http.client.HTTPSConnection("
+                "p.hostname, p.port, context=ctx, timeout=15)",
+                f"    conn.set_tunnel('localhost', {server.port}, headers=proxy_headers)",
+                "    conn.request('GET', path, headers={'Connection': 'close'})",
+                "    resp = conn.getresponse()",
+                "    body = resp.read().decode()",
+                "    print(path, resp.status, body.strip())",
+                "    conn.close()",
+                # Prove raw TCP to the mTLS upstream port bypassing the proxy is denied.
+                "try:",
+                f"    with socket.create_connection(('127.0.0.1', {server.port}), timeout=3):",
+                "        print('DIRECT_REACHED')",
+                "except OSError as exc:",
+                "    print('DIRECT_BLOCKED', type(exc).__name__)",
+                f"for secret_path in ({str(server.client_key)!r}, {str(server.client_cert)!r}):",
+                "    try:",
+                "        open(secret_path, 'rb').read()",
+                "        print('LEAKED', secret_path)",
+                "    except OSError as exc:",
+                "        print('PROTECTED', type(exc).__name__)",
+            ]
+        )
         result = run_async(os_env.shell(_python_probe_argv(probe)))
         # Rotate the directory symlink while the SAME sandbox helper stays running,
         # then assert the proxy presents v2 AND the running sandbox cannot read v2's key.
@@ -1483,7 +1484,8 @@ def test_credential_proxy_mtls_sandboxed_shell_hides_keys_and_enforces_rules(
         )
         rotated_result = run_async(os_env.shell(_python_probe_argv(rotated_probe)))
     finally:
-        os_env.close()
+        if os_env is not None:
+            os_env.close()
         server.close()
 
     assert "error" not in result, result

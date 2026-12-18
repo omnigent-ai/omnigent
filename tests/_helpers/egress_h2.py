@@ -267,6 +267,7 @@ def h2_client_multi_stream_exchange(
     sequential: bool = False,
     initial_window_size: int | None = None,
     reopen_window_after_headers: bool = False,
+    wait_after_first_request: Callable[[], None] | None = None,
 ) -> list[tuple[dict[str, str], bytes, dict[str, str]]]:
     """Send multiple requests over one persistent HTTP/2 CONNECT MITM tunnel."""
     with _open_tls_connect_tunnel(
@@ -318,7 +319,13 @@ def h2_client_multi_stream_exchange(
             pending_out: dict[int, bytearray] = {}
             remaining: set[int] = set()
 
-            for req_headers, req_body in batch:
+            for idx, (req_headers, req_body) in enumerate(batch):
+                if idx == 1 and wait_after_first_request is not None:
+                    _pump_batch(pending_out, remaining)
+                    out = conn.data_to_send()
+                    if out:
+                        tls.sendall(out)
+                    wait_after_first_request()
                 sid = conn.get_next_available_stream_id()
                 stream_order.append(sid)
                 remaining.add(sid)

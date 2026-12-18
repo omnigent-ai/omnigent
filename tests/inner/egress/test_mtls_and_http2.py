@@ -181,6 +181,12 @@ def test_parser_mtls_allows_same_host_different_ports_and_rejects_duplicate() ->
             "cert_file": "/etc/client.crt",
             "source": {"env": "TOKEN"},
         },
+        {
+            "type": "mtls",
+            "target": "cache.internal.example.com:444",
+            "cert_file": "/etc/client.crt",
+            "allowed_cidrs": ["169.254.169.254/32"],
+        },
     ],
 )
 def test_parser_rejects_invalid_mtls_entries(bad_entry: dict[str, object]) -> None:
@@ -224,20 +230,6 @@ def test_nat64_addresses_are_blocked_and_not_public() -> None:
         addr = ipaddress.ip_address(addr_str)
         assert is_blocked_tcp_address(addr) is True
         assert is_public_tcp_address(addr) is False
-
-
-def test_parser_mtls_allowed_cidrs_wires_shared_validator() -> None:
-    with pytest.raises(OmnigentError, match="blocked or unrestricted"):
-        _parse_credential_proxy(
-            [
-                {
-                    "type": "mtls",
-                    "target": "cache.internal.example.com:444",
-                    "cert_file": "/etc/client.crt",
-                    "allowed_cidrs": ["169.254.169.254/32"],
-                }
-            ]
-        )
 
 
 def test_uploaded_bundle_rejects_literal_mtls_paths_and_resolves_host_identity(
@@ -2119,6 +2111,147 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         await proxy_credit.stop()
         credit_srv.close()
         await credit_srv.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_proxy_h2_overlapping_allowed_rpcs_respect_upstream_stream_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When an HTTP/2 upstream advertises MAX_CONCURRENT_STREAMS=1, overlapping allowed
+    RPCs on one downstream H2 connection spill onto a fresh upstream connection instead
+    of failing with 502.
+    """
+    import h2.settings
+
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
+    up_ca, up_ca_key, up_ca_path = generate_mtls_ca(tmp_path / "limit-ca", "limit-ca")
+    host = "limited.internal.example.com"
+    srv_cert, srv_key = issue_mtls_leaf(
+        tmp_path / "limit-ca",
+        up_ca,
+        up_ca_key,
+        common_name=host,
+        dns_names=(host,),
+        client_auth=False,
+    )
+
+    upstream_conns = 0
+    settings_acked = threading.Event()
+    rpc_b_arrived = asyncio.Event()
+
+    async def _max_one_stream_upstream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal upstream_conns
+        upstream_conns += 1
+        conn_id = upstream_conns
+        srv = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        srv.initiate_connection()
+        srv.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 1})
+        writer.write(srv.data_to_send())
+        await writer.drain()
+        held_sid: int | None = None
+        try:
+            while data := await reader.read(65536):
+                for ev in srv.receive_data(data):
+                    if isinstance(ev, h2.events.SettingsAcknowledged):
+                        settings_acked.set()
+                    elif isinstance(ev, h2.events.RequestReceived):
+                        path = dict(ev.headers)[":path"]
+                        if path == "/pkg.Svc/RpcA":
+                            held_sid = ev.stream_id
+                        elif path == "/pkg.Svc/RpcB":
+                            rpc_b_arrived.set()
+                            srv.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            srv.send_data(ev.stream_id, f"B:{conn_id}".encode(), end_stream=False)
+                            srv.send_headers(ev.stream_id, [("grpc-status", "0")], end_stream=True)
+                out = srv.data_to_send()
+                if out:
+                    writer.write(out)
+                    await writer.drain()
+                if held_sid is not None and settings_acked.is_set():
+                    # Hold RPC A open until RPC B is admitted on an overflow connection.
+                    await asyncio.wait_for(rpc_b_arrived.wait(), timeout=5)
+                    srv.send_headers(
+                        held_sid,
+                        [(":status", "200"), ("content-type", "application/grpc")],
+                        end_stream=False,
+                    )
+                    srv.send_data(held_sid, f"A:{conn_id}".encode(), end_stream=False)
+                    srv.send_headers(held_sid, [("grpc-status", "0")], end_stream=True)
+                    held_sid = None
+                    writer.write(srv.data_to_send())
+                    await writer.drain()
+        finally:
+            writer.close()
+
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    srv_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    srv_ctx.set_alpn_protocols(["h2"])
+    srv = await asyncio.start_server(_max_one_stream_upstream, "127.0.0.1", 0, ssl=srv_ctx)
+    srv_port = srv.sockets[0].getsockname()[1]
+
+    proxy = EgressProxy(
+        parse_rules([{"grpc": f"{host}:{srv_port}", "methods": ["pkg.Svc/*"]}]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        upstream_ca_bundle=up_ca_path,
+        block_private_destinations=False,
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+    try:
+        results = await asyncio.to_thread(
+            lambda: h2_client_multi_stream_exchange(
+                proxy_port,
+                f"{host}:{srv_port}",
+                host,
+                proxy_bundle,
+                [
+                    (
+                        [
+                            (":method", "POST"),
+                            (":scheme", "https"),
+                            (":authority", f"{host}:{srv_port}"),
+                            (":path", "/pkg.Svc/RpcA"),
+                            ("content-type", "application/grpc"),
+                        ],
+                        b"",
+                    ),
+                    (
+                        [
+                            (":method", "POST"),
+                            (":scheme", "https"),
+                            (":authority", f"{host}:{srv_port}"),
+                            (":path", "/pkg.Svc/RpcB"),
+                            ("content-type", "application/grpc"),
+                        ],
+                        b"",
+                    ),
+                ],
+                wait_after_first_request=lambda: _require_event(settings_acked),
+            )
+        )
+        (hdrs_a, body_a, tr_a), (hdrs_b, body_b, tr_b) = results
+        assert hdrs_a[":status"] == "200"
+        assert body_a == b"A:1"
+        assert tr_a["grpc-status"] == "0"
+        assert hdrs_b[":status"] == "200"
+        assert body_b == b"B:2"
+        assert tr_b["grpc-status"] == "0"
+        assert upstream_conns == 2
+    finally:
+        await proxy.stop()
+        srv.close()
+        await srv.wait_closed()
 
 
 @pytest.mark.asyncio
