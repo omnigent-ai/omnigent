@@ -11,7 +11,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -478,8 +478,6 @@ async def test_unavailable_digest_recipient_backs_off_until_original_expiry(
 def test_ticket_batch_turn_stays_within_batch_size_and_keeps_its_fence(count: int) -> None:
     """Long comments are trimmed to their line, and a digest too big for its batch shrinks
     the trim until it fits, without letting a delimiter run close the fence."""
-    from dataclasses import replace
-
     events = [
         replace(
             _card_event(number, EventActor(session_id=_CARD_SESSION)),
@@ -1250,16 +1248,23 @@ async def test_an_event_leaves_pending_once_and_a_retry_saves_the_same_turn(
     # A crash after the turn was saved, before the event moved, repeats the same turn.
     decoded = board.factory.tickets.notification_event(event)
     assert decoded is not None
-    assert await board.worker._event(project, decoded) == NOTIFICATION_QUEUED
+    result = await board.worker._event(project, decoded)
+    assert result is not None
+    claimed, state = result
+    assert claimed.notification_state == NOTIFICATION_ROUTER_PENDING
+    assert state == NOTIFICATION_QUEUED
+    # A stale settler cannot consume a different immediate state or send from it.
+    assert not await board.worker._settle_all([decoded], state)
+    assert await board.worker._event(project, decoded) is None
+    assert board.sent.to() == [lead]
+    assert board.states(project, ticket) == [NOTIFICATION_ROUTER_PENDING]
     await board.worker.run_pass()
     assert board.sent.to() == [lead, lead]
     assert len({turn.stable_id for turn in board.sent.turns}) == 1
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
     # Another server that read the same page can't move it again, and nothing repeats.
     tickets_store = board.factory.tickets
-    assert not tickets_store.set_notification_state(
-        event, NOTIFICATION_DIGEST, expected=NOTIFICATION_PENDING
-    )
+    assert not tickets_store.set_notification_state(claimed, NOTIFICATION_DIGEST)
     await board.worker.run_pass()
     assert len(board.sent.turns) == 2
 
@@ -2416,7 +2421,7 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
     worker._defer_batch(second_retry)
     backoff = worker._retry_at[retry]
     delivery = asyncio.create_task(asyncio.Event().wait())
-    worker._delivery_tasks[delivery] = first.id
+    worker._poll_delivery_tasks[delivery] = first.id
     try:
         with recorded_statements(board.db_uri, own_work_only=True) as statements:
             await worker.run_pass()
@@ -2428,19 +2433,19 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
         if mode == "split":
             assert fresh not in worker._relays
             assert retry not in worker._retry_at
-            assert delivery not in worker._delivery_tasks
+            assert delivery not in worker._poll_delivery_tasks
             assert delivery.cancelled()
         else:
             assert worker._relays[fresh] == deque([("recent", now)])
             assert worker._retry_at[retry] == backoff
-            assert worker._delivery_tasks[delivery] == first.id
+            assert worker._poll_delivery_tasks[delivery] == first.id
             assert not delivery.done()
         if mode == "timeout":
             now += notifications.RELAY_WINDOW_SECONDS
             await worker.run_pass()  # The previous lookup is still outstanding.
             assert fresh not in worker._relays
             assert worker._retry_at[retry] == backoff
-            assert worker._delivery_tasks[delivery] == first.id
+            assert worker._poll_delivery_tasks[delivery] == first.id
             assert not delivery.done()
     finally:
         release.set()
@@ -2458,6 +2463,60 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
     )
     await replica.run_pass()
     assert set(board.sent.to()) == {first_lead, away_lead}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", [True, False], ids=["owner-reread", "no-hook"])
+async def test_poll_skips_stale_candidates_and_retries_failed_reads(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, hook: bool
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    for text in ("Already delivered", "Claimed elsewhere"):
+        board.comment(project, ticket, text)
+    store = board.factory.tickets
+    page = store.pending_notifications([NOTIFICATION_PENDING]).items
+    first, claimed = page
+    board.comment(project, ticket, "Retry me")
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        owned_projects=AsyncMock(return_value={project.id}) if hook else None,
+        batch_writes_enabled=lambda: True,
+    )
+    read = store.notification_event
+
+    def race(event: TicketEvent) -> TicketEvent | None:
+        if event.id == first.id:
+            assert store.set_notification_state(event, NOTIFICATION_QUEUED)
+            return read(event)
+        if event.id == claimed.id:
+            current = read(event)
+            assert store.set_notification_state(event, NOTIFICATION_ROUTER_PENDING)
+            return current
+        raise SQLAlchemyError("refresh unavailable")
+
+    if hook:
+        with monkeypatch.context() as fault:
+            fault.setattr(store, "notification_event", race)
+            assert await worker.run_pass()
+    else:
+        # Both states change between the candidate scan and opening the page.
+        assert store.set_notification_state(first, NOTIFICATION_QUEUED)
+        assert store.set_notification_state(claimed, NOTIFICATION_ROUTER_PENDING)
+        assert not await worker._scoped_project_events(project, page)
+    assert board.sent.turns == []
+    assert board.states(project, ticket) == [
+        NOTIFICATION_QUEUED,
+        NOTIFICATION_ROUTER_PENDING,
+        NOTIFICATION_PENDING,
+    ]
+    await worker.run_pass()
+    assert board.sent.to() == [lead, lead]
+    assert "Claimed elsewhere" in board.sent.turns[0].text
+    assert "Retry me" in board.sent.turns[1].text
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 3
 
 
 @pytest.mark.asyncio
@@ -3119,7 +3178,7 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         if delivery_error is not None:
             raise delivery_error("private failure details")
         delivered.append(event.id)
-        return NOTIFICATION_QUEUED
+        return event, NOTIFICATION_QUEUED
 
     if delivery_error is not None:
         monkeypatch.setattr(board.worker, "_event", deliver)
@@ -3775,13 +3834,16 @@ async def test_an_expired_refused_digest_counts_once_its_receipt_outage_clears(
     board.factory.tickets.set_notification_state(
         source, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
     )
+    source = replace(source, notification_state=NOTIFICATION_DIGEST_PENDING)
     batch = board.factory.tickets.reserve_notification_batch(
         [source], session_id=lead, text=ticket_batch_turn([source])
     )
     assert batch is not None
     board.sent.refused.add(lead)
     worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
-    assert await worker._deliver_digest(project, batch, batch.input_id)
+    replica = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    for sender in (worker, replica):
+        assert await sender._deliver_digest(project, batch, batch.input_id)
     clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
 
     receipt = board.factory.notification_input_saved
@@ -3801,8 +3863,9 @@ async def test_an_expired_refused_digest_counts_once_its_receipt_outage_clears(
     assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 0
 
     storage_down[0] = False
-    worker._attempted_batches.clear()
-    assert not await worker._deliver_digest(project, batch, batch.input_id)
+    for sender in (worker, replica):
+        sender._attempted_batches.clear()
+        assert not await sender._deliver_digest(project, batch, batch.input_id)
     assert board.states(project, ticket["id"], "created") == [NOTIFICATION_SKIPPED]
     assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
 
@@ -3846,6 +3909,7 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
         board.factory.tickets.set_notification_state(
             source, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
         )
+        source = replace(source, notification_state=NOTIFICATION_DIGEST_PENDING)
         batch = board.factory.tickets.reserve_notification_batch(
             [source], session_id=lead, text=ticket_batch_turn([source])
         )
@@ -4697,6 +4761,8 @@ class _Unreachable(_Sessions):
     async def __call__(self, session: Any, text: str, **options: Any) -> bool | None:
         self.attempted.append(options["stable_id"])
         if len(self.attempted) == 1:
+            if self.mode == "cancelled":
+                await asyncio.Event().wait()
             if self.mode == "raises":
                 raise ConnectionError("session plane unreachable")
             return None
@@ -4704,18 +4770,16 @@ class _Unreachable(_Sessions):
 
 
 class _Rendezvous(_Sessions):
-    """Holds each turn until two have arrived, so a push and a pass deliver one event together."""
+    """Hold both deliveries while another claimant changes the event state."""
 
     def __init__(self) -> None:
         super().__init__()
         self.arrived = 0
-        self.both = asyncio.Event()
+        self.release = asyncio.Event()
 
     async def __call__(self, session: Any, text: str, **options: Any) -> bool:
         self.arrived += 1
-        if self.arrived == 2:
-            self.both.set()
-        await asyncio.wait_for(self.both.wait(), 5)
+        await self.release.wait()
         return await super().__call__(session, text, **options)
 
 
@@ -4807,7 +4871,7 @@ async def test_a_pushed_creation_and_first_comment_settle_as_the_outbox_does(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["unreachable", "raises"])
+@pytest.mark.parametrize("mode", ["unreachable", "raises", "cancelled"])
 async def test_a_failed_push_is_delivered_by_the_outbox_with_the_same_id(
     board: _Board, mode: str
 ) -> None:
@@ -4817,7 +4881,17 @@ async def test_a_failed_push_is_delivered_by_the_outbox_with_the_same_id(
     flaky = _Unreachable(mode)
     board.worker._deliver = flaky
     changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
-    await board.worker.after_write(changes)
+    if mode == "cancelled":
+        push = asyncio.create_task(board.worker.after_write(changes))
+        try:
+            await poll_until_async(lambda: bool(flaky.attempted), timeout_s=budget(3))
+            push.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await push
+        finally:
+            await asyncio.wait_for(board.worker.stop(), budget(3))
+    else:
+        await board.worker.after_write(changes)
     # The router claim may already be recorded; either unsettled state is the outbox's.
     [state] = board.states(project, ticket)
     assert state in (NOTIFICATION_PENDING, NOTIFICATION_ROUTER_PENDING)
@@ -4839,12 +4913,74 @@ async def test_a_push_racing_the_outbox_delivers_the_event_twice_under_one_id(
     rendezvous = _Rendezvous()
     board.worker._deliver = rendezvous
     changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
-    # Both paths reach delivery before either settles, so both must deliver.
-    await asyncio.gather(board.worker.after_write(changes), board.worker.run_pass())
+    # Poll after the push claims the router, while the same state is still retryable.
+    push = asyncio.create_task(board.worker.after_write(changes))
+    await poll_until_async(lambda: rendezvous.arrived == 1, timeout_s=budget(3))
+    poll = asyncio.create_task(board.worker.run_pass())
+    try:
+        await poll_until_async(lambda: rendezvous.arrived == 2, timeout_s=budget(3))
+        # Neither router delivery may settle a subsequent worker handoff.
+        assert board.factory.tickets.set_notification_state(
+            changes[0].events[0],
+            NOTIFICATION_HANDOFF_PENDING,
+            expected=NOTIFICATION_ROUTER_PENDING,
+            worker_session_ids=[board.session(project)],
+        )
+    finally:
+        rendezvous.release.set()
+        await asyncio.gather(push, poll)
     assert rendezvous.arrived == 2
     assert rendezvous.to() == [lead, lead]
     assert len({turn.stable_id for turn in rendezvous.turns}) == 1
-    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+
+
+@pytest.mark.asyncio
+async def test_losing_poll_ownership_preserves_push_and_owned_work(board: _Board) -> None:
+    lost, kept = board.project("1" * 32), board.project("2" * 32)
+    pushed_lead, owned_lead = board.lead(lost), board.lead(kept)
+    ticket, owned_ticket = board.ticket(lost), board.ticket(kept)
+    changes = _written(lambda: board.comment(lost, ticket, "Request push"))
+    owned = _written(lambda: board.comment(kept, owned_ticket, "Owned poll"))
+    attempts: list[asyncio.Future[None]] = []
+
+    async def deliver(session: Any, text: str, **options: Any) -> bool:
+        if session.id == pushed_lead:
+            attempt = asyncio.get_running_loop().create_future()
+            attempts.append(attempt)
+            await attempt
+        return await board.sent(session, text, **options)
+
+    worker = FactoryNotifications(
+        board.factory, deliver, owned_projects=AsyncMock(return_value={lost.id, kept.id})
+    )
+    for change in [*changes, *owned]:
+        worker._record_relay(change.events[0])
+    poll = asyncio.create_task(worker.run_pass())
+    try:
+        await poll_until_async(lambda: len(attempts) == 1, timeout_s=budget(10))
+        push = asyncio.create_task(worker.after_write(changes))
+        try:
+            await poll_until_async(lambda: len(attempts) == 2, timeout_s=budget(3))
+            resolve = board.factory.project_ownership.for_tick(AsyncMock(return_value={kept.id}))
+            await worker._drop_lost_projects(resolve)
+            poll_attempt, push_attempt = attempts
+            assert poll_attempt.cancelled()
+            assert not push_attempt.cancelled()
+            await asyncio.wait_for(poll, budget(3))
+            assert board.sent.to() == [owned_lead]
+            assert list(worker._relays) == [(0, kept.id, owned_ticket)]
+            assert not push.done()
+            push_attempt.set_result(None)
+            await push
+        finally:
+            push.cancel()
+            await asyncio.gather(push, return_exceptions=True)
+    finally:
+        poll.cancel()
+        await asyncio.gather(poll, return_exceptions=True)
+    assert board.sent.to() == [owned_lead, pushed_lead]
+    assert board.states(lost, ticket) == [NOTIFICATION_QUEUED]
 
 
 @pytest.mark.asyncio
