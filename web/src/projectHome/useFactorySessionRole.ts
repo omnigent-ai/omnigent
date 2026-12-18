@@ -291,12 +291,14 @@ export function useFactorySessionTeam({
   );
   const settings = useQuery({
     ...roleSettings(projectId ?? ""),
+    ...(sidebar ? sidebarObserver : {}),
     enabled: enabled && !cacheOnly && !(sidebar && settingsRefused),
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });
   const projectEnabled = enabled && !settingsRefused && settings.data?.enabled === true;
   const identities = useQuery({
     ...roleIdentities(projectId ?? "", sidebar),
+    ...(sidebar ? sidebarObserver : {}),
     enabled: projectEnabled && !cacheOnly && !(sidebar && identitiesRefused),
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });

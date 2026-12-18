@@ -6,11 +6,12 @@ import type { Conversation } from "@/hooks/useConversations";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
-import { useSidebarTeamSessions } from "./useFactorySessionRole";
+import { useFactorySessionTeam, useSidebarTeamSessions } from "./useFactorySessionRole";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 it.each([true, false])(
@@ -74,6 +75,8 @@ it.each([true, false])(
       requests.push(url.pathname + url.search);
       if (url.pathname === `/v1/projects/${projectId}/identities`)
         return Promise.resolve(Response.json({ data: roster, next_cursor: null }));
+      if (url.pathname === `/v1/projects/${projectId}/factory`)
+        return Promise.resolve(Response.json({ enabled: true }));
       throw new Error(`Unexpected request: ${url.pathname}`);
     });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -101,6 +104,28 @@ it.each([true, false])(
     expect(requests).toEqual([
       `/v1/projects/${projectId}/identities?limit=100&include_sessions=true`,
     ]);
+    const mountAwaitingRow = (session: Conversation) =>
+      renderHook(
+        () =>
+          useFactorySessionTeam({
+            sessionId: session.id,
+            projectId,
+            labels: session.labels,
+            sidebar: true,
+          }),
+        { wrapper },
+      );
+    const questionRow = mountAwaitingRow(rows[1]);
+    await act(async () => {});
+    expect(questionRow.result.current?.role.id).toBe("question");
+    expect(requests).toHaveLength(1);
+    // An awaiting row can also appear after the shared cache becomes stale.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 31_000);
+    const approvalRow = mountAwaitingRow(rows[2]);
+    await act(async () => {});
+    expect(approvalRow.result.current?.role.id).toBe("approval");
+    expect(requests).toHaveLength(1);
     rerender({ sessions: rows.filter((row) => row.id !== "lead" && row.id !== "question") });
     expect(ids().sort()).toEqual(
       (includeSessions
@@ -108,6 +133,19 @@ it.each([true, false])(
         : ["approval", "ordinary"]
       ).sort(),
     );
+    if (includeSessions) {
+      act(() => {
+        client.setQueryData(factoryKeys.identities(projectId), {
+          data: roster.map(({ active_session: _summary, ...identity }) => identity),
+        });
+      });
+      await waitFor(() => expect(ids()).toEqual(["approval", "ordinary"]));
+      rerender({ sessions: rows });
+      expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
+      act(() => {
+        client.setQueryData(factoryKeys.identities(projectId), { data: roster });
+      });
+    }
     rerender({
       sessions: rows
         .filter((row) => row.id !== "lead" && row.id !== "question")
@@ -123,6 +161,8 @@ it.each([true, false])(
     await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(projectId) }));
     await waitFor(() => expect(result.current).toHaveLength(rows.length));
     unmount();
+    questionRow.unmount();
+    approvalRow.unmount();
     client.clear();
   },
 );
