@@ -401,11 +401,20 @@ function OwnerSettings({
     ({ value }) => permission?.available_permission_modes?.includes(value) ?? true,
   );
   const mode = typeof overrides.permission_mode === "string" ? overrides.permission_mode : "";
-  const needsExplicitMode = harness === "cursor-native" || harness === "devin-native";
+  const projectMode = projectConfig?.permission_mode;
+  const inherited = modes.find((option) => option.value === projectMode);
+  const needsExplicitMode =
+    !projectMode && (harness === "cursor-native" || harness === "devin-native");
   const displayedMode = harness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
   const modeOptions = needsExplicitMode
     ? modes
-    : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
+    : [
+        {
+          value: INHERIT,
+          label: inherited ? `Project default · ${inherited.label}` : "Project / agent default",
+        },
+        ...modes,
+      ];
   const unsupportedMode =
     Boolean(displayedMode) &&
     (permission?.available_permission_modes !== undefined
@@ -446,7 +455,8 @@ function OwnerSettings({
     const comparableMode =
       nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
     if (!offered.some((option) => option.value === comparableMode)) {
-      const needsMode = nextHarness === "cursor-native" || nextHarness === "devin-native";
+      const needsMode =
+        !projectMode && (nextHarness === "cursor-native" || nextHarness === "devin-native");
       changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
     }
     onChange(changed);

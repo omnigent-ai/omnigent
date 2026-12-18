@@ -840,9 +840,7 @@ async def _start_identity_session(
                 f"Choose an agent for the {identity.name}",
                 code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
             )
-        return _RoleSettings(
-            IdentityStart(start.identity_id, fields, start.active_session_id), agent, claim
-        )
+        return _RoleSettings(replace(start, fields=fields), agent, claim)
 
     def resolve_settings() -> _RoleSettings | None:
         existing = (
@@ -981,6 +979,9 @@ async def _start_identity_session(
             user_id=caller.principal_id,
             title=identity.name,
             fields=fields,
+            # Only "default" can be an explicit mode on one harness and a fallback on another.
+            inherits_project_mode=validated.start.inherits_project_mode
+            and fields.get("permission_mode") == "default",
             identity_source=caller.source_session_id,
             stopped_session_id=expected
             if fields.get("host_type") == "managed"

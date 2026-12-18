@@ -1114,6 +1114,23 @@ describe("a role's session settings", () => {
     ]);
   });
 
+  it("inherits Plan when switching to Cursor instead of saving an explicit mode", async () => {
+    const recorded = serve({
+      owned: true,
+      projectConfig: { agent_id: "ag_claude", permission_mode: "plan" },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    await pickOption(dialog, "Agent", "Cursor");
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
+      "Project default · Plan",
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({ agent_id: "ag_cursor" });
+  });
+
   it.each([
     ["Cursor", "ag_cursor", "ask"],
     ["Devin", "ag_devin", "accept-edits"],

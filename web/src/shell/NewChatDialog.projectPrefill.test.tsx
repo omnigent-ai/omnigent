@@ -48,7 +48,11 @@ import type { Host } from "@/hooks/useHosts";
 import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import * as projectsApi from "@/lib/projectsApi";
 import type { ProjectConfig } from "@/lib/projectsApi";
+import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
+
+vi.mock("@/projectHome/FactoryOptInField", () => ({ FactoryOptInField: () => null }));
 import {
   clearProjectLaunchDefaults,
   writeProjectLaunchDefaults,
@@ -199,7 +203,10 @@ function setRepoIsGit(): void {
   });
 }
 
-function renderLanding(onClose?: () => void): {
+function renderLanding(
+  onClose?: () => void,
+  factory = false,
+): {
   rerender: (ui: ReactNode) => void;
   unmount: () => void;
 } {
@@ -217,7 +224,7 @@ function renderLanding(onClose?: () => void): {
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
-    features: { harness_install: false },
+    features: { harness_install: false, factory },
     harness_install_enabled: false,
     installable_harnesses: [],
     dictation_available: false,
@@ -1499,6 +1506,70 @@ describe("NewChatLandingScreen project prefill", () => {
         ),
       );
       expect((await submitAndReadBody()).agent_id).toBe(sentAgentId);
+    },
+  );
+
+  it.each(["permission mode", "base branch"])(
+    "keeps the last agent, host and folder after changing only the Factory project's %s",
+    async (field) => {
+      setClaudeAndCodexAgents();
+      vi.mocked(useHosts).mockReturnValue({
+        data: [host(), host({ host_id: "host_2", name: "Desktop" })],
+      } as ReturnType<typeof useHosts>);
+      const config = {
+        factory: { enabled: true },
+        agent_id: CODEX_AGENT_ID,
+        permission_mode: "read-only",
+        host_id: "host_1",
+        workspace: REPO,
+        use_worktree: true,
+        base_branch: "main",
+      };
+      setProjectConfig(config);
+      const recent = { agentId: CLAUDE_AGENT_ID, hostId: "host_2", workspace: "/work/other" };
+      writeProjectLaunchDefaults("proj_alpha", recent, config);
+      const update = vi
+        .spyOn(projectsApi, "updateProjectConfig")
+        .mockImplementation(async (id, savedConfig) => ({
+          id,
+          name: "Alpha",
+          config: savedConfig,
+        }));
+      const { rerender, unmount } = renderLanding(undefined, true);
+      const close = vi.fn();
+      rerender(
+        <ProjectSettingsDialog
+          open
+          projectId="proj_alpha"
+          projectName="Alpha"
+          onOpenChange={close}
+        />,
+      );
+      if (field === "permission mode") {
+        const mode = await screen.findByTestId("project-settings-permission-mode");
+        fireEvent.pointerDown(mode, { button: 0, pointerType: "mouse" });
+        fireEvent.click(await screen.findByRole("option", { name: "Accept edits" }));
+      } else {
+        fireEvent.change(await screen.findByTestId("project-settings-base-branch"), {
+          target: { value: "develop" },
+        });
+      }
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() => expect(close).toHaveBeenCalledWith(false));
+      const saved = update.mock.calls[0][1];
+      update.mockRestore();
+      expect(saved.agent_id).toBe(recent.agentId);
+      expect(saved.base_branch).toBe(field === "base branch" ? "develop" : "main");
+      expect(saved.permission_mode).toBe(field === "permission mode" ? "acceptEdits" : "read-only");
+      unmount();
+      resetLandingDraft();
+      setProjectConfig(saved);
+      renderLanding(undefined, true);
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-workspace-chip")).toHaveTextContent("other"),
+      );
+      await waitForClaudeAgent();
+      expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAccessibleName(/Desktop/);
     },
   );
 

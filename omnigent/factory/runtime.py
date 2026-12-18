@@ -247,6 +247,7 @@ class IdentityStart:
     identity_id: str
     fields: dict[str, Any]
     active_session_id: str | None
+    inherits_project_mode: bool = False
 
 
 @dataclass(frozen=True)
@@ -1533,7 +1534,13 @@ class FactoryRuntime:
                 fields["agent_id"] = agent.id
             elif isinstance(project_agent := project.config.get("agent_id"), str):
                 agent = find_agent(self, project_agent)
-        return IdentityStart(identity.id, fields, identity.active_session_id), agent
+        return IdentityStart(
+            identity.id,
+            fields,
+            identity.active_session_id,
+            inherits_project_mode=fields.get("permission_mode") is not None
+            and "permission_mode" not in identity.session_overrides,
+        ), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
         """Whether *user_id* may get access through others' projects. Runs no query."""

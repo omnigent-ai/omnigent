@@ -2,6 +2,7 @@
 // composer prefills (host, workspace, agent, worktree and base branch, and a model
 // and effort for native harnesses), shown with the project's last start applied.
 
+import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -21,6 +22,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
@@ -39,7 +41,8 @@ import {
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
-import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
+import { factoryKeys } from "@/lib/factoryApi";
+import { isNativeCodingAgent, nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import {
   clearProjectLaunchDefaults,
@@ -114,6 +117,7 @@ export function ProjectSettingsDialog({
         : null,
     [open, projectId, stored],
   );
+  const queryClient = useQueryClient();
   const updateConfig = useUpdateProjectConfig();
   const hosts = useHosts();
   // Pin the stored default agent into discovery so an already-configured
@@ -145,6 +149,7 @@ export function ProjectSettingsDialog({
   // alongside the worktree default, but kept independent so it survives toggling.
   const [baseBranch, setBaseBranch] = useState("");
   const [agentId, setAgentId] = useState<string | null>(null);
+  const [permissionMode, setPermissionMode] = useState(NONE);
   // Default model for new sessions, only meaningful when the default agent is
   // a native harness with a model choice; NONE stores no default (unset key).
   const [model, setModel] = useState<string>(NONE);
@@ -220,6 +225,7 @@ export function ProjectSettingsDialog({
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
     setBaseBranch(c.base_branch ?? "");
     setAgentId(c.agent_id ?? null);
+    setPermissionMode(c.permission_mode ?? NONE);
     setModel(c.model ?? NONE);
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
@@ -234,6 +240,7 @@ export function ProjectSettingsDialog({
     if (
       !open ||
       placementChanged ||
+      modeEdited ||
       useWorktree !== (seeded.use_worktree ?? readAlwaysUseWorktree()) ||
       baseBranch !== (seeded.base_branch ?? "") ||
       agentId !== (seeded.agent_id ?? null) ||
@@ -304,6 +311,11 @@ export function ProjectSettingsDialog({
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
 
+    if (modeEdited) {
+      if (permissionMode === NONE) delete config.permission_mode;
+      else config.permission_mode = permissionMode;
+    }
+
     const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
     const workspaceChangedHosts =
       factoryEnabled &&
@@ -323,7 +335,9 @@ export function ProjectSettingsDialog({
     updateConfig.mutate(
       { id: projectId, name: projectName, config },
       {
-        onSuccess: () => {
+        onSuccess: (project) => {
+          if (modeEdited)
+            void queryClient.invalidateQueries({ queryKey: factoryKeys.identities(project.id) });
           // The saved settings replace the last start, even when they match the
           // settings it was recorded against.
           if (projectId !== null) clearProjectLaunchDefaults(projectId);
@@ -357,6 +371,14 @@ export function ProjectSettingsDialog({
   const harnessEntries = useMemo(() => agentList.filter(isNativeCodingAgent), [agentList]);
   const agentEntries = useMemo(() => agentList.filter((a) => !isNativeCodingAgent(a)), [agentList]);
   const selectedAgent = agentList.find((a) => a.id === agentId) ?? null;
+  const defaultHarness =
+    stored?.harness || nativeCodingAgentForAvailableAgent(selectedAgent)?.harness;
+  const permissionModes = factoryEnabled ? identityPermissionModes(defaultHarness) : [];
+  // A last-start agent can make the saved mode unavailable without editing it.
+  const modeUnavailable =
+    permissionMode !== NONE && !permissionModes.some(({ value }) => value === permissionMode);
+  const savedMode = stored?.permission_mode ?? NONE;
+  const modeEdited = factoryEnabled && permissionMode !== savedMode;
   const agentLabel = selectedAgent ? selectedAgent.display_name : "No default";
   // Like the composer, fall back to the stored agent when the last start's agent
   // no longer exists, while the field still holds it.
@@ -605,6 +627,11 @@ export function ProjectSettingsDialog({
                   if (a.id !== agentId) {
                     setModel(NONE);
                     setEffort(NONE);
+                    if (
+                      !stored?.harness &&
+                      nativeCodingAgentForAvailableAgent(a)?.harness !== defaultHarness
+                    )
+                      setPermissionMode(savedMode);
                   }
                   setAgentId(a.id);
                 }}
@@ -651,6 +678,7 @@ export function ProjectSettingsDialog({
                   className="h-auto p-0 text-muted-foreground text-sm hover:bg-transparent"
                   onClick={() => {
                     setAgentId(null);
+                    if (!stored?.harness) setPermissionMode(savedMode);
                     setModel(NONE);
                     setEffort(NONE);
                   }}
@@ -660,6 +688,37 @@ export function ProjectSettingsDialog({
               )}
             </div>
           </Field>
+
+          {permissionModes.length > 0 && (
+            <Field
+              label="Default permission mode"
+              htmlFor="project-settings-permission-mode"
+              hint="New role sessions inherit this unless the role sets its own mode."
+            >
+              <Select
+                value={modeUnavailable ? "" : permissionMode}
+                onValueChange={setPermissionMode}
+                onOpenChange={onDropdownOpenChange}
+                disabled={isLoading || agentsArePlaceholder}
+              >
+                <SelectTrigger
+                  className="w-full"
+                  id="project-settings-permission-mode"
+                  data-testid="project-settings-permission-mode"
+                >
+                  <SelectValue placeholder="Unavailable" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE}>Agent / harness default</SelectItem>
+                  {permissionModes.map(({ value, label }) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          )}
 
           {supportsModelDefault && (
             <Field

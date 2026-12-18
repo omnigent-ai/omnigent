@@ -415,7 +415,7 @@ class _RoleAgents:
                 if not isinstance(mode, str):
                     return view
                 try:
-                    args = role_create_permission_args(harness, mode)
+                    args = role_create_permission_args(harness, mode, inherited=saved is None)
                 except OmnigentError:
                     # Keep the resolved choices so the owner can replace a stale mode.
                     return view

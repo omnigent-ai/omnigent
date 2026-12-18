@@ -14637,6 +14637,7 @@ async def _create_session_from_existing_agent(
             # identity_session_settings checked project_active for this start.
             factory_active=True,
             project=getattr(request.state, "role_project", None),
+            inherits_project_mode=role_session.inherits_project_mode,
         )
     body = project_resolution.body
     launch_project = project_resolution.project
@@ -15208,7 +15209,9 @@ async def _create_session_from_existing_agent(
             from omnigent.factory.role_launch import role_create_permission_args
 
             permission_launch_args = role_create_permission_args(
-                selected_harness, body.permission_mode
+                selected_harness,
+                body.permission_mode,
+                inherited=project_resolution.inherits_project_mode,
             )
         else:
             try:

@@ -16,8 +16,7 @@ import { apiErrorFromResponse } from "./sessionsApi";
 /**
  * Default session settings a project stores, pre-filled into the new-chat
  * composer. All fields optional — an unset key means "no default for this
- * slot". The vocabulary is client-owned; the server persists the object whole
- * and never acts on it, so adding a key here needs no backend change.
+ * slot". Role sessions inherit the project's launch settings field by field.
  */
 export interface ProjectConfig {
   /** Default host id, or the sandbox sentinel. */
@@ -37,6 +36,8 @@ export interface ProjectConfig {
   agent_id?: string;
   /** Harness inherited by Factory role sessions unless the role overrides it. */
   harness?: string;
+  /** Approval-preserving default for new role sessions. */
+  permission_mode?: string;
   /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
   icon?: string;
   /**

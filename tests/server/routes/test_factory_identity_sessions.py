@@ -4283,6 +4283,94 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
 
 
+async def test_invalid_project_harness_refuses_lead_start(client_for: Any, db_uri: str) -> None:
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id, user_id=ALICE, config={"agent_id": NATIVE_AGENT_ID, "harness": 123}
+    )
+    refused = await _start(client, project_id, LEAD_IDENTITY_UUID)
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["code"] == "invalid_input"
+    assert "Invalid role session settings" in refused.text
+
+
+@pytest.mark.parametrize(
+    ("project_mode", "overrides", "harness", "expected"),
+    [
+        ("plan", {}, "claude-native", "plan"),
+        ("plan", {"harness": "cursor-native"}, "cursor-native", "plan"),
+        ("plan", {"permission_mode": "acceptEdits"}, "claude-native", "acceptEdits"),
+        (
+            "plan",
+            {"harness": "codex-native", "permission_mode": "read-only"},
+            "codex-native",
+            "read-only",
+        ),
+        (None, {}, "claude-native", "auto"),
+        ("plan", {"harness": "codex-native"}, "codex-native", None),
+        ("default", {}, "claude-native", "default"),
+        ("default", {"harness": "codex-native"}, "codex-native", None),
+        (
+            "default",
+            {"harness": "codex-native", "permission_mode": "default"},
+            "codex-native",
+            "approve-for-me",
+        ),
+    ],
+)
+async def test_role_launch_matches_displayed_permission_mode(
+    client_for: Any,
+    db_uri: str,
+    project_mode: str | None,
+    overrides: dict[str, str],
+    harness: str,
+    expected: str | None,
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    config = {"harness": "claude-native"}
+    if project_mode is not None:
+        config["permission_mode"] = project_mode
+    SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=config)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=NATIVE_AGENT_ID,
+        session_overrides=overrides,
+    )
+    client._transport.app.state.factory.agent_cache.load_spec(
+        NATIVE_AGENT_ID, f"{NATIVE_AGENT_ID}/bundle"
+    )
+    role = f"/v1/projects/{project_id}/identities/{identity_id}"
+    view = (await client.get(role, headers=HEADERS)).json()
+    assert view["saved_permission_mode"] == overrides.get("permission_mode")
+    assert view["effective_harness"] == harness
+    assert view["effective_permission_mode"] == expected
+    if expected is None:
+        # A request may also change the harness after resolving the role's settings.
+        refused = await client.post(
+            "/v1/sessions",
+            json={
+                "project_id": project_id,
+                "project_identity_id": identity_id,
+                "harness_override": harness,
+            },
+            headers=HEADERS,
+        )
+        assert refused.status_code == 400 and "permission_mode" in refused.text
+    _use_role_form(client, "http")
+    started = await _start(client, project_id, identity_id)
+    if expected is None:
+        assert started.status_code == 400, started.text
+        assert started.json()["error"]["code"] == "invalid_input"
+        return
+    assert started.status_code == 200, started.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["session_id"])
+    assert session and session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][expected]
+
+
 async def _project_without_agents(
     client: Any, db_uri: str, *, owner: str | None = ALICE
 ) -> tuple[str, str]:
