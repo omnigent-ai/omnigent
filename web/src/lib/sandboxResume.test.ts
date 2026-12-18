@@ -146,13 +146,20 @@ describe("reduceSandboxResume", () => {
     ).toMatchObject({ phase: "failed" });
   });
 
-  it("gives up at the total limit even while stages keep changing, answered or not", () => {
-    for (const events of [[start()], [start(), answered()]]) {
-      const state = run([
-        ...events,
-        { type: "launch", launch: { stage: "provisioning" }, now: 1 },
-        { type: "launch", launch: { stage: "connecting" }, now: SANDBOX_RESUME_TOTAL_LIMIT_MS - 1 },
-      ]);
+  it("gives up at the total limit even while stages keep changing, however late the answer", () => {
+    const provisioning = { type: "launch", launch: { stage: "provisioning" }, now: 1 } as const;
+    const connecting = {
+      type: "launch",
+      launch: { stage: "connecting" },
+      now: SANDBOX_RESUME_TOTAL_LIMIT_MS - 1,
+    } as const;
+    for (const events of [
+      [start(), provisioning, connecting],
+      [start(), answered(), provisioning, connecting],
+      // An answer just before the limit doesn't restart it.
+      [start(), provisioning, connecting, answered(SANDBOX_RESUME_TOTAL_LIMIT_MS - 1)],
+    ]) {
+      const state = run(events);
       expect(
         run([{ type: "tick", now: SANDBOX_RESUME_TOTAL_LIMIT_MS - 1, watched: true }], state),
       ).toBe(state);

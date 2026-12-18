@@ -23,7 +23,6 @@ import { conversationRegistry } from "@/store/conversationRegistry";
 import { resetSandboxResumes, resumeSandbox, useSandboxResumeStore } from "@/store/sandboxResume";
 import { useSandboxStarting, useSessionReconnect } from "./useSessionReconnect";
 
-// The session's host liveness, as the health poll reports it.
 const hostHealth = vi.hoisted(() => ({ online: false as boolean | null | undefined }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionHostOnline: () => hostHealth.online,
@@ -563,7 +562,7 @@ describe("useSessionReconnect", () => {
     );
   });
 
-  it("keeps a wake running when the user opens another session, and shows it on return", async () => {
+  it("keeps a wake running when the user opens another session, and ends it there on return", async () => {
     const pending = deferred<PostEventResponse>();
     vi.mocked(retrySession).mockReturnValue(pending.promise);
     const { result, rerender } = renderHook(useSessionReconnect, { initialProps: asleepSandbox });
@@ -583,6 +582,11 @@ describe("useSessionReconnect", () => {
       await result.current.reconnect();
     });
     expect(retrySession).toHaveBeenCalledOnce();
+    // Back on the session, its reading of the host online ends the resume.
+    hostHealth.online = true;
+    rerender(asleepSandbox);
+    expect(result.current.sandboxStarting).toBe(false);
+    expect(useSandboxResumeStore.getState().resumedAt.session).toBeTypeOf("number");
   });
 
   it("counts a launch the server reports in progress as starting", () => {
@@ -603,7 +607,7 @@ describe("useSessionReconnect", () => {
       other: useSandboxStarting("other-session"),
     }));
     expect(result.current.starting).toBe(false);
-    // A file link, the Files tab or ⌘K.
+    // Another surface starts the resume; Reconnect host and the host dot both show it.
     await act(async () => {
       void resumeSandbox("session");
     });

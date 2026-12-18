@@ -190,7 +190,7 @@ export function reduceSandboxResume(
       };
     }
     case "offline_poll": {
-      // Only after the answer, and while no launch reports progress.
+      // Polls before the answer may still describe the stopped sandbox; launch progress pauses them.
       if (state?.phase !== "awaiting_online" || state.launchInProgress) return state;
       const offlinePolls = state.offlinePolls + 1;
       if (offlinePolls < SANDBOX_RESUME_OFFLINE_POLLS) return { ...state, offlinePolls };

@@ -54,7 +54,7 @@ export function useSessionReconnect({
   const [canReconnectThisMachine, setCanReconnectThisMachine] = useState(false);
   const [canReconnectArca, setCanReconnectArca] = useState(false);
   const inFlight = useRef<{ progressToast?: string | number } | null>(null);
-  // The shared resume ends on this session's host coming online or its launch stopping.
+  // Watches this session, so its resume can end on its liveness and report a timeout.
   useSandboxResumeObserver(sessionId);
   const sandboxStarting = isSandboxResumeActive(useSandboxResumeState(sessionId));
   const isSessionArcaHost = useCallback(
