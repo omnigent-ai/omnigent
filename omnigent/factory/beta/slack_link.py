@@ -41,6 +41,7 @@ from omnigent.factory.beta.store import (
     DAY_RANGE_MAX,
     PAGE_MAX,
     WORKSPACE_SCOPE,
+    BetaCapError,
     BetaClaimTakenError,
     BetaStoreError,
     Event,
@@ -192,14 +193,25 @@ def list_links(
 def _link_for(
     store: SqlAlchemyBetaFactoryStore, project_id: str, channel_id: str
 ) -> dict[str, Any] | None:
-    """Find the project's link to *channel_id* within one fixed-size page."""
+    """Return a matching link or refuse a different channel before setup."""
     page = list_links(store, project_id, limit=LINK_LOOKUP_LIMIT)
     if page.next_cursor is not None:
         raise OmnigentError(
             "This project has more Slack links than a channel lookup can read",
             code=ErrorCode.CONFLICT,
         )
-    return next((found for found in page.items if found["channel_id"] == channel_id), None)
+    for link in page.items:
+        if link["channel_id"] == channel_id:
+            return link
+    if page.items:
+        linked = page.items[0]
+        name = linked["channel_name"]
+        channel = f"#{name} ({linked['channel_id']})" if name else linked["channel_id"]
+        raise OmnigentError(
+            f"This project is already linked to Slack channel {channel}. Unlink it first.",
+            code=ErrorCode.CONFLICT,
+        )
+    return None
 
 
 def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **detail: Any) -> None:
@@ -291,11 +303,16 @@ def _claim_link(
         claimed = store.put_with_claim(
             project_id, BINDING_KIND, binding_id, payload, claim_kind=CLAIM_KIND
         )
-    except BetaClaimTakenError as error:
-        # The holder may be a link to the same channel that this project made just now.
+    except (BetaClaimTakenError, BetaCapError) as error:
+        if isinstance(error, BetaCapError) and error.limit != BINDING_KIND:
+            raise
+        # A concurrent Link can win either the channel claim or the project binding cap.
         existing = _link_for(store, project_id, channel_id)
         if existing is not None:
             return existing
+        if isinstance(error, BetaCapError):
+            # The winning link was removed before we could read it.
+            raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT) from None
         message, details = _claim_conflict_message(factory, error.holder_project_id, actor)
         raise OmnigentError(message, code=ErrorCode.CONFLICT, details=details) from None
     if claimed is None:
@@ -686,9 +703,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def link_slack_channel(
         request: Request, body: SlackLinkBody, caller: BetaCaller = owner
     ) -> dict[str, Any]:
-        """Link the project to a Slack channel. A channel another project holds is refused
-        with 409, unless that project is gone. A client that resends routing refusals gets
-        400 ``wrong_replica`` while the Lead's host is connected to another replica."""
+        """Link the project to one Slack channel. A different link on the project or a
+        channel held by another live project returns 409. Clients that resend routing
+        refusals get 400 ``wrong_replica`` when the Lead's host is on another replica."""
         channel_id, team_id, channel_name = _cleaned(body)
         default_name = request.app.state.picker_curation.default_agent_name
         if (
