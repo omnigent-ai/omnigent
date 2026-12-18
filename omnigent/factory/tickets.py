@@ -48,6 +48,7 @@ from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
     ASK_MEMBERS_MAX,
+    QUESTION,
     Ask,
     answers,
     needs_human,
@@ -821,6 +822,15 @@ def _settle(
         )
         stored_question = comment if comment is not None else needs_human(after)
         ask = replace(ask, question=normalize_question(stored_question))
+        if (
+            caller.source_session_id is not None
+            and ask.reason == QUESTION
+            and ask.question is None
+        ):
+            raise _invalid(
+                "A needs-human ask needs the exact question: put it in `comment`, "
+                "with an @mention of the person who decides."
+            )
         return _Settled(after, raised=ask, previous=current)
     acted = current is not None and answers(caller, current)
     if explicit or not acted:

@@ -138,10 +138,20 @@ class TicketEdit(BaseModel):
         default_factory=list,
         max_length=tickets.LABELS_MAX,
         description="Labels to add, replacing same-key ones, applied to the labels as they are.",
+        examples=[[{"key": "needs-human", "value": "Choose the wording"}]],
     )
     remove_labels: list[Key] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] | None = Field(default=None, max_length=RELATED_IDS_MAX)
-    comment: str | None = Field(default=None, min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
+    comment: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=tickets.COMMENT_MAX_CHARS,
+        description="For a needs-human ask, the exact question with an @mention of who decides.",
+        examples=[
+            "@owner@example.com Which wording should we use? Waiting: release notes. "
+            "Meanwhile: review the tests."
+        ],
+    )
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
     outputs: list[Output] = Field(

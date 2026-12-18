@@ -360,11 +360,18 @@ def _write_receipt(result: Any) -> Any:
     return {key: result[key] for key in _RECEIPT_TICKET_KEYS}
 
 
-def _receipted(action: Callable[..., Any], *names: str) -> _Run:
+def _receipted(action: Callable[..., Any], *names: str, include_ask: bool = False) -> _Run:
     run = _in_thread(action, *names)
 
     async def receipt(call: _Call, arguments: BaseModel) -> Any:
-        return _write_receipt(await run(call, arguments))
+        result = await run(call, arguments)
+        written = _write_receipt(result)
+        if include_ask:
+            ask = result["ask"]
+            written["ask"] = (
+                {key: ask[key] for key in ("reason", "responders")} if ask is not None else None
+            )
+        return written
 
     return receipt
 
@@ -727,14 +734,18 @@ TOOLS: tuple[_Tool, ...] = (
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
         "owner or a current project Reviewer using its own uncapped Manager authority. "
+        "To ask a person, add needs-human with the exact question in comment and an "
+        "@mention of who decides; a plain comment raises no ask. "
         "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
-        "title, stage_id, labels and last_position. ticket_get reads the whole ticket." + _SCOPE,
+        "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
+        "ticket_get reads the whole ticket." + _SCOPE,
         _TicketUpdate,
-        _receipted(tickets.update_ticket, "ticket_id"),
+        _receipted(tickets.update_ticket, "ticket_id", include_ask=True),
     ),
     _Tool(
         "ticket_comment",
-        "Comment on a ticket, listing any pull requests it reports as outputs. A final "
+        "Comment on a ticket, listing any pull requests it reports as outputs; it never "
+        "raises an ask. A final "
         "update, for the human, needs Editor and a ticket in one of its end stages. "
         "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
         "last_position, and the comment's id, position and kind. ticket_get reads the whole "
