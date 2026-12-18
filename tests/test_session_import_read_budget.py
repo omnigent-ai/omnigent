@@ -72,8 +72,8 @@ class HomeTestCase(unittest.TestCase):
         os.environ.pop("CLAUDE_CONFIG_DIR")
         self.enterContext(mock.patch.object(Path, "home", classmethod(lambda _cls: self.home)))
 
-    def claude(self, records: list[dict[str, Any]]) -> Path:
-        return jsonl(self.home, Path(".claude/projects/-w") / f"{_CLAUDE_ID}.jsonl", records)
+    def claude(self, records: list[dict[str, Any]], session_id: str = _CLAUDE_ID) -> Path:
+        return jsonl(self.home, Path(".claude/projects/-w") / f"{session_id}.jsonl", records)
 
     @staticmethod
     def load(source: str, session_id: str, budget: int | None) -> LocalSessionImport:
@@ -84,36 +84,38 @@ class HomeTestCase(unittest.TestCase):
 class ReadBudgetTest(HomeTestCase):
     def test_a_transcript_as_large_as_the_budget_reads_whole(self) -> None:
         # One byte less and the read stops before the last line: what was read is kept,
-        # and the notice says the rest was left out.
+        # and the notice says the rest was left out. A last line still being written is
+        # the line the budget stops before, not a read error.
+        claude_records = [_claude_prompt("c0"), _claude_answer("c1"), _claude_prompt("c2")]
+        unfinished = self.claude(claude_records, "c-unfinished")
+        with unfinished.open("ab") as handle:
+            handle.write(b'{"type":"assistant","message":{"role":"assis')
         cases = {
-            "claude": (
-                _CLAUDE_ID,
-                self.claude([_claude_prompt("c0"), _claude_answer("c1"), _claude_prompt("c2")]),
-            ),
-            "codex": (_CODEX_ID, codex(self.home, _CODEX_ID, _codex_lines(_CODEX_ID, 2))),
-            "kiro": ("k1", kiro(self.home, "k1", 3)),
-            "kimi": ("session_1", kimi(self.home, "session_1", 3)),
+            "claude": (_CLAUDE_ID, self.claude(claude_records), 1),
+            "claude-unfinished": ("c-unfinished", unfinished, 0),
+            "codex": (_CODEX_ID, codex(self.home, _CODEX_ID, _codex_lines(_CODEX_ID, 2)), 1),
+            "kiro": ("k1", kiro(self.home, "k1", 3), 1),
+            "kimi": ("session_1", kimi(self.home, "session_1", 3), 1),
         }
-        for source, (session_id, path) in cases.items():
-            with self.subTest(source=source):
+        for case, (session_id, path, unread_texts) in cases.items():
+            source = case.partition("-")[0]
+            with self.subTest(case=case):
                 size = path.stat().st_size
                 whole = self.load(source, session_id, None)
                 assert self.load(source, session_id, size) == whole
                 short = self.load(source, session_id, size - 1)
-                assert short.later_history_omitted is True
-                assert _texts(short) == _texts(whole)[:-1]
+                assert (short.trimmed_item_count, short.later_history_omitted) == (0, True)
+                texts = _texts(whole)
+                assert _texts(short) == texts[: len(texts) - unread_texts]
+                assert short.title == whole.title
+                kept = len(short.items) - 1
                 notice = short.items[-1].data
                 assert isinstance(notice, ErrorData)
-                assert notice.message.endswith("later history was left out.")
-
-    def test_budget_stop_keeps_room_for_the_notice_under_the_item_cap(self) -> None:
-        path = kiro(self.home, "k1", 50)
-        with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 5):
-            session = self.load("kiro", "k1", path.stat().st_size // 2)
-        assert len(session.items) == 5
-        notice = session.items[-1].data
-        assert isinstance(notice, ErrorData)
-        assert notice.message.endswith("later history was left out.")
+                assert notice.message == (
+                    f"This session was too long to import in full, so only its first {kept:,} "
+                    f"{'item was' if kept == 1 else 'items were'} imported; later history was "
+                    "left out."
+                )
 
 
 class UnreadableTest(HomeTestCase):

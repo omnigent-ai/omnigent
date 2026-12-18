@@ -307,15 +307,20 @@ class CliResendTest(LoaderTrimTestCase):
         return posts, result
 
     def test_resend_from_a_compaction_the_cap_cut_off_sends_it(self) -> None:
-        # Items 0-8 are prompts, the compaction is item 9 (cut off), then three prompts.
-        entries = [("prompt", f"p{n}") for n in range(9)]
+        # An older compaction is item 3, inside the first request; the latest is item 9,
+        # cut off, then three prompts. The resend starts at the latest one.
+        entries = [("prompt", f"p{n}") for n in range(3)]
+        entries += [("compaction", "older work")]
+        entries += [("prompt", f"p{n}") for n in range(3, 8)]
         entries += [("compaction", "earlier work"), ("prompt", "p9"), ("prompt", "p10")]
         entries += [("prompt", "p11")]
         write_pi_transcript(self.home, _PI_ID, entries)
         posts, result = self._import_refusing_the_first_request()
         assert len(posts) == 2
+        assert "compaction" in [item["type"] for item in posts[0]["items"]]
         resent = posts[1]["items"]
         assert [item["type"] for item in resent] == ["compaction", "message", "message", "message"]
+        assert resent[0]["data"]["summary"] == "earlier work"
         assert "Imported 4 item(s) into" in result.output
         assert "left out" not in result.output
         assert "history from the last compaction onward" in result.output

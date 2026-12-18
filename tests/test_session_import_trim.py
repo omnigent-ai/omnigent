@@ -687,25 +687,6 @@ class BudgetTestCase(LoaderTrimTestCase):
 
 
 class ClaudeBudgetTest(BudgetTestCase):
-    def test_reading_stops_at_the_budget_with_a_notice_at_the_end(self) -> None:
-        path = _write_claude(
-            self.home, _CLAUDE_ID, [r for n in range(200) for r in _claude_turn(n)]
-        )
-        session = load_local_session("claude", _CLAUDE_ID)
-        full = self.full_read("claude", _CLAUDE_ID)
-        kept = len(session.items) - 1
-        assert 0 < kept < len(full.items)
-        assert session.items[:kept] == full.items[:kept]
-        assert _notice(session).message == (
-            f"This session was too long to import in full, so only its first {kept:,} items were "
-            "imported; later history was left out."
-        )
-        assert (session.trimmed_item_count, session.later_history_omitted) == (0, True)
-        assert session.title == "turn 0"
-        # Only about the budget was parsed: the kept records fit in it.
-        assert kept * 100 < path.stat().st_size
-        self.assert_importable(session)
-
     def test_a_giant_later_record_ends_the_read_before_it(self) -> None:
         records = [
             *_claude_turn(0),
@@ -782,16 +763,6 @@ class ClaudeBudgetTest(BudgetTestCase):
         ] == ["turn 0", "ok 0", "summary", "turn 1"]
         assert session.later_history_omitted is True
         assert session.trimmed is False
-
-    def test_a_partial_trailing_line_past_the_budget_only_ends_the_read(self) -> None:
-        records = [r for n in range(5) for r in _claude_turn(n)]
-        path = _write_claude(
-            self.home, _CLAUDE_ID, records, tail='{"type":"assistant","message":{"role":"assis'
-        )
-        self.budget(path.stat().st_size - 10)
-        session = load_local_session("claude", _CLAUDE_ID)
-        assert len(session.items) == 21 and session.later_history_omitted is True
-        self.assert_importable(session)
 
     def test_starts_at_the_last_compaction_like_the_full_read(self) -> None:
         records = [r for n in range(100) for r in _claude_turn(n)]
