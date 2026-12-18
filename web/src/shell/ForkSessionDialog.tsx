@@ -366,8 +366,14 @@ export function useForkRunConfig({
       : sameFamilyAsSource
         ? sourceSession?.modelOverride
         : null;
-    return picked && modelOptions.some((m) => m.id === picked) ? picked : MODEL_SELECT_DEFAULT;
-  }, [remembered, sameFamilyAsSource, sourceSession, modelOptions]);
+    if (!picked) return MODEL_SELECT_DEFAULT;
+    if (modelOptions.some((m) => m.id === picked)) return picked;
+    // Cursor lists base ids: show the source variant's base while the untouched row sends
+    // nothing, so the fork still copies the exact variant.
+    const base =
+      !remembered && targetHarness === "cursor-native" ? cursorBaseModelId(picked) : null;
+    return base && modelOptions.some((m) => m.id === base) ? base : MODEL_SELECT_DEFAULT;
+  }, [remembered, sameFamilyAsSource, sourceSession, modelOptions, targetHarness]);
   const [model, setModel] = useState(seededModel);
   const effortOptions = useMemo(
     () =>

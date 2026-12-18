@@ -1392,12 +1392,14 @@ describe("ForkSessionDialog", () => {
         useHostModelOptionsMock.mockImplementation(
           () =>
             ({
-              data: [...CURSOR_MODELS, { id: base, displayName: base }],
+              data: [...CURSOR_MODELS, { id: base, displayName: `Base ${base}` }],
               isLoading: false,
               error: null,
             }) as unknown as ReturnType<typeof useHostModelOptions>,
         );
         renderDialog(CURSOR_SOURCE);
+        // The row names the variant's model, not Default, on the source's host and the next.
+        expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent(`Base ${base}`);
 
         const hostTrigger = screen.getByTestId("fork-session-host-select");
         fireEvent.pointerDown(
@@ -1406,6 +1408,7 @@ describe("ForkSessionDialog", () => {
         );
         fireEvent.click(hostTrigger);
         fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
+        expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent(`Base ${base}`);
         const input = await screen.findByTestId("workspace-path-input");
         fireEvent.change(input, { target: { value: "~/git/omnigent" } });
         fireEvent.keyDown(input, { key: "Enter" });
