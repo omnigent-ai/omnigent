@@ -973,11 +973,14 @@ class CodexBudgetTest(BudgetTestCase):
 
     def test_codex_past_the_budget_starts_at_the_full_read_last_compaction(self) -> None:
         lines = [line for n in range(150) for line in _codex_turn(n)]
-        lines[100:100] = [_codex_compacted("first summary")]
-        lines[-30:-30] = [_codex_compacted("last summary")]
         # A compaction record with no history converts to nothing, so it isn't a baseline.
-        lines[-10:-10] = [_codex_line("compacted", {"message": "", "replacement_history": []})]
-        lines.append(_codex_line("session_meta", {"id": _CODEX_ID, "cwd": "/moved"}))
+        lines[880:880] = [_codex_line("compacted", {"message": "", "replacement_history": []})]
+        # The last compaction comes mid-turn, after turn 145's prompt, and the rest of that
+        # turn follows it with no turn_context of its own.
+        lines[872:872] = [_codex_compacted("last summary")]
+        # The workspace moves before the compaction, and nothing after it names one.
+        lines[400:400] = [_codex_line("session_meta", {"id": _CODEX_ID, "cwd": "/moved"})]
+        lines[100:100] = [_codex_compacted("first summary")]
         path = _write_codex(self.home, _CODEX_ID, lines)
         (self.home / ".codex" / "session_index.jsonl").write_text(
             json.dumps({"id": _CODEX_ID, "thread_name": "Codex rename"}) + "\n", encoding="utf-8"
@@ -991,20 +994,12 @@ class CodexBudgetTest(BudgetTestCase):
             "text"
         ] == "last summary" and not _has_notice(session)
         # A rollout past the read budget cannot import whole: it keeps the full read's
-        # items from the last compaction on, with the same turn ids and last session_meta cwd.
+        # items from the last compaction on, with the same turn ids and workspace.
         assert session.items == from_last_compaction(full.items)
+        assert {item.response_id for item in session.items[1:4]} == {"codex:t145"}
         assert session.workspace == full.workspace == "/moved"
         assert session.trimmed is True
         assert session.title == "Codex rename"
-
-    def test_codex_read_from_a_compaction_keeps_the_workspace_named_before_it(self) -> None:
-        lines = [line for n in range(150) for line in _codex_turn(n)]
-        lines[-30:-30] = [_codex_compacted("summary")]
-        path = _write_codex(self.home, _CODEX_ID, lines, cwd="/project")
-        self.budget(path.stat().st_size // 2)
-        session = load_local_session("codex", _CODEX_ID)
-        assert isinstance(session.items[0].data, CompactionData)
-        assert session.workspace == self.full_read("codex", _CODEX_ID).workspace == "/project"
 
     def test_a_read_stopped_at_the_cap_keeps_its_last_compaction_for_the_resend(self) -> None:
         # The budget notice takes the place of the read's last item, its latest compaction;

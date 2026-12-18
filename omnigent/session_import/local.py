@@ -388,16 +388,16 @@ _CLAUDE_CWD_MARKER = re.compile(rb'"cwd":\s*"')
 
 
 def _marked_lines(
-    path: Path, marker: re.Pattern[bytes], *, last_first: bool
+    path: Path, marker: re.Pattern[bytes], *, last_first: bool, end: int | None = None
 ) -> tuple[list[tuple[int, int]], bool]:
     """``(start, length)`` of each line ``marker`` matches that a budgeted read may check.
 
-    A regex runs over a memory map of the file and keeps only offsets, so finding the
-    lines copies none. They come in file order, or last first. A line longer than the read
-    budget is skipped, and the lines stop where their total would pass the budget: the
-    first ones in file order, the last ones last first, so the offsets kept never outgrow
-    the budget. The flag says whether a matched line was left out. Without a budget there
-    are none.
+    A regex runs over a memory map of the file, before byte ``end`` when given, and keeps
+    only offsets, so finding the lines copies none. They come in file order, or last
+    first. A line longer than the read budget is skipped, and the lines stop where their
+    total would pass the budget: the first ones in file order, the last ones last first,
+    so the offsets kept never outgrow the budget. The flag says whether a matched line was
+    left out. Without a budget there are none.
     """
     budget = IMPORT_READ_BUDGET_BYTES
     if budget is None:
@@ -410,7 +410,7 @@ def _marked_lines(
             return [], False
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
             line_end = 0
-            for match in marker.finditer(view):
+            for match in marker.finditer(view, 0, len(view) if end is None else end):
                 if match.start() < line_end:
                     continue
                 start = view.rfind(b"\n", 0, match.start()) + 1
@@ -1810,6 +1810,31 @@ def _codex_items_from_records(
     return items, workspace
 
 
+_CODEX_SESSION_META_MARKER = re.compile(rb'"type":\s*"session_meta"')
+_CODEX_TURN_CONTEXT_MARKER = re.compile(rb'"type":\s*"turn_context"')
+
+
+def _codex_last_record_before(
+    rollout_path: Path, marker: re.Pattern[bytes], kind: str, offset: int
+) -> dict[str, object] | None:
+    """The last ``kind`` record before byte ``offset``, as the rollout reader reads it.
+
+    Only the lines :func:`_marked_lines` finds within the read budget are read, from the
+    last; ``None`` when none of them is one.
+    """
+    lines, _ = _marked_lines(rollout_path, marker, last_first=True, end=offset)
+    for start, length in lines:
+        found = next(
+            _codex_rollout_records(
+                rollout_path, TranscriptRead(), byte_offset=start, byte_limit=length
+            ),
+            None,
+        )
+        if found is not None and found[1].get("type") == kind:
+            return found[1]
+    return None
+
+
 def _codex_compaction_at(rollout_path: Path, offset: int, length: int) -> bool:
     """Whether the rollout line at ``offset`` converts to a compaction item."""
     read = TranscriptRead()
@@ -1881,9 +1906,8 @@ def load_codex_session(
     byte_offset, byte_limit = 0, None
     head: dict[str, object] = {}
     if _over_read_budget(rollout_path):
-        # The first record, read within the budget. A session_meta longer than that isn't
-        # read: the workspace then comes only from what the read sees, and the session
-        # isn't taken for a fork, so its read is budgeted.
+        # The first record, read within the budget, says whether the session is a fork. A
+        # session_meta longer than that isn't read, and the session isn't taken for one.
         first_record = next(
             _codex_rollout_records(
                 rollout_path, TranscriptRead(), byte_limit=IMPORT_READ_BUDGET_BYTES
@@ -1921,12 +1945,20 @@ def load_codex_session(
         seen={own_ids[1] if own_ids is not None else thread_id},
         read=read,
     )
-    # A read from a compaction starts past the session_meta that names the workspace.
-    head_record: list[dict[str, object]] = (
-        [{"type": "session_meta", "payload": head}] if byte_offset and head else []
-    )
+    # A read from a compaction starts past the records that set its workspace and turn
+    # id, so the last of each before it goes first. One the lookup doesn't find within
+    # the budget is left out, and the read's own records decide that value.
+    preceding: list[dict[str, object]] = []
+    if byte_offset:
+        for marker, kind in (
+            (_CODEX_SESSION_META_MARKER, "session_meta"),
+            (_CODEX_TURN_CONTEXT_MARKER, "turn_context"),
+        ):
+            record = _codex_last_record_before(rollout_path, marker, kind, byte_offset)
+            if record is not None:
+                preceding.append(record)
     items, workspace = _codex_items_from_records(
-        chain(head_record, inherited, [] if first is None else [first], own_records), read
+        chain(preceding, inherited, [] if first is None else [first], own_records), read
     )
     capped = _items_within_import_cap(items)
     if not _codex_has_visible_history(capped):
