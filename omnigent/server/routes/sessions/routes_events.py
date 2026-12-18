@@ -982,11 +982,12 @@ async def _resume_codex_side_chat(
     user_id: str | None,
     permission_store: PermissionStore | None,
     parent: Conversation | None = None,
+    parent_agent: Agent | None = None,
 ) -> Conversation:
     """Use a live side thread or restore it through its parent.
 
     *parent* is the side chat's parent when the caller already read it; otherwise
-    it is read here.
+    it is read here. *parent_agent* is that parent's agent row when already read.
     """
     from omnigent.harnesses.claude_native.bridge import url_component
 
@@ -1015,6 +1016,7 @@ async def _resume_codex_side_chat(
         permission_store=permission_store,
         raise_host_refusal=True,
         source=parent,
+        source_agent=parent_agent,
     )
     if runner_client is None:
         raise OmnigentError(
@@ -1097,6 +1099,7 @@ async def _recover_retry_session(
     runner_router: RunnerRouter | None,
     user_id: str | None,
     permission_store: PermissionStore | None,
+    agent: Agent | None = None,
 ) -> dict[str, bool | str]:
     """Recover runner/terminal readiness without creating transcript input."""
     await require_session_scope(request, session_id)
@@ -1119,6 +1122,7 @@ async def _recover_retry_session(
             conversation_store=conversation_store,
             runner_router=runner_router,
             raise_host_refusal=True,
+            agent=agent,
         )
         if runner_client is None:
             runner_client, conv = await _recover_side_chat_runner_via_source(
@@ -1204,6 +1208,7 @@ async def _retry_session_single_flight(
     runner_router: RunnerRouter | None,
     user_id: str | None,
     permission_store: PermissionStore | None,
+    agent: Agent | None = None,
 ) -> dict[str, bool | str]:
     """Share one in-flight recovery attempt across concurrent callers.
 
@@ -1225,6 +1230,7 @@ async def _retry_session_single_flight(
                     runner_router=runner_router,
                     user_id=user_id,
                     permission_store=permission_store,
+                    agent=agent,
                 )
             )
             _retry_recovery_tasks[flight] = task
@@ -1839,7 +1845,7 @@ def register_events_routes(
         conv: Conversation,
         *,
         agent: Agent | None = None,
-    ) -> tuple[str | None, Conversation | None]:
+    ) -> tuple[str | None, Conversation | None, Agent | None]:
         """Refuse an event for a harness the deployment's ``allowed_harnesses`` excludes.
 
         Runs right after authorization, before any branch can resume a side chat,
@@ -1848,8 +1854,8 @@ def register_events_routes(
         initialization launches the declared one before routing runs. A Codex side
         chat is also checked against the parent whose runtime a resume relaunches.
         Returns the session's declared harness (ignoring an ``auto`` override) and the
-        side chat's parent (``None`` when not read), so later checks and the resume
-        path reuse them; both are ``None`` when no allowlist is active. *agent* is
+        side chat's parent and its agent row (``None`` when not read), so later checks
+        and the resume path reuse them; all are ``None`` when no allowlist is active. *agent* is
         the session's agent row when the caller already read it, so resolving the
         session's harness reads no row again.
         """
@@ -1863,7 +1869,7 @@ def register_events_routes(
 
         allowed = resolve_allowed_harnesses(request)
         if allowed is None:
-            return None, None
+            return None, None, None
 
         async def _check(target: Conversation, target_agent: Agent | None = None) -> str | None:
             import dataclasses
@@ -1889,6 +1895,7 @@ def register_events_routes(
 
         declared = await _check(conv, agent)
         parent: Conversation | None = None
+        parent_agent: Agent | None = None
         if (
             _codex_side_chat_thread_id(conv) is not None
             and is_side_chat_child(conv.labels)
@@ -1898,8 +1905,13 @@ def register_events_routes(
                 conversation_store.get_conversation, conv.parent_conversation_id
             )
             if parent is not None:
-                await _check(parent, agent)
-        return declared, parent
+                # Parent and side chat usually share the agent row already loaded above.
+                if agent is not None and parent.agent_id == conv.agent_id:
+                    parent_agent = agent
+                elif parent.agent_id is not None:
+                    parent_agent = await asyncio.to_thread(agent_store.get, parent.agent_id)
+                await _check(parent, parent_agent)
+        return declared, parent, parent_agent
 
     async def _post_event_impl(
         request: Request | _RunnerEventContext | StartupInputContext,
@@ -2047,10 +2059,10 @@ def register_events_routes(
             if (body.type == "message" or admission_reads_agent) and conv.agent_id is not None
             else None
         )
-        admitted_harness, admitted_parent = (
+        admitted_harness, admitted_parent, admitted_parent_agent = (
             await _admit_event_under_allowlist(request, conv, agent=message_agent)
             if body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
-            else (None, None)
+            else (None, None, None)
         )
         runner_work_admitted = body.type not in _RUNNER_WORK_ALLOWLIST_EVENT_TYPES
 
@@ -2487,6 +2499,7 @@ def register_events_routes(
                 user_id=user_id,
                 permission_store=permission_store,
                 parent=admitted_parent,
+                parent_agent=admitted_parent_agent,
             )
             if body.type == _RETRY_SESSION_TYPE:
                 return {"queued": False, "recovered": True, "recovery": "native_side_chat_ready"}
@@ -2500,6 +2513,7 @@ def register_events_routes(
                 runner_router=runner_router,
                 user_id=user_id,
                 permission_store=permission_store,
+                agent=message_agent,
             )
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:

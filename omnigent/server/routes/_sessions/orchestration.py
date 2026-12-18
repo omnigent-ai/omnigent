@@ -7042,6 +7042,7 @@ async def ensure_runner_connected(
     raise_host_refusal: bool = False,
     request: Any = None,
     unattended: bool = False,
+    agent: Agent | None = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Bring a wakeable session's runner online for out-of-band resource access.
@@ -7114,7 +7115,11 @@ async def ensure_runner_connected(
         # Waking or relaunching the runner can start the session's harness (a native
         # session's runner opens its CLI on start), so a request admits it first. A
         # live runner above stays reachable for resource access.
-        await require_session_harness_admitted(request, conv)
+        await require_session_harness_admitted(
+            request,
+            conv,
+            agent=agent if agent is not None and agent.id == conv.agent_id else None,
+        )
 
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
@@ -7321,6 +7326,7 @@ async def _recover_side_chat_runner_via_source(
     permission_store: PermissionStore | None,
     raise_host_refusal: bool = False,
     source: Conversation | None = None,
+    source_agent: Agent | None = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Rebind a side chat whose shared runner is gone to its source's live runner.
@@ -7355,6 +7361,9 @@ async def _recover_side_chat_runner_via_source(
     ):
         return None, side_chat
     original_source_runner_id = source.runner_id
+    seeded_source_agent = (
+        source_agent if source_agent is not None and source_agent.id == source.agent_id else None
+    )
     for _ in range(_SIDE_CHAT_RECOVERY_ATTEMPTS):
         # Checked per attempt: a retry's fresh source row can name another host.
         if (
@@ -7382,7 +7391,9 @@ async def _recover_side_chat_runner_via_source(
 
                 # Recovery may relaunch the source's runner, so the source itself is
                 # admitted: an allowed side chat cannot start a disallowed source.
-                await require_session_harness_admitted(request, source)
+                await require_session_harness_admitted(request, source, agent=seeded_source_agent)
+                # Later attempts read the source again, so the seed applies once.
+                seeded_source_agent = None
             source_client, source = await ensure_runner_connected(
                 session_id=source_id,
                 conv=source,
