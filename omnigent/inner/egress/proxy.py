@@ -1366,7 +1366,10 @@ class EgressProxy:
                         "is False"
                     )
             if is_blocked_tcp_address(addr):
-                raise PermissionError(f"host {host!r} resolves to blocked address {ip_str}")
+                raise PermissionError(
+                    f"host {host!r} resolves to blocked address {ip_str} "
+                    "— blocked because egress_allow_private_destinations is False"
+                )
             if allowed_networks:
                 if not any(
                     addr.version == net.version and addr in net for net in allowed_networks
