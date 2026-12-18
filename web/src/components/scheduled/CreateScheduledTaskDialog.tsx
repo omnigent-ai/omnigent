@@ -62,7 +62,6 @@ import {
   changedPolicyDraft,
   defaultAutomationPolicies,
   defaultSlackPolicyName,
-  defaultsForSlackDirectMessages,
   draftPolicies,
   sameSlackChannels,
   unlistedServicesWarning,
@@ -666,18 +665,18 @@ function ScheduledTaskDialogContent({
     if (open && !policiesTouched) setPolicies(savedPolicies ?? []);
   }, [open, policiesTouched, savedPolicies]);
   // A new automation starts with the registry's default policies, less the ones its
-  // owner removes. A Slack direct-message trigger watches no channel, so its Slack
-  // policy reads direct messages only.
+  // owner removes. A Slack direct-message trigger watches no channel, so the channel
+  // policy applies only while the trigger watches channels.
   const policyRegistryQuery = usePolicyRegistry(open && policiesSupported);
   const policyRegistry = policyRegistryQuery.data;
   const watchesSlackDirectMessages =
     trigger === "slack" && slackTriggerChannels({ ...triggerFields, source: trigger }) === null;
   const defaultPolicies = useMemo(() => {
     if (editingTask) return [];
-    const defaults = defaultAutomationPolicies(policyRegistry ?? []);
-    return watchesSlackDirectMessages
-      ? defaultsForSlackDirectMessages(defaults, policyRegistry ?? [])
-      : defaults;
+    const slackPolicyName = defaultSlackPolicyName(policyRegistry ?? []);
+    return defaultAutomationPolicies(policyRegistry ?? []).filter(
+      (policy) => !(watchesSlackDirectMessages && policy.name === slackPolicyName),
+    );
   }, [editingTask, policyRegistry, watchesSlackDirectMessages]);
   const [policyDraft, setPolicyDraft] = useState(EMPTY_POLICY_DRAFT);
   const shownPolicies = useMemo(

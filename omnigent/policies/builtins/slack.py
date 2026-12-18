@@ -72,6 +72,9 @@ MAX_CHANNEL_NAME_IDS = 200
 # Session-state key for the IDs of group direct messages a lookup showed, newest last.
 DIRECT_MESSAGE_IDS_STATE_KEY = "slack_direct_message_ids"
 MAX_DIRECT_MESSAGE_IDS = 200
+# A lookup result longer than this teaches no group direct message, so decoding it never
+# holds the interpreter for a whole conversation list. One conversation's own lookup fits.
+MAX_DIRECT_MESSAGE_LOOKUP_CHARS = 256_000
 
 # Server prefixes stripped to obtain the canonical tool name, longest first.
 _DEFAULT_TOOL_PREFIXES: tuple[str, ...] = ("mcp__slack__", "slack__")
@@ -378,8 +381,50 @@ def _channels_in(payload: object) -> Iterator[dict[str, Any]]:  # type: ignore[e
             yield from _channels_in(parse_result_payload(nested))
 
 
+class _LookupResult:
+    """
+    The conversation objects in a ``tool_result`` event, decoded at most once however
+    many recorders read them.
+
+    :param data: The event's raw ``data``.
+    """
+
+    def __init__(self, data: object) -> None:
+        self._data = data
+        self._channels: list[dict[str, Any]] | None = None  # type: ignore[explicit-any]
+
+    def channels(self) -> list[dict[str, Any]]:  # type: ignore[explicit-any]
+        """
+        Decode the result and return its conversation objects.
+
+        :returns: Each conversation object found; empty when the result holds none.
+        """
+        if self._channels is None:
+            self._channels = list(_channels_in(parse_result_payload(self._data)))
+        return self._channels
+
+    def channels_if_small(self) -> list[dict[str, Any]] | None:  # type: ignore[explicit-any]
+        """
+        The same objects, unless that would mean decoding a large result just for this.
+
+        :returns: The conversation objects, or ``None`` for a result that is not decoded
+            yet and is longer than :data:`MAX_DIRECT_MESSAGE_LOOKUP_CHARS`.
+        """
+        if self._channels is None:
+            inner = self._data
+            if isinstance(inner, dict) and "result" in inner:
+                inner = inner["result"]
+            # Only text needs decoding; a structured result is read as it is.
+            if isinstance(inner, str) and len(inner) > MAX_DIRECT_MESSAGE_LOOKUP_CHARS:
+                return None
+        return self.channels()
+
+
 def _record_looked_up_channels(
-    event: PolicyEvent, prefixes: tuple[str, ...], config: _SlackConfig
+    event: PolicyEvent,
+    prefixes: tuple[str, ...],
+    config: _SlackConfig,
+    result: _LookupResult,
 ) -> PolicyResponse | None:
     """
     Record the listed channels a lookup result shows, each with whether the result
@@ -388,6 +433,7 @@ def _record_looked_up_channels(
     :param event: A ``tool_result`` event.
     :param prefixes: Server prefixes for canonicalization.
     :param config: Resolved configuration.
+    :param result: The event's result, decoded here on first use.
     :returns: ALLOW with a SET ``state_updates`` entry when the kept channels change,
         or ``None``.
     """
@@ -407,7 +453,7 @@ def _record_looked_up_channels(
         return None
     found: dict[str, str] = {}
     observed: set[str] = set()
-    for channel in _channels_in(parse_result_payload(event.get("data"))):
+    for channel in result.channels():
         channel_id = channel.get("id")
         if not isinstance(channel_id, str) or not _CHANNEL_ID.match(channel_id):
             continue
@@ -443,15 +489,17 @@ def _record_looked_up_channels(
 
 
 def _record_direct_messages(
-    event: PolicyEvent, prefixes: tuple[str, ...]
+    event: PolicyEvent, prefixes: tuple[str, ...], result: _LookupResult
 ) -> PolicyResponse | None:
     """
     Record the group direct messages a lookup result shows, and forget an ID a later
     result shows is something else. One-to-one direct messages need no record:
-    their IDs say what they are.
+    their IDs say what they are. A large result is not decoded for this, so it
+    teaches nothing.
 
     :param event: A ``tool_result`` event.
     :param prefixes: Server prefixes for canonicalization.
+    :param result: The event's result, decoded here on first use when it is small.
     :returns: ALLOW with a SET ``state_updates`` entry when the kept IDs change,
         or ``None``.
     """
@@ -466,8 +514,11 @@ def _record_direct_messages(
     method = arguments.get("endpoint") if isinstance(arguments, dict) else None
     if method not in _DIRECT_MESSAGE_LOOKUP_METHODS:
         return None
+    channels = result.channels_if_small()
+    if channels is None:
+        return None
     shown: dict[str, bool] = {}
-    for channel in _channels_in(parse_result_payload(event.get("data"))):
+    for channel in channels:
         channel_id = channel.get("id")
         if isinstance(channel_id, str) and _CHANNEL_ID.match(channel_id):
             shown[channel_id] = channel.get("is_mpim") is True
@@ -527,10 +578,11 @@ def slack_policy(
         """
         phase = event.get("type")
         if phase == "tool_result":
-            channels = _record_looked_up_channels(event, prefixes, config)
+            result = _LookupResult(event.get("data"))
+            channels = _record_looked_up_channels(event, prefixes, config, result)
             if not config.allow_direct_messages:
                 return channels
-            direct_messages = _record_direct_messages(event, prefixes)
+            direct_messages = _record_direct_messages(event, prefixes, result)
             if channels is None or direct_messages is None:
                 return channels or direct_messages
             updates = [*channels["state_updates"], *direct_messages["state_updates"]]

@@ -5328,31 +5328,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     ]);
   });
 
-  it("limits a direct-message trigger's Slack reads to direct messages", async () => {
-    policyRegistry.current = DEFAULT_POLICY_REGISTRY.map((entry) =>
-      entry.handler === "omnigent.policies.builtins.slack.slack_policy"
-        ? {
-            ...entry,
-            params_schema: { properties: { allow_direct_messages: { type: "boolean" } } },
-          }
-        : entry,
-    );
-    renderTrigger("slack", { scheduled_task_policies: true });
-    pick("task-trigger-event", "task-trigger-event-dm");
-    type("task-trigger-scope", "alice");
-    type("task-trigger-instructions", "Answer it.");
-
-    await submittedPrompt();
-    expect(mutateAsync.mock.calls[0][0].policies).toEqual([
-      ALLOWED_TOOLS,
-      {
-        ...slackPolicy([]),
-        factoryParams: { read_channels: [], allow_direct_messages: true },
-      },
-    ]);
-  });
-
-  it("leaves the Slack policy off a direct-message trigger on a server that cannot open them", async () => {
+  it("leaves the Slack channel policy off a trigger that watches direct messages", async () => {
     policyRegistry.current = DEFAULT_POLICY_REGISTRY;
     renderTrigger("slack", { scheduled_task_policies: true });
     // Removing another default first doesn't keep the channel policy on.

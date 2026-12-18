@@ -28,20 +28,6 @@ export function defaultSlackPolicyName(registry: PolicyRegistryEntry[]): string 
   return entry?.automation_default?.name ?? null;
 }
 
-/** `policies` with `params` set on the default Slack policy; `policies` itself when it holds none. */
-function withDefaultSlackParams(
-  policies: ScheduledTaskPolicy[],
-  slackPolicyName: string | null,
-  params: Record<string, unknown>,
-): ScheduledTaskPolicy[] {
-  const watches = (policy: ScheduledTaskPolicy) =>
-    policy.handler === SLACK_POLICY_HANDLER && policy.name === slackPolicyName;
-  if (!policies.some(watches)) return policies;
-  return policies.map((policy) =>
-    watches(policy) ? { ...policy, factoryParams: { ...policy.factoryParams, ...params } } : policy,
-  );
-}
-
 /**
  * `policies` with the default Slack policy reading `channels`, the ones the automation's
  * trigger watches. Returns `policies` itself when it holds no such policy.
@@ -51,37 +37,14 @@ export function withWatchedSlackChannels(
   slackPolicyName: string | null,
   channels: string[],
 ): ScheduledTaskPolicy[] {
-  return withDefaultSlackParams(policies, slackPolicyName, { read_channels: channels });
-}
-
-/** Whether the server's Slack policy can open direct messages; an older server's cannot. */
-export function slackPolicyReadsDirectMessages(registry: PolicyRegistryEntry[]): boolean {
-  const entry = registry.find((candidate) => candidate.handler === SLACK_POLICY_HANDLER);
-  const properties = entry?.params_schema?.properties;
-  return (
-    typeof properties === "object" && properties !== null && "allow_direct_messages" in properties
+  const watches = (policy: ScheduledTaskPolicy) =>
+    policy.handler === SLACK_POLICY_HANDLER && policy.name === slackPolicyName;
+  if (!policies.some(watches)) return policies;
+  return policies.map((policy) =>
+    watches(policy)
+      ? { ...policy, factoryParams: { ...policy.factoryParams, read_channels: channels } }
+      : policy,
   );
-}
-
-/**
- * The defaults for a trigger that watches direct messages: the default Slack policy reads
- * the owner's direct messages and no channel. On a server whose Slack policy cannot open
- * direct messages, the Slack default is left out instead, since it would block the trigger.
- */
-export function defaultsForSlackDirectMessages(
-  defaults: ScheduledTaskPolicy[],
-  registry: PolicyRegistryEntry[],
-): ScheduledTaskPolicy[] {
-  const slackPolicyName = defaultSlackPolicyName(registry);
-  if (!slackPolicyReadsDirectMessages(registry)) {
-    return defaults.filter(
-      (policy) => !(policy.handler === SLACK_POLICY_HANDLER && policy.name === slackPolicyName),
-    );
-  }
-  return withDefaultSlackParams(defaults, slackPolicyName, {
-    read_channels: [],
-    allow_direct_messages: true,
-  });
 }
 
 /**

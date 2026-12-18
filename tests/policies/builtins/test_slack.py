@@ -9,7 +9,8 @@ Tests for the built-in Slack policy (:mod:`omnigent.policies.builtins.slack`).
 - The two-policy journey also runs a real engine: both policies write the same
   state key, and the one that reads only public channels must not trust the other.
 - The direct-message cases run the callable directly: which conversations
-  ``allow_direct_messages`` opens, and what a lookup result teaches.
+  ``allow_direct_messages`` opens, and what a lookup result teaches. Their journey
+  runs a real engine, because a learned group direct message has to survive a rebuild.
 - The registry case covers discovery and schema validation.
 """
 
@@ -25,6 +26,7 @@ from omnigent.policies.builtins.slack import (
     DIRECT_MESSAGE_IDS_STATE_KEY,
     MAX_CHANNEL_NAME_IDS,
     MAX_DIRECT_MESSAGE_IDS,
+    MAX_DIRECT_MESSAGE_LOOKUP_CHARS,
     slack_policy,
 )
 from omnigent.policies.function import resolve_function_policy
@@ -499,6 +501,63 @@ def test_only_a_lookup_result_teaches_a_group_direct_message() -> None:
     channels_only = slack_policy(read_channels=["eng-support"])
     event = tool_result_event(_READ, group, None, {"endpoint": "conversations.info"})
     assert channels_only(event) is None
+    # A result too long to decode for this teaches nothing; one just under the limit does.
+    padding = MAX_DIRECT_MESSAGE_LOOKUP_CHARS - len(group) - len('{"pad": "", "result": }')
+    fits = json.dumps({"pad": "x" * padding, "result": json.loads(group)})
+    assert len(fits) == MAX_DIRECT_MESSAGE_LOOKUP_CHARS
+    assert learned(_READ, "conversations.list", fits) == [_GROUP_DIRECT_MESSAGE]
+    too_long = json.dumps({"pad": "x" * (padding + 1), "result": json.loads(group)})
+    assert learned(_READ, "conversations.list", too_long) is None
+
+
+async def test_a_group_direct_message_stays_readable_until_a_lookup_says_otherwise(
+    db_uri: str,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    # One policy that reads a channel listed by name and the caller's direct messages.
+    arguments = [{"read_channels": ["eng-support"], "allow_direct_messages": True}]
+
+    async def looked_up(state: dict[str, Any], channels: list[dict[str, Any]]) -> dict[str, Any]:
+        """Evaluate a listing result on a fresh engine and return the stored state."""
+        recorded = await _engine_of(store, conversation.id, state, arguments).evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_RESULT,
+                tool_name=_READ,
+                content={"result": json.dumps({"ok": True, "channels": channels})},
+                request_data={"name": _READ, "arguments": {"endpoint": "users.conversations"}},
+            )
+        )
+        assert recorded.action == PolicyAction.ALLOW
+        reloaded = store.get_conversation(conversation.id)
+        assert reloaded is not None
+        return dict(reloaded.session_state)
+
+    fresh = _engine_of(store, conversation.id, {}, arguments)
+    assert await _history(fresh, _GROUP_DIRECT_MESSAGE) == PolicyAction.DENY
+    assert await _history(fresh, _DIRECT_MESSAGE) == PolicyAction.ALLOW
+
+    # One result teaches both kinds of state: the listed channel and the group direct message.
+    state = await looked_up(
+        {},
+        [
+            {"id": _WATCHED, "name": "eng-support", "is_private": False},
+            {"id": _GROUP_DIRECT_MESSAGE, "is_mpim": True, "is_private": True},
+        ],
+    )
+    assert state.get(CHANNEL_NAME_IDS_STATE_KEY) == [f"eng-support={_WATCHED}=public"]
+    assert state.get(DIRECT_MESSAGE_IDS_STATE_KEY) == [_GROUP_DIRECT_MESSAGE]
+    rebuilt = _engine_of(store, conversation.id, state, arguments)
+    assert await _history(rebuilt, _GROUP_DIRECT_MESSAGE) == PolicyAction.ALLOW
+    assert await _history(rebuilt, _WATCHED) == PolicyAction.ALLOW
+    assert await _history(rebuilt, _PRIVATE) == PolicyAction.DENY
+
+    # A later result shows the ID is a private channel now: it stops being readable.
+    state = await looked_up(state, [{"id": _GROUP_DIRECT_MESSAGE, "is_private": True}])
+    assert state.get(DIRECT_MESSAGE_IDS_STATE_KEY) == []
+    rebuilt = _engine_of(store, conversation.id, state, arguments)
+    assert await _history(rebuilt, _GROUP_DIRECT_MESSAGE) == PolicyAction.DENY
+    assert await _history(rebuilt, _WATCHED) == PolicyAction.ALLOW
 
 
 def test_the_registry_offers_the_policy() -> None:
