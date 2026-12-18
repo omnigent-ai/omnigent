@@ -199,3 +199,69 @@ def test_a_revalidation_at_the_limits_is_allowed() -> None:
     refuse_unserved_request(
         "GetPullRequestListStats", pb.GetPullRequestListStatsRequest(pr_urls=[_PR])
     )
+
+
+@pytest.mark.parametrize(
+    ("fields", "marked", "revalidate", "refusal"),
+    [
+        (
+            [pb.PULL_REQUEST_LIST_FIELD_TITLE],
+            False,
+            False,
+            "List fields are only for the pull request metadata client",
+        ),
+        (
+            [pb.PULL_REQUEST_LIST_FIELD_TITLE],
+            True,
+            True,
+            "Ask for list fields or revalidate, not both",
+        ),
+        (
+            [pb.PULL_REQUEST_LIST_FIELD_UNSPECIFIED],
+            True,
+            False,
+            "Expected each list field to be title, author, reviewers, labels or required checks",
+        ),
+        (
+            [99],
+            True,
+            False,
+            "Expected each list field to be title, author, reviewers, labels or required checks",
+        ),
+        (
+            [pb.PULL_REQUEST_LIST_FIELD_TITLE, pb.PULL_REQUEST_LIST_FIELD_TITLE],
+            True,
+            False,
+            "Ask for each list field once",
+        ),
+    ],
+)
+def test_malformed_list_fields_are_refused(
+    fields: list[int], marked: bool, revalidate: bool, refusal: str
+) -> None:
+    request = pb.GetPullRequestListStatsRequest(
+        pr_urls=[_PR], pull_request_metadata_sdk=marked, revalidate=revalidate, fields=fields
+    )
+
+    with pytest.raises(PullRequestRefused) as refused:
+        refuse_unserved_request("GetPullRequestListStats", request)
+
+    assert refused.value.code == Code.INVALID_ARGUMENT
+    assert refused.value.message == refusal
+
+
+def test_every_list_field_once_is_allowed() -> None:
+    fields = [
+        pb.PULL_REQUEST_LIST_FIELD_TITLE,
+        pb.PULL_REQUEST_LIST_FIELD_AUTHOR,
+        pb.PULL_REQUEST_LIST_FIELD_REVIEWERS,
+        pb.PULL_REQUEST_LIST_FIELD_LABELS,
+        pb.PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS,
+    ]
+
+    refuse_unserved_request(
+        "GetPullRequestListStats",
+        pb.GetPullRequestListStatsRequest(
+            pr_urls=[_PR], pull_request_metadata_sdk=True, fields=fields
+        ),
+    )
