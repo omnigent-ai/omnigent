@@ -17,9 +17,11 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -73,6 +75,23 @@ class ApprovalRule(_Rule):
     enabled: bool = True
     required: bool = False
     when: list[ApprovalCondition] = Field(min_length=1, max_length=8)
+
+
+def _distinct_approvals(rules: list[ApprovalRule]) -> list[ApprovalRule]:
+    names: set[str] = set()
+    keys: set[str] = set()
+    for rule in rules:
+        name = rule.name.strip().casefold()
+        if not name or name in names or (rule.key and rule.key in keys):
+            raise ValueError("give each approval a distinct name and key")
+        names.add(name)
+        keys.add(rule.key)
+    return rules
+
+
+ApprovalList = Annotated[
+    list[ApprovalRule], Field(max_length=20), AfterValidator(_distinct_approvals)
+]
 
 
 class LandingProfile(_Rule):
@@ -156,7 +175,7 @@ class WorkRules(_Rule):
     """One complete registry; unknown versions and fields never fall back to defaults."""
 
     format: Annotated[int, Field(ge=1, le=2)]
-    approvals: list[ApprovalRule] | None = Field(default=None, max_length=20)
+    approvals: ApprovalList | None = None
     kinds: list[KindRule] = Field(min_length=1, max_length=WORK_RULES_MAX_KINDS)
 
     @model_validator(mode="after")
@@ -174,14 +193,7 @@ class WorkRules(_Rule):
                     raise ValueError("legacy profiles must include approved")
                 if self.format == 2 and profile.requires:
                     raise ValueError("set requirements only in work_rules.approvals")
-        names: set[str] = set()
-        keys: set[str] = set()
         for rule in self.approvals or ():
-            name = rule.name.strip().casefold()
-            if not name or name in names or (rule.key and rule.key in keys):
-                raise ValueError("give each approval a distinct name and key")
-            names.add(name)
-            keys.add(rule.key)
             for condition in rule.when:
                 if not set(condition.kinds) <= set(ids):
                     raise ValueError("choose registered ticket kinds")
@@ -270,6 +282,10 @@ def _landing_weakened(before: LandingRules, after: LandingRules) -> bool:
     )
 
 
+def _exceeds_storage_limit(part: object) -> bool:
+    return len(json.dumps(part, separators=(",", ":"))) > WORK_RULES_MAX_STORED
+
+
 def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
     """Validate a complete document, naming the field to repair on failure."""
     try:
@@ -287,10 +303,7 @@ def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
     # Legacy writers can grow the registry independently of the approval list.
     registry = rules.document()
     approvals = registry.pop("approvals", None)
-    if any(
-        len(json.dumps(part, separators=(",", ":"))) > WORK_RULES_MAX_STORED
-        for part in (registry, approvals)
-    ):
+    if _exceeds_storage_limit(registry) or _exceeds_storage_limit(approvals):
         raise OmnigentError(
             f"Invalid work_rules: shorten the registry or approval list to fit "
             f"{WORK_RULES_MAX_STORED} stored characters; non-ASCII text takes more room",
@@ -479,12 +492,39 @@ def has_default_landing(settings: Mapping[str, Any]) -> bool:
     return True
 
 
+def _repair_approvals(settings: dict[str, Any], kinds: set[str]) -> None:
+    """Distinguish corrupt storage from an incomplete replacement registry."""
+    try:
+        rules = TypeAdapter(ApprovalList).validate_python(settings[_APPROVALS_KEY], strict=True)
+    except ValidationError:
+        rules = None
+    referenced = {kind for rule in rules or () for cond in rule.when for kind in cond.kinds}
+    if (
+        rules is None
+        or any(not rule.key for rule in rules)
+        or any(not is_kind_id(kind) for kind in referenced)
+        or len(referenced.union(V1_KINDS)) > WORK_RULES_MAX_KINDS
+        or _exceeds_storage_limit([rule.model_dump(mode="json") for rule in rules])
+    ):
+        del settings[_APPROVALS_KEY]
+        return
+    conflicts = []
+    for rule in rules:
+        missing = {kind for condition in rule.when for kind in condition.kinds} - kinds
+        if missing:
+            conflicts.append(f"{rule.name}: {', '.join(sorted(missing))}")
+    if conflicts:
+        raise OmnigentError(
+            "Restore the ticket kinds used by these approvals: " + "; ".join(conflicts),
+            code=ErrorCode.CONFLICT,
+        )
+
+
 def store_work_rules(settings: dict[str, Any], document: object) -> None:
     """Persist one owner edit atomically while keeping a readable legacy registry."""
     saved = check_work_rules_change(settings, document)
     if saved is None:
         return
-    repairing = saved["format"] == 1 and _APPROVALS_KEY in settings
     if saved["format"] == 2:
         # Retain each prior profile's requirements on old servers. Newly configured
         # profiles start with their legacy defaults. Never infer them from custom rules.
@@ -509,7 +549,6 @@ def store_work_rules(settings: dict[str, Any], document: object) -> None:
                     )
         validate_work_rules(saved)
         settings[_APPROVALS_KEY] = approvals
+    elif _APPROVALS_KEY in settings:
+        _repair_approvals(settings, {kind["id"] for kind in saved["kinds"]})
     settings[WORK_RULES_SETTING] = saved
-    # A strict repair may fix the registry alone. Preserve approvals that now validate.
-    if repairing and isinstance(project_work_rules(settings), InvalidWorkRules):
-        del settings[_APPROVALS_KEY]

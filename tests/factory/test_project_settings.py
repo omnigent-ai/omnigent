@@ -1106,10 +1106,29 @@ def test_work_rules_settings_validation_grid(
     # A strict owner repair must replace corrupt approvals without opening landing.
     with pytest.raises(OmnigentError, match="Keep the current approval rules"):
         store_work_rules(stored, strict)
+    unified["approvals"].append(
+        {
+            "key": "a" * 32,
+            "name": "Incident sign-off",
+            "enabled": True,
+            "required": False,
+            "when": [{"kinds": ["incident"], "requester": "any", "risk": None}],
+        }
+    )
+    stored["work_rules_approvals"] = deepcopy(unified["approvals"])
     stored["work_rules"] = {"format": 99}
+    damaged = deepcopy(stored)
+    without_incident = {**strict, "kinds": strict["kinds"][:-1]}
+    with pytest.raises(OmnigentError, match=r"Incident sign-off.*incident") as conflict:
+        store_work_rules(stored, without_incident)
+    assert conflict.value.code == ErrorCode.CONFLICT and stored == damaged
     store_work_rules(stored, strict)
     restored = project_work_rules(stored).document()
     assert restored and restored["approvals"] == unified["approvals"]
+    # No registry can contain 24 custom kinds alongside the nine mandatory ones.
+    stored["work_rules_approvals"][-1]["when"][0]["kinds"] = [f"kind_{n}" for n in range(24)]
+    store_work_rules(stored, strict)
+    assert project_work_rules(stored).document() == strict
     stored["work_rules_approvals"] = [{"unknown": True}]
     labels = [{"key": "kind", "value": "feature"}]
     stage = default_stages().initial
