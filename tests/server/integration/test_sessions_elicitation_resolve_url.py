@@ -1429,6 +1429,34 @@ async def test_elicitation_page_reports_the_first_verdict(
     assert (data["status"], data.get("action")) == ("resolved", "decline")
 
 
+async def test_elicitation_page_reports_no_verdict_the_server_did_not_deliver(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A runner-owned prompt's accept is only published and forwarded, and may
+    lose the race at the runner, so it never reads back as the winning verdict.
+    """
+    agent = await create_test_agent(client, "test-elicit-page-runner-verdict")
+    session_id = await _create_session(client, agent["id"])
+    elicitation_id = "elicit_runner_owned"
+    session_stream.publish(
+        session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "params": {"mode": "form", "message": "Run it?", "requestedSchema": {}},
+        },
+    )
+    url = f"/v1/sessions/{session_id}/elicitations/{elicitation_id}"
+
+    verdict = await client.post(f"{url}/resolve", json={"action": "accept"})
+    assert verdict.status_code == 202, verdict.text
+
+    data = (await client.get(url)).json()
+    assert data["status"] == "resolved"
+    assert "action" not in data
+
+
 async def test_elicitation_page_unknown_session_returns_404(
     client: httpx.AsyncClient,
 ) -> None:

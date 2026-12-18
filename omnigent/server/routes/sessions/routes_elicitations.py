@@ -172,9 +172,9 @@ def register_elicitations_routes(
             ``phase``, ``policy_name``, ``content_preview``. Native requests
             may include ``resolution`` (``"unanswered"`` or ``"confirmed"``)
             after clearing; absence alone does not prove native confirmation.
-            A recently resolved prompt includes ``action``, the first verdict
-            it received (``"accept"``/``"decline"``/``"cancel"``), when this
-            process saw it; absence means unknown, not unanswered.
+            A recently resolved server-parked prompt includes ``action``, the
+            verdict its awaiter took (``"accept"``/``"decline"``/``"cancel"``),
+            when this process delivered it; absence means unknown.
         :raises OmnigentError: 404 if the session does not exist.
         """
         user_id = _get_user_id(request, auth_provider)

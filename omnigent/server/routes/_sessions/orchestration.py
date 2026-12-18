@@ -3257,6 +3257,11 @@ async def _resolve_elicitation(
                 )
             else:
                 harness_future.set_result(verdict_result)
+                # This is the verdict the awaiter takes, so a client whose
+                # reply was lost can read it back as the one that won.
+                pending_elicitations.record_resolved_action(
+                    session_id, elicitation_id, verdict_result.action
+                )
                 # The waiter may be a zombie: a proxy can sever the
                 # long-poll client-side while holding the backend
                 # connection open, so the verdict set above is written to
