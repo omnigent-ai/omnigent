@@ -198,6 +198,13 @@ def disable_sender_context(bridge_dir: Path) -> None:
     _atomic_json(bridge_dir / CODEX_SENDER_CONTEXT_DISABLED_FILE, {"disabled": True})
 
 
+def sender_context_sentinel_needed(bridge_dir: Path) -> bool:
+    """Whether a gate-off prompt must clear stale or poisoned attribution."""
+    return (bridge_dir / CODEX_SENDER_CONTEXT_QUEUE_FILE).exists() or (
+        bridge_dir / CODEX_SENDER_CONTEXT_DISABLED_FILE
+    ).exists()
+
+
 def prompt_digest(input_items: Sequence[Mapping[str, object]]) -> str:
     """Hash the exact text representation Codex's prompt hook receives."""
     prompt = "".join(

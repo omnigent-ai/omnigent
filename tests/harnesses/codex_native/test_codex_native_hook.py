@@ -1594,6 +1594,34 @@ def test_sender_context_hook_is_registered_only_with_proven_support(tmp_path: Pa
     assert "--turn-routing" in routed_commands[0]
 
 
+def test_sender_context_hook_keeps_senderless_allow_cache_shell_fast_path(tmp_path: Path) -> None:
+    from omnigent.harnesses.codex_native import sender_context
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hooks_settings
+
+    generation = policy_allow_cache.generation(tmp_path)
+    policy_allow_cache.record(
+        tmp_path,
+        generation,
+        {"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60},
+        time.time(),
+    )
+    settings = _codex_policy_hooks_settings(
+        tmp_path,
+        "/definitely-missing-python",
+        sender_context_public_key="pinned-public-key",
+    )
+    command = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    payload = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hello"})
+
+    clean = subprocess.run(command, shell=True, input=payload, text=True, capture_output=True)
+    assert clean.returncode == 0
+    assert clean.stdout == ""
+
+    (tmp_path / sender_context.CODEX_SENDER_CONTEXT_QUEUE_FILE).write_text("{}")
+    attributed = subprocess.run(command, shell=True, input=payload, text=True, capture_output=True)
+    assert attributed.returncode != 0
+
+
 def test_sender_context_hook_returns_additional_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

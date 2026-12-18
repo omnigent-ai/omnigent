@@ -54,7 +54,12 @@ from omnigent.inner.executor import (
     TextChunk,
     TurnComplete,
 )
-from omnigent.inner.native_attachments import attachment_cache_dir, framework_text_notice_block
+from omnigent.inner.native_attachments import (
+    SENDER_CONTEXT_METADATA_KEY,
+    attachment_cache_dir,
+    framework_notice_block,
+    framework_text_notice_block,
+)
 from omnigent.native.input_diagnostics import input_delivery_scope
 
 # A 1x1 transparent PNG, base64-encoded — a real decodable image small
@@ -90,6 +95,7 @@ async def test_sender_context_is_carried_separately_on_start_and_steer(
         write_bridge_state(tmp_path, replace(state, active_turn_id=active_turn_id))
     content = [
         {"type": "input_text", "text": "hello"},
+        framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
         framework_text_notice_block("Message sender: Alice"),
     ]
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
@@ -163,7 +169,15 @@ async def test_senderless_prompt_queues_a_fail_closed_sentinel(
     events = [
         event
         async for event in CodexNativeExecutor(bridge_dir=tmp_path).run_turn(
-            [{"role": "user", "content": [{"type": "input_text", "text": "same"}]}],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "same"},
+                        framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
+                    ],
+                }
+            ],
             [],
             "",
         )
@@ -172,6 +186,42 @@ async def test_senderless_prompt_queues_a_fail_closed_sentinel(
     assert [type(event) for event in events] == [TurnComplete]
     assert len(captured) == 1
     assert captured[0]["sender"] == ""
+
+
+async def test_sender_notice_without_trusted_gate_marker_skips_queue_io(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _FakeCodexNativeClient.requests = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _FakeCodexNativeClient,
+    )
+    monkeypatch.setenv(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "runner-secret")
+    monkeypatch.setattr(
+        codex_native_executor,
+        "add_sender_context_record",
+        lambda *_args, **_kwargs: pytest.fail("an unmarked sender notice must fail closed"),
+    )
+    _start_state(tmp_path)
+
+    events = [
+        event
+        async for event in CodexNativeExecutor(bridge_dir=tmp_path).run_turn(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "same"},
+                        framework_text_notice_block("Message sender: Alice"),
+                    ],
+                }
+            ],
+            [],
+            "",
+        )
+    ]
+
+    assert [type(event) for event in events] == [TurnComplete]
 
 
 async def test_failed_senderless_sentinel_poison_blocks_stale_attribution(
@@ -221,7 +271,15 @@ async def test_failed_senderless_sentinel_poison_blocks_stale_attribution(
     events = [
         event
         async for event in CodexNativeExecutor(bridge_dir=tmp_path).run_turn(
-            [{"role": "user", "content": [{"type": "input_text", "text": "same"}]}],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "same"},
+                        framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
+                    ],
+                }
+            ],
             [],
             "",
         )
@@ -2698,6 +2756,7 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
                             "source_metadata": {"width": 4600, "height": 3400},
                         },
                         {"type": "input_text", "text": "inspect this"},
+                        framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
                         framework_text_notice_block("Message sender: Alice"),
                     ],
                 },

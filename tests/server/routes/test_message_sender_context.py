@@ -19,7 +19,12 @@ from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
 from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
 from omnigent.inner.claude_native_executor import _content_to_text
-from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
+from omnigent.inner.native_attachments import (
+    SENDER_CONTEXT_METADATA_KEY,
+    framework_notice_block,
+    framework_notices,
+    framework_text_notice_block,
+)
 from omnigent.runner.app import _prompt_wait_expired_failure
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.prompt import (
@@ -137,10 +142,16 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         sdk_sender_context=sender_context,
     )
     message = sent[-1]["content"]
+    expected = typed
+    if harness == "codex-native" and sender_context:
+        expected = [
+            *expected,
+            framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
+        ]
     if author is None or not sender_context:
-        assert message == typed
+        assert message == expected
     else:
-        assert message == with_notice(typed, author)
+        assert message == with_notice(expected, author)
     if harness == "codex-native":
         transcript = tmp_path / "transcript.jsonl"
         transcript.write_text(
@@ -180,6 +191,36 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         bridge_dir=tmp_path,
     )
     assert [r["message"]["content"] for r in records if r["type"] == "user"] == [text]
+
+
+async def test_codex_sender_marker_uses_project_gate_without_a_sender_notice(
+    sender_session: Any,
+) -> None:
+    _app, store, conv, runner, sent = sender_session
+    conv.harness_override = "codex-native"
+    store.update_conversation(conv.id, harness_override="codex-native")
+    typed = [{"type": "input_text", "text": "replayed"}]
+
+    await _dispatch_session_event_to_runner_impl(
+        conv.id,
+        conv,
+        SessionEventInput(type="message", data={"role": "user", "content": typed}),
+        store,
+        runner,
+        agent_name=None,
+        file_store=None,
+        artifact_store=None,
+        created_by=ALICE,
+        native_terminal_ready=True,
+        notice_sender=ALICE,
+        sender_context=False,
+        sdk_sender_context=True,
+    )
+
+    assert sent[-1]["content"] == [
+        *typed,
+        framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
+    ]
 
 
 @pytest.mark.parametrize("first_enabled", [False, True])
@@ -278,7 +319,12 @@ def test_only_harness_commands_skip_the_sender(
 ) -> None:
     attached = [{"type": attachment, "file_id": "file_1"}] if attachment else []
     typed = [*attached, {"type": "input_text", "text": text}]
-    content = runner_message_content(typed, BOB, harness)
+    content = runner_message_content(
+        typed,
+        BOB,
+        harness,
+        sender_context_enabled=True if harness == "codex-native" else None,
+    )
     assert (content == typed) is command
     if command:
         return
@@ -993,6 +1039,62 @@ async def test_ordinary_project_runner_post_adds_no_sender_reads(
         # The runtime-origin gate is main's one existing read. Sender decoration
         # must reuse the ordinary-project result rather than adding another.
         assert sender_context_reads == 1
+        assert framework_notices(sent[-1]["content"]) == []
+    finally:
+        await runner.aclose()
+
+
+async def test_factory_codex_runner_replay_reuses_origin_gate_for_sender_marker(
+    sender_session: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    app, store, parent, _, sent = sender_session
+    conv = store.create_conversation(
+        parent_conversation_id=parent.id, project_id=parent.project_id
+    )
+    conv.harness_override = "codex-native"
+    store.update_conversation(conv.id, harness_override="codex-native")
+    token = "runner-token"
+    store.set_runner_id(conv.id, token_bound_runner_id(token))
+    sender_context_reads = 0
+
+    async def factory_sender_context(*_args: Any, **_kwargs: Any) -> bool:
+        nonlocal sender_context_reads
+        sender_context_reads += 1
+        return True
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events.session_sender_context",
+        factory_sender_context,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
+    )
+    runner = _stub_runner(monkeypatch, sent)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as client:
+            response = await client.post(
+                f"/v1/sessions/{conv.id}/events",
+                json=_message("replayed"),
+                headers={"X-Forwarded-Email": ALICE, RUNNER_TUNNEL_TOKEN_HEADER: token},
+            )
+        assert response.is_success, response.text
+        assert sender_context_reads == 1
+        assert sent, response.json()
+        assert sent[-1]["content"][-1] == framework_notice_block(
+            {SENDER_CONTEXT_METADATA_KEY: True}
+        )
         assert framework_notices(sent[-1]["content"]) == []
     finally:
         await runner.aclose()

@@ -65,6 +65,7 @@ from omnigent.harnesses.codex_native.sender_context import (
     CODEX_SENDER_CONTEXT_KEY_ENV_VAR,
     SenderContextUnavailable,
     disable_sender_context,
+    sender_context_sentinel_needed,
 )
 from omnigent.harnesses.codex_native.sender_context import (
     add_record as add_sender_context_record,
@@ -98,6 +99,7 @@ from omnigent.inner.executor import (
 )
 from omnigent.inner.native_attachments import (
     FRAMEWORK_NOTICE_BLOCK_TYPE,
+    SENDER_CONTEXT_METADATA_KEY,
     attachment_reference_line,
     codex_resize_metadata_path,
     materialize_attachment,
@@ -634,12 +636,15 @@ async def _native_delivery_with_sender_context(
     *,
     bridge_dir: Path,
     input_items: list[dict[str, object]],
-    sender_context: str,
+    sender_context: str | None,
 ) -> CodexMessage | None:
     """Deliver one prompt while exposing only a correlated, signed sender notice."""
     record_id: str | None = None
     signing_key = os.environ.get(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "")
-    if signing_key:
+    needs_record = sender_context is not None or (
+        bool(signing_key) and await asyncio.to_thread(sender_context_sentinel_needed, bridge_dir)
+    )
+    if signing_key and needs_record:
         try:
             record_id = await asyncio.to_thread(
                 add_sender_context_record,
@@ -647,7 +652,7 @@ async def _native_delivery_with_sender_context(
                 thread_id=state.thread_id,
                 turn_id=state.active_turn_id,
                 input_items=input_items,
-                sender=sender_context,
+                sender=sender_context or "",
                 signing_key=signing_key,
             )
         except (OSError, SenderContextUnavailable):
@@ -700,7 +705,7 @@ async def _start_codex_turn(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
-    sender_context: str = "",
+    sender_context: str | None = None,
 ) -> NativeTurnAcceptance | None:
     """Apply optional settings and start one Codex turn on an idle thread."""
     settings_overrides = dict(settings_overrides)
@@ -779,7 +784,7 @@ async def _request_codex_turn_start(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     *,
-    sender_context: str = "",
+    sender_context: str | None = None,
 ) -> str | None:
     """
     Send ``turn/start`` and record the turn id Codex acknowledges.
@@ -829,7 +834,7 @@ async def _steer_codex_turn(
     bridge_dir: Path,
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
-    sender_context: str = "",
+    sender_context: str | None = None,
 ) -> NativeTurnAcceptance | None:
     """Steer one bridge-recorded active Codex turn."""
     assert state.active_turn_id is not None
@@ -1016,7 +1021,7 @@ async def _inject_codex_turn(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
-    sender_context: str = "",
+    sender_context: str | None = None,
 ) -> NativeTurnAcceptance | None:
     """Retain input while a standalone shell or explicitly refused compaction settles."""
     state = await _wait_for_shell_completion(client, bridge_dir, state)
@@ -1106,7 +1111,7 @@ async def _inject_codex_turn_once(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
-    sender_context: str = "",
+    sender_context: str | None = None,
 ) -> NativeTurnAcceptance | None:
     """Steer an active turn or start one, recovering one proven stale steer."""
     if state.active_turn_id is None:
@@ -1787,10 +1792,19 @@ def _latest_user_content(messages: list[Message]) -> object:
     return None
 
 
-def _written_framework_context(content: object) -> str:
-    """Return server-written context blocks, excluding attachment metadata."""
+def _written_framework_context(content: object) -> str | None:
+    """Return trusted sender context, or ``None`` when its project gate is off."""
     if not isinstance(content, list):
-        return ""
+        return None
+    enabled = any(
+        isinstance(block, dict)
+        and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
+        and isinstance((metadata := block.get("source_metadata")), dict)
+        and metadata.get(SENDER_CONTEXT_METADATA_KEY) is True
+        for block in content
+    )
+    if not enabled:
+        return None
     return "\n\n".join(
         context
         for block in content

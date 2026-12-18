@@ -3865,6 +3865,11 @@ def _codex_submit_context_hook(
     turn_routing: bool,
 ) -> _JsonObject:
     """Build the ordered policy, routing, and sender-context prompt hook."""
+    from omnigent.harnesses.codex_native.sender_context import (
+        CODEX_SENDER_CONTEXT_QUEUE_FILE,
+    )
+    from omnigent.runner.turn_routing import ADVERTISEMENT_FILE
+
     command = [
         python_executable or sys.executable,
         "-I",
@@ -3878,9 +3883,13 @@ def _codex_submit_context_hook(
     ]
     if turn_routing:
         command.append("--turn-routing")
+    composite = shlex.join(command)
+    queue = shlex.quote(str(bridge_dir / CODEX_SENDER_CONTEXT_QUEUE_FILE))
+    router = shlex.quote(str(bridge_dir / ADVERTISEMENT_FILE))
+    policy = _codex_policy_hook_command(bridge_dir, python_executable)
     return {
         "type": "command",
-        "command": shlex.join(command),
+        "command": (f"if [ -s {queue} ] || [ -r {router} ]; then {composite}; else {policy}; fi"),
         "timeout": _POLICY_HOOK_TIMEOUT_SECONDS,
     }
 

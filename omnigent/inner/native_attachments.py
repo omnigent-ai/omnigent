@@ -51,6 +51,7 @@ _FILENAME_UNSAFE = re.compile(r"[\[\]\x00-\x1f\x7f\ud800-\udfff]")
 _MAX_FILENAME_BYTES = 200
 _MAX_FILENAME_SUFFIX_CHARS = 16
 FRAMEWORK_NOTICE_BLOCK_TYPE = "_omnigent_framework_notice"
+SENDER_CONTEXT_METADATA_KEY = "sender_context"
 
 # Maps a data-URI MIME type to the file extension used when no filename
 # is supplied, e.g. ``"image/png"`` -> ``".png"``.
