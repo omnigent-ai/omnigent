@@ -497,7 +497,8 @@ class InProcessRoleSessions:
                             del self._starts[key]
                     continue
             result = await asyncio.shield(entry.task)
-            if joined or not isinstance(request, LocalManagedRoleSessionRequest):
+            # bind() checks authority itself; check here whenever it did not run.
+            if joined or not isinstance(result, LocalRoleSessionReply):
                 try:
                     await self._validate_authority(request)
                 except Exception:

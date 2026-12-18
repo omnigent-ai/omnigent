@@ -6610,6 +6610,7 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         "move-failed",
         "lost-bind",
         "remote",
+        "unbound",
         "connected-host",
     ],
 )
@@ -6711,6 +6712,28 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
             return RoleSessionReply.model_validate_json(reply.model_dump_json())
 
         app.state.role_sessions = SimpleNamespace(create=remote_create)
+    elif placement == "unbound":
+        # A local managed create that never reaches bind() must still check authority.
+        session_create = app.state.session_create
+        candidates = []
+
+        async def create_without_bind(context, *args, **kwargs):
+            del context.state.bind_role_session
+            candidates.append(await session_create(context, *args, **kwargs))
+            return candidates[-1]
+
+        async def refuse(request):
+            raise OmnigentError("Account authority is unavailable", code=ErrorCode.UNAUTHORIZED)
+
+        monkeypatch.setattr(app.state, "session_create", create_without_bind)
+        monkeypatch.setattr(app.state.role_sessions, "_validate_authority", refuse)
+        refused = await _start(client, pid, "orchestrator", headers)
+        assert refused.status_code == 401, refused.text
+        bind.assert_not_called()
+        [candidate] = candidates
+        assert store.get_conversation(candidate.id).archived
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id is None
+        return
 
     started = await _start(client, pid, "orchestrator", headers)
     assert started.status_code == 200, started.text
