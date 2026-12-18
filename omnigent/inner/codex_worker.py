@@ -30,6 +30,7 @@ from .sandbox import (
 _FRAMEWORK_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 BROKERED_CODEX_AUTH_COMMAND = f'printf %s "${CODEX_GATEWAY_TOKEN_ENV}"'
 BROKERED_CODEX_ENV = "OMNIGENT_CODEX_BROKERED_GATEWAY"
+BROKERED_CODEX_RESPONSES_PATH_ENV = "OMNIGENT_CODEX_BROKERED_RESPONSES_PATH"
 BROKERED_CODEX_ALLOWED_ENV = frozenset(
     {
         "PATH",
@@ -184,16 +185,26 @@ def prepare_codex_worker(
         ):
             raise ValueError("brokered Codex gateway requires one bearer token binding")
         source = bindings[0].source
-        if source.kind not in ("file", "unix_socket") or source.refresh_interval_seconds is None:
-            raise ValueError("brokered Codex gateway requires a renewable file/socket source")
+        # The serialized sandbox policy is host-owned transport. Agent-authored
+        # managed sources are rejected before this worker is constructed.
+        renewable_source = (
+            source.kind in ("file", "unix_socket") and source.refresh_interval_seconds is not None
+        ) or source.kind == "databricks_profile"
+        if not renewable_source:
+            raise ValueError(
+                "brokered Codex gateway requires a renewable file/socket source or "
+                "Databricks profile source"
+            )
         host_rules = [
             rule for rule in parse_rules(egress_rules) if rule._host_matches(bindings[0].host)
         ]
+        expected_responses_path = worker_env.get(BROKERED_CODEX_RESPONSES_PATH_ENV)
         if len(host_rules) != 1 or (
             host_rules[0].host_pattern != bindings[0].host
             or host_rules[0].methods != frozenset({"POST"})
-            or not host_rules[0].path_pattern.endswith("/responses")
-            or "*" in host_rules[0].path_pattern
+            or not expected_responses_path
+            or host_rules[0].path_pattern != expected_responses_path
+            or any(character in host_rules[0].path_pattern for character in "*?[")
         ):
             raise ValueError("brokered Codex gateway requires one exact POST Responses route")
         broker_proxy = CredentialProxySpec(entries=bindings)
@@ -280,6 +291,7 @@ def prepare_codex_worker(
                     parent_env=parent_env,
                     sandbox=policy,
                     cwd=cwd,
+                    allow_managed_codex_gateway=True,
                 )
                 if CODEX_GATEWAY_TOKEN_ENV not in credential_runtime.helper_env_updates:
                     raise ValueError("brokered Codex gateway token placeholder is unavailable")

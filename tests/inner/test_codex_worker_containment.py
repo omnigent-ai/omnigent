@@ -10,7 +10,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
@@ -18,6 +18,7 @@ from omnigent.inner.codex_executor import _CodexAppServerSession
 from omnigent.inner.codex_worker import (
     _BROKERED_AUTH_SECRET_ENV,
     BROKERED_CODEX_ENV,
+    BROKERED_CODEX_RESPONSES_PATH_ENV,
     CODEX_GATEWAY_TOKEN_ENV,
     prepare_codex_catalog_probe,
     prepare_codex_worker,
@@ -391,8 +392,9 @@ def test_non_signer_egress_rules_route_only_through_owned_proxy(
     assert not egress_tmpdir.exists()
 
 
+@pytest.mark.parametrize("source_kind", ["file", "databricks_profile"])
 def test_brokered_gateway_rewrites_only_parent_secret(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, short_tmp_parent: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, short_tmp_parent: Path, source_kind: str
 ) -> None:
     codex = tmp_path / "codex"
     codex.touch()
@@ -407,14 +409,27 @@ def test_brokered_gateway_rewrites_only_parent_secret(
         ca_bundle_path=egress_dir / "ca.pem",
         auth_token="local-relay-token",
     )
-    token_file = short_tmp_parent / "model-token"
-    token_file.write_text("real-parent-token")
+    if source_kind == "file":
+        token_file = short_tmp_parent / "model-token"
+        token_file.write_text("real-parent-token")
+        source = CredentialSourceSpec(
+            kind="file", path=str(token_file), refresh_interval_seconds=300
+        )
+    else:
+        source = CredentialSourceSpec(
+            kind="databricks_profile",
+            databricks_profile="security-profile",
+            workspace_host="https://workspace.example.com",
+        )
+        # Profile and SDK validation are covered in test_credential_proxy.
+        managed_secret = Mock(return_value=lambda: "real-parent-token")
+        monkeypatch.setattr(
+            "omnigent.inner.credential_proxy._managed_databricks_profile_secret", managed_secret
+        )
     binding = CredentialProxyEntry(
         host="model.example.com",
         scheme="bearer",
-        source=CredentialSourceSpec(
-            kind="file", path=str(token_file), refresh_interval_seconds=300
-        ),
+        source=source,
         inject_env=[CODEX_GATEWAY_TOKEN_ENV],
     )
     credentials = CredentialProxySpec(
@@ -444,6 +459,7 @@ def test_brokered_gateway_rewrites_only_parent_secret(
         "PATH": os.environ["PATH"],
         "CODEX_HOME": str(codex_home),
         BROKERED_CODEX_ENV: "1",
+        BROKERED_CODEX_RESPONSES_PATH_ENV: "/cyber/v1/responses",
         "DATABRICKS_TOKEN": "ambient-token",
         "OPENAI_API_KEY": "ambient-key",
         "XDG_CONFIG_HOME": "/host/config",
@@ -486,8 +502,15 @@ def test_brokered_gateway_rewrites_only_parent_secret(
         assert "XDG_CONFIG_HOME" not in worker_env
         assert "SSH_AUTH_SOCK" not in worker_env
         assert "GH_CONFIG_DIR" not in worker_env
+        assert BROKERED_CODEX_RESPONSES_PATH_ENV not in worker_env
         assert worker_env["HOME"] == str(codex_home)
         assert worker_env["TMPDIR"] == str(codex_home)
+        if source_kind == "databricks_profile":
+            # The worker policy lets the adapter reject a sandbox-writable CLI.
+            managed_secret.assert_called_once_with(
+                "security-profile", "https://workspace.example.com", sandbox=ANY
+            )
+            assert managed_secret.call_args.kwargs["sandbox"].active
     finally:
         worker.close()
 
@@ -539,15 +562,16 @@ def test_egress_setup_rolls_back_before_return(
     credentials = None
     if failure_stage == "credential":
         worker_env[BROKERED_CODEX_ENV] = "1"
+        worker_env[BROKERED_CODEX_RESPONSES_PATH_ENV] = "/v1/responses"
         credentials = CredentialProxySpec(
             entries=[
                 CredentialProxyEntry(
                     host="api.example.com",
                     scheme="bearer",
                     source=CredentialSourceSpec(
-                        kind="file",
-                        path=str(tmp_path / "model-token"),
-                        refresh_interval_seconds=300,
+                        kind="databricks_profile",
+                        databricks_profile="security-profile",
+                        workspace_host="https://workspace.example.com",
                     ),
                     inject_env=[CODEX_GATEWAY_TOKEN_ENV],
                 )
@@ -590,6 +614,7 @@ def test_egress_setup_rolls_back_before_return(
         assert failure.value is diagnostic
         assert failure.value.__cause__ is None
         prepare_credentials.assert_called_once()
+        assert prepare_credentials.call_args.kwargs["allow_managed_codex_gateway"] is True
     else:
         assert failure.value.__cause__ is diagnostic
         prepare_credentials.assert_not_called()
@@ -662,6 +687,53 @@ def test_worker_rejects_unsupported_credentials_before_side_effects(
     create_launcher.assert_not_called()
     create_tmpdir.assert_not_called()
     assert not marker.exists()
+
+
+def test_brokered_gateway_rejects_different_responses_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    token_file = tmp_path / "model-token"
+    token_file.write_text("parent-token")
+    credentials = CredentialProxySpec(
+        entries=[
+            CredentialProxyEntry(
+                host="model.example.com",
+                scheme="bearer",
+                source=CredentialSourceSpec(
+                    kind="file", path=str(token_file), refresh_interval_seconds=300
+                ),
+                inject_env=[CODEX_GATEWAY_TOKEN_ENV],
+            )
+        ]
+    )
+    start_proxy = Mock()
+    monkeypatch.setattr(
+        "omnigent.inner.codex_worker.resolve_sandbox", lambda *_: _active_policy(tmp_path)
+    )
+    monkeypatch.setattr("omnigent.inner.codex_worker.start_egress_proxy", start_proxy)
+    worker_env = {
+        "PATH": os.environ["PATH"],
+        BROKERED_CODEX_ENV: "1",
+        BROKERED_CODEX_RESPONSES_PATH_ENV: "/cyber/v1/responses",
+    }
+
+    with pytest.raises(ValueError, match="one exact POST Responses route"):
+        prepare_codex_worker(
+            codex_path=str(tmp_path / "codex"),
+            cwd=tmp_path,
+            codex_home=tmp_path / "codex-home",
+            os_env=OSEnvSpec(
+                sandbox=OSEnvSandboxSpec(
+                    type="darwin_seatbelt",
+                    egress_rules=["POST model.example.com/other/responses"],
+                    credential_proxy=credentials,
+                )
+            ),
+            spawn_env_names=list(worker_env),
+            worker_env=worker_env,
+        )
+
+    start_proxy.assert_not_called()
 
 
 def test_signer_readiness_adds_only_relay_and_public_ca(

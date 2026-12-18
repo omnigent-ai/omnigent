@@ -48,7 +48,11 @@ from omnigent.inner.codex_goal_command import (
     GOAL_OBJECTIVE_MAX_CHARS,
     goal_objective_length_error,
 )
-from omnigent.inner.codex_worker import BROKERED_CODEX_AUTH_COMMAND, BROKERED_CODEX_ENV
+from omnigent.inner.codex_worker import (
+    BROKERED_CODEX_AUTH_COMMAND,
+    BROKERED_CODEX_ENV,
+    BROKERED_CODEX_RESPONSES_PATH_ENV,
+)
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     INTERRUPTION_MARKER_TEXT,
@@ -135,8 +139,16 @@ def test_brokered_home_loads_only_bundle_skills(
     assert [path.name for path in (target / "skills").iterdir()] == ["intended-skill"]
 
 
+# A root base URL routes to /responses, matching the workflow's egress rule.
+@pytest.mark.parametrize(
+    "base_url,responses_path",
+    [
+        ("https://model.example.com/cyber/v1", "/cyber/v1/responses"),
+        ("https://model.example.com", "/responses"),
+    ],
+)
 def test_brokered_gateway_removes_inherited_auth_environment(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, base_url: str, responses_path: str
 ) -> None:
     monkeypatch.setenv("DATABRICKS_BEARER", "real-databricks-token")
     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "real-client-secret")
@@ -174,12 +186,13 @@ def test_brokered_gateway_removes_inherited_auth_environment(
         gateway=True,
         brokered_gateway=True,
         gateway_host="https://model.example.com",
-        base_url_override="https://model.example.com/cyber/v1",
+        base_url_override=base_url,
         gateway_auth_command=BROKERED_CODEX_AUTH_COMMAND,
         enable_web_search=False,
         disable_native_tools=True,
     )
     assert executor._env[BROKERED_CODEX_ENV] == "1"
+    assert executor._env[BROKERED_CODEX_RESPONSES_PATH_ENV] == responses_path
     assert not any(key.startswith("DATABRICKS_") for key in executor._env)
     assert "OPENAI_API_KEY" not in executor._env
     assert "OPENAI_ORG_ID" not in executor._env

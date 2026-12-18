@@ -386,6 +386,33 @@ def test_jcode_binding_avoids_connect_and_isolates_session_config(
     broker.assert_not_called()
 
 
+def test_jcode_rejects_structured_databricks_auth_with_codex_guidance() -> None:
+    profile = {
+        "providers": {
+            "gateway": {
+                "kind": "gateway",
+                "openai": {
+                    "base_url": "https://gateway.example/v1",
+                    "wire_api": "responses",
+                    "auth": {
+                        "type": "databricks",
+                        "workspace_host": "https://workspace.example.com",
+                        "profile": "security-profile",
+                    },
+                    "models": {"default": "model-a"},
+                },
+            }
+        },
+        "inference": {"harnesses": {"jcode": {"provider": "gateway"}}},
+    }
+
+    with (
+        inference_config_scope(profile),
+        pytest.raises(OmnigentError, match="supported only by brokered Codex"),
+    ):
+        _build_acp_cli_spawn_env(_spec("jcode"), harness="jcode", session_id="session")
+
+
 def test_saved_runner_config_keeps_old_route_after_host_profile_edit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
