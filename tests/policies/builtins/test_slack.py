@@ -8,6 +8,8 @@ Tests for the built-in Slack policy (:mod:`omnigent.policies.builtins.slack`).
   because the looked-up channel ID has to survive an engine rebuild.
 - The two-policy journey also runs a real engine: both policies write the same
   state key, and the one that reads only public channels must not trust the other.
+- The direct-message cases run the callable directly: which conversations
+  ``allow_direct_messages`` opens, and what a lookup result teaches.
 - The registry case covers discovery and schema validation.
 """
 
@@ -20,7 +22,9 @@ import pytest
 
 from omnigent.policies.builtins.slack import (
     CHANNEL_NAME_IDS_STATE_KEY,
+    DIRECT_MESSAGE_IDS_STATE_KEY,
     MAX_CHANNEL_NAME_IDS,
+    MAX_DIRECT_MESSAGE_IDS,
     slack_policy,
 )
 from omnigent.policies.function import resolve_function_policy
@@ -39,6 +43,7 @@ _WATCHED = "C0WATCHED01"
 _OTHER = "C0OTHER0001"
 _DIRECT_MESSAGE = "D0DIRECT001"
 _PRIVATE = "C0PRIVATE01"
+_GROUP_DIRECT_MESSAGE = "C0GROUPDM01"
 
 
 def _decision(
@@ -423,6 +428,79 @@ async def test_a_public_only_policy_does_not_trust_what_a_permissive_one_learned
     assert await _history(rebuilt, _WATCHED) == PolicyAction.ALLOW
 
 
+def test_direct_messages_are_readable_only_when_allowed() -> None:
+    def history(channel: str) -> dict[str, Any]:
+        return {"endpoint": "conversations.history", "params": {"channel": channel}}
+
+    shown = {DIRECT_MESSAGE_IDS_STATE_KEY: [_GROUP_DIRECT_MESSAGE]}
+    # What a direct-message automation gets: no channel, direct messages only.
+    direct_only = {"read_channels": [], "allow_private": False, "allow_direct_messages": True}
+
+    assert _decision(_READ, history(_DIRECT_MESSAGE), **direct_only) == "abstain"
+    assert _decision(_READ, history(_GROUP_DIRECT_MESSAGE), **direct_only) == "DENY"
+    assert (
+        _decision(_READ, history(_GROUP_DIRECT_MESSAGE), session_state=shown, **direct_only)
+        == "abstain"
+    )
+    # Channels, public or private, and search stay closed.
+    assert _decision(_READ, history(_WATCHED), **direct_only) == "DENY"
+    assert _decision(_READ, history(_PRIVATE), session_state=shown, **direct_only) == "DENY"
+    assert _decision(_READ, {"endpoint": "search.messages"}, **direct_only) == "DENY"
+    # Without the option the same reads are refused, whatever another policy recorded.
+    closed = {"read_channels": [], "allow_private": False}
+    assert _decision(_READ, history(_DIRECT_MESSAGE), **closed) == "DENY"
+    assert (
+        _decision(_READ, history(_GROUP_DIRECT_MESSAGE), session_state=shown, **closed) == "DENY"
+    )
+    # It adds to the listed channels; it does not replace them.
+    assert _decision(_READ, history(_WATCHED), allow_direct_messages=True) == "abstain"
+    assert _decision(_READ, history(_DIRECT_MESSAGE), allow_direct_messages=True) == "abstain"
+
+
+def test_only_a_lookup_result_teaches_a_group_direct_message() -> None:
+    policy = slack_policy(read_channels=[], allow_direct_messages=True)
+    group = json.dumps({"ok": True, "channel": {"id": _GROUP_DIRECT_MESSAGE, "is_mpim": True}})
+
+    def learned(
+        tool: str, method: str, result: str = group, state: dict[str, Any] | None = None
+    ) -> list[str] | None:
+        """The group direct-message IDs kept after the result, or None when unchanged."""
+        event = tool_result_event(tool, result, state, {"endpoint": method})
+        updates = (policy(event) or {}).get("state_updates", [])
+        assert all(update["key"] == DIRECT_MESSAGE_IDS_STATE_KEY for update in updates)
+        return updates[0]["value"] if updates else None
+
+    assert learned(_READ, "conversations.info") == [_GROUP_DIRECT_MESSAGE]
+    assert learned(_WRITE, "conversations.open") == [_GROUP_DIRECT_MESSAGE]
+    listed = json.dumps(
+        {"channels": [{"id": _GROUP_DIRECT_MESSAGE, "is_mpim": True}, {"id": _WATCHED}]}
+    )
+    assert learned(_READ, "users.conversations", listed) == [_GROUP_DIRECT_MESSAGE]
+    # A message that quotes a conversation object is not a lookup, and neither is another tool's.
+    assert learned(_READ, "conversations.history") is None
+    assert learned("mcp__other__search", "conversations.info") is None
+    # A channel, or a result that does not say, teaches nothing.
+    channel = json.dumps({"channel": {"id": _PRIVATE, "is_private": True, "is_mpim": False}})
+    assert learned(_READ, "conversations.info", channel) is None
+    unsaid = json.dumps({"channel": {"id": _GROUP_DIRECT_MESSAGE}})
+    assert learned(_READ, "conversations.info", unsaid) is None
+    # A later result showing the ID is something else forgets it.
+    known = {DIRECT_MESSAGE_IDS_STATE_KEY: [_GROUP_DIRECT_MESSAGE]}
+    assert learned(_READ, "conversations.info", unsaid, known) == []
+    assert learned(_READ, "conversations.info", state=known) is None
+    # The newest IDs are kept.
+    crowded = {
+        DIRECT_MESSAGE_IDS_STATE_KEY: [f"C0GROUP{n:04d}" for n in range(MAX_DIRECT_MESSAGE_IDS)]
+    }
+    kept = learned(_READ, "conversations.info", state=crowded)
+    assert kept is not None and len(kept) == MAX_DIRECT_MESSAGE_IDS
+    assert kept[0] == "C0GROUP0001" and kept[-1] == _GROUP_DIRECT_MESSAGE
+    # A policy that does not allow direct messages records none.
+    channels_only = slack_policy(read_channels=["eng-support"])
+    event = tool_result_event(_READ, group, None, {"endpoint": "conversations.info"})
+    assert channels_only(event) is None
+
+
 def test_the_registry_offers_the_policy() -> None:
     load_registry()
     entry = get_entry(_HANDLER)
@@ -434,4 +512,5 @@ def test_the_registry_offers_the_policy() -> None:
         )
         is None
     )
+    assert validate_factory_params(_HANDLER, {"allow_direct_messages": True}) is None
     assert validate_factory_params(_HANDLER, {"read_channels": "eng"}) is not None

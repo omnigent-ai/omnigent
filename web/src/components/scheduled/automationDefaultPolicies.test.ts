@@ -8,6 +8,7 @@ import {
   changedPolicyDraft,
   defaultAutomationPolicies,
   defaultSlackPolicyName,
+  defaultsForSlackDirectMessages,
   draftPolicies,
   sameSlackChannels,
   unlistedServicesWarning,
@@ -76,6 +77,35 @@ describe("withWatchedSlackChannels", () => {
     expect(withWatchedSlackChannels(own, "slack_watched_channels", ["eng"])).toBe(own);
     expect(withWatchedSlackChannels(policies, null, ["eng"])).toBe(policies);
     expect(withWatchedSlackChannels([], "slack_watched_channels", ["eng"])).toEqual([]);
+  });
+});
+
+describe("defaultsForSlackDirectMessages", () => {
+  const defaults = defaultAutomationPolicies(REGISTRY);
+  const opensDirectMessages = REGISTRY.map((candidate) =>
+    candidate.handler === SLACK_POLICY_HANDLER
+      ? {
+          ...candidate,
+          params_schema: { properties: { allow_direct_messages: { type: "boolean" } } },
+        }
+      : candidate,
+  );
+
+  it("has the Slack default read direct messages and no channel", () => {
+    expect(defaultsForSlackDirectMessages(defaults, opensDirectMessages)).toEqual([
+      { name: "session_containment", handler: "pkg.contain" },
+      {
+        name: "slack_watched_channels",
+        handler: SLACK_POLICY_HANDLER,
+        factoryParams: { read_channels: [], allow_direct_messages: true },
+      },
+    ]);
+  });
+
+  it("leaves the Slack default out on a server whose policy cannot open direct messages", () => {
+    expect(defaultsForSlackDirectMessages(defaults, REGISTRY)).toEqual([
+      { name: "session_containment", handler: "pkg.contain" },
+    ]);
   });
 });
 

@@ -13,6 +13,10 @@ sent through the write tool is treated as a read:
 - Posting (:data:`POST_METHODS`) is allowed unless ``allow_post`` is false.
 - Every other method, such as ``search.messages``, is denied, because it is not
   limited to one channel.
+- With ``allow_direct_messages``, the same message reads are also allowed in the
+  caller's direct messages: a one-to-one direct message, whose ID starts with
+  ``D``, and a group direct message once a lookup result has shown the ID is one.
+  It names no people, so every direct message the caller is in is readable.
 
 A channel may be listed by ID (``C0123ABCD``) or by name (``eng-support``). The
 history methods take an ID, so a channel listed by name is readable once a lookup
@@ -65,6 +69,9 @@ _NOT_PUBLIC = "other"
 # Entries kept per session, newest last. Only currently listed channels are kept, so
 # the limit is reached only by a policy that lists more channels than this.
 MAX_CHANNEL_NAME_IDS = 200
+# Session-state key for the IDs of group direct messages a lookup showed, newest last.
+DIRECT_MESSAGE_IDS_STATE_KEY = "slack_direct_message_ids"
+MAX_DIRECT_MESSAGE_IDS = 200
 
 # Server prefixes stripped to obtain the canonical tool name, longest first.
 _DEFAULT_TOOL_PREFIXES: tuple[str, ...] = ("mcp__slack__", "slack__")
@@ -120,6 +127,11 @@ POST_METHODS = frozenset(
 
 # A channel, private channel or direct-message ID, e.g. ``C0123ABCD``.
 _CHANNEL_ID = re.compile(r"^[CGD][A-Z0-9]{6,}$")
+# A one-to-one direct message's ID, e.g. ``D0123ABCD``. Only those start with ``D``.
+_DIRECT_MESSAGE_ID = re.compile(r"^D[A-Z0-9]{6,}$")
+# Results that name the caller's conversations: the channel lookups, and opening a
+# direct message, which returns the conversation it opened.
+_DIRECT_MESSAGE_LOOKUP_METHODS = CHANNEL_LOOKUP_METHODS | {"conversations.open"}
 
 
 @dataclass(frozen=True)
@@ -131,6 +143,7 @@ class _SlackConfig:
     :param channel_names: Lowercase names of the channels listed by name.
     :param allow_post: Whether posting is allowed.
     :param allow_private: Whether listed private channels and direct messages are readable.
+    :param allow_direct_messages: Whether the caller's direct messages are readable.
     :param deny_reason: Reason prefix for DENY decisions.
     """
 
@@ -138,6 +151,7 @@ class _SlackConfig:
     channel_names: frozenset[str]
     allow_post: bool
     allow_private: bool
+    allow_direct_messages: bool
     deny_reason: str
 
 
@@ -197,7 +211,24 @@ def _readable_channel_ids(event: PolicyEvent, config: _SlackConfig) -> set[str]:
         # Another Slack policy may have recorded the entry, so its visibility decides.
         if config.allow_private or visibility == _PUBLIC:
             readable.add(channel_id)
+    if config.allow_direct_messages:
+        readable.update(_known_direct_message_ids(event))
     return readable
+
+
+def _known_direct_message_ids(event: PolicyEvent) -> list[str]:
+    """
+    The group direct messages a lookup has shown this session, oldest first.
+
+    :param event: The policy event, for its ``session_state``.
+    :returns: Their IDs, e.g. ``["C0GROUPDM01"]``.
+    """
+    known = (event.get("session_state") or {}).get(DIRECT_MESSAGE_IDS_STATE_KEY)
+    return [
+        channel_id
+        for channel_id in (known if isinstance(known, list) else [])
+        if isinstance(channel_id, str) and _CHANNEL_ID.match(channel_id)
+    ]
 
 
 def _entry_fields(entry: str) -> tuple[str, str, str]:
@@ -264,6 +295,14 @@ def _method_denial(
     channel = params.get("channel") if isinstance(params, dict) else None
     if isinstance(channel, str) and channel in readable:
         return None
+    if config.allow_direct_messages:
+        if isinstance(channel, str) and _DIRECT_MESSAGE_ID.match(channel):
+            return None
+        return (
+            "Reading is limited to direct messages and this policy's channels. A group "
+            "direct message becomes readable after a lookup, such as conversations.info "
+            "with its ID, shows it is one."
+        )
     if not config.allow_private:
         return (
             "Reading is limited to this policy's public channels. A listed channel "
@@ -403,11 +442,54 @@ def _record_looked_up_channels(
     }
 
 
+def _record_direct_messages(
+    event: PolicyEvent, prefixes: tuple[str, ...]
+) -> PolicyResponse | None:
+    """
+    Record the group direct messages a lookup result shows, and forget an ID a later
+    result shows is something else. One-to-one direct messages need no record:
+    their IDs say what they are.
+
+    :param event: A ``tool_result`` event.
+    :param prefixes: Server prefixes for canonicalization.
+    :returns: ALLOW with a SET ``state_updates`` entry when the kept IDs change,
+        or ``None``.
+    """
+    raw_tool = event.get("target")
+    request = event.get("request_data")
+    if not isinstance(raw_tool, str) or not isinstance(request, dict):
+        return None
+    canonical = canonical_tool_name(raw_tool, prefixes)
+    if canonical not in _SINGLE_CALL_TOOLS and canonical not in _BATCH_CALL_TOOLS:
+        return None
+    arguments = request.get("arguments")
+    method = arguments.get("endpoint") if isinstance(arguments, dict) else None
+    if method not in _DIRECT_MESSAGE_LOOKUP_METHODS:
+        return None
+    shown: dict[str, bool] = {}
+    for channel in _channels_in(parse_result_payload(event.get("data"))):
+        channel_id = channel.get("id")
+        if isinstance(channel_id, str) and _CHANNEL_ID.match(channel_id):
+            shown[channel_id] = channel.get("is_mpim") is True
+    known = _known_direct_message_ids(event)
+    # An ID the result shows again moves to the end, or is dropped when it is no longer one.
+    kept = [channel_id for channel_id in known if channel_id not in shown]
+    kept += sorted(channel_id for channel_id, is_group in shown.items() if is_group)
+    kept = kept[-MAX_DIRECT_MESSAGE_IDS:]
+    if kept == known:
+        return None
+    return {
+        "result": "ALLOW",
+        "state_updates": [{"key": DIRECT_MESSAGE_IDS_STATE_KEY, "action": "set", "value": kept}],
+    }
+
+
 def slack_policy(
     *,
     read_channels: list[str] | None = None,
     allow_post: bool = True,
     allow_private: bool = False,
+    allow_direct_messages: bool = False,
     tool_prefixes: list[str] | None = None,
     deny_reason: str = "Slack operation blocked by policy.",
 ) -> Callable[[PolicyEvent], PolicyResponse | None]:
@@ -419,6 +501,8 @@ def slack_policy(
     :param allow_post: Whether the agent may post, edit and react. Default ``True``.
     :param allow_private: Whether listed private channels and direct messages may
         be read. Default ``False``: only channels a lookup shows are public.
+    :param allow_direct_messages: Whether the caller's direct messages and group
+        direct messages may be read, whichever channels are listed. Default ``False``.
     :param tool_prefixes: Server prefixes to strip. ``None`` uses the defaults.
     :param deny_reason: Reason text attached to DENY decisions.
     :returns: A one-argument policy callable.
@@ -429,6 +513,7 @@ def slack_policy(
         channel_names=channel_names,
         allow_post=allow_post,
         allow_private=allow_private,
+        allow_direct_messages=allow_direct_messages,
         deny_reason=deny_reason,
     )
     prefixes = tuple(tool_prefixes) if tool_prefixes is not None else _DEFAULT_TOOL_PREFIXES
@@ -442,7 +527,14 @@ def slack_policy(
         """
         phase = event.get("type")
         if phase == "tool_result":
-            return _record_looked_up_channels(event, prefixes, config)
+            channels = _record_looked_up_channels(event, prefixes, config)
+            if not config.allow_direct_messages:
+                return channels
+            direct_messages = _record_direct_messages(event, prefixes)
+            if channels is None or direct_messages is None:
+                return channels or direct_messages
+            updates = [*channels["state_updates"], *direct_messages["state_updates"]]
+            return {"result": "ALLOW", "state_updates": updates}
         if phase == "tool_call":
             return _decide_tool_call(event, prefixes, config)
         return None
@@ -480,7 +572,7 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
             "MCP server whose tools take a Web API method. Channel and people lookups "
             "stay allowed; search and every method not limited to one channel are "
             "denied. Posting is allowed unless turned off, and listed private channels "
-            "and direct messages can be made readable."
+            "and the caller's direct messages can be made readable."
         ),
         "params_schema": {
             "type": "object",
@@ -502,6 +594,14 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
                     "description": (
                         "Allow reading listed private channels and direct messages. "
                         "When off, only public channels are readable."
+                    ),
+                    "default": False,
+                },
+                "allow_direct_messages": {
+                    "type": "boolean",
+                    "description": (
+                        "Allow reading the caller's direct messages and group direct "
+                        "messages, whichever channels are listed."
                     ),
                     "default": False,
                 },
