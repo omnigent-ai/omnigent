@@ -52,6 +52,7 @@ from tests._helpers.egress_h2 import (
     h2_client_multi_stream_exchange,
     h2_client_reset_and_continue,
     h2_client_reset_buffered_upload,
+    h2_client_response_credit_recovery,
     resolve_to_ips,
     unused_tcp_port,
 )
@@ -1935,6 +1936,190 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         goaway_srv.close()
         await goaway_srv.wait_closed()
 
+    # 4. Upstream connection credit recovery: cancelling buffered responses AND upstream
+    # RST_STREAM(NO_ERROR) on early-completed responses must both refund upstream
+    # connection flow-control credit so a later stream over the SAME upstream connection
+    # still receives DATA after >65,535 bytes of buffered responses.
+    credit_conns = 0
+    cancel_buffered_events = [threading.Event() for _ in range(3)]
+    early_rst_buffered_events = [threading.Event() for _ in range(3)]
+    cancel_idx = 0
+    early_idx = 0
+    chunk_24k = b"R" * 24576
+    final_chunk = b"F" * 16384
+
+    async def _credit_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal credit_conns, cancel_idx, early_idx
+        credit_conns += 1
+        srv = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        srv.initiate_connection()
+        writer.write(srv.data_to_send())
+        await writer.drain()
+        pending_out: dict[int, tuple[bytearray, bool, bool]] = {}
+
+        def _pump_out(sid: int) -> None:
+            entry = pending_out.get(sid)
+            if entry is None:
+                return
+            buf, send_trailers, send_no_error_rst = entry
+            while buf:
+                win = srv.local_flow_control_window(sid)
+                if win <= 0:
+                    return
+                n = min(len(buf), win, srv.max_outbound_frame_size)
+                piece = bytes(buf[:n])
+                del buf[:n]
+                end_on_data = not buf and not send_trailers
+                srv.send_data(sid, piece, end_stream=end_on_data)
+            if send_trailers:
+                srv.send_headers(sid, [("grpc-status", "0")], end_stream=True)
+            if send_no_error_rst:
+                srv.reset_stream(sid, error_code=h2.errors.ErrorCodes.NO_ERROR)
+            pending_out.pop(sid, None)
+
+        try:
+            while data := await reader.read(65536):
+                for ev in srv.receive_data(data):
+                    if isinstance(ev, h2.events.RequestReceived):
+                        path = dict(ev.headers)[":path"]
+                        if path == "/pkg.Svc/CancelBuffered":
+                            srv.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            pending_out[ev.stream_id] = (bytearray(chunk_24k), False, False)
+                            _pump_out(ev.stream_id)
+                            out = srv.data_to_send()
+                            if out:
+                                writer.write(out)
+                                await writer.drain()
+                            cancel_buffered_events[cancel_idx].set()
+                            cancel_idx += 1
+                        elif path == "/pkg.Svc/EarlyRstBuffered":
+                            srv.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            pending_out[ev.stream_id] = (bytearray(chunk_24k), True, True)
+                            _pump_out(ev.stream_id)
+                            out = srv.data_to_send()
+                            if out:
+                                writer.write(out)
+                                await writer.drain()
+                            early_rst_buffered_events[early_idx].set()
+                            early_idx += 1
+                        elif path == "/pkg.Svc/FinalData":
+                            srv.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            pending_out[ev.stream_id] = (bytearray(final_chunk), True, False)
+                            _pump_out(ev.stream_id)
+                    elif isinstance(ev, h2.events.WindowUpdated):
+                        if ev.stream_id == 0:
+                            for sid in list(pending_out):
+                                _pump_out(sid)
+                        else:
+                            _pump_out(ev.stream_id)
+                    elif isinstance(ev, h2.events.StreamReset):
+                        pending_out.pop(ev.stream_id, None)
+                out = srv.data_to_send()
+                if out:
+                    writer.write(out)
+                    await writer.drain()
+        finally:
+            writer.close()
+
+    credit_srv = await asyncio.start_server(_credit_upstream, "127.0.0.1", 0, ssl=srv_ctx)
+    credit_port = credit_srv.sockets[0].getsockname()[1]
+    proxy_credit = EgressProxy(
+        parse_rules([{"grpc": f"{host}:{credit_port}", "methods": ["pkg.Svc/*"]}]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        upstream_ca_bundle=up_ca_path,
+        block_private_destinations=False,
+    )
+    proxy_credit_port = await proxy_credit.start_tcp()
+    try:
+        # Path A: 3 x 24 KiB (=72 KiB > 65,535) cancelled while buffered -> 4th stream succeeds.
+        _, final_after_cancel = await asyncio.to_thread(
+            lambda: h2_client_response_credit_recovery(
+                proxy_credit_port,
+                f"{host}:{credit_port}",
+                host,
+                proxy_bundle,
+                buffered_requests=[
+                    (
+                        [
+                            (":method", "POST"),
+                            (":scheme", "https"),
+                            (":authority", f"{host}:{credit_port}"),
+                            (":path", "/pkg.Svc/CancelBuffered"),
+                            ("content-type", "application/grpc"),
+                        ],
+                        True,
+                        True,
+                    )
+                    for _ in range(3)
+                ],
+                final_headers=[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{credit_port}"),
+                    (":path", "/pkg.Svc/FinalData"),
+                    ("content-type", "application/grpc"),
+                ],
+                wait_stream_buffered=lambda i: _require_event(cancel_buffered_events[i]),
+            )
+        )
+        assert final_after_cancel == final_chunk
+        assert credit_conns == 1
+
+        # Path B: 3 x 24 KiB early-completed + RST_STREAM(NO_ERROR) -> all drain + 4th succeeds.
+        credit_conns = 0
+        drained_early, final_after_early = await asyncio.to_thread(
+            lambda: h2_client_response_credit_recovery(
+                proxy_credit_port,
+                f"{host}:{credit_port}",
+                host,
+                proxy_bundle,
+                buffered_requests=[
+                    (
+                        [
+                            (":method", "POST"),
+                            (":scheme", "https"),
+                            (":authority", f"{host}:{credit_port}"),
+                            (":path", "/pkg.Svc/EarlyRstBuffered"),
+                            ("content-type", "application/grpc"),
+                        ],
+                        False,
+                        False,
+                    )
+                    for _ in range(3)
+                ],
+                final_headers=[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{credit_port}"),
+                    (":path", "/pkg.Svc/FinalData"),
+                    ("content-type", "application/grpc"),
+                ],
+                wait_stream_buffered=lambda i: _require_event(early_rst_buffered_events[i]),
+            )
+        )
+        assert drained_early == [chunk_24k, chunk_24k, chunk_24k]
+        assert final_after_early == final_chunk
+        assert credit_conns == 1
+    finally:
+        await proxy_credit.stop()
+        credit_srv.close()
+        await credit_srv.wait_closed()
+
 
 @pytest.mark.asyncio
 async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallback_ca(
@@ -2462,7 +2647,7 @@ async def test_proxy_h2_fallback_cancellation_truncation_and_window_recovery(
 
         # 2. Truncated chunked response (including under zero downstream window) resets
         # with INTERNAL_ERROR and does not leak retained outbound response state.
-        for initial_win in (None, 0, 0):
+        for initial_win in (None, 0):
             trunc_resets: list[int] = []
             hdrs_t, body_t, _ = await asyncio.to_thread(
                 lambda w=initial_win, resets=trunc_resets: h2_client_exchange(

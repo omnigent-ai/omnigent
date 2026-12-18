@@ -554,7 +554,11 @@ async def forward_http2_tunnel(
             conn.acknowledge_received_data(size, stream_id)
 
     def _detach_stream_from_upstream(
-        conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int
+        conn: _UpstreamH2Conn,
+        client_stream_id: int,
+        up_stream_id: int,
+        *,
+        drop_response: bool = False,
     ) -> None:
         conn.client_to_up.pop(client_stream_id, None)
         conn.up_to_client.pop(up_stream_id, None)
@@ -564,6 +568,14 @@ async def forward_http2_tunnel(
             dropped_c2u.pending_ack = 0
         if client_stream_conn.get(client_stream_id) is conn:
             client_stream_conn.pop(client_stream_id, None)
+        u2c = (
+            u2c_states.pop(client_stream_id, None)
+            if drop_response
+            else u2c_states.get(client_stream_id)
+        )
+        if u2c is not None and u2c.pending_ack > 0:
+            _safe_ack(conn.h2_conn, u2c.pending_ack, up_stream_id)
+            u2c.pending_ack = 0
         if conn.draining and not conn.up_to_client:
             draining_upstreams.discard(conn)
             if (
@@ -576,11 +588,7 @@ async def forward_http2_tunnel(
     def _cleanup_stream_pair(
         conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int
     ) -> None:
-        _detach_stream_from_upstream(conn, client_stream_id, up_stream_id)
-        dropped_u2c = u2c_states.pop(client_stream_id, None)
-        if dropped_u2c is not None and dropped_u2c.pending_ack > 0:
-            _safe_ack(conn.h2_conn, dropped_u2c.pending_ack, up_stream_id)
-            dropped_u2c.pending_ack = 0
+        _detach_stream_from_upstream(conn, client_stream_id, up_stream_id, drop_response=True)
 
     def _maybe_cleanup(conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int) -> None:
         c2u = conn.c2u_states.get(up_stream_id)
@@ -894,6 +902,7 @@ async def forward_http2_tunnel(
         reader: asyncio.StreamReader | None = None
         writer: asyncio.StreamWriter | None = None
         upload_task: asyncio.Task[None] | None = None
+        head_task: asyncio.Task[_Http1Head | None] | None = None
         headers_sent = False
         response_completed = False
         current_task = asyncio.current_task()
@@ -1150,6 +1159,10 @@ async def forward_http2_tunnel(
                 upload_task.cancel()
                 with contextlib.suppress(BaseException):
                     await upload_task
+            if head_task is not None and not head_task.done():
+                head_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await head_task
             if h1_fallback_streams.get(stream_id) is pending_stream:
                 h1_fallback_streams.pop(stream_id, None)
             if pending_stream.pending_ack > 0:
@@ -1491,7 +1504,6 @@ async def forward_http2_tunnel(
                 active_h1 = h1_tasks.pop(stream_id, None)
                 if active_h1 is not None:
                     active_h1.cancel()
-                u2c_states.pop(stream_id, None)
                 if (win_ev := h1_window_events.pop(stream_id, None)) is not None:
                     win_ev.set()
                 up_conn = client_stream_conn.get(stream_id)
@@ -1499,6 +1511,8 @@ async def forward_http2_tunnel(
                 if up_conn is not None and up_sid is not None:
                     _safe_reset(up_conn.h2_conn, up_sid, event.error_code)
                     _cleanup_stream_pair(up_conn, stream_id, up_sid)
+                else:
+                    u2c_states.pop(stream_id, None)
             elif isinstance(event, h2.events.ConnectionTerminated):
                 return False
 

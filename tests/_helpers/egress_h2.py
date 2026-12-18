@@ -333,7 +333,8 @@ def h2_client_multi_stream_exchange(
             if out:
                 tls.sendall(out)
 
-            while remaining:
+            terminated = False
+            while remaining and not terminated:
                 data = tls.recv(65536)
                 if not data:
                     break
@@ -363,7 +364,8 @@ def h2_client_multi_stream_exchange(
                             f"unexpected RST_STREAM({event.error_code}) on sid {event.stream_id}"
                         )
                     elif isinstance(event, h2.events.ConnectionTerminated):
-                        remaining.clear()
+                        terminated = True
+                        break
                 _pump_batch(pending_out, remaining)
                 out = conn.data_to_send()
                 if out:
@@ -480,3 +482,98 @@ def h2_client_reset_buffered_upload(
             if out:
                 tls.sendall(out)
         return int(conn.outbound_flow_control_window)
+
+
+def h2_client_response_credit_recovery(
+    proxy_port: int,
+    connect_target: str,
+    server_hostname: str,
+    ca_bundle_path: Path,
+    *,
+    buffered_requests: Sequence[tuple[list[tuple[str, str]], bool, bool]],
+    final_headers: list[tuple[str, str]],
+    wait_stream_buffered: Callable[[int], None],
+) -> tuple[list[bytes], bytes]:
+    """Exercise upstream response credit recovery over one persistent H2 tunnel.
+
+    Each entry in *buffered_requests* is ``(headers, end_stream, cancel_stream)``.
+    With ``INITIAL_WINDOW_SIZE=0``, each stream waits for *wait_stream_buffered(idx)*
+    after receiving response headers; if *cancel_stream* is True it sends
+    ``RST_STREAM(CANCEL)``, otherwise it opens the window to drain the buffered
+    response. Finally *final_headers* is sent on the same tunnel and its body returned.
+    """
+    with _open_tls_connect_tunnel(
+        proxy_port, connect_target, server_hostname, ca_bundle_path
+    ) as tls:
+        conn = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+        )
+        conn.initiate_connection()
+        conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
+        tls.sendall(conn.data_to_send())
+
+        drained_bodies: list[bytes] = []
+        for idx, (req_headers, end_stream, cancel_stream) in enumerate(buffered_requests):
+            sid = conn.get_next_available_stream_id()
+            conn.send_headers(sid, req_headers, end_stream=end_stream)
+            tls.sendall(conn.data_to_send())
+
+            got_headers = False
+            while not got_headers:
+                data = tls.recv(65536)
+                assert data, "connection closed before response headers"
+                for ev in conn.receive_data(data):
+                    if isinstance(ev, h2.events.ResponseReceived) and ev.stream_id == sid:
+                        got_headers = True
+                out = conn.data_to_send()
+                if out:
+                    tls.sendall(out)
+
+            wait_stream_buffered(idx)
+            if cancel_stream:
+                conn.reset_stream(sid, error_code=h2.errors.ErrorCodes.CANCEL)
+                tls.sendall(conn.data_to_send())
+                drained_bodies.append(b"")
+            else:
+                conn.increment_flow_control_window(65535, stream_id=sid)
+                tls.sendall(conn.data_to_send())
+                body = bytearray()
+                ended = False
+                while not ended:
+                    data = tls.recv(65536)
+                    assert data, "connection closed before buffered response ended"
+                    for ev in conn.receive_data(data):
+                        if isinstance(ev, h2.events.DataReceived) and ev.stream_id == sid:
+                            body.extend(ev.data)
+                            if ev.flow_controlled_length > 0:
+                                conn.acknowledge_received_data(
+                                    ev.flow_controlled_length, ev.stream_id
+                                )
+                        elif isinstance(ev, h2.events.StreamEnded) and ev.stream_id == sid:
+                            ended = True
+                    out = conn.data_to_send()
+                    if out:
+                        tls.sendall(out)
+                drained_bodies.append(bytes(body))
+
+        conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 65535})
+        final_sid = conn.get_next_available_stream_id()
+        conn.send_headers(final_sid, final_headers, end_stream=True)
+        tls.sendall(conn.data_to_send())
+
+        final_body = bytearray()
+        final_ended = False
+        while not final_ended:
+            data = tls.recv(65536)
+            assert data, "connection closed before final stream ended"
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.DataReceived) and ev.stream_id == final_sid:
+                    final_body.extend(ev.data)
+                    if ev.flow_controlled_length > 0:
+                        conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                elif isinstance(ev, h2.events.StreamEnded) and ev.stream_id == final_sid:
+                    final_ended = True
+            out = conn.data_to_send()
+            if out:
+                tls.sendall(out)
+        return drained_bodies, bytes(final_body)
