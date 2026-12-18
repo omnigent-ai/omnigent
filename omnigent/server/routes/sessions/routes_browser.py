@@ -56,6 +56,8 @@ from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
 from omnigent.server.routes._mac_chrome_input import (
+    OWNER_PRIVATE_GRANT_PAGE,
+    any_foreign_input,
     mac_chrome_on,
     session_takes_only_owner_input,
 )
@@ -203,37 +205,32 @@ def register_browser_routes(
             cache = {**(ancestry or {})}
             if conversation is not None:
                 cache[conversation.id] = conversation
-            from_own_runner = conversation is not None and await asyncio.to_thread(
-                runner_hosts_session,
-                request,
-                conversation,
-                owner=user_id,
-                auth_provider=auth_provider,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-                conversation_cache=cache,
-            )
             # Mac Chrome is signed in as the owner, so only their own input may steer it:
-            # a session others reached, or can add input to, keeps the embedded browser.
-            mac_chrome = from_own_runner and await asyncio.to_thread(
-                session_takes_only_owner_input,
-                session_id,
-                user_id,
-                multi_user=auth_provider is not None,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-                conversation_cache=cache,
+            # the session's own runner, and a session no one else can add input to, in
+            # one ownership walk, then no one else's input in any session it walked.
+            mac_chrome = (
+                conversation is not None
+                and await asyncio.to_thread(
+                    runner_hosts_session,
+                    request,
+                    conversation,
+                    owner=user_id,
+                    auth_provider=auth_provider,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                    conversation_cache=cache,
+                    owner_private=True,
+                    grant_page_limit=OWNER_PRIVATE_GRANT_PAGE,
+                    label_keys=(FOREIGN_INPUT_LABEL_KEY,),
+                )
+                and not any_foreign_input(cache)
             )
             if mac_chrome and conversation is not None:
                 binding = conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
-            elif from_own_runner:
-                _logger.info(
-                    "Not offering Mac Chrome on session %s: others reached or can add input to it",
-                    session_id,
-                )
             else:
                 _logger.info(
-                    "Ignoring mac_chrome_eligible on session %s: not from its own runner",
+                    "Ignoring mac_chrome_eligible on session %s: not from its own runner, "
+                    "or others can add input to it or have",
                     session_id,
                 )
 
@@ -452,18 +449,10 @@ def register_browser_routes(
             conversation = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id, label_keys=_OWNERSHIP_LABEL_KEYS
             )
-        # The Mac Chrome is signed in as its owner, so editors and admins can't claim.
-        if conversation is None or not await asyncio.to_thread(
-            is_session_owner,
-            user_id,
-            conversation,
-            auth_provider=auth_provider,
-            permission_store=permission_store,
-        ):
+        if conversation is None:
             return MacChromeRefusal.NOT_OWNER
-        # Checked again here: input from someone else, or a share, since the action was
-        # issued revokes it.
-        rows = {**ancestry, conversation.id: conversation}
+        # The Mac Chrome is signed in as its owner: one ownership walk refuses editors and
+        # admins, and a session others can add input to, or did (rechecked since publish).
         if not await asyncio.to_thread(
             session_takes_only_owner_input,
             session_id,
@@ -471,9 +460,18 @@ def register_browser_routes(
             multi_user=auth_provider is not None,
             conversation_store=conversation_store,
             permission_store=permission_store,
-            conversation_cache=rows,
+            conversation_cache={**ancestry, conversation.id: conversation},
         ):
-            return MacChromeRefusal.SHARED
+            # Only a refused claim reads the grant again, to tell its claimant why; a
+            # non-owner's refusal must not end the bound device's head start.
+            owner = await asyncio.to_thread(
+                is_session_owner,
+                user_id,
+                conversation,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+            return MacChromeRefusal.SHARED if owner else MacChromeRefusal.NOT_OWNER
         live_binding = (
             await asyncio.to_thread(
                 conversation_store.get_labels,

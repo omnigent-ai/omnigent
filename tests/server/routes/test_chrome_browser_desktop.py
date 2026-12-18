@@ -434,6 +434,35 @@ async def test_an_eligible_request_reads_its_session_no_more_than_any_other(
     assert _session_reads(stamped) == _session_reads(plain) >= 1
 
 
+def _permission_reads(statements: list[str]) -> tuple[int, int]:
+    """(owner-grant lookups, grant-list pages) among *statements*."""
+    reads = [statement for statement in statements if "FROM session_permissions" in statement]
+    lookups = sum(1 for statement in reads if "AS session_permissions_workspace_id" in statement)
+    return lookups, len(reads) - lookups
+
+
+async def test_publishing_and_claiming_read_the_owners_grant_once_each(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    await _bind(auth_client, session_id, "device-1")
+    stamped_event, published = await _recorded_request(
+        auth_client, session_id, db_uri, eligible=True
+    )
+    assert stamped_event is not None and stamped_event["mac_chrome_eligible"] is True
+    # One ownership walk proves the runner's owner and that no one else can add input.
+    assert _permission_reads(published) == (1, 1)
+
+    request_task, event = await _park(auth_client, session_id)
+    try:
+        assert event is not None
+        with recorded_statements(db_uri, own_work_only=True) as claimed:
+            claim = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
+        assert claim["claimed"] is True
+        assert _permission_reads(list(claimed)) == (1, 1)
+    finally:
+        await _abandon(request_task)
+
+
 async def test_a_sub_agents_eligible_request_reads_its_sessions_no_more_than_any_other(
     auth_client: httpx.AsyncClient, session_id: str, db_uri: str
 ) -> None:

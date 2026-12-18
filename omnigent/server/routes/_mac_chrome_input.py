@@ -64,6 +64,11 @@ def foreign_input_marked(labels: Mapping[str, str] | None) -> bool:
     return bool(labels) and FOREIGN_INPUT_LABEL_KEY in labels
 
 
+def any_foreign_input(rows: Mapping[str, Conversation | None]) -> bool:
+    """Whether any of these rows, read with the mark, records someone else's input."""
+    return any(row is not None and foreign_input_marked(row.labels) for row in rows.values())
+
+
 def session_takes_only_owner_input(
     session_id: str,
     owner: str | None,
@@ -112,9 +117,7 @@ def session_takes_only_owner_input(
         )
     except OmnigentError:
         return False
-    return not any(
-        row is not None and foreign_input_marked(row.labels) for row in conversation_cache.values()
-    )
+    return not any_foreign_input(conversation_cache)
 
 
 def is_foreign_author(

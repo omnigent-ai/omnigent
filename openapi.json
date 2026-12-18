@@ -19838,7 +19838,7 @@
     },
     "/v1/chrome_browser/profile_setup": {
       "get": {
-        "description": "The server's profile setup setting, which wins over a host's own; `null` if none.",
+        "description": "The server's profile setup setting, which wins over a host's own; `null` if none\nor while the deployment gate is off.",
         "operationId": "get_chrome_browser_deployment_profile_setup_v1_chrome_browser_profile_setup_get",
         "responses": {
           "200": {

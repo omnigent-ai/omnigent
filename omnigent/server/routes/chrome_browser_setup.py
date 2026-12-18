@@ -494,8 +494,12 @@ def create_chrome_browser_setup_router(
         )
 
     @router.get("/chrome_browser/profile_setup")
-    async def get_chrome_browser_deployment_profile_setup(request: Request) -> JSONResponse:
-        """The server's profile setup setting, which wins over a host's own; ``null`` if none."""
+    async def get_chrome_browser_deployment_profile_setup(
+        request: Request,
+        deployment: dict[str, Any] | None = deployment_dependency,
+    ) -> JSONResponse:
+        """The server's profile setup setting, which wins over a host's own; ``null`` if none
+        or while the deployment gate is off."""
         require_user(request, auth_provider)
         return JSONResponse({"deployment": deployment})
 

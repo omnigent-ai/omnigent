@@ -866,3 +866,8 @@ async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: s
                     assert response.status_code == 200
                     assert response.json()["deployment"] == expected
                 assert calls[before:] == [current]
+            # The host-independent read follows the same gate, once per request.
+            before = len(calls)
+            independent = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=headers)
+            assert (independent.status_code, independent.json()) == (200, {"deployment": expected})
+            assert calls[before:] == [current]
