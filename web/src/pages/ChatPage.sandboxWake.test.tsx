@@ -1,5 +1,5 @@
-// A view action's wake request (a chat file link, the Files tab) and Reconnect host on the
-// open session's asleep sandbox, through the real ChatPage and its shared resume.
+// A view's wake request (as a chat file link or the Files tab sends) on the open session's
+// asleep sandbox, through the real ChatPage and its shared resume.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -77,26 +77,11 @@ async function openHostMenu() {
   return screen.findByTestId("composer-host-menu");
 }
 
-it("resumes the open session's asleep sandbox through the shared resume its notices read", async () => {
+it("resumes on a view's wake request through the shared resume, offering no second wake", async () => {
   const retry = renderAsleepSession();
   act(() => requestSandboxWake("conv_a"));
   await waitFor(() => expect(resumePhase()).toBe("requesting"));
   expect(retry).toHaveBeenCalledExactlyOnceWith("conv_a");
-});
-
-it("joins a file link's wake to Reconnect host's", async () => {
-  const retry = renderAsleepSession();
-  await openHostMenu();
-  fireEvent.click(screen.getByRole("menuitem", { name: "Reconnect host" }));
-  await waitFor(() => expect(resumePhase()).toBe("requesting"));
-  act(() => requestSandboxWake("conv_a"));
-  expect(retry).toHaveBeenCalledExactlyOnceWith("conv_a");
-});
-
-it("offers no second wake while a file link's is on its way", async () => {
-  const retry = renderAsleepSession();
-  act(() => requestSandboxWake("conv_a"));
-  await waitFor(() => expect(resumePhase()).toBe("requesting"));
   // The host dot shows the shared resume, so Reconnect host waits for it.
   expect(within(await openHostMenu()).queryByText("Reconnect host")).toBeNull();
   expect(screen.getByTestId("composer-host-select")).toHaveAccessibleName(

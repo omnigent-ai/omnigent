@@ -1453,7 +1453,8 @@ starts and turns green once it is online. A toast with **Retry** appears only
 when the wake fails: the request fails, the server reports the launch failed,
 three regular host health checks after the server answers still find the host
 offline (extra checks don't count, and the count waits while the server reports
-launch progress), or 5 minutes pass in all. Then Reconnect host returns, and
+launch progress), 2 minutes pass after the answer with no launch progress, or
+5 minutes pass in all. Then Reconnect host returns, and
 the dot keeps spinning on a stage the server still reports. If the server
 reports the launch waiting on the user, the dot stops and Reconnect host
 returns with no toast. A wake keeps running after the user opens another
@@ -1481,8 +1482,8 @@ typed beside a quote, file or mention. Reconnect host, those view actions and
 typing, the terminal's and a grid cell's Resume, and the Resume sandbox notices
 (the Changes view, the tabs sidebar's panels and shell tabs, and ⌘K) all join
 one shared resume per session, including after switching to another session and
-back: one request, the same progress on every surface, and one failure with
-Retry. The Files and Pull Requests views say the sandbox is starting while it
+back: one request and one failure with Retry. The host dot and the Resume
+notices show its progress; the terminal's Resume shows only its own click. The Files and Pull Requests views say the sandbox is starting while it
 runs or the server reports its launch.
 
 **Message recovery:** send the first prompt while a runner is starting, or send

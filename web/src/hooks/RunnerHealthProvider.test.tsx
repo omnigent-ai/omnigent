@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   useConversations as useTestConversations,
   useConversations,
@@ -254,35 +254,52 @@ describe("RunnerHealthProvider map identity", () => {
 });
 
 describe("RunnerHealthProvider host map", () => {
-  it("ends a sandbox resume once its host reads online, for a session no view shows", async () => {
-    vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false, recovered: true });
-    const toastError = vi.spyOn(toast, "error");
-    const sidebarRow = (hostOnline: boolean) =>
-      ({
-        data: { pages: [{ data: [{ id: "conv_left", host_online: hostOnline }] }] },
-      }) as unknown as ReturnType<typeof useConversations>;
-    useConvMock.mockReturnValue(sidebarRow(false));
-    const tree = () => (
-      <MemoryRouter>
-        <RunnerHealthProvider>
-          <HostProbe sessionId="conv_other" />
-        </RunnerHealthProvider>
-      </MemoryRouter>
-    );
-    const view = render(tree());
-    await act(async () => {
-      await resumeSandbox("conv_left");
-    });
-    expect(useSandboxResumeStore.getState().bySession.conv_left?.phase).toBe("awaiting_online");
-
-    // The sidebar stream reports its host back while the user is elsewhere.
-    useConvMock.mockReturnValue(sidebarRow(true));
-    view.rerender(tree());
-    expect(useSandboxResumeStore.getState().bySession.conv_left).toBeUndefined();
-    expect(useSandboxResumeStore.getState().resumedAt.conv_left).toBeTypeOf("number");
-    expect(toastError).not.toHaveBeenCalled();
-    resetSandboxResumes();
-  });
+  it.each(["after the request answers", "while the request is still out"] as const)(
+    "ends a sandbox resume once its host reads online %s, for a session no view shows",
+    async (when) => {
+      let answer!: () => void;
+      const retry = vi.spyOn(sessionsApi, "retrySession").mockReturnValue(
+        new Promise((resolve) => {
+          answer = () => resolve({ queued: false, recovered: true });
+        }),
+      );
+      const toastError = vi.spyOn(toast, "error");
+      onTestFinished(() => {
+        resetSandboxResumes();
+        retry.mockRestore();
+        toastError.mockRestore();
+      });
+      const sidebarRow = (hostOnline: boolean) =>
+        ({
+          data: { pages: [{ data: [{ id: "conv_left", host_online: hostOnline }] }] },
+        }) as unknown as ReturnType<typeof useConversations>;
+      useConvMock.mockReturnValue(sidebarRow(false));
+      const tree = () => (
+        <MemoryRouter>
+          <RunnerHealthProvider>
+            <HostProbe sessionId="conv_other" />
+          </RunnerHealthProvider>
+        </MemoryRouter>
+      );
+      const view = render(tree());
+      const resume = resumeSandbox("conv_left");
+      // The sidebar stream reports its host back while the user is elsewhere.
+      const hostComesBack = () => {
+        useConvMock.mockReturnValue(sidebarRow(true));
+        view.rerender(tree());
+      };
+      // Seen while the request is out, it counts once the server answers, with no new change.
+      if (when === "while the request is still out") hostComesBack();
+      await act(async () => {
+        answer();
+        await resume;
+      });
+      if (when === "after the request answers") hostComesBack();
+      expect(useSandboxResumeStore.getState().bySession.conv_left).toBeUndefined();
+      expect(useSandboxResumeStore.getState().resumedAt.conv_left).toBeTypeOf("number");
+      expect(toastError).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("RunnerHealthProvider deduplication", () => {
