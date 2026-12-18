@@ -833,7 +833,6 @@ def test_resolved_action_keeps_the_first_verdict_until_a_repark() -> None:
 
     pending_elicitations.record_publish("session", _elicit_event("e1"))
     assert pending_elicitations.resolved_action_for("session", "e1") is None
-    pending_elicitations.record_publish("session", resolved())
     pending_elicitations.record_publish("session", resolved(action="decline"))
     pending_elicitations.record_publish("session", resolved(action="accept"))
     assert pending_elicitations.resolved_action_for("session", "e1") == "decline"
@@ -844,6 +843,26 @@ def test_resolved_action_keeps_the_first_verdict_until_a_repark() -> None:
     pending_elicitations.record_publish("session", resolved(reason="unanswered"))
     pending_elicitations.record_publish("session", resolved(action="accept"))
     assert pending_elicitations.resolved_action_for("session", "e1") == "unanswered"
+
+
+def test_resolution_without_a_verdict_keeps_a_late_verdict_unknown() -> None:
+    """A verdict-less first resolve (e.g. answered in the terminal) can't be overwritten."""
+    pending_elicitations.record_publish("session", _elicit_event("e1"))
+    pending_elicitations.record_publish(
+        "session", {"type": "response.elicitation_resolved", "elicitation_id": "e1"}
+    )
+    pending_elicitations.record_publish(
+        "session",
+        {"type": "response.elicitation_resolved", "elicitation_id": "e1", "action": "accept"},
+    )
+    assert pending_elicitations.resolved_action_for("session", "e1") is None
+
+    pending_elicitations.record_publish("session", _elicit_event("e1"))
+    pending_elicitations.record_publish(
+        "session",
+        {"type": "response.elicitation_resolved", "elicitation_id": "e1", "action": "accept"},
+    )
+    assert pending_elicitations.resolved_action_for("session", "e1") == "accept"
 
 
 def test_revision_changes_on_park_and_resolve_even_when_count_reads_the_same() -> None:

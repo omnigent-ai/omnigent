@@ -76,6 +76,8 @@ _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered",
 _resolved_actions: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache(
     lambda: LRUCache(maxsize=4096)
 )
+# Recorded for a first resolution that carried no verdict; reads as unknown.
+_UNKNOWN_OUTCOME = "unknown"
 # Per-session pending revision: a value that changes on every park and every
 # resolve, including a resolve followed by a re-park inside one stream tick,
 # where the count alone reads the same. Clients key their snapshot on it.
@@ -211,9 +213,14 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
                 _native_resolutions[key] = (
                     "unanswered" if event.get("reason") == "unanswered" else "confirmed"
                 )
-            outcome = event.get("action") or event.get("reason")
-            if isinstance(outcome, str) and key not in _resolved_actions:
-                _resolved_actions[key] = outcome
+            if key not in _resolved_actions:
+                # A resolution with no verdict still claims first place, so a
+                # late duplicate POST can't pass its own verdict off as the one
+                # the awaiter took.
+                outcome = event.get("action") or event.get("reason")
+                _resolved_actions[key] = (
+                    outcome if isinstance(outcome, str) and outcome else _UNKNOWN_OUTCOME
+                )
         resolve(conversation_id, elicitation_id)
         _notify_observer(conversation_id, event)
 
@@ -549,7 +556,8 @@ def resolved_action_for(conversation_id: str, elicitation_id: str) -> str | None
         evicted, or resolved on another replica).
     """
     with _lock:
-        return _resolved_actions.get((conversation_id, elicitation_id))
+        outcome = _resolved_actions.get((conversation_id, elicitation_id))
+    return None if outcome == _UNKNOWN_OUTCOME else outcome
 
 
 def reset_for_tests() -> None:
