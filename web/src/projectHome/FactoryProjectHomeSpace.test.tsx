@@ -142,7 +142,10 @@ function stubServer({
           board_readers: [],
           ...(omitHomeSpaceField ? {} : { home_space_id: state.homeSpaceId }),
         }
-      : {}),
+      : // A member's response carries the field too; only the owner condition keeps it quiet.
+        omitHomeSpaceField
+        ? {}
+        : { home_space_id: null }),
   });
 
   vi.stubGlobal(
@@ -346,37 +349,40 @@ describe("Factory Home Space", () => {
     }
   });
 
-  it.each([
-    [
-      "spaces are off",
-      { spaces: false, owned: true, linked: null, omit: false },
-      ["Board", "Summary", "Rules"],
-    ],
-    [
-      "the viewer is not the owner",
-      { spaces: true, owned: false, linked: null, omit: false },
-      ["Board", "Summary", "Rules"],
-    ],
-    [
-      "the server omits the Home space field",
-      { spaces: true, owned: true, linked: null, omit: true },
-      ["Board", "Summary", "Rules"],
-    ],
-    [
-      "a Home space is already linked",
-      { spaces: true, owned: true, linked: "overview_1", omit: false },
-      ["Home", "Board", "Summary", "Rules"],
-    ],
-  ])("does not re-read settings on the board's clock when %s", async (_name, scenario, tabs) => {
+  it("does not re-read settings on the board's clock unless an owner's project has no Home space", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
+    ownership.real = true;
+    const scenarios = [
+      {
+        spaces: false,
+        owned: true,
+        linked: null,
+        omit: false,
+        tabs: ["Board", "Summary", "Rules"],
+      },
+      {
+        spaces: true,
+        owned: false,
+        linked: null,
+        omit: false,
+        tabs: ["Board", "Summary", "Rules"],
+      },
+      { spaces: true, owned: true, linked: null, omit: true, tabs: ["Board", "Summary", "Rules"] },
+      {
+        spaces: true,
+        owned: true,
+        linked: "overview_1",
+        omit: false,
+        tabs: ["Home", "Board", "Summary", "Rules"],
+      },
+    ];
+    const check = async (scenario: (typeof scenarios)[number]) => {
       ownership.owned = scenario.owned;
-      ownership.real = true;
       const server = stubServer({
         homeSpaceId: scenario.linked,
         omitHomeSpaceField: scenario.omit,
       });
-      renderWithProviders(
+      const { unmount } = renderWithProviders(
         <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
         { spaces: scenario.spaces },
       );
@@ -387,12 +393,19 @@ describe("Factory Home Space", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(65_000);
       });
-      expect(settingsReads()).toBe(before);
+      expect(settingsReads(), JSON.stringify(scenario)).toBe(before);
       expect(
         within(nav)
           .getAllByRole("link")
           .map((el) => el.textContent),
-      ).toEqual(tabs);
+      ).toEqual(scenario.tabs);
+      unmount();
+    };
+    try {
+      await check(scenarios[0]);
+      await check(scenarios[1]);
+      await check(scenarios[2]);
+      await check(scenarios[3]);
     } finally {
       vi.useRealTimers();
     }

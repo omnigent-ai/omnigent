@@ -8,13 +8,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 from omnigent import debug_logging as dl
+from omnigent.db.db_models import SqlUser
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ
-from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
+from omnigent.spaces.access import account_space_registration
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.space_store.local import LocalSpaceStore
 from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
@@ -88,8 +96,16 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
     tmp_path: Path,
 ) -> None:
     client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    first = _space(store)
-    second = _space(store, "rebuilt overview")
+    # A registered owner: the Spaces are seeded under that registration, so forwarding none
+    # would make them someone else's.
+    with get_or_create_engine(db_uri).begin() as conn:
+        conn.execute(
+            sa.update(SqlUser).where(SqlUser.id == ALICE).values(created_at=1_700_000_000)
+        )
+    registration = account_space_registration(SqlAlchemyPermissionStore(db_uri), ALICE)
+    assert registration is not None
+    first = published_space(store, owner=ALICE, registration=registration)
+    second = published_space(store, "rebuilt overview", owner=ALICE, registration=registration)
     with _emitted_audit_rows() as rows:
         with recorded_statements(db_uri) as statements:
             failed, result = await _call(client, lead, "home_space_set", space_id=first)
@@ -154,6 +170,21 @@ async def test_only_the_leads_own_session_may_call(
     failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
     assert failed, message
     assert _linked(client, project) is None
+    # A Lead session the Lead identity has moved on from is stale. A new session replaces it
+    # (the side chat label is cleared so only the replacement is in question).
+    factory.conversation_store.delete_label(source, SIDE_CHAT_SOURCE_LABEL_KEY)
+    replacement = _agent_in(db_uri, project)
+    new_source, _ = _session_of(replacement)
+    factory.conversation_store.set_labels(
+        new_source, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    )
+    assert factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, new_source)
+    failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
+    assert failed and "Only the project's Lead" in message, message
+    assert _linked(client, project) is None
+    failed, result = await _call(client, replacement, "home_space_set", space_id=space)
+    assert not failed, result
+    assert _linked(client, project) == space
 
 
 async def test_the_lead_may_call_while_another_role_routes_events(

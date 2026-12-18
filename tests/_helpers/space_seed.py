@@ -18,9 +18,11 @@ def publish_space(store: SpaceStore, space_id: str, owner: str) -> None:
     )
 
 
-def published_space(store: SpaceStore, name: str = "overview", *, owner: str) -> str:
-    """Create a Space owned by *owner* and publish it; returns its ID."""
-    space = store.create(owner, name)
+def published_space(
+    store: SpaceStore, name: str = "overview", *, owner: str, registration: str | None = None
+) -> str:
+    """Create a Space owned by *owner* (under *registration*) and publish it; returns its ID."""
+    space = store.create(owner, name, owner_registration=registration)
     publish_space(store, space.id, owner)
     return space.id
 
