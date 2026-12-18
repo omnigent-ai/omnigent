@@ -80,7 +80,7 @@ class FakeGh:
                 return 1, "", f"HTTP 401: Bad credentials (token {token})"
             return 0, f"{LOGINS[token]}\n", ""
         if args[:2] == ["api", "probe"]:
-            return 0, json.dumps({"token": self._token(env)}), ""
+            return 0, json.dumps({"token": self._token(env)}), "gh: notice: rate limit 4999/5000\n"
         raise AssertionError(f"unexpected gh call {args}")
 
 
@@ -286,18 +286,117 @@ def test_a_login_that_cant_be_named_reads_as_today_with_no_login(
         "GetPullRequest", root, _marked(pr_url=PR), lambda: _read_as_today(root)
     )
 
-    stamp = _stamp(answer)
+    stamp = answer.pop(metadata.STAMP_KEY)
     assert "login" not in stamp and "account" not in stamp
     assert stamp["login_unresolved"] == reason
     # The read itself ran as an unmarked one would.
-    assert answer["token"] is None
-    # A failed login check isn't kept: the next call asks again.
-    if failure == "user_unauthorized":
-        gh.user_status = 0
-        again = metadata.run_marked(
-            "GetPullRequest", root, _marked(pr_url=PR), lambda: _read_as_today(root)
-        )
-        assert _stamp(again)["login"] == "active-user"
+    assert answer == {"token": None}
+
+
+def test_a_token_github_wouldnt_name_isnt_asked_about_for_five_minutes(
+    tmp_path: Path, gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1_000.0]
+    monkeypatch.setattr(metadata.time, "monotonic", lambda: now[0])
+    gh.user_status = 401
+    root = str(tmp_path)
+
+    def ask() -> dict[str, Any]:
+        return metadata.run_marked("GetPullRequest", root, _marked(pr_url=PR), dict)
+
+    def lookups() -> int:
+        return sum(call[:2] == ["api", "--hostname"] for call in gh.calls)
+
+    assert _stamp(ask())["login_unresolved"] == "login_unknown"
+    gh.user_status = 0
+    now[0] += 299
+    assert _stamp(ask())["login_unresolved"] == "login_unknown"
+    assert lookups() == 1
+    now[0] += 2
+    assert _stamp(ask())["login"] == "active-user"
+    assert lookups() == 2
+
+
+def test_a_change_is_stamped_after_every_gh_call_it_made(
+    tmp_path: Path, gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A change's answer says what GitHub holds after it, so it is never older than it."""
+    clock = [10_000_000_000]
+    calls_at: list[int] = []
+
+    def tick() -> int:
+        clock[0] += 1_000_000
+        return clock[0]
+
+    monkeypatch.setattr(metadata.time, "time_ns", tick)
+    root = str(tmp_path)
+
+    def change() -> dict[str, Any]:
+        for _ in range(3):
+            calls_at.append(tick() // 1_000_000)
+            _read_as_today(root)
+        return {"object": "session.github.pr_labels"}
+
+    for name in sorted(metadata.CHANGE_METHODS):
+        calls_at.clear()
+        request = _marked(pr_url=PR, account="other-user")
+        answer = metadata.run_marked(name, root, request, change)
+        assert _stamp(answer)["read_at"] > max(calls_at), name
+
+    calls_at.clear()
+    read = metadata.run_marked("GetPullRequest", root, _marked(pr_url=PR), change)
+    assert _stamp(read)["read_at"] < min(calls_at)
+
+
+def test_a_batch_naming_a_repository_with_a_saved_account_names_no_login(
+    tmp_path: Path, gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = "https://github.com/example-org/other-repo/pull/9"
+    monkeypatch.setattr(
+        github._config,
+        "github_account_preference",
+        lambda key: "saved-user" if key == "github.com/example-org/other-repo" else None,
+    )
+
+    answer = metadata.run_marked(
+        "GetPullRequestListStats",
+        str(tmp_path),
+        _marked(pr_urls=[PR, other]),
+        lambda: {"object": "list", "reader": "viewer-user", "data": []},
+    )
+
+    assert "login" not in _stamp(answer)
+    assert _stamp(answer)["login_unresolved"] == "saved_account_repository"
+
+
+@pytest.mark.parametrize(
+    ("host", "variable", "account"),
+    [
+        ("example.ghe.com", "GH_TOKEN", "env"),
+        ("example.ghe.com", "GH_ENTERPRISE_TOKEN", "active"),
+        (GHES, "GITHUB_TOKEN", "active"),
+        (GHES, "GITHUB_ENTERPRISE_TOKEN", "env"),
+        ("github.com", "GH_ENTERPRISE_TOKEN", "active"),
+    ],
+)
+def test_an_environment_token_counts_only_for_the_hosts_gh_reads_it_for(
+    monkeypatch: pytest.MonkeyPatch, host: str, variable: str, account: str
+) -> None:
+    monkeypatch.setenv(variable, ENV_TOKEN)
+
+    assert metadata._default_account(host) == account
+
+
+def test_a_chosen_account_that_isnt_a_login_names_no_one(tmp_path: Path, gh: FakeGh) -> None:
+    answer = metadata.run_marked(
+        "MergePullRequestAsAccount",
+        str(tmp_path),
+        _marked(pr_url=PR, account="not a login"),
+        lambda: {"object": "session.github.pr_merge"},
+    )
+
+    assert "login" not in _stamp(answer)
+    assert _stamp(answer)["login_unresolved"] == "chosen_account_invalid"
 
 
 def test_a_sandbox_keeps_todays_path(
@@ -315,13 +414,69 @@ def test_a_sandbox_keeps_todays_path(
     assert [call[:2] for call in gh.calls] == [["api", "probe"]]
 
 
+def test_the_capability_check_runs_on_its_own_thread_and_lists_nothing_until_it_answers(
+    gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    threads: list[str] = []
+    answer_check = threading.Event()
+    real_answer = gh._answer
+
+    def answer(args: list[str], env: dict[str, str] | None) -> tuple[int | None, str, str]:
+        threads.append(threading.current_thread().name)
+        assert answer_check.wait(5)
+        return real_answer(args, env)
+
+    monkeypatch.setattr(gh, "_answer", answer)
+
+    check = metadata.start_capability_check()
+    assert check is not None
+    # Listing while the check runs starts nothing and lists nothing.
+    assert metadata.capability_features() == ()
+    assert metadata.start_capability_check() is None
+    answer_check.set()
+    check.join(5)
+
+    assert metadata.capability_features() == (metadata.CAPABILITY,)
+    assert threads == ["pull-request-metadata-check"]
+    assert gh.calls == [["auth", "token", "--help"]]
+
+
+def test_a_capability_check_gh_couldnt_answer_isnt_kept(
+    gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1_000.0]
+    monkeypatch.setattr(metadata.time, "monotonic", lambda: now[0])
+    real_answer = gh._answer
+    answers: list[tuple[int | None, str, str]] = [(None, "", "timed out")]
+
+    def answer(args: list[str], env: dict[str, str] | None) -> tuple[int | None, str, str]:
+        return answers.pop(0) if answers else real_answer(args, env)
+
+    monkeypatch.setattr(gh, "_answer", answer)
+
+    first = metadata.start_capability_check()
+    assert first is not None
+    first.join(5)
+    assert metadata.capability_features() == ()
+    # Not again within a minute: listing starts no check.
+    assert len(gh.calls) == 1
+    now[0] += 61
+    assert metadata.capability_features() == ()
+    for thread in __import__("threading").enumerate():
+        if thread.name == "pull-request-metadata-check":
+            thread.join(5)
+
+    assert metadata.capability_features() == (metadata.CAPABILITY,)
+    assert len(gh.calls) == 2
+
+
 def test_the_capability_is_listed_only_where_logins_can_be_named(
     gh: FakeGh, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    metadata.reset_for_tests(token_user_flag=True)
     assert metadata.capability_features() == (metadata.CAPABILITY,)
-    # One local check per process.
-    metadata.capability_features()
-    assert gh.calls == [["auth", "token", "--help"]]
 
     monkeypatch.setattr(github, "_in_sandbox", lambda: True)
     assert metadata.capability_features() == ()
@@ -331,37 +486,45 @@ def test_the_capability_is_listed_only_where_logins_can_be_named(
     assert metadata.capability_features() == ()
     metadata.set_host_id("host-1")
 
-    metadata.reset_for_tests()
-    gh.token_help = "Flags:\n  -h, --hostname string\n"
+    metadata.reset_for_tests(token_user_flag=False)
     assert metadata.capability_features() == ()
+    assert gh.calls == []
 
 
-def test_no_token_appears_in_any_answer_error_or_log(
+def test_no_token_appears_in_any_full_answer_error_or_log(
     tmp_path: Path, gh: FakeGh, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Even an operation that passes gh's own error text on keeps every token out."""
     caplog.set_level(logging.DEBUG)
     root = str(tmp_path)
     seen: list[str] = []
 
-    def record(answer: dict[str, Any]) -> None:
-        stamp = dict(_stamp(answer))
-        seen.append(json.dumps(stamp))
+    def with_stderr() -> dict[str, Any]:
+        token = github._pr_token(root, PullRequestRef.from_url(PR))
+        _rc, out, err = github._gh(["api", "probe"], cwd=root, token=token)
+        digest = __import__("hashlib").sha256(str(json.loads(out)["token"]).encode()).hexdigest()
+        return {"token_digest": digest, "stderr": err}
 
-    record(metadata.run_marked("GetPullRequest", root, _marked(pr_url=PR), dict))
+    def ask(name: str = "GetPullRequest") -> None:
+        seen.append(json.dumps(metadata.run_marked(name, root, _marked(pr_url=PR), with_stderr)))
+
+    ask()
     gh.user_status = 401
     metadata.reset_for_tests()
-    record(metadata.run_marked("GetPullRequest", root, _marked(pr_url=PR), dict))
+    ask()
     monkeypatch.setattr(github._config, "github_account_preference", lambda _key: "saved-user")
-    record(metadata.run_marked("UpdateLabels", root, _marked(pr_url=PR), dict))
+    ask("UpdateLabels")
+    monkeypatch.setattr(github._config, "github_account_preference", lambda _key: None)
     monkeypatch.setenv("GH_TOKEN", ENV_TOKEN)
-    record(metadata.run_marked("GetPullRequest", root, _marked(pr_url=PR), dict))
+    gh.user_status = 0
+    ask()
 
     def failing() -> dict[str, Any]:
         raise ValueError("GitHub refused the change")
 
     with pytest.raises(ValueError) as refused:
         metadata.run_marked("GetPullRequest", root, _marked(pr_url=PR), failing)
-    seen.append(str(refused.value))
+    seen.append(repr(refused.value))
 
     text = "\n".join([*seen, caplog.text])
     for token in (ACTIVE_TOKEN, SAVED_TOKEN, ENV_TOKEN):

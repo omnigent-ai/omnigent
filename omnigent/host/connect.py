@@ -1566,8 +1566,10 @@ class HostProcess:
         self._identity = identity
         from omnigent.runner import pull_request_metadata
 
-        # Every pull request metadata stamp names the host that read it.
+        # Every pull request metadata stamp names the host that read it. Whether this gh can
+        # name a saved account's token is checked once, on a thread of its own.
         pull_request_metadata.set_host_id(identity.host_id)
+        pull_request_metadata.start_capability_check()
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
         # One reader per workspace, so its registry keeps state between

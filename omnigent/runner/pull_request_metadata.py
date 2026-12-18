@@ -6,13 +6,16 @@ process answered, and which GitHub login the answer was read as. To name that lo
 a marked call with no account saved for the repository reads with the active account's
 token, looked up once at its start, instead of leaving ``gh`` to pick one per command.
 
+A ``GetPullRequest`` stamp describes only the answer's ``pr``, the pull request asked about.
+The answer's other parts, such as the ``prs`` list of the session's pull requests, come from
+the session's records and aren't read as that login.
+
 An unmarked call runs exactly as before. Nothing here starts a ``gh`` process for one, and
 its answer carries no stamp.
 """
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import os
 import re
@@ -27,11 +30,10 @@ from typing import Any, Literal
 CAPABILITY = "pull_request_metadata.v1"
 STAMP_KEY = "pull_request_metadata"
 
-# The methods whose answers the metadata client records, and so may be marked.
-STAMPED_METHODS: frozenset[str] = frozenset(
+# The methods that change a pull request: their answer says what GitHub holds once the change
+# is made, so its ``read_at`` is taken after it.
+CHANGE_METHODS: frozenset[str] = frozenset(
     {
-        "GetPullRequest",
-        "GetPullRequestListStats",
         "UpdateLabels",
         "UpdateReviewers",
         "UpdatePullRequestDetails",
@@ -41,16 +43,22 @@ STAMPED_METHODS: frozenset[str] = frozenset(
         "MergePullRequestAsAccount",
     }
 )
+# The methods whose answers the metadata client records, and so may be marked.
+STAMPED_METHODS: frozenset[str] = CHANGE_METHODS | {"GetPullRequest", "GetPullRequestListStats"}
 
 Account = Literal["active", "saved", "env", "chosen"]
 
 # The environment variables gh reads a token from, by kind of host, in its order.
 _GITHUB_COM_TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN")
 _ENTERPRISE_TOKEN_VARIABLES = ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
-# A GitHub login, as GitHub allows them; anything else from ``GET /user`` names no one.
+# A GitHub login, as GitHub allows them; anything else names no one.
 _LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 # How long a marked call may spend finding its account before it reads as it would have.
 _RESOLVE_SECONDS = 10.0
+# A token GitHub wouldn't name isn't asked about again for this long.
+_FAILED_LOGIN_SECONDS = 300.0
+# A capability check gh couldn't answer is tried again no sooner than this.
+_CHECK_RETRY_SECONDS = 60.0
 
 _BOOT_ID = uuid.uuid4().hex
 _host_id: str | None = None
@@ -59,6 +67,13 @@ _last_read_at = 0
 _logins_lock = threading.Lock()
 # By the SHA-256 of a token (never the token): the login ``GET /user`` named for it.
 _logins: dict[str, str] = {}
+# By the SHA-256 of a token: until when (monotonic) a failed ``GET /user`` stands.
+_failed_logins: dict[str, float] = {}
+_check_lock = threading.Lock()
+# Whether this ``gh`` takes ``gh auth token --user``: ``None`` until a check answers.
+_token_user_flag: bool | None = None
+_check_running = False
+_check_started_at: float | None = None
 
 
 def set_host_id(host_id: str | None) -> None:
@@ -87,22 +102,56 @@ def capability_features() -> tuple[str, ...]:
     """The capability, where this host can name the login each answer was read as.
 
     Not in a sandbox, whose single broker identity isn't a gh login, nor before the host
-    knows its id, nor with a ``gh`` too old for ``gh auth token --user``.
+    knows its id, nor until a check has found that ``gh auth token --user`` works. Listing
+    never runs ``gh`` itself: a check that hasn't answered starts again on its own thread.
     """
     from omnigent.runner import github_resource as github
 
     if _host_id is None or github._in_sandbox():
         return ()
-    return (CAPABILITY,) if _token_user_flag_supported() else ()
+    if _token_user_flag is None:
+        start_capability_check()
+        return ()
+    return (CAPABILITY,) if _token_user_flag else ()
 
 
-@functools.cache
-def _token_user_flag_supported() -> bool:
-    """Whether ``gh auth token`` takes ``--user``: one local check per host process."""
+def start_capability_check() -> threading.Thread | None:
+    """Check on a thread of its own whether ``gh auth token`` takes ``--user``.
+
+    Only a definite answer is kept. Nothing starts while a check runs, after one answered,
+    or within a minute of one gh couldn't answer.
+
+    :returns: The thread the check runs on, or ``None`` when none started.
+    """
+    global _check_running, _check_started_at
+    with _check_lock:
+        recent = (
+            _check_started_at is not None
+            and time.monotonic() - _check_started_at < _CHECK_RETRY_SECONDS
+        )
+        if _token_user_flag is not None or _check_running or recent:
+            return None
+        _check_running = True
+        _check_started_at = time.monotonic()
+    thread = threading.Thread(
+        target=_check_token_user_flag, name="pull-request-metadata-check", daemon=True
+    )
+    thread.start()
+    return thread
+
+
+def _check_token_user_flag() -> None:
     from omnigent.runner import github_resource as github
 
-    rc, out, err = github._gh(["auth", "token", "--help"], cwd=str(Path.home()), timeout=5.0)
-    return rc == 0 and "--user" in f"{out}\n{err}"
+    global _token_user_flag, _check_running
+    try:
+        rc, out, err = github._gh(["auth", "token", "--help"], cwd=str(Path.home()), timeout=5.0)
+        if rc is not None:
+            with _check_lock:
+                _token_user_flag = rc == 0 and "--user" in f"{out}\n{err}"
+    finally:
+        with _check_lock:
+            _check_running = False
 
 
 def run_marked(
@@ -114,32 +163,58 @@ def run_marked(
     truly, no login and a ``login_unresolved`` reason, after running the call exactly as an
     unmarked one would.
     """
+    change = name in CHANGE_METHODS
     if name == "MergePullRequestAsAccount":
-        read_at = next_read_at()
-        answer = operation()
-        account = getattr(request, "account", "") or None
-        return _stamped(answer, read_at, login=account, account="chosen")
+        chosen = getattr(request, "account", "") or ""
+        answer, read_at = _timed(operation, change=True)
+        if not _LOGIN.fullmatch(chosen):
+            return _stamped(answer, read_at, unresolved="chosen_account_invalid")
+        return _stamped(answer, read_at, login=chosen, account="chosen")
     if name == "GetPullRequestListStats":
         return _list_stats(request, operation)
-    return _one_pull_request(root, getattr(request, "pr_url", "") or "", operation)
+    return _one_pull_request(root, getattr(request, "pr_url", "") or "", operation, change=change)
+
+
+def _timed(operation: Callable[[], dict[str, Any]], *, change: bool) -> tuple[dict[str, Any], int]:
+    """Run ``operation`` with its ``read_at``: before a read, after a change GitHub made."""
+    if change:
+        answer = operation()
+        return answer, next_read_at()
+    read_at = next_read_at()
+    return operation(), read_at
 
 
 def _list_stats(request: Any, operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    from omnigent.runner import github_resource as github
     from omnigent.runner.session_prs import PullRequestRef
 
-    read_at = next_read_at()
-    answer = operation()
-    # The batch's own ``viewer { login }`` names who read it, as gh's default account.
+    references = []
+    for url in getattr(request, "pr_urls", []):
+        try:
+            references.append(PullRequestRef.from_url(url))
+        except ValueError:
+            continue
+    answer, read_at = _timed(operation, change=False)
+    if github._in_sandbox():
+        return _stamped(answer, read_at, unresolved="sandbox")
+    # The batch reads as gh's default account, which isn't the one a saved account's
+    # repository is read as elsewhere: no single login names it.
+    if any(
+        github._config.github_account_preference(github._repo_argument(reference))
+        for reference in references
+        if reference.provider == "github"
+    ):
+        return _stamped(answer, read_at, unresolved="saved_account_repository")
+    # The batch's own ``viewer { login }`` names who read it.
     viewer = answer.get("reader")
     if not isinstance(viewer, str) or not _LOGIN.fullmatch(viewer):
         return _stamped(answer, read_at, unresolved="viewer_unknown")
-    urls = list(getattr(request, "pr_urls", []))
-    host = PullRequestRef.from_url(urls[0]).host if urls else "github.com"
+    host = references[0].host if references else "github.com"
     return _stamped(answer, read_at, login=viewer, account=_default_account(host))
 
 
 def _one_pull_request(
-    root: str, pr_url: str, operation: Callable[[], dict[str, Any]]
+    root: str, pr_url: str, operation: Callable[[], dict[str, Any]], *, change: bool
 ) -> dict[str, Any]:
     from omnigent.runner import github_resource as github
     from omnigent.runner.session_prs import PullRequestRef
@@ -147,19 +222,20 @@ def _one_pull_request(
     try:
         reference = PullRequestRef.from_url(pr_url)
     except ValueError:
-        return _unresolved(operation, "no_pull_request")
-    if reference.provider != "github" or github._in_sandbox():
-        return _unresolved(operation, "sandbox" if github._in_sandbox() else "not_github")
+        return _unresolved(operation, "no_pull_request", change=change)
+    if github._in_sandbox():
+        return _unresolved(operation, "sandbox", change=change)
+    if reference.provider != "github":
+        return _unresolved(operation, "not_github", change=change)
     if not github._known_github_host(reference.host):
-        return _unresolved(operation, "unknown_host")
+        return _unresolved(operation, "unknown_host", change=change)
     with _resolve_deadline():
         resolved = _account_for(root, reference)
     if isinstance(resolved, str):
-        return _unresolved(operation, resolved)
+        return _unresolved(operation, resolved, change=change)
     login, account, token = resolved
-    read_at = next_read_at()
     with _bound_token(reference.url, token):
-        answer = operation()
+        answer, read_at = _timed(operation, change=change)
     return _stamped(answer, read_at, login=login, account=account)
 
 
@@ -169,8 +245,10 @@ def _account_for(root: str, reference: Any) -> tuple[str, Account, str] | str:
 
     saved = github._config.github_account_preference(github._repo_argument(reference))
     if saved:
+        if not _LOGIN.fullmatch(saved):
+            return "saved_token_unavailable"
         token = github._gh_auth_token(root, saved, reference.host)
-        if token is None or not _LOGIN.fullmatch(saved):
+        if token is None:
             return "saved_token_unavailable"
         return saved, "saved", token
     token = github._gh_active_token(root, reference.host)
@@ -183,36 +261,53 @@ def _account_for(root: str, reference: Any) -> tuple[str, Account, str] | str:
 
 
 def _login_for(root: str, host: str, token: str) -> str | None:
-    """The login ``token`` belongs to, from ``GET /user``; only answers that name one are kept."""
+    """The login ``token`` belongs to, from ``GET /user``.
+
+    A login is kept for the process's life. A definite failure, such as a ``401``, stands for
+    five minutes; a call gh couldn't finish, such as one that timed out, isn't kept.
+    """
     from omnigent.runner import github_resource as github
 
     digest = hashlib.sha256(token.encode()).hexdigest()
     with _logins_lock:
         known = _logins.get(digest)
+        failed_until = _failed_logins.get(digest)
     if known is not None:
         return known
+    if failed_until is not None and time.monotonic() < failed_until:
+        return None
     # Its output is read for the login alone, and never logged or passed on.
     rc, out, _ = github._gh(
         ["api", "--hostname", host, "user", "--jq", ".login"], cwd=root, token=token
     )
     login = out.strip() if rc == 0 else ""
-    if not _LOGIN.fullmatch(login):
-        return None
     with _logins_lock:
-        _logins[digest] = login
-    return login
+        if _LOGIN.fullmatch(login):
+            _logins[digest] = login
+            _failed_logins.pop(digest, None)
+            return login
+        if rc is not None:
+            _failed_logins[digest] = time.monotonic() + _FAILED_LOGIN_SECONDS
+    return None
 
 
 def _default_account(host: str) -> Account:
-    """``env`` when gh reads its token for ``host`` from the environment, else ``active``."""
-    is_github_com = host.lower() == "github.com"
-    variables = _GITHUB_COM_TOKEN_VARIABLES if is_github_com else _ENTERPRISE_TOKEN_VARIABLES
-    return "env" if any(os.environ.get(name) for name in variables) else "active"
+    """``env`` when gh reads its token for ``host`` from the environment, else ``active``.
+
+    gh reads ``GH_TOKEN`` and ``GITHUB_TOKEN`` for github.com and its ``*.ghe.com`` hosts,
+    and ``GH_ENTERPRISE_TOKEN`` and ``GITHUB_ENTERPRISE_TOKEN`` for every other host.
+    """
+    name = host.lower()
+    github_com = name == "github.com" or name.endswith(".ghe.com")
+    variables = _GITHUB_COM_TOKEN_VARIABLES if github_com else _ENTERPRISE_TOKEN_VARIABLES
+    return "env" if any(os.environ.get(variable) for variable in variables) else "active"
 
 
-def _unresolved(operation: Callable[[], dict[str, Any]], reason: str) -> dict[str, Any]:
-    read_at = next_read_at()
-    return _stamped(operation(), read_at, unresolved=reason)
+def _unresolved(
+    operation: Callable[[], dict[str, Any]], reason: str, *, change: bool
+) -> dict[str, Any]:
+    answer, read_at = _timed(operation, change=change)
+    return _stamped(answer, read_at, unresolved=reason)
 
 
 def _stamped(
@@ -254,13 +349,18 @@ def _bound_token(pr_url: str, token: str) -> Iterator[None]:
         github._bound_pr_token.reset(binding)
 
 
-def reset_for_tests() -> None:
-    """Forget the cached logins, the ``--user`` check and the clock."""
-    global _last_read_at
+def reset_for_tests(*, token_user_flag: bool | None = None) -> None:
+    """Forget the cached logins, the capability check and the clock.
+
+    :param token_user_flag: What the capability check is taken to have found.
+    """
+    global _last_read_at, _token_user_flag, _check_running, _check_started_at
     with _logins_lock:
         _logins.clear()
+        _failed_logins.clear()
     with _clock_lock:
         _last_read_at = 0
-    # A test may have replaced the check with one that keeps nothing.
-    if clear := getattr(_token_user_flag_supported, "cache_clear", None):
-        clear()
+    with _check_lock:
+        _token_user_flag = token_user_flag
+        _check_running = False
+        _check_started_at = None

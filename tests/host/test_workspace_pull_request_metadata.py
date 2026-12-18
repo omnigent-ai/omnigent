@@ -125,7 +125,7 @@ def test_the_capability_is_listed_with_pull_requests_where_logins_can_be_named(
     monkeypatch: pytest.MonkeyPatch, gh_calls: list[tuple[list[str], str | None]]
 ) -> None:
     monkeypatch.setattr("shutil.which", lambda tool: f"/usr/bin/{tool}")
-    monkeypatch.setattr(metadata, "_token_user_flag_supported", lambda: True)
+    metadata.reset_for_tests(token_user_flag=True)
 
     assert metadata.CAPABILITY in workspace_service.capabilities(pull_requests=True)
     assert metadata.CAPABILITY not in workspace_service.capabilities(pull_requests=False)
@@ -142,3 +142,16 @@ def test_listing_capabilities_without_a_host_id_starts_no_gh(
 
     assert metadata.CAPABILITY not in workspace_service.capabilities(pull_requests=True)
     assert gh_calls == []
+
+
+async def test_listing_capabilities_before_the_check_answers_lists_nothing_and_runs_no_gh(
+    monkeypatch: pytest.MonkeyPatch, gh_calls: list[tuple[list[str], str | None]]
+) -> None:
+    """The check runs on its own thread: the event loop never waits on gh for capabilities."""
+    monkeypatch.setattr("shutil.which", lambda tool: f"/usr/bin/{tool}")
+    started: list[object] = []
+    monkeypatch.setattr(metadata, "start_capability_check", lambda: started.append(1))
+
+    assert metadata.CAPABILITY not in workspace_service.capabilities(pull_requests=True)
+    assert gh_calls == []
+    assert started == [1]
