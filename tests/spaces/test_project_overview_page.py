@@ -145,6 +145,58 @@ def test_showing_the_page_again_reads_after_a_failure(tmp_path: Path) -> None:
     assert "Sample task" in result["show#1"]["text"]
 
 
+def test_with_the_visibility_api_a_hidden_page_reads_nothing_and_a_shown_one_reads_at_once(
+    tmp_path: Path,
+) -> None:
+    result = _run(
+        tmp_path,
+        {
+            "visibilityApi": True,
+            "reads": [{"stages": STAGES}],
+            "items": [{"stageId": "working", "title": "Sample task"}],
+            "actions": ["hostHide", "fire", "hostShow"],
+        },
+    )
+    assert result["first"]["timers"] == 1
+    assert result["hostHide#0"]["timers"] == 1  # armed before hiding; it fires and stays quiet
+    quiet = result["fire#1"]
+    assert quiet["timers"] == 0 and "Couldn't" not in quiet["text"]
+    assert result["reads"]["count"] == 1  # nothing was read while hidden
+    assert result["hostShow#2"]["timers"] == 1  # shown: read again, refresh armed
+
+
+def test_a_page_hidden_from_the_start_waits_without_an_error_and_reads_when_shown(
+    tmp_path: Path,
+) -> None:
+    result = _run(
+        tmp_path,
+        {
+            "visibilityApi": True,
+            "startHidden": True,
+            "reads": [{"stages": STAGES}],
+            "items": [{"stageId": "working", "title": "Sample task"}],
+            "actions": ["hostShow"],
+        },
+    )
+    assert result["first"]["skeleton"] and result["first"]["timers"] == 0
+    assert "Couldn't" not in result["first"]["text"]
+    assert result["reads"]["count"] == 1  # the only read happened on show
+    assert "Sample task" in result["hostShow#0"]["text"]
+
+
+def test_without_the_visibility_api_the_page_falls_back_to_the_backoff(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path,
+        {
+            "reads": [{"error": "UNAVAILABLE"}, {"stages": STAGES}],
+            "items": [{"stageId": "working", "title": "Sample task"}],
+            "actions": ["fire"],
+        },
+    )
+    assert result["first"]["timers"] == 1
+    assert "Sample task" in result["fire#0"]["text"]
+
+
 def test_the_starter_page_uses_only_design_kit_classes_beyond_its_own() -> None:
     kit = set(re.findall(r"\.(omni-[a-z_-]+)", KIT_CSS.read_text()))
     page = PAGE.read_text()

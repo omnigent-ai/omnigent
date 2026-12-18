@@ -17,9 +17,10 @@ Limits of the ticket data a Space can read (they are why the sections below are 
 
 How it behaves (keep this when you adapt it):
   - The Home panel header already shows the Space name, so the page has no big title.
-  - The SDK has no public "page is hidden" event. While the Home tab is off screen a ticket read
-    fails with UNAVAILABLE and reads nothing, so the page treats UNAVAILABLE as "try again soon":
-    quietly at first, with a visible message and a Retry button after repeated failures.
+  - Where the host offers `client.ui.onVisibilityChange`, the page reads nothing while hidden, shows no
+    error for it, and reads at once when shown. On an older host it cannot know when the Home tab is
+    off screen: a ticket read then fails with UNAVAILABLE, which also covers server and network
+    failures, so the page retries on a backoff, quietly at first, and never names a cause.
   - It reads again about every 30 s while the document is visible, and when it becomes visible.
 -->
 <!DOCTYPE html>
@@ -45,8 +46,8 @@ How it behaves (keep this when you adapt it):
   .ov-tile::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px; background: var(--omni-accent); opacity: 0.85; }
   .ov-tile[data-outcome="done"]::before { background: var(--omni-success); }
   .ov-tile[data-outcome="cancelled"]::before { background: var(--omni-text-muted); opacity: 0.5; }
-  .ov-tile b { display: block; font-size: 1.75em; line-height: 1.15; font-weight: 650; font-variant-numeric: tabular-nums; }
-  .ov-tile span { display: block; margin-top: 0.15rem; color: var(--omni-text-muted); font-size: 0.8125em; overflow-wrap: anywhere; }
+  .ov-tile b { display: block; font-size: 2em; line-height: 1.15; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .ov-tile span { display: block; margin-top: 0.15rem; color: var(--omni-text-muted); font-size: 0.75em; letter-spacing: 0.04em; text-transform: uppercase; overflow-wrap: anywhere; }
 
   .ov-sections { display: flex; flex-direction: column; gap: 1rem; }
   .ov-section { background: var(--omni-surface); border: 1px solid var(--omni-border); border-radius: var(--omni-radius); overflow: hidden; }
@@ -94,6 +95,7 @@ How it behaves (keep this when you adapt it):
 
   .ov-note { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 0.5rem; padding: 2.25rem 1.25rem; border: 1px dashed var(--omni-border); border-radius: var(--omni-radius); background: var(--omni-surface); }
   .ov-note svg { width: 4.5rem; height: 4.5rem; }
+  .ov-note .omni-button { margin-top: 0.6rem; }
   .ov-note h2 { margin: 0; font-size: 1.0625em; font-weight: 600; }
   .ov-note p { margin: 0; max-width: 28rem; color: var(--omni-text-muted); }
   .ov-banner { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem 0.75rem; padding: 0.55rem 0.85rem; border: 1px solid var(--omni-border); border-left: 3px solid var(--omni-warning); border-radius: var(--omni-radius); background: var(--omni-surface); font-size: 0.875em; }
@@ -153,7 +155,7 @@ const SECTIONS = [
   },
   {
     title: "Open", hint: "Not started yet", tone: "",
-    stages: ["Open", "Backlog"], art: "tray",
+    stages: ["Open", "Backlog"], skipShown: true, art: "tray",
     empty: ["Nothing waiting to start", "New tickets land here until someone picks them up."],
   },
   {
@@ -192,6 +194,9 @@ const LIST_LIMIT = 50;         // tickets read per stage
   let loaded = false;        // a read has finished, well or badly
   let timer = null;
   let inflight = null;
+  // Older hosts lack the visibility API; then the document's own visibility and the backoff stand in.
+  const hostVisibility = typeof client.ui.onVisibilityChange === "function";
+  const isHidden = () => (hostVisibility ? !client.ui.visible : document.visibilityState !== "visible");
   const expanded = new Set();
 
   /* ---- small helpers ---- */
@@ -228,7 +233,7 @@ const LIST_LIMIT = 50;         // tickets read per stage
     check: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><circle class="fill" cx="32" cy="32" r="26"/><circle class="soft" cx="32" cy="32" r="26"/><path class="accent-line" d="M21 33l8 8 15-17"/></svg>`,
     tray: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><path class="fill" d="M10 34l7-16h30l7 16v12a4 4 0 0 1-4 4H14a4 4 0 0 1-4-4z"/><path class="line" d="M10 34l7-16h30l7 16v12a4 4 0 0 1-4 4H14a4 4 0 0 1-4-4z"/><path class="line" d="M10 34h14l3 6h10l3-6h14"/><path class="soft" d="M25 26h14M28 21h8"/></svg>`,
     spark: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><rect class="fill" x="12" y="30" width="40" height="22" rx="4"/><rect class="line" x="12" y="30" width="40" height="22" rx="4"/><path class="line" d="M32 30V52M12 40h40"/><path class="accent-line" d="M32 30c-8 0-12-4-9-8s9-1 9 8c0-9 6-12 9-8s-1 8-9 8z"/><path class="soft" d="M10 14l2 4M54 12l-2 4M32 6v4"/></svg>`,
-    board: `<svg class="ov-art" viewBox="0 0 240 150" aria-hidden="true"><rect class="fill" x="14" y="16" width="212" height="118" rx="12"/><rect class="line" x="14" y="16" width="212" height="118" rx="12"/><path class="soft" d="M85 28v94M156 28v94"/><rect class="line" x="26" y="34" width="48" height="22" rx="5" stroke-dasharray="4 5"/><rect class="soft" x="97" y="34" width="48" height="22" rx="5" stroke-dasharray="4 5"/><rect class="soft" x="168" y="34" width="48" height="22" rx="5" stroke-dasharray="4 5"/><rect class="accent" x="26" y="64" width="48" height="22" rx="5" opacity="0.18"/><path class="accent-line" d="M120 78h22M131 67v22" transform="translate(-60 -20)"/><circle class="accent" cx="198" cy="102" r="3"/><circle class="accent" cx="188" cy="102" r="3" opacity="0.5"/><circle class="accent" cx="178" cy="102" r="3" opacity="0.25"/></svg>`,
+    board: `<svg class="ov-art" viewBox="0 0 240 150" aria-hidden="true"><rect class="fill" x="14" y="16" width="212" height="118" rx="12"/><rect class="line" x="14" y="16" width="212" height="118" rx="12"/><path class="soft" d="M85 28v94M156 28v94"/><rect class="line" x="26" y="34" width="48" height="22" rx="5" stroke-dasharray="4 5"/><rect class="soft" x="97" y="34" width="48" height="22" rx="5" stroke-dasharray="4 5"/><rect class="soft" x="168" y="34" width="48" height="22" rx="5" stroke-dasharray="4 5"/><rect class="accent" x="26" y="64" width="48" height="22" rx="5" opacity="0.12"/><rect class="accent" x="26" y="92" width="30" height="22" rx="5" opacity="0.06"/><path class="accent-line" d="M44 45h12M50 39v12"/><circle class="accent" cx="198" cy="102" r="3"/><circle class="accent" cx="188" cy="102" r="3" opacity="0.5"/><circle class="accent" cx="178" cy="102" r="3" opacity="0.25"/></svg>`,
     plug: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><circle class="fill" cx="32" cy="32" r="26"/><path class="line" d="M24 26v-6M40 26v-6M20 26h24v6a12 12 0 0 1-24 0zM32 44v8"/><path class="accent-line" d="M46 14l4-4M52 22h5"/></svg>`,
     lock: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><circle class="fill" cx="32" cy="32" r="26"/><rect class="line" x="21" y="30" width="22" height="16" rx="3"/><path class="line" d="M25 30v-5a7 7 0 0 1 14 0v5"/><circle class="accent" cx="32" cy="38" r="2.5"/></svg>`,
   };
@@ -280,6 +285,7 @@ const LIST_LIMIT = 50;         // tickets read per stage
 
   function load() {
     if (inflight) return inflight;
+    if (isHidden()) { render(); return Promise.resolve(); } // read when shown
     inflight = (async () => {
       try {
         // Opened on its own or without tickets.read: there is no project to read.
@@ -291,6 +297,8 @@ const LIST_LIMIT = 50;         // tickets read per stage
         failure = null;
         failures = 0;
       } catch (error) {
+        // A read refused as the page was hidden is no failure: it is read again when shown.
+        if (hostVisibility && isHidden()) return;
         failures += 1;
         const info = describe(error);
         // A retryable failure is shown only after a few tries: the Home tab may just be off screen.
@@ -309,6 +317,7 @@ const LIST_LIMIT = 50;         // tickets read per stage
   function schedule() {
     clearTimeout(timer);
     timer = null;
+    if (isHidden()) return; // paused; showing the page reads again
     const retryable = failure && (failure.kind === "retry" || failure.kind === "waiting" || failure.kind === "other");
     if (failure && !retryable) return; // denied, unsupported, changed: waits for the viewer
     const delay = failures > 0 ? RETRY_MS[Math.min(failures - 1, RETRY_MS.length - 1)] : REFRESH_MS;
@@ -318,15 +327,16 @@ const LIST_LIMIT = 50;         // tickets read per stage
   function tick() {
     timer = null;
     // Refresh only while visible; showing the page again reads at once (see below).
-    if (document.visibilityState !== "visible") { schedule(); return; }
     load();
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
+  function shown() {
+    if (isHidden()) return;
     const stale = !board || Date.now() / 1000 - board.at > 5 || failures > 0;
-    if (stale) load(); else render();
-  });
+    if (stale) { failures = 0; load(); } else { render(); schedule(); }
+  }
+  document.addEventListener("visibilitychange", shown);
+  if (hostVisibility) client.ui.onVisibilityChange((visible) => { if (visible) shown(); });
 
   /* ---- rendering ---- */
   function skeleton() {
@@ -453,7 +463,7 @@ const LIST_LIMIT = 50;         // tickets read per stage
     if (!board && (!loaded || (failure && failure.kind === "waiting"))) {
       parts.push(skeleton());
     } else if (!board) {
-      parts.push(h("div", { class: "ov-bar" }, live("waiting", "Not connected")), errorView());
+      parts.push(h("div", { class: "ov-bar" }, live("waiting", "Can't read the board")), errorView());
     } else {
       let status = ["live", "Live · updated " + ago(board.at)];
       if (failure && failure.kind !== "waiting") status = ["waiting", "Last updated " + ago(board.at)];

@@ -51,6 +51,12 @@ const client = {
     },
   },
 };
+let hostVisible = !scenario.startHidden;
+const visibilityListeners = [];
+client.ui = scenario.visibilityApi ? {
+  get visible() { return hostVisible; },
+  onVisibilityChange(fn) { visibilityListeners.push(fn); return () => {}; },
+} : {};
 const sandbox = {
   document: doc,
   Date, Math, Set, Promise, TypeError, Error, Object, console,
@@ -75,6 +81,8 @@ async function fire() {
   let index = 0;
   for (const action of scenario.actions || []) {
     if (action === "fire") await fire();
+    else if (action === "hostHide") { hostVisible = false; visibilityListeners.forEach((f) => f(false)); await flush(); }
+    else if (action === "hostShow") { hostVisible = true; visibilityListeners.forEach((f) => f(true)); await flush(); }
     else if (action === "hide") doc.visibilityState = "hidden";
     else if (action === "show") { doc.visibilityState = "visible"; doc.listeners.visibilitychange(); await flush(); }
     snap(action + "#" + index);

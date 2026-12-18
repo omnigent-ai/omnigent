@@ -3209,6 +3209,68 @@ describe("omnigent SDK runtime", () => {
 });
 
 // The injected SDK runs against a real DOM; each case asserts the controls it changes.
+describe("omnigent SDK visibility", () => {
+  const settle = () =>
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+  const setVisible = async (hostPort: FakePort, visible: boolean) => {
+    hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: !visible });
+    await settle();
+  };
+
+  it("starts from the context's hidden state", async () => {
+    const shown = await connected(loadRuntime());
+    expect(shown.client.ui.visible).toBe(true);
+    const hidden = await connected(loadRuntime(), { ...CONTEXT, hidden: true });
+    expect(hidden.client.ui.visible).toBe(false);
+  });
+
+  it("tells listeners each change once and never repeats a state", async () => {
+    const { client, hostPort } = await connected(loadRuntime());
+    const seen: boolean[] = [];
+    client.ui.onVisibilityChange((visible) => seen.push(visible));
+    await setVisible(hostPort, false);
+    await setVisible(hostPort, false);
+    expect(client.ui.visible).toBe(false);
+    await setVisible(hostPort, true);
+    await setVisible(hostPort, true);
+    expect(client.ui.visible).toBe(true);
+    expect(seen).toEqual([false, true]);
+  });
+
+  it("stops calling a listener after it unsubscribes", async () => {
+    const { client, hostPort } = await connected(loadRuntime());
+    const seen: boolean[] = [];
+    const stop = client.ui.onVisibilityChange((visible) => seen.push(visible));
+    await setVisible(hostPort, false);
+    stop();
+    stop();
+    await setVisible(hostPort, true);
+    expect(seen).toEqual([false]);
+  });
+
+  it("isolates a throwing listener from the others and from the runtime", async () => {
+    const { client, hostPort } = await connected(loadRuntime());
+    const seen: boolean[] = [];
+    client.ui.onVisibilityChange(() => {
+      throw new Error("listener failed");
+    });
+    client.ui.onVisibilityChange((visible) => seen.push(visible));
+    await setVisible(hostPort, false);
+    await setVisible(hostPort, true);
+    expect(seen).toEqual([false, true]);
+    expect(client.ui.visible).toBe(true);
+  });
+
+  it("refuses a listener that is not a function", async () => {
+    const { client } = await connected(loadRuntime());
+    expect(() => client.ui.onVisibilityChange(undefined as never)).toThrowError(
+      expect.objectContaining({ code: "INVALID_ARGUMENT" }),
+    );
+  });
+});
+
 describe("omnigent SDK pending input", () => {
   const SESSIONS_CONTEXT: SpaceInitContext = { ...CONTEXT, capabilities: ["sessions.read"] };
   const waiting = { sessionId: "s1", kind: "permission", count: 2, since: 1700000000 };
