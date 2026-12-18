@@ -97,8 +97,9 @@ _log = logging.getLogger(__name__)
 _STREAM_READY_TIMEOUT_S: float = 5.0
 # Items read per page after the stream reopens, to render what landed while it was down.
 _STREAM_CATCH_UP_LIMIT = 100
-# Pages read per reopen. Items already shown count toward the pages, so a long turn
-# can take several; a gap longer than this resumes on the next reopen.
+# Pages read per catch-up batch. Items already shown count toward the pages, so a
+# long turn can take several; a longer gap is read in further batches, each
+# rendered before the next is read.
 _STREAM_CATCH_UP_MAX_PAGES = 10
 
 
@@ -1340,22 +1341,45 @@ class _StreamGapTracker:
         # and the stream may still repeat. A match retires the whole item.
         self._seen_live: list[frozenset[tuple[str, str]]] = []
         self._caught_up: list[frozenset[tuple[str, str]]] = []
+        # Positions in ``_caught_up`` holding a user message, i.e. where a turn starts.
+        self._caught_up_turns: list[bool] = []
 
     def start_at(self, cursor: str | None) -> None:
         """Mark the transcript position as known, at stored item *cursor*."""
         self.known, self.cursor, self.pending = True, cursor, False
         self.drop_live_text = False
         self._seen_live.clear()
-        self._caught_up.clear()
+        self._clear_caught_up()
 
     def forget(self) -> None:
         """Drop the position, e.g. when the stream moves to another session."""
         self.start_at(None)
         self.known = False
 
-    def end_overlap(self) -> None:
-        """Stop matching live items against caught-up ones, e.g. when their turn ends."""
+    def begin_catch_up(self) -> None:
+        """Hold the cursor for a reopen whose catch-up hasn't run yet."""
+        self.pending = True
+        # The new stream won't repeat what the last catch-up showed.
+        self._clear_caught_up()
+
+    def end_turn(self) -> None:
+        """Retire the caught-up items of the turn that just ended.
+
+        A catch-up can render several turns the stream still holds, so the
+        items from the next caught-up user message on stay matched; with no
+        later turn, matching ends, so a later identical reply isn't hidden.
+        """
+        start = next((i for i, turn in enumerate(self._caught_up_turns) if turn), None)
+        if start is None:
+            self._clear_caught_up()
+        else:
+            del self._caught_up[:start]
+            del self._caught_up_turns[:start]
+
+    def _clear_caught_up(self) -> None:
+        """Stop matching live items against caught-up ones."""
         self._caught_up.clear()
+        self._caught_up_turns.clear()
 
     def is_caught_up_copy(self, item: Mapping[str, object]) -> bool:
         """Whether a live *item* repeats one a catch-up already showed.
@@ -1371,9 +1395,10 @@ class _StreamGapTracker:
             return False
         index = _match_index(self._caught_up, keys)
         if index is None:
-            self._caught_up.clear()
+            self._clear_caught_up()
             return False
         del self._caught_up[: index + 1]
+        del self._caught_up_turns[: index + 1]
         return True
 
     def note_live(self, item: Mapping[str, object], *, stored_id: bool) -> None:
@@ -1396,7 +1421,7 @@ class _StreamGapTracker:
         """Settle the catch-up pages read so far and return the items to render.
 
         :param items: The stored items after :attr:`cursor`, oldest first,
-            across every page read this reopen.
+            across every page of one batch.
         :param complete: The pages hold every such item.
         :returns: The renderable items the stream didn't show.
         """
@@ -1415,7 +1440,13 @@ class _StreamGapTracker:
         # Unmatched live items may still match stored items past an incomplete read.
         if complete:
             self._seen_live.clear()
-        self._caught_up = [keys for keys in (frozenset(_stored_keys(i)) for i in missed) if keys]
+        # The stream may still repeat what every batch of this catch-up showed.
+        for item in missed:
+            if keys := frozenset(_stored_keys(item)):
+                self._caught_up.append(keys)
+                self._caught_up_turns.append(
+                    item.get("type") == "message" and item.get("role") == "user"
+                )
         self.pending = not complete
         return missed
 
@@ -2638,7 +2669,7 @@ class _SessionsChatReplAdapter:
             catch_up: asyncio.Task[None] | None = None
             opened: asyncio.Event | None = None
             if reopening and self._on_event is not None and self._gap.known:
-                self._gap.pending = True
+                self._gap.begin_catch_up()
                 opened = asyncio.Event()
                 catch_up = asyncio.create_task(self._catch_up(opened))
             reopening = True
@@ -2665,7 +2696,7 @@ class _SessionsChatReplAdapter:
                         continue
                     if isinstance(event, _StatusEv) and event.status in ("idle", "failed"):
                         # The stream repeats caught-up items before their turn ends.
-                        self._gap.end_overlap()
+                        self._gap.end_turn()
                     if self._gap.drop_live_text:
                         # Text held while the catch-up read ran may repeat the
                         # replies it rendered, up to the first item it didn't
@@ -2752,18 +2783,49 @@ class _SessionsChatReplAdapter:
 
         Reading only after the new stream is accepted means anything saved
         later arrives live. It renders as soon as the read returns, so a
-        stream that stays quiet after reopening still shows the gap. Pages are
-        read up to :data:`_STREAM_CATCH_UP_MAX_PAGES`, because items already
-        shown fill pages too; a failed read changes nothing and the next reopen
-        retries from the same item.
+        stream that stays quiet after reopening still shows the gap. Items
+        already shown fill pages too, so pages are read in batches of up to
+        :data:`_STREAM_CATCH_UP_MAX_PAGES`, each rendered before the next,
+        until the read reaches the newest item. A failed read keeps what
+        earlier batches settled and the next reopen retries from there.
 
         :param opened: Set by the SDK once the server accepts the stream.
         """
         await opened.wait()
+        rendered_reply = False
+        while True:
+            start = self._gap.cursor
+            batch = await self._read_catch_up_batch(start)
+            if batch is None:
+                return
+            items, complete = batch
+            missed = self._gap.missed(items, complete=complete)
+            if missed and self._on_event is not None:
+                rendered_reply = rendered_reply or any(
+                    item.get("type") == "message" and item.get("role") == "assistant"
+                    for item in missed
+                )
+                self._gap.drop_live_text = rendered_reply
+                finished = (
+                    self._on_stream_gap(missed) if self._on_stream_gap is not None else set()
+                )
+                for item in missed:
+                    if item.get("id") not in finished:
+                        self._on_event(_missed_item_event(item))
+            if complete or self._gap.cursor == start:
+                return
+
+    async def _read_catch_up_batch(
+        self, after: str | None
+    ) -> tuple[list[dict[str, object]], bool] | None:
+        """Read up to :data:`_STREAM_CATCH_UP_MAX_PAGES` pages of stored items after *after*.
+
+        :param after: The stored item to read after; ``None`` for the start.
+        :returns: The items, oldest first, and whether they reach the newest
+            item; ``None`` when a read failed.
+        """
         assert self._session_id is not None
         items: list[dict[str, object]] = []
-        after = self._gap.cursor
-        complete = False
         try:
             for _ in range(_STREAM_CATCH_UP_MAX_PAGES):
                 page = await self._client.sessions.list_items(
@@ -2774,31 +2836,15 @@ class _SessionsChatReplAdapter:
                 page_items = [item for item in page.data if isinstance(item, dict)]
                 items.extend(page_items)
                 if not page.has_more:
-                    complete = True
-                    break
+                    return items, True
                 last_id = page_items[-1].get("id") if page_items else None
                 if not isinstance(last_id, str):
                     break
                 after = last_id
         except Exception as exc:  # noqa: BLE001 — best effort; the next reopen retries
             _log.info("Could not read items missed while the stream was down: %s", exc)
-            return
-        if not complete:
-            _log.info(
-                "More than %d items landed while the stream was down; "
-                "the rest is read on the next reopen",
-                len(items),
-            )
-        missed = self._gap.missed(items, complete=complete)
-        if not missed or self._on_event is None:
-            return
-        self._gap.drop_live_text = any(
-            item.get("type") == "message" and item.get("role") == "assistant" for item in missed
-        )
-        finished = self._on_stream_gap(missed) if self._on_stream_gap is not None else set()
-        for item in missed:
-            if item.get("id") not in finished:
-                self._on_event(_missed_item_event(item))
+            return None
+        return items, False
 
     async def _wait_for_turn_done(self, session_id: str) -> None:
         """Wait for the in-flight turn, checking the snapshot as a backstop.

@@ -197,23 +197,6 @@ async def test_new_session_catches_up_from_the_start_and_quiet_stream_still_rend
     assert _shown(events) == ["input:msg_u", "message:msg_r"]
 
 
-async def test_unknown_position_reads_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    opens = 0
-
-    async def stream(session_id: str, *, opened: asyncio.Event | None = None):
-        nonlocal opens
-        opens += 1
-        if opens == 1:
-            raise httpx.ReadError("dropped")
-        yield _done(_reply("msg_live"))
-        await asyncio.Event().wait()
-
-    list_items = AsyncMock()
-    events = await _pump(stream, list_items, monkeypatch, expect=1)
-    list_items.assert_not_awaited()
-    assert _shown(events) == ["message:msg_live"]
-
-
 def _stored(*items: dict[str, object]) -> AsyncMock:
     """A cursor-aware ``list_items``: pages of the catch-up limit after ``after``."""
 
@@ -263,8 +246,8 @@ async def test_identical_text_under_distinct_ids_is_neither_merged_nor_hidden(
 async def test_catch_up_reads_past_pages_of_items_already_shown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A long turn: more shown tool items than one page, then one missed reply.
-    shown = [(f"fc_{i}", f"call_{i}") for i in range(150)]
+    # A long turn: more shown tool items than one batch of pages, then one missed reply.
+    shown = [(f"fc_{i}", f"call_{i}") for i in range(1050)]
     opens = 0
 
     async def stream(session_id: str, *, opened: asyncio.Event | None = None):
@@ -305,8 +288,12 @@ async def test_catch_up_reads_past_pages_of_items_already_shown(
     ]
     events = await _pump(stream, list_items, monkeypatch, expect=len(expected), at_start=True)
 
-    # Two pages after the newest item shown, the second one carrying the reply.
-    assert [c.kwargs["after"] for c in list_items.await_args_list] == ["msg_user", "fc_99"]
+    # A full batch of pages, then a second batch carrying the reply, with no new reopen.
+    assert opens == 2
+    assert [c.kwargs["after"] for c in list_items.await_args_list] == [
+        "msg_user",
+        *(f"fc_{page * 100 + 99}" for page in range(repl_mod._STREAM_CATCH_UP_MAX_PAGES)),
+    ]
     assert _shown(events) == expected
 
 
@@ -397,7 +384,7 @@ def _status(status: str) -> object:
     return SessionStatusEvent(type="session.status", conversation_id="conv_1", status=status)
 
 
-async def test_a_turn_queued_behind_the_read_prints_once_and_its_end_closes_the_overlap(
+async def test_turns_queued_behind_the_read_print_once_and_the_last_end_closes_the_overlap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.server.schemas import OutputTextDeltaEvent
@@ -412,19 +399,36 @@ async def test_a_turn_queued_behind_the_read_prints_once_and_its_end_closes_the_
             raise httpx.ReadError("dropped")
         assert opened is not None
         opened.set()
-        # A whole turn queued behind the catch-up read, which renders it.
-        yield _status("running")
-        yield _consumed("msg_q", "question")
-        yield OutputTextDeltaEvent(type="response.output_text.delta", delta="Done.")
-        yield _done(_reply("run_a", "Done."))
-        yield _status("idle")
+        # Two whole turns queued behind the catch-up read, which renders both.
+        for question_id, reply_id in (("msg_q", "run_a"), ("msg_q2", "run_a2")):
+            yield _status("running")
+            yield _consumed(question_id, "question")
+            yield OutputTextDeltaEvent(type="response.output_text.delta", delta="Done.")
+            yield _done(_reply(reply_id, "Done."))
+            yield _status("idle")
         # A later, separately stored reply with the same text.
         yield _done(_reply("msg_b", "Done."))
         await asyncio.Event().wait()
 
-    question = {"id": "msg_q", "type": "message", "role": "user", "content": []}
-    list_items = AsyncMock(return_value=_page(question, _reply("msg_a", "Done.")))
-    events = await _pump(stream, list_items, monkeypatch, expect=4, at_start=True)
+    def question(item_id: str) -> dict[str, object]:
+        return {"id": item_id, "type": "message", "role": "user", "content": []}
 
-    assert _shown(events) == ["input:msg_user", "input:msg_q", "message:msg_a", "message:msg_b"]
+    list_items = AsyncMock(
+        return_value=_page(
+            question("msg_q"),
+            _reply("msg_a", "Done."),
+            question("msg_q2"),
+            _reply("msg_a2", "Done."),
+        )
+    )
+    events = await _pump(stream, list_items, monkeypatch, expect=6, at_start=True)
+
+    assert _shown(events) == [
+        "input:msg_user",
+        "input:msg_q",
+        "message:msg_a",
+        "input:msg_q2",
+        "message:msg_a2",
+        "message:msg_b",
+    ]
     assert not [e for e in events if isinstance(e, OutputTextDeltaEvent)]

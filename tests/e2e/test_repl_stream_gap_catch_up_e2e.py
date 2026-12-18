@@ -464,5 +464,12 @@ def test_repl_shows_reply_that_landed_while_stream_was_down(
             f"the reply saved on the server is on screen as (start, end) = {counts}, "
             f"expected exactly once.\nScreen:\n{text}"
         )
+        # Every word in between, once and in order, so no part of the reply is lost or repeated.
+        shown_words = re.findall(r"\bw(\d+)\b", text[text.index(first) : text.index(last)])
+        assert shown_words == [str(i) for i in range(len(words.split()))], (
+            f"the reply's words are not all on screen exactly once.\nScreen:\n{text}"
+        )
+        if cut == "finished_during_catch_up":
+            assert sess.proxy.held_reads > 0, "no catch-up read was held; the race was not driven"
     finally:
         _clean_exit(child)
