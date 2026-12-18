@@ -992,3 +992,131 @@ def test_the_sweep_gate_follows_the_project_owner_not_the_first_viewer(
         portal_cm.__exit__(None, None, None)
         client.close()
         app.state.factory.close()
+
+
+def _track_owner_threads(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
+    """Record the thread every owner observation runs on."""
+    threads: list[threading.Thread] = []
+    saw_owner = ticket_updates.SocketTickets.saw_owner
+
+    def tracked(self: Any, project_id: str, owner_id: Any) -> None:
+        threads.append(threading.current_thread())
+        saw_owner(self, project_id, owner_id)
+
+    monkeypatch.setattr(ticket_updates.SocketTickets, "saw_owner", tracked)
+    return threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["kept", "replaced", "removed"])
+async def test_sweep_owner_recording_stays_on_the_loop_while_the_watch_changes(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    # The sweep's worker read is held while the loop replaces or empties the watch; the
+    # owner it read is recorded on the loop against the current watch, never on the worker.
+    import asyncio
+
+    app, _client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    threads = _track_owner_threads(monkeypatch)
+    gated = ticket_updates.gated_project
+    entered, release = threading.Event(), threading.Event()
+
+    def held(*args: Any) -> Any:
+        entered.set()
+        assert release.wait(10)
+        return gated(*args)
+
+    monkeypatch.setattr(ticket_updates, "gated_project", held)
+    sweep = ticket_updates.TicketSweep(app.state)
+    watcher = ticket_updates.SocketTickets(app.state.factory, BOB)
+    loop_thread = threading.current_thread()
+    try:
+        _watch(watcher, project, [ticket])
+        sweep.join(watcher)
+        pass_ = asyncio.create_task(sweep.sweep())
+        assert await asyncio.to_thread(entered.wait, 10)
+        if change == "replaced":
+            _watch(watcher, uuid.uuid4().hex, [uuid.uuid4().hex])
+        elif change == "removed":
+            watcher.watch({"tickets": []})
+        release.set()
+        await pass_
+    finally:
+        release.set()
+        sweep.leave(watcher)
+        watcher.close()
+    assert threads and all(thread is loop_thread for thread in threads)
+    if change == "kept":
+        assert watcher.owner_of(project) == ALICE
+    else:
+        assert watcher.owner_of(project) is ticket_updates.UNKNOWN_OWNER
+
+
+@pytest.mark.asyncio
+async def test_a_sockets_own_read_records_the_owner_on_the_loop(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The socket's read runs its access check on a worker; the owner it saw is recorded
+    # after the read returns, on the loop, and only for a project still watched.
+    app, _client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    threads = _track_owner_threads(monkeypatch)
+    watcher = ticket_updates.SocketTickets(app.state.factory, BOB)
+    loop_thread = threading.current_thread()
+    try:
+        _watch(watcher, project, [ticket], owner=ticket_updates.UNKNOWN_OWNER)
+        assert [f["type"] async for f in watcher.frames(snapshot=True)] == ["ticket_activity"]
+    finally:
+        watcher.close()
+    assert threads and all(thread is loop_thread for thread in threads)
+    assert watcher.owner_of(project) == ALICE
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_failed_first_read_closes_for_a_reconnect_that_recovers(swept: Any, db_uri: str) -> None:
+    # With the rescan off, a watch whose first read fails before any owner is known would
+    # sit outside the sweep forever. The socket closes instead; the client's reconnect
+    # resends the watch, and the sweep then recovers a write that sent no hint.
+    import sqlalchemy as sa
+    from starlette.websockets import WebSocketDisconnect
+
+    app, client, project, ticket, _sweep_seconds = swept
+    failed: list[str] = []
+
+    def fail_once(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if not failed and "FROM projects" in sql:
+            failed.append(sql)
+            raise sa.exc.OperationalError(sql, {}, Exception("database briefly unavailable"))
+
+    watch = {
+        "type": "watch",
+        "session_ids": [],
+        "tickets": [{"project_id": project, "ticket_id": ticket}],
+    }
+    with client.websocket_connect("/v1/factory/updates", headers=AS_BOB) as socket:
+        # The socket joins the sweep once it reads that its rescan is off.
+        _until(
+            lambda: bool(
+                getattr(app.state, "factory_updates_sweep", None)
+                and app.state.factory_updates_sweep._projects_of
+            )
+        )
+        sa.event.listen(sa.Engine, "before_cursor_execute", fail_once)
+        try:
+            socket.send_json(watch)
+            assert socket.receive_json()["type"] == "snapshot"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                for _ in range(100):
+                    assert socket.receive_json()["type"] == "heartbeat"
+        finally:
+            sa.event.remove(sa.Engine, "before_cursor_execute", fail_once)
+    assert failed
+    assert closed.value.code == 1011
+    socket, initial = _watching(client, project, ticket)
+    try:
+        _remote_comment(db_uri, project, ticket)
+        changed = _next_ticket(socket, deadline=time.monotonic() + 5)
+        assert changed == {**initial, "position": initial["position"] + 1}
+    finally:
+        socket.__exit__(None, None, None)

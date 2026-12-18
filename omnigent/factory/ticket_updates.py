@@ -57,6 +57,16 @@ class _Unknown:
 
 
 UNKNOWN_OWNER = _Unknown()
+
+
+class OwnerUnresolvedError(Exception):
+    """A socket's first read of a project failed before any owner was observed.
+
+    With the rescan off the sweep skips such a project, so the socket closes and the
+    client's reconnect resends its watch, which reads the project again.
+    """
+
+
 _T = TypeVar("_T")
 
 
@@ -142,6 +152,12 @@ class SocketTickets:
         """Run *call* in this socket's request context, as its own rescan would."""
         return self._context.copy().run(call, *args)
 
+    def request_read(self) -> None:
+        """Ask this socket's own task for one full read; on the loop only."""
+        if not self._closed:
+            self._read_needed = True
+            self._wake.set()
+
     def take_read_needed(self) -> bool:
         needed, self._read_needed = self._read_needed, False
         return needed
@@ -197,14 +213,21 @@ class SocketTickets:
         for project_id, ticket_ids in self.watched_projects().items():
             if read:
                 try:
-                    positions = await asyncio.to_thread(
+                    positions, owner = await asyncio.to_thread(
                         self._read_positions, project_id, ticket_ids
                     )
-                except Exception:
+                except Exception as error:
+                    if self._sweep is not None and project_id not in self._owners:
+                        # With the rescan off, nothing would read this project again: the
+                        # sweep skips a project with no owner observed. Closing lets the
+                        # client's reconnect resend the watch, which reads it again.
+                        raise OwnerUnresolvedError(project_id) from error
                     _logger.warning(
                         "Ticket activity read failed; retrying next scan", exc_info=True
                     )
                     continue
+                # Recorded here on the loop: the worker never touches this socket's state.
+                self.saw_owner(project_id, owner)
                 covered = frozenset(ticket_ids)
             elif project_id in swept and swept[project_id][2] == self._generation:
                 covered, positions, _generation = swept[project_id]
@@ -228,26 +251,35 @@ class SocketTickets:
                     yield {"type": "ticket_activity", **frame, "position": position}
                     self._watched[key] = position
 
-    def _read_positions(self, project_id: str, ticket_ids: list[str]) -> dict[str, int]:
-        # Recheck even on idle ticks, so revocation does not wait for a write.
-        if not self.may_read(project_id):
-            return {}
-        return self._runtime.tickets.newest_positions(project_id, ticket_ids)
+    def _read_positions(
+        self, project_id: str, ticket_ids: list[str]
+    ) -> tuple[dict[str, int], str | _Unknown | None]:
+        """Positions of *ticket_ids*, and the owner the access check saw.
 
-    def may_read(self, project_id: str) -> bool:
-        """Whether this socket's user may still read *project_id*; ``False`` means removed."""
+        Runs on a worker thread, so it reads none of this socket's loop-owned state. A
+        denied read returns no positions (the tickets become removals) and
+        ``UNKNOWN_OWNER``. It rechecks access even on idle ticks, so revocation does not
+        wait for a write.
+        """
         try:
             caller = project_access(self._runtime, project_id, self._user_id)
         except OmnigentError as error:
             if error.code != ErrorCode.NOT_FOUND:
                 raise
-            return False
-        self.saw_owner(project_id, caller.project.user_id)
-        return True
+            return {}, UNKNOWN_OWNER
+        positions = self._runtime.tickets.newest_positions(project_id, ticket_ids)
+        return positions, caller.project.user_id
 
-    def saw_owner(self, project_id: str, owner_id: str | None) -> None:
+    def saw_owner(self, project_id: str, owner_id: str | _Unknown | None) -> None:
+        """Record *project_id*'s observed owner if it's still watched; on the loop only."""
+        if isinstance(owner_id, _Unknown):
+            return
         if any(project == project_id for project, _ in self._watched):
             self._owners[project_id] = owner_id
+
+    def owners_unknown(self) -> bool:
+        """Whether a watched project has no owner observed yet."""
+        return any(project not in self._owners for project, _ in self._watched)
 
     def owner_of(self, project_id: str) -> str | _Unknown | None:
         """The project's observed owner (possibly ``None``), or ``UNKNOWN_OWNER``."""
@@ -319,13 +351,16 @@ def _owner_background_enabled(runtime: FactoryRuntime, owner_id: str | None) -> 
 
 def _read_project(
     runtime: FactoryRuntime, project_id: str, entries: list[_SweepEntry]
-) -> list[tuple[SocketTickets, int, frozenset[str], dict[str, int]]]:
+) -> tuple[str | _Unknown | None, list[tuple[SocketTickets, int, frozenset[str], dict[str, int]]]]:
     """Read one project for its swept sockets: its gates once, each user's access once,
     and positions for the union of their tickets in ``EVENT_PAGE_MAX`` batches.
 
     A socket gets only what was read for it: a denied user's tickets as removals, an
     allowed user's tickets whose batch read succeeded. A failed batch or access check
     leaves the rest for the next pass without losing results already computed.
+
+    Runs on a worker thread and touches no socket's loop-owned state: it returns the
+    owner it read (``UNKNOWN_OWNER`` when the project is gone) for the loop to record.
     """
     reader = entries[0][0]
     try:
@@ -334,12 +369,10 @@ def _read_project(
         if error.code != ErrorCode.NOT_FOUND:
             raise
         project, is_active = None, False
-    if project is not None:
-        for member, _generation, _ids in entries:
-            member.saw_owner(project_id, project.user_id)
-        if not _owner_background_enabled(runtime, project.user_id):
-            # Background work is off for this project's owner: nothing is read or sent.
-            return []
+    owner: str | _Unknown | None = UNKNOWN_OWNER if project is None else project.user_id
+    if project is not None and not _owner_background_enabled(runtime, project.user_id):
+        # Background work is off for this project's owner: nothing is read or sent.
+        return owner, []
     allowed: dict[str | None, bool | None] = {}
     for member, _generation, _ids in entries:
         if member.user_id in allowed:
@@ -384,7 +417,7 @@ def _read_project(
             results.append((member, generation, frozenset(ids) & read, positions))
         else:
             results.append((member, generation, frozenset(ids), {}))
-    return results
+    return owner, results
 
 
 class TicketSweep:
@@ -419,6 +452,10 @@ class TicketSweep:
             self._projects_of[tickets] = set()
             tickets.attach(self)
             self.rewatched(tickets)
+            # A watch whose first read failed before joining has no owner yet, and the
+            # sweep skips it; one read now finds the owner or closes for a reconnect.
+            if tickets.owners_unknown():
+                tickets.request_read()
         if not self.running:
             # A clean context: the first member's request must not decide gates for others.
             self._task = asyncio.create_task(
@@ -516,12 +553,17 @@ class TicketSweep:
             ):
                 continue
             try:
-                results = await asyncio.to_thread(_read_project, runtime, project_id, entries)
+                owner, results = await asyncio.to_thread(
+                    _read_project, runtime, project_id, entries
+                )
             except Exception:
                 _logger.warning(
                     "Ticket activity sweep read failed; retrying next pass", exc_info=True
                 )
                 continue
+            # Back on the loop: record the owner against each socket's current watch.
+            for member, _generation, _ids in entries:
+                member.saw_owner(project_id, owner)
             for member, generation, ticket_ids, positions in results:
                 member.offer(project_id, ticket_ids, positions, generation)
 
@@ -639,6 +681,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     await emit(read=tickets.take_read_needed())
 
         tasks = {asyncio.create_task(run()) for run in (reader, ticker, wakes)}
+        close_code = status.WS_1000_NORMAL_CLOSURE
         try:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
@@ -646,7 +689,15 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             await asyncio.gather(*pending, return_exceptions=True)
             for task in done:
                 error = task.exception()
-                if error is not None and not isinstance(error, WebSocketDisconnect):
+                if isinstance(error, OwnerUnresolvedError):
+                    # The client reconnects with backoff and resends its watch.
+                    close_code = status.WS_1011_INTERNAL_ERROR
+                    _logger.warning(
+                        "Factory updates read failed before the project's owner was known; "
+                        "closing for a reconnect",
+                        exc_info=error,
+                    )
+                elif error is not None and not isinstance(error, WebSocketDisconnect):
                     _logger.warning("Factory updates task failed", exc_info=error)
         finally:
             sweep.leave(tickets)
@@ -655,6 +706,6 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             with contextlib.suppress(RuntimeError):
-                await websocket.close()
+                await websocket.close(code=close_code)
 
     return router
