@@ -1,5 +1,6 @@
 // A `?prompt=` link must survive the landing composer being remounted or the
 // page reloading right after the link is consumed, as an embedding host can do.
+// Unsent text, typed or linked, must survive a reload too.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 import type * as HostModule from "@/lib/host";
@@ -40,15 +41,16 @@ import type * as HostWorktreesModule from "@/hooks/useHostWorktrees";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
+import userEvent from "@testing-library/user-event";
 
 import type { Host } from "@/hooks/useHosts";
 import { useHosts } from "@/hooks/useHosts";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useOnboardingRunnerHost } from "@/hooks/useOnboardingRunnerHost";
-import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -181,7 +183,21 @@ function reloadPage() {
   return renderLanding();
 }
 
+/** Leave the viewer unknown until the returned function resolves identity. */
+function delayIdentity(): (user: string) => void {
+  let resolveViewer: (user: string) => void = () => {};
+  vi.mocked(getCurrentUserId).mockReturnValue(null);
+  vi.mocked(resolveIdentity).mockReturnValue(
+    new Promise((resolve) => {
+      resolveViewer = resolve;
+    }),
+  );
+  return resolveViewer;
+}
+
 beforeEach(() => {
+  serverInfo.factory_available = false;
+  serverInfo.features = {};
   vi.mocked(useHosts).mockReturnValue({
     data: [{ host_id: "host_1", name: "box", owner: "me", status: "online" } as Host],
   } as ReturnType<typeof useHosts>);
@@ -202,7 +218,8 @@ beforeEach(() => {
   window.localStorage.clear();
   window.sessionStorage.clear();
   serverIdentity = "workspace:1";
-  vi.mocked(getCurrentUserId).mockReturnValue(null);
+  vi.mocked(getCurrentUserId).mockReturnValue("alice");
+  vi.mocked(resolveIdentity).mockReset();
   vi.mocked(authenticatedFetch).mockReset();
   vi.mocked(setPendingInitialPrompt).mockReset();
   loadedConversations = undefined;
@@ -267,7 +284,94 @@ async function submitWhenReady() {
   );
 }
 
+function showFactoryIdeas(): void {
+  serverInfo.factory_available = true;
+  serverInfo.features = { factory_home_ideas: true };
+}
+
 describe("embedded prompt link", () => {
+  // Choosing an idea must not let a host remount restore an older linked prompt.
+  it.each([true, false])(
+    "replaces the draft and survives a host remount (linked prompt: %s)",
+    async (linked) => {
+      if (!linked) searchParams = new URLSearchParams();
+      showFactoryIdeas();
+      const { rerender } = renderLanding();
+      fireEvent.change(composer(), { target: { value: "My existing draft" } });
+      fireEvent.click(await screen.findByRole("button", { name: /^Codebase migration/ }));
+      expect(composer()).toHaveValue(
+        "Build a factory that migrates a codebase from an old framework, API, or build target to a new one. Have an orchestrator build a dependency graph and spawn parallel workers in isolated worktrees once upstream targets are green. Run the build and test suite with bounded retries, then open small reviewable PRs for human merge. Ask me for the repo, source and target patterns, and validation commands." +
+          " Help me scope the work and make a plan before making changes.",
+      );
+      fireEvent.click(screen.getByRole("button", { name: /^Ticket-to-PR delivery line/ }));
+      const draft = (composer() as HTMLTextAreaElement).value;
+      expect(draft).toBe(
+        "Build a factory that watches a Jira or Linear queue for labeled tickets and splits each one into small dependency-ordered slices. Assign isolated workers to write the spec, implementation, and tests for each slice. Gate every slice on green CI and an independent review pass before opening stacked draft PRs for human approval. Ask me for the tracker filter, repo, and team rules." +
+          " Help me scope the work and make a plan before making changes.",
+      );
+      expect(composer()).toHaveFocus();
+      rerender(<Landing visit={2} />);
+      expect(composer()).toHaveValue(draft);
+      const editedDraft = `${draft}\n\nFocus on the authentication flow.`;
+      fireEvent.change(composer(), { target: { value: editedDraft } });
+      rerender(<Landing visit={3} />);
+      expect(composer()).toHaveValue(editedDraft);
+    },
+  );
+
+  it("hides the Factory starter cards while factory_home_ideas is off", () => {
+    serverInfo.factory_available = true;
+    renderLanding();
+    expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();
+    fireEvent.change(composer(), { target: { value: "My own project idea" } });
+    expect(composer()).toHaveValue("My own project idea");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeVisible();
+  });
+
+  it("keeps the composer usable when Factory is unavailable", () => {
+    renderLanding();
+    expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();
+    fireEvent.change(composer(), { target: { value: "My own project idea" } });
+    expect(composer()).toHaveValue("My own project idea");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeVisible();
+  });
+
+  it("keeps hidden category panels out of keyboard navigation and switches tabs with arrows", async () => {
+    showFactoryIdeas();
+    renderLanding();
+    const user = userEvent.setup();
+    const buildTab = await screen.findByRole("tab", { name: "Build & Migrate" });
+    expect(buildTab).toHaveAttribute("aria-selected", "true");
+    const panels = screen.getAllByRole("tabpanel", { hidden: true });
+    expect(panels).toHaveLength(3);
+    for (const panel of panels) {
+      expect(within(panel).getAllByRole("button", { hidden: true })).toHaveLength(5);
+    }
+    for (const panel of panels.filter(
+      (candidate) => candidate.getAttribute("data-state") === "inactive",
+    )) {
+      expect(panel).toHaveAttribute("aria-hidden", "true");
+      expect(panel).toHaveAttribute("inert");
+      expect(panel).toHaveAttribute("tabindex", "-1");
+      for (const card of within(panel).getAllByRole("button", { hidden: true })) {
+        expect(card).toHaveAttribute("tabindex", "-1");
+      }
+    }
+    buildTab.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "Reliability & Ops" })).toHaveFocus();
+    expect(screen.getByRole("tab", { name: "Reliability & Ops" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("tabpanel")).not.toHaveAttribute("inert");
+    await user.tab();
+    await user.tab();
+    expect(screen.getByRole("button", { name: /^On-call alert investigator/ })).toHaveFocus();
+  });
+
   it("keeps the prompt when the host remounts the composer in the same commit", () => {
     const { rerender } = renderLanding();
     expect(composer()).toHaveValue("hello_world");
@@ -284,17 +388,17 @@ describe("embedded prompt link", () => {
     expect(composer()).toHaveValue("hello_world");
   });
 
-  it.each([
-    [59_999, "hello_world"],
-    [60_000, ""],
-  ])("restores a kept prompt only within 60 s (%i ms)", (elapsed, expected) => {
-    const now = Date.now();
-    vi.spyOn(Date, "now").mockReturnValue(now);
-    renderLanding();
-    vi.spyOn(Date, "now").mockReturnValue(now + elapsed);
-    reloadPage();
-    expect(composer()).toHaveValue(expected);
-  });
+  it.each([59_999, 60_000])(
+    "keeps the unsent prompt across a reload when the kept copy is %i ms old",
+    (elapsed) => {
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      renderLanding();
+      vi.spyOn(Date, "now").mockReturnValue(now + elapsed);
+      reloadPage();
+      expect(composer()).toHaveValue("hello_world");
+    },
+  );
 
   it("keeps the prompt over an older parked draft when the composer remounts", () => {
     searchParams = new URLSearchParams("o=123");
@@ -365,7 +469,7 @@ describe("embedded prompt link", () => {
       rerender(<Landing visit={2} />);
       expect(composer()).toHaveValue(edits.at(-1));
       reloadPage();
-      expect(composer()).toHaveValue("");
+      expect(composer()).toHaveValue(store === "no server identity" ? "" : edits.at(-1));
     }
   });
 
@@ -384,12 +488,12 @@ describe("embedded prompt link", () => {
     expect(composer()).toHaveValue(edit ?? "hello_world");
   });
 
-  it("drops the kept prompt when dictation changes the text", () => {
+  it("keeps dictated text over the kept prompt across a reload", () => {
     renderLanding();
     act(() => dictationSetMessage?.("hello_world and more"));
     expect(composer()).toHaveValue("hello_world and more");
     reloadPage();
-    expect(composer()).toHaveValue("");
+    expect(composer()).toHaveValue("hello_world and more");
   });
 
   it("keeps the prompt when a blocked submit starts no session", () => {
@@ -478,13 +582,13 @@ describe("embedded prompt link", () => {
     );
   });
 
-  it("drops the kept prompt when the text changes after a remount", () => {
+  it("keeps text edited after a remount over the kept prompt across a reload", () => {
     const { rerender } = renderLanding();
     rerender(<Landing visit={2} />);
     expect(composer()).toHaveValue("hello_world");
     fireEvent.change(composer(), { target: { value: "Edited after remount" } });
     reloadPage();
-    expect(composer()).toHaveValue("");
+    expect(composer()).toHaveValue("Edited after remount");
   });
 
   it.each([
@@ -500,15 +604,35 @@ describe("embedded prompt link", () => {
     expect(await screen.findByTestId("new-chat-landing-input")).toHaveValue("");
   });
 
+  it.each([
+    ["another viewer", "bob", false, ""],
+    ["another viewer after a remount", "bob", true, ""],
+    ["the same viewer", "alice", false, "hello_world"],
+  ])(
+    "checks a prompt restored before identity resolves against %s",
+    async (_case, viewer, remount, expected) => {
+      renderLanding();
+      const resolveViewer = delayIdentity();
+      reloadPage();
+      expect(composer()).toHaveValue("hello_world");
+      if (remount) cleanup();
+      await act(async () => resolveViewer(viewer));
+      vi.mocked(getCurrentUserId).mockReturnValue(viewer);
+      if (remount) renderLanding();
+      expect(composer()).toHaveValue(expected);
+      reloadPage();
+      expect(composer()).toHaveValue(expected);
+    },
+  );
+
   it("forgets the kept prompt when a handoff replaces the draft", () => {
     renderLanding();
     cleanup();
     searchParams = new URLSearchParams(newSessionLocation("Handed off", []).split("?")[1]);
     renderLanding();
     expect(composer()).toHaveValue("Handed off");
-    expect(window.sessionStorage.length).toBe(0);
     reloadPage();
-    expect(composer()).toHaveValue("");
+    expect(composer()).toHaveValue("Handed off");
   });
 
   it("forgets an older kept prompt when storing its replacement fails", () => {
@@ -524,5 +648,109 @@ describe("embedded prompt link", () => {
     fireEvent.change(composer(), { target: { value: "" } });
     reloadPage();
     expect(composer()).toHaveValue("");
+  });
+});
+
+describe("typed draft", () => {
+  beforeEach(() => {
+    searchParams = new URLSearchParams("o=123");
+  });
+
+  it("keeps the text and its tags across a reload", async () => {
+    allowSessionStart({ ok: true, body: { id: "conv_new" } });
+    loadedConversations = {
+      pages: [{ data: [{ id: "s_parked", object: "conversation", title: "Plan", labels: {} }] }],
+    };
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Read @pla", selectionStart: 9 } });
+    fireEvent.click(screen.getByTitle("Tag session Plan"));
+    const typed = (composer() as HTMLTextAreaElement).value;
+    reloadPage();
+    expect(composer()).toHaveValue(typed);
+    expect(screen.getByTestId("composer-mention-token").textContent).toBe("@Plan");
+    await submitWhenReady();
+    await waitFor(() => expect(setPendingInitialPrompt).toHaveBeenCalled());
+    expect((vi.mocked(setPendingInitialPrompt).mock.calls[0]![1] as { text: string }).text).toMatch(
+      /^Read \[Session: "Plan" id=s_parked subagent=no\]/,
+    );
+    reloadPage();
+    expect(composer()).toHaveValue("");
+  });
+
+  it.each([
+    ["another workspace", () => (serverIdentity = "workspace:2")],
+    ["another viewer", () => vi.mocked(getCurrentUserId).mockReturnValue("bob")],
+  ])("does not restore it for %s", (_case, switchAccount) => {
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Typed draft" } });
+    switchAccount();
+    reloadPage();
+    expect(composer()).toHaveValue("");
+  });
+
+  it("keeps the text across a reload after a failed create", async () => {
+    allowSessionStart({ ok: false, body: { error: { message: "Create failed" } } });
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Typed draft" } });
+    await submitWhenReady();
+    expect(await screen.findByText(/Create failed/)).toBeVisible();
+    reloadPage();
+    expect(composer()).toHaveValue("Typed draft");
+  });
+
+  it.each([
+    ["another viewer", "bob", false],
+    ["the same viewer", "alice", true],
+  ])("waits for a delayed identity to restore it for %s", async (_case, viewer, restores) => {
+    loadedConversations = {
+      pages: [{ data: [{ id: "s_parked", object: "conversation", title: "Plan", labels: {} }] }],
+    };
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Read @pla", selectionStart: 9 } });
+    fireEvent.click(screen.getByTitle("Tag session Plan"));
+    const typed = (composer() as HTMLTextAreaElement).value;
+    const resolveViewer = delayIdentity();
+    reloadPage();
+    expect(composer()).toHaveValue("");
+    await act(async () => resolveViewer(viewer));
+    expect(composer()).toHaveValue(restores ? typed : "");
+    expect(screen.queryAllByTestId("composer-mention-token")).toHaveLength(restores ? 1 : 0);
+    vi.mocked(getCurrentUserId).mockReturnValue("alice");
+    reloadPage();
+    expect(composer()).toHaveValue(typed);
+  });
+
+  it("forgets a stored draft sent before identity resolves", async () => {
+    allowSessionStart({ ok: true, body: { id: "conv_new" } });
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Request A" } });
+    const resolveViewer = delayIdentity();
+    reloadPage();
+    fireEvent.change(composer(), { target: { value: "Request B" } });
+    await submitWhenReady();
+    await act(async () => resolveViewer("alice"));
+    vi.mocked(getCurrentUserId).mockReturnValue("alice");
+    reloadPage();
+    expect(composer()).toHaveValue("");
+  });
+
+  it("keeps a newer composer's text across a reload when an earlier create fails", async () => {
+    allowSessionStart({ ok: false, body: {} });
+    const finishCreate = deferCreate();
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Request A" } });
+    await submitWhenReady();
+    cleanup();
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Request B" } });
+    await act(async () => {
+      finishCreate({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: { message: "Create failed" } }),
+      } as unknown as Response);
+    });
+    reloadPage();
+    expect(composer()).toHaveValue("Request B");
   });
 });

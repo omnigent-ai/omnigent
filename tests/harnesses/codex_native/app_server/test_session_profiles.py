@@ -28,28 +28,22 @@ from tests.harnesses.codex_native.app_server._support import (
     _test_app_server,
 )
 
+# The redirect toolkit's discovery and inbox tools are approved for every session already.
 _ROUTED_TOOL_APPROVALS = {
-    "sys_session_compact": {"approval_mode": "approve"},
-    "sys_scheduled_task_create": {"approval_mode": "approve"},
-    "sys_scheduled_task_update": {"approval_mode": "approve"},
-    "sys_session_rename": {"approval_mode": "approve"},
+    **_PLAIN_TOOL_APPROVALS,
     "sys_session_create": {"approval_mode": "approve"},
-    "sys_agent_list": {"approval_mode": "approve"},
     "sys_session_send": {"approval_mode": "approve"},
-    "sys_read_inbox": {"approval_mode": "approve"},
-    "sys_journal_read": {"approval_mode": "approve"},
-    "sys_journal_write_plan": {"approval_mode": "approve"},
-    "sys_journal_write_status": {"approval_mode": "approve"},
-    "sys_journal_write_note": {"approval_mode": "approve"},
-    "sys_timer_set": {"approval_mode": "approve"},
-    "sys_timer_cancel": {"approval_mode": "approve"},
-    "sys_reminder_set": {"approval_mode": "approve"},
 }
 
 
 def test_the_framework_tool_approvals_are_scoped_to_the_session_class() -> None:
-    assert set(framework_approved_tools(routed_spawns=False)) == set(_PLAIN_TOOL_APPROVALS)
-    assert set(framework_approved_tools(routed_spawns=True)) == set(_ROUTED_TOOL_APPROVALS)
+    plain = framework_approved_tools(routed_spawns=False)
+    routed = framework_approved_tools(routed_spawns=True)
+    assert set(plain) == set(_PLAIN_TOOL_APPROVALS)
+    assert set(routed) == set(_ROUTED_TOOL_APPROVALS)
+    # Codex refuses a config that defines one tool's table twice.
+    assert len(plain) == len(set(plain))
+    assert len(routed) == len(set(routed))
     # The base set is a subset of the routed one, so a routed session never
     # loses an approval a plain session has.
     assert set(_FRAMEWORK_APPROVED_TOOLS) <= set(_ROUTED_TOOL_APPROVALS)

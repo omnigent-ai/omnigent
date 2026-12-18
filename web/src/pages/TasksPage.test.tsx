@@ -16,7 +16,7 @@ import { showToast } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as AutomationListPaletteCommandsModule from "@/components/scheduled/automationListPaletteCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
-import { registeredPaletteCommands } from "@/test/paletteCommands";
+import { markupWithoutReactIds as markup, registeredPaletteCommands } from "@/test/paletteCommands";
 
 // Counts renders of the list's ⌘K commands, which render nothing themselves.
 const listPaletteCommands = vi.hoisted(() => ({ renders: 0 }));
@@ -677,6 +677,10 @@ describe("automation view navigation", () => {
   it("opens both creation paths from a directly linked Templates tab even when tasks fail to load", () => {
     setTasks(undefined, { isError: true });
     renderPage("/tasks?view=templates");
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: false,
+      loadIfMissing: false,
+    });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("suggestion-trigger-github"));
     expect(screen.getByTestId("manual-dialog-open")).toHaveAttribute(
@@ -705,6 +709,10 @@ describe("after creating an automation", () => {
       "aria-selected",
       "true",
     );
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: true,
+      loadIfMissing: false,
+    });
     expect(showToast).toHaveBeenCalledExactlyOnceWith("Automation created");
   });
 
@@ -1004,6 +1012,10 @@ describe("automations shared with the viewer", () => {
   it("lists them on their own tab, naming each owner", () => {
     setSharedPages([{ tasks: [shared()], nextCursor: null }]);
     openSharedTab();
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: false,
+      loadIfMissing: false,
+    });
     expect(hooks.useSharedScheduledTasks).toHaveBeenLastCalledWith(true);
     expect(screen.getByRole("tab", { name: "Shared with me" })).toHaveAttribute(
       "aria-selected",
@@ -1014,6 +1026,17 @@ describe("automations shared with the viewer", () => {
     expect(within(row).getByText("Team digest")).toBeInTheDocument();
     expect(within(row).getByTestId("task-owner")).toHaveTextContent("Shared by Alice");
     expect(within(list).queryByText("Mine")).toBeNull();
+  });
+
+  it("can still open About automations from the shared tab", () => {
+    setSharedPages([{ tasks: [], nextCursor: null }]);
+    openSharedTab();
+    fireEvent.click(screen.getByRole("button", { name: "About automations" }));
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: false,
+      loadIfMissing: true,
+    });
+    expect(screen.getByRole("dialog", { name: "Introducing Automations" })).toBeVisible();
   });
 
   it("shows every action disabled with why, and takes none", async () => {
@@ -1089,6 +1112,10 @@ describe("automations shared with the viewer", () => {
     openSharedTab(info);
     expect(screen.queryByRole("tab", { name: "Shared with me" })).toBeNull();
     expect(hooks.useSharedScheduledTasks).toHaveBeenLastCalledWith(false);
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: true,
+      loadIfMissing: false,
+    });
     expect(screen.getByRole("tab", { name: "Your automations" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -1188,8 +1215,6 @@ describe("the list's actions in ⌘K", () => {
     ...TRIGGER_INFO,
     features: { ...TRIGGER_INFO.features, quick_pick_palette: on },
   });
-  /** Markup without React's generated ids, which count every `useId` call in the tree. */
-  const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
   const command = (label: string) =>
     registeredPaletteCommands().find((candidate) => candidate.label === label);
 

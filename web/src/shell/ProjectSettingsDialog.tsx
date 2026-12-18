@@ -26,6 +26,7 @@ import { Switch } from "@/components/ui/switch";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
@@ -226,6 +227,23 @@ export function ProjectSettingsDialog({
     setRuntimeIssue(null);
     setPlacementChanged(false);
   }, [open, stored, loadFailed, launch]);
+
+  const closeForLead = useStableCallback(() => {
+    // The switch saves separately. Keep any edits made before or during the Lead start.
+    const seeded = projectConfigWithLaunch(stored ?? {}, launch);
+    if (
+      !open ||
+      placementChanged ||
+      useWorktree !== (seeded.use_worktree ?? readAlwaysUseWorktree()) ||
+      baseBranch !== (seeded.base_branch ?? "") ||
+      agentId !== (seeded.agent_id ?? null) ||
+      model !== (seeded.model ?? NONE) ||
+      effort !== (seeded.effort || NONE)
+    )
+      return false;
+    onOpenChange(false);
+    return true;
+  });
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -712,6 +730,7 @@ export function ProjectSettingsDialog({
           {projectId !== null && (
             <FactoryOptInField
               projectId={projectId}
+              onOpenLead={closeForLead}
               onEnabledChange={reportFactoryEnabled}
               onPendingChange={setFactoryPending}
               disabled={updateConfig.isPending}

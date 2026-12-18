@@ -36,6 +36,7 @@
 // An offline runner fails as `RunnerOfflineError`, and a missing workspace reads as `no_os_env`.
 
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
+import { githubReadBudgetEnabled } from "@/lib/capabilities";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
@@ -44,6 +45,10 @@ import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullReque
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
+import {
+  pullRequestRefreshPreference,
+  selectedPullRequestPollMs,
+} from "@/lib/pullRequestRefreshPreference";
 import {
   keepsShownPullRequest,
   PullRequestRefreshFailedError,
@@ -1017,6 +1022,8 @@ export function pullRequestInfoQueryOptions(
             const info = query.state.data;
             const backstop =
               options.poll === "list" && following(query) && info?.pr?.state === "OPEN";
+            const details =
+              options.poll === true ? detailsPollInterval(query, info, options.checksPacing) : null;
             const interval =
               options.poll === "linked"
                 ? computeLinkedPullRequestPollInterval(info)
@@ -1024,12 +1031,14 @@ export function pullRequestInfoQueryOptions(
                   ? backstop
                     ? rowBackstopIn(query.state, Date.now(), backstopAfter)
                     : computePullRequestPollInterval(info, true)
-                  : detailsPollInterval(query, info, options.checksPacing);
+                  : (details?.interval ?? false);
             // A failing read backs off on its own. The hourly backstop is a deadline nothing but
             // a hold stretches; a row's 30 s poll slows while nobody uses the window.
             return pacedPollInterval(query, interval, null, {
               kind: backstop && hourlyBackstop ? "deadline" : "poll",
-              idlePaced: options.poll === "list" && options.idlePaced === true && !backstop,
+              idlePaced:
+                (options.poll === "list" && options.idlePaced === true && !backstop) ||
+                details?.idlePaced === true,
             });
           }
         : false,
@@ -1075,12 +1084,15 @@ export function usePullRequestReadPriority(
   }, [conversationId, prUrl]);
 }
 
-/** The open details' poll: paced while it watches an open PR's checks, with pacing on. */
+/**
+ * The open details' poll: paced while it watches an open PR's checks, with pacing on. Only a
+ * tracking session's 30 s read, with the read budget on, slows in an idle window.
+ */
 function detailsPollInterval(
   query: object,
   info: PullRequestInfo | undefined,
   checksPacing: { openedAt: number } | undefined,
-): number | false {
+): { interval: number | false; idlePaced: boolean } {
   const pr = info?.pr;
   // Every answer counts, settled ones too, so checks that run again start a fast phase.
   const changedAt =
@@ -1088,14 +1100,18 @@ function detailsPollInterval(
       ? checksChangedAt(query, { head: pr.head_sha, checks: pr.checks }, Date.now())
       : null;
   if (checksPacing && pr && changedAt !== null && watchesPullRequestChecks(info)) {
-    return pacedChecksPollInterval(
+    const interval = pacedChecksPollInterval(
       Date.now() - Math.max(checksPacing.openedAt, changedAt),
       pr.checks.total === 0,
     );
+    return { interval, idlePaced: false };
   }
-  // A session that tracks its PRs reads every 10 s to find new links.
-  if (info?.tracking_available) return 10_000;
-  return computePullRequestPollInterval(info);
+  // A session that tracks its PRs reads every 10 s to find new links; turn ends bring them
+  // too, so with the read budget on it reads every 30 s unless the user chose Faster.
+  if (info?.tracking_available) {
+    return { interval: selectedPullRequestPollMs(), idlePaced: githubReadBudgetEnabled() };
+  }
+  return { interval: computePullRequestPollInterval(info), idlePaced: false };
 }
 
 /**
@@ -1157,6 +1173,8 @@ export function usePullRequestInfo(
     options?.prUrl,
     options?.poll === true,
   );
+  // A change of the refresh choice re-renders, so the next poll takes its interval at once.
+  pullRequestRefreshPreference.use();
   const infoOptions = pullRequestInfoQueryOptions(context, { ...options, checksPacing });
   const query = useQuery(infoOptions);
   // The session's own info as another view cached it; a PR's read doesn't read it again.
