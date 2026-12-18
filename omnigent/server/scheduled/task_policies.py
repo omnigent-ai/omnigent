@@ -152,9 +152,10 @@ async def keep_task_policies_on_session(
     takeover with nothing written. One that changes between the check and the
     write leaves the task's policies on the session, where they only restrict,
     and the task's next run takes the label from its new holder. Nothing is
-    undone, so a takeover that loses cannot remove what another one wrote. The
-    steps run to their end even when the caller is cancelled. With no policies
-    left, the label comes off last.
+    undone. Two takeovers by the same task that overlap there can leave the
+    older caller's list on the session until that task's next run, as two
+    overlapping syncs by one task can. The steps run to their end even when the
+    caller is cancelled. With no policies left, the label comes off last.
 
     :param held_by: The label's value the caller read for the session: the
         automation that keeps policies on it, the cleared marker, or ``None``.
