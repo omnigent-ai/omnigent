@@ -34,7 +34,7 @@ import secrets
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -1528,6 +1528,39 @@ def _claim_is_verified_true(value: object) -> bool:
     return isinstance(value, str) and value.strip().lower() == "true"
 
 
+# The four instants that decide a timing rejection. Identity claims (``sub``,
+# ``email``, …) are deliberately absent: a rejected token's identity is not an
+# operator's diagnostic, and it must not reach the log.
+_ID_TOKEN_TIMING_CLAIMS: Final = ("exp", "iat", "nbf", "auth_time")
+
+
+def _id_token_timing_summary(id_token: str) -> str:
+    """Summarise a rejected ``id_token``'s timing claims against the server clock.
+
+    PyJWT reports that a token expired but not by how much, which is what
+    separates a stale token from a skewed server clock or an IdP issuing very
+    short lifetimes. Claims are read without verifying the signature, so they
+    are untrusted: only numeric values are reported, and neither the token nor
+    any identity claim is logged.
+
+    :param id_token: The compact JWT that failed validation.
+    :returns: A log-safe summary, e.g.
+        ``"server clock 1700000000; exp=1699999958 (-42s)"``.
+    """
+    try:
+        claims = jwt.decode(id_token, options={"verify_signature": False})
+    except jwt.InvalidTokenError:
+        return "no readable timing claims"
+    now = int(time.time())
+    summary = [f"server clock {now}"]
+    for name in _ID_TOKEN_TIMING_CLAIMS:
+        value = claims.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        summary.append(f"{name}={int(value)} ({int(value) - now:+d}s)")
+    return "; ".join(summary)
+
+
 def _validate_id_token(
     token_json: dict[str, object],
     config: OIDCConfig,
@@ -1563,7 +1596,9 @@ def _validate_id_token(
             leeway=_ID_TOKEN_LEEWAY_SECONDS,
         )
     except jwt.InvalidTokenError as exc:
-        _logger.warning("id_token validation failed: %s", exc)
+        _logger.warning(
+            "id_token validation failed: %s (%s)", exc, _id_token_timing_summary(id_token)
+        )
         return None
 
 
