@@ -214,6 +214,13 @@ class _FakeFileSystem:
 
 
 @dataclass
+class _LifecyclePolicy:
+    """Stands in for ``daytona.v2.SandboxLifecycle``: the stop timer's length."""
+
+    timeout_seconds: int | None
+
+
+@dataclass
 class _WaitCall:
     """One recorded ``Sandbox.wait`` invocation."""
 
@@ -242,6 +249,7 @@ class _FakeSandbox:
         self.waits: list[_WaitCall] = []
         self.start_calls: list[float] = []
         self.stop_calls: list[float] = []
+        self.lifecycle_policy: _LifecyclePolicy | None = None
         self.lifecycle_updates: list[int] = []
         self.idle_resets = 0
         self.lifecycle_raises: Exception | None = None
@@ -274,6 +282,7 @@ class _FakeSandbox:
         if self.lifecycle_raises is not None:
             raise self.lifecycle_raises
         self.lifecycle_updates.append(timeout_seconds)
+        self.lifecycle_policy = _LifecyclePolicy(timeout_seconds)
 
     def reset_idle_timer(self) -> None:
         """Record the idle-clock reset."""
@@ -362,6 +371,9 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
                 raise state.create_raises
             state.create_calls.append(_CreateCall(image, options))
             sandbox = _FakeSandbox(f"sbx-new-{len(state.create_calls)}", state.created_state)
+            policy = options.get("lifecycle_policy")
+            if isinstance(policy, dict):
+                sandbox.lifecycle_policy = _LifecyclePolicy(policy["timeout_seconds"])
             state.sandboxes[sandbox.id] = sandbox
             return sandbox
 
@@ -1328,6 +1340,40 @@ def test_keep_alive_re_anchors_the_stop_timer(
     sandbox = fake_daytona.sandboxes[sandbox_id]
     assert sandbox.lifecycle_updates == [timeout_seconds]
     assert sandbox.idle_resets == 1
+
+
+def test_keep_alive_keeps_the_sandbox_stop_timer_after_a_config_change(
+    fake_daytona: _FakeDaytonaState,
+) -> None:
+    """
+    A sandbox created with a 20-minute stop and a delete 10 minutes later keeps
+    its 20 minutes when the server's ``auto_stop_minutes`` later becomes 60.
+    Re-anchoring to 60 would leave its 30-minute idle delete due first, and
+    Daytona deletes idle sandboxes even while they run.
+    """
+    sandbox_id = DaytonaSandboxLauncher(auto_stop_minutes=20, auto_delete_interval=10).provision(
+        "a"
+    )
+
+    reconfigured = DaytonaSandboxLauncher(auto_stop_minutes=60, auto_delete_interval=10)
+    assert reconfigured.keep_alive(sandbox_id) is None
+
+    sandbox = fake_daytona.sandboxes[sandbox_id]
+    assert sandbox.lifecycle_updates == [1200]
+    assert sandbox.idle_resets == 1
+
+
+def test_keep_alive_uses_the_configured_timer_when_the_sandbox_reports_none(
+    fake_daytona: _FakeDaytonaState,
+) -> None:
+    """Without a reported stop timer, keepalive falls back to ``auto_stop_minutes``."""
+    launcher = DaytonaSandboxLauncher(auto_stop_minutes=60)
+    sandbox_id = launcher.provision("a")
+    fake_daytona.sandboxes[sandbox_id].lifecycle_policy = None
+
+    assert launcher.keep_alive(sandbox_id) is None
+
+    assert fake_daytona.sandboxes[sandbox_id].lifecycle_updates == [3600]
 
 
 def test_keep_alive_soft_fails_on_provider_rejection(
