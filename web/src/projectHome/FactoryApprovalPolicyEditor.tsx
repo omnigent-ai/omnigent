@@ -145,6 +145,10 @@ export function FactoryApprovalPolicyEditor({
           when: { kinds: [], risk: "any", requesters: ["external"] },
         },
       ];
+      const kinds = new Set(value.kinds.map((kind) => kind.id));
+      value.requirements = value.requirements.filter((row) =>
+        row.when.kinds.every((kind) => kinds.has(kind)),
+      );
     }
     setApprovalKeys(value.approvals.map(() => crypto.randomUUID()));
     change(value);

@@ -199,37 +199,74 @@ it("keeps a refused draft and sends only policy plus explicit confirmation with 
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
 });
 
-it("requires deliberate legacy conversion and allows explicit empty without a Git requirement", async () => {
-  const fetch = vi
-    .fn()
-    .mockImplementation(
+it.each([
+  { format: 1, kind: "feature", preset: false },
+  { format: 2, kind: "docs", preset: true },
+  { format: 2, kind: "feature", preset: true },
+] as const)(
+  "saves a deliberate $kind policy with valid preset references (preset=$preset)",
+  async ({ format, kind, preset }) => {
+    const initial = current(format);
+    initial.work_rules!.kinds[0].id = kind;
+    const fetch = vi.fn().mockImplementation(
       async (_url, init) =>
         new Response(
           JSON.stringify(
             init?.method === "PATCH"
-              ? { ...current(), work_rules_state: "explicit_empty" }
-              : current(1),
+              ? {
+                  ...current(),
+                  work_rules: JSON.parse(init.body).work_rules,
+                  work_rules_state: preset ? "configured" : "explicit_empty",
+                }
+              : initial,
           ),
         ),
     );
-  vi.stubGlobal("fetch", fetch);
-  mount();
-  fireEvent.click(screen.getByRole("button", { name: "Configure approval policy" }));
-  expect(await screen.findByText("Legacy policy: existing protections still apply.")).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Save approval policy" })).toBeDisabled();
-  fireEvent.click(screen.getByRole("button", { name: "No approval requirements" }));
-  fireEvent.click(screen.getByLabelText(/I reviewed these requirements/));
-  fireEvent.click(screen.getByRole("button", { name: "Save approval policy" }));
-  await waitFor(() =>
-    expect(fetch.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true),
-  );
-  const patch = fetch.mock.calls.find(([, init]) => init?.method === "PATCH")!;
-  const body = JSON.parse(patch[1].body);
-  expect(body.confirm_approval_conversion).toBe(true);
-  expect(body.work_rules.requirements).toEqual([]);
-  expect(body.work_rules.approvals).toEqual([]);
-  expect(body.work_rules.kinds[0].land.owner).toEqual({ allowed: true });
-});
+    vi.stubGlobal("fetch", fetch);
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Configure approval policy" }));
+    const development = await screen.findByRole("button", { name: "Preview development preset" });
+    if (format === 1)
+      expect(screen.getByText("Legacy policy: existing protections still apply.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save approval policy" })).toBeDisabled();
+    fireEvent.click(
+      preset ? development : screen.getByRole("button", { name: "No approval requirements" }),
+    );
+    fireEvent.click(screen.getByLabelText(/I reviewed these requirements/));
+    fireEvent.click(screen.getByRole("button", { name: "Save approval policy" }));
+    await waitFor(() =>
+      expect(fetch.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true),
+    );
+    const patch = fetch.mock.calls.find(([, init]) => init?.method === "PATCH")!;
+    const body = JSON.parse(patch[1].body);
+    expect(body.confirm_approval_conversion).toBe(true);
+    expect(body.work_rules.kinds.map((item: { id: string }) => item.id)).toEqual([kind]);
+    if (preset) {
+      const requirements = body.work_rules.requirements;
+      const product = requirements.find((row: { id: string }) => row.id === "product-review");
+      if (kind === "feature") expect(product.when.kinds).toEqual(["feature"]);
+      else expect(product).toBeUndefined();
+      expect(requirements.map((row: { id: string }) => row.id)).toEqual([
+        "technical-review",
+        ...(kind === "feature" ? ["product-review"] : []),
+        "risk-acceptance",
+        "external-acceptance",
+      ]);
+      for (const row of requirements) {
+        expect(row.when.kinds.every((id: string) => id === kind)).toBe(true);
+        expect(
+          body.work_rules.approvals.some(
+            (approval: { id: string }) => approval.id === row.approval_id,
+          ),
+        ).toBe(true);
+      }
+    } else {
+      expect(body.work_rules.requirements).toEqual([]);
+      expect(body.work_rules.approvals).toEqual([]);
+    }
+    expect(body.work_rules.kinds[0].land.owner).toEqual({ allowed: true });
+  },
+);
 
 it("does not expose editing or load settings for a nonowner or inactive section", () => {
   const fetch = vi.fn();
