@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import uuid
@@ -16,6 +17,7 @@ from typing import Any, ClassVar, Literal, Protocol, cast
 from sqlalchemy import (
     Cast,
     ColumnElement,
+    Integer,
     LargeBinary,
     Select,
     and_,
@@ -34,6 +36,7 @@ from sqlalchemy import (
     text,
     tuple_,
     type_coerce,
+    union_all,
     update,
 )
 from sqlalchemy.engine import CursorResult, Row
@@ -1402,46 +1405,39 @@ def _remap_item_file_references(
     return changed
 
 
-def _latest_message_items_query(
-    conversation_ids: list[str], per_conversation_limit: int
-) -> Select[Any]:
+@functools.lru_cache(maxsize=64)
+def _latest_message_items_statement(arm_count: int) -> Select[Any]:
     """
-    Build the newest-``per_conversation_limit`` message query for several conversations.
+    Build the newest-messages query for *arm_count* conversations, once per count.
 
-    Ranks only ``(conversation_id, position)``, which
-    ``ix_conversation_items_conv_type_position`` covers, so the window scan never
-    touches item payloads. It then joins the top-N keys back on
-    ``(workspace_id, conversation_id, position)`` to load the projected columns
-    for just those rows. The heavy ``search_text`` column is omitted because the
-    message-preview caller never reads it.
+    Each conversation gets its own ``ORDER BY position DESC LIMIT n`` arm, which
+    walks ``ix_conversation_items_conv_type_position`` backwards and stops after
+    the limit's message rows. Ranking with a window function instead reads every
+    message row of each conversation before keeping the top N: thousands of rows
+    for a long-running child, on every status change it fans out. Arms read their
+    columns directly, so there's no join back to ``conversation_items`` that a
+    planner could drive from the whole workspace's items. Each arm is wrapped in
+    its own subquery because SQLite rejects ``ORDER BY``/``LIMIT`` on a bare
+    compound-select member. The heavy ``search_text`` column is omitted because
+    the message-preview caller never reads it.
 
-    :param conversation_ids: Conversation ids to fetch messages for,
-        e.g. ``["conv_child1", "conv_child2"]``.
-    :param per_conversation_limit: Maximum message rows per conversation, e.g. ``10``.
+    The ids, workspace and limit are bound parameters (see
+    :func:`_latest_message_items_params`), so one statement object serves every
+    call with the same arm count. Building the arms and SQLAlchemy's cache key
+    for them costs ~0.3 ms of CPU per arm; the statement memoizes its cache key,
+    so a reused statement costs neither and hits the engine's compiled cache.
+
+    Each arm binds :data:`_LATEST_MESSAGE_BINDS_PER_ARM` parameters, so callers
+    chunk conversation ids with :func:`_latest_message_arms_per_statement`.
+
+    :param arm_count: Number of conversations the statement reads, e.g. ``10``.
     :returns: Select of the columns :func:`_to_item` needs, ordered by
         conversation id and then newest message first.
     """
-    workspace_id = current_workspace_id()
+    workspace_id = bindparam(_LATEST_MESSAGE_WORKSPACE_BIND)
+    limit = bindparam(_LATEST_MESSAGE_LIMIT_BIND, type_=Integer)
     message_type = encode_item_type("message")
-    ranked_positions = (
-        select(
-            SqlConversationItem.conversation_id,
-            SqlConversationItem.position,
-            func.row_number()
-            .over(
-                partition_by=SqlConversationItem.conversation_id,
-                order_by=desc(SqlConversationItem.position),
-            )
-            .label("row_num"),
-        )
-        .where(
-            SqlConversationItem.workspace_id == workspace_id,
-            SqlConversationItem.conversation_id.in_(conversation_ids),
-            SqlConversationItem.type == message_type,
-        )
-        .subquery("ranked_positions")
-    )
-    return (
+    arms = [
         select(
             SqlConversationItem.conversation_id,
             SqlConversationItem.id,
@@ -1453,20 +1449,70 @@ def _latest_message_items_query(
             SqlConversationItem.data,
             SqlConversationItem.created_by,
         )
-        .join(
-            ranked_positions,
-            and_(
-                SqlConversationItem.conversation_id == ranked_positions.c.conversation_id,
-                SqlConversationItem.position == ranked_positions.c.position,
-            ),
-        )
         .where(
-            ranked_positions.c.row_num <= per_conversation_limit,
             SqlConversationItem.workspace_id == workspace_id,
+            SqlConversationItem.conversation_id == bindparam(_latest_message_id_bind(index)),
             SqlConversationItem.type == message_type,
         )
-        .order_by(SqlConversationItem.conversation_id, SqlConversationItem.position.desc())
+        .order_by(SqlConversationItem.position.desc())
+        .limit(limit)
+        .subquery()
+        for index in range(arm_count)
+    ]
+    latest = union_all(*(select(*arm.c) for arm in arms)).subquery("latest_messages")
+    return select(*latest.c).order_by(latest.c.conversation_id, latest.c.position.desc())
+
+
+_LATEST_MESSAGE_WORKSPACE_BIND = "latest_messages_workspace_id"
+_LATEST_MESSAGE_LIMIT_BIND = "latest_messages_limit"
+
+
+def _latest_message_id_bind(index: int) -> str:
+    """Bind name of the *index*-th conversation id, e.g. ``"latest_messages_id_0"``."""
+    return f"latest_messages_id_{index}"
+
+
+def _latest_message_items_params(
+    conversation_ids: list[str], per_conversation_limit: int
+) -> dict[str, Any]:
+    """
+    Bind values for :func:`_latest_message_items_statement` of ``len(conversation_ids)`` arms.
+
+    :param conversation_ids: Conversation ids to fetch messages for,
+        e.g. ``["conv_child1", "conv_child2"]``.
+    :param per_conversation_limit: Maximum message rows per conversation, e.g. ``10``.
+    :returns: Parameters keyed by bind name, in the caller's workspace.
+    """
+    params: dict[str, Any] = {
+        _LATEST_MESSAGE_WORKSPACE_BIND: current_workspace_id(),
+        _LATEST_MESSAGE_LIMIT_BIND: per_conversation_limit,
+    }
+    for index, conversation_id in enumerate(conversation_ids):
+        params[_latest_message_id_bind(index)] = conversation_id
+    return params
+
+
+# Bound parameters per conversation arm of _latest_message_items_statement:
+# workspace_id, conversation_id, type, the LIMIT and (SQLite) its OFFSET.
+_LATEST_MESSAGE_BINDS_PER_ARM = 5
+
+
+def _latest_message_arms_per_statement(dialect_name: str) -> int:
+    """
+    Conversations per :func:`_latest_message_items_statement` on *dialect_name*.
+
+    Keeps one statement under the dialect's bound-parameter ceiling; SQLite's
+    999 also keeps it under SQLite's 500-term compound-select limit.
+
+    :param dialect_name: The engine's dialect name, e.g. ``"sqlite"``.
+    :returns: Conversation arms per statement, at least 1.
+    """
+    max_parameters = (
+        _D1_MAX_BOUND_PARAMETERS
+        if dialect_name == "cloudflare_d1"
+        else _SQLITE_MAX_BOUND_PARAMETERS
     )
+    return max(1, max_parameters // _LATEST_MESSAGE_BINDS_PER_ARM)
 
 
 # Side chats and children read per run by a sandbox retirement; more refuses (fails closed).
@@ -4986,10 +5032,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Return newest message items for multiple conversations.
 
-        Ranks message positions per conversation on the covering index and
-        loads item payloads only for the newest ``per_conversation_limit``
-        rows of each conversation. This keeps
-        child-session summary rendering to one query instead of an N+1
+        Reads each conversation's newest ``per_conversation_limit`` message
+        rows from the type/position index and stops there, so the cost doesn't
+        grow with history length. This keeps child-session summary rendering
+        to one query per chunk of conversations instead of an N+1
         ``list_items`` fan-out.
 
         :param conversation_ids: Conversation ids to fetch messages for,
@@ -5004,10 +5050,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not unique_ids or per_conversation_limit <= 0:
             return result
 
+        arms_per_statement = _latest_message_arms_per_statement(self._conv_engine.dialect.name)
+        rows: list[Any] = []
         with self._conv_session("list_latest_message_items_for_conversations") as session:
-            rows = session.execute(
-                _latest_message_items_query(unique_ids, per_conversation_limit)
-            ).all()
+            for start in range(0, len(unique_ids), arms_per_statement):
+                chunk = unique_ids[start : start + arms_per_statement]
+                rows.extend(
+                    session.execute(
+                        _latest_message_items_statement(len(chunk)),
+                        _latest_message_items_params(chunk, per_conversation_limit),
+                    ).all()
+                )
         decoded = self._decode_item_data_batch([row.data for row in rows])
         for row, data_json in zip(rows, decoded, strict=True):
             result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]

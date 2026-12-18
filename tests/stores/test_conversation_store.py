@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import json
 import re
+import statistics
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -923,7 +925,7 @@ def test_list_latest_message_items_for_conversations(
     assert result["5eca720dc2bc6cdc3a99028d7bd0f917"] == []
 
 
-def test_latest_message_items_query_omits_search_text(
+def test_latest_message_items_statement_omits_search_text(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """The ranked-message subquery must not select the heavy ``search_text``
@@ -936,10 +938,10 @@ def test_latest_message_items_query_omits_search_text(
     still carries the visible text, proving the preview reads ``data``.
     """
     from omnigent.stores.conversation_store.sqlalchemy_store import (
-        _latest_message_items_query,
+        _latest_message_items_statement,
     )
 
-    query = _latest_message_items_query(["8af356d908005a65f872c246158c6293"], 1)
+    query = _latest_message_items_statement(1)
     columns = {c.key for c in query.selected_columns}
     assert "search_text" not in columns
     # The columns _to_item + the preview actually consume must all be present.
@@ -1037,38 +1039,158 @@ def test_list_latest_message_items_matches_per_conversation_list_items(
     assert result[unknown_id] == []
 
 
-def test_latest_message_ranking_reads_only_the_covering_index(
+def test_latest_message_query_seeks_only_each_conversations_newest_rows(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Ranking messages per conversation must scan only the covering
-    ``(workspace_id, conversation_id, type, position)`` index, so item payloads
-    are read for the top-N rows alone rather than every message row."""
+    """Every conversation gets its own ``ORDER BY position DESC LIMIT n`` seek on
+    ``ix_conversation_items_conv_type_position``: no window function that ranks a
+    conversation's whole message history, and no join back to
+    ``conversation_items`` that the planner could drive from every item in the
+    workspace (which made one child's preview take seconds)."""
     engine = conversation_store._conv_engine
     if engine.dialect.name != "sqlite":
         pytest.skip("asserts the SQLite query plan")
-    conversation = conversation_store.create_conversation(title="chatty")
-    conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
+    conversations = [conversation_store.create_conversation(title=f"c{i}") for i in range(3)]
+    for conversation in conversations:
+        conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
     executed: list[tuple[str, Any]] = []
 
     def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
-        if "row_number()" in statement:
+        if "latest_messages" in statement:
             executed.append((statement, parameters))
 
     event.listen(engine, "before_cursor_execute", _record)
     try:
-        conversation_store.list_latest_message_items_for_conversations([conversation.id], 2)
+        conversation_store.list_latest_message_items_for_conversations(
+            [conversation.id for conversation in conversations], 2
+        )
     finally:
         event.remove(engine, "before_cursor_execute", _record)
     [(statement, parameters)] = executed
+    assert "row_number" not in statement.lower()
+    assert statement.upper().count("LIMIT") == len(conversations)
     with engine.connect() as connection:
         plan = [
             row[-1]
             for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
         ]
 
-    assert any(
-        "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
-    ), plan
+    item_steps = [step for step in plan if "conversation_items" in step]
+    assert len(item_steps) == len(conversations), plan
+    for step in item_steps:
+        assert "ix_conversation_items_conv_type_position" in step, plan
+        assert "conversation_id=?" in step, plan
+
+
+def test_list_latest_message_items_chunks_conversations_per_statement(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """More conversations than fit one statement's bound parameters are read in
+    chunks at the production chunk size, and the merged result matches
+    ``list_items`` per conversation (unknown ids map to empty lists)."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        _latest_message_arms_per_statement,
+    )
+
+    arms = _latest_message_arms_per_statement(conversation_store._conv_engine.dialect.name)
+    conversations = [conversation_store.create_conversation(title=f"c{i}") for i in range(5)]
+    for index, conversation in enumerate(conversations):
+        conversation_store.append(
+            conversation.id, [_message(f"{index} {n}") for n in range(index + 1)] + [_reasoning()]
+        )
+    unknown_ids = [uuid.uuid4().hex for _ in range(arms - 2)]
+    # The first statement holds conversations 0 and 1; 2-4 spill into the second.
+    ids = [
+        conversations[0].id,
+        *unknown_ids,
+        *(conversation.id for conversation in conversations[1:]),
+    ]
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        result = conversation_store.list_latest_message_items_for_conversations(ids, 3)
+
+    assert sum("latest_messages" in statement for statement in statements) == 2, statements
+    assert list(result) == ids
+    assert all(result[unknown_id] == [] for unknown_id in unknown_ids)
+    for conversation in conversations:
+        assert (
+            result[conversation.id]
+            == conversation_store.list_items(
+                conversation.id, limit=3, order="desc", type="message"
+            ).data
+        )
+
+
+def test_batched_latest_messages_spend_little_cpu_before_the_database(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A child listing reads a page of children's previews in one batched
+    call. Preparing that statement must cost the calling thread little CPU
+    next to running it: rebuilding a 100-arm statement and its SQLAlchemy
+    cache key on every call cost ~0.3 ms per arm, several times the
+    database's own work for the batch.
+
+    The two halves come from the same calls, so machine speed cancels out of
+    the ratio. The children have messages, so every arm returns rows.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("times an in-process SQLite execute")
+    children = [conversation_store.create_conversation(title=f"c{i}") for i in range(100)]
+    for child in children:
+        conversation_store.append(child.id, [_message(f"m {n}") for n in range(12)])
+    ids = [child.id for child in children]
+    marks: dict[str, float] = {}
+
+    def _sent(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "latest_messages" in statement:
+            marks["sent"] = time.thread_time()
+
+    def _done(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "latest_messages" in statement:
+            marks["done"] = time.thread_time()
+
+    event.listen(engine, "before_cursor_execute", _sent)
+    event.listen(engine, "after_cursor_execute", _done)
+    try:
+        conversation_store.list_latest_message_items_for_conversations(ids, 10)
+        prepare: list[float] = []
+        execute: list[float] = []
+        for _ in range(7):
+            started = time.thread_time()
+            result = conversation_store.list_latest_message_items_for_conversations(ids, 10)
+            prepare.append(marks["sent"] - started)
+            execute.append(marks["done"] - marks["sent"])
+    finally:
+        event.remove(engine, "before_cursor_execute", _sent)
+        event.remove(engine, "after_cursor_execute", _done)
+
+    assert all(len(result[child_id]) == 10 for child_id in ids)
+    ratio = statistics.median(prepare) / statistics.median(execute)
+    assert ratio < 2.5, (
+        f"preparing one 100-id batch cost {statistics.median(prepare) * 1000:.1f} ms of CPU, "
+        f"{ratio:.1f}x the {statistics.median(execute) * 1000:.1f} ms of executing it"
+    )
+
+
+def test_latest_message_arms_fit_the_dialect_bind_ceiling() -> None:
+    """One statement's arms stay within the dialect's bound-parameter ceiling
+    (Cloudflare D1: 100; SQLite: 999, which also stays under its 500-term
+    compound-select limit)."""
+    from sqlalchemy.dialects import sqlite
+
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        _latest_message_arms_per_statement,
+        _latest_message_items_statement,
+    )
+
+    for dialect_name, ceiling in (("cloudflare_d1", 100), ("sqlite", 999)):
+        arms = _latest_message_arms_per_statement(dialect_name)
+        compiled = _latest_message_items_statement(arms).compile(dialect=sqlite.dialect())
+        # Positional placeholders, counting each repeat of a shared bind.
+        assert compiled.positiontup is not None
+        assert len(compiled.positiontup) <= ceiling
+        assert arms <= 500
 
 
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
