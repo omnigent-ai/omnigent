@@ -507,8 +507,9 @@ def kill_tree_and_reap(process: subprocess.Popen[Any]) -> tuple[Any, Any] | None
     Kill ``process``'s tree, then reap its leader without waiting on held pipes.
 
     A descendant that left the process group can keep captured pipes open after
-    the group is gone, so draining them is bounded. The teardown still runs if
-    :func:`kill_tree` raises, and that error propagates.
+    the group is gone, so draining them is bounded; on POSIX, pipes that did not
+    drain are closed. The teardown still runs if :func:`kill_tree` raises, and
+    that error propagates.
 
     :param process: A ``Popen`` handle started with :func:`spawn_kwargs`.
     :returns: The drained ``(stdout, stderr)``, or ``None`` if draining did not finish.
@@ -519,6 +520,12 @@ def kill_tree_and_reap(process: subprocess.Popen[Any]) -> tuple[Any, Any] | None
     finally:
         with suppress(Exception):
             reaped = process.communicate(timeout=_RUN_ISOLATED_REAP_TIMEOUT_S)
+        # Windows communicate() leaves reader threads blocked on these streams.
+        if reaped is None and IS_POSIX:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    with suppress(OSError):
+                        stream.close()
         _kill_surviving_leader(process)
     return reaped
 

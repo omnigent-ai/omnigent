@@ -454,6 +454,7 @@ def _exit_status_collected(pid: int) -> bool:
     return False
 
 
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="needs waitid to observe reaping")
 @pytest.mark.asyncio
 async def test_timed_out_account_probe_does_not_stop_orphan_cleanup(
     host: HostProcess,
@@ -498,13 +499,13 @@ raise SystemExit(1)
 
         await poll_until_async(lambda: _exit_status_collected(orphan), timeout_s=10)
     finally:
+        reaper.cancel()
+        await asyncio.gather(reaper, return_exceptions=True)
         if helper_pid_path.exists():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(helper_pid_path.read_text()), signal.SIGKILL)
         await asyncio.gather(probe, return_exceptions=True)
         await poll_until_async(lambda: host._owned_subprocess_ops == 0, timeout_s=10)
-        reaper.cancel()
-        await asyncio.gather(reaper, return_exceptions=True)
 
 
 def test_hangup_signals_live_runners_but_not_the_zygote(
