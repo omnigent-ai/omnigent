@@ -98,7 +98,9 @@ async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = T
 
 
 @pytest.mark.asyncio
-async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None:
+async def test_explicit_ticket_sign_off_routes(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
     """HTTP sign-offs enforce project isolation, human authority and stale-view refusal."""
     client, _provider, _app = await server("factory")
     project = await _project(client, db_uri)
@@ -113,6 +115,13 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     read = await client.get(action, headers=AS_BOB)
     assert read.status_code == 200, read.text
     submission = {"key": "risk-ok", "snapshot": read.json()["snapshot"]}
+    clear_opened_settings_cache()
+    key_service.threads.clear()
+    invalid = await client.post(
+        action, json={**submission, "key": "not-a-sign-off"}, headers=AS_BOB
+    )
+    assert invalid.status_code == 422, invalid.text
+    assert key_service.threads and threading.get_ident() not in key_service.threads
     assert (
         await client.post(action, json=submission, headers=_from_agent(db_uri, BOB))
     ).status_code == 403

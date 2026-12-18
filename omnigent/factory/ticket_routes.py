@@ -636,16 +636,24 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: person,
     ) -> dict[str, Any]:
         """Give a ticket-wide sign-off under the existing label policy; stale views get 409."""
-        if (
-            not sign_off_actions._uses_approval_policy(caller)
-            and body.key not in sign_off_actions.TICKET_ACTIONS
-        ):
-            raise HTTPException(status_code=422, detail="Choose an available legacy sign-off")
+
+        def submit(
+            factory: Any, current: FactoryCaller, selected_ticket: str, **submission: Any
+        ) -> dict[str, Any]:
+            if (
+                not sign_off_actions._uses_approval_policy(current)
+                and submission.get("key") not in sign_off_actions.TICKET_ACTIONS
+            ):
+                raise HTTPException(status_code=422, detail="Choose an available legacy sign-off")
+            return sign_off_actions.approve_sign_off(
+                factory, current, selected_ticket, **submission
+            )
+
         return await run_write(
             background,
             request,
             caller,
-            sign_off_actions.approve_sign_off,
+            submit,
             ticket_id,
             **body.model_dump(),
         )

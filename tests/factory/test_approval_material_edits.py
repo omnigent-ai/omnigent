@@ -164,3 +164,30 @@ def test_legacy_label_edits_keep_only_mains_existing_project_locks(
         for statement in compiled
     )
     assert {"key": "note", "value": "progress"} in changed["labels"]
+
+
+def test_plain_store_material_drift_requires_fresh_approval_without_wedging_updates(
+    board: tuple[FactoryRuntime, str],
+) -> None:
+    _explicit_approval_policy(board)
+    factory, project = board
+    owner, editor = _caller(board, OWNER), _caller(board, EDITOR)
+    ticket = tickets.create_ticket(factory, owner, title="Drift recovery")["id"]
+    view = ticket_approval_action(factory, editor, ticket)
+    ticket_approval_action(
+        factory, editor, ticket, action="approve", key="legal-review", snapshot=view["snapshot"]
+    )
+    factory.tickets.update_ticket(
+        project, ticket, actor=owner.actor, labels=[{"key": "risk", "value": "Older writer edit"}]
+    )
+    before = factory.tickets.list_events_of_kind(project, ticket, "approval_state").items
+    drifted = ticket_approval_action(factory, editor, ticket)
+    assert not drifted["satisfied"] and drifted["requirements"][0]["status"] == "stale"
+    assert factory.tickets.list_events_of_kind(project, ticket, "approval_state").items == before
+    tickets.update_ticket(factory, owner, ticket, title="Authorized recovery")
+    current = ticket_approval_action(factory, editor, ticket)
+    assert current["requirements"][0]["status"] == "stale"
+    accepted = ticket_approval_action(
+        factory, editor, ticket, action="approve", key="legal-review", snapshot=current["snapshot"]
+    )
+    assert accepted["satisfied"]

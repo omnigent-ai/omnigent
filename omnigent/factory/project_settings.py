@@ -50,6 +50,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.approval_policy import require_approval_capacity
 from omnigent.factory.file_lifecycle import FILES_DELETING
 from omnigent.factory.helper_limit import (
     MAX_CONCURRENT_HELPERS_SETTING,
@@ -746,6 +747,14 @@ class SqlAlchemyFactorySettingsStore:
                             code=ErrorCode.CONFLICT,
                         )
                     converted = prepare_approval_work_rules(settings, proposed)
+                    require_approval_capacity(
+                        converted.approvals,
+                        converted.requirements,
+                        owner_id=row.user_id,
+                        policy_revision=converted.semantic_revision,
+                        authority_generation=converted.authority_generation,
+                        policy_save=True,
+                    )
                     member_ids = {
                         member
                         for definition in converted.approvals

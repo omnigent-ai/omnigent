@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_kinds import is_kind_id, normalize_kind
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 
@@ -15,6 +16,7 @@ APPROVAL_DEFINITIONS_MAX = 16
 APPROVAL_STATE_MAX_BYTES = 8_000
 APPROVAL_TARGETS_MAX = 8
 APPROVAL_GRANTS_MAX = 32
+APPROVAL_SIGNER_LINEAGE_MAX_JSON_BYTES = 128
 
 
 class PolicyValue(BaseModel):
@@ -347,3 +349,148 @@ def material_ticket_fingerprint(ticket: Any) -> str:
     return hashlib.sha256(
         json.dumps(context, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def require_approval_capacity(
+    definitions: Sequence[ApprovalDefinition],
+    requirements: Sequence[ApprovalRequirement],
+    *,
+    owner_id: str | None,
+    targets: Sequence[Mapping[str, Any]] = (),
+    state: Mapping[str, Any] | None = None,
+    policy_revision: int = 1,
+    authority_generation: int = 1,
+    policy_save: bool = False,
+) -> None:
+    """Reserve potential slots with the state encoder; never produce approval evidence."""
+    import json
+
+    from omnigent.factory.approval_state import (
+        ApprovalState,
+        StoredApprovalGrant,
+        StoredApprovalTarget,
+        encode_approval_state,
+    )
+
+    if (
+        len(definitions) > APPROVAL_DEFINITIONS_MAX
+        or len(requirements) > 32
+        or len(targets) > APPROVAL_TARGETS_MAX
+    ):
+        raise OmnigentError(
+            "Approval capacity input exceeds its bounds", code=ErrorCode.INVALID_INPUT
+        )
+
+    def encoded_size(value: str) -> int:
+        try:
+            return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        except UnicodeError as exc:
+            raise OmnigentError(
+                "Approval inputs must be valid UTF-8", code=ErrorCode.INVALID_INPUT
+            ) from exc
+
+    def largest(values: Sequence[str]) -> str:
+        return max(values, key=encoded_size) if values else "\x00" * 128
+
+    def number(value: Any) -> int:
+        return max(int(value) + APPROVAL_GRANTS_MAX + 2, (1 << 63) - 1)
+
+    required_ids = {row.approval_id for row in requirements}
+    selected = [item for item in definitions if item.id in required_ids]
+    if required_ids - {item.id for item in selected}:
+        raise OmnigentError("Requirements name an unknown approval", code=ErrorCode.INVALID_INPUT)
+    candidate_targets = [
+        StoredApprovalTarget.model_validate({**target, "generation": number(target["generation"])})
+        for target in targets
+    ]
+    if (
+        policy_save
+        and not candidate_targets
+        and any(item.scope == "deliverable_revision" for item in selected)
+    ):
+        candidate_targets = [
+            StoredApprovalTarget(
+                id="target", name="Target", revision="revision", generation=number(1)
+            )
+        ]
+    slots = [
+        (definition, target)
+        for definition in selected
+        for target in ([None] if definition.scope == "ticket" else candidate_targets)
+    ]
+    if len(slots) > APPROVAL_GRANTS_MAX:
+        raise OmnigentError(
+            f"These requirements and deliverables reserve {len(slots)} approval slots; "
+            f"at most {APPROVAL_GRANTS_MAX} fit. Reduce requirements or deliverables.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    source = state or {}
+    lineage = source.get("lineage", "f" * 32)
+    context = number(source.get("context_generation", 1))
+    grants = []
+    signer_lineage = "x" * (APPROVAL_SIGNER_LINEAGE_MAX_JSON_BYTES - 2)
+    for previous in source.get("grants", []):
+        if (
+            not previous.get("revoked")
+            and previous.get("context_generation") == source.get("context_generation")
+            and previous.get("policy_revision") == policy_revision
+            and previous.get("authority_generation") == authority_generation
+            and encoded_size(previous["signer_lineage"]) > encoded_size(signer_lineage)
+        ):
+            signer_lineage = previous["signer_lineage"]
+    signers = [owner_id] if owner_id else []
+    for index, (definition, target) in enumerate(slots):
+        authority = definition.authority
+        ids = [
+            *authority.member_ids,
+            *([owner_id] if authority.owner_included and owner_id else []),
+        ]
+        if authority.project_roles:
+            ids.append("\x00" * 128)
+        signer = largest(ids)
+        signers.append(signer)
+        grants.append(
+            StoredApprovalGrant(
+                id=f"{index + 1:032x}",
+                approval_id=definition.id,
+                signer_id=signer,
+                signer_lineage=signer_lineage,
+                policy_lineage="f" * 32,
+                source_session_id=None,
+                origin_position=number(0),
+                given_at=number(0),
+                policy_revision=number(policy_revision),
+                authority_generation=number(authority_generation),
+                context_generation=context,
+                lineage=lineage,
+                target_id=target.id if target else None,
+                target_revision=target.revision if target else None,
+                target_generation=target.generation if target else None,
+            )
+        )
+    reserved = ApprovalState(
+        lineage=lineage,
+        version=number(source.get("version", 0)),
+        context_generation=context,
+        material_fingerprint=source.get("material_fingerprint", "f" * 64),
+        targets=candidate_targets,
+        grants=grants,
+    )
+    operation = {
+        "action": "register_target",
+        "key": largest([item.id for item in selected]),
+        "target_id": largest([target.id for target in candidate_targets]),
+        "grant_id": "f" * 32,
+        "actor": largest(signers),
+    }
+    try:
+        encode_approval_state(
+            {"state": reserved.model_dump(mode="json"), "operation": operation},
+            max_bytes=APPROVAL_STATE_MAX_BYTES,
+        )
+    except ValueError as exc:
+        raise OmnigentError(
+            f"These approvals cannot all fit in the {APPROVAL_STATE_MAX_BYTES:,}-byte "
+            "approval-state budget. Reduce requirements or deliverables before saving.",
+            code=ErrorCode.INVALID_INPUT,
+        ) from exc

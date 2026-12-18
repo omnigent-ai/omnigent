@@ -18,6 +18,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.approval_policy import (
+    APPROVAL_SIGNER_LINEAGE_MAX_JSON_BYTES,
     APPROVAL_STATE_MAX_BYTES,
     ApprovalGrant,
     DeliverableRevision,
@@ -25,6 +26,7 @@ from omnigent.factory.approval_policy import (
     TicketApprovalFacts,
     evaluate_approvals,
     material_ticket_fingerprint,
+    require_approval_capacity,
 )
 from omnigent.factory.approval_state import (
     ApprovalState,
@@ -108,6 +110,21 @@ def _view(
         signers=signers,
         caller=actor,
     )
+    if not result["satisfied"]:
+        try:
+            require_approval_capacity(
+                rules.approvals,
+                rules.requirements,
+                owner_id=caller.project.user_id,
+                targets=[target.model_dump() for target in state.targets],
+                state=state.model_dump(),
+                policy_revision=rules.semantic_revision,
+                authority_generation=rules.authority_generation,
+            )
+        except OmnigentError as exc:
+            for requirement in result["requirements"]:
+                if requirement["status"] != "satisfied":
+                    requirement.update(eligible=False, action=None, unavailable_reason=exc.message)
     return {
         **result,
         "snapshot": _snapshot(caller, ticket, event),
@@ -150,6 +167,30 @@ def approval_state_change(
             code=ErrorCode.INVALID_INPUT,
         ) from exc
     return "approval_state", payload
+
+
+def _current_grants(state: ApprovalState, rules: ApprovalWorkRules) -> list[StoredApprovalGrant]:
+    active_ids = {definition.id for definition in rules.approvals}
+    targets = {item.id: item for item in state.targets}
+    # Obsolete generations cannot revive; immutable events retain their evidence.
+    return [
+        item
+        for item in state.grants
+        if item.approval_id in active_ids
+        and not item.revoked
+        and item.policy_lineage == rules.policy_lineage
+        and item.policy_revision == rules.semantic_revision
+        and item.authority_generation == rules.authority_generation
+        and item.context_generation == state.context_generation
+        and (
+            item.target_id is None
+            or (
+                item.target_id in targets
+                and item.target_generation == targets[item.target_id].generation
+                and item.target_revision == targets[item.target_id].revision
+            )
+        )
+    ]
 
 
 def material_approval_change(
@@ -264,6 +305,15 @@ def ticket_approval_action(
             raise _conflict("The ticket or approval policy changed; reload before continuing")
         operation_grant_id = grant_id
         if action == "approve":
+            require_approval_capacity(
+                rules.approvals,
+                rules.requirements,
+                owner_id=project.user_id,
+                targets=[target.model_dump() for target in state.targets],
+                state=state.model_dump(),
+                policy_revision=rules.semantic_revision,
+                authority_generation=rules.authority_generation,
+            )
             if key is None:
                 raise OmnigentError("Choose an approval type", code=ErrorCode.INVALID_INPUT)
             requirement = next(
@@ -293,6 +343,17 @@ def ticket_approval_action(
             ]
             if not facts.available or not facts.principal_id or not facts.identity_lineage:
                 raise OmnigentError("Signer identity is unavailable", code=ErrorCode.FORBIDDEN)
+            try:
+                lineage_bytes = len(
+                    json.dumps(facts.identity_lineage, ensure_ascii=False).encode("utf-8")
+                )
+            except UnicodeError:
+                lineage_bytes = APPROVAL_SIGNER_LINEAGE_MAX_JSON_BYTES + 1
+            if lineage_bytes > APPROVAL_SIGNER_LINEAGE_MAX_JSON_BYTES:
+                raise OmnigentError(
+                    "Signer registration evidence exceeds its supported byte budget",
+                    code=ErrorCode.FORBIDDEN,
+                )
             target = next((item for item in state.targets if item.id == target_id), None)
             grant = StoredApprovalGrant(
                 id=uuid.uuid4().hex,
@@ -312,28 +373,10 @@ def ticket_approval_action(
                 target_generation=target.generation if target else None,
             )
             operation_grant_id = grant.id
-            active_ids = {definition.id for definition in rules.approvals}
-            targets = {item.id: item for item in state.targets}
-            # Monotonic generations make these slots permanently obsolete;
-            # their original grants remain in the immutable activity history.
             grants = [
                 item.model_dump()
-                for item in state.grants
-                if item.approval_id in active_ids
-                and not item.revoked
-                and item.policy_lineage == rules.policy_lineage
-                and item.policy_revision == rules.semantic_revision
-                and item.authority_generation == rules.authority_generation
-                and item.context_generation == state.context_generation
-                and (
-                    item.target_id is None
-                    or (
-                        item.target_id in targets
-                        and item.target_generation == targets[item.target_id].generation
-                        and item.target_revision == targets[item.target_id].revision
-                    )
-                )
-                and (item.approval_id, item.target_id) != (key, target_id)
+                for item in _current_grants(state, rules)
+                if (item.approval_id, item.target_id) != (key, target_id)
             ] + [grant.model_dump()]
             state = ApprovalState.model_validate(
                 {**state.model_dump(), "version": state.version + 1, "grants": grants}
@@ -376,22 +419,41 @@ def ticket_approval_action(
             changed_state = state.register_target(
                 target_id or "", target_name or "", revision or ""
             )
+            if changed_state is not state:
+                require_approval_capacity(
+                    rules.approvals,
+                    rules.requirements,
+                    owner_id=project.user_id,
+                    targets=[target.model_dump() for target in changed_state.targets],
+                    state=changed_state.model_dump(),
+                    policy_revision=rules.semantic_revision,
+                    authority_generation=rules.authority_generation,
+                )
             if changed_state is state and state is stored_state:
                 response.update(view)
                 return TicketChange()
             state = changed_state
         else:
             raise OmnigentError("Unknown approval action", code=ErrorCode.INVALID_INPUT)
-        change = approval_state_change(
-            state,
-            operation={
-                "action": action,
-                "key": key,
-                "target_id": target_id,
-                "grant_id": operation_grant_id,
-                "actor": current.principal_id,
-            },
-        )
+        operation = {
+            "action": action,
+            "key": key,
+            "target_id": target_id,
+            "grant_id": operation_grant_id,
+            "actor": current.principal_id,
+        }
+        try:
+            change = approval_state_change(state, operation=operation)
+        except OmnigentError as exc:
+            if action != "register_target" or exc.code != ErrorCode.INVALID_INPUT:
+                raise
+            state = ApprovalState.model_validate(
+                {
+                    **state.model_dump(),
+                    "grants": [item.model_dump() for item in _current_grants(state, rules)],
+                }
+            )
+            change = approval_state_change(state, operation=operation)
         response.update(_view(factory, current, ticket, state, event, session))
         return TicketChange(events=(change,), latest_update=f"Approval action: {action}")
 
