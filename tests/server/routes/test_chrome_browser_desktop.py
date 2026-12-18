@@ -28,17 +28,14 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
-    UnifiedAuthProvider,
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import project_session_access_scope
 from omnigent.server.routes import sessions as sessions_routes
+from omnigent.server.routes._mac_chrome_input import session_takes_only_owner_input
 from omnigent.server.routes.chrome_browser_desktop import ChromeBrowserDesktopBinding
 from omnigent.server.routes.sessions import routes_browser
-from omnigent.server.routes.sessions.routes_browser import (
-    BrowserActionClaimRequest,
-    session_takes_only_owner_input,
-)
+from omnigent.server.routes.sessions.routes_browser import BrowserActionClaimRequest
 from omnigent.stores.conversation_store import (
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -597,7 +594,7 @@ async def test_a_project_that_shares_a_sessions_input_rules_out_mac_chrome(
         return session_takes_only_owner_input(
             session_id,
             owner,
-            auth_provider=UnifiedAuthProvider(source="header"),
+            multi_user=True,
             conversation_store=SqlAlchemyConversationStore(db_uri),
             permission_store=SqlAlchemyPermissionStore(db_uri),
             conversation_cache={},

@@ -153,6 +153,12 @@ from omnigent.server.routes._auth_helpers import (
     require_user as _require_user,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._mac_chrome_input import (
+    is_foreign_author,
+    mac_chrome_on,
+    mark_foreign_input,
+    session_takes_only_owner_input,
+)
 from omnigent.server.routes._sessions.common import (
     _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
     _ALLOWED_EVENT_TYPES,
@@ -1488,6 +1494,48 @@ def register_events_routes(
             )
         return user_id, conv
 
+    async def _mark_foreign_mac_chrome_input(
+        conv: Any,
+        user_id: str | None,
+        *,
+        peer_source: Any,
+        author: str | None,
+    ) -> None:
+        """Mark the session if this turn-starting input isn't its owner's own.
+
+        Foreign: a person other than the owner (admins included), a runner-attributed
+        author who isn't the owner, or a peer message from a session that couldn't drive
+        the owner's Mac Chrome itself. The owner's runner posting for its own agent isn't.
+        """
+        reason: str | None = None
+        if peer_source is not None:
+            if await asyncio.to_thread(
+                is_foreign_author,
+                user_id,
+                conv,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ) or not await asyncio.to_thread(
+                session_takes_only_owner_input,
+                peer_source.id,
+                user_id,
+                multi_user=auth_provider is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                conversation_cache={},
+            ):
+                reason = f"session {peer_source.id}"
+        elif author is not None and await asyncio.to_thread(
+            is_foreign_author,
+            author,
+            conv,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            reason = "someone other than its owner"
+        if reason is not None:
+            await mark_foreign_input(conversation_store, conv.id, reason=reason)
+
     async def _delta_run_authorization(
         request: Request | _RunnerEventContext,
         session_id: str,
@@ -1987,6 +2035,8 @@ def register_events_routes(
         peer_message = body.type == "session_message"
         factory_message_actor: str | None = None
         forwarding_source_id: str | None = None
+        # The session a peer message comes from; its agent's input reaches this one.
+        peer_source: Any = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
         # A person writing to the session, not an agent, workflow or runner.
@@ -2020,6 +2070,7 @@ def register_events_routes(
                 target_id=session_id,
                 manager_alias=manager_alias,
             )
+            peer_source = source
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
             if factory_message_actor is not None and not getattr(
                 request.state, "factory_message_project_active", False
@@ -2166,6 +2217,13 @@ def register_events_routes(
                 pass
             else:
                 created_by = body_created_by
+        if starts_turn and mac_chrome_on(request):
+            await _mark_foreign_mac_chrome_input(
+                conv,
+                user_id,
+                peer_source=peer_source,
+                author=user_id if human_input else body_created_by,
+            )
         if body.type == "message":
             # The runtime origin is server-set provenance, used only where sender
             # context is on: stamped on what a runner posts, refused from anyone else.

@@ -178,6 +178,15 @@ def create_terminal_attach_router(
         # WebSockets bypass the HTTP middleware that attributes debug-log rows
         # to the request's user; this handler task is per-connection.
         set_current_user_id(user_id)
+        if not read_only and conversation_store is not None:
+            await _mark_writable_attach_by_non_owner(
+                websocket,
+                session_id,
+                user_id,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            )
         attach_started_at = time.monotonic()
         await websocket.accept()
         _logger.info(
@@ -420,6 +429,37 @@ async def _authorize_terminal_attach(
             reason="not authorized",
         ) from exc
     return user_id
+
+
+async def _mark_writable_attach_by_non_owner(
+    websocket: WebSocket,
+    session_id: str,
+    user_id: str | None,
+    *,
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+) -> None:
+    """Anyone but the owner typing into a session's terminal reaches its agent."""
+    from omnigent.server.routes._mac_chrome_input import (
+        is_foreign_author,
+        mac_chrome_on,
+        mark_foreign_input,
+    )
+
+    if not mac_chrome_on(websocket):
+        return
+    conversation = await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, label_keys=()
+    )
+    if conversation is not None and await asyncio.to_thread(
+        is_foreign_author,
+        user_id,
+        conversation,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    ):
+        await mark_foreign_input(conversation_store, session_id, reason="a terminal attach")
 
 
 def _log_attach_first_output(session_id: str, terminal_id: str, started_at: float) -> None:

@@ -11,6 +11,9 @@ import secrets
 
 # Written only by the session owner through the Chrome browser's desktop binding route.
 CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY = "omnigent.chrome_browser.desktop_device"
+# Server-owned and sticky: someone other than the owner reached the session's agent, so its
+# Mac Chrome is off for good. Forks keep it, since they carry that input in their history.
+FOREIGN_INPUT_LABEL_KEY = "omnigent.chrome_browser.foreign_input"
 
 
 def new_desktop_binding(device_id: str) -> str:

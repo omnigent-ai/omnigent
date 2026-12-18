@@ -12522,6 +12522,7 @@ def _reject_server_reserved_label_seed(
             )
         # Clients copy a snapshot's labels on /clear; the server sets the window itself.
         del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
+    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
     from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 
     if CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY in labels:
@@ -12532,6 +12533,15 @@ def _reject_server_reserved_label_seed(
             )
         # A /clear copies the source's labels; the new session is bound on its own.
         del labels[CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY]
+    if FOREIGN_INPUT_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                f"label {FOREIGN_INPUT_LABEL_KEY!r} is server-internal"
+                " and cannot be set by clients",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        # A /clear copies the source's labels; its new context starts without that input.
+        del labels[FOREIGN_INPUT_LABEL_KEY]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:

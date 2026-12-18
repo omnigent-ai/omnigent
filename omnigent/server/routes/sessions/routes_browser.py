@@ -21,7 +21,7 @@ from fastapi import (
 )
 from pydantic import BaseModel
 
-from omnigent.chrome_browser_desktop_binding import bound_device_id
+from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY, bound_device_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import (
     session_stream,
@@ -55,6 +55,10 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
+from omnigent.server.routes._mac_chrome_input import (
+    mac_chrome_on,
+    session_takes_only_owner_input,
+)
 from omnigent.server.routes._sessions.common import (
     _BROWSER_ACTION_NO_RENDERER_RESULT,
     _BROWSER_ACTION_TIMEOUT_RESULT,
@@ -84,13 +88,15 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 _logger = logging.getLogger(__name__)
 
 # The labels the ownership walks read (``runner_hosts_session`` and the owner-private
-# check), so rows authorization already read can serve them.
-_OWNERSHIP_LABEL_KEYS = (CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+# check), plus the foreign-input mark, so rows authorization already read serve them all.
+_OWNERSHIP_LABEL_KEYS = (
+    CLOSED_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    FOREIGN_INPUT_LABEL_KEY,
+)
 # What a stamped request reads of its session once: the binding and the ownership labels.
 _MAC_CHROME_SESSION_LABEL_KEYS = (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY, *_OWNERSHIP_LABEL_KEYS)
-# The owner-private check reads at most this many of a session's grants; a session with
-# more counts as shared, so the read stays bounded and fails closed.
-_OWNER_PRIVATE_GRANT_PAGE = 50
 
 
 class MacChromeRefusal(StrEnum):
@@ -114,56 +120,6 @@ class BrowserActionClaimRequest(BaseModel):
     decline: bool = False
     """With ``mac_chrome``: the bound device won't run this action, so embedded
     claims stop waiting for it at once. Takes no lease."""
-
-
-def session_takes_only_owner_input(
-    session_id: str,
-    owner: str | None,
-    *,
-    auth_provider: AuthProvider | None,
-    conversation_store: ConversationStore,
-    permission_store: PermissionStore | None,
-    conversation_cache: dict[str, Conversation | None],
-) -> bool:
-    """
-    Whether only *owner* can add input to the session, so its agent acts for them alone.
-
-    The existing owner-private boundary: no one else holds edit access (a grant, public
-    edit or a project share) to its root, nor to the source of a side chat it belongs to.
-    Grants are read one bounded page at a time, failing closed.
-
-    :param conversation_cache: Rows this request already read, with the ownership labels.
-    """
-    if auth_provider is None or owner == RESERVED_USER_LOCAL:
-        return True
-    if owner is None or permission_store is None:
-        return False
-    try:
-        require_owned_session(
-            session_id,
-            owner,
-            conversation_store,
-            permission_store,
-            private=True,
-            owner_private=True,
-            allow_inactive=True,
-            label_keys=(),
-            conversation_cache=conversation_cache,
-            grant_page_limit=_OWNER_PRIVATE_GRANT_PAGE,
-        )
-    except OmnigentError:
-        return False
-    return True
-
-
-def _mac_chrome_on(request: Request) -> bool:
-    """Whether the Chrome browser, Mac Chrome included, is on for this request, failing closed.
-
-    Not ``chrome_browser_agent_tools``: that holds agents back from the host's Chrome until
-    it has an egress proxy, while the desktop enforces its URL policy on the Mac.
-    """
-    flags = getattr(request.app.state, "feature_flags", FeatureFlags())
-    return deployment_gate_enabled(lambda: flags.enabled(Feature.CHROME_BROWSER), "chrome_browser")
 
 
 def register_browser_routes(
@@ -210,7 +166,7 @@ def register_browser_routes(
         :raises OmnigentError: 404 if no session exists.
         """
         user_id = _get_user_id(request, auth_provider)
-        stamped = body.get("mac_chrome_eligible") is True and _mac_chrome_on(request)
+        stamped = body.get("mac_chrome_eligible") is True and mac_chrome_on(request)
         # The rows authorization reads (the session and any parents a sub-agent's access
         # walks), shared with the runner's ownership check so neither reads them twice.
         ancestry: dict[str, Conversation | None] | None = {} if stamped else None
@@ -257,13 +213,13 @@ def register_browser_routes(
                 permission_store=permission_store,
                 conversation_cache=cache,
             )
-            # Mac Chrome is signed in as the owner, so only their own input may steer it;
-            # a session others can add input to keeps the embedded browser.
+            # Mac Chrome is signed in as the owner, so only their own input may steer it:
+            # a session others reached, or can add input to, keeps the embedded browser.
             mac_chrome = from_own_runner and await asyncio.to_thread(
                 session_takes_only_owner_input,
                 session_id,
                 user_id,
-                auth_provider=auth_provider,
+                multi_user=auth_provider is not None,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
                 conversation_cache=cache,
@@ -272,7 +228,7 @@ def register_browser_routes(
                 binding = conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
             elif from_own_runner:
                 _logger.info(
-                    "Not offering Mac Chrome on session %s: others can add input to it",
+                    "Not offering Mac Chrome on session %s: others reached or can add input to it",
                     session_id,
                 )
             else:
@@ -490,7 +446,7 @@ def register_browser_routes(
             and servers without permissions) reads it here.
         :param ancestry: The parents authorization read, for the owner-private walk.
         """
-        if not _mac_chrome_on(request):
+        if not mac_chrome_on(request):
             return MacChromeRefusal.TURNED_OFF
         if conversation is None:
             conversation = await asyncio.to_thread(
@@ -505,15 +461,17 @@ def register_browser_routes(
             permission_store=permission_store,
         ):
             return MacChromeRefusal.NOT_OWNER
-        # Checked again here: a share added since the action was issued revokes it.
+        # Checked again here: input from someone else, or a share, since the action was
+        # issued revokes it.
+        rows = {**ancestry, conversation.id: conversation}
         if not await asyncio.to_thread(
             session_takes_only_owner_input,
             session_id,
             user_id,
-            auth_provider=auth_provider,
+            multi_user=auth_provider is not None,
             conversation_store=conversation_store,
             permission_store=permission_store,
-            conversation_cache={**ancestry, conversation.id: conversation},
+            conversation_cache=rows,
         ):
             return MacChromeRefusal.SHARED
         live_binding = (
