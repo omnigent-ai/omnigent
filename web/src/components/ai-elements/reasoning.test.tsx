@@ -76,6 +76,8 @@ describe("Reasoning — auto-expand", () => {
     const text = 'The stray "__" mark.\n\nLast line.';
     rerender(view(true, text));
     rerender(view(false, text));
+    expect(container.textContent).toContain('The stray "__" mark.');
+    expect(container.querySelector("[data-streamdown=strong]")).toBeNull();
     expect(container.textContent).toMatch(/Last line\.$/);
   });
 });
