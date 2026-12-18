@@ -261,11 +261,14 @@ describe("resumeSandbox", () => {
   it("ends a resume whose request never answers on its time limit, then asks again", async () => {
     vi.useFakeTimers();
     vi.mocked(retrySession).mockReturnValueOnce(new Promise(() => {}));
-    // The resume outlives the view that started it; a later view watches it.
+    // The resume outlives the view that started it; two later views watch it at once.
     const first = watch("s1");
     const terminal = resumeSandboxOrThrow("s1");
     first.unmount();
-    watch("s1");
+    const remaining = watch("s1");
+    const closing = watch("s1");
+    // Closing one leaves the session watched, so its time limit still toasts.
+    closing.unmount();
     vi.advanceTimersByTime(SANDBOX_RESUME_TOTAL_LIMIT_MS);
     await expect(terminal).rejects.toThrow(SANDBOX_RESUME_TIMED_OUT);
     expect(toast.error).toHaveBeenCalledExactlyOnceWith(
@@ -276,6 +279,11 @@ describe("resumeSandbox", () => {
     await resumeSandbox("s1");
     expect(retrySession).toHaveBeenCalledTimes(2);
     expect(phase("s1")).toBe("awaiting_online");
+    // With no view left, the next time limit ends it quietly.
+    remaining.unmount();
+    vi.advanceTimersByTime(SANDBOX_RESUME_QUIET_LIMIT_MS + SANDBOX_RESUME_TICK_MS);
+    expect(phase("s1")).toBeUndefined();
+    expect(toast.error).toHaveBeenCalledOnce();
   });
 
   it("fails a watched resume after the scheduled polls find its host offline", async () => {
