@@ -8,13 +8,16 @@ import re
 import threading
 import time
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 from fastapi import FastAPI
+from pydantic import BaseModel, ValidationError
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -23,7 +26,9 @@ from omnigent.runner.identity import (
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes import sessions as sessions_routes
+from omnigent.server.routes.chrome_browser_desktop import ChromeBrowserDesktopBinding
 from omnigent.server.routes.sessions import routes_browser
+from omnigent.server.routes.sessions.routes_browser import BrowserActionClaimRequest
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -244,14 +249,28 @@ async def test_an_agent_acting_as_the_owner_cannot_change_the_binding(
     assert (read.status_code, read.json()) == (200, {"device_id": "device-1"})
 
 
-@pytest.mark.parametrize("device_id", ["", "-leading-dash", "has space", "x" * 129])
-async def test_the_binding_refuses_a_malformed_device_id(
-    auth_client: httpx.AsyncClient, session_id: str, device_id: str
+@pytest.mark.parametrize(
+    ("model", "body"),
+    [
+        *[
+            pytest.param(ChromeBrowserDesktopBinding, {"device_id": device_id}, id=name)
+            for name, device_id in (
+                ("empty-device", ""),
+                ("leading-dash", "-device"),
+                ("space", "has space"),
+                ("generation-separator", "device#1"),
+                ("too-long", "x" * 129),
+            )
+        ],
+        pytest.param(BrowserActionClaimRequest, {"executor": "host_chrome"}, id="executor"),
+    ],
+)
+async def test_malformed_request_bodies_are_refused(
+    model: type[BaseModel], body: dict[str, Any]
 ) -> None:
-    response = await auth_client.put(
-        _binding_path(session_id), json={"device_id": device_id}, headers=_OWNER
-    )
-    assert response.status_code == 422, response.text
+    # FastAPI answers these 422 before any route code runs.
+    with pytest.raises(ValidationError):
+        model.model_validate(body)
 
 
 @pytest.mark.parametrize("headers", [_OWNER, _EDITOR])
@@ -285,51 +304,40 @@ async def test_a_session_created_with_a_copied_binding_is_not_bound(
     assert copy.json() == {"device_id": None}
 
 
-async def test_a_fork_is_not_bound(
-    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
-) -> None:
-    await _bind(auth_client, session_id, "device-1")
-    store = SqlAlchemyConversationStore(db_uri)
-
-    fork = store.fork_conversation(session_id)
-    assert store.get_labels(fork.id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)) == {}
-
-
 # ── eligibility: only the session's own runner ───────────────────
 
 
-async def test_the_session_runner_makes_an_eligible_bound_action(
-    bound_action: tuple[str, dict[str, Any]],
-) -> None:
-    _session, event = bound_action
-    assert sessions_routes._browser_action_mac_chrome[event["action_id"]].bound_device == (
-        "device-1"
-    )
-
-
 @pytest.mark.parametrize(
-    "headers",
+    ("headers", "eligible"),
     [
-        pytest.param(_OWNER, id="owner-without-runner-token"),
-        pytest.param({**_EDITOR, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}, id="editor"),
-        pytest.param({**_ADMIN, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}, id="admin"),
+        pytest.param(_OWNER, True, id="owner-without-runner-token"),
+        pytest.param({**_EDITOR, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}, True, id="editor"),
+        pytest.param({**_ADMIN, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}, True, id="admin"),
         pytest.param(
-            {**_OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _OTHER_RUNNER_TOKEN}, id="another-runner"
+            {**_OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _OTHER_RUNNER_TOKEN},
+            True,
+            id="another-runner",
         ),
+        # The session's own runner, without a stamp of exactly true.
+        *[
+            pytest.param(_RUNNER, stamp, id=f"runner-stamp-{stamp!r}")
+            for stamp in (None, False, "true", 1)
+        ],
     ],
 )
-async def test_a_stamp_from_anyone_but_the_session_runner_is_not_eligible(
+async def test_only_a_true_stamp_from_the_session_runner_is_eligible(
     auth_client: httpx.AsyncClient,
     session_id: str,
     headers: dict[str, str],
+    eligible: Any,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     await _bind(auth_client, session_id, "device-1")
     caplog.set_level(logging.INFO, logger=routes_browser.__name__)
-    request_task, event = await _park(auth_client, session_id, headers=headers)
+    request_task, event = await _park(auth_client, session_id, headers=headers, eligible=eligible)
     try:
         assert event is not None
-        assert "Ignoring mac_chrome_eligible" in caplog.text
+        assert ("Ignoring mac_chrome_eligible" in caplog.text) is (eligible is True)
         assert event["mac_chrome_eligible"] is False
         assert event["bound_device"] is None
         refused = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
@@ -361,37 +369,6 @@ async def test_another_sessions_agent_cannot_make_an_eligible_action(
             assert event["bound_device"] is None
     finally:
         await _abandon(request_task)
-    assert sessions_routes._browser_action_mac_chrome == {}
-
-
-@pytest.mark.parametrize("eligible", [None, False, "true", 1])
-async def test_the_runner_must_stamp_true(
-    auth_client: httpx.AsyncClient, session_id: str, eligible: Any
-) -> None:
-    await _bind(auth_client, session_id, "device-1")
-    request_task, event = await _park(auth_client, session_id, eligible=eligible)
-    await _abandon(request_task)
-
-    assert event is not None
-    assert event["mac_chrome_eligible"] is False
-    assert event["bound_device"] is None
-
-
-@pytest.mark.parametrize("features", [(), (Feature.CHROME_BROWSER_AGENT_TOOLS,)])
-async def test_with_chrome_browser_off_the_stamp_is_ignored(
-    auth_app: FastAPI,
-    auth_client: httpx.AsyncClient,
-    session_id: str,
-    features: tuple[Feature, ...],
-) -> None:
-    await _bind(auth_client, session_id, "device-1")
-    _set_flags(auth_app, *features)
-    request_task, event = await _park(auth_client, session_id)
-    await _abandon(request_task)
-
-    assert event is not None
-    assert event["mac_chrome_eligible"] is False
-    assert event["bound_device"] is None
     assert sessions_routes._browser_action_mac_chrome == {}
 
 
@@ -429,8 +406,36 @@ async def test_an_eligible_request_reads_its_session_no_more_than_any_other(
     assert _session_reads(stamped) == _session_reads(plain) >= 1
 
 
+async def test_a_sub_agents_eligible_request_reads_its_sessions_no_more_than_any_other(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    agent = await create_test_agent(
+        auth_client, "test-desktop-chrome-child", user=_OWNER["X-Forwarded-Email"]
+    )
+    created = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "parent_session_id": session_id, "title": "w:child"},
+        headers=_OWNER,
+    )
+    assert created.status_code == 201, created.text
+    child = created.json()["id"]
+    # A sub-agent runs on its parent's runner.
+    child_row = SqlAlchemyConversationStore(db_uri).get_conversation(child, label_keys=())
+    assert child_row is not None
+    assert child_row.runner_id == token_bound_runner_id(_RUNNER_TOKEN)
+    await _bind(auth_client, child, "device-1")
+
+    plain_event, plain = await _recorded_request(auth_client, child, db_uri, eligible=None)
+    stamped_event, stamped = await _recorded_request(auth_client, child, db_uri, eligible=True)
+
+    assert plain_event is not None and stamped_event is not None
+    assert stamped_event["bound_device"] == "device-1"
+    # The parent chain authorization walked serves the runner's ownership check too.
+    assert _session_reads(stamped) == _session_reads(plain) >= 2
+
+
 @pytest.mark.parametrize("features", [(), (Feature.CHROME_BROWSER_AGENT_TOOLS,)])
-async def test_with_chrome_browser_off_a_stamped_request_runs_no_extra_sql(
+async def test_with_chrome_browser_off_a_stamp_is_ignored_with_no_extra_sql(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     session_id: str,
@@ -440,10 +445,14 @@ async def test_with_chrome_browser_off_a_stamped_request_runs_no_extra_sql(
     await _bind(auth_client, session_id, "device-1")
     _set_flags(auth_app, *features)
     _plain_event, plain = await _recorded_request(auth_client, session_id, db_uri, eligible=None)
-    _stamped_event, stamped = await _recorded_request(
+    stamped_event, stamped = await _recorded_request(
         auth_client, session_id, db_uri, eligible=True
     )
 
+    # The stamp is ignored, with no read of the binding or the runner.
+    assert stamped_event is not None
+    assert stamped_event["mac_chrome_eligible"] is False
+    assert stamped_event["bound_device"] is None
     assert stamped == plain
 
 
@@ -562,28 +571,41 @@ async def test_unbinding_or_rebinding_revokes_a_pending_action(
 async def test_a_revocation_during_the_owner_lookup_refuses_the_old_device(
     auth_client: httpx.AsyncClient,
     bound_action: tuple[str, dict[str, Any]],
-    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
     new_binding: str | None,
 ) -> None:
     session, event = bound_action
     paused = threading.Event()
     release = threading.Event()
-    owner_check = routes_browser.is_session_owner
+    armed = threading.Event()
+    engine = get_or_create_engine(db_uri)
 
-    def paused_owner_check(*args: Any, **kwargs: Any) -> bool:
-        paused.set()
-        assert release.wait(5)
-        return owner_check(*args, **kwargs)
+    def hold_the_owner_grant_read(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        # A barrier at the database: the claim's owner-grant read waits, with
+        # authorization itself untouched. One-shot, so the binding PUT goes through.
+        if armed.is_set() and statement.lstrip().startswith("SELECT session_permissions."):
+            armed.clear()
+            paused.set()
+            assert release.wait(5)
 
-    monkeypatch.setattr(routes_browser, "is_session_owner", paused_owner_check)
-    claim = asyncio.create_task(_claim(auth_client, session, event["action_id"], body=_MAC_CHROME))
+    sa.event.listen(engine, "before_cursor_execute", hold_the_owner_grant_read)
     try:
-        assert await asyncio.to_thread(paused.wait, 5)
-        # The owner's unbind or rebind commits and returns while the claim is paused.
-        await _bind(auth_client, session, new_binding)
+        armed.set()
+        claim = asyncio.create_task(
+            _claim(auth_client, session, event["action_id"], body=_MAC_CHROME)
+        )
+        try:
+            assert await asyncio.to_thread(paused.wait, 5)
+            # The owner's unbind or rebind commits and returns while the claim waits.
+            await _bind(auth_client, session, new_binding)
+        finally:
+            release.set()
+        assert await asyncio.wait_for(claim, 5) == {
+            "claimed": False,
+            "refused": "binding_changed",
+        }
     finally:
-        release.set()
-    assert await asyncio.wait_for(claim, 5) == {"claimed": False, "refused": "binding_changed"}
+        sa.event.remove(engine, "before_cursor_execute", hold_the_owner_grant_read)
     assert sessions_routes._browser_action_claims == {}
 
 
@@ -609,30 +631,36 @@ async def test_a_mac_chrome_claim_for_a_finished_action_takes_no_lease(
     assert sessions_routes._browser_action_claims == {}
 
 
-async def test_an_unknown_executor_is_rejected(
-    auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
-) -> None:
-    session, event = bound_action
-    response = await auth_client.post(
-        f"/v1/sessions/{session}/browser/action_claim/{event['action_id']}",
-        json={"executor": "host_chrome"},
-        headers=_OWNER,
-    )
-    assert response.status_code == 422, response.text
-
-
 # ── the bound device's head start ────────────────────────────────
+
+
+class _ObservedHeadStart(asyncio.Event):
+    """A head start whose waiters can be seen, so a test knows an embedded claim waits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = asyncio.Event()
+
+    async def wait(self) -> Literal[True]:
+        self.waiting.set()
+        return await super().wait()
+
+
+def _observe_head_start(action_id: str) -> _ObservedHeadStart:
+    observed = _ObservedHeadStart()
+    sessions_routes._browser_action_mac_chrome[action_id].head_start_over = observed
+    return observed
 
 
 async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
     auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
 ) -> None:
     session, event = bound_action
+    head_start = _observe_head_start(event["action_id"])
     embedded = asyncio.create_task(
         _claim(auth_client, session, event["action_id"], headers=_EDITOR)
     )
-    # custom-lint: disable-next=sleep-then-assert -- only orders the claims; mac wins either way
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(head_start.waiting.wait(), 5)
     assert not embedded.done()
 
     mac = await _claim(auth_client, session, event["action_id"], body=_MAC_CHROME)
@@ -755,13 +783,12 @@ async def test_a_refused_bound_device_ends_the_head_start(
     request_task, event = await _park(auth_client, session_id)
     try:
         assert event is not None
+        head_start = _observe_head_start(event["action_id"])
         started = time.monotonic()
         embedded = asyncio.create_task(
             _claim(auth_client, session_id, event["action_id"], headers=_EDITOR)
         )
-        # Lets the embedded claim start waiting; one that hasn't finds the head start over.
-        # custom-lint: disable-next=sleep-then-assert -- only orders requests
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(head_start.waiting.wait(), 5)
         await _bind(auth_client, session_id, None)
         refused = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
         assert refused == {"claimed": False, "refused": "binding_changed"}

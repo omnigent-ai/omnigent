@@ -283,6 +283,25 @@ def test_fork_drops_the_run_interruption_label(
     assert RUN_INTERRUPTED_AT_LABEL_KEY not in fork.labels
 
 
+def test_fork_drops_the_chrome_browser_desktop_binding(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork is a new session; its owner binds it to a desktop separately."""
+    from omnigent.chrome_browser_desktop_binding import (
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+        new_desktop_binding,
+    )
+
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        source.id, {CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: new_desktop_binding("device-1")}
+    )
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY not in fork.labels
+
+
 def test_fork_drops_the_automation_run_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

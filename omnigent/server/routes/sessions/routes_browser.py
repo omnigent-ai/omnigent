@@ -167,6 +167,9 @@ def register_browser_routes(
         """
         user_id = _get_user_id(request, auth_provider)
         stamped = body.get("mac_chrome_eligible") is True and _mac_chrome_on(request)
+        # The rows authorization reads (the session and any parents a sub-agent's access
+        # walks), shared with the runner's ownership check so neither reads them twice.
+        ancestry: dict[str, Conversation | None] | None = {} if stamped else None
         access = await _require_access_and_level(
             user_id,
             session_id,
@@ -174,6 +177,7 @@ def register_browser_routes(
             permission_store,
             conversation_store,
             label_keys=_MAC_CHROME_SESSION_LABEL_KEYS if stamped else None,
+            ancestry=ancestry,
         )
         action = body.get("action")
         args = body.get("args")
@@ -204,7 +208,7 @@ def register_browser_routes(
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
-                conversation_cache={conversation.id: conversation},
+                conversation_cache={**(ancestry or {}), conversation.id: conversation},
             )
             if mac_chrome and conversation is not None:
                 binding = conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)

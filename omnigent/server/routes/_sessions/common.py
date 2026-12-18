@@ -520,12 +520,9 @@ _BROWSER_ACTION_CLAIM_GRACE_S = 2.0
 _BROWSER_ACTION_AWAIT_S = 30.0
 
 
-# How long an embedded claim on a bound, eligible action waits for the bound device's
-# ``mac_chrome`` claim before competing for it. That claim leaves the desktop as the
-# event arrives and costs one round trip plus an owner check and two store reads: a
-# few hundred ms on a remote link. 750 ms covers that with margin and leaves embedded
-# claims over a second of the 2 s claim grace above. A declining or refused bound
-# device ends it at once, so only a silent one costs the whole wait.
+# An embedded claim on a bound, eligible action briefly waits for the bound device's
+# ``mac_chrome`` claim, a round trip on a remote link; well under the claim grace above.
+# That device's decline or refusal ends the wait early.
 _BROWSER_ACTION_MAC_CHROME_HEAD_START_S = 0.75
 
 

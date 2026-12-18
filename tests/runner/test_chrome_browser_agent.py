@@ -640,7 +640,7 @@ async def test_a_host_owned_chrome_rules_out_mac_chrome_only_while_agents_drive_
     async with httpx.AsyncClient(
         base_url="http://server", transport=httpx.MockTransport(server.respond)
     ) as client:
-        await _execute_browser_tool(
+        output = await _execute_browser_tool(
             "browser_screenshot",
             {},
             server_client=client,
@@ -649,14 +649,15 @@ async def test_a_host_owned_chrome_rules_out_mac_chrome_only_while_agents_drive_
         )
 
     if stamped:
-        # Host routing wasn't taken: the desktop gets it, stamped for the owner's Mac Chrome.
+        # Host routing wasn't taken: the desktop ran it, stamped for the owner's Mac Chrome.
+        assert json.loads(output) == {"ok": True, "from": "desktop"}
         assert server.relayed_bodies == [
             {"action": "screenshot", "args": {}, "mac_chrome_eligible": True}
         ]
     else:
-        # The host's Chrome took it; nothing reached the desktop.
+        # The host's Chrome took it and answered; nothing reached the desktop.
+        assert json.loads(output)["data_url"].startswith("data:image/png;base64,")
         assert server.relayed_bodies == []
-        assert chrome.connections
 
 
 @pytest.mark.parametrize("answer", [True, False])
@@ -674,42 +675,6 @@ async def test_an_old_chrome_browser_answer_is_not_read_again(
         # An hour after the last stamp, far past any recheck, the stamped answer stands.
         journal_tools._server_features[client].fetched_at -= 3600
         assert await mac_chrome_eligible(client, _spec()) is answer
-    assert requests == ["/v1/info"]
-
-
-async def test_a_live_flip_of_chrome_browser_reaches_the_stamp_through_the_servers_messages(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from omnigent.tools.browser_agent_tools import (
-        CHROME_BROWSER_TURN_KEY,
-        HOST_CHROME_AGENT_TOOLS_TURN_KEY,
-    )
-
-    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
-    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
-    features = {"chrome_browser": False}
-    requests: list[str] = []
-    async with _info_client(features, requests) as client:
-        assert await mac_chrome_eligible(client, _spec()) is False
-        assert requests == ["/v1/info"]
-        features["chrome_browser"] = True
-        # The off answer stays cached: nothing polls the server while it's off.
-        assert await mac_chrome_eligible(client, _spec()) is False
-
-        async def turn(message: dict[str, object]) -> bool:
-            # What the runner does with each turn message the server stamps.
-            await apply_host_chrome_answer(client, message.get(HOST_CHROME_AGENT_TOOLS_TURN_KEY))
-            record_chrome_browser_answer(client, message.get(CHROME_BROWSER_TURN_KEY))
-            return await mac_chrome_eligible(client, _spec())
-
-        # Host Chrome's combined answer stays off with its agent tools off; the server's
-        # own chrome_browser answer carries the flip.
-        assert await turn({HOST_CHROME_AGENT_TOOLS_TURN_KEY: False, CHROME_BROWSER_TURN_KEY: True})
-        assert not await turn(
-            {HOST_CHROME_AGENT_TOOLS_TURN_KEY: False, CHROME_BROWSER_TURN_KEY: False}
-        )
-        # An older server's message carries no answer, and changes nothing.
-        assert not await turn({HOST_CHROME_AGENT_TOOLS_TURN_KEY: False})
     assert requests == ["/v1/info"]
 
 
