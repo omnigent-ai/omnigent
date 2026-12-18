@@ -14,6 +14,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -471,14 +472,21 @@ def _local_branch_exists(repo_root: str, branch_name: str) -> bool:
     )
 
 
-def _create_branch(repo_path: str, branch_name: str, base_branch: str | None) -> str:
-    """Create ``branch_name`` as ``git worktree add -b`` would.
+def _create_marker_key(branch_name: str) -> str:
+    """The config key that marks a branch as made by a create still in progress."""
+    return f"branch.{branch_name}.omnigent-create"
+
+
+def _create_branch(repo_path: str, branch_name: str, base_branch: str | None) -> tuple[str, str]:
+    """Create ``branch_name`` as ``git worktree add -b`` would, marked as this create's.
 
     :param repo_path: Selected checkout whose ``HEAD`` is the default start point.
     :param branch_name: Branch to create, e.g. ``"worktree-1a2b3c4d"``.
     :param base_branch: Start point, e.g. ``"origin/main"``; ``None`` uses ``HEAD``.
     :returns: The commit the start point resolved to before the branch existed, so
-        another command moving the new branch cannot change it.
+        another command moving the new branch cannot change it, and the marker left
+        in the branch's config. ``git branch -d`` removes that config, so a branch
+        deleted and made again no longer carries the marker.
     :raises WorktreeError: If git cannot resolve the start point or create the branch.
     """
     start = base_branch or "HEAD"
@@ -487,30 +495,54 @@ def _create_branch(repo_path: str, branch_name: str, base_branch: str | None) ->
     )
     if resolved.returncode != 0:
         raise _git_error("could not resolve the branch start point", resolved)
+    marker = uuid.uuid4().hex
+    # Marked first: marking afterwards could mark a branch that had just replaced this one.
+    marked = _run_git(["config", _create_marker_key(branch_name), marker], cwd=repo_path)
+    if marked.returncode != 0:
+        raise _git_error("could not mark the new branch", marked)
     created = _run_git(["branch", "--end-of-options", branch_name, start], cwd=repo_path)
     if created.returncode != 0:
+        _clear_create_marker(repo_path, branch_name, marker)
         raise _git_error("could not create branch", created)
-    return resolved.stdout.strip()
+    return resolved.stdout.strip(), marker
+
+
+def _clear_create_marker(repo_path: str, branch_name: str, marker: str) -> None:
+    """Remove this create's marker from a branch's config, if it is still there.
+
+    :param repo_path: Any checkout of the repository.
+    :param branch_name: The branch :func:`_create_branch` marked.
+    :param marker: The marker :func:`_create_branch` returned; another create's is left alone.
+    """
+    try:
+        _run_git(
+            ["config", "--unset", _create_marker_key(branch_name), f"^{marker}$"], cwd=repo_path
+        )
+    except WorktreeError:
+        _logger.warning("Could not clear the create marker of %s", branch_name, exc_info=True)
 
 
 def _delete_unused_branch(
-    repo_root: str, branch_name: str, created_commit: str, *, deadline: float
+    repo_root: str, branch_name: str, created_commit: str, marker: str, *, deadline: float
 ) -> None:
     """Delete a branch this create made after its ``git worktree add`` failed.
 
     Git keeps the branch when populating the worktree fails, so a retry with the
     same name would be refused. A ref transaction locks the branch while it is
-    checked and its tracking config removed, so other git commands cannot move,
-    replace or recreate it meanwhile, and a ``git worktree add`` checking it out
-    fails. The branch is kept if it no longer points at ``created_commit``, is now
-    a symbolic ref, or a worktree has it checked out. Failures are logged; the add
-    error is what the caller reports.
+    checked and its config removed, so other git commands cannot move, replace or
+    recreate it meanwhile, and a ``git worktree add`` checking it out fails. The
+    branch is kept if it no longer points at ``created_commit``, no longer carries
+    ``marker``, is now a symbolic ref, or a worktree has it checked out. A worktree
+    that took the branch without checking it out gets it back. Failures are logged;
+    the add error is what the caller reports.
 
     :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
     :param branch_name: The branch :func:`_create_branch` made, e.g. ``"worktree-1a2b3c4d"``.
     :param created_commit: The commit :func:`_create_branch` returned.
+    :param marker: The marker :func:`_create_branch` returned.
     :param deadline: :func:`time.monotonic` value by which the create must reply.
     """
+    removed_config: list[tuple[str, str]] = []
     try:
         timeout = _rollback_timeout(deadline, _GIT_TIMEOUT_S)
         with subprocess.Popen(
@@ -527,10 +559,18 @@ def _delete_unused_branch(
             watchdog.start()
             try:
                 outcome, reason = _delete_branch_if_unused(
-                    transaction, repo_root, branch_name, created_commit
+                    transaction,
+                    repo_root,
+                    branch_name,
+                    created_commit,
+                    marker,
+                    removed_config,
+                    ends_at=time.monotonic() + timeout,
                 )
             finally:
                 watchdog.cancel()
+        if outcome == "commit: ok\n":
+            _restore_branch_if_taken(repo_root, branch_name, created_commit, removed_config)
     except (OSError, WorktreeError):
         _logger.warning(
             "Could not delete branch %s after a failed add", branch_name, exc_info=True
@@ -540,8 +580,43 @@ def _delete_unused_branch(
         _logger.warning("Kept branch %s after a failed add: %s", branch_name, reason)
 
 
+def _restore_branch_if_taken(
+    repo_root: str, branch_name: str, created_commit: str, removed_config: list[tuple[str, str]]
+) -> None:
+    """Give a just-deleted branch back to a worktree that took it during the cleanup.
+
+    ``git worktree add --no-checkout`` doesn't take the branch's lock, so it can
+    register the branch after the cleanup's check and before the deletion.
+
+    :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
+    :param branch_name: The branch the cleanup deleted.
+    :param created_commit: The commit it pointed at.
+    :param removed_config: The ``(key, value)`` config entries the cleanup removed.
+    :raises WorktreeError: If git cannot list the worktrees.
+    """
+    if all(worktree.branch != branch_name for worktree in list_worktrees(repo_path=repo_root)):
+        return
+    # The all-zero old value creates the branch only if nothing has made it again since.
+    restored = _run_git(
+        ["update-ref", f"refs/heads/{branch_name}", created_commit, "0" * len(created_commit)],
+        cwd=repo_root,
+    )
+    if restored.returncode != 0:
+        return
+    for key, value in removed_config:
+        _run_git(["config", key, value], cwd=repo_root)
+    _logger.warning("Restored branch %s: a worktree took it during the cleanup", branch_name)
+
+
 def _delete_branch_if_unused(
-    transaction: subprocess.Popen[str], repo_root: str, branch_name: str, created_commit: str
+    transaction: subprocess.Popen[str],
+    repo_root: str,
+    branch_name: str,
+    created_commit: str,
+    marker: str,
+    removed_config: list[tuple[str, str]],
+    *,
+    ends_at: float,
 ) -> tuple[str, str]:
     """Run a ``git update-ref --stdin`` session that deletes an unused branch.
 
@@ -549,6 +624,10 @@ def _delete_branch_if_unused(
     :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
     :param branch_name: Branch to delete, e.g. ``"worktree-1a2b3c4d"``.
     :param created_commit: The commit the branch must still point at.
+    :param marker: The create's marker the branch's config must still carry.
+    :param removed_config: Receives the ``(key, value)`` config entries removed with the branch,
+        other than the marker.
+    :param ends_at: :func:`time.monotonic` value by which the session must end.
     :returns: git's remaining stdout (``"commit: ok\n"`` once deleted) and why the branch
         was kept otherwise.
     :raises WorktreeError: If checking the branch fails.
@@ -565,15 +644,35 @@ def _delete_branch_if_unused(
         "prepare: ok\n",
     ]:
         symbolic = _run_git(["symbolic-ref", "--quiet", ref], cwd=repo_root).returncode == 0
-        if not symbolic and all(
+        section = f"branch.{branch_name}"
+        marker_key = _create_marker_key(branch_name)
+        config = _run_git(["config", "--null", "--get-regexp", r"^branch\."], cwd=repo_root)
+        entries = [
+            (key, value)
+            for key, _, value in (entry.partition("\n") for entry in config.stdout.split("\0"))
+            # git lowercases a key's first and last parts, never the branch name between them.
+            if key.startswith(f"{section}.") and "." not in key[len(section) + 1 :]
+        ]
+        if (marker_key, marker) not in entries:
+            kept = "another command has made it again"
+        elif not symbolic and all(
             worktree.branch != branch_name for worktree in list_worktrees(repo_path=repo_root)
         ):
-            _run_git(["config", "--remove-section", f"branch.{branch_name}"], cwd=repo_root)
+            removed_config.extend(entry for entry in entries if entry[0] != marker_key)
+            _run_git(["config", "--remove-section", section], cwd=repo_root)
             ending = "commit\n"
         else:
             kept = "it is checked out or no longer a plain branch"
     # A session that ends without "commit" aborts and releases the lock.
-    outcome, error = transaction.communicate(ending)
+    try:
+        # A hook's leftover process can hold git's stderr open after git exits.
+        outcome, error = transaction.communicate(
+            ending, timeout=max(0.0, ends_at - time.monotonic())
+        )
+    except subprocess.TimeoutExpired as exc:
+        transaction.kill()
+        partial = exc.stdout.decode() if isinstance(exc.stdout, bytes) else exc.stdout or ""
+        return partial, kept
     return outcome, error.strip() or kept
 
 
@@ -815,10 +914,10 @@ def _create_worktree(
 
     # --end-of-options: treat the branch as a rev, never a git flag (argv-only, no shell).
     add_args = ["worktree", "add", str(worktree_path), "--end-of-options", branch_name]
-    created_commit: str | None = None
+    created: tuple[str, str] | None = None
     if not existing_branch:
         # Creating the branch first shows it is this request's to delete if the add fails.
-        created_commit = _create_branch(repo_path, branch_name, base_branch)
+        created = _create_branch(repo_path, branch_name, base_branch)
         if validated_commit is not None:
             # The branch already tracks the requested ref; the pinned commit is checked out below.
             add_args.insert(2, "--no-checkout")
@@ -829,11 +928,15 @@ def _create_worktree(
         if result.returncode != 0:
             raise _git_error("git worktree add failed", result)
     except WorktreeError:
-        if created_commit is not None:
+        if created is not None:
             # The cleanup may use the reserve kept back for it.
             _CREATE_DEADLINE.set((deadline, budget_s))
-            _delete_unused_branch(repo_root, branch_name, created_commit, deadline=deadline)
+            _delete_unused_branch(repo_root, branch_name, *created, deadline=deadline)
         raise
+    finally:
+        if created is not None:
+            # The add has settled, so the branch is no longer this create's to delete.
+            _clear_create_marker(repo_root, branch_name, created[1])
     if validated_commit is not None:
         try:
             if existing_branch:

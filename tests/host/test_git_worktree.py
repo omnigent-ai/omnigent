@@ -554,6 +554,14 @@ def test_create_worktree_failed_branch_creation_keeps_branch_created_afterwards(
             False,
             id="recreated-during-cleanup",
         ),
+        pytest.param(
+            # Without a checkout, git doesn't take the branch's lock, so this one succeeds
+            # after the cleanup has looked for worktrees on the branch.
+            ("before", "config --remove-section"),
+            ("worktree", "add", "--no-checkout", "../competitor", "contested"),
+            True,
+            id="taken-without-checkout-during-cleanup",
+        ),
     ],
 )
 def test_create_worktree_failed_checkout_deletes_branch_only_while_unused(
@@ -609,6 +617,50 @@ def test_create_worktree_failed_checkout_deletes_branch_only_while_unused(
         _git(Path(worktree.path), "rev-parse", "--verify", "HEAD")
 
 
+def test_create_worktree_failed_checkout_keeps_branch_made_again_at_the_same_commit(
+    git_repo: Path, unwritable_checkout: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A branch another command deleted and made again is not this create's, same commit or not."""
+    real_exec = git_worktree_module._exec_git
+
+    def replace_after_failed_add(
+        args: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        result = real_exec(args, **kwargs)
+        if args[:2] == ["worktree", "add"]:
+            unwritable_checkout.unlink(missing_ok=True)
+            _git(git_repo, "branch", "-D", "contested")
+            _git(git_repo, "branch", "contested", "main")
+            _git(git_repo, "config", "branch.contested.description", "someone else's")
+        return result
+
+    monkeypatch.setattr(git_worktree_module, "_exec_git", replace_after_failed_add)
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(repo_path=str(git_repo), branch_name="contested")
+
+    assert _branch_exists(git_repo, "contested")
+    config = subprocess.run(
+        ["git", "config", "--get-regexp", r"^branch\.contested\."],
+        cwd=git_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert config.stdout == "branch.contested.description someone else's\n"
+
+
+def test_create_worktree_leaves_no_marker_on_the_branch_it_made(git_repo: Path) -> None:
+    """The marker a create keeps on its new branch is gone once the worktree exists."""
+    create_worktree(repo_path=str(git_repo), branch_name="made")
+
+    config = subprocess.run(
+        ["git", "config", "--get-regexp", r"^branch\.made\."],
+        cwd=git_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert config.stdout == ""
+
+
 def test_create_worktree_stalled_branch_cleanup_ends_within_budget(
     git_repo: Path,
     unwritable_checkout: Path,
@@ -634,6 +686,27 @@ def test_create_worktree_stalled_branch_cleanup_ends_within_budget(
     assert time.monotonic() - started < 4.5
     assert "Kept branch stalled after a failed add: git update-ref ended" in caplog.text
     assert _branch_exists(git_repo, "stalled")
+
+
+def test_create_worktree_branch_cleanup_ends_when_a_hook_holds_git_output(
+    git_repo: Path, unwritable_checkout: Path, tmp_path: Path
+) -> None:
+    """A hook process holding git's output cannot delay the failure reply past ``timeout_s``."""
+    # The repo's own hooks directory, whatever the machine's git config points hooks at.
+    hook = tmp_path / "hooks" / "reference-transaction"
+    hook.parent.mkdir()
+    _git(git_repo, "config", "core.hooksPath", str(hook.parent))
+    hook.write_text(
+        '#!/bin/sh\nif [ "$1" = prepared ] && grep -Eq " 0{40} refs/heads/held$"; then\n'
+        "  sleep 60 &\nfi\nexit 0\n"
+    )
+    hook.chmod(0o755)
+    started = time.monotonic()
+
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(repo_path=str(git_repo), branch_name="held", timeout_s=3.0)
+
+    assert time.monotonic() - started < 4.5
 
 
 def _run_competitor(repo: Path, args: tuple[str, ...]) -> None:
