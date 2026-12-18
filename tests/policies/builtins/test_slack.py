@@ -508,6 +508,21 @@ def test_only_a_lookup_result_teaches_a_group_direct_message() -> None:
     assert learned(_READ, "conversations.list", fits) == [_GROUP_DIRECT_MESSAGE]
     too_long = json.dumps({"pad": "x" * (padding + 1), "result": json.loads(group)})
     assert learned(_READ, "conversations.list", too_long) is None
+    # The limit holds when a channel listed by name has the same result decoded anyway.
+    both = slack_policy(read_channels=["eng-support"], allow_direct_messages=True)
+    listing = [
+        {"id": _WATCHED, "name": "eng-support", "is_private": False},
+        {"id": _GROUP_DIRECT_MESSAGE, "is_mpim": True},
+    ]
+    long_listing = json.dumps({"pad": "x" * MAX_DIRECT_MESSAGE_LOOKUP_CHARS, "channels": listing})
+    event = tool_result_event(_READ, long_listing, None, {"endpoint": "users.conversations"})
+    assert (both(event) or {}).get("state_updates") == [
+        {
+            "key": CHANNEL_NAME_IDS_STATE_KEY,
+            "action": "set",
+            "value": [f"eng-support={_WATCHED}=public"],
+        }
+    ]
 
 
 async def test_a_group_direct_message_stays_readable_until_a_lookup_says_otherwise(
@@ -565,11 +580,11 @@ def test_the_registry_offers_the_policy() -> None:
     entry = get_entry(_HANDLER)
 
     assert entry is not None and entry.kind == "factory"
-    assert (
-        validate_factory_params(
-            _HANDLER, {"read_channels": ["eng"], "allow_post": False, "allow_private": True}
-        )
-        is None
-    )
-    assert validate_factory_params(_HANDLER, {"allow_direct_messages": True}) is None
+    accepted = {
+        "read_channels": ["eng"],
+        "allow_post": False,
+        "allow_private": True,
+        "allow_direct_messages": True,
+    }
+    assert validate_factory_params(_HANDLER, accepted) is None
     assert validate_factory_params(_HANDLER, {"read_channels": "eng"}) is not None

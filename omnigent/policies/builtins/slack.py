@@ -405,18 +405,17 @@ class _LookupResult:
 
     def channels_if_small(self) -> list[dict[str, Any]] | None:  # type: ignore[explicit-any]
         """
-        The same objects, unless that would mean decoding a large result just for this.
+        The same objects, unless the result is too long to teach direct messages.
 
-        :returns: The conversation objects, or ``None`` for a result that is not decoded
-            yet and is longer than :data:`MAX_DIRECT_MESSAGE_LOOKUP_CHARS`.
+        :returns: The conversation objects, or ``None`` for a text result longer than
+            :data:`MAX_DIRECT_MESSAGE_LOOKUP_CHARS`, whether or not it is decoded already.
         """
-        if self._channels is None:
-            inner = self._data
-            if isinstance(inner, dict) and "result" in inner:
-                inner = inner["result"]
-            # Only text needs decoding; a structured result is read as it is.
-            if isinstance(inner, str) and len(inner) > MAX_DIRECT_MESSAGE_LOOKUP_CHARS:
-                return None
+        inner = self._data
+        if isinstance(inner, dict) and "result" in inner:
+            inner = inner["result"]
+        # Only text needs decoding; a structured result is read as it is.
+        if isinstance(inner, str) and len(inner) > MAX_DIRECT_MESSAGE_LOOKUP_CHARS:
+            return None
         return self.channels()
 
 
