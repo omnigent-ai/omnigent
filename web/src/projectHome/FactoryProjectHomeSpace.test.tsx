@@ -298,6 +298,33 @@ describe("Factory Home Space", () => {
     expect(view).toHaveAttribute("data-tickets-viewer", JSON.stringify("owner@example.com"));
   });
 
+  it("shows the Home tab on an open page once the Lead links a space, with no reload", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const server = stubServer({ homeSpaceId: null });
+      renderWithProviders(
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+      );
+      const nav = await screen.findByRole("navigation", { name: "Project views" });
+      expect(within(nav).queryByRole("link", { name: "Home" })).toBeNull();
+
+      // The Lead links the space from its own session; the page gets no event for it.
+      server.homeSpaceId = "overview_1";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(16_000);
+      });
+      await waitFor(() =>
+        expect(
+          within(screen.getByRole("navigation", { name: "Project views" })).getByRole("link", {
+            name: "Home",
+          }),
+        ).toBeInTheDocument(),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("hides the Home tab when spaces is disabled or the viewer is not the owner", async () => {
     stubServer({ homeSpaceId: "overview_1" });
     const { unmount } = renderWithProviders(

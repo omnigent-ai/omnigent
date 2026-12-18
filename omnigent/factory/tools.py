@@ -40,6 +40,7 @@ from omnigent.factory.access import FactoryCaller, agent_caller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
+from omnigent.factory.home_space import link_home_space
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import replace_identity_session, start_identity_session
 from omnigent.factory.identity_store import (
@@ -184,6 +185,10 @@ class _SessionInterrupt(_Arguments):
 
 class _ReviewerSet(_Arguments):
     identity_ids: list[Annotated[str, Id]] = Field(min_length=1, max_length=REVIEWER_IDENTITY_MAX)
+
+
+class _HomeSpaceSet(_Arguments):
+    space_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$", max_length=_ID_MAX_CHARS)
 
 
 class _IdentityPage(_Arguments):
@@ -495,6 +500,61 @@ async def _set_reviewers(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         )
 
     return await to_thread_joined(choose)
+
+
+async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    """Link a Space to the project's Home tab from the Lead's own session, for the owner."""
+    assert isinstance(arguments, _HomeSpaceSet)
+    refusal = OmnigentError(
+        "Only the project's Lead, in its own session, can link its Home space",
+        code=ErrorCode.FORBIDDEN,
+    )
+    request = call.request
+    if request is None:
+        raise refusal
+
+    def link() -> dict[str, Any]:
+        source, project = require_router_source(
+            request,
+            call.factory,
+            call.caller,
+            action="Linking the project's Home space",
+            refusal=refusal,
+        )
+        if identities.router_identity(call.factory, project) != LEAD_IDENTITY_UUID:
+            raise refusal
+        state = request.app.state
+        spaces_on = bool(getattr(state, "spaces_available", lambda: False)())
+        space_store = getattr(state, "space_store", None)
+        registration = None
+        if spaces_on and space_store is not None and project.user_id is not None:
+            from omnigent.spaces.access import workspace_registration
+
+            permission_store = getattr(state, "permission_store", None)
+            raw = (
+                permission_store.account_registrations([project.user_id]).get(project.user_id)
+                if permission_store is not None
+                else None
+            )
+            registration = workspace_registration(raw)
+        result = link_home_space(
+            call.factory,
+            call.caller,
+            project,
+            space_id=arguments.space_id,
+            space_store=space_store,
+            spaces_on=spaces_on,
+            registration=registration,
+        )
+        add_audit_attrs(
+            factory_tool="home_space_set",
+            source_session_id=source.id,
+            space_id=arguments.space_id,
+            previous_space_id=result["previous_home_space_id"] or "",
+        )
+        return result
+
+    return await to_thread_joined(link)
 
 
 async def _interrupt(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -854,6 +914,15 @@ TOOLS: tuple[_Tool, ...] = (
         "Team panel." + _SCOPE,
         _ReviewerSet,
         _set_reviewers,
+    ),
+    _Tool(
+        "home_space_set",
+        "Link a Space to the project's Home tab, or replace the one linked with another. "
+        "Only the Lead's own session may call, for a project its owner works in alone, and "
+        "the Space must be one of the owner's, published and not a template. It can't "
+        "unlink one." + _SCOPE,
+        _HomeSpaceSet,
+        _set_home_space,
     ),
     _Tool(
         "session_interrupt",

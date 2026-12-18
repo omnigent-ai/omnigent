@@ -587,6 +587,14 @@ def space_share_mode(store: SpaceStore, space: Space) -> str:
     return mode if mode in SHARE_MODES else "space"
 
 
+def space_is_published(store: SpaceStore, space: Space) -> bool:
+    """Whether *space* has a published revision."""
+    current = ImmutableDocumentStore(
+        store.space_files(space.id), "code/state", limits=_STATE_STORE_LIMITS
+    ).get("publication", "current")
+    return current is not None
+
+
 def _scope_digest(schema: Any, scope: str) -> str:
     """A collection's identity: its schema, and its scope when that isn't ``shared``, so
     publishing a change of either is refused. Shared collections keep their old digest."""
