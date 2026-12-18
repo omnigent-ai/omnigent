@@ -419,12 +419,12 @@ CMD ["sleep", "infinity"]
 FROM host-base AS host
 # Re-install without -e: the editable .pth files point into /build, which the
 # k8s Landlock policy denies. OpenShell's sandbox user installs wheels into this
-# venv; chowning at COPY avoids a second venv layer.
+# venv; chowning at COPY avoids a second venv layer, and the precompile step
+# below re-owns what pip and compileall add as root.
 COPY --from=builder --chown=sandbox:sandbox /opt/venv /opt/venv
 COPY --from=builder /build /build
 RUN pip install --no-cache-dir /build /build/sdks/python-client /build/sdks/ui \
- && ! grep -R --include='*.pth' --include='*.egg-link' -nE '/build(/|$)' /opt/venv/lib/python*/site-packages \
- && chown -R --from=root:root sandbox:sandbox /opt/venv
+ && ! grep -R --include='*.pth' --include='*.egg-link' -nE '/build(/|$)' /opt/venv/lib/python*/site-packages
 
 # Sandbox launchers run `bash -lc`, whose /etc/profile resets PATH to the system
 # Python; profile.d snippets are sourced after that, so this restores the venv.
@@ -434,7 +434,8 @@ RUN echo 'export PATH="/opt/venv/bin:${PATH}"' > /etc/profile.d/omnigent-venv.sh
 # nor the uv-built venv ships bytecode and PYTHONDONTWRITEBYTECODE stops caching,
 # so every Python start (host, runner, git helper) would recompile its imports.
 RUN python -c "import compileall, os, sys; [compileall.compile_dir(path, quiet=2, workers=0) for path in sys.path if os.path.isdir(path)]" \
- && python -c "import importlib.util as u, os, sys; missing = [name for name in ('asyncio', 'httpx', 'omnigent.host.connect') if not os.path.exists(u.cache_from_source(u.find_spec(name).origin))]; sys.exit(f'no bytecode for {missing}' if missing else 0)"
+ && python -c "import importlib.util as u, os, sys; missing = [name for name in ('asyncio', 'httpx', 'omnigent.host.connect') if not os.path.exists(u.cache_from_source(u.find_spec(name).origin))]; sys.exit(f'no bytecode for {missing}' if missing else 0)" \
+ && chown -R --from=root:root sandbox:sandbox /opt/venv
 
 # ── OpenShell host venv builder ─────────────────────────
 # The host venv, built in place under /sandbox: console-script shebangs embed
@@ -460,7 +461,8 @@ ENV VIRTUAL_ENV=/sandbox/.venv \
 RUN echo 'export PATH="/sandbox/.venv/bin:${PATH}"' > /etc/profile.d/omnigent-venv.sh
 # Precompile, as in the host target: it needs the venv, so it cannot sit in host-base.
 RUN python -c "import compileall, os, sys; [compileall.compile_dir(path, quiet=2, workers=0) for path in sys.path if os.path.isdir(path)]" \
- && python -c "import importlib.util as u, os, sys; missing = [name for name in ('asyncio', 'httpx', 'omnigent.host.connect') if not os.path.exists(u.cache_from_source(u.find_spec(name).origin))]; sys.exit(f'no bytecode for {missing}' if missing else 0)"
+ && python -c "import importlib.util as u, os, sys; missing = [name for name in ('asyncio', 'httpx', 'omnigent.host.connect') if not os.path.exists(u.cache_from_source(u.find_spec(name).origin))]; sys.exit(f'no bytecode for {missing}' if missing else 0)" \
+ && chown -R --from=root:root sandbox:sandbox /sandbox/.venv
 WORKDIR /sandbox
 
 # ── Server runtime (default target) ─────────────────────
