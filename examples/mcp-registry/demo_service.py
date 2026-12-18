@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Context
 
@@ -63,8 +63,6 @@ async def authenticate_mcp(request: Request, call_next):
         token = request.headers.get("authorization", "").removeprefix("Bearer ")
         account = access_tokens.get(token)
         if account is None or account["expires_at"] <= time.time():
-            from fastapi.responses import JSONResponse
-
             return JSONResponse({"error": "unauthorized"}, status_code=401)
     return await call_next(request)
 
@@ -128,7 +126,7 @@ async def token(request: Request):
     elif fields.get("grant_type") == "refresh_token":
         previous = refresh_tokens.pop(str(fields.get("refresh_token")), None)
         if previous is None:
-            raise HTTPException(400, "Invalid refresh token")
+            return JSONResponse({"error": "invalid_grant"}, status_code=400)
         account = {**previous, "refresh_count": previous["refresh_count"] + 1}
     else:
         raise HTTPException(400, "Unsupported grant")

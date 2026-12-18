@@ -14,10 +14,9 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Collection
 from typing import Any, cast
 
-from sqlalchemy import and_, delete, select, tuple_, update
+from sqlalchemy import Row, and_, delete, select, tuple_, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -34,6 +33,15 @@ from omnigent.entities import ProviderConnection
 from omnigent.stores.credential_store.secret_cipher import SecretCipher, SecretTooLargeError
 
 _logger = logging.getLogger(__name__)
+
+_SELECT_CONNECTION_METADATA = select(
+    SqlConnection.user_id,
+    SqlConnection.provider,
+    SqlConnection.account_id,
+    SqlConnection.metadata_json,
+    SqlConnection.created_at,
+    SqlConnection.updated_at,
+)
 
 
 def _check_encrypted_size(secret_enc: str, dialect_name: str) -> None:
@@ -99,7 +107,7 @@ class CredentialStore:
         self._cipher = secret_cipher
 
     def _build_entity(
-        self, row: SqlConnection, secret: dict[str, Any] | None
+        self, row: SqlConnection | Row[Any], secret: dict[str, Any] | None
     ) -> ProviderConnection:
         """Build an entity from a row and an already-resolved *secret*.
 
@@ -116,8 +124,10 @@ class CredentialStore:
             updated_at=row.updated_at,
         )
 
-    def _to_entity(self, row: SqlConnection, *, with_secret: bool) -> ProviderConnection:
-        """Convert an ORM row to an entity, optionally decrypting the secret."""
+    def _to_entity(
+        self, row: SqlConnection | Row[Any], *, with_secret: bool
+    ) -> ProviderConnection:
+        """Convert a stored row to an entity, optionally decrypting the secret."""
         secret: dict[str, Any] | None = None
         if with_secret:
             context = _enc_context(row.workspace_id, row.user_id, row.provider, row.account_id)
@@ -255,9 +265,20 @@ class CredentialStore:
             key/context or corrupt) — treat that as "reconnect", not "no row".
         """
         with self._session("get") as session:
-            row = session.get(
-                SqlConnection, (current_workspace_id(), user_id, provider, account_id)
-            )
+            row: SqlConnection | Row[Any] | None
+            if with_secret:
+                row = session.get(
+                    SqlConnection, (current_workspace_id(), user_id, provider, account_id)
+                )
+            else:
+                row = session.execute(
+                    _SELECT_CONNECTION_METADATA.where(
+                        SqlConnection.workspace_id == current_workspace_id(),
+                        SqlConnection.user_id == user_id,
+                        SqlConnection.provider == provider,
+                        SqlConnection.account_id == account_id,
+                    )
+                ).one_or_none()
             return self._to_entity(row, with_secret=with_secret) if row is not None else None
 
     def replace_if_metadata(
@@ -393,32 +414,28 @@ class CredentialStore:
     def list_for_user(self, user_id: str) -> list[ProviderConnection]:
         """All of a user's connections (metadata only), across providers."""
         with self._session("list_for_user") as session:
-            rows = (
-                session.execute(
-                    select(SqlConnection).where(
-                        SqlConnection.workspace_id == current_workspace_id(),
-                        SqlConnection.user_id == user_id,
-                    )
+            rows = session.execute(
+                _SELECT_CONNECTION_METADATA.where(
+                    SqlConnection.workspace_id == current_workspace_id(),
+                    SqlConnection.user_id == user_id,
                 )
-                .scalars()
-                .all()
-            )
+            ).all()
             return [self._to_entity(r, with_secret=False) for r in rows]
 
     def list_keys_page(
         self,
-        providers: Collection[str],
         *,
         after: tuple[int, str, str, str] | None = None,
         limit: int = 100,
     ) -> list[tuple[int, str, str, str]]:
-        """One page of ``(workspace_id, user_id, provider, account_id)`` across workspaces.
+        """One bounded page of connection keys across workspaces, in primary-key order.
 
-        Keys only, in primary-key order, for *providers*; pass a page's last key as
-        *after* for the next. For background sweeps that act on each connection.
+        Keys only — ``(workspace_id, user_id, provider, account_id)`` — with no
+        provider filter: provider is the third primary-key column, so filtering
+        on it in SQL could scan the whole table for one page. Callers filter
+        providers themselves and pass a page's last key as *after* for the next,
+        advancing past keys they examined even when none matched.
         """
-        if not providers:
-            return []
         key = (
             SqlConnection.workspace_id,
             SqlConnection.user_id,
@@ -426,7 +443,7 @@ class CredentialStore:
             SqlConnection.account_id,
         )
         with self._session("list_connection_keys_for_sweep") as session:
-            stmt = select(*key).where(SqlConnection.provider.in_(sorted(providers)))
+            stmt = select(*key)
             if after is not None:
                 stmt = stmt.where(tuple_(*key) > after)
             rows = session.execute(stmt.order_by(*key).limit(limit)).all()
@@ -435,10 +452,10 @@ class CredentialStore:
     def list_all(self, *, provider: str | None = None) -> list[ProviderConnection]:
         """All connections (metadata only), optionally filtered by *provider* — tests/admin."""
         with self._session("list_all") as session:
-            stmt = select(SqlConnection).where(
+            stmt = _SELECT_CONNECTION_METADATA.where(
                 SqlConnection.workspace_id == current_workspace_id()
             )
             if provider is not None:
                 stmt = stmt.where(SqlConnection.provider == provider)
-            rows = session.execute(stmt).scalars().all()
+            rows = session.execute(stmt).all()
             return [self._to_entity(r, with_secret=False) for r in rows]
