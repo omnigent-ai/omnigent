@@ -541,6 +541,47 @@ describe("createScheduledTask", () => {
   });
 });
 
+describe("event triggers", () => {
+  const trigger = {
+    provider: "omnigent" as const,
+    events: ["turn.completed" as const],
+    agent_ids: ["ag_2"],
+  };
+
+  it("creates with a trigger_config in place of an rrule, and reads it back with its filters", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ ...TASK_WIRE, rrule: null, trigger_config: trigger }),
+    );
+    const created = await createScheduledTask({
+      name: "Watch turns",
+      prompt: "Summarize",
+      rrule: "FREQ=DAILY",
+      triggerConfig: trigger,
+      agentId: "ag_1",
+    });
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    // The server refuses an rrule beside a trigger; it keeps its own.
+    expect(body).not.toHaveProperty("rrule");
+    expect(body.trigger_config).toEqual(trigger);
+    expect(created.triggerConfig).toEqual(trigger);
+  });
+
+  it("reads tasks without a trigger, or with another provider's, as having none", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ ...TASK_WIRE, trigger_config: { provider: "other", events: [] } }),
+    );
+    expect((await getScheduledTask("st_1")).triggerConfig).toBeNull();
+    expect((await getScheduledTask("st_1")).triggerConfig).toBeNull();
+  });
+
+  it("PATCHes a trigger without an rrule", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    await updateScheduledTask("st_1", { triggerConfig: trigger, rrule: "FREQ=DAILY" });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ trigger_config: trigger });
+  });
+});
+
 describe("updateScheduledTask", () => {
   it("stops running a saved workflow with an explicit null, and leaves it when omitted", async () => {
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));

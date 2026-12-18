@@ -18,6 +18,14 @@ to customize.
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
+- `omnigent-events`: on a server that advertises `scheduled_task_session_triggers`,
+  Trigger type also offers **Omnigent events** (a lightning icon). It hides the
+  schedule and shows session and Factory ticket events to pick, an optional
+  title filter, and whether the automation's own sessions count; Save needs at
+  least one event. It saves `trigger_config` with no `rrule` and starts on
+  Continue one session. Editing such an automation reopens on its events and keeps
+  filters set outside the form, such as `agent_ids`, listing them by name. Its list
+  row and page read "Runs on <events>" with no next run.
 - `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
   GitHub and PagerDuty intake presets with the project and initial stage filled in.
   A generated title follows the provider; a custom title carries into new provider

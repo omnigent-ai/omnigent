@@ -4658,6 +4658,86 @@ describe("automation trigger type", () => {
       expect(screen.getByTestId("task-prompt-input")).toBeInTheDocument();
     });
   });
+
+  describe("Omnigent events", () => {
+    const events = { scheduled_task_session_triggers: true };
+
+    async function triggerTypeOptions() {
+      fireEvent.keyDown(screen.getByTestId("task-trigger-type"), { key: "Enter" });
+      const options = (await screen.findAllByRole("option")).map((option) => option.textContent);
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+      return options;
+    }
+
+    it("is offered only by a server that runs automations on events", async () => {
+      const { unmount } = render(dialog());
+      expect(await triggerTypeOptions()).not.toContain("Omnigent events");
+      unmount();
+      render(dialog({}, events));
+      expect(await triggerTypeOptions()).toContain("Omnigent events");
+    });
+
+    it("creates an automation that runs on the picked events, without a schedule", async () => {
+      render(dialog({}, events));
+      await choose("Omnigent events");
+      expect(screen.queryByTestId("schedule-preset-trigger")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
+      type("task-name-input", "Watch my turns");
+      type("task-prompt-input", "Summarize what happened.");
+      const submit = screen.getByTestId("create-scheduled-task-submit");
+      expect(submit).toBeDisabled();
+      fireEvent.click(screen.getByTestId("task-event-turn-failed"));
+      fireEvent.click(screen.getByTestId("task-event-turn-completed"));
+      type("task-event-title-contains", " deploy ");
+      fireEvent.click(submit);
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      const input = mutateAsync.mock.calls[0][0];
+      expect(input).toMatchObject({
+        name: "Watch my turns",
+        prompt: "Summarize what happened.",
+        sessionMode: "continue",
+        triggerConfig: {
+          provider: "omnigent",
+          events: ["turn.completed", "turn.failed"],
+          title_contains: "deploy",
+        },
+      });
+      expect(input.rrule).toBeUndefined();
+      expect(input).not.toHaveProperty("templateId");
+    });
+
+    const eventTask = scheduledTask({
+      rrule: null,
+      sessionMode: "continue",
+      triggerConfig: { provider: "omnigent", events: ["turn.failed"], agent_ids: ["ag_2"] },
+    });
+
+    it("reopens a saved trigger on its events and saves other edits without resending it", async () => {
+      render(dialog({ editingTask: eventTask }, events));
+      expect(screen.getByTestId("task-event-turn-failed")).toBeChecked();
+      expect(screen.getByTestId("task-event-kept-filters")).toHaveTextContent("agent_ids");
+      expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input).not.toHaveProperty("triggerConfig");
+      expect(input.rrule).toBeUndefined();
+    });
+
+    it("saves changed events with the filters the form doesn't show", async () => {
+      render(dialog({ editingTask: eventTask }, events));
+      fireEvent.click(screen.getByTestId("task-event-input-requested"));
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.triggerConfig).toEqual({
+        provider: "omnigent",
+        events: ["turn.failed", "input.requested"],
+        agent_ids: ["ag_2"],
+      });
+      expect(input.rrule).toBeUndefined();
+    });
+  });
 });
 
 describe("CreateScheduledTaskDialog trigger template", () => {
