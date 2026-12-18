@@ -1082,10 +1082,10 @@ export function resolveChatFilePath(
     p = home.replace(/\/+$/, "") + p.slice(1);
   }
   if (!p.startsWith("/")) {
-    // A leftover "~" means home-relative with no home to expand → unresolvable.
-    if (p.startsWith("~")) return null;
     // A leading "./" names the working folder itself, so it cannot traverse.
     const rel = p.replace(/^(\.\/)+/, "");
+    // A leftover "~" means home-relative with no home to expand → unresolvable.
+    if (rel.startsWith("~")) return null;
     return hasUnsafeSegments(rel) ? null : { path: rel, trusted: false };
   }
   // Absolute: with the root unknown, inside and outside the workspace are

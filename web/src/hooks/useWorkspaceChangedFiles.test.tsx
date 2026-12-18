@@ -2041,6 +2041,8 @@ describe("resolveChatFilePath", () => {
     ["./../b.md", ROOT, HOME, null, "leading ./ before '..' → unresolvable"],
     ["a/./b.md", ROOT, HOME, null, "relative with interior '.' segment → unresolvable"],
     ["./", ROOT, HOME, null, "the working folder itself, not a file"],
+    ["./~/secret.md", ROOT, HOME, null, "leading ./ before '~' → unresolvable"],
+    [".//etc/hosts", ROOT, HOME, null, "leading ./ before an absolute path → unresolvable"],
     // URLs / query / fragment can't name a workspace file — rejected up-front
     // so a trusted absolute path doesn't strip to a non-matching candidate.
     ["/home/u/ws/foo.md#L12", ROOT, HOME, null, "absolute with #fragment → unresolvable"],
