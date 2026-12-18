@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -52,6 +53,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.terminals import TerminalRegistry
 from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG_REPLICA
+from tests._helpers.websocket import receive_json_before
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.runner.helpers import make_test_terminal_instance
@@ -972,3 +974,26 @@ async def test_a_runner_close_ends_the_live_attach_with_a_code_it_can_send(
 
     assert closed.value.rcvd is not None, "the attach ended without a close frame"
     assert closed.value.rcvd.code == browser_code
+
+
+def test_a_runner_send_failure_closes_the_live_attach(app: FastAPI) -> None:
+    """A send failure closes the client even while the runner's receive side waits."""
+    from websockets.exceptions import ConnectionClosed
+
+    class _SendClosedRunnerWSConn(_FakeRunnerWSConn):
+        async def send(self, data: str | bytes) -> None:
+            raise ConnectionClosed(rcvd=None, sent=None)
+
+        async def recv(self) -> str | bytes:
+            return await asyncio.Future()
+
+    set_runner_ws_factory(_FakeRunnerWSFactory(_SendClosedRunnerWSConn()))
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    ) as ws:
+        ws.send_bytes(b"whoami\n")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            receive_json_before(ws, time.monotonic() + budget(5.0))
+
+    assert closed.value.code == 1011

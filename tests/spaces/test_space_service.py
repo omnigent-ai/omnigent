@@ -25,7 +25,16 @@ from omnigent.stores.space_store import (
     NotFound,
 )
 from omnigent.stores.space_store.local import LocalSpaceFiles
-from tests.spaces.conftest import DATA_EDIT, EDIT, READ, Fixture, HookedFiles, person
+from tests._helpers.file_access import posix_path
+from tests.spaces.conftest import (
+    DATA_EDIT,
+    EDIT,
+    ON_PRODUCTION_HANDLES,
+    READ,
+    Fixture,
+    HookedFiles,
+    person,
+)
 
 CARDS = {
     "cards": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}}}
@@ -1550,6 +1559,68 @@ def test_a_reference_to_a_record_whose_value_is_null_follows_its_delete_rule(
         assert left is None
     else:
         assert left["value"] == {"n": 1}
+
+
+@ON_PRODUCTION_HANDLES
+def test_a_cascade_whose_deadline_passes_between_its_commits_is_finished_by_its_retry(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Expire after the parent's tombstone commits; reads leave the dependent intact, and retrying
+    # the delete finishes the cascade.
+    import os
+    from types import SimpleNamespace
+
+    from omnigent.stores.space_store import deadline as deadline_module
+    from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
+
+    service = spaces.service()
+    rule = {
+        "name": "item_parent",
+        "kind": "reference",
+        "collection": "items",
+        "field": "parent",
+        "target": "parents",
+        "on_delete": "cascade",
+    }
+    app = _publish_any_board(service, [rule], _ITEMS_WITH_PARENT)
+    parent = _put(service, app, "parents", "p", {"name": "P"}, "p")
+    _put(service, app, "items", "i", {"parent": "p", "n": 1}, "i")
+    clock = [1000.0]
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    real_link = os.link
+
+    def late_after_the_parent(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+        real_link(source, target, *args, **keywords)
+        if "/data/parents/p/" in posix_path(target) and clock[0] == 1000.0:
+            clock[0] += 60  # the parent's tombstone committed; the deadline passes now
+
+    monkeypatch.setattr(os, "link", late_after_the_parent)
+    with pytest.raises(WriteDeadlineExceeded), write_fence(5.0, admitted_at=1000.0):
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="parents",
+            id="p",
+            if_version=parent["version"],
+            operation_id="p-del",
+        )
+    monkeypatch.undo()
+    assert clock[0] == 1060.0  # the deadline passed after the parent's commit, as intended
+
+    assert rpc(service, app, "get", collection="parents", id="p") is None
+    assert rpc(service, app, "get", collection="items", id="i")["value"] == {"parent": "p", "n": 1}
+    retried = rpc(
+        service,
+        app,
+        "delete",
+        collection="parents",
+        id="p",
+        if_version=parent["version"],
+        operation_id="p-del",
+    )
+    assert retried["deleted"] is True
+    assert rpc(service, app, "get", collection="items", id="i") is None
 
 
 _NUMBERED = {"type": "object", "properties": {"n": {}}}
@@ -4837,8 +4908,7 @@ def test_a_discarded_draft_is_gone_and_its_description_goes_with_it(spaces: Fixt
     with pytest.raises(NotFound):
         service.get(app["id"])
     # The viewer's private folder for it, description included, goes with it.
-    own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
-    assert not own.exists() or not [path for path in own.rglob("*") if path.is_file()]
+    assert not spaces.stored_user_folder(person(1), app)
 
 
 def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
@@ -4860,8 +4930,8 @@ def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
     with pytest.raises(RuntimeError):
         service.create("Reading list", "Lost before it was written")
     assert service.list_owned() == {"items": [], "next_cursor": None}
-    user_dir = spaces.store._user_dir(person(1))
-    assert not [path for path in user_dir.rglob("*") if path.is_file()]
+    left_behind = spaces.user_tree(person(1))
+    assert not left_behind, left_behind
 
 
 def test_only_the_request_that_creates_an_action_reports_it(

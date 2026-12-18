@@ -5,7 +5,15 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type * as CapabilitiesModule from "@/lib/capabilities";
 import type * as PullRequestRpcModule from "@/lib/pullRequestRpc";
+
+// The `github_read_budget` flag, off unless a test turns it on, as with an older server.
+const budget = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  githubReadBudgetEnabled: () => budget.on,
+}));
 
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionRunnerOnline: () => true,
@@ -51,6 +59,7 @@ vi.mock("@/lib/pullRequestRpc", async (importOriginal) => {
   };
 });
 
+import { refreshSessionPullRequests } from "@/hooks/refreshSessionPullRequests";
 import { chooseBranchPullRequest, resetBranchChoicesForTests } from "@/lib/branchPullRequest";
 import { resetHostTransportRecovery } from "@/lib/hostTransportRecovery";
 import { type PullRequestInfo, usePullRequestInfo } from "./usePullRequests";
@@ -97,12 +106,12 @@ function stubSessionInfo(branch = "feature") {
 
 const seen: { info?: PullRequestInfo } = {};
 
-function Probe({ findBranch = true }: { findBranch?: boolean }) {
-  seen.info = usePullRequestInfo("conv_1", { findBranch }).data;
+function Probe({ findBranch = true, poll }: { findBranch?: boolean; poll?: boolean }) {
+  seen.info = usePullRequestInfo("conv_1", { findBranch, poll }).data;
   return null;
 }
 
-function renderProbe(props: { findBranch?: boolean } = {}) {
+function renderProbe(props: { findBranch?: boolean; poll?: boolean } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
@@ -127,6 +136,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  budget.on = false;
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   resetBranchChoicesForTests();
   resetHostTransportRecovery();
@@ -195,5 +206,59 @@ describe("where the host doesn't list a branch's pull requests", () => {
     expect(seen.info?.branch_discovery).toBeUndefined();
     expect(seen.info?.branch_looked_up).toBeUndefined();
     expect(host.listBranch).not.toHaveBeenCalled();
+  });
+});
+
+describe("a polled branch lookup with the read budget", () => {
+  it.each([
+    [false, 7],
+    [true, 1],
+  ])("with the flag %s, asks %i times in a minute once it found the PR", async (on, asks) => {
+    vi.useFakeTimers();
+    budget.on = on;
+    stubSessionInfo();
+    renderProbe({ poll: true });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+
+    expect(urls()).toEqual([FOUND]);
+    // Off: every 10 s, as before. On: found once, it isn't asked again until a refresh.
+    expect(host.listBranch).toHaveBeenCalledTimes(asks);
+  });
+
+  it("keeps asking while the branch has no PR, with the flag on", async () => {
+    vi.useFakeTimers();
+    budget.on = true;
+    host.listBranch.mockResolvedValue({ object: "list", data: [], has_more: false });
+    stubSessionInfo();
+    renderProbe({ poll: true });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+
+    expect(host.listBranch.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it("asks again on the panel's Refresh once it stopped, and shows the new answer", async () => {
+    vi.useFakeTimers();
+    budget.on = true;
+    stubSessionInfo();
+    const client = renderProbe({ poll: true });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(urls()).toEqual([FOUND]);
+    expect(host.listBranch).toHaveBeenCalledTimes(1);
+
+    // The found PR merged, and the branch now has two open ones.
+    host.listBranch.mockResolvedValue({
+      data: [row(`${FOUND}0`, 70), row(`${FOUND}1`, 71)],
+      has_more: false,
+    });
+    await act(async () => {
+      await refreshSessionPullRequests(client, "conv_1");
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(host.listBranch).toHaveBeenCalledTimes(2);
+    expect(seen.info?.branch_discovery?.status).toBe("ambiguous");
   });
 });

@@ -1,8 +1,11 @@
-"""Guard SQL forms that escaped no-write assertions even when the server tests passed."""
+"""Guard the statement recorder: SQL write forms and own-work filtering."""
+
+import asyncio
 
 import pytest
+import sqlalchemy as sa
 
-from tests._helpers.statements import is_write_statement
+from tests._helpers.statements import is_write_statement, recorded_statements
 
 
 @pytest.mark.parametrize(
@@ -30,3 +33,24 @@ from tests._helpers.statements import is_write_statement
 )
 def test_write_classification_covers_sql_shapes(statement: str, writes: bool) -> None:
     assert is_write_statement(statement) is writes
+
+
+@pytest.mark.asyncio
+async def test_own_work_only_keeps_the_blocks_thread_work_and_skips_earlier_tasks() -> None:
+    engine = sa.create_engine("sqlite://")
+    release = asyncio.Event()
+
+    def query(sql: str) -> None:
+        with engine.connect() as connection:
+            connection.execute(sa.text(sql))
+
+    async def earlier_task() -> None:
+        await release.wait()
+        await asyncio.to_thread(query, "SELECT 'earlier'")
+
+    task = asyncio.create_task(earlier_task())
+    with recorded_statements(engines=[engine], own_work_only=True) as statements:
+        await asyncio.to_thread(query, "SELECT 'block'")
+        release.set()
+        await task
+    assert statements == ["SELECT 'block'"]

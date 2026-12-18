@@ -49,8 +49,8 @@ args = ["old"]
 [mcp_servers.omnigent.env] # stale generated env
 OLD = "1"
 
-[mcp_servers.omnigent.tools.sys_session_rename] # stale generated approval
-approval_mode = "prompt"
+[mcp_servers.omnigent.tools.sys_session_create] # stale generated approval
+approval_mode = "approve"
 
 [mcp_servers.other]
 command = "other"
@@ -420,16 +420,16 @@ def test_failed_mcp_refresh_preserves_private_file(
 @pytest.mark.parametrize(
     ("profile", "prompted"),
     [
-        (None, {"sys_timer_set"}),
+        (None, {"sys_timer_set", "load_skill"}),
         # The selected profile's setting wins over the base config's, either way.
-        ("work", {"sys_reminder_set"}),
+        ("work", {"sys_reminder_set", "load_skill"}),
     ],
     ids=["base-config", "selected-profile"],
 )
 async def test_start_keeps_the_users_prompt_for_an_unprompted_tool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str | None, prompted: set[str]
 ) -> None:
-    """The user's own ``prompt`` for a journal, timer or reminder tool outranks the default.
+    """The user's own ``prompt`` for an unprompted Omnigent tool outranks the default.
 
     Settings for other Omnigent tools in the user's config are still replaced, as
     stale generated tables are.
@@ -439,7 +439,8 @@ async def test_start_keeps_the_users_prompt_for_an_unprompted_tool(
     (real_codex_home / "config.toml").write_text(
         '[mcp_servers.omnigent.tools.sys_timer_set]\napproval_mode = "prompt"\n'
         '[mcp_servers.omnigent.tools.sys_reminder_set]\napproval_mode = "approve"\n'
-        '[mcp_servers.omnigent.tools.sys_session_rename]\napproval_mode = "prompt"\n',
+        '[mcp_servers.omnigent.tools.load_skill]\napproval_mode = "prompt"\n'
+        '[mcp_servers.omnigent.tools.sys_session_create]\napproval_mode = "prompt"\n',
         encoding="utf-8",
     )
     (real_codex_home / "work.config.toml").write_text(

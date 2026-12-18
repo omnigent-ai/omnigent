@@ -675,7 +675,11 @@ async def test_fs_write_blocked_by_call_policy_prevents_write() -> None:
 
     assert policy.await_args.args == (
         "PHASE_TOOL_CALL",
-        {"name": "write_text_file", "arguments": {"path": "out.txt", "content": "secret"}},
+        {
+            "name": "write_text_file",
+            "arguments": {"path": "out.txt", "content": "secret"},
+            "cwd": executor._cwd,
+        },
     )
     assert fake.write_calls == []  # the write never happened
     assert "error" in sent[0]

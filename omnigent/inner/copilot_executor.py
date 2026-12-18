@@ -629,7 +629,10 @@ class CopilotExecutor(Executor):
             PermissionDecisionReject,
         )
 
-        name, args = _permission_policy_input(request)
+        try:
+            name, args = _permission_policy_input(request, cwd=self._cwd)
+        except _PermissionPolicyInputError as exc:
+            return PermissionDecisionReject(feedback=f"Denied by Omnigent policy: {exc}")
 
         # Stage 1 — hard policy deny: block immediately, no elicitation.
         evaluator = self._policy_evaluator
@@ -1119,21 +1122,82 @@ def _coerce_args(raw: Any) -> dict[str, Any]:  # type: ignore[explicit-any]
     return {}
 
 
-def _permission_policy_input(request: Any) -> tuple[str, dict[str, Any]]:  # type: ignore[explicit-any]
-    """Map a Copilot ``PermissionRequest`` variant to a (name, arguments) policy input.
+class _PermissionPolicyInputError(ValueError):
+    """Malformed native request that lacks a policy-relevant argument."""
+
+
+def _normalize_copilot_write_path(path: str, *, cwd: str | None) -> str:
+    """Return the write destination the path policies should evaluate.
+
+    A destination that resolves beneath the session cwd is returned relative to
+    it, so worktree-scoped policies see the same relative path for an absolute
+    and a relative spelling. Missing parent directories are allowed: the path is
+    resolved through its deepest existing ancestor. A destination that resolves
+    outside the cwd (including through a symlink or ``..``) is returned as its
+    resolved absolute path, leaving the decision to the configured policies and
+    approvals (``worktree_guard`` denies absolute paths). Malformed or
+    unresolvable input fails closed.
+    """
+    if not path.strip() or "\x00" in path or "\\" in path or path.startswith("~"):
+        raise _PermissionPolicyInputError("Copilot write path is invalid.")
+
+    try:
+        root = Path(cwd or os.getcwd()).resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("working directory is not a directory")
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved_target = candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _PermissionPolicyInputError("Copilot write path cannot be resolved.") from exc
+
+    if not resolved_target.is_relative_to(root):
+        return resolved_target.as_posix()
+    relative_path = resolved_target.relative_to(root)
+    if not relative_path.parts:
+        raise _PermissionPolicyInputError("Copilot write path must name a file.")
+    first_segment = relative_path.parts[0]
+    if (
+        len(first_segment) >= 2
+        and first_segment[0].isascii()
+        and first_segment[0].isalpha()
+        and first_segment[1] == ":"
+    ):
+        raise _PermissionPolicyInputError("Copilot write path is invalid.")
+    return relative_path.as_posix()
+
+
+def _permission_policy_input(
+    request: Any, *, cwd: str | None = None
+) -> tuple[str, dict[str, Any]]:  # type: ignore[explicit-any]
+    """Map a Copilot ``PermissionRequest`` to canonical policy arguments.
 
     The permission-request union is non-uniform: only the ``mcp`` / ``custom-tool``
     / ``hook`` variants carry ``tool_name``, while ``shell`` / ``read`` / ``write``
-    / ``url`` identify themselves by their ``kind`` discriminator. Fall back to
-    ``kind`` for the name, and pass the variant's ``to_dict()`` (camelCase wire
-    form, carrying all fields) as the policy ``arguments``.
+    / ``url`` identify themselves by their ``kind`` discriminator. Preserve the
+    variant's ``to_dict()`` fields and add policy keys for native shell and writes.
     """
-    name = getattr(request, "tool_name", None) or getattr(request, "kind", None) or "tool"
+    kind = getattr(request, "kind", None)
+    name = getattr(request, "tool_name", None) or kind or "tool"
     try:
-        args = request.to_dict()
-    except Exception:  # noqa: BLE001 — defensive: hand the policy a best-effort dict
-        args = {}
-    return str(name), args if isinstance(args, dict) else {}
+        raw_args = request.to_dict()
+    except Exception:  # noqa: BLE001 — malformed guarded requests fail closed below
+        raw_args = {}
+    args = raw_args if isinstance(raw_args, dict) else {}
+
+    if kind == "shell":
+        command = args.get("fullCommandText")
+        if not isinstance(command, str) or not command.strip():
+            raise _PermissionPolicyInputError("Copilot shell request is missing its command.")
+        args["command"] = command
+    elif kind == "write":
+        path = args.get("fileName")
+        if not isinstance(path, str) or not path.strip():
+            raise _PermissionPolicyInputError("Copilot write request is missing its path.")
+        args["path"] = _normalize_copilot_write_path(path, cwd=cwd)
+
+    return str(name), args
 
 
 def _event_data(event: Any) -> dict[str, Any]:  # type: ignore[explicit-any]
