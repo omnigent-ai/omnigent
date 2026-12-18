@@ -265,6 +265,21 @@ class CdpConnection extends EventEmitter {
     return session;
   }
 
+  /**
+   * Take over a page session Chrome attached by itself (browser-level auto-attach),
+   * as if `attachToTarget` had made it: a pop-up held paused until it is guarded.
+   */
+  adoptSession(sessionId, targetId) {
+    if (this.closed || this.earlyDetaches.delete(sessionId)) {
+      throw new Error(PAGE_SESSION_GONE_ERROR);
+    }
+    const existing = this.sessions.get(sessionId);
+    if (existing) return existing;
+    const session = new CdpPageSession(this, sessionId, targetId);
+    this.sessions.set(sessionId, session);
+    return session;
+  }
+
   receive(text) {
     let message;
     try {

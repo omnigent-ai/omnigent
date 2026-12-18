@@ -419,4 +419,42 @@ describe("macChromeCdp — session edge cases", () => {
     await assert.rejects(session.sendCommand("Runtime.enable", {}, "WORKER"), /does not belong/);
     connection.close();
   });
+
+  it("adopts a session Chrome auto-attached, routing its events and detach like any page's", async () => {
+    const { connection, chrome } = pipePair();
+    chrome.send({
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: "POPUP",
+        targetInfo: { targetId: "P1", type: "page" },
+        waitingForDebugger: true,
+      },
+    });
+    await tick();
+    const popup = connection.adoptSession("POPUP", "P1");
+    assert.equal(connection.adoptSession("POPUP", "P1"), popup, "adopted once");
+    const events = [];
+    popup.on("message", (_event, method, _params, sessionId) => events.push([method, sessionId]));
+    popup.sendCommand("Runtime.runIfWaitingForDebugger").catch(() => {});
+    await tick();
+    assert.deepEqual(chrome.sent().at(-1), {
+      id: 1,
+      method: "Runtime.runIfWaitingForDebugger",
+      params: {},
+      sessionId: "POPUP",
+    });
+    chrome.send({
+      method: "Page.frameNavigated",
+      params: { frame: { id: "F" } },
+      sessionId: "POPUP",
+    });
+    chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "POPUP" } });
+    await tick();
+    assert.deepEqual(events, [["Page.frameNavigated", ""]]);
+    assert.equal(popup.isAttached(), false);
+    chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "GONE" } });
+    await tick();
+    assert.throws(() => connection.adoptSession("GONE", "P2"), new RegExp(PAGE_SESSION_GONE_ERROR));
+    connection.close();
+  });
 });
