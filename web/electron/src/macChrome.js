@@ -201,7 +201,19 @@ function disableNetworkPrediction(profileDir, profileDirectory) {
   if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) {
     throw new MacChromeError("unsafe_path", `Refusing Chrome preferences file ${file}`);
   }
-  const preferences = readJson(file);
+  let preferences = {};
+  if (fs.existsSync(file)) {
+    try {
+      preferences = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      preferences = null;
+    }
+    if (!preferences || typeof preferences !== "object" || Array.isArray(preferences)) {
+      // Chrome would start over from defaults on it anyway; keep it rather than lose it.
+      fs.renameSync(file, `${file}.unreadable`);
+      preferences = {};
+    }
+  }
   const net = preferences.net && typeof preferences.net === "object" ? preferences.net : {};
   if (net.network_prediction_options === NETWORK_PREDICTION_NEVER) return;
   writeJson(file, {
@@ -271,7 +283,9 @@ function launchPipeChrome({ executablePath, args, env, logPath, spawnProcess = s
   }
   const exited = new Promise((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
-    child.once("error", (error) => resolve({ code: null, signal: null, error }));
+    // Kept for the child's life: a later failed kill (EPERM) emits `error` again, and an
+    // `error` with no listener would throw in Electron main.
+    child.on("error", (error) => resolve({ code: null, signal: null, error }));
   });
   const transport = createPipeTransport({ writable: child.stdio[3], readable: child.stdio[4] });
   return {

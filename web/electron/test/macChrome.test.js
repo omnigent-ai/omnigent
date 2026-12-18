@@ -15,6 +15,7 @@ const {
   MacChrome,
   chromeLaunchArgs,
   createMacChromeOwners,
+  launchPipeChrome,
   macChromePaths,
   profilePathPart,
   signedInProfileDirectory,
@@ -200,6 +201,21 @@ describe("macChrome — launch", () => {
     assert.equal(fs.readFileSync(elsewhere, "utf8"), "{}");
   });
 
+  it("sets an unreadable Preferences file aside rather than overwrite it", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake);
+    const directory = path.join(owner.paths.profile, "Default");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, "Preferences"), '{"truncated": ');
+    await owner.ensure();
+    assert.equal(
+      fs.readFileSync(path.join(directory, "Preferences.unreadable"), "utf8"),
+      '{"truncated": ',
+    );
+    const written = JSON.parse(fs.readFileSync(path.join(directory, "Preferences"), "utf8"));
+    assert.equal(written.net.network_prediction_options, 2);
+  });
+
   it("refuses a profile path through a symlink", async () => {
     const fake = fakeChrome();
     const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-elsewhere-"));
@@ -233,6 +249,31 @@ describe("macChrome — launch", () => {
     assert.equal(owner.prelaunch(), true);
     await started;
     assert.equal(fake.launches().length, 1);
+  });
+});
+
+describe("macChrome — the pipe launcher", () => {
+  it("keeps listening for the child's errors, so a second one can't crash main", async () => {
+    const { EventEmitter } = require("node:events");
+    const { PassThrough } = require("node:stream");
+    const child = new EventEmitter();
+    child.pid = 1234;
+    child.stdio = [null, null, null, new PassThrough(), new PassThrough()];
+    child.kill = () => true;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-launcher-"));
+    const handle = launchPipeChrome({
+      executablePath: "/nonexistent",
+      args: [],
+      env: {},
+      logPath: path.join(dir, "chrome.log"),
+      spawnProcess: () => child,
+    });
+    child.emit("error", Object.assign(new Error("spawn failed"), { code: "ENOENT" }));
+    assert.doesNotThrow(() =>
+      child.emit("error", Object.assign(new Error("kill failed"), { code: "EPERM" })),
+    );
+    assert.equal((await handle.exited).error.message, "spawn failed");
+    handle.transport.close();
   });
 });
 
