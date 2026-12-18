@@ -387,6 +387,25 @@ def test_pending_session_ids_tracks_publish_and_resolve() -> None:
     assert pending_elicitations.pending_session_ids() == ["conv_b"]
 
 
+def test_pending_sessions_keep_publish_order_as_roots_arrive() -> None:
+    for session_id in ("first", "unknown", "last", "other"):
+        pending_elicitations.record_publish(session_id, _elicit_event(f"e-{session_id}"))
+    pending_elicitations.record_root("last", "root")
+    pending_elicitations.record_root("other", "elsewhere")
+    pending_elicitations.record_root("first", "root")
+    pending_elicitations.record_publish("first", _elicit_event("e-first"))
+    pending_elicitations.record_root("first", "root")
+
+    candidates = pending_elicitations.pending_session_ids
+    assert candidates(root_conversation_id="root") == ["first", "unknown", "last"]
+    assert candidates(root_conversation_id="elsewhere") == ["unknown", "other"]
+    pending_elicitations.record_root("other", "root")
+    pending_elicitations.resolve("first", "e-first")
+    pending_elicitations.record_publish("first", _elicit_event("e-first"))
+    assert candidates(root_conversation_id="root") == ["unknown", "last", "other", "first"]
+    assert candidates(root_conversation_id="elsewhere") == ["unknown", "first"]
+
+
 @pytest.mark.parametrize("resolution", ["resolve", "resolved_event"])
 def test_recorded_root_lasts_as_long_as_the_pending_entry(resolution: str) -> None:
     """
@@ -413,8 +432,10 @@ def test_recorded_root_lasts_as_long_as_the_pending_entry(resolution: str) -> No
 
     resolve("elicit_1")
     assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root"}
+    assert pending_elicitations.pending_session_ids(root_conversation_id="conv_root") == ["conv_a"]
 
     resolve("elicit_2")
+    assert not pending_elicitations._sessions_by_root
     pending_elicitations.record_publish("conv_a", _elicit_event("elicit_3"))
     assert pending_elicitations.roots_for(["conv_a"]) == {}
 
@@ -448,12 +469,17 @@ def test_recorded_roots_are_workspace_scoped() -> None:
         pending_elicitations.record_root("conv_a", "conv_root_2")
     with workspace_scope(1):
         assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root_1"}
+        assert pending_elicitations.pending_session_ids(root_conversation_id="conv_root_2") == []
         pending_elicitations.resolve("conv_a", "elicit_1")
         assert pending_elicitations.roots_for(["conv_a"]) == {}
     with workspace_scope(2):
         assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root_2"}
+        assert pending_elicitations.pending_session_ids(root_conversation_id="conv_root_2") == [
+            "conv_a"
+        ]
         pending_elicitations.reset_for_tests()
         assert pending_elicitations.roots_for(["conv_a"]) == {}
+        assert pending_elicitations.pending_session_ids(root_conversation_id="conv_root_2") == []
 
 
 def test_record_publish_ignores_tool_observations_for_pending_prompt() -> None:

@@ -6,7 +6,11 @@ from unittest.mock import Mock
 import pytest
 
 from omnigent.entities import Conversation
-from omnigent.server.routes._sessions.helpers import _pending_descendant_session_ids
+from omnigent.runtime import pending_elicitations
+from omnigent.server.routes._sessions.helpers import (
+    _pending_descendant_session_ids,
+    _pending_elicitation_snapshot_for_session,
+)
 from omnigent.stores import ConversationStore
 
 
@@ -19,6 +23,28 @@ def _store_for(conversations: dict[str, Conversation]) -> ConversationStore:
         if session_id in conversations
     }
     return cast(ConversationStore, store)
+
+
+def test_snapshot_skips_other_trees_without_looking_up_their_pending_sessions() -> None:
+    unrelated_lookups = 0
+
+    class UnrelatedSessionId(str):
+        def __hash__(self) -> int:
+            nonlocal unrelated_lookups
+            unrelated_lookups += 1
+            return super().__hash__()
+
+    root = Conversation(id="root", created_at=0, updated_at=0, root_conversation_id="root")
+    for index in range(100):
+        session_id = UnrelatedSessionId(f"other-{index}")
+        pending_elicitations.record_publish(
+            session_id, {"type": "response.elicitation_request", "elicitation_id": f"e-{index}"}
+        )
+        pending_elicitations.record_root(session_id, session_id)
+
+    unrelated_lookups = 0
+    assert _pending_elicitation_snapshot_for_session(_store_for({}), root) == []
+    assert unrelated_lookups == 0
 
 
 @pytest.mark.parametrize(
