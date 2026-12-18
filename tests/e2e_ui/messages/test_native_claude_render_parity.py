@@ -843,8 +843,8 @@ def test_native_claude_lost_message_does_not_duplicate_the_next_one(
         _send(page, _turn_prompt(2, lost_marker, lost_token))
     assert posted.value.ok, f"the frozen-TUI message was refused: {posted.value.status}"
     expect(page.locator(_USER, has_text=lost_marker)).to_have_count(1)
-    # Persistence precedes the runner's paste/submit. Kill only after the frozen
-    # TUI's blind submit has returned, leaving an accepted but unrecorded message.
+    # Persistence precedes runner acceptance. Wait for this session's second
+    # dispatch, so the kill interrupts a turn the runner actually started.
     server_log = Path(str(_server_state["server_process_log"]))
     dispatch_message = f"Claude Code terminal message dispatched for session={session_id}"
     poll_until(
