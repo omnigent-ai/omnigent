@@ -781,6 +781,7 @@ def _assert_user_bubbles_are_their_committed_items(
 @pytest.mark.timeout(600)
 def test_native_claude_lost_message_does_not_duplicate_the_next_one(
     page: Page,
+    output_path: Path,  # Shared-server failure artifacts use this fixture.
     native_claude_mock_session: tuple[str, str],
     mock_llm_server_url: str,
     _recover_shared_runner: Callable[[], None],
@@ -823,6 +824,13 @@ def test_native_claude_lost_message_does_not_duplicate_the_next_one(
         expected_assistant_bubbles=1,
     )
     _log.info("turn 1 settled")
+    server_log = Path(str(_server_state["server_process_log"]))
+    dispatch_message = f"terminal message dispatched for session={session_id}"
+    poll_until(
+        lambda: server_log.read_text().count(dispatch_message) >= 1,
+        timeout_s=_QUEUED_INPUT_TIMEOUT_S,
+    )
+    _log.info("healthy native dispatch checkpoint observed")
 
     # Freeze Claude Code. The bridge still pastes and submits (blind, once its
     # draft-visibility budget lapses), so the runner accepts the message and
@@ -845,8 +853,6 @@ def test_native_claude_lost_message_does_not_duplicate_the_next_one(
     expect(page.locator(_USER, has_text=lost_marker)).to_have_count(1)
     # Persistence precedes runner acceptance. Wait for this session's second
     # dispatch, so the kill interrupts a turn the runner actually started.
-    server_log = Path(str(_server_state["server_process_log"]))
-    dispatch_message = f"Claude Code terminal message dispatched for session={session_id}"
     poll_until(
         lambda: server_log.read_text().count(dispatch_message) >= 2,
         timeout_s=_QUEUED_INPUT_TIMEOUT_S,
