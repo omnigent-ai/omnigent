@@ -2257,6 +2257,7 @@ async def test_cancelled_delivery_drains_worker_before_unlocking(
     finished = threading.Event()
     commands: list[tuple[str, ...]] = []
     reaped: list[Path] = []
+    timeout_scopes: list[asyncio.Timeout] = []
 
     def capture(socket_path: str, tmux_target: str) -> str:
         started.set()
@@ -2290,7 +2291,8 @@ async def test_cancelled_delivery_drains_worker_before_unlocking(
     )
 
     async def deliver() -> None:
-        async with asyncio.timeout(0.1 if watchdog else 5):
+        async with asyncio.timeout(None if watchdog else 5) as timeout_scope:
+            timeout_scopes.append(timeout_scope)
             if delivery == "steering":
                 await executor.enqueue_session_message("session", "hello")
             else:
@@ -2304,6 +2306,8 @@ async def test_cancelled_delivery_drains_worker_before_unlocking(
     task = asyncio.create_task(deliver())
     try:
         assert await asyncio.to_thread(started.wait, 2)
+        if watchdog:
+            timeout_scopes[0].reschedule(asyncio.get_running_loop().time())
         if not watchdog:
             task.cancel()
         async with asyncio.timeout(2):
