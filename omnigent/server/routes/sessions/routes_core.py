@@ -2636,14 +2636,16 @@ def register_core_routes(
                         if role_session
                         else None,
                     )
+            except (Exception, asyncio.CancelledError):
+                if role_session is not None:
+                    await _finish_undo(unreturned)
+                raise
             finally:
-                # Push the new session to this user's other open tabs (see the
-                # multipart path above for the rationale) once its managed labels
-                # are written, so a tab that lists it on this push sees the row the
-                # create returns. Still pushed when the managed guard fails: the
-                # owned row stays visible either way (see the grant above).
-                _announce_session_added(user_id, resp.id)
-                session_triggers.notify("session.created", resp.id, occurrence="created")
+                # Announce after managed labels are written. Public creates keep their
+                # owned row even when the managed guard fails.
+                if role_session is None or unreturned.session_id is not None:
+                    _announce_session_added(user_id, resp.id)
+                    session_triggers.notify("session.created", resp.id, occurrence="created")
 
         except IdentitySessionTaken as taken:
             await _accept_initial_input(
