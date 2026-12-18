@@ -110,7 +110,6 @@ class Feature(StrEnum):
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
-    BOUNDED_SESSION_DELETE = "bounded_session_delete"
 
 
 class FeatureIntent(StrEnum):
@@ -806,16 +805,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
     ),
-    FeatureDefinition(
-        feature=Feature.BOUNDED_SESSION_DELETE,
-        description=(
-            "Session deletion runs in bounded transactions, the root last; turn on only once "
-            "every server refuses to fork a source that is being deleted"
-        ),
-        owner="server",
-        review_by_release="0.34.0",
-        frontend_visible=False,
-    ),
 )
 
 
@@ -938,8 +927,8 @@ def github_etag_reads_stamp() -> bool | None:
         return False
 
 
-def _live_feature_enabled(feature: Feature) -> bool:
-    """A default-off gate's live value; off outside a server, and when the provider fails."""
+def _import_feature_enabled(feature: Feature) -> bool:
+    """A local-import gate's live value; off outside a server, and when the provider fails."""
     current = _serving_feature_flags
     if current is None:
         return False
@@ -957,7 +946,7 @@ def import_progress_enabled() -> bool:
     Read on each import request, and again as the host's frames arrive, so turning it
     off stops the heartbeats of imports already running.
     """
-    return _live_feature_enabled(Feature.IMPORT_PROGRESS)
+    return _import_feature_enabled(Feature.IMPORT_PROGRESS)
 
 
 def import_concurrent_saves_enabled() -> bool:
@@ -967,7 +956,7 @@ def import_concurrent_saves_enabled() -> bool:
     Read per request and at each admission of a concurrent save, so turning it off admits
     no new overlap while the saves already running finish.
     """
-    return _live_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
+    return _import_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
 
 
 def import_skip_known_enabled() -> bool:
@@ -975,17 +964,7 @@ def import_skip_known_enabled() -> bool:
     Whether a re-run of an interrupted local import probes its remembered sessions and has
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
-    return _live_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
-
-
-def bounded_session_delete_enabled() -> bool:
-    """
-    Whether a session delete runs in bounded transactions, right now.
-
-    Read at the start of each delete. Off, a delete runs its rows in one transaction, as
-    servers that predate the fork's deletion check require.
-    """
-    return _live_feature_enabled(Feature.BOUNDED_SESSION_DELETE)
+    return _import_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

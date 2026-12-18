@@ -1704,44 +1704,6 @@ def delete_fts_rowid_range(
         )
 
 
-def fts_rowid_page(session: Session, after_rowid: int, limit: int) -> list[tuple[int, str]]:
-    """
-    Read the next FTS rows in rowid order, a seek on the rowid (SQLite-family only).
-
-    :param session: An active SQLAlchemy session.
-    :param after_rowid: The last rowid already read, or ``0`` to start.
-    :param limit: Rows to read.
-    :returns: ``(rowid, conversation_id)`` pairs; empty without FTS5.
-    """
-    if not (session.bind and _supports_fts5(session.bind.dialect.name)):
-        return []
-    return [
-        (rowid, conversation_id)
-        for rowid, conversation_id in session.execute(
-            text(
-                f"SELECT rowid, conversation_id FROM {_FTS_TABLE} "
-                "WHERE rowid > :after ORDER BY rowid LIMIT :limit"
-            ),
-            {"after": after_rowid, "limit": limit},
-        )
-    ]
-
-
-def delete_fts_rowids(session: Session, rowids: list[int]) -> None:
-    """
-    Remove FTS rows by rowid (SQLite-family only); the caller bounds how many.
-
-    :param session: An active SQLAlchemy session.
-    :param rowids: Rowids from :func:`fts_rowid_page`.
-    """
-    if rowids and session.bind and _supports_fts5(session.bind.dialect.name):
-        placeholders = ", ".join(f":rowid{index}" for index in range(len(rowids)))
-        session.execute(
-            text(f"DELETE FROM {_FTS_TABLE} WHERE rowid IN ({placeholders})"),
-            {f"rowid{index}": rowid for index, rowid in enumerate(rowids)},
-        )
-
-
 def delete_fts_by_conversation(session: Session, conversation_id: str) -> None:
     """
     Remove all FTS rows for a conversation (SQLite-family dialects only).
