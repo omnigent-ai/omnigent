@@ -137,16 +137,10 @@ PARENT_AGENT_IDS = (NATIVE_PARENT_AGENT_ID, SDK_PARENT_AGENT_ID)
 
 
 def _native_copy_id(project_id: str, identity_id: str, native_agent_name: str) -> str:
-    """The id of a role's own copy of a native default, which its sessions run."""
-    from omnigent.db.utils import builtin_agent_id
-    from omnigent.factory.role_agents import role_agent_id
+    """The id of a role's automatic copy of a native default, which its sessions run."""
+    from omnigent.factory.role_agents import native_copy_id
 
-    return role_agent_id(
-        current_workspace_id(),
-        project_id,
-        identity_key(identity_id) or identity_id,
-        builtin_agent_id(native_agent_name),
-    )
+    return native_copy_id(project_id, identity_key(identity_id) or identity_id, native_agent_name)
 
 
 def _spec(name: str, executor: str, sub_agents: Collection[str] = ()) -> bytes:
@@ -6753,7 +6747,12 @@ async def test_a_role_on_its_copy_of_the_canonical_native_default_starts_again(
     )
     assert role.status_code == 200, role.text
     role_id = role.json()["id"]
-    copy_id = _native_copy_id(pid, role_id, CLAUDE_NATIVE_AGENT_NAME)
+    # A named default's copy is the named default's copy, whatever native agent it is.
+    copy_id = (
+        role_agent_id(current_workspace_id(), pid, identity_key(role_id) or role_id, canonical)
+        if named
+        else _native_copy_id(pid, role_id, CLAUDE_NATIVE_AGENT_NAME)
+    )
     assert role.json()["agent_id"] == (copy_id if named else None)
     _online_host(app, monkeypatch)
     store = app.state.factory.conversation_store
@@ -6776,3 +6775,63 @@ async def test_a_role_on_its_copy_of_the_canonical_native_default_starts_again(
         }
         assert await store.delete_conversation(started.json()["session_id"])
     assert copy_id in agent_rows
+
+
+@pytest.mark.parametrize("later", ["replaced", "removed"])
+async def test_a_named_native_copy_survives_a_later_default_change(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, later: str
+) -> None:
+    """A role's copy of a named default that is a canonical native agent is that default's
+    copy: once the default is replaced or removed it stays on the role, reads as a
+    choice, and is not redirected to another agent or to the host's native default."""
+    from omnigent.db.utils import builtin_agent_id
+
+    canonical = builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
+    monkeypatch.delitem(AGENT_SPECS, NATIVE_AGENT_ID)
+    monkeypatch.setitem(
+        AGENT_SPECS, canonical, (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    created = await client.post("/v1/projects", json={"name": "Named native"}, headers=HEADERS)
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    patched = await client.patch(
+        f"/v1/projects/{pid}",
+        json={"config": {"host_type": "managed", "workspace": "/work/p", "agent_id": canonical}},
+        headers=HEADERS,
+    )
+    assert patched.status_code == 200, patched.text
+    app.state.factory.settings.update(pid, actor_user_id=ALICE, changes={"enabled": True})
+    role = await client.post(
+        f"/v1/projects/{pid}/identities", json={"name": "PM"}, headers=HEADERS
+    )
+    assert role.status_code == 200, role.text
+    role_id = role.json()["id"]
+    named_copy = role_agent_id(
+        current_workspace_id(), pid, identity_key(role_id) or role_id, canonical
+    )
+    assert role.json()["agent_id"] == named_copy
+    first = await _start(client, pid, role_id)
+    assert first.status_code == 200, first.text
+    store = app.state.factory.conversation_store
+    assert store.get_conversation(first.json()["session_id"]).agent_id == named_copy
+    assert await store.delete_conversation(first.json()["session_id"])
+
+    change: dict[str, Any] = {"host_type": "managed", "workspace": "/work/p"}
+    if later == "replaced":
+        change["agent_id"] = IDENTITY_AGENT_ID
+    changed = await client.patch(f"/v1/projects/{pid}", json={"config": change}, headers=HEADERS)
+    assert changed.status_code == 200, changed.text
+    started = await _start(client, pid, role_id)
+    assert started.status_code == 200, started.text
+    session = store.get_conversation(started.json()["session_id"])
+    assert session is not None and session.agent_id == named_copy
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(
+        pid, identity_key(role_id) or role_id
+    )
+    assert stored is not None and stored.agent_id == named_copy
+    listed = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
+    pm = next(item for item in listed.json()["data"] if item["name"] == "PM")
+    assert pm["agent_id"] == named_copy and pm["agent_is_role_copy"] is False
+    assert app.state.factory.agent_store.get_for_factory(named_copy) is not None

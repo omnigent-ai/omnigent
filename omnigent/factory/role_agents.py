@@ -96,6 +96,12 @@ class PreparedAgent:
 #: built-in's deterministic id — so a predictable shape gives nothing away.
 _ROLE_AGENT_ID_NAMESPACE = uuid.UUID("6d0bc14e-a076-4fcd-9890-6a4561185d9a")
 
+#: The namespace an automatic native copy's id derives in, distinct from the role's
+#: namespace above. A copy of a named default that happens to be a native agent must
+#: never look like an automatic copy: its id is the role's named-default id, and an
+#: automatic copy's id is this one, so the id alone says which the role holds.
+_NATIVE_COPY_ID_NAMESPACE = uuid.UUID("3f9a2c71-6b8e-4d15-9a2f-c4e1b7d05a86")
+
 
 def role_agent_id(
     workspace_id: int, project_id: str, identity_id: str, source_agent_id: str
@@ -245,40 +251,32 @@ def prepare_role_agent(
         return None
 
 
-def native_default_source_id(native_default: Agent) -> str:
-    """The id a native default's copies derive from: the built-in id of its name.
+def native_copy_id(project_id: str, identity_id: str, native_agent_name: str) -> str:
+    """The id of a role's automatic copy of the native default named *native_agent_name*.
 
-    Derived from the native's name, not the row's id, so a copy names the same
-    native default on every server, whatever id its row was seeded under.
+    Derived in its own namespace from the native's built-in id, not its row's id, so
+    the copy names the same native default on every server, and never equals the id
+    of the role's copy of a named default.
     """
-    return builtin_agent_id(native_default.name)
-
-
-def native_copy_id(project_id: str, identity_id: str, native_default: Agent) -> str:
-    """The id of a role's copy of *native_default*, a native agent's row."""
-    return role_agent_id(
-        current_workspace_id(),
-        project_id,
-        identity_id,
-        native_default_source_id(native_default),
-    )
+    return uuid.uuid5(
+        _NATIVE_COPY_ID_NAMESPACE,
+        f"{current_workspace_id()}/{project_id}/{identity_id}/{builtin_agent_id(native_agent_name)}",
+    ).hex
 
 
 def native_role_copy_source(
     project: Project, identity_id: str, agent_id: str | None
 ) -> NativeCodingAgent | None:
-    """The native default *agent_id* is a role's own copy of, or ``None``.
+    """The native default *agent_id* is a role's automatic copy of, or ``None``.
 
-    A pure derivation: the native agents' ids are deterministic
-    (:func:`builtin_agent_id`), so no agent is read. Only a project that names no
-    default has such copies; the role's copy of a named default is not one.
+    A pure derivation: no agent is read. Only the automatic copies' own namespace
+    matches, so a role's copy of a named default is never one, whichever agent it
+    copies.
     """
     if agent_id is None:
         return None
-    workspace_id = current_workspace_id()
     for native in NATIVE_CODING_AGENTS:
-        source_id = builtin_agent_id(native.agent_name)
-        if agent_id == role_agent_id(workspace_id, project.id, identity_id, source_id):
+        if agent_id == native_copy_id(project.id, identity_id, native.agent_name):
             return native
     return None
 
@@ -299,34 +297,33 @@ def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str
     source = default_role_agent(factory, project)
     if source is None:
         return None
-    return _mint_copy_of(factory, project, identity_id, source, source.id)
+    copy_id = role_agent_id(current_workspace_id(), project.id, identity_id, source.id)
+    return _mint_copy_of(factory, project, source, copy_id)
 
 
 def mint_role_copy(
-    factory: RoleAgentSource, project: Project, identity_id: str, source: Agent, source_id: str
+    factory: RoleAgentSource, project: Project, source: Agent, copy_id: str
 ) -> Agent | None:
-    """Store a role's copy of *source* when a session starts, the id deriving from
-    *source_id*: an existing copy is reused, a missing one is minted again under the
-    same id.
+    """Store a role's copy of *source* under *copy_id* when a session starts: an existing
+    copy is reused, a missing one is minted again under the same id.
 
     A failure of any kind returns ``None``: the session then runs *source* by
     reference, and a copy never fails a start.
     """
     try:
-        return _mint_copy_of(factory, project, identity_id, source, source_id)
+        return _mint_copy_of(factory, project, source, copy_id)
     except Exception:
         _logger.warning("Could not give the role its own copy of a default", exc_info=True)
         return None
 
 
 def _mint_copy_of(
-    factory: RoleAgentSource, project: Project, identity_id: str, source: Agent, source_id: str
+    factory: RoleAgentSource, project: Project, source: Agent, agent_id: str
 ) -> Agent | None:
-    """The role's copy of *source*, which the id derives from *source_id*: the existing
-    one when it has it, else a new one."""
+    """The role's copy of *source* under *agent_id*: the existing one when it has it,
+    else a new one."""
     if factory.agent_store is None:
         return None
-    agent_id = role_agent_id(current_workspace_id(), project.id, identity_id, source_id)
     retained = factory.agent_store.get_for_factory(agent_id)
     if retained is not None:
         return retained

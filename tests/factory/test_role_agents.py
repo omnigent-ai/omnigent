@@ -7,6 +7,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,7 +26,7 @@ from omnigent.factory.role_agents import (
     mint_lead_agent,
     mint_role_copy,
     native_copy_id,
-    native_default_source_id,
+    native_role_copy_source,
     role_agent_id,
 )
 from omnigent.factory.runtime import FactoryRuntime
@@ -616,10 +617,14 @@ def test_a_role_claims_its_copy_of_a_native_default_once(
 
     pm = _role(factory, owner, "PM")
     assert pm["agent_id"] is None
-    first = mint_role_copy(factory, project, pm["id"], native, native_default_source_id(native))
-    again = mint_role_copy(factory, project, pm["id"], native, native_default_source_id(native))
+    first = mint_role_copy(
+        factory, project, native, native_copy_id(project_id, pm["id"], CLAUDE_NATIVE_AGENT_NAME)
+    )
+    again = mint_role_copy(
+        factory, project, native, native_copy_id(project_id, pm["id"], CLAUDE_NATIVE_AGENT_NAME)
+    )
     assert first is not None and again is not None and first.id == again.id
-    assert first.id == native_copy_id(project_id, pm["id"], native)
+    assert first.id == native_copy_id(project_id, pm["id"], CLAUDE_NATIVE_AGENT_NAME)
     assert first.project_id == project_id and first.name == CLAUDE_NATIVE_AGENT_NAME
     claimed = factory.identities.claim_role_agent(
         project_id, pm["id"], expected_agent_id=None, agent_id=first.id
@@ -640,7 +645,9 @@ def test_a_role_claims_its_copy_of_a_native_default_once(
     agents.create_user_agent(chosen_id, "chosen", f"{chosen_id}/bundle", owner=OWNER)
     qa = _role(factory, owner, "QA")
     identities.update_identity(factory, owner, qa["id"], agent_id=chosen_id)
-    qa_copy = mint_role_copy(factory, project, qa["id"], native, native_default_source_id(native))
+    qa_copy = mint_role_copy(
+        factory, project, native, native_copy_id(project_id, qa["id"], CLAUDE_NATIVE_AGENT_NAME)
+    )
     assert qa_copy is not None
     lost = factory.identities.claim_role_agent(
         project_id, qa["id"], expected_agent_id=None, agent_id=qa_copy.id
@@ -651,7 +658,29 @@ def test_a_role_claims_its_copy_of_a_native_default_once(
     reviewer = _role(factory, owner, "Reviewer")
     monkeypatch.setattr(role_agents, "_loads_like_the_copy", lambda bundle: False)
     assert (
-        mint_role_copy(factory, project, reviewer["id"], native, native_default_source_id(native))
+        mint_role_copy(
+            factory,
+            project,
+            native,
+            native_copy_id(project_id, reviewer["id"], CLAUDE_NATIVE_AGENT_NAME),
+        )
         is None
     )
-    assert agents.get_for_factory(native_copy_id(project_id, reviewer["id"], native)) is None
+    assert (
+        agents.get_for_factory(
+            native_copy_id(project_id, reviewer["id"], CLAUDE_NATIVE_AGENT_NAME)
+        )
+        is None
+    )
+
+
+def test_an_automatic_native_copy_never_has_a_named_copys_id() -> None:
+    """A role's copy of a named default that is a native agent keeps the named copy's
+    id, so the id alone tells an automatic copy from a copy of a named default."""
+    project_id, identity_id = uuid.uuid4().hex, uuid.uuid4().hex
+    named_id = role_agent_id(
+        current_workspace_id(), project_id, identity_id, builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
+    )
+    automatic_id = native_copy_id(project_id, identity_id, CLAUDE_NATIVE_AGENT_NAME)
+    assert automatic_id != named_id
+    assert native_role_copy_source(SimpleNamespace(id=project_id), identity_id, named_id) is None

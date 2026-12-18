@@ -44,7 +44,6 @@ from omnigent.factory.role_agents import (
     default_role_agent,
     mint_role_copy,
     native_copy_id,
-    native_default_source_id,
     native_role_copy_source,
     role_agent_id,
 )
@@ -157,11 +156,10 @@ async def wait_for_local_role_starts(project_id: str, identity_id: str) -> None:
 
 
 class _CopyClaim(NamedTuple):
-    """A role copy the start must give its role: *source* is copied under an id that
-    derives from *source_id*, the same id a copy of it has always had."""
+    """A role copy the start must give its role: *source* copied under *copy_id*."""
 
     source: Agent
-    source_id: str
+    copy_id: str
 
 
 #: Claim rounds a start may run. A host change during a copy may need one more round;
@@ -808,7 +806,7 @@ async def _start_identity_session(
                     # Run the default by reference until the start claims the role's copy of it.
                     fields["agent_id"] = default.id
                     agent = default
-                    claim = _CopyClaim(default, default.id)
+                    claim = _CopyClaim(default, named_copy_id)
         elif identity.agent_id is None or follows_native_copy:
             host_native = host_native_agent(identity, keep_on_miss=identity.agent_id is not None)
             # A usable copy of the host's default is reused as it is; a missing one is minted
@@ -816,12 +814,14 @@ async def _start_identity_session(
             if host_native is not None and not (
                 agent is not None
                 and agent.id == identity.agent_id
-                and identity.agent_id == native_copy_id(project.id, identity.id, host_native)
+                and identity.agent_id == native_copy_id(project.id, identity.id, host_native.name)
             ):
                 # Run it by reference until the start claims the role's copy of it.
                 fields["agent_id"] = host_native.id
                 agent = host_native
-                claim = _CopyClaim(host_native, native_default_source_id(host_native))
+                claim = _CopyClaim(
+                    host_native, native_copy_id(project.id, identity.id, host_native.name)
+                )
         if not (fields.get("agent_id") or project.config.get("agent_id")):
             # A chosen agent that is gone or unusable, with no project default to fall back on.
             raise OmnigentError(
@@ -860,7 +860,7 @@ async def _start_identity_session(
         never a CONFLICT.
         """
         try:
-            copy = mint_role_copy(factory, project, identity.id, claim.source, claim.source_id)
+            copy = mint_role_copy(factory, project, claim.source, claim.copy_id)
             if copy is None:
                 return None
             return factory.identities.claim_role_agent(
