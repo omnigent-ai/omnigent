@@ -65,7 +65,8 @@ import httpx
 from omnigent.harnesses.qwen_native.bridge import (
     clear_turn_interrupted,
     events_file_path,
-    turn_was_interrupted,
+    mark_turn_interrupted,
+    take_turn_interrupted,
 )
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 
@@ -182,6 +183,7 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
 
 def clear_qwen_bridge_state(bridge_dir: Path) -> None:
     """Remove the persisted forward cursor so a re-created terminal starts clean."""
+    clear_turn_interrupted(bridge_dir)
     with contextlib.suppress(OSError):
         (bridge_dir / _STATE_FILE).unlink()
 
@@ -469,12 +471,16 @@ async def _deliver_forward_actions(
         if isinstance(action, _MirrorItem):
             await _post_conversation_item(client, session_id=session_id, item=action)
         else:
-            interrupted = turn_was_interrupted(bridge_dir)
-            await _post_external_session_status(
-                client, session_id=session_id, terminal=action, interrupted=interrupted
-            )
-            if interrupted:
-                clear_turn_interrupted(bridge_dir)
+            # Taken before the await, so an interrupt that arrives meanwhile marks the next turn.
+            interrupted = take_turn_interrupted(bridge_dir)
+            try:
+                await _post_external_session_status(
+                    client, session_id=session_id, terminal=action, interrupted=interrupted
+                )
+            except BaseException:
+                if interrupted:
+                    mark_turn_interrupted(bridge_dir)
+                raise
         seen[action.uuid] = None
         state.seen_uuids = list(seen)
         state.last_assistant_text = _assistant_text_after_action(state.last_assistant_text, action)

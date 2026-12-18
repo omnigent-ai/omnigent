@@ -849,6 +849,32 @@ async def test_an_interrupted_turn_end_is_not_reported_as_a_confirmed_completion
     assert following["turn_completed"] is True
 
 
+async def test_a_failed_turn_end_post_keeps_the_interrupt_for_its_retry(tmp_path: Path) -> None:
+    """The retried edge of an interrupted turn must still go out unconfirmed."""
+
+    class _FailingOnceClient(_RecordingClient):
+        async def post(self, url: str, *, json: dict) -> httpx.Response:
+            if not self.posts:
+                self.posts.append((url, {}))
+                raise httpx.ConnectError("server unavailable")
+            return await super().post(url, json=json)
+
+    client = _FailingOnceClient()
+    state = _ForwardState(offset=0, seen_uuids=[])
+    turn_end = fwd._TerminalStatus(uuid="t1", status="idle", output="", response_id="qwen:t1")
+    qnb.mark_turn_interrupted(tmp_path)
+
+    with pytest.raises(httpx.ConnectError):
+        await fwd._deliver_forward_actions(  # type: ignore[arg-type]
+            client, session_id="conv_1", bridge_dir=tmp_path, state=state, actions=[turn_end]
+        )
+    await fwd._deliver_forward_actions(  # type: ignore[arg-type]
+        client, session_id="conv_1", bridge_dir=tmp_path, state=state, actions=[turn_end]
+    )
+
+    assert "turn_completed" not in client.posts[-1][1]["data"]
+
+
 async def test_partial_batch_failure_retries_only_terminal_with_buffered_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
