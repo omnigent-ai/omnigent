@@ -168,6 +168,22 @@ describe("Space in the sidebar", () => {
       expect(linkSpaceToSession).toHaveBeenCalledWith("kpi", "session-kpi", true, {});
     });
 
+    it("leaves the newer space showing beside a session both open beside", async () => {
+      renderWithSpaces(<SpaceSidebarNav active={false} />, { path: "/c/another" });
+      await clickPin("Launch board");
+      await clickPin("KPI story");
+      await waitFor(() => expect(answers.size).toBe(2));
+      await act(async () => answers.get("kpi")?.("session-shared"));
+      const location = screen.getByLabelText("location");
+      await waitFor(() => expect(location).toHaveTextContent("/c/session-shared?space=kpi"));
+
+      // The older space's answer names the same session: it links nothing and picks no tab there.
+      await act(async () => answers.get("board")?.("session-shared"));
+      expect(linkSpaceToSession).not.toHaveBeenCalledWith("board", expect.anything(), true, {});
+      expect(useSpaceRailRequest.getState().requested?.key).toBe(spaceRailKey("kpi"));
+      expect(location).toHaveTextContent("/c/session-shared?space=kpi");
+    });
+
     it("doesn't start an open whose space answers after a newer one", async () => {
       let answerBoard: (space: ReturnType<typeof spaceFixture>) => void = () => {};
       vi.mocked(getSpace).mockImplementation(async (spaceId) =>
@@ -205,8 +221,11 @@ describe("Space in the sidebar", () => {
       fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
       const location = screen.getByLabelText("location");
       expect(location).toHaveTextContent(/^\/c\/elsewhere$/);
-      await act(async () => answers.get("kpi")?.("session-kpi"));
+      // Its answer names the page the viewer went to: the space still doesn't take it over.
+      await act(async () => answers.get("kpi")?.("elsewhere"));
       expect(location).toHaveTextContent(/^\/c\/elsewhere$/);
+      expect(linkSpaceToSession).not.toHaveBeenCalled();
+      expect(useSpaceRailRequest.getState().requested).toBeNull();
     });
 
     it("doesn't show the space's page after a failure once the viewer went elsewhere", async () => {
@@ -274,7 +293,8 @@ describe("Space in the sidebar", () => {
         );
       }
       vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: pins, hasOwned: true });
-      // A click that can't open the space shows the space's own page, which makes its row current.
+      // These journeys only need a clicked row to become current, not a session to open: with
+      // its details unreadable, a click shows the space's own page, which makes the row current.
       vi.mocked(getSpace).mockRejectedValue(new Error("unavailable"));
     });
     afterEach(() => vi.restoreAllMocks());

@@ -107,8 +107,9 @@ export function useOpenSpaceInPlace(): {
       // Only the first move checks the page: a later one (the server naming another session)
       // replaces the page this one opened, and the open checks for itself that it still stands.
       let moved = false;
+      const wanted = () => (moved ? latest() : stillHere());
       const go = (url: string) => {
-        if (moved ? !latest() : !stillHere()) return;
+        if (!wanted()) return;
         const path = appPathFromUrl(url);
         navigate(fullScreen ? withSpaceFullScreen(path, spaceId) : path, { replace: moved });
         moved = true;
@@ -129,6 +130,7 @@ export function useOpenSpaceInPlace(): {
             fullScreen,
             loadedRows: current.current.loadedRows,
             queryClient,
+            wanted,
           }).done;
         })
         .catch(showFailure)

@@ -29,8 +29,11 @@ export function startSpaceOpen(
     fullScreen,
     loadedRows,
     queryClient,
+    wanted,
   }: {
     fullScreen: boolean;
+    /** Whether the open is still wanted; once false, it changes nothing more. */
+    wanted?: () => boolean;
     /** The sessions the sidebar has loaded: a session among them exists. */
     loadedRows: readonly Conversation[] | undefined;
     queryClient: QueryClient;
@@ -50,8 +53,11 @@ export function startSpaceOpen(
   if (known !== null && shownThere) {
     return {
       atKnownSession: true,
-      done: openSpaceAtKnownSession(space, known, open, { fullScreen }),
+      done: openSpaceAtKnownSession(space, known, open, { fullScreen, wanted }),
     };
   }
-  return { atKnownSession: false, done: openSpaceFullScreen(space, open, { fullScreen }) };
+  return {
+    atKnownSession: false,
+    done: openSpaceFullScreen(space, open, { fullScreen, wanted }),
+  };
 }
