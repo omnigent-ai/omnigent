@@ -889,6 +889,10 @@ class _PiNativeLaunchConfig:
     :param reasoning_effort: Persisted per-session effort, e.g. ``"high"``.
         Consumed by the pi-native launch as ``--thinking``; ``None`` leaves
         Pi's model default in place.
+    :param context_window: Agent's effective context window in tokens from the
+        session snapshot, or ``None`` when unset. Consumed by the qwen-native
+        launch to convey the configured window to Qwen Code (via a System-scope
+        settings file); other paths ignore it.
     :param native_usage_baseline: Server-recorded own-session tokens for Pi
         restarts that lost their local bridge state; absent on older servers.
     """
@@ -902,6 +906,7 @@ class _PiNativeLaunchConfig:
     fork_carry_history: bool = False
     model_override: str | None = None
     reasoning_effort: str | None = None
+    context_window: int | None = None
     native_usage_baseline: dict[str, int | float] | None = None
 
 
@@ -1549,6 +1554,17 @@ async def _pi_native_launch_config(
                 f"Invalid model_override for session {session_id!r}: {exc}"
             ) from exc
     reasoning_effort = snapshot.get("reasoning_effort")
+    # The snapshot's ``context_window`` is already the effective window; accept an
+    # explicit ``effective_context_window`` too. Only a positive int is
+    # meaningful, so anything else leaves the harness default.
+    raw_context_window = snapshot.get("effective_context_window", snapshot.get("context_window"))
+    context_window = (
+        raw_context_window
+        if isinstance(raw_context_window, int)
+        and not isinstance(raw_context_window, bool)
+        and raw_context_window > 0
+        else None
+    )
     baseline = snapshot.get("native_usage_baseline")
     usage_fields = (
         "cumulative_input_tokens",
@@ -1582,6 +1598,7 @@ async def _pi_native_launch_config(
         reasoning_effort=reasoning_effort
         if isinstance(reasoning_effort, str) and reasoning_effort
         else None,
+        context_window=context_window,
         native_usage_baseline=native_usage_baseline,
     )
 
