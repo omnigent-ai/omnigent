@@ -273,9 +273,9 @@ export function FactoryRulesOverview({
         </Section>
       </div>
       <div hidden={selected !== "approvals"} className="space-y-4">
-        <h3 className="text-lg font-medium">Who approves what</h3>
+        <h3 className="text-lg font-medium">Approvals</h3>
         {work && approvals ? (
-          <Section title="Approvals">
+          <Section title="Approval rules">
             <FactoryApprovalRules
               key={projectId}
               projectId={projectId}
