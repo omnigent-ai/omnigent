@@ -5,15 +5,19 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
-import { Minimize2Icon } from "lucide-react";
+import { GripHorizontalIcon, Minimize2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
+  clampSpaceComposerPosition,
   closeSpaceComposerDock,
+  moveSpaceComposerDock,
   spaceComposerPosition,
   spaceDraftLabel,
   reopenSpaceComposerDock,
@@ -34,6 +38,12 @@ const WIDTH = 576;
 
 // How many frames of each session and space pair are mounted, for closing on navigation.
 const mountedFrames = new Map<string, number>();
+
+// Controls in the popover's top row: pressing one uses it rather than moving the popover.
+const ROW_CONTROLS = 'button, a, input, textarea, select, [role="button"], [contenteditable]';
+// How far an arrow key moves the popover, and with Shift.
+const KEY_STEP = 16;
+const KEY_STEP_LARGE = 64;
 
 // Menus and dialogs the composer opens render outside the popover; a click there stays in it.
 const COMPOSER_LAYERS =
@@ -203,7 +213,53 @@ function PopoverFrame({
     };
   }, []);
 
-  const position = spaceComposerPosition(area, anchor, size);
+  // Moved by the viewer, it stays where they put it, kept inside the space as that resizes.
+  const moved = useSpaceComposerDock((state) => state.moved);
+  const position = moved
+    ? clampSpaceComposerPosition(moved, area, size)
+    : spaceComposerPosition(area, anchor, size);
+  const drag = useRef<{ pointerId: number; x: number; y: number; left: number; top: number }>(null);
+  const moveTo = (left: number, top: number) =>
+    moveSpaceComposerDock(clampSpaceComposerPosition({ left, top }, area, size));
+  const startDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (isMobile || event.button !== 0) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest(ROW_CONTROLS) && !target.closest("[data-composer-grip]")) return;
+    // Keeps the drag from selecting text; the grip still takes focus for its arrow keys.
+    event.preventDefault();
+    if (target?.closest("[data-composer-grip]")) (target.closest("button") as HTMLElement).focus();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    drag.current = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      left: position.left,
+      top: position.top,
+    };
+  };
+  const continueDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const start = drag.current;
+    if (start?.pointerId !== event.pointerId) return;
+    moveTo(start.left + event.clientX - start.x, start.top + event.clientY - start.y);
+  };
+  const endDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (drag.current?.pointerId !== event.pointerId) return;
+    drag.current = null;
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
+  };
+  const moveByKey = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    const step = event.shiftKey ? KEY_STEP_LARGE : KEY_STEP;
+    const delta: Record<string, [number, number]> = {
+      ArrowLeft: [-step, 0],
+      ArrowRight: [step, 0],
+      ArrowUp: [0, -step],
+      ArrowDown: [0, step],
+    };
+    const by = delta[event.key];
+    if (!by) return;
+    event.preventDefault();
+    moveTo(position.left + by[0], position.top + by[1]);
+  };
   return (
     <div
       ref={frameRef}
@@ -244,7 +300,37 @@ function PopoverFrame({
       {/* A phone has no Open session menu over the space: the composer's host, permission and
       harness controls show in the sheet instead. */}
       {isMobile && <SheetControls sessionId={sessionId} />}
-      <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
+      {/* On a desktop the top row moves the popover, so the space under it can be read. A
+      double-click puts it back by the selection. */}
+      <div
+        data-testid="space-composer-drag-handle"
+        onPointerDown={startDrag}
+        onPointerMove={continueDrag}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onDoubleClick={(event) => {
+          if (isMobile) return;
+          const target = event.target instanceof Element ? event.target : null;
+          if (target?.closest(ROW_CONTROLS) && !target.closest("[data-composer-grip]")) return;
+          moveSpaceComposerDock(null);
+        }}
+        className={cn(
+          "flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground",
+          !isMobile && "cursor-grab touch-none select-none active:cursor-grabbing",
+        )}
+      >
+        {!isMobile && (
+          <button
+            type="button"
+            data-composer-grip
+            aria-label="Move the reply box"
+            title="Drag to move · arrow keys move it · double-click puts it back"
+            onKeyDown={moveByKey}
+            className="-ml-1 flex h-5 w-6 shrink-0 cursor-grab items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none active:cursor-grabbing"
+          >
+            <GripHorizontalIcon aria-hidden className="size-3.5" />
+          </button>
+        )}
         <span className="min-w-0 flex-1 truncate">
           {parked ? (
             <span role="alert" className="text-destructive">
