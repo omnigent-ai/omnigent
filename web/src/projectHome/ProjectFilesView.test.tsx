@@ -87,6 +87,16 @@ function stubIntersectionObservers() {
 }
 
 describe("Factory files", () => {
+  it("uses the shared empty state for an empty folder", async () => {
+    await serve();
+    mount(
+      <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />,
+      undefined,
+      ["/?folder=design%2Fresearch"],
+    );
+    expect(await screen.findByText("This folder is empty.")).toBeInTheDocument();
+  });
+
   it("bounds automatic loading and preserves a fallback after a sparse page", async () => {
     const observer = stubIntersectionObservers();
     const state = await serve();
@@ -914,9 +924,10 @@ describe("Factory files", () => {
     state.onRequest = undefined;
     fireEvent.click(remove);
     click("Delete permanently");
-    await screen.findByText("No files loaded in this folder.");
+    await waitFor(() => expect(remove).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Open folder design" })).toBeInTheDocument();
+    expect(screen.queryByText("This folder is empty.")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(remove).not.toBeInTheDocument();
   });
 
   it("closes a hosted file opened while its row deletion was pending", async () => {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, FolderIcon, XIcon } from "lucide-react";
+import { FolderIcon, XIcon } from "lucide-react";
+import { FILE_TREE_THEME } from "@/components/file-tree/fileTreeStyle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -264,47 +265,51 @@ export function ProjectFilesView({
                 disabled={remove.isPending}
                 onClick={() => remove.mutate(folder)}
               >
-                Remove folder placeholder
+                Remove folder
               </Button>
               <p className="text-xs text-muted-foreground">
-                Removing a folder placeholder keeps its files and subfolders.
+                Files and subfolders are kept. Only empty folders are removed.
               </p>
             </div>
           )}
           {create.isError && <FileError error={create.error} />}
           {remove.isError && <FileError error={remove.error} />}
-          <nav aria-label="Folders" className="divide-y rounded-lg border empty:hidden">
-            {children.map((path) => (
-              <button
-                key={path}
-                type="button"
-                aria-label={`Open folder ${path.slice(path.lastIndexOf("/") + 1)}`}
-                className="flex w-full items-center gap-3 p-3 text-left text-sm hover:bg-muted/50"
-                onClick={() => changeFolder(path)}
-              >
-                <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 break-words">
-                  {path.slice(path.lastIndexOf("/") + 1)}
-                </span>
-                <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
-              </button>
-            ))}
-          </nav>
-          <FilePages query={folders} label="folders" />
-          {visible.length > 0 && (
-            <ProjectFileList
-              projectId={projectId}
-              onDeleted={(id) => {
-                onDeleted(id);
-                notifyProjectFileDeleted(projectId, id);
-              }}
-              files={visible}
-              onOpen={openFile}
-              canEdit={writable}
-            />
-          )}
-          {!files.isPending && !files.isError && visible.length === 0 && (
-            <p className="text-sm text-muted-foreground">No files loaded in this folder.</p>
+          <div data-workspace-file-list style={FILE_TREE_THEME} className="-mx-4 shrink-0">
+            <nav aria-label="Folders" className="empty:hidden">
+              {children.map((path) => (
+                <button
+                  key={path}
+                  type="button"
+                  data-file-list-row
+                  title={path.slice(path.lastIndexOf("/") + 1)}
+                  aria-label={`Open folder ${path.slice(path.lastIndexOf("/") + 1)}`}
+                  className="text-left"
+                  style={{ width: "calc(100% - 2 * var(--trees-item-margin-x))" }}
+                  onClick={() => changeFolder(path)}
+                >
+                  <FolderIcon data-file-list-icon className="text-muted-foreground" />
+                  <span data-file-list-name className="min-w-0 flex-1">
+                    {path.slice(path.lastIndexOf("/") + 1)}
+                  </span>
+                </button>
+              ))}
+            </nav>
+            <FilePages query={folders} label="folders" />
+            {visible.length > 0 && (
+              <ProjectFileList
+                projectId={projectId}
+                onDeleted={(id) => {
+                  onDeleted(id);
+                  notifyProjectFileDeleted(projectId, id);
+                }}
+                files={visible}
+                onOpen={openFile}
+                canEdit={writable}
+              />
+            )}
+          </div>
+          {!files.isPending && !files.isError && visible.length === 0 && children.length === 0 && (
+            <p className="text-sm text-muted-foreground">This folder is empty.</p>
           )}
           <AutoFilePages
             key={`${projectId}:${folder}`}
