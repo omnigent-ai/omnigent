@@ -181,7 +181,7 @@ def test_session_grid_drag_persist_live_updates_and_close(
         )
         page.set_viewport_size({"width": 2000, "height": 1000})
         # The grid journey needs every accessible row, including its read-only session.
-        page.add_init_script("localStorage.setItem('omnigent:sidebar-owner', 'all')")
+        page.add_init_script("localStorage.setItem('omnigent:sidebar-owner:v2', 'all')")
         page.goto(sessions[0].url)
         expect(page.get_by_text("Transcript 0", exact=True)).to_be_visible()
         page.get_by_role("button", name="Expand right panel", exact=True).click()

@@ -23,9 +23,9 @@ import dataclasses
 import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -68,6 +68,8 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
     HostImportLocalDoneFrame,
+    HostImportLocalProgressFrame,
+    HostImportLocalProgressStopFrame,
     HostImportLocalSessionChunkFrame,
     HostImportLocalSessionFrame,
     HostInstallHarnessResultFrame,
@@ -93,6 +95,7 @@ from omnigent.host.frames import (
     HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
     decode_host_frame,
+    decode_imported_local_session_json,
     encode_host_frame,
 )
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
@@ -104,7 +107,11 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_frame,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.feature_flags import HarnessInstallGate, harness_install_enabled
+from omnigent.server.feature_flags import (
+    HarnessInstallGate,
+    harness_install_enabled,
+    import_progress_enabled,
+)
 from omnigent.server.host_registry import (
     HostConnection,
     HostRegistry,
@@ -113,7 +120,7 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import HostNameConflictError, HostStore
 
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -664,15 +671,18 @@ def create_host_tunnel_router(
                             cleanup_tasks.append(account_probe_task)
                         for task in cleanup_tasks:
                             task.cancel()
-                        with anyio.move_on_after(
-                            _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
-                        ) as cleanup_scope:
-                            try:
+                        try:
+                            with anyio.move_on_after(
+                                _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
+                            ) as cleanup_scope:
                                 await asyncio.gather(
                                     *cleanup_tasks,
                                     return_exceptions=True,
                                 )
-                            finally:
+                        finally:
+                            with anyio.move_on_after(
+                                _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
+                            ) as offline_scope:
                                 # A replaced connection must not mark its successor offline.
                                 if host_registry.deregister(host_id, conn=conn):
                                     offline_cancelled = threading.Event()
@@ -689,7 +699,7 @@ def create_host_tunnel_router(
                                         )
                                     finally:
                                         offline_cancelled.set()
-                        if cleanup_scope.cancel_called:
+                        if cleanup_scope.cancel_called or offline_scope.cancel_called:
                             # The row ages out via its liveness TTL if persistence stalls.
                             _logger.warning("Timed out cleaning up host %s", host_id)
                     finally:
@@ -742,12 +752,27 @@ def create_host_tunnel_router(
                         )
         except Exception as exc:
             disconnect_error = exc
-            _logger.exception(
-                "Host tunnel error for %s",
-                host_id,
-                extra=debug_event("host_tunnel", phase="error", stage=stage, **connection_attrs()),
-            )
-            retryable = stage in {"registration", "registry", "connected"}
+            name_conflict = isinstance(exc, HostNameConflictError)
+            if name_conflict:
+                _logger.warning(
+                    "Refusing host %s registration: %s",
+                    host_id,
+                    exc,
+                    extra=debug_event(
+                        "host_tunnel", phase="error", stage=stage, **connection_attrs()
+                    ),
+                )
+            else:
+                _logger.exception(
+                    "Host tunnel error for %s",
+                    host_id,
+                    extra=debug_event(
+                        "host_tunnel", phase="error", stage=stage, **connection_attrs()
+                    ),
+                )
+            retryable = not name_conflict and stage in {"registration", "registry", "connected"}
+            close_code = 4009 if name_conflict else 4005
+            close_reason = "duplicate host name" if name_conflict else "host connection failed"
             await _send_connection_error(
                 ws,
                 stage=stage,
@@ -755,10 +780,10 @@ def create_host_tunnel_router(
                 retryable=retryable,
             )
             if conn is not None:
-                conn.close_requested_code = 4005
-                conn.close_requested_reason = "host connection failed"
+                conn.close_requested_code = close_code
+                conn.close_requested_reason = close_reason
             with contextlib.suppress(Exception):
-                await ws.close(code=4005, reason="host connection failed")
+                await ws.close(code=close_code, reason=close_reason)
             if conn is not None:
                 if host_registry.deregister(host_id, conn=conn):
                     await asyncio.to_thread(host_store.set_offline, host_id)
@@ -888,7 +913,10 @@ async def _sender_loop(ws: WebSocket, conn: HostConnection) -> None:
             return
         conn.diagnostics.dequeued(frame)
         try:
-            await conn.diagnostics.send(ws.send_text, frame.data, app_ping_ts=frame.app_ping_ts)
+            # Host tunnels queue only JSON text; binary request-body chunks
+            # exist only on runner tunnels.
+            data = cast(str, frame.data)
+            await conn.diagnostics.send(ws.send_text, data, app_ping_ts=frame.app_ping_ts)
         except RuntimeError:
             if WebSocketState.DISCONNECTED in (ws.application_state, ws.client_state):
                 # A local close (ping timeout, retire) or the peer's close won the
@@ -899,8 +927,14 @@ async def _sender_loop(ws: WebSocket, conn: HostConnection) -> None:
             raise
 
 
-def _import_session_queue_payload(total: int, session: HostImportedLocalSession) -> dict[str, Any]:
-    """Build the pending-import queue payload for one streamed session."""
+def _import_session_queue_payload(
+    total: int, session: HostImportedLocalSession, serialized_chars: int
+) -> dict[str, Any]:
+    """Build the pending-import queue payload for one streamed session.
+
+    ``serialized_chars`` is the length of the session as the host sent it. The import
+    loop sizes a save by it rather than encoding the items again.
+    """
     return {
         "total": total,
         "external_session_id": session.external_session_id,
@@ -909,7 +943,88 @@ def _import_session_queue_payload(total: int, session: HostImportedLocalSession)
         "title": session.title,
         "source": session.source,
         "archived": session.archived,
+        "serialized_chars": serialized_chars,
     }
+
+
+class LazyImportSessionPayload(Mapping[str, Any]):
+    """A reassembled chunked session's queue payload, decoded on first read.
+
+    The host sends a batch faster than the server saves it, so the queue holds
+    every session read so far. Chunked ones are the large ones, and decoded they
+    take several times their JSON in memory, so they wait as text until the import
+    loop takes one to save it (:meth:`take`). One that fails to decode reads as the
+    ``{"total": ...}`` placeholder the import loop counts as one failed session, as an
+    eagerly decoded one did. ``total`` is read without decoding.
+    """
+
+    __slots__ = ("_decoded", "_host_id", "_serialized_chars", "_text", "_total")
+
+    def __init__(self, total: int, text: str, host_id: str) -> None:
+        self._total = total
+        self._text: str | None = text
+        # Kept after the text is released: a save is sized by it once the session is taken.
+        self._serialized_chars = len(text)
+        self._host_id = host_id
+        self._decoded: dict[str, Any] | None = None
+
+    def _payload(self) -> dict[str, Any]:
+        if self._decoded is None:
+            text, self._text = self._text, None
+            try:
+                session = decode_imported_local_session_json(text or "")
+            except ValueError as exc:
+                _logger.warning(
+                    "Host %s sent an unusable chunked import session: %s",
+                    self._host_id,
+                    exc,
+                )
+                self._decoded = {"total": self._total}
+            else:
+                self._decoded = _import_session_queue_payload(
+                    self._total, session, self._serialized_chars
+                )
+        return self._decoded
+
+    def take(self) -> dict[str, Any]:
+        """Decode and hand the payload over, keeping no reference to it.
+
+        Whatever still holds this object (a queue entry, a frame local) then pins
+        nothing while the save runs. Call once.
+        """
+        payload = self._payload()
+        self._decoded = {"total": self._total}
+        return payload
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "total":
+            return self._total
+        return self._payload()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._payload())
+
+    def __len__(self) -> int:
+        return len(self._payload())
+
+
+def _stop_import_progress_if_gated_off(
+    host_registry: HostRegistry, conn: HostConnection, request_id: str
+) -> None:
+    """Stop a host's progress frames for an import once ``import_progress`` is off.
+
+    Called as each progress frame arrives, so the stop does not wait for the import's
+    saves to free a slot. Only an import that asked for progress is checked, and the
+    stop is sent once.
+    """
+    if request_id not in conn.pending_import_progress or import_progress_enabled():
+        return
+    conn.pending_import_progress.discard(request_id)
+    with contextlib.suppress(ConnectionError):
+        host_registry.send_text(
+            conn,
+            encode_host_frame(HostImportLocalProgressStopFrame(request_id=request_id)),
+        )
 
 
 async def _recover_sessions(
@@ -1435,7 +1550,11 @@ async def _receive_loop(
             queue = conn.pending_import_local.get(frame.request_id)
             if queue is not None:
                 queue.put_nowait(
-                    ("session", _import_session_queue_payload(frame.total, frame.session))
+                    (
+                        "session",
+                        # The frame's text, envelope included, is at least the session's own JSON.
+                        _import_session_queue_payload(frame.total, frame.session, len(raw)),
+                    )
                 )
             continue
         if isinstance(frame, HostImportLocalSessionChunkFrame):
@@ -1468,7 +1587,7 @@ async def _receive_loop(
                 if request_id != frame.request_id
             )
             try:
-                session = assembler.add(
+                session_json = assembler.add_text(
                     frame,
                     budget=IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS - buffered_elsewhere,
                 )
@@ -1483,9 +1602,22 @@ async def _receive_loop(
                 # (and the rest of the batch) alive.
                 queue.put_nowait(("session", {"total": frame.total}))
                 continue
-            if session is None:
+            if session_json is None:
                 continue
-            queue.put_nowait(("session", _import_session_queue_payload(frame.total, session)))
+            queue.put_nowait(
+                ("session", LazyImportSessionPayload(frame.total, session_json, host_id))
+            )
+            continue
+        if isinstance(frame, HostImportLocalProgressFrame):
+            queue = conn.pending_import_local.get(frame.request_id)
+            if queue is not None:
+                queue.put_nowait(
+                    (
+                        "progress",
+                        {"done": frame.done, "total": frame.total, "skipped": frame.skipped},
+                    )
+                )
+            _stop_import_progress_if_gated_off(host_registry, conn, frame.request_id)
             continue
         if isinstance(frame, HostImportLocalDoneFrame):
             queue = conn.pending_import_local.get(frame.request_id)
@@ -1503,6 +1635,8 @@ async def _receive_loop(
                             "error": frame.error,
                             "failed": frame.failed,
                             "failures": frame.failures,
+                            "skipped": frame.skipped,
+                            "import_code": frame.import_code,
                         },
                     )
                 )

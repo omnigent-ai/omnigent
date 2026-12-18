@@ -2,7 +2,8 @@
 
 Factory projects with explicit beta availability show Rules beside Board and
 Summary. Board stays the default. Rules reads existing settings and bounded
-identity/share pages; edits remain in the existing dialogs.
+identity/share pages. Only project owners can edit work rules inline under
+**Who approves what**.
 
 ## Sub-features
 
@@ -23,7 +24,12 @@ identity/share pages; edits remain in the existing dialogs.
   instructions; Stages shows the stages/review stage; Who approves what shows
   configured ticket kinds, start guidance, landing profiles and team routing.
   Ownership & access shows the caller's access and permitted sharing details;
-  Advanced holds Session defaults. Rules does not infer effective sign-off policy
+  Advanced holds Session defaults: Managers pick Default model and Default effort
+  from dropdowns filled from the project agent's model list and its supported
+  levels, or every level when those aren't known. A saved value the lists lack
+  still shows. With no model list available to the viewer, the model dropdown
+  says so and offers only Agent default and the saved model.
+  Rules does not infer effective sign-off policy
   or product approvers; unsupported fields are explicitly unavailable.
   Invalid stored work rules are shown as needing owner repair, separately from an
   older server that does not return work rules.
@@ -53,8 +59,9 @@ identity/share pages; edits remain in the existing dialogs.
   owner-only here. Rules opens Share and Team from the board’s own state
   (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
   Rules hosts the existing Stages, project settings and dedicated Mandate
-  dialogs; the header also opens the Mandate dialog. Work-rule editing and
-  effective-policy explanations are unavailable.
+  dialogs. The header also opens the Mandate dialog.
+- Only owners can use **Rules → Who approves what → Edit work rules**.
+  Once saved, tighter filing, landing and sign-off requirements cannot be undone.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
@@ -67,8 +74,9 @@ identity/share pages; edits remain in the existing dialogs.
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Rules. Choose a section in Rules'
-navigation, or use Copy URL in Ownership & access to share that section.
-An authorized Edit link opens the existing dialog. Switch views with an
+navigation, or use Copy URL in Ownership & access to share that section. A role's
+**Edit** on the Lead's team card in chat opens that role in Agent teams.
+Under **Who approves what**, owners can choose **Edit work rules**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 

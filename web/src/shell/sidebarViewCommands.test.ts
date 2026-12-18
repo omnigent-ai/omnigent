@@ -50,7 +50,6 @@ describe("sidebarViewChoices", () => {
     expect(choices({ multiUser: false }).result.display.map((choice) => choice.value)).toEqual([
       "all",
       "mine",
-      "none",
     ]);
   });
 
@@ -82,7 +81,7 @@ describe("sidebarViewCommands", () => {
     const commands = sidebarViewCommands(result);
     expect(settingValues(commands)).toEqual({
       "Session List: Group by": "Default",
-      "Sidebar: Owner": "Me and Others",
+      "Sidebar: Owner": "All",
       "Session List: Archived": "Off",
       "Session List: Sort by": "Updated",
       "Session List: Property visibility: Last Updated Time": "Off",
@@ -105,14 +104,13 @@ describe("sidebarViewCommands", () => {
   it("offers Owner and Archived while grouping is unavailable", () => {
     const commands = sidebarViewCommands(choices({ view: null, filter: "mine" }).result);
     expect(settingValues(commands)).toEqual({
-      "Sidebar: Owner": "Me",
+      "Sidebar: Owner": "Mine",
       "Session List: Archived": "Off",
     });
     expect(settingIn(commands, "Sidebar: Owner").choices.map((choice) => choice.label)).toEqual([
-      "Me and Others",
-      "Me",
+      "All",
+      "Mine",
       "Others",
-      "None",
     ]);
   });
 });
