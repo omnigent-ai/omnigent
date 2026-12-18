@@ -52,6 +52,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "sandbox_profiles": False,
         "usage_page": False,
         "harness_install": False,
+        "harness_logins": False,
         "canvas": False,
         "import_review": False,
         "sidebar_grouping_ui": True,

@@ -137,7 +137,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Check and reactivate registered Daytona snapshots before sandbox creation",
         owner="server",
         review_by_release="0.32.0",
-        frontend_visible=False,
         default_enabled=False,
     ),
     FeatureDefinition(
@@ -148,7 +147,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
-        frontend_visible=False,
         default_enabled=True,
     ),
     FeatureDefinition(
@@ -159,7 +157,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
-        frontend_visible=False,
         default_enabled=False,
     ),
     FeatureDefinition(
@@ -170,7 +167,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
-        frontend_visible=False,
         default_enabled=False,
     ),
     FeatureDefinition(
@@ -218,7 +214,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
-        frontend_visible=False,
         follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
@@ -285,7 +280,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
-        frontend_visible=False,
         follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
@@ -704,7 +698,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
-        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.SCHEDULED_RUN_SANDBOX_CLEANUP,
@@ -725,7 +718,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
-        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.COMPARISON_PATCH_DIFFS,
@@ -774,7 +766,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
-        frontend_visible=False,
         default_enabled=False,
     ),
 )

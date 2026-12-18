@@ -2711,9 +2711,10 @@ def create_app(
         and Slack channel links, called with the owner's id on each create. ``None`` allows
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
-    :param factory_owns_project: Nonblocking local project ownership check for the Factory
-        outbox. With it each replica polls every minute. Without it all projects are eligible
-        and the usual scanner election and local wakes apply.
+    :param factory_owns_project: Nonblocking local ownership check for the Factory outbox
+        and deleted-project sweep. It must resolve deleted ids too. With it each replica
+        polls the outbox every minute and sweeps its projects every ten minutes. Without
+        it all projects are eligible and the usual scanner election and local wakes apply.
     :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
@@ -3292,7 +3293,9 @@ def create_app(
             if factory_inputs is not None:
                 factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
-            app.state.factory.start_beta_retention(enabled=factory_background_open)
+            app.state.factory.start_beta_retention(
+                enabled=factory_background_open, owns_project=factory_owns_project
+            )
             if app.state.factory is not None
             else None
         )
@@ -3534,6 +3537,11 @@ def create_app(
         if stuck_tool_calls is not None and conversation_store is not None:
             conversation_store.stuck_tool_call_cleanup_enabled = factory_background_open
             stuck_tool_calls.start()
+        # Harness-login refresh sweep: starts only when its default-off
+        # flag is already on; later toggles start it from vend/status.
+        _harness_sweeper = getattr(app_inst.state, "harness_login_refresh_sweeper", None)
+        if _harness_sweeper is not None:
+            _harness_sweeper.ensure_started()
         # Startup is done; uvicorn starts serving once this lifespan yields.
         froze_startup_heap = _freeze_startup_heap()
         try:
@@ -3543,6 +3551,9 @@ def create_app(
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()
+            _harness_sweeper = getattr(app_inst.state, "harness_login_refresh_sweeper", None)
+            if _harness_sweeper is not None:
+                await _harness_sweeper.stop()
             if stuck_tool_calls is not None:
                 if conversation_store is not None:
                     conversation_store.stuck_tool_call_cleanup_enabled = None
@@ -4057,6 +4068,22 @@ def create_app(
             _harness_config.enabled = lambda: app.state.feature_flags.enabled(
                 Feature.HARNESS_LOGINS
             )
+    # Background refresh sweep for harness logins: constructed inert and
+    # started lazily (lifespan / vend / status activity) only while the
+    # default-off flag is on, so the off path runs no loop or queries.
+    from omnigent.server.harness_logins import HarnessLoginRefreshSweeper
+
+    _harness_pairs = [
+        (_cfg, _store)
+        for _cfg, _store in (harness_logins or {}).values()
+        if _cfg is not None and _store is not None
+    ]
+    app.state.harness_login_refresh_sweeper = (
+        HarnessLoginRefreshSweeper(_harness_pairs) if _harness_pairs else None
+    )
+    if app.state.harness_login_refresh_sweeper is not None:
+        for _harness_config, _harness_store in _harness_pairs:
+            _harness_config.activity_hook = app.state.harness_login_refresh_sweeper.ensure_started
     for _provider in connection_providers():
         _cfg, _store = _connection_inputs.get(_provider.name, (None, None))
         _on = _cfg is not None and _store is not None
@@ -4099,6 +4126,16 @@ def create_app(
             )
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
+        if harness_logins:
+            # Per-owner config reflection at launch: the session owner's
+            # connected harness-login providers merge over the deployment
+            # host_config (operator family locks honored in the renderer).
+            from omnigent.server.harness_logins import build_owner_host_config_renderer
+
+            sandbox_config = _dc_replace(
+                sandbox_config,
+                owner_host_config=build_owner_host_config_renderer(harness_logins),
+            )
         if "daytona" in sandbox_config.launchable_providers():
             sandbox_config = _dc_replace(
                 sandbox_config,

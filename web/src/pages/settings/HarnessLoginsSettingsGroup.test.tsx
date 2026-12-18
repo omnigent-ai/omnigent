@@ -1,0 +1,187 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { HarnessLoginsSettingsGroup } from "./HarnessLoginsSettingsGroup";
+import type * as HarnessLoginsModule from "@/lib/harnessLogins";
+
+const api = vi.hoisted(() => ({
+  statuses: {} as Record<string, unknown>,
+  connect: vi.fn(),
+  disconnect: vi.fn(),
+  startLogin: vi.fn(),
+  submitCode: vi.fn(),
+  pollLogin: vi.fn(),
+  cancelLogin: vi.fn(),
+}));
+
+vi.mock("@/lib/harnessLogins", async (importOriginal) => {
+  const actual = await importOriginal<typeof HarnessLoginsModule>();
+  return {
+    ...actual,
+    fetchHarnessLoginStatus: async (cli: string) => api.statuses[cli] ?? null,
+    connectHarnessLogin: api.connect,
+    disconnectHarnessLogin: api.disconnect,
+    startHarnessLogin: api.startLogin,
+    submitHarnessLoginCode: api.submitCode,
+    pollHarnessLogin: api.pollLogin,
+    cancelHarnessLogin: api.cancelLogin,
+  };
+});
+
+function status(overrides: Record<string, unknown> = {}) {
+  return {
+    enabled: true,
+    connected: false,
+    connected_at: null,
+    provider: "codex",
+    provider_names: ["codex-enterprise"],
+    restricted: true,
+    status: null,
+    connection_status: null,
+    status_reason: null,
+    expires_at: null,
+    tenant: {},
+    broker_available: false,
+    broker_flow: null,
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  api.statuses = {};
+  api.connect.mockReset();
+  api.disconnect.mockReset();
+  api.startLogin.mockReset();
+  api.submitCode.mockReset();
+  api.pollLogin.mockReset();
+  api.cancelLogin.mockReset();
+});
+
+describe("HarnessLoginsSettingsGroup", () => {
+  it("shows all four cards, hides unconfigured providers", async () => {
+    api.statuses = { codex: status(), claude: status(), antigravity: status() };
+    render(<HarnessLoginsSettingsGroup />);
+    expect(await screen.findByTestId("harness-login-codex")).toBeTruthy();
+    expect(screen.getByTestId("harness-login-claude")).toBeTruthy();
+    expect(screen.getByTestId("harness-login-antigravity")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("harness-login-copilot")).toBeNull());
+    expect(screen.getAllByText("Not connected")).toHaveLength(3);
+  });
+
+  it("connects codex with a pasted token and flips to connected", async () => {
+    api.statuses = { codex: status() };
+    api.connect.mockImplementation(async () => {
+      api.statuses.codex = status({ connected: true, tenant: { workspace_id: "ws-example" } });
+    });
+    render(<HarnessLoginsSettingsGroup />);
+    const input = await screen.findByTestId("harness-login-codex-input");
+    fireEvent.change(input, { target: { value: "token-123" } });
+    fireEvent.click(screen.getByTestId("harness-login-codex-connect"));
+    expect(await screen.findByText(/Connected/)).toBeTruthy();
+    expect(api.connect).toHaveBeenCalledWith("codex", { access_token: "token-123" });
+    expect(screen.getByTestId("harness-login-codex-disconnect")).toBeTruthy();
+  });
+
+  it("surfaces enterprise allowlist rejection as an error", async () => {
+    api.statuses = { claude: status() };
+    api.connect.mockRejectedValue(
+      new Error("Claude login is a personal plan; enterprise-only allowlist is configured"),
+    );
+    render(<HarnessLoginsSettingsGroup />);
+    const input = await screen.findByTestId("harness-login-claude-input");
+    fireEvent.change(input, {
+      target: { value: JSON.stringify({ claudeAiOauth: { accessToken: "x" } }) },
+    });
+    fireEvent.click(screen.getByTestId("harness-login-claude-connect"));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("personal plan");
+  });
+
+  it("shows expiring and revoked states from connection_status", async () => {
+    api.statuses = {
+      claude: status({
+        connected: true,
+        status: "connected",
+        connection_status: "expiring",
+        expires_at: Date.now() / 1000 + 600,
+      }),
+      copilot: status({
+        connected: true,
+        status: "revoked",
+        connection_status: "revoked",
+        status_reason: "revoked",
+      }),
+    };
+    render(<HarnessLoginsSettingsGroup />);
+    expect(await screen.findByText(/Expiring soon/)).toBeTruthy();
+    expect(screen.getByText(/Revoked — reconnect/)).toBeTruthy();
+    expect(screen.getByTestId("harness-login-claude-connect")).toBeTruthy();
+    expect(screen.getByTestId("harness-login-copilot-connect")).toBeTruthy();
+  });
+
+  it("shows needs-relogin for an expired connection and disconnects", async () => {
+    api.statuses = {
+      antigravity: status({
+        connected: true,
+        connection_status: "needs_relogin",
+        expires_at: Date.now() / 1000 - 60,
+      }),
+    };
+    api.disconnect.mockImplementation(async () => {
+      api.statuses.antigravity = status();
+    });
+    render(<HarnessLoginsSettingsGroup />);
+    expect(await screen.findByText("Needs relogin")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("harness-login-antigravity-disconnect"));
+    await waitFor(() => expect(api.disconnect).toHaveBeenCalledWith("antigravity"));
+    expect(await screen.findByText("Not connected")).toBeTruthy();
+  });
+
+  it("drives the broker paste-code flow and flips to connected", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.statuses = {
+        claude: status({ provider: "claude", broker_available: true, broker_flow: "paste_code" }),
+      };
+      const attempt = (state: string) => ({
+        attempt_id: "attempt-1",
+        cli: "claude",
+        flow: "paste_code",
+        state,
+        verification_url:
+          state === "awaiting_code" ? "https://claude.ai/oauth/authorize?x=1" : null,
+        user_code: null,
+        expires_at: Date.now() / 1000 + 300,
+        error: null,
+      });
+      api.startLogin.mockResolvedValue(attempt("awaiting_code"));
+      api.submitCode.mockResolvedValue(attempt("completing"));
+      api.pollLogin.mockImplementation(async () => {
+        api.statuses.claude = status({
+          provider: "claude",
+          connected: true,
+          tenant: { organization_id: "org-example" },
+          broker_available: true,
+          broker_flow: "paste_code",
+        });
+        return { ...attempt("completed"), connected: true };
+      });
+      render(<HarnessLoginsSettingsGroup />);
+      // Paste/import fallback remains available alongside the broker flow.
+      expect(await screen.findByTestId("harness-login-claude-input")).toBeTruthy();
+      fireEvent.click(screen.getByTestId("harness-login-claude-signin"));
+      expect(await screen.findByTestId("harness-login-claude-url")).toBeTruthy();
+      expect(screen.getByText(/never one anyone sent you/)).toBeTruthy();
+      fireEvent.change(screen.getByTestId("harness-login-claude-code-input"), {
+        target: { value: "auth-code-1" },
+      });
+      fireEvent.click(screen.getByTestId("harness-login-claude-code-submit"));
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(await screen.findByText(/Connected/)).toBeTruthy();
+      expect(api.submitCode).toHaveBeenCalledWith("claude", "attempt-1", "auth-code-1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

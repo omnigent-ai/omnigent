@@ -50,6 +50,8 @@ One table, `connections`:
 | `secret_enc` | text | KMS ciphertext (base64) of a JSON blob holding *all* secret material (access token, refresh token, …) |
 | `metadata_json` | text | non-secret provider metadata (login, ids, scopes, expiries, …) as JSON |
 | `created_at` / `updated_at` | integer | unix epoch seconds (repo convention; `workspace_id` is the lone `bigint`) |
+| `refresh_generation` | bigint | fencing token for refresh coordination; bumped on lease acquisition and reconnect |
+| `refresh_lease_owner` / `refresh_lease_expires_at` | str(64) / bigint, nullable | the one replica currently refreshing this row, and its lease expiry (epoch seconds) |
 
 Primary key: `(workspace_id, user_id, provider, account_id)`.
 

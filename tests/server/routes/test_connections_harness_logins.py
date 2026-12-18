@@ -11,6 +11,7 @@ import base64
 import json
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import FastAPI
@@ -266,3 +267,243 @@ def test_vend_rechecks_allowlist_after_config_tightens(db_uri: str) -> None:
     config.allowlists = {"allowed_workspace_ids": ("ws-other",)}
     vend = client.get("/v1/hosts/host1/credentials/codex", headers=_HOST)
     assert vend.json() == {"connected": False}
+
+
+# --- Full-flow matrix: every harness gets connect/status/vend/disconnect,
+# enterprise-allowlist rejection, expiry, flag gating and vend re-checks. ---
+
+
+@dataclass
+class _HarnessCase:
+    cli: str
+    allowlists: dict
+    attested_tenant: dict  # what a verifier attests for a good login
+    access_token: str
+    secret_material: str  # must never appear outside the vend access token
+    good_credential: dict
+    personal_credential: dict  # personal/mismatched login, must be rejected
+    expired_credential: dict | None  # None: harness carries no expiry (copilot)
+
+
+def _iso(offset_seconds: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).isoformat()
+
+
+def _harness_cases() -> list[_HarnessCase]:
+    codex_token = _codex_token("ws-example")
+    expired_codex = _jwt(
+        {
+            "exp": int(time.time()) - 3600,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "ws-example",
+                "chatgpt_plan_type": "enterprise",
+            },
+        }
+    )
+    claude_oauth = {
+        "accessToken": "claude-access",
+        "refreshToken": "claude-refresh-secret",
+        "expiresAt": (time.time() + 3600) * 1000,
+        "subscriptionType": "enterprise",
+    }
+    agy_token = {
+        "access_token": "agy-access",
+        "refresh_token": "agy-refresh-secret",
+        "expiry": _iso(3600),
+    }
+    return [
+        _HarnessCase(
+            cli="codex",
+            allowlists={"allowed_workspace_ids": ("ws-example",)},
+            attested_tenant={"workspace_id": "ws-example"},
+            access_token=codex_token,
+            secret_material=codex_token,
+            good_credential={"access_token": codex_token},
+            personal_credential={"access_token": _codex_token("ws-example", "plus")},
+            expired_credential={"access_token": expired_codex},
+        ),
+        _HarnessCase(
+            cli="claude",
+            allowlists={"allowed_organization_ids": ("org-example",)},
+            attested_tenant={"organization_id": "org-example"},
+            access_token="claude-access",
+            secret_material="claude-refresh-secret",
+            good_credential={"claudeAiOauth": claude_oauth},
+            personal_credential={
+                "claudeAiOauth": {**claude_oauth, "subscriptionType": "max"}
+            },
+            expired_credential={
+                "claudeAiOauth": {**claude_oauth, "expiresAt": (time.time() - 3600) * 1000}
+            },
+        ),
+        _HarnessCase(
+            cli="antigravity",
+            allowlists={"allowed_domains": ("example.com",)},
+            attested_tenant={"domain": "example.com"},
+            access_token="agy-access",
+            secret_material="agy-refresh-secret",
+            good_credential={"token": agy_token, "auth_method": "gcp"},
+            personal_credential={"token": agy_token, "auth_method": "consumer"},
+            expired_credential={
+                "token": {**agy_token, "expiry": _iso(-3600)},
+                "auth_method": "gcp",
+            },
+        ),
+        _HarnessCase(
+            cli="copilot",
+            allowlists={"allowed_organizations": ("example-org",)},
+            attested_tenant={"organization": "example-org"},
+            access_token="github_pat_example",
+            secret_material="github_pat_example",
+            good_credential={"access_token": "github_pat_example"},
+            personal_credential={"access_token": "ghp_broad_classic_token"},
+            expired_credential=None,
+        ),
+    ]
+
+
+def _case_config(case: _HarnessCase, *, attested: dict | None = None) -> HarnessLoginConfig:
+    async def verifier(cli: str, secret) -> dict:
+        assert cli == case.cli
+        return dict(case.attested_tenant if attested is None else attested)
+
+    return HarnessLoginConfig(
+        cli=case.cli,
+        provider_names=(f"{case.cli}-enterprise",),
+        allowlists=dict(case.allowlists),
+        verifier=verifier,
+    )
+
+
+@pytest.mark.parametrize("case", _harness_cases(), ids=lambda c: c.cli)
+def test_full_flow_every_harness(db_uri: str, case: _HarnessCase) -> None:
+    client, store = _app(db_uri, _case_config(case))
+    base = f"/v1/connections/{case.cli}"
+
+    # Not connected yet: status and vend both say so.
+    assert client.get(f"{base}/status", headers=_ALICE).json()["connected"] is False
+    assert client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST).json() == {
+        "connected": False
+    }
+
+    connect = client.post(
+        f"{base}/connect", json={"credential": case.good_credential}, headers=_ALICE
+    )
+    assert connect.status_code == 200, connect.text
+    assert connect.json()["connected"] is True
+    assert case.secret_material not in connect.text
+    assert case.access_token not in connect.text
+
+    status = client.get(f"{base}/status", headers=_ALICE)
+    assert status.json()["connected"] is True
+    assert status.json()["restricted"] is True
+    assert case.secret_material not in status.text
+    assert case.access_token not in status.text
+    # Another user sees no connection of their own.
+    bob = {"x-test-user": "bob@example.com"}
+    assert client.get(f"{base}/status", headers=bob).json()["connected"] is False
+
+    vend = client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST)
+    assert vend.status_code == 200
+    assert vend.headers.get("cache-control") == "no-store"
+    assert vend.json()["connected"] is True
+    assert vend.json()["token"] == case.access_token
+    if case.secret_material != case.access_token:
+        # Refresh tokens / secret material never leave the server.
+        assert case.secret_material not in vend.text
+    assert "refresh" not in vend.text.lower()
+
+    assert client.post(f"{base}/disconnect", headers=_ALICE).json() == {"disconnected": True}
+    assert store.get("alice@example.com") is None
+    assert client.get(f"{base}/status", headers=_ALICE).json()["connected"] is False
+    vend_after = client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST)
+    assert vend_after.json() == {"connected": False}
+
+
+@pytest.mark.parametrize("case", _harness_cases(), ids=lambda c: c.cli)
+def test_personal_account_rejected_every_harness(db_uri: str, case: _HarnessCase) -> None:
+    client, store = _app(db_uri, _case_config(case))
+    response = client.post(
+        f"/v1/connections/{case.cli}/connect",
+        json={"credential": case.personal_credential},
+        headers=_ALICE,
+    )
+    assert response.status_code == 422, response.text
+    assert store.get("alice@example.com") is None
+
+
+@pytest.mark.parametrize("case", _harness_cases(), ids=lambda c: c.cli)
+def test_unverifiable_or_wrong_tenant_fails_closed(db_uri: str, case: _HarnessCase) -> None:
+    # No verifier: payloads without tenant identity (claude/agy/copilot)
+    # fail closed; codex carries its workspace in the JWT and connects.
+    config = HarnessLoginConfig(cli=case.cli, allowlists=dict(case.allowlists))
+    client, store = _app(db_uri, config)
+    response = client.post(
+        f"/v1/connections/{case.cli}/connect",
+        json={"credential": case.good_credential},
+        headers=_ALICE,
+    )
+    if case.cli == "codex":
+        assert response.status_code == 200
+    else:
+        assert response.status_code == 422
+        assert store.get("alice@example.com") is None
+
+    # Verifier attesting a tenant outside the allowlist: rejected for all.
+    wrong = {key: "not-allowed" for key in case.attested_tenant}
+    client2, store2 = _app(db_uri, _case_config(case, attested=wrong))
+    bob = {"x-test-user": "bob@example.com"}
+    response2 = client2.post(
+        f"/v1/connections/{case.cli}/connect",
+        json={"credential": case.good_credential},
+        headers=bob,
+    )
+    if case.cli == "codex":
+        # Tenant identity is in the JWT itself; verifier is not consulted.
+        assert response2.status_code == 200
+    else:
+        assert response2.status_code == 422
+        assert store2.get("bob@example.com") is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [c for c in _harness_cases() if c.expired_credential is not None],
+    ids=lambda c: c.cli,
+)
+def test_expired_credential_vends_connected_false(db_uri: str, case: _HarnessCase) -> None:
+    client, _store = _app(db_uri, _case_config(case))
+    connect = client.post(
+        f"/v1/connections/{case.cli}/connect",
+        json={"credential": case.expired_credential},
+        headers=_ALICE,
+    )
+    assert connect.status_code == 200, connect.text
+    vend = client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST)
+    assert vend.json() == {"connected": False}
+
+
+@pytest.mark.parametrize("case", _harness_cases(), ids=lambda c: c.cli)
+def test_flag_off_and_allowlist_tightening_every_harness(
+    db_uri: str, case: _HarnessCase
+) -> None:
+    config = _case_config(case)
+    client, _store = _app(db_uri, config)
+    assert (
+        client.post(
+            f"/v1/connections/{case.cli}/connect",
+            json={"credential": case.good_credential},
+            headers=_ALICE,
+        ).status_code
+        == 200
+    )
+    # Operator tightens the allowlist: vending stops for existing connections.
+    config.allowlists = {field: ("someone-else",) for field in case.allowlists}
+    vend = client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST)
+    assert vend.json() == {"connected": False}
+    # Flag off: routes 404 and vending stops.
+    config.allowlists = dict(case.allowlists)
+    config.enabled = lambda: False
+    assert client.get(f"/v1/connections/{case.cli}/status", headers=_ALICE).status_code == 404
+    vend_off = client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST)
+    assert vend_off.json() == {"connected": False}

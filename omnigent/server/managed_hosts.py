@@ -525,6 +525,27 @@ def _with_host_slice_key(
     return merged
 
 
+async def _owner_rendered_host_config(
+    renderer: Callable[[str, Mapping[str, object] | None], dict[str, object] | None] | None,
+    owner: str,
+    host_config: dict[str, object] | None,
+) -> dict[str, object] | None:
+    """Apply the per-owner host-config render, best-effort.
+
+    A renderer fault falls back to the deployment config: a launch must
+    not fail because per-owner provider reflection did.
+    """
+    if renderer is None:
+        return host_config
+    try:
+        return await asyncio.to_thread(renderer, owner, host_config)
+    except Exception:
+        _logger.warning(
+            "per-owner host config render failed; using deployment config", exc_info=True
+        )
+        return host_config
+
+
 def managed_repo_labels(workspaces: Sequence[str]) -> dict[str, str]:
     """
     Build the per-repo relaunch labels for a managed session's workspaces.
@@ -1067,6 +1088,13 @@ class ManagedSandboxDeployment:
         SandboxHostLauncher.owner_credential_provider` names one of them is
         bound to the host owner's resolver (:func:`build_owner_launcher`).
         Resolvers block and are only called from worker threads.
+    :param owner_host_config: Per-owner host-config renderer
+        ``render(owner, deployment_host_config) -> host_config | None``,
+        filled in by ``create_app`` when per-user harness logins are
+        configured: the session owner's connected subscription providers
+        merge over the deployment ``host_config`` at launch (operator
+        family locks honored inside the renderer). Blocking; called from
+        a worker thread. ``None`` renders the deployment config verbatim.
     :param factory_allowed_providers: Ordered provider allowlist for Factory projects.
         ``None`` preserves deployment defaults without checking the project.
     :param factory_project_enabled: Project Factory check attached by ``create_app``.
@@ -1089,6 +1117,9 @@ class ManagedSandboxDeployment:
     daytona_snapshot_reactivation: Callable[[], bool] | None = None
     factory_allowed_providers: tuple[str, ...] | None = None
     factory_project_enabled: Callable[[str | None], bool] | None = None
+    owner_host_config: (
+        Callable[[str, Mapping[str, object] | None], dict[str, object] | None] | None
+    ) = None
 
     def factory_provider(
         self,
@@ -4504,6 +4535,7 @@ async def launch_managed_host(
             on_stage=on_stage,
             slice_key_enabled=slice_key_enabled,
             owner_credentials=config.owner_credentials,
+            owner_host_config=config.owner_host_config,
             launch_state=launch_state,
         )
 
@@ -4704,6 +4736,7 @@ async def _relaunch_managed_host(
                 on_stage=on_stage,
                 launch_state=launch_state,
                 keep_host_on_failure=True,
+                owner_host_config=config.owner_host_config,
                 expected_host=host,
                 recovery_token=recovery_token,
                 slice_key_enabled=slice_key_enabled,
@@ -4899,6 +4932,9 @@ async def _register_and_start_host(
     expected_host: Host | None = None,
     slice_key_enabled: bool = False,
     owner_credentials: Mapping[str, Callable[[str], Mapping[str, object] | None]] | None = None,
+    owner_host_config: (
+        Callable[[str, Mapping[str, object] | None], dict[str, object] | None] | None
+    ) = None,
     launch_state: ManagedLaunch | None = None,
 ) -> ManagedHostLaunch:
     """
@@ -4995,7 +5031,9 @@ async def _register_and_start_host(
             server_url=config.server_url,
             repos=repos,
             host_config=_with_host_slice_key(
-                config.host_config, slice_key_enabled, config.server_url
+                await _owner_rendered_host_config(owner_host_config, owner, config.host_config),
+                slice_key_enabled,
+                config.server_url,
             ),
             agent_name=agent_name,
             on_stage=startup_timer.on_stage,
@@ -5408,7 +5446,11 @@ async def resume_managed_host(
                     server_url=entry.server_url,
                     repos=workspace_repos,
                     host_config=_with_host_slice_key(
-                        entry.host_config, slice_key_enabled, entry.server_url
+                        await _owner_rendered_host_config(
+                            config.owner_host_config, host.user_id, entry.host_config
+                        ),
+                        slice_key_enabled,
+                        entry.server_url,
                     ),
                     on_stage=startup_timer.on_stage,
                     agent_name=agent_name,
