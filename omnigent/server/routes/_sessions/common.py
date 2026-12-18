@@ -47,6 +47,9 @@ from omnigent.harness_plugins import (
 )
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.runner.routing import RunnerRouter
+from omnigent.runtime.conversation_events import (
+    TERMINAL_RESPONSE_EVENT_TYPES as _TERMINAL_RESPONSE_EVENT_TYPES,
+)
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.launch_resolver import (
     _ANTIGRAVITY_NATIVE_HARNESS,
@@ -771,16 +774,6 @@ _intentional_stop_sessions: WorkspaceScopedCache[str, str] = WorkspaceScopedCach
 
 _intentional_runner_stop_locks: WorkspaceScopedCache[str, asyncio.Lock] = WorkspaceScopedCache(
     weakref.WeakValueDictionary
-)
-
-
-_TERMINAL_RESPONSE_EVENT_TYPES: frozenset[str] = frozenset(
-    {
-        "response.completed",
-        "response.failed",
-        "response.cancelled",
-        "response.incomplete",
-    }
 )
 
 
