@@ -286,8 +286,8 @@ _NEGATION = re.compile(
     r"\w*n['\u2019]t)\b",
     re.IGNORECASE,
 )
-# Clauses end at punctuation or a joining word: "didn't stop, and it's ready" holds two.
-_CLAUSE_BREAK_TEXT = r"[.;,!?:\n]|\b(?:and|but|or|so|then)\b"
+# Clauses end at punctuation, a dash or a joining word: "didn't stop, and it's ready" holds two.
+_CLAUSE_BREAK_TEXT = r"[.;,!?:\n\u2013\u2014]|\s-+\s|\b(?:and|but|or|so|then)\b"
 _CLAUSE_BREAK = re.compile(_CLAUSE_BREAK_TEXT, re.IGNORECASE)
 _CLAUSE_OPENING = re.compile(rf"(?:{_CLAUSE_BREAK_TEXT})?\s*", re.IGNORECASE)
 _REVIEW_ASK = re.compile(

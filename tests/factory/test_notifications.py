@@ -1842,6 +1842,8 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("worker", "I will review this patch myself.", "info"),
         ("worker", "The failure happens when you review this output.", "info"),
         ("worker", "The failure happens when you review it again.", "info"),
+        ("worker", "I didn't change anything \u2013 Ready for re-review", "review"),
+        ("worker", "I didn't change anything - ready for re-review", "review"),
         ("the_reviewer", "Blocking: none. LGTM.", "info"),
         ("the_reviewer", "Blocking: none. One blocking finding: the retry loops.", "address"),
         ("the_reviewer", "Blocking: none of the retry paths back off.", "address"),
@@ -1857,7 +1859,7 @@ def test_relay_ask_reads_the_request_in_a_comment(author: str, text: str, ask: s
     "fix_reply",
     [
         "Fixed both findings and pushed 9d8e7f6.",
-        "The retry is capped by max_attempts=3, so I changed nothing. Ready for re-review.",
+        "The retry is already capped, so I didn't change anything \u2014 Ready for re-review",
     ],
     ids=["changed", "no-change"],
 )
