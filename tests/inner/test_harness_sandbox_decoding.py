@@ -213,6 +213,7 @@ def test_harness_rejects_invalid_nested_credential_policy(
         '{"start_in_scratch": "false"}',
         '{"/private/host/scan": true}',
         '{"sandbox": {"allow_network": "false"}}',
+        '{"sandbox": {"docker_build": "false"}}',
         '{"sandbox": {"cwd_hidden_scan_overflow": "erorr"}}',
         '{"sandbox": {"cwd_hidden_scan_max_entries": 0}}',
         '{"sandbox": {"cwd_hidden_scan_max_entries": -1}}',

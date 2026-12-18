@@ -65,9 +65,22 @@ def require_open(factory: FactoryRuntime) -> None:
         raise not_found()
 
 
-def require_reader(own: Project, target: Project) -> None:
-    """Require the target owner's explicit permission for this source project."""
+#: A filing refusal the caller can act on, given once its user already has access to both projects.
+NOT_A_BOARD_READER = (
+    "The target project doesn't list this project in its board readers, so this project "
+    "can't file there. The target project's owner can add it under Rules, Board readers."
+)
+
+
+def require_reader(own: Project, target: Project, *, explain: bool = False) -> None:
+    """Require the target owner's explicit permission for this source project.
+
+    *explain* names the missing link instead of reporting the project as not found. Pass
+    it only once the caller's access to *target* is established, so it reveals nothing new.
+    """
     if own.id not in (factory_settings(target.config).get("board_readers") or []):
+        if explain:
+            raise OmnigentError(NOT_A_BOARD_READER, code=ErrorCode.NOT_FOUND)
         raise not_found()
 
 
@@ -130,7 +143,8 @@ def authorize_lead(
             raise not_found()
         if (factory.project_level(project, own.user_id) or 0) < LEVEL_READ:
             raise not_found()
-    require_reader(own, target)
+    # Both projects' access is checked above, so a filing can say what's missing.
+    require_reader(own, target, explain=not reading)
     factory.require_coordination(
         source.id,
         "Reading another project's board" if reading else "Filing in another project",

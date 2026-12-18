@@ -10,8 +10,10 @@ server waits behind it.
 The server and runner are real, and nothing is slowed. The workspace is a git
 repository with 9,900 untracked build outputs, just under the runner's
 10,000-entry listing cap. A few Changes panels list the changes at once while a probe GETs
-``/health`` back to back. Every probe call that overlaps the listings must answer
-within the limit, and each listing must carry every file.
+``/health`` every 25 ms. Every probe call that overlaps the listings must answer
+within the limit, and each listing must carry every file. The probe runs outside
+pytest so its GC cannot inflate server latency. On failure, correlate probe
+stages with server loop lag, GC pauses and listing milestones.
 
 Run:
     uv run --no-sync pytest \\
@@ -20,6 +22,7 @@ Run:
 
 from __future__ import annotations
 
+import gc
 import json
 import shutil
 import subprocess
@@ -28,6 +31,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -36,9 +40,11 @@ import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.loop_responsiveness import (
-    ResponsivenessProbe,
+    GC_BOOTSTRAP,
+    GCRecorder,
+    ProbeWindow,
     assert_responsive,
-    rest_probe,
+    out_of_process_probe,
 )
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
@@ -53,8 +59,46 @@ _LISTINGS = 3
 # 100 ms.
 _MAX_PROBE_LATENCY_S = 0.05
 _MIN_PROBE_CALLS = 5
-# Probe calls 10 ms apart, so a stall shows at about its full length.
-_PROBE_INTERVAL_S = 0.01
+
+_SERVER_BOOTSTRAP = (
+    GC_BOOTSTRAP
+    + """
+import asyncio
+import json
+import os
+import uvicorn
+
+main_loop = uvicorn.Server.main_loop
+
+
+async def monitored_loop(server):
+    loop = asyncio.get_running_loop()
+    recorder = GCRecorder()
+    lag = []
+
+    def tick(due):
+        nonlocal timer
+        now = time.monotonic()
+        if now - due >= 0.001:
+            lag.append(("loop lag", due, now))
+        timer = loop.call_later(0.005, tick, now + 0.005)
+
+    timer = loop.call_soon(tick, time.monotonic())
+    gc.callbacks.append(recorder)
+    try:
+        await main_loop(server)
+    finally:
+        timer.cancel()
+        gc.callbacks.remove(recorder)
+        with open(os.environ["E2E_SERVER_TIMINGS"], "w") as output:
+            json.dump(lag + recorder.pauses, output)
+
+
+uvicorn.Server.main_loop = monitored_loop
+from omnigent.cli import main
+main()
+"""
+)
 
 
 def _create_runner_session(client: httpx.Client, runner_id: str) -> str:
@@ -121,9 +165,15 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
 ) -> None:
     # The runner's sockets live under TMPDIR; keep it short for the AF_UNIX path limit.
     runner_tmp = tempfile.mkdtemp(prefix="changes-loop-", dir="/tmp")
+    server_timings = tmp_path / "server-timings.json"
     try:
         with (
-            server_runner(tmp_path / "stack", server_cwd=_REPO) as stack,
+            server_runner(
+                tmp_path / "stack",
+                server_cwd=_REPO,
+                server_bootstrap=_SERVER_BOOTSTRAP,
+                server_env={"E2E_SERVER_TIMINGS": str(server_timings)},
+            ) as stack,
             httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as client,
         ):
             expected = _untracked_build_outputs(stack.workspace, _FILE_COUNT)
@@ -135,28 +185,48 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
             assert warm.status_code == 200, warm.text[:500]
             start_together = threading.Barrier(_LISTINGS)
 
-            def list_changes() -> httpx.Response:
+            listing_events: list[tuple[float, str]] = []
+            record_gc = GCRecorder()
+
+            def list_changes(index: int) -> httpx.Response:
                 with httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as own:
                     start_together.wait()
-                    return own.get(changes)
+                    listing_events.append((time.monotonic(), f"listing {index} start"))
+                    request = own.build_request("GET", changes)
+                    response = own.send(request, stream=True)
+                    listing_events.append((time.monotonic(), f"listing {index} headers"))
+                    try:
+                        response.read()
+                        listing_events.append((time.monotonic(), f"listing {index} body"))
+                    finally:
+                        response.close()
+                    return response
 
-            with (
-                rest_probe(stack.base_url, "/health") as health_call,
-                ResponsivenessProbe(
-                    health_call, interval_s=_PROBE_INTERVAL_S, name="health"
-                ) as health,
-            ):
-                health.wait_for_samples(5)
-                started, started_wall = ResponsivenessProbe.mark(), time.time()
-                with ThreadPoolExecutor(_LISTINGS) as pool:
-                    responses = [
-                        future.result()
-                        for future in [pool.submit(list_changes) for _ in range(_LISTINGS)]
-                    ]
-                ended, ended_wall = ResponsivenessProbe.mark(), time.time()
-                window = health.window(
-                    started, ended, label="GET /health while listing workspace changes"
-                )
+            with out_of_process_probe(
+                f"{stack.base_url}/health", tmp_path / "health-subprocess.jsonl"
+            ) as independent_samples:
+                gc.callbacks.append(record_gc)
+                try:
+                    started, started_wall = time.monotonic(), time.time()
+                    with ThreadPoolExecutor(_LISTINGS) as pool:
+                        responses = [
+                            future.result()
+                            for future in [
+                                pool.submit(list_changes, index)
+                                for index in range(1, _LISTINGS + 1)
+                            ]
+                        ]
+                    ended, ended_wall = time.monotonic(), time.time()
+                finally:
+                    gc.callbacks.remove(record_gc)
+            window = ProbeWindow(
+                "subprocess GET /health while listing workspace changes",
+                started,
+                ended,
+                tuple(
+                    s for s in independent_samples if s.started <= ended and s.finished >= started
+                ),
+            )
     finally:
         shutil.rmtree(runner_tmp, ignore_errors=True)
 
@@ -187,4 +257,47 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
         assert_responsive(window, max_latency_s=_MAX_PROBE_LATENCY_S, min_samples=_MIN_PROBE_CALLS)
     except AssertionError as stalled:
         problems.append(str(stalled))
+    if problems:
+        origin = datetime.fromtimestamp(started_wall, UTC).isoformat(timespec="microseconds")
+
+        def offset(at: float | None) -> str:
+            return "-" if at is None else f"{(at - started) * 1000:.3f}"
+
+        diagnostics = [f"Stall diagnostics (ms from {origin})"]
+        if window.samples:
+            slow = max(window.samples, key=lambda sample: sample.latency_s)
+            index = independent_samples.index(slow)
+            diagnostics.append("  probe start sent headers body total CPU GC-count (* slowest)")
+            for sample in independent_samples[max(0, index - 10) : index + 11]:
+                cpu = "-" if sample.cpu_s is None else f"{sample.cpu_s * 1000:.3f}"
+                diagnostics.append(
+                    f"  {'*' if sample is slow else ' '} {offset(sample.started)} "
+                    f"{offset(sample.sent)} {offset(sample.headers)} {offset(sample.body)} "
+                    f"{sample.latency_s * 1000:.3f} {cpu} {len(sample.gc_pauses)}"
+                )
+
+            def overlaps(source: str, events: list[tuple[str, float, float]]) -> None:
+                matches = [
+                    f"  {source} {name} {offset(start)}..{offset(end)} "
+                    f"({(end - start) * 1000:.3f} ms)"
+                    for name, start, end in sorted(events, key=lambda event: event[1])
+                    if start <= slow.finished and end >= slow.started
+                ]
+                diagnostics.extend(matches[:50] or [f"  {source} none overlapping slowest"])
+                if len(matches) > 50:
+                    diagnostics.append(f"  {source} {len(matches) - 50} more events")
+
+            overlaps("probe", list(slow.gc_pauses))
+            if server_timings.exists():
+                overlaps("server (loop lag >=1 ms or GC)", json.loads(server_timings.read_text()))
+            else:
+                diagnostics.append("  server timings unavailable")
+
+        diagnostics.extend(
+            f"  pytest {name} {offset(start)}..{offset(end)}"
+            for name, start, end in record_gc.pauses
+            if end - start >= 0.005
+        )
+        diagnostics.extend(f"  {event} {offset(at)}" for at, event in sorted(listing_events))
+        problems.append("\n".join(diagnostics[:160]))
     assert not problems, "\n\n".join(problems)

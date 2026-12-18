@@ -634,6 +634,20 @@ def test_fork_does_not_inherit_archived_at_label(
     assert ARCHIVED_AT_LABEL_KEY not in forked.labels
 
 
+def test_fork_does_not_inherit_the_source_turn_actor(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork's turns stamp their own actor, so the source's current-turn
+    actor must not move to the fork's labels."""
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(source.id, {"omnigent.turn_actor": "editor@example.com"})
+
+    fork = conversation_store.fork_conversation(source.id)
+    forked = conversation_store.get_conversation(fork.id)
+    assert forked is not None
+    assert "omnigent.turn_actor" not in (forked.labels or {})
+
+
 def test_label_reads_use_exact_projection(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -738,11 +752,13 @@ def _every_match(
         "key-case-and-space",
     ],
 )
+@pytest.mark.parametrize("include_archived", [False, True])
 def test_sub_agent_label_pages_match_the_child_listing(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
     label_values: dict[str, list[str]],
     expected: list[str],
+    include_archived: bool,
 ) -> None:
     """Paged to the end, the window read returns what listing every child does."""
     parent_id, ids = _label_lookup_parent(conversation_store, monkeypatch)
@@ -751,15 +767,24 @@ def test_sub_agent_label_pages_match_the_child_listing(
 
     listed = _every_match(
         functools.partial(
-            ConversationStore.find_sub_agent_children_by_label_page, conversation_store
+            ConversationStore.find_sub_agent_children_by_label_page,
+            conversation_store,
+            include_archived=include_archived,
         ),
         parent_id,
         label_values,
     )
     direct = _every_match(
-        conversation_store.find_sub_agent_children_by_label_page, parent_id, label_values
+        functools.partial(
+            conversation_store.find_sub_agent_children_by_label_page,
+            include_archived=include_archived,
+        ),
+        parent_id,
+        label_values,
     )
 
+    if include_archived and label_values == {"native.id": ["shared"]}:
+        expected = ["archived-0", *expected]
     assert direct == listed
     assert [child.id for child in direct] == [ids[name] for name in expected]
 
@@ -881,3 +906,24 @@ def test_sub_agent_label_pages_keep_listing_order_through_equal_creation_times(
 
         assert len(listed) == count
         assert [child.id for child in direct] == [child.id for child in listed]
+
+
+@pytest.mark.parametrize("include_archived", [False, True])
+def test_sub_agent_label_window_bounds_archived_matches(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    include_archived: bool,
+) -> None:
+    """Including archived matches changes the probe, not the window's read bound."""
+    parent_id, ids = _label_lookup_parent(conversation_store, monkeypatch)
+    monkeypatch.setattr(_WINDOW, 3)
+
+    with recorded_statements(db_uri) as statements:
+        matched, last_id, has_more = conversation_store._sub_agent_child_label_window(
+            parent_id, {"native.id": ["shared"]}, None, include_archived=include_archived
+        )
+
+    assert matched == ([ids["archived-0"]] if include_archived else [])
+    assert (last_id, has_more) == (ids["archived-0"], True)
+    assert len([statement for statement in statements if statement.startswith("SELECT")]) == 1

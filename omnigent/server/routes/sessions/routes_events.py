@@ -217,6 +217,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import (
     _TUI_INJECT_FORWARD_TIMEOUT_S,
+    ManagedLaunchWaitTimeoutError,
     SessionLiveness,
     _apply_pending_policy_ask_writes,
     _await_settled_managed_launch,
@@ -236,6 +237,7 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _is_devin_native_subagent,
     _launch_runner_on_host,
+    _managed_launch_failed,
     _native_coding_agent_for_session,
     _owns_host_runner,
     _parse_background_tasks,
@@ -348,7 +350,12 @@ from omnigent.server.session_orchestration import (
     peer_message_context,
     require_orchestration_source,
 )
-from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
+from omnigent.server.startup_inputs import (
+    StartupDispatch,
+    StartupInputContext,
+    failed_managed_launch_reason,
+    session_inputs,
+)
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
     record_subagent_activity,
@@ -385,6 +392,7 @@ from omnigent.telemetry.request_headers import (
 from omnigent.telemetry.request_headers import (
     parse_installation_id_header as _tel_parse_installation_id,
 )
+from omnigent.tools.builtins.session_message import PEER_SEND_WAKE_WAIT_S, PEER_WAKE_RETRY_HEADER
 from omnigent.tools.client_specified import parse_client_side_tool_specs
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -875,19 +883,68 @@ async def _unrecoverable_side_chat_source(
     return source
 
 
-# A client that keeps an unsent message and resends it when the host is back
-# sets this header; the server then refuses instead of recording a failed turn.
+# A client that keeps a refused message and resends it later (host offline, sandbox
+# starting) sets this header; the server then refuses instead of recording a failed turn.
 HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline"
 
 
 def _client_holds_host_offline_sends(headers: Mapping[str, str]) -> bool:
-    """Report whether the posting client resends a message after its host reconnects."""
+    """Report whether the posting client keeps a refused message and resends it later."""
     return headers.get(HOST_OFFLINE_HOLD_HEADER, "").lower() == "on"
 
 
 def _host_offline_hold_message() -> str:
     """Return the refusal text for a send the client holds until the host reconnects."""
     return "The host for this session is offline. Your message will be sent when it reconnects."
+
+
+def _peer_wake_wait_s(peer_message: bool, headers: Mapping[str, str]) -> float | None:
+    """Return the short wake wait for a peer send whose sender retries that 503, else ``None``.
+
+    Only the retry header selects the short wait. A hold-only sender (an older runner
+    with a 60 s budget) keeps the full rendezvous wait, since it cannot retry in time.
+    """
+    retries_short_wait = headers.get(PEER_WAKE_RETRY_HEADER, "").lower() == "on"
+    if peer_message and _client_holds_host_offline_sends(headers) and retries_short_wait:
+        return PEER_SEND_WAKE_WAIT_S
+    return None
+
+
+def _sandbox_starting_message(provider_hint: str | None) -> str:
+    """Return the refusal text for a held send whose sandbox is still starting.
+
+    It promises no resend: not every client that sends the hold header resends.
+    """
+    if provider_hint:
+        return (
+            "The session's sandbox is still starting; its host has not connected to the "
+            f"server — {provider_hint}"
+        )
+    return "The session's sandbox is still starting; try again shortly."
+
+
+async def _await_managed_launch_for_send[LaunchResult](
+    launch_wait: Awaitable[LaunchResult], *, headers: Mapping[str, str]
+) -> LaunchResult:
+    """
+    Await a managed-launch rendezvous; for a client that holds sends, map a wait that
+    ran out on a launch still running to ``sandbox_starting``.
+
+    :param launch_wait: The rendezvous to await.
+    :param headers: The message POST's headers, which say whether the client holds sends.
+    :returns: The rendezvous result.
+    :raises OmnigentError: 503 ``sandbox_starting`` when the client holds sends and the
+        rendezvous timed out; otherwise the rendezvous error, unchanged.
+    """
+    try:
+        return await launch_wait
+    except ManagedLaunchWaitTimeoutError as timeout:
+        # Only the timeout converts: a launch that failed keeps its own error.
+        if not _client_holds_host_offline_sends(headers):
+            raise
+        raise OmnigentError(
+            _sandbox_starting_message(timeout.provider_hint), code=ErrorCode.SANDBOX_STARTING
+        ) from None
 
 
 def _refuse_offline_host_send(
@@ -2060,6 +2117,23 @@ def register_events_routes(
             )
             == "claude-sdk"
         )
+        # Archiving keeps the session's grants, so only its owner can pick an
+        # archived session back up; other collaborators wait for a restore.
+        if (
+            human_input
+            and conv.archived
+            and not await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
+                conv,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+        ):
+            raise OmnigentError(
+                "This session is archived; only its owner can send messages to it.",
+                code=ErrorCode.FORBIDDEN,
+            )
         # Checked and marked with no await between, so an input and a
         # ``/clear`` moving the session cannot both proceed. Covers saved
         # startup inputs too, which are dispatched without ``in_flight``.
@@ -2389,7 +2463,9 @@ def register_events_routes(
             # and native initialization are still checked before it is saved.
             if forwarding_cap is not None and current.labels.get("omnigent.startup") == "ready":
                 return None
-            if not await startup.accepts(current, request.app):
+            if not await startup.accepts(
+                current, request.app, _client_holds_host_offline_sends(request.headers)
+            ):
                 return None
             await refuse_forwarding_unavailable()
             if peer_message:
@@ -3349,6 +3425,8 @@ def register_events_routes(
                     "external_session_interrupted data.response_id must be a string",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            # The native turn ended interrupted, so input it had taken was cancelled with it.
+            pending_inputs.mark_handed_off_interrupted(session_id)
             _publish_interrupted(session_id, response_id=response_id)
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_SUPERSEDED_TYPE:
@@ -4056,7 +4134,9 @@ def register_events_routes(
                 ) from exc
             return {"queued": True, "item_id": body.data["call_id"]}
         if forwarding_source_id is not None:
-            forwarding_client = await _get_runner_client(session_id, runner_router)
+            forwarding_client = await _get_runner_client(
+                session_id, runner_router, conversation=conv
+            )
             if forwarding_client is None:
                 host = await _raise_if_runner_on_another_replica(
                     conv, request.app.state, conversation_store
@@ -4100,12 +4180,16 @@ def register_events_routes(
         if (
             forwarding_source_id is None
             and conv.host_id is not None
-            and await _maybe_wake_stale_resumable_managed_sandbox(
-                session_id=session_id,
-                conv=conv,
-                app_state=request.app.state,
-                conversation_store=conversation_store,
-                request=request,
+            and await _await_managed_launch_for_send(
+                _maybe_wake_stale_resumable_managed_sandbox(
+                    session_id=session_id,
+                    conv=conv,
+                    app_state=request.app.state,
+                    conversation_store=conversation_store,
+                    request=request,
+                    launch_wait_s=_peer_wake_wait_s(peer_message, request.headers),
+                ),
+                headers=request.headers,
             )
         ):
             # A resumable managed wake may have re-launched the runner and
@@ -4118,7 +4202,8 @@ def register_events_routes(
                 raise _session_not_found()
             conv = conv_after_wake
             _runner_needs_session_init = True
-        runner_client = await _get_runner_client(session_id, runner_router)
+        runner_client = await _get_runner_client(session_id, runner_router, conversation=conv)
+        dispatch_conv = conv if runner_client is not None else None
         if runner_client is None:
             await refuse_forwarding_unavailable()
         # Managed-launch rendezvous: a ``host_type="managed"`` create
@@ -4134,8 +4219,13 @@ def register_events_routes(
             _managed_launch = (
                 _managed_tracker.get(session_id) if _managed_tracker is not None else None
             )
-            if _managed_launch is not None:
-                await _await_settled_managed_launch(_managed_launch)
+            if _managed_launch is not None and not (
+                _managed_launch.settled.is_set() and conv.runner_id is not None
+            ):
+                await _await_managed_launch_for_send(
+                    _await_settled_managed_launch(_managed_launch, conv, conversation_store),
+                    headers=request.headers,
+                )
                 # The launch bound host_id / workspace / runner_id to
                 # the row after this handler's fetch — re-read so the
                 # resolution below sees the bound runner.
@@ -4143,6 +4233,8 @@ def register_events_routes(
                 if conv is None:
                     raise _session_not_found()
                 runner_client = await _get_runner_client(session_id, runner_router)
+            elif (reason := failed_managed_launch_reason(conv)) is not None:
+                raise _managed_launch_failed(reason)
         # Check for a wrong-replica routing miss before attempting healing or
         # dispatch. The runner tunnel is registered on the same replica as its
         # host; when the tunnel is absent here but the host is live elsewhere,
@@ -4310,12 +4402,16 @@ def register_events_routes(
             if runner_client is None and _host_reg is not None:
                 _host_conn = _host_reg.get(conv.host_id)
                 if _host_conn is None:
-                    if await _maybe_relaunch_managed_sandbox(
-                        session_id=session_id,
-                        conv=conv,
-                        app_state=request.app.state,
-                        conversation_store=conversation_store,
-                        request=request,
+                    if await _await_managed_launch_for_send(
+                        _maybe_relaunch_managed_sandbox(
+                            session_id=session_id,
+                            conv=conv,
+                            app_state=request.app.state,
+                            conversation_store=conversation_store,
+                            request=request,
+                            launch_wait_s=_peer_wake_wait_s(peer_message, request.headers),
+                        ),
+                        headers=request.headers,
                     ):
                         conv_after_relaunch = await asyncio.to_thread(
                             conversation_store.get_conversation, session_id
@@ -4689,10 +4785,13 @@ def register_events_routes(
                 "No runner bound for session",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
-        refreshed_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if refreshed_conv is None:
+        if dispatch_conv is None:
+            dispatch_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+        if dispatch_conv is None:
             raise _session_not_found()
-        conv = refreshed_conv
+        conv = dispatch_conv
         if human_input:
             await _end_run_pull_request_turn(request.app, session_id, conv.labels)
         # A human's next turn ends attribution from an earlier continuation.

@@ -28,8 +28,8 @@ it("enforces the label cap in the new form while allowing replacement", async ()
   }));
   const { user, save } = setup(labels);
   await user.click(screen.getByRole("button", { name: "Add or remove labels" }));
-  await user.click(screen.getByRole("option", { name: "+ New label" }));
   const key = screen.getByRole("textbox", { name: "Key" });
+  expect(key).toHaveFocus();
   await user.type(key, "extra{Enter}");
   expect(screen.getByRole("alert")).toHaveTextContent("A ticket holds at most 20 labels");
   expect(save).not.toHaveBeenCalled();
@@ -52,7 +52,6 @@ it.each([
 ])("validates the separate fields: $error", async ({ key, value, error }) => {
   const { user, save } = setup([]);
   await user.click(screen.getByRole("button", { name: "Add or remove labels" }));
-  await user.click(screen.getByRole("option", { name: "+ New label" }));
   await user.type(screen.getByRole("textbox", { name: "Key" }), key);
   if (value) await user.type(screen.getByRole("textbox", { name: "Value" }), value);
   await user.click(screen.getByRole("button", { name: "Add" }));
@@ -69,14 +68,12 @@ it.each(["risk-ok", "needs-human"])(
     });
     const { user } = setup([], save);
     await user.click(screen.getByRole("button", { name: "Add or remove labels" }));
-    await user.click(screen.getByRole("option", { name: "+ New label" }));
     await user.type(screen.getByRole("textbox", { name: "Key" }), `${key}{Enter}`);
     expect(await screen.findByRole("alert")).toHaveTextContent(reason);
     expect(screen.getByRole("textbox", { name: "Key" })).toHaveValue(key);
     expect(screen.queryByRole("option", { name: key })).toBeNull();
     await user.keyboard("{Escape}");
-    expect(screen.getByRole("option", { name: "+ New label" })).toHaveFocus();
-    await user.keyboard("{Enter}");
+    await user.click(screen.getByRole("button", { name: "Add or remove labels" }));
     await user.type(screen.getByRole("textbox", { name: "Key" }), "   ");
     expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
   },

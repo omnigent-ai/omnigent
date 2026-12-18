@@ -2,13 +2,14 @@
 
 Factory projects with explicit beta availability show Rules beside Board and
 Summary. Board stays the default. Rules reads existing settings and bounded
-identity/share pages; edits remain in the existing dialogs.
+identity/share pages. Only project owners can edit work rules inline under
+**Ticket kinds** and **Approvals**.
 
 ## Sub-features
 
-- `navigation`: `tab=rules` selects Rules. Its five sections are Mandate (the
-  default), Stages, Who approves what, Ownership & access, and Advanced. The
-  `rules_section` values are `mandate`, `stages`, `approvals`, `people`, and
+- `navigation`: `tab=rules` selects Rules. Its seven sections are Mandate (the
+  default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
+  `rules_section` values are `mandate`, `stages`, `kinds`, `approvals`, `team`, `people`, and
   `advanced`; the legacy `tools` value opens Advanced, and absent/unknown values
   select Mandate. There is no Project tools tab. This key is independent of
   Summary's `section`. View and section links push normal browser history and
@@ -20,8 +21,8 @@ identity/share pages; edits remain in the existing dialogs.
   chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
   cover the main view. Rules scroll is retained per project and section.
 - `contents`: Only the selected section is visible. Mandate shows the agent
-  instructions; Stages shows the stages/review stage; Who approves what shows
-  configured ticket kinds, start guidance, landing profiles and team routing.
+  instructions; Stages shows the stages/review stage; Ticket kinds shows filing permissions,
+  start guidance and landing profiles. Approvals shows approval rules, reviewers and routing.
   Ownership & access shows the caller's access and permitted sharing details;
   Advanced holds Session defaults: Managers pick Default model and Default effort
   from dropdowns filled from the project agent's model list and its supported
@@ -36,7 +37,10 @@ identity/share pages; edits remain in the existing dialogs.
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
 - `role-placement`: In Team → Edit team (or a role's No session entry) →
-  Agent & model, human Managers choose the project's
+  Agent & model, Team shows the effective harness and permission mode when
+  available. The owner can pick a supported mode, inherit the default, or
+  remove an unsupported mode with **Remove permission_mode**.
+  Human Managers choose the project's
   placement or another active role's placement on an owner-owned host, and an
   authorized project, role or server agent. Server agents load in pages of at most
   100 with an explicit Load more agents control. Role-derived placements and agents
@@ -58,8 +62,15 @@ identity/share pages; edits remain in the existing dialogs.
   owner-only here. Rules opens Share and Team from the board’s own state
   (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
   Rules hosts the existing Stages, project settings and dedicated Mandate
-  dialogs; the header also opens the Mandate dialog. Work-rule editing and
-  effective-policy explanations are unavailable.
+  dialogs. The header also opens the Mandate dialog.
+- In **Rules → Approvals → Approval rules**, the owner can edit, disable
+  or remove any approval and add custom ones. All filters within a condition
+  must match. Alternatives are combined with OR. Empty rules require nothing.
+- **Approvals** on a ticket shows applicable rules and recorded decisions.
+  Custom approvals belong to the project owner and survive edits until withdrawn.
+  Landing guidance does not block Done or confer permission to merge.
+- Only owners can use **Edit work rules**. Previously saved filing restrictions
+  and blocked landing profiles remain protected.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
@@ -72,8 +83,9 @@ identity/share pages; edits remain in the existing dialogs.
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Rules. Choose a section in Rules'
-navigation, or use Copy URL in Ownership & access to share that section.
-An authorized Edit link opens the existing dialog. Switch views with an
+navigation, or use Copy URL in Ownership & access to share that section. A role's
+**Edit** on the Lead's team card in chat opens that role in Agent teams.
+Under **Ticket kinds**, owners can choose **Edit work rules**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 
