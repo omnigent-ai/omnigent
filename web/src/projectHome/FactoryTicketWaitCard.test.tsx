@@ -1,5 +1,5 @@
 // Recorded waits are display-only: ticket references navigate through the safe short-link route.
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { expect, it } from "vitest";
 import { FactoryTicketWaitCard, recordedTicketWait } from "./FactoryTicketWaitCard";
@@ -33,6 +33,8 @@ it("shows recorded wait text with every named ticket reference navigable", () =>
     ["T-46", "/projects/project%20with%20spaces/T-46"],
   ]);
   expect(within(card).queryByRole("link", { name: "#17264" })).toBeNull();
+  expect(card).toHaveTextContent("Waiting: until T-55");
+  expect(within(card).queryByRole("button")).toBeNull();
 });
 
 it("updates and removes the card with the recorded wait", () => {
@@ -66,3 +68,30 @@ it.each(["t-5", "T-0", "T-012", "T-1234567890123456", "ABT-5"])(
     expect(screen.queryByRole("link")).toBeNull();
   },
 );
+
+it.each([
+  "Waiting for T-7\nThen T-8 can start",
+  `${"Waiting for the dependent work to finish. ".repeat(5)}See T-8`,
+])("folds a long wait and keeps the full text and ticket links available", (waiting) => {
+  const view = render(<WaitCard waiting={waiting} />);
+  const card = screen.getByRole("region", { name: "Recorded wait" });
+  const showMore = within(card).getByRole("button", { name: "Show more" });
+  expect(showMore).toHaveAttribute("aria-expanded", "false");
+  expect(within(card).queryByRole("link", { name: "T-8" })).toBeNull();
+  fireEvent.click(showMore);
+  expect(within(card).getByRole("link", { name: "T-8" })).toHaveAttribute(
+    "href",
+    "/projects/project%20with%20spaces/T-8",
+  );
+  expect(document.getElementById(showMore.getAttribute("aria-controls")!)?.textContent).toBe(
+    `Waiting: ${waiting}`,
+  );
+  fireEvent.click(within(card).getByRole("button", { name: "Show less" }));
+  expect(within(card).queryByRole("link", { name: "T-8" })).toBeNull();
+  fireEvent.click(within(card).getByRole("button", { name: "Show more" }));
+  view.rerender(<WaitCard waiting={`${waiting} updated`} />);
+  expect(within(card).getByRole("button", { name: "Show more" })).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+});
