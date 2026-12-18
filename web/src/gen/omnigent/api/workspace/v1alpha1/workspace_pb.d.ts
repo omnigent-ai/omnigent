@@ -2925,6 +2925,14 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
    * @generated from field: map<string, omnigent.api.workspace.v1alpha1.PullRequestValidators> validators = 4;
    */
   validators: { [key: string]: PullRequestValidators };
+
+  /**
+   * Cold fill: list fields to read beside today's, grouped by the account each URL is read
+   * as. Needs pull_request_metadata_sdk, and not revalidate; no field twice.
+   *
+   * @generated from field: repeated omnigent.api.workspace.v1alpha1.PullRequestListField fields = 5;
+   */
+  fields: PullRequestListField[];
 };
 
 /**
@@ -5100,6 +5108,52 @@ export enum PushUnresolved {
  * Describes the enum omnigent.api.workspace.v1alpha1.PushUnresolved.
  */
 export declare const PushUnresolvedSchema: GenEnum<PushUnresolved>;
+
+/**
+ * A list field the cold fill can read beside today's stats.
+ *
+ * @generated from enum omnigent.api.workspace.v1alpha1.PullRequestListField
+ */
+export enum PullRequestListField {
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_TITLE = 1;
+   */
+  TITLE = 1,
+
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_AUTHOR = 2;
+   */
+  AUTHOR = 2,
+
+  /**
+   * Requested reviewers and teams, and each reviewer's latest review.
+   *
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_REVIEWERS = 3;
+   */
+  REVIEWERS = 3,
+
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_LABELS = 4;
+   */
+  LABELS = 4,
+
+  /**
+   * The base branch and its branch protection rule's required checks, for revalidation.
+   *
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS = 5;
+   */
+  REQUIRED_CHECKS = 5,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.PullRequestListField.
+ */
+export declare const PullRequestListFieldSchema: GenEnum<PullRequestListField>;
 
 /**
  * What an editor completion searches for.

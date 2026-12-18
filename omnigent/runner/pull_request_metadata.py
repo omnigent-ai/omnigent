@@ -178,7 +178,15 @@ def run_marked(
             from omnigent.runner import pull_request_revalidate
 
             return pull_request_revalidate.revalidate(root, request)
-        return _list_stats(request, operation)
+        from omnigent.runner import github_resource as github
+
+        if github._in_sandbox():
+            # The sandbox's broker identity isn't a gh login: today's read, named by no one.
+            answer, read_at = _timed(operation, change=False)
+            return _stamped(answer, read_at, unresolved="sandbox")
+        from omnigent.runner import pull_request_cold_fill
+
+        return pull_request_cold_fill.cold_fill(root, request)
     return _one_pull_request(root, getattr(request, "pr_url", "") or "", operation, change=change)
 
 
@@ -189,35 +197,6 @@ def _timed(operation: Callable[[], dict[str, Any]], *, change: bool) -> tuple[di
         return answer, next_read_at()
     read_at = next_read_at()
     return operation(), read_at
-
-
-def _list_stats(request: Any, operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    from omnigent.runner import github_resource as github
-    from omnigent.runner.session_prs import PullRequestRef
-
-    references = []
-    for url in getattr(request, "pr_urls", []):
-        try:
-            references.append(PullRequestRef.from_url(url))
-        except ValueError:
-            continue
-    answer, read_at = _timed(operation, change=False)
-    if github._in_sandbox():
-        return _stamped(answer, read_at, unresolved="sandbox")
-    # The batch reads as gh's default account, which isn't the one a saved account's
-    # repository is read as elsewhere: no single login names it.
-    if any(
-        github._config.github_account_preference(github._repo_argument(reference))
-        for reference in references
-        if reference.provider == "github"
-    ):
-        return _stamped(answer, read_at, unresolved="saved_account_repository")
-    # The batch's own ``viewer { login }`` names who read it.
-    viewer = answer.get("reader")
-    if not isinstance(viewer, str) or not _LOGIN.fullmatch(viewer):
-        return _stamped(answer, read_at, unresolved="viewer_unknown")
-    host = references[0].host if references else "github.com"
-    return _stamped(answer, read_at, login=viewer, account=_default_account(host))
 
 
 def _one_pull_request(
