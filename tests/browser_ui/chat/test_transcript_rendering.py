@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from itertools import pairwise
@@ -10,7 +11,12 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
-from tests.browser_ui.chat._geometry_helpers import open_live, settled_geometry
+from tests.browser_ui.chat._geometry_helpers import (
+    assert_no_overlap,
+    box,
+    open_live,
+    settled_geometry,
+)
 from tests.browser_ui.chat.session_contract import (
     ChatSessionContract,
     list_payload,
@@ -153,7 +159,7 @@ def test_message_font_size_survives_rotation_and_reload(
         ]
     )
     viewports = (
-        [(390, 844), (844, 390), (390, 844)] if touch else [(767, 844), (768, 844), (1280, 844)]
+        [(390, 844), (844, 390), (390, 844)] if touch else [(1180, 844), (1181, 844), (1280, 844)]
     )
     page.set_viewport_size({"width": viewports[0][0], "height": viewports[0][1]})
     page.goto(chat.url)
@@ -173,11 +179,11 @@ def test_message_font_size_survives_rotation_and_reload(
             if reload:
                 page.reload()
             assert page.evaluate("matchMedia('(pointer: coarse)').matches") is touch
-            interface_px = saved_size if saved_size is not None else (15 if width < 768 else 14)
+            interface_px = saved_size if saved_size is not None else (15 if width < 1181 else 14)
             message_px = interface_px
             for element in prose:
                 expect(element).to_have_css("font-size", f"{message_px}px")
-            expect(prose[1]).to_have_css("line-height", f"{message_px * 1.8:g}px")
+            expect(prose[1]).to_have_css("line-height", f"{message_px * 1.6:g}px")
             for selector in ('[data-streamdown="inline-code"]', _CODE_BODY):
                 expect(assistant.locator(selector)).to_have_css(
                     "font-size", f"{message_px * 0.875:g}px"
@@ -213,16 +219,16 @@ def test_large_message_fallback_keeps_message_font_size(
         for scope in ('[data-role="user"]', '[data-testid="assistant-text-section"]'):
             fallback = page.locator(f"{scope} .whitespace-pre-wrap.break-all")
             expect(fallback).to_contain_text("VISIBLE_FALLBACK_TAIL")
-            expected_px = (15 if width < 768 else 14) if touch else 13
+            expected_px = 15 if width < 1181 else 13
             expect(fallback).to_have_css("font-size", f"{expected_px}px")
 
 
 @pytest.mark.only_browser("chromium")
 @pytest.mark.browser_context_args(has_touch=False, is_mobile=False)
-def test_custom_browser_font_default_matches_rendered_sizes_and_settings(
+def test_custom_browser_font_default_keeps_the_desktop_layout(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
-    """A larger browser default moves the rem breakpoint for both CSS and Settings."""
+    """A larger browser default leaves CSS, the sidebar and Settings on the 1181px breakpoint."""
     initial_size = page.evaluate("parseInt(getComputedStyle(document.documentElement).fontSize)")
     cdp = page.context.new_cdp_session(page)
     try:
@@ -237,18 +243,24 @@ def test_custom_browser_font_default_matches_rendered_sizes_and_settings(
                 message_item("custom-user", "user", "User prose.", response_id="custom"),
             ]
         )
-        page.set_viewport_size({"width": 800, "height": 844})
+        # Wider than 1181px, narrower than 73.8125rem at a 20px default (1476px).
+        page.set_viewport_size({"width": 1251, "height": 815})
         page.goto(chat.url)
-        assert not page.evaluate("matchMedia('(min-width: 48rem)').matches")
+        assert not page.evaluate("matchMedia('(min-width: 73.8125rem)').matches")
         assert not page.evaluate("matchMedia('(pointer: coarse)').matches")
-        for selector in ('[data-role="user"] p', '[data-testid="assistant-text-section"] p'):
-            expect(page.locator(selector)).to_have_css("font-size", "15px")
+        sidebar = page.get_by_role("complementary", name="Conversations")
+        messages = ('[data-role="user"] p', '[data-testid="assistant-text-section"] p')
+        for selector in messages:
+            expect(page.locator(selector)).to_be_visible()
+            assert_no_overlap(box(sidebar), box(page.locator(selector)))
+        expect(sidebar).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+        for selector in messages:
+            expect(page.locator(selector)).to_have_css("font-size", "14px")
         expect(page.get_by_role("textbox", name="Message the agent", exact=True)).to_have_css(
-            "font-size", "15px"
+            "font-size", "14px"
         )
         page.goto(f"{chat.contract.base_url}/settings/appearance")
-        expect(page.get_by_test_id("ui-font-size-input")).to_have_value("15")
-        expect(page.get_by_test_id("ui-font-size-input")).to_have_css("font-size", "15px")
+        expect(page.get_by_test_id("ui-font-size-input")).to_have_value("14")
         assert page.evaluate("localStorage.getItem('omnigent:ui-font-size')") is None
     finally:
         try:
@@ -1071,7 +1083,9 @@ def test_tool_rows_read_as_actions_with_their_outcome(
 
     issue.click()
     read = page.get_by_role("button", name=f"Read {_LONG_TOOL_PATH}", exact=True)
-    edit = page.get_by_role("button", name=re.compile(r"^Edit "))
+    edit = page.get_by_role("button", name=re.compile(r"^Edit ")).filter(
+        has=page.get_by_test_id("tool-line-counts")
+    )
     counts = edit.get_by_test_id("tool-line-counts")
     expect(counts).to_have_text("+2 -1")
     for row in (read, edit):
@@ -1088,7 +1102,7 @@ def test_tool_rows_read_as_actions_with_their_outcome(
         }""")
         # The path must retain a readable prefix beside its verb, not disappear atomically.
         assert geometry["visiblePathWidth"] >= 44, geometry
-        if app_kind:
+        if width < 1181:
             assert geometry["path"]["height"] >= 44, geometry
             assert geometry["path"]["width"] >= 44, geometry
             assert geometry["path"]["left"] >= geometry["verb"]["right"], geometry
@@ -1341,7 +1355,7 @@ def test_failed_edit_rows_show_their_error(
 def test_automation_context_is_hidden_from_transcript(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
-    from omnigent.server.scheduled.fire import UNATTENDED_RUN_NOTE
+    from omnigent.server.scheduled.fire import unattended_run_note
 
     chat = chat_session_contract
     chat.set_items(
@@ -1349,7 +1363,7 @@ def test_automation_context_is_hidden_from_transcript(
             message_item(
                 "automation-task",
                 "user",
-                f"Summarize **today's changes**.\n\n{UNATTENDED_RUN_NOTE}",
+                f"Summarize **today's changes**.\n\n{unattended_run_note(1_794_895_414)}",
                 response_id="automation-turn",
             )
         ]
@@ -1359,3 +1373,56 @@ def test_automation_context_is_hidden_from_transcript(
     expect(user).to_contain_text("Summarize today's changes.")
     expect(user).not_to_contain_text("no one is watching")
     expect(user).not_to_contain_text("omnigent-automation-context")
+    expect(user).not_to_contain_text("Run time:")
+
+
+@pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "mobile"])
+def test_view_image_tool_opens_image(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    width: int,
+) -> None:
+    """A persisted Codex imageView call opens the existing file image preview."""
+    chat = chat_session_contract
+    chat.harness = "codex-native"
+    image_path = "/browser-workspace/screenshot.png"
+    chat.set_items(
+        list(
+            reversed(
+                tool_call_items(
+                    "image-view",
+                    "view_image",
+                    {"path": image_path},
+                    image_path,
+                    response_id="image-view-response",
+                )
+            )
+        )
+    )
+    environment_api = f"/v1/sessions/{chat.session_id}/resources/environments/default"
+    chat.contract.json(environment_api, {"metadata": {"root": "/browser-workspace"}})
+    for resource in ("changes", "filesystem"):
+        chat.contract.json(f"{environment_api}/{resource}", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{chat.session_id}/comments", [])
+    image = (Path(__file__).resolve().parents[2] / "resources/test_image.png").read_bytes()
+    chat.contract.json(
+        f"{environment_api}/filesystem/screenshot.png",
+        {
+            "object": "session.environment.filesystem.file_content",
+            "path": "screenshot.png",
+            "content": base64.b64encode(image).decode(),
+            "content_type": "image/png",
+            "encoding": "base64",
+            "bytes": len(image),
+        },
+    )
+    page.set_viewport_size({"width": width, "height": 844})
+    page.goto(chat.url)
+    page.get_by_role("button", name="Called 1 tool", exact=True).click()
+    row = page.get_by_role("button", name=re.compile(r"^View image "))
+    expect(row).to_be_visible()
+    row.get_by_role("link", name="screenshot.png", exact=True).click()
+    preview = page.locator('[data-testid="file-viewer"]:visible').get_by_role("img")
+    expect(preview).to_be_visible()
+    expect(preview).to_have_js_property("naturalWidth", 100)
+    expect(row).to_have_attribute("aria-expanded", "false")

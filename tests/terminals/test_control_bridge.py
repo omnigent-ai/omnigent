@@ -23,6 +23,8 @@ import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import WebSocketDisconnect
@@ -215,6 +217,69 @@ class _FakeWebSocket:
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.close_code = code
         self.close_reason = reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [1, 7, 8192, 256 * 1024])
+@pytest.mark.parametrize(
+    "ending",
+    [b"%output %0 unfinished", b"%exit\n%output %0 ignored\n"],
+    ids=["eof", "exit"],
+)
+async def test_control_bridge_scans_fragmented_lines_once(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int, ending: bytes
+) -> None:
+    """Fragmented records stay byte-exact and scan no more than the wire bytes."""
+    scanned_bytes = 0
+
+    class _CountedBytes(bytes):
+        # Keep counting across concatenation and splitting of unfinished lines.
+        def __add__(self, other: bytes) -> _CountedBytes:
+            return _CountedBytes(super().__add__(other))
+
+        def __radd__(self, other: bytes) -> _CountedBytes:
+            return _CountedBytes(other + bytes(self))
+
+        def split(self, sep: bytes | None = None, maxsplit: int = -1) -> list[bytes]:
+            nonlocal scanned_bytes
+            if sep == b"\n":
+                scanned_bytes += len(self)
+            return [_CountedBytes(part) for part in super().split(sep, maxsplit)]
+
+    payload = b"X" * 8195
+    protocol = (
+        b"%begin 0 0 0\r\n\n%output %0 first\\015\\012\r\n%output %0 "
+        + payload
+        + b"\\033[31mred\\033[0m\r\n%output %0 last\\033\n"
+        + ending
+    )
+    chunks = [
+        _CountedBytes(protocol[start : start + chunk_size])
+        for start in range(0, len(protocol), chunk_size)
+    ]
+    # Script tmux's I/O so record fragmentation does not depend on the installed tmux.
+    proc = SimpleNamespace(
+        stdin=SimpleNamespace(is_closing=lambda: True),
+        stdout=SimpleNamespace(read=AsyncMock(side_effect=[*chunks, b""])),
+        returncode=0,
+        terminate=lambda: None,
+        wait=AsyncMock(return_value=0),
+    )
+    module = "omnigent.terminals.control_bridge"
+    monkeypatch.setattr(f"{module}.shutil.which", lambda _: "tmux")
+    monkeypatch.setattr(f"{module}.tmux_answered_queries", AsyncMock(return_value=None))
+    monkeypatch.setattr(f"{module}._run_tmux_capture", AsyncMock(return_value=None))
+    monkeypatch.setattr(f"{module}._check_pane_dead_definitive", AsyncMock(return_value=False))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    ws = _FakeWebSocket(inbound=[])
+
+    await bridge_tmux_control_to_websocket(
+        ws, socket_path="tmux.sock", tmux_target="main", read_only=False
+    )
+
+    assert b"".join(ws.sent) == b"first\r\n" + payload + b"\x1b[31mred\x1b[0mlast\x1b"
+    assert scanned_bytes <= len(protocol)
+    assert ws.close_code == 4405
 
 
 async def _new_private_tmux(inner: str) -> tuple[Path, str]:
