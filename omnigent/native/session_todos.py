@@ -4,6 +4,23 @@ from typing import Any
 _MAX_TODOS, _MAX_TEXT_LENGTH, _MAX_SERIALIZED_BYTES = 100, 4096, 256 * 1024
 # A harness's own ID for a to-do, e.g. Claude's task ID, so a renamed task stays the same task.
 _MAX_ID_LENGTH = 128
+# Claude Code's simple checklist tool; both Claude harnesses mirror its input to the todo panel.
+CLAUDE_TODO_WRITE_TOOL = "TodoWrite"
+
+
+def claude_todo_write_todos(tool_input: object) -> list[dict[str, Any]] | None:
+    """The checklist a Claude ``TodoWrite`` call sets, or ``None`` for a malformed input.
+
+    :param tool_input: The call's arguments, e.g.
+        ``{"todos": [{"content": "Fix bug", "status": "pending", "activeForm": "Fixing bug"}]}``.
+    :returns: The dict entries of ``todos``; the server drops malformed ones.
+    """
+    if not isinstance(tool_input, dict):
+        return None
+    raw_todos = tool_input.get("todos")
+    if not isinstance(raw_todos, list):
+        return None
+    return [todo for todo in raw_todos if isinstance(todo, dict)]
 
 
 def validate_session_todos(value: object) -> list[dict[str, Any]]:

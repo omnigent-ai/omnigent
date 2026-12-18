@@ -310,6 +310,17 @@ class ModelOptionsReported(ExecutorEvent):
 
 
 @dataclass
+class SessionTodosReported(ExecutorEvent):
+    """The agent replaced its todo checklist, for the session's todo panel.
+
+    :param todos: The whole list, e.g.
+        ``[{"content": "Fix bug", "status": "in_progress", "activeForm": "Fixing bug"}]``.
+    """
+
+    todos: list[dict[str, Any]]
+
+
+@dataclass
 class SubAgentStarted(ExecutorEvent):
     """A sub-agent the harness agent spawned has begun.
 

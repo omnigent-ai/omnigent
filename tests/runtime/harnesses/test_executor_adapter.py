@@ -4458,6 +4458,19 @@ async def test_form_elicitation_handler_decline_does_not_cancel_the_turn() -> No
     assert ctx.seen[0][0] == "form-id"
 
 
+def test_translate_event_emits_runner_internal_todos() -> None:
+    """A ``SessionTodosReported`` becomes the ``harness.todos`` marker the runner posts."""
+    from omnigent.inner.executor import SessionTodosReported
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.schemas import HarnessTodosEvent
+
+    todos = [{"content": "Fix bug", "status": "pending", "activeForm": "Fixing bug"}]
+    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
+    ctx = _RecordingTurnContext(response_id="resp_todos")
+    adapter._translate_event(SessionTodosReported(todos=todos), ctx)  # type: ignore[arg-type]
+    assert ctx.emitted == [HarnessTodosEvent(type="harness.todos", todos=todos)]
+
+
 def test_translate_event_emits_subagent_started() -> None:
     """A ``SubAgentStarted`` becomes the runner-internal ``subagent.started`` SSE event.
 
