@@ -232,17 +232,18 @@ def _remote_comment(db_uri: str, project: str, ticket: str) -> None:
     [
         (lambda: 0.05, True),
         (lambda: 60, False),
+        (lambda: -1, False),
         (lambda: 0, True),
         (lambda: "0.05", True),
         (lambda: 1 / 0, True),
     ],
-    ids=["faster", "slower", "zero", "string", "raises"],
+    ids=["faster", "slower", "off", "zero", "string", "raises"],
 )
 def test_deployment_rescan_interval_paces_remote_reads_but_not_heartbeats(
     board: Any, db_uri: str, hook: Any, fast: bool
 ) -> None:
-    # Only a positive finite number replaces the 0.05 s test default, and heartbeats keep
-    # their own 0.1 s cadence even when the rescan is slower than that.
+    # A positive number replaces the 0.05 s test default and a negative one turns the rescan
+    # off; heartbeats keep their own 0.1 s cadence either way.
     app, client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
     app.state.factory_updates_rescan_seconds = hook
@@ -260,7 +261,7 @@ def test_deployment_rescan_interval_paces_remote_reads_but_not_heartbeats(
             changed = _next_ticket(socket, deadline=time.monotonic() + 5)
             assert changed == {**initial, "position": initial["position"] + 1}
         else:
-            # Heartbeats keep coming while the slow rescan hasn't seen the write.
+            # Heartbeats keep coming while the slow or stopped rescan hasn't seen the write.
             for _ in range(3):
                 frame = _recv_until(
                     socket,

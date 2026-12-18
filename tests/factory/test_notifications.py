@@ -2885,7 +2885,6 @@ def _raise_scale() -> float:
         (2.0, 60.0),
         (0.5, 15.0),
         (0, 30.0),
-        (-1.0, 30.0),
         (float("nan"), 30.0),
         (float("inf"), 30.0),
         ("2", 30.0),
@@ -2896,7 +2895,7 @@ def _raise_scale() -> float:
 async def test_interval_scale_multiplies_the_wait_between_passes(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, scale: object, expected: float
 ) -> None:
-    # Only a positive finite number changes the wait; anything else keeps the built-in one.
+    # Only a positive finite number changes the wait; zero and non-numbers keep the built-in one.
     runtime = FactoryRuntime(
         db_uri,
         enabled_for=lambda _: True,
@@ -2924,6 +2923,55 @@ async def test_interval_scale_multiplies_the_wait_between_passes(
         worker.start(turn_end_enabled=lambda: True)
         await asyncio.wait_for(checked.wait(), 5)
         assert intervals == pytest.approx([expected], abs=1e-6)
+    finally:
+        await worker.stop()
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_negative_interval_scale_turns_delivery_off_until_it_changes(
+    db_uri: str, board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Off runs no pass and takes no lease, so even a local wake issues no SQL; a positive
+    # scale read on the next wake resumes delivery.
+    from tests._helpers.statements import recorded_statements
+
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        beta_ready=lambda: False,
+    )
+    checked = asyncio.Event()
+    wait_for = asyncio.wait_for
+    intervals: list[float] = []
+
+    async def record_wait(awaitable, timeout):
+        intervals.append(timeout)
+        checked.set()
+        return await wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(notifications.asyncio, "wait_for", record_wait)
+    scale = [-1.0]
+    worker = FactoryNotifications(
+        runtime, board.sent, elect_scanner=lambda: True, interval_scale=lambda: scale[0]
+    )
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            worker.start(turn_end_enabled=lambda: True)
+            await wait_for(checked.wait(), 5)
+            checked.clear()
+            worker.wake()
+            await wait_for(checked.wait(), 5)
+        assert statements == []
+        assert intervals == pytest.approx([30.0, 30.0], abs=1e-6)
+        assert worker._lease_until == 0
+        scale[0] = 1.0
+        checked.clear()
+        with recorded_statements(engines=[sa.Engine]) as resumed:
+            worker.wake()
+            await wait_for(checked.wait(), 5)
+        assert resumed != []
     finally:
         await worker.stop()
         runtime.close()

@@ -2116,10 +2116,10 @@ def test_system_reminder_reads_as_system_in_activity_and_digest(scan_board):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "interval, expected",
-    [(None, board_scan.SCAN_SECONDS), (300, 300), (0, 60), (-5, 60), ("300", 60), ("raise", 60)],
+    [(None, board_scan.SCAN_SECONDS), (300, 300), (0, 60), ("300", 60), ("raise", 60)],
 )
 async def test_scan_interval_sets_the_wait_before_the_next_scan(scan_board, interval, expected):
-    # Only a positive finite number changes the wait; anything else keeps SCAN_SECONDS.
+    # Only a positive number changes the wait; zero, non-numbers and failed reads keep 60 s.
     board, clock = scan_board
 
     def read() -> float:
@@ -2139,3 +2139,37 @@ async def test_scan_interval_sets_the_wait_before_the_next_scan(scan_board, inte
     started = clock()
     await worker._board_scan.maybe_scan(leased=False)
     assert worker._board_scan._next_at == started + expected
+
+
+@pytest.mark.asyncio
+async def test_a_negative_scan_interval_turns_the_scan_off_until_it_changes(scan_board):
+    # A due wake proves the scan ran: off holds it back, and turning the scan on delivers it.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role, stage_id="open")
+    until = datetime.fromtimestamp(clock() + 1, UTC).isoformat() + " Check the import now"
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, role.active_session_id),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": until}],
+    )
+    interval = [-1]
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=clock,
+        monotonic=clock,
+        elect_scanner=lambda: True,
+        batch_writes_enabled=lambda: board.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+        scan_interval=lambda: interval[0],
+    )
+    clock.now += 2
+    await worker._board_scan.maybe_scan(leased=False)
+    assert _reminders(board, project, ticket) == []
+    assert worker._board_scan._next_at == clock() + board_scan.SCAN_SECONDS
+    interval[0] = 300
+    clock.now += board_scan.SCAN_SECONDS
+    await worker._board_scan.maybe_scan(leased=False)
+    assert len(_reminders(board, project, ticket)) == 1
