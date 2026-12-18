@@ -35,7 +35,12 @@ import { useStableCallback } from "@/hooks/useStableCallback";
 import { useCreateProject, useProjects } from "@/hooks/useConversations";
 import { useCloneHostRepository, useCreateHostDirectory } from "@/hooks/useHostFilesystem";
 import type { Host } from "@/hooks/useHosts";
-import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
+import {
+  isFeatureEnabled,
+  sandboxOptionLabel,
+  sandboxProviderOptions,
+  sandboxRepoCatalogWarning,
+} from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   SANDBOX_HOST_CHOICE,
@@ -310,6 +315,15 @@ export const NewProjectButton = memo(function NewProjectButton({
     ? (selectedRepository ? selectedRepository.branch : pendingRepoBranch).trim()
     : "";
   const repoName = repoUrl === "" ? null : deriveRepoName(repoUrl);
+  // Factory roles launch on the chosen sandbox, or the server's default one when it names none.
+  const repositoryWarning =
+    factoryAvailable && factoryEnabled && runsOnSandbox && serverInfo !== "loading"
+      ? sandboxRepoCatalogWarning(
+          serverInfo,
+          sandboxProvider ?? serverInfo.sandbox_provider,
+          repoUrl,
+        )
+      : null;
   const destinationDefault = repoName ? joinPath(cloneParent, repoName) : "";
   const destinationShown = destinationOverride ?? destinationDefault;
   const folderCreationDisabled = isPending || (!hostsLoading && hostTarget === null);
@@ -861,6 +875,11 @@ export const NewProjectButton = memo(function NewProjectButton({
                   }}
                   className="h-10 rounded-lg border border-input bg-transparent px-3 text-ui outline-none"
                 />
+              )}
+              {repositoryWarning && (
+                <p className="text-xs text-warning" data-testid="new-project-repo-warning">
+                  {repositoryWarning}
+                </p>
               )}
               {hostTarget !== null ? (
                 <>
