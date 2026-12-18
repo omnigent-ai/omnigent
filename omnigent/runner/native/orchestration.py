@@ -5685,6 +5685,27 @@ async def _link_codex_framework_skills(
         )
 
 
+def _codex_resumed_thread_model(codex_home: Path, thread_id: str | None) -> str | None:
+    """
+    Return the model a resumed Codex thread last ran on, from its local rollout.
+
+    :param codex_home: The session's private ``CODEX_HOME``.
+    :param thread_id: The Codex thread being resumed, or ``None`` for a new thread.
+    :returns: The model, e.g. ``"gpt-5.6-sol"``, or ``None`` when the thread is
+        new, has no rollout on this host, or no turn in it records a model.
+    """
+    if thread_id is None:
+        return None
+    from omnigent.harnesses.codex_native.forwarder import codex_rollout_last_turn_model
+    from omnigent.harnesses.codex_native.main import _find_codex_rollout
+
+    try:
+        rollout = _find_codex_rollout(codex_home, thread_id)
+        return codex_rollout_last_turn_model(rollout) if rollout is not None else None
+    except OSError:
+        return None
+
+
 async def _auto_create_codex_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -5986,9 +6007,28 @@ async def _auto_create_codex_terminal(
             # A workspace listing is not Codex's model/list, so only Codex rows seed the launch.
             _codex_catalog, _codex_catalog_was_stale = _launch_models.rows, _launch_models.stale
         if _codex_launch.model is None and _codex_launch.profile is None and _codex_catalog:
+            # A resumed thread keeps the model it last ran on while the list still
+            # offers it: the catalog default can name another model (the first
+            # launch may have run before the catalog was cached).
+            _resumed_model = await asyncio.to_thread(
+                _codex_resumed_thread_model, codex_home, launch_config.external_session_id
+            )
+            _resumed_slug = (
+                codex_reachable_model_slug(_resumed_model, _codex_catalog)
+                if _resumed_model
+                else None
+            )
+            if _resumed_slug is not None:
+                _logger.info(
+                    "codex session=%s resumes on its thread's last model %r",
+                    session_id,
+                    _resumed_slug,
+                    extra={"session_id": session_id},
+                )
+                _codex_launch = dataclasses.replace(_codex_launch, model=_resumed_slug)
             # Same staleness rule as the claude branch: never convert a stale
             # entry's default into an explicit model pin.
-            if _codex_catalog_was_stale:
+            elif _codex_catalog_was_stale:
                 _logger.info(
                     "codex catalog for session=%s is stale; deferring the Default "
                     "launch to codex's own default model",
@@ -10163,6 +10203,26 @@ async def _clear_session_model_override(
         )
 
 
+def _claude_resumed_session_model(workspace: Path, external_session_id: str) -> str | None:
+    """
+    Return the model a resumed Claude session last ran on, from its local transcript.
+
+    :param workspace: The resolved directory the session runs in.
+    :param external_session_id: The Claude session id being resumed.
+    :returns: The model, e.g. ``"claude-opus-5"``, or ``None`` when the
+        transcript is not on this host or no assistant record names a model.
+    """
+    from omnigent.harnesses.claude_native.bridge import claude_transcript_last_model
+    from omnigent.harnesses.claude_native.main import _claude_project_dir_for_cwd
+
+    try:
+        return claude_transcript_last_model(
+            _claude_project_dir_for_cwd(workspace) / f"{external_session_id}.jsonl"
+        )
+    except OSError:
+        return None
+
+
 async def _auto_create_claude_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -10434,6 +10494,12 @@ async def _auto_create_claude_terminal(
 
     # A side chat's copied parent history is reference context only.
     reference_boundary = SIDE_REFERENCE_ONLY_INSTRUCTIONS if launch_metadata.side_chat else None
+    # Read before the transcript is rebuilt from server history, which records no model.
+    resumed_claude_model: str | None = None
+    if session_external_id is not None and not session_model_override:
+        resumed_claude_model = await asyncio.to_thread(
+            _claude_resumed_session_model, Path(workspace).resolve(), session_external_id
+        )
     if server_client is not None and session_external_id is not None:
         from omnigent.harnesses.claude_native.main import (
             _claude_resume_session_id,
@@ -10839,13 +10905,31 @@ async def _auto_create_claude_terminal(
                     )
                     launch_model = unpinned_launch_model
         if launch_model is None and launch_catalog:
+            # A resumed session keeps the model it last ran on while the catalog
+            # still serves it: the catalog default can name another model.
+            resumed_spelling: str | None = None
+            if resumed_claude_model and claude_catalog_serves_model(
+                launch_catalog, resumed_claude_model, claude_config
+            ):
+                resumed_spelling = (
+                    claude_catalog_launch_spelling(launch_catalog, resumed_claude_model)
+                    or resumed_claude_model
+                )
+            if resumed_spelling:
+                _logger.info(
+                    "claude session=%s resumes on its last model %r",
+                    session_id,
+                    resumed_spelling,
+                    extra={"session_id": session_id},
+                )
+                launch_model = resumed_spelling
             # A stale entry's default is yesterday's answer: pinning it as
             # ``--model`` turns a provider-side retirement or entitlement
             # change into a hard launch failure. Launch bare instead — the
             # CLI's own default is servable by construction, and the
             # harness's ``reported_model`` records what it actually ran —
             # while the store's background re-probe converges the catalog.
-            if launch_catalog_was_stale:
+            elif launch_catalog_was_stale:
                 _logger.info(
                     "claude catalog for session=%s is stale; deferring the Default "
                     "launch to the CLI's own default model",

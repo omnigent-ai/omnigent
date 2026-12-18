@@ -916,6 +916,72 @@ async def test_resumed_fallback_resets_pick_only_if_preload_and_terminal_succeed
     )
 
 
+_RESUMED_THREAD = "019e96aa-0be2-7343-8d3b-6f914d60936d"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thread_model", "expected_model"),
+    [
+        ("gpt-6.1-sol", "gpt-6.1-sol"),
+        ("system.ai.gpt-6-1-sol", "gpt-6.1-sol"),
+        ("gpt-5.4-retired", "gpt-6-astra"),
+        (None, "gpt-6-astra"),
+    ],
+    ids=["listed", "gateway-spelling", "unlisted", "no-rollout"],
+)
+async def test_default_resume_keeps_the_threads_last_model(
+    thread_model: str | None,
+    expected_model: str,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Default resume runs on the model its thread last ran on, not the catalog default."""
+    harness = codex_launch_harness
+
+    def bare_default_launch(
+        *,
+        model: str | None,
+        spec: AgentSpec | None = None,
+        terminal_launch_args: Sequence[str] = (),
+    ) -> codex_app.NativeCodexLaunch:
+        del spec, terminal_launch_args
+        return codex_app.NativeCodexLaunch(
+            config_overrides=['model_provider="session-provider"'], model=model, profile=None
+        )
+
+    monkeypatch.setattr(codex_app, "resolve_native_codex_launch", bare_default_launch)
+    harness.snapshot["model_override"] = None
+    harness.snapshot["external_session_id"] = _RESUMED_THREAD
+    harness.seed_catalog([{"id": "gpt-6-astra", "isDefault": True}, {"id": "gpt-6.1-sol"}])
+    if thread_model is not None:
+        codex_home = codex_native_bridge.codex_home_for_bridge_dir(
+            codex_native_bridge.bridge_dir_for_bridge_id(_SESSION_ID)
+        )
+        rollout_dir = codex_home / "sessions" / "2026" / "10" / "15"
+        rollout_dir.mkdir(parents=True)
+        (rollout_dir / f"rollout-2026-10-15T16-28-06-{_RESUMED_THREAD}.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": _RESUMED_THREAD}})
+            + "\n"
+            + json.dumps({"type": "turn_context", "payload": {"model": "gpt-6-astra"}})
+            + "\n"
+            + json.dumps({"type": "turn_context", "payload": {"model": thread_model}})
+            + "\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main._ensure_local_codex_resume_rollout", AsyncMock()
+    )
+    monkeypatch.setattr(codex_app, "preload_codex_thread_for_resume", AsyncMock())
+    monkeypatch.setattr(runner_native, "_codex_forward_known_thread", AsyncMock())
+
+    await harness.launch()
+
+    assert harness.builds[0]["model"] == expected_model
+    assert harness.resets == []
+    assert harness.notices == []
+
+
 _FORK_PICK = "system.ai.gpt-6-1-sol"
 
 

@@ -8698,6 +8698,95 @@ async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("transcript_model", "expected_model"),
+    [
+        ("my_catalog.my_schema.claude-haiku-5-5", "my_catalog.my_schema.claude-haiku-5-5"),
+        ("other_catalog.other_schema.claude-retired-1", "my_catalog.my_schema.claude-opus-5-5"),
+        (None, "my_catalog.my_schema.claude-opus-5-5"),
+    ],
+    ids=["listed", "unlisted", "no-transcript"],
+)
+async def test_auto_create_claude_terminal_default_resume_keeps_the_last_model(
+    transcript_model: str | None,
+    expected_model: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Default resume runs on the model its transcript last ran on, not the catalog default."""
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text("{}")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    _seed_claude_catalog(_REAL_SHAPE_CATALOG, None, stale=False)
+    _use_real_claude_catalog(monkeypatch, outcome=None)
+    claude_session_id = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"
+    project_dir = tmp_path / "claude-project"
+    project_dir.mkdir()
+    transcript = project_dir / f"{claude_session_id}.jsonl"
+    if transcript_model is not None:
+        records = [
+            {"type": "assistant", "message": {"role": "assistant", "model": "claude-opus-5-5"}},
+            {"type": "assistant", "message": {"role": "assistant", "model": transcript_model}},
+            {"type": "assistant", "message": {"role": "assistant", "model": "<synthetic>"}},
+        ]
+        transcript.write_text("".join(json.dumps(record) + "\n" for record in records))
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._claude_project_dir_for_cwd",
+        lambda _cwd: project_dir,
+    )
+
+    async def _rebuilt_transcript(*_args: object, **_kwargs: object) -> Path:
+        # The rebuild from server history records no model; it must not erase the last one.
+        transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
+        return transcript
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._ensure_local_claude_resume_transcript",
+        _rebuilt_transcript,
+    )
+    captured: dict[str, Any] = {}
+
+    def _handle_request(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model_override": None,
+                "external_session_id": claude_session_id,
+                "labels": {},
+            },
+        )
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> None:
+        return None
+
+    await _auto_create_claude_terminal(
+        "1a2b3c4d5e6f47899a0b1c2d3e4f5063",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert args[args.index("--resume") + 1] == claude_session_id
+    assert args[args.index("--model") + 1] == expected_model
+    await fake_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("refresh", "expected_model", "reset_pick"),
     [
         # The fresh probe lists the namesake under another namespace: launch on it, keep the pick.
