@@ -123,7 +123,7 @@ function renderMarkdown(
 }
 
 describe("assistant workspace markdown images", () => {
-  it("reads no image on a cold load while the host sleeps, though file links resolve", async () => {
+  it("reads no image on a cold load while the host sleeps", async () => {
     // Only chat file links fall back to the bound workspace until the environment answers.
     const asleepViewer = {
       ...VIEWER,

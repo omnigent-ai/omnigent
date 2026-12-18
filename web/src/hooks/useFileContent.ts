@@ -517,11 +517,11 @@ export function useFileContent(
     ...(project ? { gcTime: 0 } : {}),
     ...(options.retry === undefined ? {} : { retry: options.retry }),
   });
-  // Nothing polls a file that never loaded, so once the workspace can serve again, this file
-  // reads once more when its read fails, whether before or just after; another file starts over.
+  // Nothing polls a file that never loaded, so a read that failed, or was out and then fails,
+  // as the workspace can serve again reads once more; once that read settles, nothing waits.
   const readKey = `${serverId ?? ""}\0${path ?? ""}`;
   const recovery = useRef({ readKey, serveable, pending: false });
-  const { isError, data, refetch } = fileQuery;
+  const { isError, isFetching, data, refetch } = fileQuery;
   useEffect(() => {
     const last = recovery.current;
     const sameRead = last.readKey === readKey;
@@ -531,12 +531,12 @@ export function useFileContent(
       serveable === true &&
       !project &&
       data === undefined &&
-      (last.pending || recovered);
-    if (pending && isError) {
-      void refetch({ cancelRefetch: false });
+      (last.pending || (recovered && (isFetching || isError)));
+    if (pending && !isFetching) {
+      if (isError) void refetch({ cancelRefetch: false });
       pending = false;
     }
     recovery.current = { readKey, serveable, pending };
-  }, [readKey, serveable, project, isError, data, refetch]);
+  }, [readKey, serveable, project, isError, isFetching, data, refetch]);
   return fileQuery;
 }

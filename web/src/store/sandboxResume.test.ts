@@ -1,5 +1,5 @@
 import type * as SessionsApiModule from "@/lib/sessionsApi";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { toast } from "sonner";
 
 import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
@@ -7,6 +7,7 @@ import { SANDBOX_RESUME_QUIET_LIMIT_MS, SANDBOX_RESUME_TIMED_OUT } from "@/lib/s
 import { retrySession, type PostEventResponse } from "@/lib/sessionsApi";
 import { wakeSandboxSession } from "@/lib/sandboxWake";
 import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 
 import {
   observeSandboxHostHealth,
@@ -145,6 +146,17 @@ describe("resumeSandbox", () => {
     second.resolve(recovered);
     await resumeB;
     expect(phase("s1")).toBe("awaiting_online");
+  });
+
+  it("starts a session's resume from its own entry's stage, so a stage left from before isn't a stop", () => {
+    onTestFinished(() => conversationRegistry.clear());
+    vi.mocked(retrySession).mockReturnValue(new Promise(() => {}));
+    const approve = { stage: "action_required", details: "Approve it" } as const;
+    // A grid cell: its chat isn't the open one, and its entry still holds the last stop.
+    conversationRegistry.acquire("s1").setState({ sandboxStatus: approve });
+    void resumeSandbox("s1");
+    observeSandboxLaunch("s1", { ...approve });
+    expect(phase("s1")).toBe("requesting");
   });
 
   it("leaves a wake it joined shared when its own attempt ends", async () => {

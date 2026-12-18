@@ -629,6 +629,31 @@ describe("useFileContent gating", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("doesn't read again for a later failure when no read was out as the workspace recovered", async () => {
+    onlineMock.mockReturnValue(undefined);
+    hostOnlineMock.mockReturnValue(false);
+    stubChatStore();
+    fetchMock.mockImplementationOnce(() => new Promise(() => {}));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryKey = ["file-content", "conv_idle", "src/a.txt"];
+    const { result, rerender } = renderHook(() => useFileContent("conv_idle", "src/a.txt"), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    // The first read is called off, so nothing is out, failed or loaded when the host returns.
+    await act(async () => client.cancelQueries({ queryKey }));
+    onlineMock.mockReturnValue(true);
+    rerender();
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await act(async () => client.refetchQueries({ queryKey }));
+    rerender();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.current.isError).toBe(true);
+  });
+
   it("does not fetch when conversationId is undefined", async () => {
     onlineMock.mockReturnValue(true);
     stubChatStore();

@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { create } from "zustand";
 
 import { useSessionHostOnline } from "@/hooks/RunnerHealthProvider";
+import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
 import {
   isSandboxResumeActive,
@@ -18,6 +19,7 @@ import { abandonSandboxWake, wakeSandboxSession } from "@/lib/sandboxWake";
 import type { PostEventResponse } from "@/lib/sessionsApi";
 import type { SandboxStatus } from "@/lib/types";
 import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 
 /** How often a running resume checks its time limits. */
 export const SANDBOX_RESUME_TICK_MS = 5_000;
@@ -90,9 +92,12 @@ function dispatch(sessionId: string, event: SandboxResumeEvent): void {
   }
 }
 
+// The open session's launch stage is the chat store's; any other session's, such as a grid
+// cell's, is its own conversation entry's.
 function launchFor(sessionId: string): SandboxStatus | null {
   const chat = useChatStore.getState();
-  return chat.conversationId === sessionId ? chat.sandboxStatus : null;
+  if (chat.conversationId === sessionId) return chat.sandboxStatus;
+  return conversationRegistry.peek(sessionId)?.getState().sandboxStatus ?? null;
 }
 
 // Each session's resume request while it is out, so a joining caller waits for its answer.
@@ -146,7 +151,7 @@ export function observeSandboxHostHealth(hostOnline: ReadonlyMap<string, boolean
   }
 }
 
-/** Report the open session's launch stage. */
+/** Report a session's launch stage. */
 export function observeSandboxLaunch(sessionId: string | null, launch: SandboxStatus | null): void {
   if (sessionId === null || !(sessionId in useSandboxResumeStore.getState().bySession)) return;
   dispatch(sessionId, { type: "launch", launch, now: Date.now() });
@@ -174,8 +179,8 @@ export function useSandboxResumedAt(sessionId: string | null | undefined): numbe
 }
 
 /**
- * Feed a session's resume its host liveness, and its launch stage while it's the open
- * session. Every surface that offers Resume mounts it, through `useSandboxResume`.
+ * Feed a session's resume its host liveness and launch stage, read as {@link launchFor} does.
+ * Every surface that offers Resume mounts it, through `useSandboxResume`.
  */
 export function useSandboxResumeObserver(sessionId: string | null | undefined): void {
   const hostOnline = useSessionHostOnline(sessionId ?? undefined);
@@ -189,8 +194,13 @@ export function useSandboxResumeObserver(sessionId: string | null | undefined): 
     }
   }, [sessionId, phase, hostOnline]);
   const open = useChatStore((state) => !!sessionId && state.conversationId === sessionId);
-  const launch = useChatStore((state) => (open ? state.sandboxStatus : null));
+  const openLaunch = useChatStore((state) => (open ? state.sandboxStatus : null));
+  const entryLaunch = useConversationEntryValue(
+    open ? null : (sessionId ?? null),
+    (state) => state.sandboxStatus,
+  );
+  const launch = open ? openLaunch : entryLaunch;
   useEffect(() => {
-    if (open && sessionId) observeSandboxLaunch(sessionId, launch);
-  }, [open, sessionId, launch]);
+    if (sessionId) observeSandboxLaunch(sessionId, launch);
+  }, [sessionId, launch]);
 }

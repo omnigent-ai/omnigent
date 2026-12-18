@@ -41,7 +41,7 @@ import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
 import { registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
-import { resetSandboxResumes } from "@/store/sandboxResume";
+import { resetSandboxResumes, useSandboxResumeStore } from "@/store/sandboxResume";
 
 const queryClient = new QueryClient();
 const LINKED_PR = "https://github.com/example/app/pull/42";
@@ -1051,10 +1051,14 @@ it("uses the terminal default and changes startup into a scoped resume action", 
 
 it("wakes an asleep cell's sandbox for its own file links, with the full-screen view's gates", async () => {
   onTestFinished(resetSandboxResumes);
+  onTestFinished(() => conversationRegistry.clear());
   fixture.livenessKind = "host_asleep";
   fixture.sessionStatus = "idle";
   fixture.readOnlySessions = ["first"];
-  vi.mocked(retrySession).mockClear();
+  // The wake's answer stays out, so only the cell's own launch stage can end it.
+  vi.mocked(retrySession)
+    .mockClear()
+    .mockReturnValueOnce(new Promise(() => {}));
   render(twoCellGrid());
   act(() => requestSandboxWake("first"));
   act(() => requestSandboxWake("second"));
@@ -1064,6 +1068,15 @@ it("wakes an asleep cell's sandbox for its own file links, with the full-screen 
   // A second view action joins the resume already on its way.
   act(() => requestSandboxWake("second"));
   expect(retrySession).toHaveBeenCalledOnce();
+
+  // The cell's launch waits on the user, which its own entry reports with the grid's chat closed.
+  act(() =>
+    conversationRegistry
+      .acquire("second")
+      .setState({ sandboxStatus: { stage: "action_required", details: "Approve it" } }),
+  );
+  expect(useSandboxResumeStore.getState().bySession.second).toBeUndefined();
+  expect(screen.getByText("Host for second")).toBeInTheDocument();
 });
 
 it("keeps failed automatic recovery across grid view switches", async () => {

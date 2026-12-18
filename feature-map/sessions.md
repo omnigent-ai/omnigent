@@ -1432,22 +1432,24 @@ toast while the dot keeps spinning on the server's stage.
 Reloading during the wake keeps it spinning, with the stage (for example
 "Provisioning sandbox") in the chip's tooltip and in the chat. Reconnect host
 stays in the menu then, in case that stage never finishes.
-Merely opening such a session leaves the sandbox asleep; picking Files,
-Changes, or Pull Requests (in the Workspace rail or the mobile session menu)
-presses Reconnect host for the user. This only happens for editors, on an idle
-session whose launch isn't already running, and does exactly what pressing
-Reconnect host does (a pick made while session liveness is still loading wakes
-once eligibility resolves for that session). Typing a new prompt past five
-characters presses Reconnect host the same way, once per draft, so the sandbox
-warms while the prompt is written; a restored draft, a prompt recalled with ↑,
-or a slash command leaves it asleep until it is edited or sent. Reconnect host, a Files, Changes,
-or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
-Resume session join one wake per session, including after switching to another
-session and back. The Resume sandbox notices (the Changes view, the tabs
-sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume of
-their own, so the two groups show their own progress until the server reports
-the launch, which every surface then shows. The Files and Pull Requests views
-say the sandbox is starting while it runs or the server reports its launch.
+Merely opening such a session leaves the sandbox asleep; opening a file link
+in the chat, or picking Files, Changes, or Pull Requests (in the Workspace rail
+or the mobile session menu), resumes it through the shared sandbox resume, not
+Reconnect host. This only happens for editors, on an idle session whose launch
+isn't already running and while Reconnect host isn't already waking it (a pick
+made while session liveness is still loading wakes once eligibility resolves for
+that session). In a grid, a cell's file link wakes that cell's own sandbox under
+the same rules. Typing a new prompt past five characters resumes it the same
+way, once per draft, so the sandbox warms while the prompt is written; a
+restored draft, a prompt recalled with ↑, or a slash command leaves it asleep
+until it is edited or sent. Reconnect host, these view actions, the terminal's
+Resume, and a tabs-sidebar shell tab's Resume session join one wake request per
+session, including after switching to another session and back. The Resume
+sandbox notices (the file viewer, the Changes view, the tabs sidebar's panels
+and shell tabs, and ⌘K) show a view action's resume, and Reconnect host's own
+wake, as resuming; a failed resume shows failed, with **Retry** for the owner
+and in a toast. The Files and Pull Requests views and the host status dot say the
+sandbox is starting while it runs or the server reports its launch.
 
 **Message recovery:** send the first prompt while a runner is starting, or send
 another message after its runner restarts. Also open a sub-agent's conversation
@@ -2167,7 +2169,11 @@ feature overrides cannot enable unavailable ticket routes.
   `web/src/hooks/useSandboxAutoWake.test.ts`,
   `web/src/hooks/useSessionReconnect.test.ts`,
   `web/src/shell/WorkspacePanel.test.tsx`, and
-  `web/src/shell/AppShell.test.tsx`. None of them resume a live
+  `web/src/shell/AppShell.test.tsx`. A file link's shared resume, its resuming
+  and failed states, and a grid cell's own wake are in
+  `web/src/pages/ChatPage.sandboxWake.test.tsx`,
+  `web/src/hooks/useSandboxResume.test.tsx` and
+  `web/src/grid/GridSessionPane.test.tsx`. None of them resume a live
   sandbox.
 - **`host-recovery`, host request, store ordering, and runner initialization:**
   `tests/server/test_host_session_recovery.py`,

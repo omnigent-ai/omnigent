@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Comment } from "@/hooks/useComments";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
+import { ApiError } from "@/lib/apiError";
 import type { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import {
   downloadWorkspaceFile,
@@ -549,43 +550,35 @@ describe("FilesPageViewer", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t open a.ts: not found");
   });
 
-  it("waits on the sandbox's resume rather than a read that failed while it slept", () => {
+  it("waits on a stopped or unreachable host rather than a read that failed while it was down", () => {
+    const unreachable = new ApiError("503 Service Unavailable", 503, null);
     sandboxResume.view.status = "resuming";
-    renderViewer("a.ts", { isError: true, error: new Error("Runner offline") } as never);
+    renderViewer("a.ts", { isError: true, error: unreachable } as never);
     expect(screen.getByRole("status")).toHaveTextContent("Resuming sandbox…");
     expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
 
-    // Once it is back, the retry spins rather than flashing the old failure.
+    // A host that can't be woken from here shows the offline hint, before any read or over a failed one.
     cleanup();
     sandboxResume.view.status = "none";
-    renderViewer("a.ts", {
-      isError: true,
-      isFetching: true,
-      error: new Error("Runner offline"),
-    } as never);
-    expect(screen.getByLabelText("Loading a.ts")).toBeInTheDocument();
-    expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
-
-    // A host health confirms down, with no resume from here, says so over the stale failure.
-    cleanup();
-    workspace.serveable = false;
-    const fetchSpy = vi.fn();
-    vi.stubGlobal("fetch", fetchSpy);
-    try {
-      renderViewer("a.ts", { isError: true, error: new Error("Runner offline") } as never);
-      expect(screen.getByText("Agent is asleep")).toBeInTheDocument();
-      expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("says a host that can't be woken from here is offline instead of spinning", () => {
     workspace.serveable = false;
     renderViewer("a.ts", { data: undefined });
     expect(screen.getByText("Agent is asleep")).toBeInTheDocument();
     expect(screen.queryByLabelText("Loading a.ts")).toBeNull();
+    cleanup();
+    renderViewer("a.ts", { isError: true, error: unreachable } as never);
+    expect(screen.getByText("Agent is asleep")).toBeInTheDocument();
+    expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
+
+    // Back online, that read's retry spins, while a real failure stays shown as it refetches.
+    cleanup();
+    workspace.serveable = true;
+    renderViewer("a.ts", { isError: true, isFetching: true, error: unreachable } as never);
+    expect(screen.getByLabelText("Loading a.ts")).toBeInTheDocument();
+    expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
+    cleanup();
+    const notFound = new ApiError("404 Not Found", 404, null);
+    renderViewer("a.ts", { isError: true, isFetching: true, error: notFound } as never);
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t open a.ts: 404 Not Found");
   });
 
   it("shows the comparison's diff for a Markdown file it deleted, where reading the file fails", () => {

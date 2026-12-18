@@ -35,6 +35,7 @@ import { useStickyScroll } from "@/lib/fileViewPreferences";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isFileComment } from "@/lib/localReviewComments";
 import { isOwnerLevel } from "@/lib/permissionsApi";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
@@ -143,13 +144,14 @@ export function FilesPageViewer({
   // row: the app viewer's. Another linked comment opens its thread afresh.
   if (file.data && text === null) return <ComparisonFileViewer key={commentId} {...viewerProps} />;
   // A failed refresh keeps the last content, so an open editor and its edits stay. A read that
-  // failed while the host is down waits on the resume notice or offline hint, then its retry.
+  // failed while the host was down waits on the resume notice or offline hint, then its retry.
+  const retryingUnreachableRead = file.isFetching && isRetryableRequestError(file.error);
   if (
     file.isError &&
     !file.data &&
     sandbox.status === "none" &&
     serveable !== false &&
-    !file.isFetching
+    !retryingUnreachableRead
   ) {
     return (
       <UnreadableFile
@@ -159,6 +161,14 @@ export function FilesPageViewer({
         toggle={toolbarTrailing}
       />
     );
+  }
+  // Until the file is read: the stopped sandbox, or a host that can't be woken from here
+  // (the read starts once it is back), or the read in progress.
+  let placeholder = <Spinner aria-label={`Loading ${path}`} />;
+  if (sandbox.status !== "none") {
+    placeholder = <SandboxResumeNoticeView view={sandbox} purpose="open this file" />;
+  } else if (serveable === false) {
+    placeholder = <RunnerAsleepHint />;
   }
   return (
     <FilesPage
@@ -201,16 +211,7 @@ export function FilesPageViewer({
       }
     >
       {!file.data || text === null ? (
-        <div className="flex flex-1 items-center justify-center">
-          {sandbox.status !== "none" ? (
-            <SandboxResumeNoticeView view={sandbox} purpose="open this file" />
-          ) : serveable === false ? (
-            // A host that can't be woken from here: the read starts once it is back.
-            <RunnerAsleepHint />
-          ) : (
-            <Spinner aria-label={`Loading ${path}`} />
-          )}
-        </div>
+        <div className="flex flex-1 items-center justify-center">{placeholder}</div>
       ) : (
         <TextFile
           conversationId={conversationId}
