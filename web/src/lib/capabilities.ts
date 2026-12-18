@@ -92,6 +92,7 @@ export type FeatureKey =
   | "chrome_browser"
   | "spaces"
   | "pull_requests_v2"
+  | "pull_request_metadata_sdk"
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
   | "reduced_ui_polling"
