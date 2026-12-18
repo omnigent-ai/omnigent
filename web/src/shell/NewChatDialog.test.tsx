@@ -1,3 +1,5 @@
+import genieCodeLogo from "@/assets/genie-code-logo.svg";
+import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
 import { EditorView } from "@codemirror/view";
 import * as CodeMirrorModule from "@/components/composer/engine/codeMirrorComposerModule";
 import {
@@ -185,6 +187,25 @@ import {
   peekNewSessionHandoff,
 } from "@/lib/newSessionHandoff";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { CHUNK_RETRY_MS } from "@/components/BrowserPane/designTools/retryingChunk";
+
+import type * as FactoryHomeIdeasModule from "./newSessionHome/FactoryHomeIdeas";
+
+const factoryChunk = vi.hoisted(() => ({ broken: false, attempts: 0 }));
+vi.mock("./newSessionHome/FactoryHomeIdeas", async (importOriginal) => {
+  const original = await importOriginal<typeof FactoryHomeIdeasModule>();
+  return {
+    get default() {
+      factoryChunk.attempts += 1;
+      if (factoryChunk.broken) {
+        throw new TypeError(
+          "Failed to fetch dynamically imported module: /assets/FactoryHomeIdeas.js",
+        );
+      }
+      return original.default;
+    },
+  };
+});
 
 describe("ComposerAddMenu", () => {
   it("groups real actions and opens the existing attachment picker only after selection", () => {
@@ -1548,6 +1569,12 @@ it.each([false, undefined])("explains unavailable nested-agent links (%s)", (cap
   expect(screen.queryByTestId("new-chat-landing-submit")).toBeNull();
 });
 
+// Factory is available and the homepage starter cards are switched on.
+const FACTORY_IDEAS_INFO: Partial<ServerInfo> = {
+  factory_available: true,
+  features: { codex_plan_at_launch: true, factory_home_ideas: true },
+};
+
 function landingInfo(infoOverrides: Partial<ServerInfo>): ServerInfo {
   return {
     accounts_enabled: false,
@@ -2318,7 +2345,7 @@ describe("NewChatLandingScreen initial picker loading", () => {
   });
 
   it.each([
-    { harness: "cursor-native", label: "Cursor" },
+    // Cursor lists its own catalog; see the next case.
     { harness: "opencode-native", label: "OpenCode" },
   ])("does not request unrelated model catalogs for $label", ({ harness, label }) => {
     mockAgents([
@@ -2341,6 +2368,42 @@ describe("NewChatLandingScreen initial picker loading", () => {
       false,
       expect.any(Object),
     );
+  });
+
+  it("waits only for the selected host's Cursor catalog before showing Cursor", () => {
+    mockAgents([
+      {
+        id: "a_cursor",
+        name: "cursor-native-ui",
+        display_name: "Cursor",
+        description: null,
+        harness: "cursor-native",
+        skills: [],
+      },
+    ]);
+    mockModelQueries(() => pendingModels);
+    renderLanding();
+
+    const loading = expectLoading();
+    expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "cursor-native", true, {
+      poll: true,
+    });
+    expect(useHostModelOptionsMock).toHaveBeenCalledWith(
+      "host_1",
+      "claude-native",
+      false,
+      expect.any(Object),
+    );
+    editDraft("Cursor is still listing models");
+    expect(expectLoading()).toBe(loading);
+
+    const cursorModels = {
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "auto", displayName: "Auto", isDefault: true }],
+    };
+    mockModelQueries((harness) => (harness === "cursor-native" ? cursorModels : pendingModels));
+    editDraft("Cursor models arrived");
+    expect(expectReadyPicker()).toHaveAccessibleName(/Cursor.*Auto/);
   });
 
   it("waits for project config, pinned agents, and the configured host's model before showing its defaults", () => {
@@ -4009,6 +4072,35 @@ describe("NewChatLandingScreen", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the composer and typed draft without reloading when the Factory chunk rejects", async () => {
+    await import("./newSessionHome/FactoryHomeIdeas");
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    const view = renderLanding();
+    const input = screen.getByTestId("new-chat-landing-input");
+    fireEvent.change(input, { target: { value: "Keep my draft while ideas load" } });
+    factoryChunk.broken = true;
+    factoryChunk.attempts = 0;
+    vi.useFakeTimers();
+    try {
+      view.rerenderWith(FACTORY_IDEAS_INFO);
+      await act(() => vi.advanceTimersByTimeAsync(20));
+      expect(factoryChunk.attempts).toBeGreaterThan(0);
+      expect(screen.getByTestId("new-chat-landing-input")).toBe(input);
+      expect(input).toHaveValue("Keep my draft while ideas load");
+      expect(screen.getByTestId("new-chat-landing-submit")).toBeInTheDocument();
+      expect(reload).not.toHaveBeenCalled();
+      factoryChunk.broken = false;
+      await act(() => vi.advanceTimersByTimeAsync(CHUNK_RETRY_MS));
+      expect(screen.getByRole("tablist", { name: "Project idea categories" })).toBeInTheDocument();
+      expect(input).toHaveValue("Keep my draft while ideas load");
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      factoryChunk.broken = false;
+      vi.useRealTimers();
+    }
+  });
+
   it("renders the inline composer with the prompt headline", () => {
     renderLanding();
     // The home page offers an inline chat box rather than the old
@@ -4366,24 +4458,18 @@ describe("NewChatLandingScreen", () => {
     const landingContent = screen.getByTestId("new-chat-landing").firstElementChild;
 
     expect(screen.getByTestId("new-chat-landing")).toHaveClass(
+      "new-session-home",
       "min-h-0",
-      "items-stretch",
-      "md:items-center",
-      "md:pb-24",
+      "items-start",
+      "overflow-y-auto",
     );
-    expect(screen.getByTestId("new-chat-landing")).not.toHaveClass("pb-24");
-    expect(landingContent).toHaveClass(
-      "min-h-0",
-      "max-w-[800px]",
-      "px-4",
-      "pb-[max(16px,env(safe-area-inset-bottom))]",
-      "md:pb-16",
-    );
-    expect(landingContent?.firstElementChild).toHaveClass("flex-1", "md:flex-none");
+    expect(landingContent).toHaveClass("min-h-0", "new-session-home-content");
+    expect(landingContent?.firstElementChild).toHaveClass("new-session-home-heading");
     expect(composerSurface.firstElementChild).toBe(workspaceControls);
     expect(workspaceControls).toContainElement(workspace);
     expect(workspaceControls.nextElementSibling).toBe(composer.closest("form"));
-    expect(composerSurface).toHaveClass("gap-0", "w-full");
+    expect(composerSurface).toHaveClass("gap-0", "w-full", "max-w-[var(--chat-column-width)]");
+    expect(composerSurface).not.toHaveClass("max-w-none");
     expect(workspaceControls).toHaveClass(
       "mx-3",
       "-mb-px",
@@ -5051,10 +5137,15 @@ describe("NewChatLandingScreen", () => {
         fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
       }
 
-      if (["claude", "codex", "pi", "devin"].includes(native.key)) {
+      if (["claude", "codex", "pi", "devin", "cursor"].includes(native.key)) {
         fireEvent.click(screen.getByTestId(`new-chat-landing-agent-config-${agentId}`));
         expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
-        expect(screen.getByTestId("new-chat-landing-agent-efforts")).toBeVisible();
+        // Cursor's efforts are model variants, not a separate axis.
+        if (native.key === "cursor") {
+          expect(screen.queryByTestId("new-chat-landing-agent-efforts")).toBeNull();
+        } else {
+          expect(screen.getByTestId("new-chat-landing-agent-efforts")).toBeVisible();
+        }
         expect(screen.queryByText("Advanced settings")).toBeNull();
       } else {
         expect(screen.queryByTestId(`new-chat-landing-agent-config-${agentId}`)).toBeNull();
@@ -6426,6 +6517,24 @@ describe("NewChatLandingScreen", () => {
       true,
     );
     expect(screen.getByText("No agents")).toBeTruthy();
+  });
+
+  it("draws Genie's gradient mark in its picker row and its composer chip", () => {
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-agent-icon").querySelector("img")).toHaveAttribute(
+      "src",
+      genieCodeLogo,
+    );
+
+    // The remembered Genie shows inline next to Claude Code and Codex, which draw in color.
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    const row = screen.getByTestId("new-chat-landing-agent-g1");
+    expect(row.querySelector(`img[src="${genieCodeLogo}"]`)).toBeTruthy();
   });
 
   it("orders native built-ins together in the agent picker", () => {
@@ -8683,11 +8792,33 @@ describe("NewChatLandingScreen", () => {
     renderLanding();
 
     await screen.findByTestId("new-chat-landing-input");
-    expect(screen.getByRole("heading", { name: "What should we build?" })).toHaveClass(
-      "text-[28px]",
+    expect(screen.getByRole("heading", { name: /What should we build\?/ })).toHaveClass(
+      "text-3xl",
+      "font-normal",
     );
     expect(screen.queryByTestId("new-chat-landing-project-chip")).toBeNull();
   });
+
+  it.each(["Welcome to your workspace", ""])(
+    "respects an explicit deployment heading %j",
+    async (heading) => {
+      renderLanding({
+        branding: {
+          app_name: null,
+          heading,
+          logos: { main: null, loading: null, favicon: null },
+          powered_by: false,
+        },
+      });
+      await screen.findByTestId("new-chat-landing-input");
+      if (heading) expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(heading);
+      else expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+      // An empty heading hides only the text; the brand logo still shows.
+      const greetingHeader = document.querySelector(".new-session-home-heading");
+      expect(greetingHeader).not.toBeNull();
+      expect(greetingHeader!.querySelector("svg, img")).not.toBeNull();
+    },
+  );
 
   it("sends the background-title opt-out header on direct session creation", async () => {
     localStorage.setItem(BACKGROUND_SESSION_TITLES_STORAGE_KEY, "off");
@@ -9488,6 +9619,182 @@ describe("NewChatLandingScreen", () => {
 });
 
 // Bundled and host skills can be selected before a session exists.
+describe("NewChatLandingScreen Cursor launch-time models", () => {
+  const CURSOR_SOURCE = { kind: "subscription", label: "Subscription", name: "cursor-agent" };
+  const CURSOR_AGENT: AvailableAgent = {
+    id: "a_cursor",
+    name: "cursor-native-ui",
+    display_name: "Cursor",
+    description: null,
+    harness: "cursor-native",
+    skills: [],
+  };
+  // Stable per-host results: the picker's reseed effects key on their identity.
+  const HOST_1_CURSOR_MODELS = {
+    ...SUCCESS_QUERY_STATE,
+    data: [
+      { id: "auto", displayName: "Auto", isDefault: true, source: CURSOR_SOURCE },
+      { id: "grok-4.7", displayName: "Grok 4.7", source: CURSOR_SOURCE },
+    ],
+  };
+  const HOST_2_CURSOR_MODELS = {
+    ...SUCCESS_QUERY_STATE,
+    data: [
+      { id: "auto", displayName: "Auto", isDefault: true, source: CURSOR_SOURCE },
+      { id: "composer-2.5", displayName: "Composer 2.5", source: CURSOR_SOURCE },
+    ],
+  };
+  const SIGNED_OUT = {
+    ...SUCCESS_QUERY_STATE,
+    status: "error",
+    isSuccess: false,
+    isError: true,
+    data: undefined,
+    error: new Error(
+      "cursor-agent models exited with status 1; if Cursor is signed out on this host, run 'cursor-agent login'",
+    ),
+  } as const;
+
+  beforeEach(() => {
+    setupLandingMocks();
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+  });
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function mockCursorCatalogs(byHost: Record<string, unknown>) {
+    useHostModelOptionsMock.mockImplementation((hostId, harness, enabled = true) => {
+      let result: unknown = DISABLED_QUERY_RESULT;
+      if (hostId !== null && enabled) {
+        if (harness === "cursor-native") result = byHost[hostId] ?? DISABLED_QUERY_RESULT;
+        else if (harness === "claude-native") result = CLAUDE_MODEL_OPTIONS_RESULT;
+      }
+      return result as ReturnType<typeof useHostModelOptions>;
+    });
+  }
+
+  function sessionCreates() {
+    return authenticatedFetchMock.mock.calls.filter(([url]) => url === "/v1/sessions");
+  }
+
+  it("lists the selected host's Cursor models before any session exists and pins the pick", async () => {
+    mockAgents([CURSOR_AGENT]);
+    mockCursorCatalogs({ host_1: HOST_1_CURSOR_MODELS });
+    renderLanding();
+
+    openAgentModels("a_cursor");
+    expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "cursor-native", true, {
+      poll: true,
+    });
+    expect(screen.getByTestId("new-chat-landing-agent-model-grok-4.7")).toBeTruthy();
+    expect(screen.queryByTestId("new-chat-landing-agent-efforts")).toBeNull();
+    expect(sessionCreates()).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-grok-4.7"));
+    closeMenu();
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Grok 4.7");
+    // Cursor's execution mode still rides the hand menu next to the model.
+    pickPermissionOption("plan");
+
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBe("grok-4.7");
+    expect(body.reasoning_effort).toBeUndefined();
+    expect(body.terminal_launch_args).toEqual(["--mode", "plan"]);
+    expect(sessionCreates()).toHaveLength(1);
+  });
+
+  it("explains a failed Cursor lookup and launches on Cursor's own default", async () => {
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "cursor-native": { model: "grok-4.7" } }),
+    );
+    mockAgents([CURSOR_AGENT]);
+    mockCursorCatalogs({ host_1: SIGNED_OUT });
+    renderLanding();
+
+    openAgentModels("a_cursor");
+    const models = screen.getByTestId("new-chat-landing-agent-models").closest("[role=menu]")!;
+    expect(models).toHaveTextContent("run 'cursor-agent login'");
+    expect(screen.queryByTestId("new-chat-landing-agent-model-grok-4.7")).toBeNull();
+    closeMenu();
+
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBeUndefined();
+  });
+
+  it("replaces the Cursor list and drops a pick the new host does not offer", async () => {
+    localStorage.setItem("omnigent:last-host-choice", "host_1");
+    localStorage.setItem(
+      RECENT_KEY,
+      JSON.stringify({ host_1: ["/Users/corey/repo"], host_2: ["/work/repo"] }),
+    );
+    mockHosts([host("online", 1), host("online", 2)]);
+    mockAgents([CURSOR_AGENT]);
+    mockCursorCatalogs({ host_1: HOST_1_CURSOR_MODELS, host_2: HOST_2_CURSOR_MODELS });
+    renderLanding();
+
+    openAgentModels("a_cursor");
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-grok-4.7"));
+    closeMenu();
+
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-host-host_2"));
+    await waitFor(() =>
+      expect(useHostModelOptionsMock).toHaveBeenCalledWith(
+        "host_2",
+        "cursor-native",
+        true,
+        expect.any(Object),
+      ),
+    );
+
+    openAgentModels("a_cursor");
+    expect(screen.queryByTestId("new-chat-landing-agent-model-grok-4.7")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-agent-model-composer-2.5")).toBeTruthy();
+    closeMenu();
+
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBeUndefined();
+  });
+
+  it("does not carry another harness's model into a Cursor launch", async () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a1");
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "claude-native": { model: "opus", effort: "high" } }),
+    );
+    mockAgents([...DEFAULT_LANDING_AGENTS, CURSOR_AGENT]);
+    mockCursorCatalogs({ host_1: HOST_1_CURSOR_MODELS });
+    renderLanding();
+
+    selectUnconfiguredAgent("a_cursor");
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBeUndefined();
+    expect(body.reasoning_effort).toBeUndefined();
+  });
+
+  it("restores a remembered Cursor model the host still offers", async () => {
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "cursor-native": { model: "grok-4.7" } }),
+    );
+    mockAgents([CURSOR_AGENT]);
+    mockCursorCatalogs({ host_1: HOST_1_CURSOR_MODELS });
+    renderLanding();
+
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Grok 4.7");
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBe("grok-4.7");
+  });
+});
+
 describe("NewChatLandingScreen skills menu", () => {
   beforeEach(() => {
     setupLandingMocks();
@@ -11368,18 +11675,27 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
 
 function forceMobileViewport(): () => void {
   const real = window.matchMedia;
+  const originalWidth = window.innerWidth;
+  window.innerWidth = 390;
   window.matchMedia = ((query: string) => ({
-    matches: /max-width/.test(query),
+    get matches() {
+      return /max-width/.test(query)
+        ? window.innerWidth < MOBILE_BREAKPOINT_PX
+        : /min-width/.test(query) && window.innerWidth >= MOBILE_BREAKPOINT_PX;
+    },
     media: query,
     onchange: null,
     addListener: () => {},
     removeListener: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (_type: string, listener: EventListener) =>
+      window.addEventListener("resize", listener),
+    removeEventListener: (_type: string, listener: EventListener) =>
+      window.removeEventListener("resize", listener),
     dispatchEvent: () => false,
   })) as typeof window.matchMedia;
   return () => {
     window.matchMedia = real;
+    window.innerWidth = originalWidth;
   };
 }
 
@@ -11398,6 +11714,56 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
   function openPicker(): void {
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
   }
+
+  it("keeps the phone composer docked with glass and safe-area padding", async () => {
+    renderLanding(FACTORY_IDEAS_INFO);
+    const landing = screen.getByTestId("new-chat-landing");
+    const composer = screen.getByTestId("new-chat-landing-composer");
+    const surface = screen.getByTestId("new-chat-landing-composer-surface");
+    expect(landing).toHaveClass("items-stretch");
+    expect(landing).not.toHaveClass("overflow-y-auto", "new-session-home");
+    expect(surface.parentElement).not.toHaveClass("new-session-home-content");
+    expect(surface.parentElement).toHaveClass("pb-[max(16px,env(safe-area-inset-bottom))]");
+    expect(surface).not.toHaveClass("new-session-home-surface");
+    expect(composer).toHaveClass("bg-transparent", "border-0");
+    expect(composer.querySelector(".omni-glass-surface")).not.toBeNull();
+    expect(composer).not.toHaveClass("composer-reference-surface");
+    const heading = screen.getByRole("heading", { name: "Start a new session in" });
+    expect(heading.parentElement).toContainElement(
+      screen.getByTestId("new-chat-landing-workspace-chip"),
+    );
+    expect(heading.parentElement).toHaveClass("flex-1", "max-md:min-h-0", "max-md:overflow-hidden");
+    expect(heading.parentElement?.querySelector(":scope > svg, :scope > img")).toHaveClass(
+      "h-14",
+      "w-auto",
+      "shrink-0",
+    );
+    expect(landing.querySelector(".new-session-home-heading")).toBeNull();
+    expect(screen.queryByRole("heading", { name: /Good (morning|afternoon|evening)/ })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
+    expect(landing.querySelector(".home-factory-loading")).toBeNull();
+    const draft = "A long draft that must keep Send above the keyboard.\n".repeat(40);
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: draft },
+    });
+    expect(landing).not.toHaveClass("overflow-y-auto");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeInTheDocument();
+
+    window.innerWidth = MOBILE_BREAKPOINT_PX;
+    fireEvent.resize(window);
+    await screen.findByRole("tablist", { name: "Project idea categories" });
+    expect(landing).toHaveClass("new-session-home", "overflow-y-auto");
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(draft);
+    expect(surface).toHaveClass("new-session-home-surface");
+
+    window.innerWidth = 390;
+    fireEvent.resize(window);
+    expect(screen.getByRole("heading", { name: "Start a new session in" })).toBeVisible();
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(draft);
+    expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();
+    expect(surface).not.toHaveClass("new-session-home-surface");
+  });
 
   it("keeps harness configuration in one menu on narrow screens", () => {
     renderLanding();
@@ -11514,6 +11880,34 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     );
     fireEvent.click(screen.getByTestId("new-chat-landing-page-back"));
     expect(screen.getByTestId("new-chat-landing-agent-a1")).toBeTruthy();
+  });
+
+  it("lists Genie third in the Other page, after OpenCode and Pi", () => {
+    mockAgents([
+      testAgent("a1", "claude-native-ui", {
+        display_name: "Claude Code",
+        harness: "claude-native",
+      }),
+      testAgent("a_kiro", "kiro-native-ui", { display_name: "Kiro", harness: "kiro-native" }),
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+      testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
+      testAgent("a_opencode", "opencode-native-ui", {
+        display_name: "OpenCode",
+        harness: "opencode-native",
+      }),
+    ]);
+    renderLanding();
+    openPicker();
+    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+    const rows = screen
+      .getAllByTestId(/^new-chat-landing-agent-(a_|g1$)/)
+      .map((row) => row.dataset.testid);
+    expect(rows).toEqual([
+      "new-chat-landing-agent-a_opencode",
+      "new-chat-landing-agent-a_pi",
+      "new-chat-landing-agent-g1",
+      "new-chat-landing-agent-a_kiro",
+    ]);
   });
 });
 

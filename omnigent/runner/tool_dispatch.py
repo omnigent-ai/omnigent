@@ -36,7 +36,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
@@ -79,13 +79,15 @@ from omnigent.models.model_override import (
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import AGENT_DOWNLOAD_TOOL_HEADER, ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
+    read_server_info_response,
     server_session_triggers_enabled,
     server_workflows_enabled,
 )
+from omnigent.runner.session_instructions import latest_session_skills
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
@@ -163,6 +165,7 @@ from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.upload_file import (
     _OPEN_BENEATH_SUPPORTED,
+    FACTORY_IMAGE_UPLOAD_TOOL,
     UploadFileTool,
     safe_open,
     safe_resolve,
@@ -334,7 +337,14 @@ _OS_ENV_TOOLS = frozenset(tool_cls.name() for tool_cls in OS_ENV_TOOL_TYPES)
 _REST_TOOLS: frozenset[str] = frozenset()
 
 # Priority 5c: File tools — runner calls the server's session file APIs.
-_FILE_TOOLS = frozenset({UploadFileTool.name(), ListFilesTool.name(), DownloadFileTool.name()})
+_FILE_TOOLS = frozenset(
+    {
+        UploadFileTool.name(),
+        ListFilesTool.name(),
+        DownloadFileTool.name(),
+        FACTORY_IMAGE_UPLOAD_TOOL,
+    }
+)
 
 # Priority 5d: Terminal tools — runner-local TerminalRegistry.
 _TERMINAL_TOOLS = frozenset(
@@ -920,9 +930,10 @@ class _DiscoveryPage:
     has_more: bool
     next_after: str | None = None
     failed: bool = False
-    # Whether a row id is a valid server cursor, so a trimmed page can resume
-    # mid-page. Servers may issue opaque page tokens instead.
+    # Whether a trimmed page can resume mid-page, from the row id or row_positions.
     row_cursors: bool = False
+    # Per-row positions to resume after, used instead of the row id when set.
+    row_positions: tuple[str, ...] | None = None
 
 
 def _parse_discovery_page(body: object) -> _DiscoveryPage:
@@ -1003,6 +1014,8 @@ def _bounded_discovery_result(
             ):
                 if name == "local_configs":
                     position = _optional_string(page_rows[-1].get("path"))
+                elif source_page.row_positions is not None:
+                    position = source_page.row_positions[len(page_rows) - 1]
                 else:
                     identifier = "agent_id" if name == "builtins" else "session_id"
                     position = _optional_string(page_rows[-1].get(identifier))
@@ -6064,6 +6077,10 @@ async def _execute_reminder_set(
     )
 
 
+# A listed prompt is cut to this; listing one task by id returns its whole prompt.
+_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS = 300
+
+
 async def _execute_scheduled_task_tool(
     tool_name: str,
     arguments: str,
@@ -6154,7 +6171,17 @@ async def _execute_scheduled_task_tool(
                         "projects; retry without project_name or project_id"
                     }
                 )
-        if tool_name == "sys_scheduled_task_list":
+        if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is not None:
+            task_url = _scheduled_task_url(args["scheduled_task_id"])
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: scheduled_task_id must be an id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.get(task_url, timeout=30.0)
+        elif tool_name == "sys_scheduled_task_list":
             # Includes reminders, which the list leaves out by default, so an agent
             # can find one to cancel.
             resp = await server_client.get(
@@ -6295,7 +6322,25 @@ async def _execute_scheduled_task_tool(
         return json.dumps(
             {"error": f"server returned {resp.status_code}", "details": resp.text[:1000]}
         )
+    if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is None:
+        return json.dumps(_with_prompt_previews(resp.json()))
     return json.dumps(resp.json())
+
+
+def _with_prompt_previews(listing: object) -> object:
+    """Replace each listed task's prompt with a bounded preview and whether it was cut."""
+    if not isinstance(listing, dict) or not isinstance(listing.get("scheduled_tasks"), list):
+        return listing
+    tasks: list[object] = []
+    for task in listing["scheduled_tasks"]:
+        if isinstance(task, dict) and isinstance(task.get("prompt"), str):
+            prompt = task["prompt"]
+            summary = {key: value for key, value in task.items() if key != "prompt"}
+            summary["prompt_preview"] = prompt[:_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS]
+            summary["prompt_truncated"] = len(prompt) > _SCHEDULED_TASK_PROMPT_PREVIEW_CHARS
+            task = summary
+        tasks.append(task)
+    return {**listing, "scheduled_tasks": tasks}
 
 
 # Item fields sys_user_inbox_list returns; the full body stays in the Inbox.
@@ -6430,7 +6475,8 @@ async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
     """
     if server_client in _memory_capable_clients:
         return True
-    info = await server_client.get("/v1/info", timeout=30.0)
+    # Concurrent callers with this timeout (a launch's prefetch and its own check) share a read.
+    info = await read_server_info_response(server_client, timeout=30.0)
     if info.status_code >= 400 or info.json().get("memory") is not True:
         return False
     _memory_capable_clients.add(server_client)
@@ -6647,7 +6693,7 @@ def _project_api_item(
         content field before the window is taken.
     :returns: A compact dict — ``{type, tool, args}`` for tool calls,
         ``{type, output}`` for tool results, ``{type, role, text}`` for
-        messages.
+        messages, ``{type, code, message}`` for errors.
     """
     itype = _optional_string(item.get("type"))
     if itype == "function_call":
@@ -6673,6 +6719,16 @@ def _project_api_item(
             "role": _optional_string(item.get("role")),
             "text": _truncate_activity(
                 _text_from_api_content(item.get("content")),
+                max_chars=max_chars,
+                offset_chars=offset_chars,
+            ),
+        }
+    if itype == "error":
+        return {
+            "type": "error",
+            "code": _optional_string(item.get("code")),
+            "message": _truncate_activity(
+                _optional_string(item.get("message")),
                 max_chars=max_chars,
                 offset_chars=offset_chars,
             ),
@@ -6815,6 +6871,32 @@ async def _runner_online_or_none(
     return online if isinstance(online, bool) else None
 
 
+async def _session_runner_online(
+    snap: _JsonObject,
+    server_client: httpx.AsyncClient,
+) -> bool | None:
+    """
+    Report a session's runner connectivity, preferring the snapshot's liveness.
+
+    The snapshot also counts a tunnel another replica holds, through the
+    ``runner_last_seen`` stamp that replica refreshes. The status endpoint only
+    sees the replica that answers it, so it is the fallback for a snapshot
+    without liveness.
+
+    :param snap: ``GET /v1/sessions/{id}?include_liveness=true`` body.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: ``True``/``False``, or ``None`` when no runner is bound or
+        connectivity is unknown.
+    """
+    runner_id = _optional_string(snap.get("runner_id"))
+    if runner_id is None:
+        return None
+    online = snap.get("runner_online")
+    if isinstance(online, bool):
+        return online
+    return await _runner_online_or_none(runner_id, server_client)
+
+
 async def _host_harnesses_or_none(
     host_id: str | None,
     server_client: httpx.AsyncClient,
@@ -6930,10 +7012,9 @@ async def _session_get_info_via_rest(
     reasoning effort, effective model, the server-resolved permission mode,
     parent linkage, workspace / git branch, project, persisted last-activity
     time, and the outstanding approval prompts (the prompts themselves plus a
-    count). Runner connectivity
-    is resolved best-effort via
-    ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None`` when
-    the lookup fails or no runner is bound); host readiness is likewise
+    count). Runner connectivity comes from the snapshot's liveness, falling
+    back to ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None``
+    when the lookup fails or no runner is bound); host readiness is
     best-effort via ``GET /v1/hosts/{id}``, and the project name via
     ``GET /v1/projects/{id}``. The full transcript is
     intentionally omitted — that is what ``sys_session_get_history`` returns.
@@ -6960,12 +7041,13 @@ async def _session_get_info_via_rest(
         )
     include_usage = args.get("include_usage") is True
     try:
-        # ``status`` is projected, so keep the live-status probe on a cache miss.
+        # ``status`` and ``runner_online`` are projected, so keep their lookups.
         resp = await _get_session_metadata(
             server_client,
             raw_target,
             timeout=30.0,
             include_usage=include_usage,
+            include_liveness=True,
             include_live_status=True,
         )
     except Exception as exc:  # noqa: BLE001
@@ -6980,10 +7062,9 @@ async def _session_get_info_via_rest(
     pending_value = snap.get("pending_elicitations")
     pending = pending_value if isinstance(pending_value, list) else []
     snap_agent_name = _optional_string(snap.get("agent_name"))
-    snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
     runner_online, configured_harnesses, project_name = await asyncio.gather(
-        _runner_online_or_none(snap_runner_id, server_client),
+        _session_runner_online(snap, server_client),
         _host_harnesses_or_none(snap_host_id, server_client),
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )
@@ -7400,7 +7481,12 @@ async def _agent_download_via_rest(
         or a JSON error object.
     """
     try:
-        resp = await server_client.get(f"{_session_url(session_id)}/agent/contents", timeout=60.0)
+        resp = await server_client.get(
+            f"{_session_url(session_id)}/agent/contents",
+            timeout=60.0,
+            # The server redacts unless the turn's actor may read the bundle verbatim.
+            headers={AGENT_DOWNLOAD_TOOL_HEADER: conversation_id or ""},
+        )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_agent_download failed: {exc}"})
     if resp.status_code == 404:
@@ -7945,19 +8031,15 @@ async def _session_list_via_rest(
         if cursor_state["sessions"][0] == _DISCOVERY_END:
             sessions_page = _DiscoveryPage([], False)
         elif created_by_this_session:
-            # Matches are filtered locally, so a trimmed page resumes from a row id.
-            sessions_page = replace(
-                await _collect_created_sessions(
-                    conversation_id,
-                    server_client,
-                    agent_name,
-                    include_archived=include_archived,
-                    visibility=visibility,
-                    project=project,
-                    after=cursor_state["sessions"][1],
-                    limit=page_limit,
-                ),
-                row_cursors=True,
+            sessions_page = await _collect_created_sessions(
+                conversation_id,
+                server_client,
+                agent_name,
+                include_archived=include_archived,
+                visibility=visibility,
+                project=project,
+                after=cursor_state["sessions"][1],
+                limit=page_limit,
             )
         else:
             sessions_page = await _collect_global_sessions(
@@ -8016,11 +8098,19 @@ async def _collect_created_sessions(
     :param include_archived: Also list archived sessions.
     :param visibility: The server's ownership filter, e.g. ``"mine"``.
     :param project: Optional project-name filter.
-    :param after: Server cursor to resume from, if any.
+    :param after: Position from a previous call (:func:`_created_scan_position`), if any.
     :param limit: Rows the caller asked for; one extra match proves more remain.
     :returns: The matching rows and the source continuation state.
     """
+    server_after: str | None = None
+    skip_through: str | None = None
+    if after is not None:
+        # A cursor minted before positions were structured holds a plain server
+        # cursor. Failing on it would return the same cursor forever.
+        server_after, skip_through = _parse_created_scan_position(after) or (after, None)
+    position = after
     matches: list[_JsonObject] = []
+    positions: list[str] = []
     scanned = 0
     while True:
         page = await _collect_global_sessions(
@@ -8029,24 +8119,79 @@ async def _collect_created_sessions(
             include_archived=include_archived,
             visibility=visibility,
             project=project,
-            after=after,
+            after=server_after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
-            return _DiscoveryPage(matches, True, after, failed=not matches)
-        matches += [
-            row for row in page.rows if row.get("created_by_session_id") == conversation_id
-        ]
+            return _DiscoveryPage(
+                matches,
+                True,
+                position,
+                failed=not matches,
+                row_cursors=True,
+                row_positions=tuple(positions),
+            )
+        rows = page.rows
+        if skip_through is not None:
+            # Rows up to the last one returned were already seen. If it has since
+            # disappeared, the whole page is kept: a repeat beats a silent skip.
+            seen = [row.get("session_id") for row in rows]
+            if skip_through in seen:
+                rows = rows[seen.index(skip_through) + 1 :]
+            skip_through = None
+        for row in rows:
+            if row.get("created_by_session_id") == conversation_id:
+                matches.append(row)
+                positions.append(_created_scan_position(server_after, str(row["session_id"])))
         scanned += _AGENT_LIST_PAGE_LIMIT
+        next_position = (
+            _created_scan_position(page.next_after, None) if page.next_after is not None else None
+        )
         if (
             not page.has_more
-            or page.next_after is None
+            or next_position is None
             or len(matches) > limit
             or scanned >= _CREATED_SESSIONS_SCAN_LIMIT
         ):
-            return _DiscoveryPage(matches, page.has_more, page.next_after)
-        after = page.next_after
+            return _DiscoveryPage(
+                matches,
+                page.has_more,
+                next_position,
+                row_cursors=True,
+                row_positions=tuple(positions),
+            )
+        server_after = page.next_after
+        position = next_position
+
+
+def _created_scan_position(server_after: str | None, skip_through: str | None) -> str:
+    """
+    Encode where a ``created_by_this_session`` scan resumes.
+
+    Only cursors the server issued are ever sent as ``after``, since a server
+    may issue opaque page tokens that reject a session id. Resuming inside a
+    source page re-reads it from *server_after* and skips through *skip_through*.
+
+    :param server_after: Cursor that fetches the source page, ``None`` for the first.
+    :param skip_through: Last row already returned from that page, if any.
+    :returns: The position string stored in the continuation cursor.
+    """
+    return json.dumps({"after": server_after, "skip": skip_through}, separators=(",", ":"))
+
+
+def _parse_created_scan_position(position: str) -> tuple[str | None, str | None] | None:
+    """Decode :func:`_created_scan_position`; ``None`` when *position* isn't one."""
+    try:
+        decoded = json.loads(position)
+    except ValueError:
+        return None
+    if not isinstance(decoded, dict) or set(decoded) != {"after", "skip"}:
+        return None
+    server_after, skip_through = decoded["after"], decoded["skip"]
+    if not all(v is None or (isinstance(v, str) and v) for v in (server_after, skip_through)):
+        return None
+    return server_after, skip_through
 
 
 async def _fill_returned_runner_online(result: str, server_client: httpx.AsyncClient) -> str:
@@ -8914,6 +9059,10 @@ async def execute_tool(
     if error is not None:
         return json.dumps({"error": error})
     assert args is not None
+    if tool_name == FACTORY_IMAGE_UPLOAD_TOOL:
+        if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+            return "Error: factory_project_id and factory_ticket_id must be provided together"
+        tool_name = UploadFileTool.name()
     # MCP dispatch resolves the target against the spec inside the MCP
     # manager; every other branch is gated on the spec's granted surface.
     if mcp_manager is None:
@@ -9164,6 +9313,9 @@ async def execute_tool(
                 runner_workspace=runner_workspace,
                 workflows_enabled=await server_workflows_enabled(server_client),
                 session_triggers_enabled=await server_session_triggers_enabled(server_client),
+                session_skills=(
+                    latest_session_skills(conversation_id) if conversation_id else frozenset()
+                ),
             )
         elif tool_name in _COMMENT_TOOLS:
             output = await _execute_comment_tool(
@@ -10122,6 +10274,26 @@ async def _execute_file_tool(
     files_path = f"{_session_url(conversation_id)}/resources/files"
 
     if tool_name == UploadFileTool.name():
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+        from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+
+        factory_upload = any(key in args for key in ("factory_project_id", "factory_ticket_id"))
+        if not factory_upload and agent_spec is not None and not agent_spec.tool_groups.files:
+            return "Error: A Factory destination is required; session uploads are disabled"
+        if factory_upload:
+            if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+                return "Error: factory_project_id and factory_ticket_id must be provided together"
+            if agent_spec is None or not any(
+                server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
+                for server in agent_spec.mcp_servers
+            ):
+                return "Error: Factory ticket images require this session's Factory tool selection"
+            try:
+                project = _route_identifier(args["factory_project_id"], "Project")
+                ticket = _route_identifier(args["factory_ticket_id"], "Ticket")
+            except ValueError as exc:
+                return f"Error: {exc}"
+            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments/images/v1"
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return "Error: sys_files_upload failed: empty path"
@@ -10143,15 +10315,38 @@ async def _execute_file_tool(
         filename = resolved.name
         try:
             with safe_open(resolved, workspace) as f:
-                content = f.read()
+                content = f.read(MAX_IMAGE_UPLOAD_BYTES + 1) if factory_upload else f.read()
+            if factory_upload and len(content) > MAX_IMAGE_UPLOAD_BYTES:
+                return (
+                    f"Error: Image exceeds the {MAX_IMAGE_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+                )
             resp = await server_client.post(
                 files_path,
                 files={"file": (filename, content)},
+                data={"image_only": "true"} if factory_upload else None,
+                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if factory_upload else None,
                 timeout=60.0,
             )
             if resp.status_code in (200, 201):
                 data = resp.json()
+                if factory_upload:
+                    label = re.sub(r"[\\\[\]\r\n]", " ", data["filename"])
+                    label = re.sub(r"([`*_<>~|#&])", r"\\\1", label).strip() or "Attachment"
+                    return json.dumps(
+                        {
+                            "file_id": data["id"],
+                            "url": data["url"],
+                            "markdown": f"![{label}]({data['url']})",
+                        }
+                    )
                 return json.dumps({"file_id": data.get("id"), "filename": filename})
+            if factory_upload:
+                if resp.status_code == 404:
+                    return (
+                        "Error: Server does not support agent image uploads, "
+                        "or the Factory ticket is unavailable (404)"
+                    )
+                return f"Error: Factory image upload returned {resp.status_code}: {resp.text}"
             return f"Error: upload returned {resp.status_code}"
         except Exception as exc:  # noqa: BLE001
             return f"Error: sys_files_upload failed: {exc}"
@@ -11642,6 +11837,7 @@ def _execute_skill_tool(
     runner_workspace: Path | None,
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> str:
     """
     Runner-local handler for ``load_skill`` and ``read_skill_file``.
@@ -11657,6 +11853,8 @@ def _execute_skill_tool(
         host-scope skill discovery.
     :param workflows_enabled: Whether the server enables workflow skills; the
         others, such as ``space``, follow the spec's tool groups.
+    :param session_skills: The skills the server offers this session, such as
+        ``setup-project`` for a Factory project's Lead.
     :returns: Tool output string.
     """
     from omnigent.spec.skill_sources import framework_skills
@@ -11683,6 +11881,7 @@ def _execute_skill_tool(
                 agent_spec,
                 workflows_enabled=workflows_enabled,
                 session_triggers_enabled=session_triggers_enabled,
+                session_skills=session_skills,
             )
             if isinstance(agent_spec, AgentSpec)
             else []

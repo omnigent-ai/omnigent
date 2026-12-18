@@ -7,7 +7,7 @@ import contextlib
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -572,12 +572,16 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("opens_later", [False, True], ids=["closed", "opens-later"])
+@pytest.mark.parametrize(
+    ("opens_later", "owned"),
+    [(False, True), (True, None), (True, True), (True, False)],
+    ids=["closed", "no-hook", "owned", "foreign"],
+)
 async def test_retention_asks_the_gate_before_each_run(
-    db_uri: str, beta_doc_kind: str, opens_later: bool
+    db_uri: str, beta_doc_kind: str, opens_later: bool, owned: bool | None
 ) -> None:
     # Real retention must gate every pass and retire managers before their bindings vanish.
-    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
     from omnigent.factory.beta.slack_manager import manager_configuration
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
@@ -587,6 +591,7 @@ async def test_retention_asks_the_gate_before_each_run(
     store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
     for project in (expired, orphan):
         assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    assert store.append_events(orphan, "usage", [{"v": 1}]) == 1
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
     binding, manager = uuid.uuid4().hex, uuid.uuid4().hex
     tasks.create(
@@ -638,12 +643,22 @@ async def test_retention_asks_the_gate_before_each_run(
             pass_finished.set()
         return False
 
-    task = runtime.start_beta_retention(enabled=enabled, interval_seconds=0.01)
+    checked = []
+
+    async def owned_projects(project_ids: Sequence[str]) -> set[str]:
+        checked.append(list(project_ids))
+        return {orphan} if owned else set()
+
+    task = runtime.start_beta_retention(
+        enabled=enabled,
+        owned_projects=owned_projects if owned is not None else None,
+        interval_seconds=0.01,
+    )
     try:
         assert task is not None
         with recorded_statements(engines=[sa.Engine]) as statements:
             await asyncio.wait_for(closed_ticks.wait(), 5)
-            assert statements == [] and runtime._stores == {} and not ran
+            assert statements == [] and runtime._stores == {} and not checked and not ran
             if opens_later:
                 gate_open = True
                 await asyncio.wait_for(pass_finished.wait(), 5)
@@ -665,13 +680,75 @@ async def test_retention_asks_the_gate_before_each_run(
                 ),
             )
         )
-    assert remaining == (0 if opens_later else 3)
+        event = connection.scalar(
+            sa.select(SqlBetaFactoryEvent.id).where(SqlBetaFactoryEvent.project_id == orphan)
+        )
+        claim = connection.scalar(
+            sa.select(SqlBetaFactoryDoc.doc_key).where(
+                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS["slack_channel"].code
+            )
+        )
+    swept = opens_later and owned is not False
+    assert checked == ([[orphan]] if opens_later and owned is not None else [])
+    assert remaining == int(not opens_later) + 2 * int(not swept)
+    assert (event is None) == swept
+    assert (claim is None) == opens_later
     saved = tasks.get(manager)
-    if opens_later:
+    if swept:
         assert saved is None
     else:
         assert saved is not None and saved.state == "active"
     assert task is not None and task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_owned_sweep_resumes_after_foreign_pages(
+    db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.background import ProjectOwnership
+    from omnigent.factory.beta import store as beta_store
+    from omnigent.factory.beta.workers import PROJECT_PAGES_PER_PASS, run_sweep
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(beta_store, "SWEEP_PAGE_MAX", 1)
+    store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: True, clock=clock)
+    projects = sorted(uuid.uuid4().hex for _ in range(PROJECT_PAGES_PER_PASS + 1))
+    for project in projects:
+        assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    legacy = {"cursor": [1]}
+    assert store.acquire_lease("sweep", "other", 120, state=legacy) == legacy
+    checked: list[str] = []
+
+    ownership = ProjectOwnership()
+
+    async def owned_projects(project_ids: Sequence[str]) -> set[str]:
+        checked.extend(project_ids)
+        if projects[0] in project_ids:
+            raise RuntimeError("ownership unavailable")
+        return {projects[-1]}
+
+    async def sweep() -> None:
+        await asyncio.to_thread(
+            run_sweep,
+            store,
+            holder="local",
+            filter_projects=ownership.for_sweep(owned_projects),
+            sleep=lambda _: None,
+        )
+
+    with recorded_statements(db_uri) as statements:
+        await sweep()
+    assert checked == projects[:-1]
+    assert not any("FROM projects" in sql for sql in statements)
+    store.release_lease("sweep", "other")
+    await sweep()
+    assert checked == projects
+    assert store.get_doc(projects[-1], beta_doc_kind, "k") is None
+    clock.now += runtime_module.BETA_RETENTION_INTERVAL_SECONDS
+    assert store.acquire_lease("sweep", "other", 120) == legacy
+    await sweep()
+    assert checked == projects + projects[:-1]
 
 
 @pytest.mark.asyncio

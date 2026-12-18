@@ -73,6 +73,7 @@ class HostSkillDiscovery:
             frame.sub_agent_name,
             frame.workflows_enabled,
             frame.session_triggers_enabled,
+            tuple(sorted(frame.session_skills)),
             tuple(frame.skills_filter)
             if isinstance(frame.skills_filter, list)
             else frame.skills_filter,
@@ -133,6 +134,7 @@ class HostSkillDiscovery:
                         warnings=problems,
                         workflows_enabled=frame.workflows_enabled,
                         session_triggers_enabled=frame.session_triggers_enabled,
+                        session_skills=frozenset(frame.session_skills),
                     )
             result = [
                 {"name": skill.name, "description": skill.description}
