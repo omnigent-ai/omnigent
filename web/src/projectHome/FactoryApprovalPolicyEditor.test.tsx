@@ -1,5 +1,5 @@
 // Owner edits share one revisioned save; rejected drafts survive without replay.
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import type { FactorySettings } from "@/lib/factoryApi";
@@ -88,6 +88,77 @@ it("opens with fresh settings each time and cancel writes nothing", async () => 
   expect(await screen.findByLabelText("Approval 1 name")).toHaveValue("Legal acceptance");
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(fetch.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+});
+
+it.each([false, true])(
+  "ignores a cancelled load after a reopened draft is confirmed (failure=%s)",
+  async (failure) => {
+    let finishOld!: (response: Response) => void;
+    let failOld!: (error: Error) => void;
+    let finishCurrent!: (response: Response) => void;
+    const fetch = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve, reject) => {
+            finishOld = resolve;
+            failOld = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            finishCurrent = resolve;
+          }),
+      );
+    vi.stubGlobal("fetch", fetch);
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Configure approval policy" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Configure approval policy" }));
+    await act(async () => finishCurrent(new Response(JSON.stringify(current()))));
+    fireEvent.change(screen.getByLabelText("Approval 1 name"), {
+      target: { value: "Counsel approval" },
+    });
+    fireEvent.click(screen.getByLabelText(/I reviewed these requirements/));
+    await act(async () => {
+      if (failure) failOld(new Error("Cancelled load failed"));
+      else finishOld(new Response(JSON.stringify(current())));
+    });
+    expect(screen.getByLabelText("Approval 1 name")).toHaveValue("Counsel approval");
+    expect(screen.getByLabelText(/I reviewed these requirements/)).toBeChecked();
+    expect(screen.getByRole("button", { name: "Save approval policy" })).toBeEnabled();
+    expect(screen.queryByRole("alert")).toBeNull();
+  },
+);
+
+it("keeps the reopened load pending when a cancelled request finishes", async () => {
+  let finishOld!: (response: Response) => void;
+  let finishCurrent!: (response: Response) => void;
+  const fetch = vi
+    .fn()
+    .mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishOld = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishCurrent = resolve;
+        }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  mount();
+  fireEvent.click(screen.getByRole("button", { name: "Configure approval policy" }));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Configure approval policy" }));
+  await act(async () => finishOld(new Response(JSON.stringify(current()))));
+  expect(screen.getByRole("status")).toHaveTextContent("Loading current policy");
+  expect(screen.queryByLabelText("Approval 1 name")).toBeNull();
+  await act(async () => finishCurrent(new Response(JSON.stringify(current()))));
+  expect(screen.getByLabelText("Approval 1 name")).toHaveValue("Legal acceptance");
 });
 
 it("keeps a refused draft and sends only policy plus explicit confirmation with If-Match", async () => {

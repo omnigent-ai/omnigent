@@ -1173,7 +1173,7 @@ def update_ticket(
     ) -> TicketChange:
         nonlocal current, current_reads
         explicit_policy = _explicit_approval_context(project)
-        if explicit_policy:
+        if explicit_policy or approving:
             current, current_reads = _approval_context(
                 factory, caller, project, _session, added, removed
             )
@@ -1214,7 +1214,6 @@ def update_ticket(
                     factory, project, account_locked=account_locked
                 ),
                 lock_project=True,
-                check_project=check_project if approving else None,
             )
         else:
             written = factory.tickets.edit_ticket(

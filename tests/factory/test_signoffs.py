@@ -357,6 +357,7 @@ def test_converted_policy_preserves_legacy_label_authority_for_older_clients(
 ) -> None:
     from omnigent.errors import ErrorCode
     from omnigent.factory.approval_actions import ticket_approval_action
+    from tests._helpers.statements import recorded_statements
 
     _explicit_approval_policy(board)
     factory, project = board
@@ -371,9 +372,12 @@ def test_converted_policy_preserves_legacy_label_authority_for_older_clients(
         with pytest.raises(OmnigentError) as refused:
             tickets.create_ticket(factory, caller, title="Forged approval", labels=labels)
         assert refused.value.code == ErrorCode.FORBIDDEN
-        with pytest.raises(OmnigentError) as refused:
+        with recorded_statements(db_uri) as statements, pytest.raises(OmnigentError) as refused:
             tickets.update_ticket(factory, caller, ticket, add_labels=labels)
         assert refused.value.code == ErrorCode.FORBIDDEN
+        if caller.source_session_id is not None:
+            # Preflight reads plus one authority refresh in the write transaction.
+            assert sum("FROM project_identities" in sql for sql in statements) == 3
         assert factory.tickets.get_ticket(project, ticket) == before
         assert factory.tickets.list_tickets(project).items == existing
     with pytest.raises(OmnigentError) as refused:

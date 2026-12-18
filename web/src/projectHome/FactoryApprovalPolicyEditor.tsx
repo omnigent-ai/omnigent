@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -66,9 +66,11 @@ export function FactoryApprovalPolicyEditor({
   const [chosen, setChosen] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadSession = useRef(0);
   if (!owner || !active || !available) return null;
 
   async function start() {
+    const session = ++loadSession.current;
     setOpen(true);
     setLoading(true);
     setError(null);
@@ -77,6 +79,7 @@ export function FactoryApprovalPolicyEditor({
     setConfirmed(false);
     try {
       const current = await getFactorySettings(projectId);
+      if (session !== loadSession.current) return;
       if (
         current.approval_policy_available !== true ||
         !current.work_rules ||
@@ -94,9 +97,9 @@ export function FactoryApprovalPolicyEditor({
       setApprovalKeys((initial.approvals ?? []).map(() => crypto.randomUUID()));
       setChosen(current.work_rules.format === 2);
     } catch (cause) {
-      setError(writeErrorMessage(cause));
+      if (session === loadSession.current) setError(writeErrorMessage(cause));
     } finally {
-      setLoading(false);
+      if (session === loadSession.current) setLoading(false);
     }
   }
   function change(value: FactoryWorkRules) {
@@ -541,6 +544,8 @@ export function FactoryApprovalPolicyEditor({
         variant="outline"
         disabled={saving}
         onClick={() => {
+          loadSession.current++;
+          setLoading(false);
           setOpen(false);
           setDraft(null);
           setError(null);
