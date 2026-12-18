@@ -1076,6 +1076,170 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
         assert history_requests == []
 
 
+_SAVED_PROVIDER_REFUSALS: dict[str, _JsonObject] = {
+    "not-configured": {
+        "type": "modelProviderNotConfigured",
+        "modelProvider": "omnigent_databricks",
+    },
+    "mismatch": {
+        "type": "modelProviderMismatch",
+        "modelProvider": "omnigent_databricks",
+        "currentModelProvider": "Databricks",
+    },
+    "policy-conflict": {
+        "type": "modelProviderPolicyConflict",
+        "modelProvider": "omnigent_databricks",
+        "requiredModelProvider": "Databricks",
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "configured_provider", "saved", "retry_refused", "restamped"),
+    [
+        ("not-configured", "Databricks", True, False, True),
+        ("mismatch", "Databricks", True, False, True),
+        ("policy-conflict", "Databricks", True, False, True),
+        ("not-configured", "omnigent_databricks", True, False, False),
+        ("not-configured", None, True, False, False),
+        ("not-configured", "Databricks", False, False, False),
+        ("not-configured", "Databricks", True, True, True),
+    ],
+    ids=[
+        "not-configured",
+        "mismatch",
+        "policy-conflict",
+        "same-missing-provider",
+        "provider-unreadable",
+        "no-saved-rollout",
+        "retry-refused",
+    ],
+)
+async def test_resume_side_chat_moves_saved_thread_to_the_required_provider(
+    tmp_path: Path,
+    refusal: str,
+    configured_provider: str | None,
+    saved: bool,
+    retry_refused: bool,
+    restamped: bool,
+) -> None:
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": thread_id,
+            "omnigent.codex_native.agent_nickname": "Side chat",
+            side_chat.PARENT_REFERENCE_ITEM_LABEL: "parent-reference",
+        },
+    }
+    write_bridge_state(
+        tmp_path,
+        CodexNativeBridgeState(
+            session_id="conv_parent",
+            socket_path="ws://127.0.0.1:1234",
+            thread_id="thread_parent",
+            codex_home=str(codex_home_for_bridge_dir(tmp_path)),
+            cwd=str(tmp_path),
+        ),
+    )
+    rollout = (
+        codex_home_for_bridge_dir(tmp_path)
+        / f"sessions/2026/12/18/rollout-2026-12-18T00-00-00-{thread_id}.jsonl"
+    )
+    saved_records = [
+        {
+            "type": "response_item",
+            "payload": {"type": "message", "role": role, "content": [{"text": text}]},
+        }
+        for role, text in (
+            ("user", "parent-reference"),
+            ("developer", side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS),
+            ("user", "side-question"),
+        )
+    ]
+    session_meta = {
+        "type": "session_meta",
+        "payload": {"id": thread_id, "model_provider": "omnigent_databricks"},
+    }
+    if saved:
+        rollout.parent.mkdir(parents=True)
+        rollout.write_text(
+            "".join(json.dumps(record) + "\n" for record in [session_meta, *saved_records])
+        )
+    original = rollout.read_bytes() if saved else None
+    first_refusal = CodexAppServerResponseError(
+        {"code": -32600, "message": "provider refused", "data": _SAVED_PROVIDER_REFUSALS[refusal]}
+    )
+    retry_refusal = CodexAppServerResponseError({"code": -32600, "message": "retry refused"})
+    history_requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_side":
+            return httpx.Response(200, json=child)
+        history_requests.append(request.url.path)
+        return httpx.Response(503)
+
+    record_child_usage_baseline(tmp_path, thread_id, (400, 200, 100))
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    calls: list[tuple[str, _JsonObject]] = []
+
+    async def request(method: str, params: _JsonObject) -> _JsonObject:
+        calls.append((method, params))
+        if method == "config/read":
+            assert params["cwd"] == str(tmp_path.resolve())
+            return {"result": {"config": {"model_provider": configured_provider}}}
+        if "modelProvider" not in params:
+            raise first_refusal
+        if retry_refused:
+            raise retry_refusal
+        return {"result": {"thread": {"id": thread_id}}}
+
+    codex_client = SimpleNamespace(request=request)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            if restamped and not retry_refused:
+                await side_chat.resume_side_chat(tmp_path, "conv_side")
+            else:
+                with pytest.raises(CodexAppServerResponseError) as raised:
+                    await side_chat.resume_side_chat(tmp_path, "conv_side")
+                assert raised.value is (retry_refusal if retry_refused else first_refusal)
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+
+    resume_calls = [params for method, params in calls if method == "thread/resume"]
+    assert history_requests == []
+    assert state.child_usage_baselines[thread_id] == (400, 200, 100)
+    assert read_child_usage_baselines(tmp_path)[thread_id] == (400, 200, 100)
+    if not restamped:
+        assert len(resume_calls) == 1
+        assert state.session_for_child_thread(thread_id) is None
+        if saved:
+            assert rollout.read_bytes() == original
+        return
+    assert resume_calls[1] == {
+        "threadId": thread_id,
+        "excludeTurns": True,
+        "path": str(rollout),
+        "modelProvider": "Databricks",
+    }
+    records = [json.loads(line) for line in rollout.read_text().splitlines()]
+    assert records[0]["payload"] == {**session_meta["payload"], "model_provider": "Databricks"}
+    assert records[1:] == saved_records
+    expected_session = None if retry_refused else "conv_side"
+    assert state.session_for_child_thread(thread_id) == expected_session
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "foreign_parent", [False, True], ids=["ordinary-subagent", "foreign-parent"]

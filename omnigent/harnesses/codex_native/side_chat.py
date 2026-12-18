@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
 
 if TYPE_CHECKING:  # runtime imports are lazy to avoid a forwarder<->side_chat cycle
@@ -150,25 +151,76 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
             try:
                 await active.codex_client.request("thread/resume", params)
             except RuntimeError as exc:
-                if not (is_missing_rollout_error(exc) or is_unreadable_thread_error(exc)):
+                if is_missing_rollout_error(exc) or is_unreadable_thread_error(exc):
+                    path = await _rebuild_side_chat_rollout(bridge_dir, active, child, thread_id)
+                    active.state.child_usage_baselines[thread_id] = (0, 0, 0)
+                    await asyncio.to_thread(
+                        record_child_usage_baseline, bridge_dir, thread_id, (0, 0, 0)
+                    )
+                    await active.codex_client.request(
+                        "thread/resume",
+                        {
+                            **params,
+                            "path": str(path),
+                            "developerInstructions": SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+                        },
+                    )
+                elif not await _resume_side_chat_under_required_provider(
+                    bridge_dir, active, params, exc
+                ):
                     raise
-                path = await _rebuild_side_chat_rollout(bridge_dir, active, child, thread_id)
-                active.state.child_usage_baselines[thread_id] = (0, 0, 0)
-                await asyncio.to_thread(
-                    record_child_usage_baseline, bridge_dir, thread_id, (0, 0, 0)
-                )
-                await active.codex_client.request(
-                    "thread/resume",
-                    {
-                        **params,
-                        "path": str(path),
-                        "developerInstructions": SIDE_REFERENCE_ONLY_INSTRUCTIONS,
-                    },
-                )
             active.state.note_child_thread_subscribed(thread_id)
         except BaseException:
             active.state.subagents_by_thread.pop(thread_id, None)
             raise
+
+
+async def _resume_side_chat_under_required_provider(
+    bridge_dir: Path, active: _SideChatForwarder, params: _JsonObject, exc: RuntimeError
+) -> bool:
+    """Restamp a side chat's rollout after a provider refusal and resume it once."""
+    from omnigent.harnesses.codex_native.app_server import (
+        _restamp_codex_rollout_model_provider,
+        codex_resume_recovery_model_provider,
+    )
+    from omnigent.harnesses.codex_native.bridge import codex_home_for_bridge_dir
+    from omnigent.harnesses.codex_native.main import _find_codex_rollout
+
+    model_provider = await codex_resume_recovery_model_provider(
+        exc, active.codex_client, _side_chat_workspace(bridge_dir)
+    )
+    if model_provider is None:
+        return False
+    thread_id = params["threadId"]
+    path = await asyncio.to_thread(
+        _find_codex_rollout, codex_home_for_bridge_dir(bridge_dir), thread_id
+    )
+    if path is None:
+        return False
+    _logger.warning(
+        "Codex resumes side chat %s only under provider %r; restamping %s",
+        thread_id,
+        model_provider,
+        path,
+    )
+    await to_thread_joined(_restamp_codex_rollout_model_provider, path, model_provider)
+    await active.codex_client.request(
+        "thread/resume", {**params, "path": str(path), "modelProvider": model_provider}
+    )
+    return True
+
+
+def _side_chat_workspace(bridge_dir: Path, parent_workspace: str | None = None) -> Path:
+    """Resolve the directory a side chat's Codex thread runs in."""
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+
+    bridge_state = read_bridge_state(bridge_dir)
+    return Path(
+        parent_workspace
+        or (bridge_state.cwd if bridge_state is not None else None)
+        or os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
+        or Path.cwd()
+    ).resolve()
 
 
 async def _rebuild_side_chat_rollout(
@@ -179,7 +231,7 @@ async def _rebuild_side_chat_rollout(
 
     from omnigent.harnesses.claude_native.bridge import url_component
     from omnigent.harnesses.codex_native.app_server import _codex_effective_model_provider
-    from omnigent.harnesses.codex_native.bridge import codex_home_for_bridge_dir, read_bridge_state
+    from omnigent.harnesses.codex_native.bridge import codex_home_for_bridge_dir
     from omnigent.harnesses.codex_native.main import (
         _codex_items_with_attachment_references,
         _codex_rollout_records_from_session_items,
@@ -197,13 +249,7 @@ async def _rebuild_side_chat_rollout(
     )
     parent_response.raise_for_status()
     parent = parent_response.json()
-    bridge_state = read_bridge_state(bridge_dir)
-    workspace = Path(
-        parent.get("workspace")
-        or (bridge_state.cwd if bridge_state is not None else None)
-        or os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
-        or Path.cwd()
-    ).resolve()
+    workspace = _side_chat_workspace(bridge_dir, parent.get("workspace"))
     codex_home = codex_home_for_bridge_dir(bridge_dir)
     model_provider = await _codex_effective_model_provider(active.codex_client, workspace)
     if model_provider is None:

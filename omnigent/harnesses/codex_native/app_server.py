@@ -1269,6 +1269,33 @@ def is_project_hooks_config_refusal(exc: BaseException) -> bool:
     )
 
 
+async def codex_resume_recovery_model_provider(
+    exc: BaseException,
+    client: CodexAppServerClient,
+    cwd: Path,
+    *,
+    model_provider: str | None = None,
+) -> str | None:
+    """
+    Return the provider to restamp a thread to after Codex refuses its resume.
+
+    :param exc: The exception raised by the resume request.
+    :param client: Connected app-server client.
+    :param cwd: Working directory whose config layers apply.
+    :param model_provider: Launch-selected provider to prefer when the refusal
+        names only the thread's missing provider, or ``None``.
+    :returns: The provider to retry under, e.g. ``"Databricks"``, or ``None``
+        when *exc* is not a provider refusal or no other provider is known.
+    """
+    unconfigured_provider = codex_resume_unconfigured_model_provider(exc)
+    if unconfigured_provider is None:
+        return codex_resume_required_model_provider(exc)
+    # The refusal names only the thread's missing provider; move the thread to
+    # the one this app-server runs so it stays resumable.
+    current_provider = model_provider or await _codex_effective_model_provider(client, cwd)
+    return None if current_provider == unconfigured_provider else current_provider
+
+
 async def _codex_effective_model_provider(client: CodexAppServerClient, cwd: Path) -> str | None:
     """
     Read the provider Codex runs for *cwd*, or ``None`` when it cannot be read.
@@ -5839,16 +5866,9 @@ async def preload_codex_thread_for_resume(
         except CodexAppServerResponseError as exc:
             if rollout_path is None:
                 raise
-            current_provider = codex_resume_required_model_provider(exc)
-            unconfigured_provider = codex_resume_unconfigured_model_provider(exc)
-            if unconfigured_provider is not None:
-                # The refusal names only the thread's missing provider; move the
-                # thread to the one this launch runs so the session stays resumable.
-                current_provider = model_provider or await _codex_effective_model_provider(
-                    client, effective_cwd
-                )
-                if current_provider == unconfigured_provider:
-                    current_provider = None
+            current_provider = await codex_resume_recovery_model_provider(
+                exc, client, effective_cwd, model_provider=model_provider
+            )
             if current_provider is None:
                 raise
             _logger.warning(
