@@ -374,4 +374,25 @@ describe("macChromeCdp — session edge cases", () => {
     await assert.rejects(session.sendCommand("Runtime.enable", {}, "CHILD"), /does not belong/);
     connection.close();
   });
+
+  it("lets a listener command a child session from its own attach event", async () => {
+    const { connection, chrome, session } = await attachedSession();
+    let sent = null;
+    session.on("message", (_event, method, params) => {
+      if (method === "Target.attachedToTarget") {
+        sent = session.sendCommand("Runtime.runIfWaitingForDebugger", {}, params.sessionId);
+      }
+    });
+    chrome.send({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "WORKER", waitingForDebugger: true },
+      sessionId: "S1",
+    });
+    await tick();
+    assert.ok(sent, "the listener ran");
+    assert.equal(chrome.sent().at(-1).sessionId, "WORKER");
+    chrome.send({ id: chrome.sent().at(-1).id, result: {} });
+    await sent;
+    connection.close();
+  });
 });

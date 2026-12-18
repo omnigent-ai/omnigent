@@ -283,11 +283,13 @@ class CdpConnection extends EventEmitter {
     const owner = sessionId
       ? (this.sessions.get(sessionId) ?? this.childOwners.get(sessionId))
       : null;
-    if (owner) emitSafely(owner, "message", {}, method, params, sessionId);
+    // A child is registered before listeners hear of it, so they can command it at once.
     if (method === "Target.attachedToTarget" && owner && params.sessionId) {
       owner.childSessions.add(params.sessionId);
       this.childOwners.set(params.sessionId, owner);
-    } else if (method === "Target.detachedFromTarget" && params.sessionId) {
+    }
+    if (owner) emitSafely(owner, "message", {}, method, params, sessionId);
+    if (method === "Target.detachedFromTarget" && params.sessionId) {
       this.dropSession(params.sessionId);
     }
   }
