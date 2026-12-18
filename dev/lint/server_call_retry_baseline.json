@@ -21,7 +21,7 @@
   "omnigent/harnesses/kiro_native/permissions.py": 2,
   "omnigent/harnesses/kiro_native/session_forwarder.py": 4,
   "omnigent/harnesses/pi_native/resume.py": 1,
-  "omnigent/harnesses/qwen_native/forwarder.py": 3,
+  "omnigent/harnesses/qwen_native/forwarder.py": 2,
   "omnigent/harnesses/qwen_native/permissions.py": 2,
   "omnigent/host/connect.py": 1,
   "omnigent/host/daemon_launch.py": 6,
