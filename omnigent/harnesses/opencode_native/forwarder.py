@@ -447,12 +447,18 @@ class _PendingChild:
         until ``session.created`` names it.
     :param title: Child session title (the subagent task description).
     :param tool_use_id: Parent ``subagent`` tool call id, once known.
+    :param start_posted: Whether a start was POSTed; its type keys the child
+        on the server, so a retry must resend it unchanged.
+    :param late_agent: Agent named by ``session.created`` after a start was
+        POSTed without one, reported once the child is registered.
     """
 
     parent_id: str
     agent: str | None
     title: str
     tool_use_id: str | None = None
+    start_posted: bool = False
+    late_agent: str | None = None
 
 
 def _child_session_id(response: httpx.Response | None) -> str | None:
@@ -1765,15 +1771,22 @@ class OpenCodeNativeForwarder:
     async def _record_late_child_agent(self, child_id: str, agent: str | None, title: str) -> None:
         """Apply a ``session.created`` that arrives after tool progress registered the child."""
         pending = self._pending_children.get(child_id)
-        if pending is not None:
+        if pending is not None and not pending.start_posted:
             pending.agent = pending.agent or agent
             pending.title = pending.title or title
             return
-        untyped = self._untyped_children.get(child_id)
-        if untyped is None or agent is None:
+        child = pending or self._untyped_children.get(child_id)
+        if child is None or child.agent is not None or agent is None or child.late_agent:
             return
-        untyped.agent = agent
-        if await self._post_child_start(child_id, untyped) is not None:
+        child.late_agent = agent
+        child.title = child.title or title
+        if pending is None:
+            await self._report_late_child_agent(child_id, child)
+
+    async def _report_late_child_agent(self, child_id: str, child: _PendingChild) -> None:
+        """Re-post a registered child's start with the agent ``session.created`` named."""
+        self._untyped_children[child_id] = child
+        if await self._post_child_start(child_id, child, child.late_agent) is not None:
             self._untyped_children.pop(child_id, None)
 
     async def _link_child_to_call(self, parent: _SessionTurn, child_id: str, call_id: str) -> None:
@@ -1797,27 +1810,38 @@ class OpenCodeNativeForwarder:
         parent = self._turns.get(pending.parent_id)
         if parent is not None and parent.conversation_id is None:
             await self._start_child_conversation(parent.session_id)
-        child_conversation = await self._post_child_start(child_id, pending)
+        pending.start_posted = True
+        child_conversation = await self._post_child_start(child_id, pending, pending.agent)
         if child_conversation is None:
             _logger.warning("OpenCode subagent start failed for child session=%s", child_id)
             return
         self._pending_children.pop(child_id, None)
-        if pending.agent is None:
-            self._untyped_children[child_id] = pending
         turn.conversation_id = child_conversation
+        if pending.agent is None:
+            if pending.late_agent is None:
+                self._untyped_children[child_id] = pending
+            else:
+                await self._report_late_child_agent(child_id, pending)
 
-    async def _post_child_start(self, child_id: str, pending: _PendingChild) -> str | None:
-        """POST ``external_subagent_start`` for *child_id*; return the child conversation id."""
+    async def _post_child_start(
+        self, child_id: str, pending: _PendingChild, agent: str | None
+    ) -> str | None:
+        """
+        POST ``external_subagent_start`` for *child_id*.
+
+        :param agent: The agent type to report, or ``None`` to send a placeholder.
+        :returns: The child conversation id, or ``None`` when the POST failed.
+        """
         parent = self._turns.get(pending.parent_id)
         parent_conversation = parent.conversation_id if parent is not None else None
         payload: dict[str, Any] = {
             "subagent_id": child_id,
             # The server requires a type; the flag marks this one as a placeholder.
-            "agent_type": pending.agent or "subagent",
+            "agent_type": agent or "subagent",
             "description": pending.title,
             "tool_use_id": pending.tool_use_id or child_id,
         }
-        if pending.agent is None:
+        if agent is None:
             payload["agent_type_reported"] = False
         response = await self._post_event(
             _EXTERNAL_SUBAGENT_START,

@@ -185,30 +185,50 @@ async def test_late_reported_type_replaces_a_placeholder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A start flagged as a placeholder hides the type until a later start reports it."""
-    published: list[str] = []
+    from omnigent.server import subagent_activity
 
-    async def record_publish(parent_id: str, child_id: str, *args: Any, **kwargs: Any) -> None:
-        published.append(child_id)
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "omnigent.runtime.session_stream.publish",
+        lambda _conversation_id, event: events.append(event),
+    )
+    activity: list[str] = []
+    record_activity = subagent_activity.record_subagent_activity
 
-    async def no_activity(*args: Any, **kwargs: Any) -> None:
-        return None
+    async def count_activity(child_id: str, phase: str, *args: Any, **kwargs: Any) -> None:
+        activity.append(phase)
+        await record_activity(child_id, phase, *args, **kwargs)
 
-    monkeypatch.setattr(helpers, "_publish_session_created", record_publish)
-    monkeypatch.setattr("omnigent.server.subagent_activity.record_subagent_activity", no_activity)
+    monkeypatch.setattr(subagent_activity, "record_subagent_activity", count_activity)
     store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'identity.db'}")
     parent = store.create_conversation(kind="default", agent_id="0123456789abcdef" * 2)
 
-    def start(data: dict[str, Any]) -> Any:
+    async def start(data: dict[str, Any]) -> str:
         body = SessionEventInput(
             type="external_subagent_start",
-            data={"subagent_id": "ses_child", "description": "", "tool_use_id": "call_1", **data},
+            data={"subagent_id": "ses_child", "tool_use_id": "call_1", **data},
         )
-        return helpers._persist_external_subagent_start(parent.id, parent, body, store)
+        activity.clear()
+        child_id = await helpers._persist_external_subagent_start(parent.id, parent, body, store)
+        # Each start records the delegation exactly once.
+        assert activity == ["delegated"]
+        return child_id
 
-    child_id = await start({"agent_type": "subagent", "agent_type_reported": False})
+    def created_events() -> list[str]:
+        return [
+            event["child_session_id"] for event in events if event["type"] == "session.created"
+        ]
+
+    child_id = await start(
+        {"agent_type": "subagent", "description": "", "agent_type_reported": False}
+    )
     assert _subagent_agent_type(store.get_conversation(child_id)) is None
-    assert await start({"agent_type": "explore"}) == child_id
-    assert _subagent_agent_type(store.get_conversation(child_id)) == "explore"
+    assert await start({"agent_type": "explore", "description": "Explore the repo"}) == child_id
+    child = store.get_conversation(child_id)
+    assert _subagent_agent_type(child) == "explore"
+    assert helpers._claude_subagent_display_tool(child, child.labels) == "Explore the repo"
+    # The rail heard about the child, then about its reported type.
+    assert created_events() == [child_id, child_id]
     # A redelivered start changes nothing and does not republish.
-    assert await start({"agent_type": "explore"}) == child_id
-    assert published == [child_id, child_id]
+    assert await start({"agent_type": "explore", "description": "Explore the repo"}) == child_id
+    assert created_events() == [child_id, child_id]

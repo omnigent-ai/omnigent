@@ -25,6 +25,7 @@ import type {
 } from "@/lib/blocks";
 import { orderedTranscriptItemIds } from "@/lib/blocks";
 import type { ConversationItem, MessageItem } from "@/lib/conversationItems";
+import type { Session } from "@/lib/types";
 import type {
   McpServerStartup,
   SessionCreatedEvent,
@@ -2404,6 +2405,35 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(state.llmModel).toBe("system.ai.claude-sonnet-5");
       expect(state.sessionModelSeeded).toBe(false);
       expect(state.sessionModelOverride).toBe("sonnet");
+    });
+
+    it("updates a sub-agent's cached snapshot with its reported model", () => {
+      client.setQueryData<Partial<Session>>(["session", "conv_child1"], {
+        id: "conv_child1",
+        parentSessionId: "conv_parent",
+        llmModel: "claude-opus-4-8",
+        subagentModel: null,
+      });
+      client.setQueryData<Partial<Session>>(["session", "conv_root"], {
+        id: "conv_root",
+        parentSessionId: null,
+        llmModel: "claude-opus-4-8",
+      });
+      for (const conversationId of ["conv_child1", "conv_root"]) {
+        handleSessionEvent({ type: "session_model", conversationId, model: "claude-haiku-4-5" });
+      }
+      expect(client.getQueryData(["session", "conv_child1"])).toEqual({
+        id: "conv_child1",
+        parentSessionId: "conv_parent",
+        llmModel: "claude-opus-4-8",
+        subagentModel: "claude-haiku-4-5",
+      });
+      // A top-level session has no sub-agent model.
+      expect(client.getQueryData(["session", "conv_root"])).toEqual({
+        id: "conv_root",
+        parentSessionId: null,
+        llmModel: "claude-opus-4-8",
+      });
     });
 
     it("ignores a model event from a different session", () => {

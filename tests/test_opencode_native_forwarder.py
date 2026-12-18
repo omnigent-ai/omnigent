@@ -30,12 +30,17 @@ class _RecordingServerClient:
         self.posts: list[tuple[str, dict[str, Any]]] = []
         self.hook_response: dict[str, Any] | None = None
         self.child_conversation_id = "conv_child_1"
+        # Number of upcoming ``external_subagent_start`` POSTs to fail with a 500.
+        self.failing_subagent_starts = 0
 
     async def post(self, url: str, *, json: dict[str, Any]) -> httpx.Response:
         self.posts.append((url, json))
         request = httpx.Request("POST", url)
         if url.endswith("/hooks/native-permission-request") and self.hook_response is not None:
             return httpx.Response(200, json=self.hook_response, request=request)
+        if json.get("type") == "external_subagent_start" and self.failing_subagent_starts:
+            self.failing_subagent_starts -= 1
+            return httpx.Response(500, request=request)
         if json.get("type") == "external_subagent_start":
             body = {"queued": False, "child_session_id": self.child_conversation_id}
             return httpx.Response(200, json=body, request=request)
@@ -2098,8 +2103,12 @@ async def test_subagent_child_is_minted_with_its_tool_call() -> None:
     }
 
 
-async def test_subagent_progress_before_created_reports_the_type_once_known() -> None:
+@pytest.mark.parametrize("first_start_fails", [False, True], ids=["minted", "retried"])
+async def test_subagent_progress_before_created_reports_the_type_once_known(
+    first_start_fails: bool,
+) -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    server.failing_subagent_starts = int(first_start_fails)
     fwd = _forwarder(server, opencode)
     await fwd.handle_event(_step_started("msg_1"))
     await fwd.handle_event(
@@ -2120,20 +2129,25 @@ async def test_subagent_progress_before_created_reports_the_type_once_known() ->
     )
     await fwd.handle_event(_child_created("ses_child"))
     await fwd.handle_event(_child_created("ses_child"))
+    # A child event retries a failed registration.
+    await fwd.handle_event(_event("session.step.started", sessionID="ses_child"))
     starts = [b["data"] for _u, b in server.posts if b["type"] == "external_subagent_start"]
-    # Minted with a flagged placeholder, then re-posted once with the reported agent.
+    placeholder = {
+        "subagent_id": "ses_child",
+        "agent_type": "subagent",
+        "tool_use_id": "call_sub",
+        "agent_type_reported": False,
+    }
+    # A retry resends the placeholder type, which keys the child on the server,
+    # so it adopts a row the failed POST may have created.
+    retried = [{**placeholder, "description": "Explore the repo"}] if first_start_fails else []
     assert starts == [
-        {
-            "subagent_id": "ses_child",
-            "agent_type": "subagent",
-            "description": "",
-            "tool_use_id": "call_sub",
-            "agent_type_reported": False,
-        },
+        {**placeholder, "description": ""},
+        *retried,
         {
             "subagent_id": "ses_child",
             "agent_type": "explore",
-            "description": "",
+            "description": "Explore the repo",
             "tool_use_id": "call_sub",
         },
     ]

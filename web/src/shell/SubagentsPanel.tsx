@@ -681,7 +681,7 @@ function SubagentRow({
             onToggleCollapsed={onToggleCollapsed}
             subAgentParents={subAgentParents}
             costs={costs}
-            parentModel={child.model ?? null}
+            parentModel={child.model ?? child.routed_model ?? null}
           />
         ))}
     </>

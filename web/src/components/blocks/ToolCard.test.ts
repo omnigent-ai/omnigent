@@ -268,6 +268,10 @@ describe("ToolCard rendering", () => {
     expect(screen.getByTestId("subagent-model-badge")).toHaveTextContent("haiku");
     // A request carries no parent comparison, so it is never marked inherited.
     expect(screen.getByTestId("subagent-model-badge")).not.toHaveAttribute("data-inherited");
+    expect(screen.getByTestId("subagent-model-badge")).toHaveAttribute(
+      "title",
+      "Requested model: haiku",
+    );
   });
 
   it("tags an MCP tool with its server and shows its failure only when expanded", () => {

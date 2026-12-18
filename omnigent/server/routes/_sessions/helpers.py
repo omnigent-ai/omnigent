@@ -4544,6 +4544,28 @@ async def _publish_session_created(
     )
 
 
+def _late_subagent_identity_labels(
+    existing: Conversation, agent_type: str, description: str
+) -> dict[str, str]:
+    """
+    Labels a start reports for a child registered before its type was known.
+
+    :param existing: The child row found for the start's ``subagent_id``.
+    :param agent_type: The reported agent type, e.g. ``"explore"``.
+    :param description: The reported task description; fills an empty one.
+    :returns: Labels to upsert, or ``{}`` when the child's type was reported at
+        registration or nothing changed.
+    """
+    if existing.labels.get(_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY) != "true":
+        return {}
+    labels: dict[str, str] = {}
+    if existing.labels.get(_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY) != agent_type:
+        labels[_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY] = agent_type
+    if description and not existing.labels.get(_CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY):
+        labels[_CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY] = description
+    return labels
+
+
 async def _persist_external_subagent_start(
     parent_id: str,
     parent_conv: Conversation,
@@ -4582,7 +4604,7 @@ async def _persist_external_subagent_start(
         tool-spawned child to its call; forked skills have no tool call.
         Optional ``agent_type_reported: false`` marks ``agent_type`` as a
         placeholder; a later start for the same child that omits it records
-        the reported type.
+        the reported type and fills an empty description.
     :param conversation_store: Store used to read existing children
         (for idempotency) and create the new row.
     :returns: The child conversation id, e.g. ``"conv_child456"``.
@@ -4642,18 +4664,14 @@ async def _persist_external_subagent_start(
     if existing is not None:
         from omnigent.server.subagent_activity import record_subagent_activity
 
-        if (
-            agent_type_reported
-            and existing.labels.get(_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY) == "true"
-            and existing.labels.get(_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY) != agent_type
-        ):
-            # The child was registered before its harness named the agent type.
-            await asyncio.to_thread(
-                conversation_store.set_labels,
-                existing.id,
-                {_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY: agent_type},
-            )
-            # Refreshes the rail's cached child list with the reported type.
+        late_labels = (
+            _late_subagent_identity_labels(existing, agent_type, description)
+            if agent_type_reported
+            else {}
+        )
+        if late_labels:
+            await asyncio.to_thread(conversation_store.set_labels, existing.id, late_labels)
+            # Refreshes the rail's cached child list and records the delegation.
             await _publish_session_created(
                 parent_id,
                 existing.id,
@@ -4661,6 +4679,7 @@ async def _persist_external_subagent_start(
                 conversation_store,
                 harness=CLAUDE_NATIVE_CODING_AGENT.harness,
             )
+            return existing.id
         await record_subagent_activity(
             existing.id, "delegated", conversation_store, parent_id=parent_id
         )

@@ -2,6 +2,8 @@
 // and the sub-agent header and composer. Values a harness did not report stay
 // null so their badge is hidden rather than guessed.
 
+import { comparableModelId } from "./codexNativeModels";
+
 /** Tool names that spawn a sub-agent, mapped to the argument keys naming its type. */
 const SPAWN_TOOL_TYPE_KEYS = new Map<string, readonly string[]>([
   // Claude Code's sub-agent tool; older versions name it Task.
@@ -90,15 +92,13 @@ export function spawnRequestIdentity(
 }
 
 /**
- * Reduce a model id to a comparable form, ignoring gateway and provider
+ * Reduce a model id to a comparable form, ignoring provider and catalog
  * prefixes, release-date and context-window suffixes, and case.
  */
 function comparableModel(model: string): string {
-  let id = model.trim().toLowerCase();
-  const slash = id.lastIndexOf("/");
-  if (slash >= 0) id = id.slice(slash + 1);
-  if (id.startsWith("databricks-")) id = id.slice("databricks-".length);
-  return id.replace(/\[[^\]]*\]$/, "").replace(/-\d{8}$/, "");
+  const id = model.trim();
+  const bare = comparableModelId(id.slice(id.lastIndexOf("/") + 1));
+  return bare.replace(/\[[^\]]*\]$/, "").replace(/-\d{8}$/, "");
 }
 
 /**
@@ -116,13 +116,7 @@ export function isSameModel(
   return comparableModel(model) === comparableModel(otherModel);
 }
 
-/**
- * Join the known parts of a sub-agent's identity for secondary text, skipping
- * empty parts and a part that repeats the one before it.
- *
- * @param parts - E.g. `["Claude Code", "general-purpose", "haiku"]`.
- * @returns E.g. `"Claude Code · general-purpose · haiku"`; null when no part is known.
- */
+/** Join nonempty identity parts, omitting adjacent case-insensitive duplicates. */
 export function subagentIdentityText(parts: readonly (string | null | undefined)[]): string | null {
   const kept: string[] = [];
   for (const part of parts) {

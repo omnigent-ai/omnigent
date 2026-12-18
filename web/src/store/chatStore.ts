@@ -10950,6 +10950,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         sessionModelSeeded: false,
         pendingModelChange: null,
       });
+      // A sub-agent's header and composer read its own model from the snapshot.
+      queryClient?.setQueryData<Session>(["session", event.conversationId], (snapshot) =>
+        snapshot?.parentSessionId ? { ...snapshot, subagentModel: event.model } : snapshot,
+      );
       return;
     case "error":
       if (event.error.code === "pi_compact_unavailable") settleLegacyPiCompact();

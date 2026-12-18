@@ -610,6 +610,7 @@ function ToolTriggerRow({
             agentType={spawnIdentity.agentType}
             model={spawnIdentity.model}
             hideAgentType={spawnIdentity.agentType?.toLowerCase() === title.body.toLowerCase()}
+            requested
           />
         )}
         {agentRequestStatus !== null && (

@@ -16,6 +16,7 @@ export function SubagentIdentityBadges({
   model,
   parentModel,
   hideAgentType,
+  requested = false,
   className,
 }: {
   /** Agent type, e.g. `"general-purpose"`. */
@@ -26,11 +27,15 @@ export function SubagentIdentityBadges({
   parentModel?: string | null;
   /** Skip the type badge where the surrounding label already names it. */
   hideAgentType?: boolean;
+  /** The values a spawn call asked for, not the ones the sub-agent reported. */
+  requested?: boolean;
   className?: string;
 }) {
   const showType = Boolean(agentType) && !hideAgentType;
   if (!showType && !model) return null;
   const inherited = isSameModel(model, parentModel);
+  const typeTitle = requested ? "Requested agent type" : "Agent type";
+  const modelTitle = requested ? "Requested model" : "Model";
   return (
     <span
       data-testid="subagent-identity-badges"
@@ -40,7 +45,7 @@ export function SubagentIdentityBadges({
         <Badge
           variant="outline"
           data-testid="subagent-type-badge"
-          title={`Agent type: ${agentType}`}
+          title={`${typeTitle}: ${agentType}`}
           className={BADGE_CLASS}
         >
           <span className="truncate">{agentType}</span>
@@ -51,7 +56,7 @@ export function SubagentIdentityBadges({
           variant="outline"
           data-testid="subagent-model-badge"
           data-inherited={inherited ? "true" : undefined}
-          title={inherited ? `Model: ${model} (same as parent)` : `Model: ${model}`}
+          title={`${modelTitle}: ${model}${inherited ? " (same as parent)" : ""}`}
           className={cn(BADGE_CLASS, "font-mono text-xs")}
         >
           <span className="truncate">{shortModelName(model)}</span>

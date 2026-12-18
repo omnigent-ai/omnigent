@@ -77,6 +77,7 @@ describe("spawnRequestIdentity", () => {
 describe("isSameModel", () => {
   it.each([
     ["databricks-claude-opus-4-8", "claude-opus-4-8", true],
+    ["system.ai.claude-opus-4-8[1m]", "Claude-Opus-4-8", true],
     ["anthropic/claude-opus-4-8", "claude-opus-4-8[1m]", true],
     ["claude-haiku-4-5-20251001", "claude-haiku-4-5", true],
     ["claude-haiku-4-5", "claude-opus-4-8", false],

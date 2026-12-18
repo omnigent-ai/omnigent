@@ -1777,6 +1777,15 @@ describe("SubagentsPanel", () => {
           model: "claude-haiku-4-5",
           routed_model: "databricks-claude-sonnet-5",
         }),
+        // Routed, but its harness reported no model yet.
+        childInfo({
+          id: "conv_routed_only",
+          tool: "Plan",
+          routed_model: "databricks-claude-sonnet-5",
+        }),
+      ],
+      conv_routed_only: [
+        childInfo({ id: "conv_routed_grandchild", tool: "Draft", model: "claude-sonnet-5" }),
       ],
       conv_haiku: [
         childInfo({
@@ -1803,10 +1812,13 @@ describe("SubagentsPanel", () => {
     expect(inherits).toHaveAttribute("data-inherited", "true");
     expect(inherits.textContent).toBe("opusinherited");
 
-    // A grandchild compares against its own parent row, not the root.
-    expect(
-      within(childRow(container, "conv_grandchild")).getByTestId("subagent-model-badge"),
-    ).toHaveAttribute("data-inherited", "true");
+    // A grandchild compares against its own parent row, not the root, and a
+    // routed parent's model is the one the router picked.
+    for (const grandchildId of ["conv_grandchild", "conv_routed_grandchild"]) {
+      expect(
+        within(childRow(container, grandchildId)).getByTestId("subagent-model-badge"),
+      ).toHaveAttribute("data-inherited", "true");
+    }
 
     expect(
       within(childRow(container, "conv_unknown")).queryByTestId("subagent-identity-badges"),
