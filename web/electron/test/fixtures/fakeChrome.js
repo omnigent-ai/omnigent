@@ -84,6 +84,39 @@ function reply(message) {
         `${JSON.stringify({ method: "Target.attachedToTarget", params: { sessionId: session, targetInfo: { targetId: params.targetId, type: "page" } } })}\0${JSON.stringify({ id, result: { sessionId: session } })}\0`,
       );
     }
+    // Enough of a page for the viewer (macChromeViewer.js): one frame per screencast start.
+    case "Page.startScreencast":
+      write({ id, sessionId, result: {} });
+      return write({
+        method: "Page.screencastFrame",
+        params: {
+          data: Buffer.from("fake-jpeg").toString("base64"),
+          sessionId: 1,
+          metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        },
+        sessionId,
+      });
+    case "Page.captureScreenshot":
+      return write({
+        id,
+        sessionId,
+        result: { data: Buffer.from("fake-still").toString("base64") },
+      });
+    case "Page.getNavigationHistory":
+      return write({
+        id,
+        sessionId,
+        result: { currentIndex: 0, entries: [{ id: 1, url: "about:blank", title: "" }] },
+      });
+    case "Page.enable":
+    case "Page.stopScreencast":
+    case "Page.screencastFrameAck":
+    case "Page.getLayoutMetrics":
+    case "Emulation.setDeviceMetricsOverride":
+    case "Target.activateTarget":
+    case "Target.detachFromTarget":
+    case "Input.dispatchMouseEvent":
+      return write({ id, sessionId, result: {} });
     case "Runtime.evaluate":
       write({ method: "Runtime.consoleAPICalled", params: { type: "log" }, sessionId });
       return write({

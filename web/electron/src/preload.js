@@ -110,9 +110,31 @@ function launchNoteSubscriber() {
   };
 }
 
+// contextBridge can't carry MessagePorts, so each Mac Chrome viewer port is re-posted to the page.
+ipcRenderer.on("omnigent:mac-chrome-viewer-port", (event, message) => {
+  const attachId = typeof message?.attachId === "string" ? message.attachId : null;
+  if (!attachId || event.ports.length !== 1) return;
+  window.postMessage({ type: "omnigent:mac-chrome-viewer-port", attachId }, "/", [event.ports[0]]);
+});
+
+/** The Chrome browser tab's view of, and sign-ins for, the desktop's Mac Chrome (macChromeViewerIpc.js). */
+function macChromeViewerBridge() {
+  return {
+    attachViewer: (sessionId) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:viewer-attach", { sessionId }),
+    signInStatus: () => ipcRenderer.invoke("omnigent:mac-chrome:sign-in-status"),
+    signIn: (startUrl) => ipcRenderer.invoke("omnigent:mac-chrome:sign-in-start", { startUrl }),
+    cancelSignIn: () => ipcRenderer.invoke("omnigent:mac-chrome:sign-in-cancel"),
+    previewCopySignIns: (domains) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins-preview", { domains }),
+    copySignIns: (domains) => ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins", { domains }),
+    resetBrowser: () => ipcRenderer.invoke("omnigent:mac-chrome:reset"),
+  };
+}
+
 contextBridge.exposeInMainWorld("omnigentDesktop", {
   kind: "electron",
-  /** The desktop's own Mac Chrome for the user's agents (macChromeAgentIpc.js); absent off macOS. */
+  /** The desktop's own Mac Chrome for the user's agents and the Chrome browser tab; absent off macOS. */
   macChrome:
     process.platform === "darwin"
       ? {
@@ -123,6 +145,7 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
             ipcRenderer.invoke("omnigent:mac-chrome:consent", { sessionId, op, ...options }),
           available: () => ipcRenderer.invoke("omnigent:mac-chrome:available"),
           agent: (request) => ipcRenderer.invoke("omnigent:mac-chrome:agent", request),
+          ...macChromeViewerBridge(),
         }
       : undefined,
   /** Paint the dock/taskbar badge; 0 clears it. Fire-and-forget. */

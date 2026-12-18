@@ -1,0 +1,340 @@
+"use strict";
+
+// Sign-ins for the desktop's Mac Chrome, the Mac counterparts of the host's
+// `chrome_profile_setup.py` and `chrome_sign_in_copy.py`:
+//
+// - A sign-in window: Chrome relaunches headed on the shared profile at a start
+//   page (`MacChrome.signInHeaded`), and stops once its last window closes, so
+//   the next use is headless again.
+// - Copy from my Chrome: the user's everyday Chrome cookies for the chosen sites,
+//   read and decrypted by `chromeCookieStore.js` (Keychain, `v10`), are added
+//   with `Storage.setCookies` and read back to report what Chrome kept.
+// - Reset: delete the shared profile, so the next use starts signed out.
+//
+// Results use the server's setup and copy route shapes, so the pane's dialogs
+// read them unchanged. Cookie values never leave Electron main.
+
+const cookieStore = require("./chromeCookieStore");
+
+const DEFAULT_SIGN_IN_URL = "https://accounts.google.com/";
+// The dialog lists the deployment's sites plus the user's own; more is a mistake, not a choice.
+const MAX_COPY_DOMAINS = 50;
+const SET_COOKIES_BATCH = 200;
+
+const SAME_SITE_FOR_DEVTOOLS = {
+  no_restriction: "None",
+  lax: "Lax",
+  strict: "Strict",
+};
+
+/** An `https:` start page for the sign-in window, else the default. */
+function signInStartUrl(raw) {
+  if (typeof raw !== "string" || raw.length > 8192) return DEFAULT_SIGN_IN_URL;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" ? url.href : DEFAULT_SIGN_IN_URL;
+  } catch {
+    return DEFAULT_SIGN_IN_URL;
+  }
+}
+
+/** Unique, normalized site names, or null when one isn't a site. */
+function copyDomains(raw) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_COPY_DOMAINS) return null;
+  const domains = [];
+  for (const entry of raw) {
+    let domain;
+    try {
+      domain = cookieStore.normalizeHost(entry);
+    } catch {
+      return null;
+    }
+    if (!domains.includes(domain)) domains.push(domain);
+  }
+  return domains;
+}
+
+/** A Chrome row and its plaintext as a DevTools `Network.CookieParam`, as the host's `devtools_cookie`. */
+function devtoolsCookie(row, value) {
+  const cookiePath = row.path && row.path.startsWith("/") ? row.path : "/";
+  const cookie = {
+    name: row.name,
+    value,
+    path: cookiePath,
+    secure: Boolean(row.secure),
+    httpOnly: Boolean(row.httpOnly),
+  };
+  if (row.hostKey.startsWith(".")) {
+    cookie.domain = row.hostKey;
+  } else {
+    // A host-only cookie set by url stays host-only.
+    const host = row.hostKey.includes(":") ? `[${row.hostKey}]` : row.hostKey;
+    cookie.url = `${row.secure ? "https" : "http"}://${host}${cookiePath}`;
+  }
+  const electronCookie = cookieStore.toElectronCookie(row, value);
+  const sameSite = SAME_SITE_FOR_DEVTOOLS[electronCookie.sameSite];
+  if (sameSite) cookie.sameSite = sameSite;
+  if (electronCookie.expirationDate !== undefined) cookie.expires = electronCookie.expirationDate;
+  return cookie;
+}
+
+/** The `domain` Chrome reports for a cookie set from `cookie`. */
+function reportedDomain(cookie) {
+  if (cookie.domain) return cookie.domain;
+  return cookie.url
+    .split("://", 2)[1]
+    .split("/", 1)[0]
+    .replace(/^\[|\]$/g, "");
+}
+
+function emptyCopyResult(status, fields = {}) {
+  return {
+    status,
+    copied: 0,
+    domains: [],
+    domains_copied: [],
+    domains_without_cookies: [],
+    domains_rejected: [],
+    skipped: 0,
+    ...fields,
+  };
+}
+
+/** The everyday Chrome profile a copy reads: Chrome's last used one, as the host picks. */
+async function everydayChromeProfile({ rootDir, fsImpl } = {}) {
+  const profiles = await cookieStore.listChromeProfiles({ rootDir, fsImpl });
+  return profiles[0] ?? null;
+}
+
+/**
+ * Add `cookies` to Chrome; for each, whether Chrome holds it afterwards. A batch
+ * Chrome refuses as a whole is retried one cookie at a time.
+ */
+async function addCookies(connection, cookies) {
+  for (let start = 0; start < cookies.length; start += SET_COOKIES_BATCH) {
+    const batch = cookies.slice(start, start + SET_COOKIES_BATCH);
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- batches go in order on one pipe
+      await connection.send("Storage.setCookies", { cookies: batch });
+    } catch {
+      for (const cookie of batch) {
+        // oxlint-disable-next-line no-await-in-loop -- one refused cookie must not stop the rest
+        await connection.send("Storage.setCookies", { cookies: [cookie] }).catch(() => {});
+      }
+    }
+  }
+  const { cookies: held = [] } = await connection.send("Storage.getCookies");
+  const present = new Set(
+    held.map((cookie) => JSON.stringify([cookie.domain, cookie.name, cookie.path, cookie.value])),
+  );
+  return cookies.map((cookie) =>
+    present.has(JSON.stringify([reportedDomain(cookie), cookie.name, cookie.path, cookie.value])),
+  );
+}
+
+/**
+ * Copy the everyday Chrome's cookies for `domains` into the Mac Chrome on `connect()`.
+ *
+ * @returns {Promise<object>} the copy route's result shape
+ */
+async function copySignInsToMacChrome({
+  domains: rawDomains,
+  connect,
+  rootDir,
+  run,
+  fsImpl,
+  readPassword = cookieStore.readSafeStoragePassword,
+  nowMs = Date.now(),
+  log = () => {},
+}) {
+  const domains = copyDomains(rawDomains);
+  if (domains === null) {
+    return emptyCopyResult("invalid", { error: "Enter sites such as example.com." });
+  }
+  const profile = await everydayChromeProfile({ rootDir, fsImpl });
+  if (!profile) {
+    return emptyCopyResult("refused", { reason: "no_source", domains });
+  }
+  let rows;
+  try {
+    rows = await cookieStore.readCookieRows({
+      cookieDbPath: profile.cookieDbPath,
+      scopes: domains,
+      run,
+      fsImpl,
+    });
+  } catch (error) {
+    return emptyCopyResult("failed", { error: error.message, domains });
+  }
+  const selected = new Map();
+  const without = [];
+  for (const domain of domains) {
+    const inSite = cookieStore
+      .selectCookiesForScope(rows, domain, nowMs)
+      .filter((row) => cookieStore.cookieAppliesToScope(row.hostKey, domain));
+    if (inSite.length === 0) without.push(domain);
+    for (const row of inSite) selected.set(row, domain);
+  }
+  const base = {
+    domains,
+    domains_without_cookies: without,
+    source_profile: profile.name,
+  };
+  // Nothing to add, so the Keychain isn't asked either.
+  if (selected.size === 0) return emptyCopyResult("ok", base);
+  let key;
+  try {
+    key = cookieStore.deriveMacKey(await readPassword());
+  } catch (error) {
+    return emptyCopyResult("refused", { ...base, reason: "keychain_denied", error: error.message });
+  }
+  const cookies = [];
+  const sites = [];
+  let skipped = 0;
+  for (const [row, domain] of selected) {
+    try {
+      cookies.push(devtoolsCookie(row, cookieStore.decodeCookieValue(row, key)));
+      sites.push(domain);
+    } catch {
+      skipped += 1;
+    }
+  }
+  if (cookies.length === 0) return emptyCopyResult("ok", { ...base, skipped });
+  let kept;
+  try {
+    kept = await addCookies(await connect(), cookies);
+  } catch (error) {
+    if (error?.reason === "signing_in") {
+      return emptyCopyResult("busy", {
+        ...base,
+        skipped,
+        error: "Finish signing in in the Chrome window first, then copy again.",
+      });
+    }
+    return emptyCopyResult("failed", {
+      ...base,
+      skipped,
+      error:
+        "Your Mac's Chrome stopped answering while the cookies were added, so some may not have been copied. Try again.",
+    });
+  }
+  const copiedSites = new Set(sites.filter((_, index) => kept[index]));
+  const rejected = [...new Set(sites.filter((_, index) => !kept[index]))].sort();
+  const copied = kept.filter(Boolean).length;
+  log(`Mac Chrome: copied ${copied} of ${cookies.length} cookies for ${domains.length} sites`);
+  return emptyCopyResult("ok", {
+    ...base,
+    skipped,
+    copied,
+    domains_copied: domains.filter((domain) => copiedSites.has(domain)),
+    domains_rejected: rejected,
+  });
+}
+
+/** What a copy would read from: the everyday Chrome profile, or why there's none. */
+async function previewCopySignInsToMacChrome({ domains = [], rootDir, fsImpl } = {}) {
+  const listed = copyDomains(domains) ?? [];
+  const profile = await everydayChromeProfile({ rootDir, fsImpl });
+  if (!profile) return emptyCopyResult("refused", { reason: "no_source", domains: listed });
+  return emptyCopyResult("ok", { domains: listed, source_profile: profile.name });
+}
+
+/**
+ * The sign-in window of one Mac Chrome owner (`macChrome.js`'s `MacChrome`).
+ * Emits nothing; callers read `status()`, which uses the setup route's shape.
+ */
+class MacChromeSignInWindow {
+  constructor({ owner, log = () => {}, now = () => new Date() }) {
+    this.owner = owner;
+    this.log = log;
+    this.now = now;
+    this.running = null;
+    this.completedAt = null;
+    this.lastError = null;
+  }
+
+  status() {
+    const status = this.running ? "running" : this.lastError ? "failed" : "idle";
+    const result = {
+      status,
+      sign_in_available: true,
+      copy_sign_ins_available: true,
+    };
+    if (this.completedAt) result.setup_completed_at = this.completedAt;
+    if (this.lastError && !this.running) result.error = this.lastError;
+    if (this.running) result.close_when_done = true;
+    return result;
+  }
+
+  /** Relaunch Chrome headed at `startUrl`; `beforeStop` runs first, e.g. to tell viewers. */
+  async start(startUrl, { beforeStop = () => {} } = {}) {
+    if (this.running) return { ...this.status(), status: "already_running" };
+    if (typeof this.owner.signInHeaded !== "function") {
+      return { status: "not_supported", error: "This desktop app can't open a sign-in window." };
+    }
+    const url = signInStartUrl(startUrl);
+    this.lastError = null;
+    const run = { connection: null, finished: false };
+    this.running = run;
+    beforeStop();
+    try {
+      run.connection = await this.owner.signInHeaded(url);
+    } catch (error) {
+      this.running = null;
+      this.lastError = `The sign-in window didn't open: ${error.message}`;
+      return { status: "error", error: this.lastError };
+    }
+    this.watch(run);
+    return { ...this.status(), status: "started" };
+  }
+
+  // The owner stops the headed Chrome once its last window closes, which ends the connection.
+  watch(run) {
+    run.onClose = () => this.finish(run);
+    run.connection.on("close", run.onClose);
+    if (run.connection.closed) this.finish(run);
+  }
+
+  finish(run) {
+    if (run.finished || this.running !== run) return;
+    run.finished = true;
+    this.running = null;
+    run.connection.off("close", run.onClose);
+    // A closed window or a quit Chrome both end setup; the profile keeps whatever was signed in.
+    this.completedAt = this.now().toISOString();
+    this.log("Mac Chrome sign-in window closed; the next use is headless");
+  }
+
+  /** Close the window and go back to headless, as setup/cancel does on a host. */
+  async cancel() {
+    const run = this.running;
+    if (!run) return { status: "ok" };
+    run.finished = true;
+    this.running = null;
+    run.connection?.off("close", run.onClose);
+    await this.owner.stop("sign_in_cancelled").catch(() => {});
+    return { status: "ok" };
+  }
+}
+
+/** Stop Chrome and delete the shared profile, so the next use starts signed out. */
+async function resetMacChromeProfile(owner) {
+  try {
+    await owner.reset();
+    return { status: "ok" };
+  } catch (error) {
+    return { status: "failed", error: `The browser couldn't be reset: ${error.message}` };
+  }
+}
+
+module.exports = {
+  DEFAULT_SIGN_IN_URL,
+  MAX_COPY_DOMAINS,
+  MacChromeSignInWindow,
+  copyDomains,
+  copySignInsToMacChrome,
+  devtoolsCookie,
+  previewCopySignInsToMacChrome,
+  resetMacChromeProfile,
+  signInStartUrl,
+};

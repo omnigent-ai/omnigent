@@ -198,6 +198,45 @@ one pixel per CSS pixel, which looks soft on high-DPI screens; add
 Viewers on standard screens still get frames at their own density. The address
 may be the `http://` debugging address or Chrome's `ws://` browser endpoint.
 
+### Your Mac's Chrome
+
+On a Mac, the desktop app can run Google Chrome itself, so the Chrome browser
+tab works for a session on any host, even one with no Chrome or no screen. The
+server's `chrome_browser` feature turns this on; nothing else is needed on the
+server or the host. The Mac needs the desktop app and Google Chrome in
+`/Applications`.
+
+- **The host's Chrome wins.** The tab first attaches to the host. Only when the
+  host says it has no Chrome does the desktop show its own. When the host's
+  runner is offline, a session already shown on this Mac stays here, and the tab
+  switches back to the host's Chrome once the runner returns with one.
+- **Where it runs.** Chrome runs headless on the Mac, at 2x, driven over a
+  DevTools pipe: it has no debugging port, so no other program on the Mac can
+  reach it. Frames go straight from Electron to the tab and never reach the
+  server. Opening the tab on a Mac binds the session to that Mac. Another device
+  or a plain browser tab shows "This session's Chrome runs in the Omnigent
+  desktop app on your Mac" instead; another Mac's desktop app also offers
+  **Use this Mac's Chrome instead**.
+- **One profile.** All of your sessions on a server share one Chrome profile on
+  the Mac, so a sign-in serves them all. Each session has its own tabs.
+- **Agents.** A session's agent uses this Chrome only after you allow it for that
+  session, on its first browser action; **⋯** > **Stop this session's agent
+  using this Chrome** takes that back. Agents can open http(s) pages only, never
+  the Mac's own `localhost` or private addresses, and agents with a limited
+  network keep using the embedded Browser.
+
+Sign-ins run on the Mac, from the tab's **⋯** menu:
+
+- **Add sign-ins…** > **Sign in in a Chrome window** opens Chrome in a window on
+  the shared profile at the start page (https only). Sign in, then close the
+  window; Chrome goes back to headless, and the tab comes back.
+- **Add sign-ins…** > **Copy from my Chrome** copies your everyday Chrome's
+  cookies for the listed sites. The sites start from the server's
+  `copy_sign_in_domains` (read from `GET /v1/chrome_browser/profile_setup`), and
+  you can add or remove sites for this copy. macOS asks once whether Omnigent may
+  use "Chrome Safe Storage"; the key and the cookies stay in the desktop app.
+- **Reset browser…** deletes the shared profile, signing it out everywhere.
+
 ## Make it the default browser
 
 With the feature on, **Settings** > **General** > **Links** has **Default
