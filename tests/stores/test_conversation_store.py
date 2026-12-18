@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import json
 import re
+import statistics
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -1114,6 +1116,58 @@ def test_list_latest_message_items_chunks_conversations_per_statement(
                 conversation.id, limit=3, order="desc", type="message"
             ).data
         )
+
+
+def test_batched_latest_messages_spend_little_cpu_before_the_database(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A child listing reads a page of children's previews in one batched
+    call. Preparing that statement must cost the calling thread little CPU
+    next to running it: rebuilding a 100-arm statement and its SQLAlchemy
+    cache key on every call cost ~0.3 ms per arm, several times the
+    database's own work for the batch.
+
+    The two halves come from the same calls, so machine speed cancels out of
+    the ratio. The children have messages, so every arm returns rows.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("times an in-process SQLite execute")
+    children = [conversation_store.create_conversation(title=f"c{i}") for i in range(100)]
+    for child in children:
+        conversation_store.append(child.id, [_message(f"m {n}") for n in range(12)])
+    ids = [child.id for child in children]
+    marks: dict[str, float] = {}
+
+    def _sent(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "latest_messages" in statement:
+            marks["sent"] = time.thread_time()
+
+    def _done(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "latest_messages" in statement:
+            marks["done"] = time.thread_time()
+
+    event.listen(engine, "before_cursor_execute", _sent)
+    event.listen(engine, "after_cursor_execute", _done)
+    try:
+        conversation_store.list_latest_message_items_for_conversations(ids, 10)
+        prepare: list[float] = []
+        execute: list[float] = []
+        for _ in range(7):
+            started = time.thread_time()
+            result = conversation_store.list_latest_message_items_for_conversations(ids, 10)
+            prepare.append(marks["sent"] - started)
+            execute.append(marks["done"] - marks["sent"])
+    finally:
+        event.remove(engine, "before_cursor_execute", _sent)
+        event.remove(engine, "after_cursor_execute", _done)
+
+    assert all(len(result[child_id]) == 10 for child_id in ids)
+    ratio = statistics.median(prepare) / statistics.median(execute)
+    assert ratio < 2.5, (
+        f"preparing one 100-id batch cost {statistics.median(prepare) * 1000:.1f} ms of CPU, "
+        f"{ratio:.1f}x the {statistics.median(execute) * 1000:.1f} ms of executing it"
+    )
 
 
 def test_latest_message_arms_fit_the_dialect_bind_ceiling() -> None:
