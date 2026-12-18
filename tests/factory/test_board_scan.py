@@ -991,6 +991,9 @@ async def test_disabled_scan_has_main_zero_statement_shape(scan_board, github, s
         "offline",
         "triage",
         "wait",
+        "mixed",
+        "ten_retries",
+        "eleven_retries",
         "merge",
     ],
 )
@@ -999,11 +1002,16 @@ async def test_board_ownership_and_delivery(scan_board, github, monkeypatch, cas
     foreign, project = (board.project(digit * 32) for digit in "12")
     lead = board.lead(project)
     role = board.role(project, "Engineer")
-    if case == "merge":
+    retry_count = {"ten_retries": 10, "eleven_retries": 11}.get(case, 0)
+    if retry_count:
+        # The outbox orders a project's reservations by ticket ID. Only the last is ready.
+        created = [_ticket(board, project, role) for _ in range(retry_count + 1)]
+        ticket = max(created, key=lambda item: item["id"])
+    elif case == "merge":
         ticket = _in_review(board, project, role, [7])
     else:
         ticket = _ticket(board, project, None if case == "triage" else role)
-    if case == "wait":
+    if case in ("wait", "mixed"):
         tickets.update_ticket(
             board.factory,
             board.agent(project, role.active_session_id),
@@ -1055,6 +1063,34 @@ async def test_board_ownership_and_delivery(scan_board, github, monkeypatch, cas
     if case in ("closed", "unavailable", "foreign"):
         assert not delivery.mock_calls
         return
+    if retry_count:
+        clock.now += 61
+        await worker._board_scan.maybe_scan(leased=False)
+        [ready] = _reminders(board, project, ticket)
+        ready_id = worker._singleton_input_id(ready)
+
+        async def deliver(_project, _targets, reminder):
+            return "delivered" if reminder.stable_id == ready_id else "retry"
+
+        delivery.deliver.side_effect = deliver
+        await worker.run_pass()
+        assert delivery.deliver.await_count == 10
+        [pending] = _reminders(board, project, ticket)
+        assert pending.notification_state == ticket_store.NOTIFICATION_SINGLETON_PENDING
+        clock.now += 60
+        await worker.run_pass()
+        [settled] = _reminders(board, project, ticket)
+        assert settled.notification_state == NOTIFICATION_QUEUED
+        assert delivery.deliver.await_count == retry_count + 1
+        return
+    if case == "mixed":
+        with monkeypatch.context() as patch:
+            patch.setattr(board.factory, "project_session", Mock(return_value=None))
+            await board.worker.run_pass()
+        [pending] = _reminders(board, project, ticket)
+        assert pending.notification_state == ticket_store.NOTIFICATION_SINGLETON_PENDING
+        assert pending.payload[ticket_store.BATCH_PAYLOAD_KEY]["version"] == 2
+        assert not board.sent.turns
     if case == "timeout":
         release = asyncio.Event()
 
@@ -1084,6 +1120,11 @@ async def test_board_ownership_and_delivery(scan_board, github, monkeypatch, cas
         clock.now += 61
     await worker.run_pass()
     [event] = _reminders(board, project, ticket)
+    terminal = ticket_store.NOTIFICATION_SKIPPED if case == "refused" else NOTIFICATION_QUEUED
+    retrying = case in ("retry", "exception")
+    assert event.notification_state == (
+        ticket_store.NOTIFICATION_SINGLETON_PENDING if retrying else terminal
+    )
     if case == "local":
         assert board.sent.to() == [role.active_session_id]
         return
@@ -1096,9 +1137,11 @@ async def test_board_ownership_and_delivery(scan_board, github, monkeypatch, cas
     assert targets == (expected,)
     assert reminder.stable_id == worker._singleton_input_id(event)
     assert reminder.text == ticket_batch_turn([event])
-    clock.now += 61
+    clock.now += 120
     await worker.run_pass()
-    assert delivery.deliver.await_count == (2 if case in ("retry", "exception") else 1)
+    [settled] = _reminders(board, project, ticket)
+    assert settled.notification_state == terminal
+    assert delivery.deliver.await_count == (2 if retrying else 1)
     assert delivery.deliver.await_args.args[2] == reminder
     assert not board.sent.turns
     board.factory.project_session.assert_not_called()

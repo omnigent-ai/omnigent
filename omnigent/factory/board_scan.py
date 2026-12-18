@@ -332,13 +332,13 @@ class BoardScan:
                 try:
                     with background_scope(workspace):
                         await self._project(workspace, project_id, deadline, budget)
-                except Exception:
-                    if self._delivery is not None:
-                        # Session lookup failures may contain private hook data.
-                        _logger.debug("Board stall scan deferred one project")
-                        continue
+                except Exception as exc:
+                    # Session lookup failures may contain private hook data.
                     _logger.warning(
-                        "Board stall scan deferred project %s", project_id, exc_info=True
+                        "Board stall scan deferred project %s (%s)",
+                        project_id,
+                        type(exc).__name__,
+                        exc_info=self._delivery is None,
                     )
             if len(keys) <= 4:
                 self._project_after = None
@@ -553,6 +553,7 @@ class BoardScan:
                             ),
                             waiting=wait[0],
                             recipient=target,
+                            remote=self._delivery is not None,
                         )
                         unwritten_waits += not saved
                         continue
@@ -697,6 +698,7 @@ class BoardScan:
                         actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
                         text=SYSTEM_MESSAGE_PREFIX + text,
                         recipient=target,
+                        remote=self._delivery is not None,
                     )
                 if finished:
                     if budget.remaining:
@@ -925,6 +927,7 @@ class BoardScan:
                     "Verify it delivers this ticket's approved change, then finish any duties "
                     "still open on the ticket. This reminder doesn't move or accept the ticket.",
                     recipient=target,
+                    remote=self._delivery is not None,
                 )
                 budget.remaining -= 1
                 if (

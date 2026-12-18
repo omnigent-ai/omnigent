@@ -1136,7 +1136,10 @@ class FactoryNotifications:
         if not expired and self._clock() < self._retry_at.get(retry_key, (0, 0.0))[1]:
             return True
         try:
-            recipient = notification_singleton_recipient(event)
+            if self._board_scan_delivery is not None and event.actor.agent_id == SYSTEM_ACTOR:
+                recipient = notification_singleton_recipient(event, allow_remote=True)
+            else:
+                recipient = notification_singleton_recipient(event)
         except EnvelopeDecodeError:
             recipient = None
         if recipient is None:
@@ -1280,6 +1283,8 @@ class FactoryNotifications:
                 if not claimed:
                     return True
                 self._board_deliveries += 1
+                # Leave the next ownership poll's budget for untried reminders.
+                self._defer_batch(retry_key, minimum_delay=2 * LEASE_POLL_SECONDS)
                 reminder = TurnDeliveryRequest(
                     workspace_id=batch.workspace_id,
                     project_id=batch.project_id,
@@ -1335,10 +1340,10 @@ class FactoryNotifications:
         self._retry_at.pop(retry_key, None)
         self._latest_delivery.pop(retry_key, None)
 
-    def _defer_batch(self, retry_key: tuple[int, str, str]) -> None:
+    def _defer_batch(self, retry_key: tuple[int, str, str], *, minimum_delay: float = 0) -> None:
         attempts = self._retry_at.get(retry_key, (0, 0.0))[0] + 1
         delay = retry_delay(attempts, base_seconds=RETRY_SECONDS, max_seconds=RETRY_MAX_SECONDS)
-        self._retry_at[retry_key] = (attempts, self._clock() + delay)
+        self._retry_at[retry_key] = (attempts, self._clock() + max(delay, minimum_delay))
         self._retry_at.move_to_end(retry_key)
         while len(self._retry_at) > CANDIDATE_CURSORS_MAX:
             expired_id, _ = self._retry_at.popitem(last=False)
