@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
@@ -24,6 +25,7 @@ from omnigent.server.routes import _agent_origin
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
@@ -511,7 +513,14 @@ async def test_session_project_summaries_follow_the_callers_scope(
     elif caller in {"named", "token_only", "unverified"}:
         monkeypatch.setattr(SqlAlchemyConversationStore, "list_projects", unreachable)
 
-    response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
+    with recorded_statements(db_uri) as statements:
+        response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
+    project_reads = [statement for statement in statements if "FROM projects" in statement]
+    if caller in {"named", "token_only"}:
+        # A scoped caller reads its sessions' projects by id, not the owner's whole list.
+        assert project_reads and all(" IN " in statement for statement in project_reads)
+    elif caller == "unverified":
+        assert project_reads == []
     assert response.status_code == 200, response.text
     assert {project["name"] for project in response.json()} == expected
     assert all(
@@ -666,25 +675,33 @@ def test_every_route_naming_a_session_carries_the_scope(multi_user_app: FastAPI)
     from fastapi.routing import APIWebSocketRoute
     from starlette.routing import Mount
 
-    def routes(items: list[Any], prefix: str = "") -> Any:
+    def routes(items: Any, prefix: str = "") -> Any:
         for route in items:
-            if isinstance(route, Mount):
-                yield from routes(route.routes, prefix + route.path)
+            if isinstance(original_route(route), Mount):
+                # The view's path carries every include prefix; the unwrapped
+                # mount's own path does not (see iter_effective_routes).
+                yield from routes(original_route(route).routes, prefix + route.path)
             else:
-                yield prefix + getattr(route, "path", ""), route
+                yield prefix + route.path, route
 
+    # Flatten fastapi 0.162's included-router markers (see iter_effective_routes);
+    # each yielded route still exposes its prefix-applied path and, unwrapped,
+    # the original route for the class checks below.
     named = [
         (path, route)
-        for path, route in routes(multi_user_app.routes)
+        for path, route in routes(iter_effective_routes(multi_user_app.routes))
         if "{session_id}" in path or "{source_id}" in path
     ]
     assert len(named) > 100
-    assert any(isinstance(route, APIWebSocketRoute) for _, route in named)
+    assert any(isinstance(original_route(route), APIWebSocketRoute) for _, route in named)
     unscoped = [
         path
         for path, route in named
         if not any(
             getattr(dependency.call, "__name__", "") == "refuse_other_project_session"
+            # Read the dependant from the route view: included routes carry
+            # their include-time dependencies there (fastapi 0.162), not on the
+            # original route object.
             for dependency in getattr(getattr(route, "dependant", None), "dependencies", [])
         )
     ]

@@ -36,7 +36,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
@@ -83,6 +83,7 @@ from omnigent.runner.identity import AGENT_DOWNLOAD_TOOL_HEADER, ORCHESTRATION_S
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
+    read_server_info_response,
     server_session_triggers_enabled,
     server_workflows_enabled,
 )
@@ -932,9 +933,10 @@ class _DiscoveryPage:
     has_more: bool
     next_after: str | None = None
     failed: bool = False
-    # Whether a row id is a valid server cursor, so a trimmed page can resume
-    # mid-page. Servers may issue opaque page tokens instead.
+    # Whether a trimmed page can resume mid-page, from the row id or row_positions.
     row_cursors: bool = False
+    # Per-row positions to resume after, used instead of the row id when set.
+    row_positions: tuple[str, ...] | None = None
 
 
 def _parse_discovery_page(body: object) -> _DiscoveryPage:
@@ -1015,6 +1017,8 @@ def _bounded_discovery_result(
             ):
                 if name == "local_configs":
                     position = _optional_string(page_rows[-1].get("path"))
+                elif source_page.row_positions is not None:
+                    position = source_page.row_positions[len(page_rows) - 1]
                 else:
                     identifier = "agent_id" if name == "builtins" else "session_id"
                     position = _optional_string(page_rows[-1].get(identifier))
@@ -6475,7 +6479,8 @@ async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
     """
     if server_client in _memory_capable_clients:
         return True
-    info = await server_client.get("/v1/info", timeout=30.0)
+    # Concurrent callers with this timeout (a launch's prefetch and its own check) share a read.
+    info = await read_server_info_response(server_client, timeout=30.0)
     if info.status_code >= 400 or info.json().get("memory") is not True:
         return False
     _memory_capable_clients.add(server_client)
@@ -6692,7 +6697,7 @@ def _project_api_item(
         content field before the window is taken.
     :returns: A compact dict — ``{type, tool, args}`` for tool calls,
         ``{type, output}`` for tool results, ``{type, role, text}`` for
-        messages.
+        messages, ``{type, code, message}`` for errors.
     """
     itype = _optional_string(item.get("type"))
     if itype == "function_call":
@@ -6718,6 +6723,16 @@ def _project_api_item(
             "role": _optional_string(item.get("role")),
             "text": _truncate_activity(
                 _text_from_api_content(item.get("content")),
+                max_chars=max_chars,
+                offset_chars=offset_chars,
+            ),
+        }
+    if itype == "error":
+        return {
+            "type": "error",
+            "code": _optional_string(item.get("code")),
+            "message": _truncate_activity(
+                _optional_string(item.get("message")),
                 max_chars=max_chars,
                 offset_chars=offset_chars,
             ),
@@ -6860,6 +6875,32 @@ async def _runner_online_or_none(
     return online if isinstance(online, bool) else None
 
 
+async def _session_runner_online(
+    snap: _JsonObject,
+    server_client: httpx.AsyncClient,
+) -> bool | None:
+    """
+    Report a session's runner connectivity, preferring the snapshot's liveness.
+
+    The snapshot also counts a tunnel another replica holds, through the
+    ``runner_last_seen`` stamp that replica refreshes. The status endpoint only
+    sees the replica that answers it, so it is the fallback for a snapshot
+    without liveness.
+
+    :param snap: ``GET /v1/sessions/{id}?include_liveness=true`` body.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: ``True``/``False``, or ``None`` when no runner is bound or
+        connectivity is unknown.
+    """
+    runner_id = _optional_string(snap.get("runner_id"))
+    if runner_id is None:
+        return None
+    online = snap.get("runner_online")
+    if isinstance(online, bool):
+        return online
+    return await _runner_online_or_none(runner_id, server_client)
+
+
 async def _host_harnesses_or_none(
     host_id: str | None,
     server_client: httpx.AsyncClient,
@@ -6975,10 +7016,9 @@ async def _session_get_info_via_rest(
     reasoning effort, effective model, the server-resolved permission mode,
     parent linkage, workspace / git branch, project, persisted last-activity
     time, and the outstanding approval prompts (the prompts themselves plus a
-    count). Runner connectivity
-    is resolved best-effort via
-    ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None`` when
-    the lookup fails or no runner is bound); host readiness is likewise
+    count). Runner connectivity comes from the snapshot's liveness, falling
+    back to ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None``
+    when the lookup fails or no runner is bound); host readiness is
     best-effort via ``GET /v1/hosts/{id}``, and the project name via
     ``GET /v1/projects/{id}``. The full transcript is
     intentionally omitted — that is what ``sys_session_get_history`` returns.
@@ -7005,12 +7045,13 @@ async def _session_get_info_via_rest(
         )
     include_usage = args.get("include_usage") is True
     try:
-        # ``status`` is projected, so keep the live-status probe on a cache miss.
+        # ``status`` and ``runner_online`` are projected, so keep their lookups.
         resp = await _get_session_metadata(
             server_client,
             raw_target,
             timeout=30.0,
             include_usage=include_usage,
+            include_liveness=True,
             include_live_status=True,
         )
     except Exception as exc:  # noqa: BLE001
@@ -7025,10 +7066,9 @@ async def _session_get_info_via_rest(
     pending_value = snap.get("pending_elicitations")
     pending = pending_value if isinstance(pending_value, list) else []
     snap_agent_name = _optional_string(snap.get("agent_name"))
-    snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
     runner_online, configured_harnesses, project_name = await asyncio.gather(
-        _runner_online_or_none(snap_runner_id, server_client),
+        _session_runner_online(snap, server_client),
         _host_harnesses_or_none(snap_host_id, server_client),
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )
@@ -7995,19 +8035,15 @@ async def _session_list_via_rest(
         if cursor_state["sessions"][0] == _DISCOVERY_END:
             sessions_page = _DiscoveryPage([], False)
         elif created_by_this_session:
-            # Matches are filtered locally, so a trimmed page resumes from a row id.
-            sessions_page = replace(
-                await _collect_created_sessions(
-                    conversation_id,
-                    server_client,
-                    agent_name,
-                    include_archived=include_archived,
-                    visibility=visibility,
-                    project=project,
-                    after=cursor_state["sessions"][1],
-                    limit=page_limit,
-                ),
-                row_cursors=True,
+            sessions_page = await _collect_created_sessions(
+                conversation_id,
+                server_client,
+                agent_name,
+                include_archived=include_archived,
+                visibility=visibility,
+                project=project,
+                after=cursor_state["sessions"][1],
+                limit=page_limit,
             )
         else:
             sessions_page = await _collect_global_sessions(
@@ -8066,11 +8102,19 @@ async def _collect_created_sessions(
     :param include_archived: Also list archived sessions.
     :param visibility: The server's ownership filter, e.g. ``"mine"``.
     :param project: Optional project-name filter.
-    :param after: Server cursor to resume from, if any.
+    :param after: Position from a previous call (:func:`_created_scan_position`), if any.
     :param limit: Rows the caller asked for; one extra match proves more remain.
     :returns: The matching rows and the source continuation state.
     """
+    server_after: str | None = None
+    skip_through: str | None = None
+    if after is not None:
+        # A cursor minted before positions were structured holds a plain server
+        # cursor. Failing on it would return the same cursor forever.
+        server_after, skip_through = _parse_created_scan_position(after) or (after, None)
+    position = after
     matches: list[_JsonObject] = []
+    positions: list[str] = []
     scanned = 0
     while True:
         page = await _collect_global_sessions(
@@ -8079,24 +8123,79 @@ async def _collect_created_sessions(
             include_archived=include_archived,
             visibility=visibility,
             project=project,
-            after=after,
+            after=server_after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
-            return _DiscoveryPage(matches, True, after, failed=not matches)
-        matches += [
-            row for row in page.rows if row.get("created_by_session_id") == conversation_id
-        ]
+            return _DiscoveryPage(
+                matches,
+                True,
+                position,
+                failed=not matches,
+                row_cursors=True,
+                row_positions=tuple(positions),
+            )
+        rows = page.rows
+        if skip_through is not None:
+            # Rows up to the last one returned were already seen. If it has since
+            # disappeared, the whole page is kept: a repeat beats a silent skip.
+            seen = [row.get("session_id") for row in rows]
+            if skip_through in seen:
+                rows = rows[seen.index(skip_through) + 1 :]
+            skip_through = None
+        for row in rows:
+            if row.get("created_by_session_id") == conversation_id:
+                matches.append(row)
+                positions.append(_created_scan_position(server_after, str(row["session_id"])))
         scanned += _AGENT_LIST_PAGE_LIMIT
+        next_position = (
+            _created_scan_position(page.next_after, None) if page.next_after is not None else None
+        )
         if (
             not page.has_more
-            or page.next_after is None
+            or next_position is None
             or len(matches) > limit
             or scanned >= _CREATED_SESSIONS_SCAN_LIMIT
         ):
-            return _DiscoveryPage(matches, page.has_more, page.next_after)
-        after = page.next_after
+            return _DiscoveryPage(
+                matches,
+                page.has_more,
+                next_position,
+                row_cursors=True,
+                row_positions=tuple(positions),
+            )
+        server_after = page.next_after
+        position = next_position
+
+
+def _created_scan_position(server_after: str | None, skip_through: str | None) -> str:
+    """
+    Encode where a ``created_by_this_session`` scan resumes.
+
+    Only cursors the server issued are ever sent as ``after``, since a server
+    may issue opaque page tokens that reject a session id. Resuming inside a
+    source page re-reads it from *server_after* and skips through *skip_through*.
+
+    :param server_after: Cursor that fetches the source page, ``None`` for the first.
+    :param skip_through: Last row already returned from that page, if any.
+    :returns: The position string stored in the continuation cursor.
+    """
+    return json.dumps({"after": server_after, "skip": skip_through}, separators=(",", ":"))
+
+
+def _parse_created_scan_position(position: str) -> tuple[str | None, str | None] | None:
+    """Decode :func:`_created_scan_position`; ``None`` when *position* isn't one."""
+    try:
+        decoded = json.loads(position)
+    except ValueError:
+        return None
+    if not isinstance(decoded, dict) or set(decoded) != {"after", "skip"}:
+        return None
+    server_after, skip_through = decoded["after"], decoded["skip"]
+    if not all(v is None or (isinstance(v, str) and v) for v in (server_after, skip_through)):
+        return None
+    return server_after, skip_through
 
 
 async def _fill_returned_runner_online(result: str, server_client: httpx.AsyncClient) -> str:

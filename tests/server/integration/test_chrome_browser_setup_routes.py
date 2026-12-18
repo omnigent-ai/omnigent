@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from typing import TypeVar
 
 import pytest
@@ -39,7 +40,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import DeploymentGate, Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import _host_launch
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
@@ -73,6 +74,7 @@ def _app(
     routes_registry: HostRegistry | None = None,
     host_owner: str = _OWNER["x-test-user"],
     deployment: ChromeBrowserProfileSetup | None = None,
+    deployment_enabled: DeploymentGate = True,
 ) -> tuple[FastAPI, HostRegistry, str]:
     """The tunnel and setup routes; *routes_registry* puts the routes on another replica."""
     registry = HostRegistry()
@@ -93,6 +95,7 @@ def _app(
             auth_provider=_StubAuthProvider(),
             permission_store=permissions,
             deployment_profile_setup=deployment,
+            chrome_browser_profile_setup_enabled=deployment_enabled,
         ),
         prefix="/v1",
     )
@@ -769,3 +772,74 @@ async def test_a_deployment_setting_of_one_part_leaves_the_other_to_the_host(
         )
         answer = (await save).json()
     assert (answer["status"], answer["deployment"]) == ("ok", deployment.to_json_object())
+
+
+async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: str) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start",
+        copy_sign_in_domains=["example.com"],
+        needs_setup_patterns=[f"login-{index}" for index in range(65)],
+    )
+    settings = {"enabled": True, "disabled": False}
+    calls: list[str] = []
+
+    def profile_setup_enabled() -> bool:
+        current = workspace.get()
+        calls.append(current)
+        if current == "error":
+            raise RuntimeError("flag unavailable")
+        return settings[current]
+
+    prepared = setting.to_json_object()
+    app, registry, _session_id = _app(
+        db_uri, deployment=setting, deployment_enabled=profile_setup_enabled
+    )
+    setting.needs_setup_patterns.append("added-after-construction")
+    assert calls == []
+
+    @app.middleware("http")
+    async def workspace_context(request: Request, call_next):
+        token = workspace.set(request.headers["x-workspace"])
+        try:
+            return await call_next(request)
+        finally:
+            workspace.reset(token)
+
+    host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for current, enabled, expected in (
+            ("enabled", True, prepared),
+            ("disabled", False, None),
+            ("enabled", False, None),
+            ("error", False, None),
+            ("enabled", True, prepared),
+        ):
+            settings[current] = enabled
+            headers = {**_OWNER, "x-workspace": current}
+            for method in ("GET", "PUT"):
+                before = len(calls)
+                pending = asyncio.create_task(
+                    client.request(
+                        method, _PROFILE_SETUP_PATH, headers=headers, json={"profile_setup": None}
+                    )
+                )
+                if method == "PUT" and expected is not None:
+                    refused = await pending
+                    assert (refused.status_code, refused.json()["status"]) == (
+                        409,
+                        "set_by_deployment",
+                    )
+                else:
+                    frame = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+                    assert frame.save == (method == "PUT")
+                    await _reply(
+                        host,
+                        HostChromeProfileSetupConfigResultFrame(
+                            request_id=frame.request_id, status="ok"
+                        ),
+                    )
+                    response = await pending
+                    assert response.status_code == 200
+                    assert response.json()["deployment"] == expected
+                assert calls[before:] == [current]

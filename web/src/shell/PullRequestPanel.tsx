@@ -64,6 +64,7 @@ import {
 } from "lucide-react";
 import { pullRequestLifecycleVisual } from "@/shell/PullRequestLifecycleBadge";
 import { cn } from "@/lib/utils";
+import { pullRequestMentionSource } from "@/lib/pullRequestMentions";
 import { copyText } from "@/lib/clipboard";
 import { toast } from "sonner";
 import { useLocalReviewNavigation } from "@/lib/localReviewContext";
@@ -146,6 +147,7 @@ import {
 } from "./PullRequestDetails";
 import { PullRequestAuthorAvatar, pullRequestAuthorHues } from "./PullRequestAvatar";
 import { PullRequestLabels } from "./PullRequestLabels";
+import { PullRequestMilestoneSection, PullRequestProjects } from "./PullRequestPlanning";
 import { mergeButtonState, PullRequestMerge } from "./PullRequestMerge";
 import { PullRequestReviewers } from "./PullRequestReviewers";
 import { PanelMessage, PullRequestChangesTab } from "./PullRequestChangesTab";
@@ -646,12 +648,14 @@ function PullRequestCheckCounts({
   );
 }
 
-/** The Summary tab body: reviewers beside labels (stacked when narrow), then CI checks with the
- *  Merge button, then the PR description, with dividers between. When the token can't read
- *  check runs, the Checks area says so instead of counts. */
+/** The Summary tab body: reviewers beside labels, projects, and milestone (stacked when
+ *  narrow), then CI checks with the Merge button, then the PR description, with dividers
+ *  between. When the token can't read check runs, the Checks area says so instead of counts. */
 function PullRequestSummaryTab({
   reviewers,
   labels,
+  projects,
+  milestone,
   merge,
   checks,
   checksSupported,
@@ -660,6 +664,8 @@ function PullRequestSummaryTab({
 }: {
   reviewers: React.ReactNode;
   labels: React.ReactNode;
+  projects: React.ReactNode;
+  milestone: React.ReactNode;
   merge: React.ReactNode;
   checks: PullRequestChecks;
   checksSupported: boolean;
@@ -668,7 +674,8 @@ function PullRequestSummaryTab({
 }) {
   const showChecks = checks.total > 0 || checks.partial || !checksSupported;
   const showReviewers = !!reviewers;
-  const showPeople = showReviewers || !!labels;
+  const showTriage = !!labels || !!projects || !!milestone;
+  const showPeople = showReviewers || showTriage;
   const showStatus = showChecks || !!merge;
   return (
     // Blocks carry their own padding so the dividers between them span the full width.
@@ -676,14 +683,16 @@ function PullRequestSummaryTab({
       {showPeople && (
         <div className="flex @max-[480px]:flex-col">
           {showReviewers && <div className="min-w-0 flex-1 p-3">{reviewers}</div>}
-          {labels && (
+          {showTriage && (
             <div
               className={cn(
-                "min-w-0 flex-1 p-3",
+                "min-w-0 flex-1 space-y-3 p-3",
                 showReviewers && "border-l @max-[480px]:border-t @max-[480px]:border-l-0",
               )}
             >
               {labels}
+              {projects}
+              {milestone}
             </div>
           )}
         </div>
@@ -2043,15 +2052,20 @@ export function PullRequestPanelDetails({
       // TODO: offer a "Create PR" action here once the panel can open PRs.
       // No account selector here: the repo resolved, so the account is correct —
       // this is a genuine "no PR yet", not a misconfiguration to fix.
+      // The branch is the workspace checkout's HEAD, which agents working in
+      // other worktrees never move, so it's context rather than the title.
       return (
         <PullRequestEmptyState
           icon={GitPullRequestIcon}
-          title={
-            <>
-              No open PR for <span className="font-mono">{panelState.branch ?? "this branch"}</span>
-            </>
-          }
+          title="No PR linked to this session"
           hint="Pull requests created in this session appear here. You can also link an existing PR."
+          note={
+            panelState.branch && (
+              <span className="text-xs">
+                Workspace checkout: <span className="font-mono">{panelState.branch}</span>
+              </span>
+            )
+          }
         >
           {emptyStateAction}
         </PullRequestEmptyState>
@@ -2169,6 +2183,10 @@ export function PullRequestPanelDetails({
                 />
               )
             }
+            projects={pr.projects !== undefined && <PullRequestProjects projects={pr.projects} />}
+            milestone={
+              pr.milestone !== undefined && <PullRequestMilestoneSection milestone={pr.milestone} />
+            }
             merge={
               canEdit &&
               data.capabilities.merging &&
@@ -2223,6 +2241,12 @@ export function PullRequestPanelDetails({
               conversationId={conversationId}
               prUrl={data.selected_pr_url}
               account={data.auth.selected_account}
+              mentions={pullRequestMentionSource(
+                conversationId,
+                data.selected_pr_url,
+                pr,
+                data.capabilities,
+              )}
             />
           )}
         </TabsContent>

@@ -281,6 +281,7 @@ import {
   liveMcpStatusNote,
   useReconnectLiveMcpServer,
   useSessionLiveMcpServers,
+  useSetLiveMcpServerEnabled,
 } from "@/hooks/useSessionLiveMcpServers";
 import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry";
 import {
@@ -304,6 +305,7 @@ import {
   BUILTIN_SLASH_COMMANDS,
   isSlashCommandText,
   matchSlashCommandInvocation,
+  slashCommandStaysInBrowser,
   skillDisplayNames,
   skillMenuDescription,
   SlashCommandMenu,
@@ -345,6 +347,9 @@ import { RewindPicker } from "@/components/RewindPicker";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { ChatPaneBody } from "@/shell/ChatPaneBody";
 import { MainTerminalSurface } from "@/shell/MainTerminalSurface";
+import { usePendingAppPaneDrop } from "@/shell/appPanes";
+import { PaneDropPreview } from "@/shell/PaneDropPreview";
+import { BELOW_SESSION_HEADER } from "@/shell/sessionHeaderInset";
 import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
@@ -1085,6 +1090,18 @@ export function ChatPage() {
       // routes /side through send; generic /side is intercepted in the composer.
       const opensSideChat =
         usesNativeSideChatFork(chat.sessionHarness) && isSideChatCommand(text.trim());
+      // Interrupt and send: hold the message here until the stop is taken, then it
+      // goes first. Held, it can't be folded into the turn being stopped.
+      if (
+        options?.interrupt === true &&
+        !opensSideChat &&
+        chat.conversationId === effectiveConvId &&
+        (chat.status === "streaming" || chat.sessionStatus === "running")
+      ) {
+        const queueId = chat.enqueueMessage(text, files, replyDraft, effectiveConvId);
+        if (queueId !== null) useChatStore.getState().interruptAndSendQueuedMessage(queueId);
+        return;
+      }
       if (
         shouldQueueSend(
           chat.conversationId,
@@ -1716,6 +1733,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     marked: chatMarked,
   } = useChatInPanes(conversationId, !showTerminal);
   useMessageDeepLinkChatView(conversationId);
+  // A lone chat covers the hidden panes, so a tab dragged over it shows its drop spot here.
+  const chatTabDrop = usePendingAppPaneDrop(!showTerminal && !chatInPanes ? conversationId : null);
 
   // All hook calls below must run on every render regardless of
   // `showTerminal` — Rules of Hooks. The single return at the bottom
@@ -1993,6 +2012,19 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
+      {chatTabDrop ? (
+        // The hidden panes' own box, which the drop was measured in, drawn over the composer.
+        <div
+          className={cn(
+            "pointer-events-none absolute inset-0 z-30 flex flex-col",
+            BELOW_SESSION_HEADER,
+          )}
+        >
+          <div className="relative min-h-0 flex-1">
+            <PaneDropPreview drop={chatTabDrop} />
+          </div>
+        </div>
+      ) : null}
       {!showTerminal && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store
@@ -2011,6 +2043,12 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 isMobileViewport={isMobileViewport}
                 showsWorking={showsWorking}
                 agentsError={agentsError}
+                canGreetOwner={
+                  !disabled &&
+                  !composerReadOnly &&
+                  !permissionPending &&
+                  isOwnerLevel(permissionLevel)
+                }
                 sandboxLaunching={sandboxLaunching}
                 spacerMeasureRef={spacerMeasureRef}
                 readOnly={approvalsReadOnly}
@@ -2705,6 +2743,8 @@ function ComposerImpl(
   const btwSidechat = useChatStore((s) => s.btwSidechat);
   // An Interrupt already on its way: pressing it again would send nothing new.
   const stopRequested = useChatStore((s) => s.stopRequested);
+  // A first message held for startup has no turn to interrupt yet.
+  const initialDraftHeld = useChatStore((s) => holdsInitialDraft(s));
   const dismissBtwSidechat = useChatStore((s) => s.dismissBtwSidechat);
   // While the /btw "Claude Quick Answer" overlay is open, lock the composer:
   // the side chat is modal (like the terminal overlay), so the next input is
@@ -2834,7 +2874,10 @@ function ComposerImpl(
   const dequeueMessage = useChatStore((s) => s.dequeueMessage);
   const steerMessage = useChatStore((s) => s.steerMessage);
   const steerAllQueuedMessages = useChatStore((s) => s.steerAllQueuedMessages);
+  const interruptAndSendQueuedMessage = useChatStore((s) => s.interruptAndSendQueuedMessage);
   const reorderQueuedMessage = useChatStore((s) => s.reorderQueuedMessage);
+  // A turn is running that Interrupt and send would stop (background work alone isn't one).
+  const turnRunning = status === "streaming" || sessionStatus === "running";
   // Drain the queue whenever idle with a waiting head — level-triggered so a
   // message queued right after the turn ended (or after an SSE reconnect that
   // carries no fresh idle transition) still sends instead of stranding. Hold
@@ -2859,7 +2902,6 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
-  const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(composerSessionId, fullText);
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
   const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
@@ -2949,15 +2991,19 @@ function ComposerImpl(
           : hostMcpQuery.isError
             ? "Couldn’t load MCP servers from this session’s host."
             : sdkAgentStatus;
-  // claude-sdk's CLI reports the connections it holds; other harnesses can't be asked.
+  // claude-sdk's CLI reports the connections it holds, and claude-native the servers it
+  // disabled; other harnesses can't be asked.
+  const liveMcpHarness = sessionHarness === "claude-sdk" || sessionHarness === "claude-native";
   const liveMcpQuery = useSessionLiveMcpServers(
     composerSessionId,
-    mcpPanelRequested && sessionHarness === "claude-sdk",
+    mcpPanelRequested && liveMcpHarness,
   );
   // A failed refetch keeps the last data; showing it would present old state as live.
-  const liveMcp =
-    !liveMcpQuery.isError && liveMcpQuery.data?.live ? liveMcpQuery.data.servers : undefined;
+  const liveMcpAnswer = !liveMcpQuery.isError && liveMcpQuery.data?.live ? liveMcpQuery.data : null;
+  const liveMcp = liveMcpAnswer?.servers;
+  const liveMcpPartial = liveMcpAnswer?.partial === true;
   const liveMcpReconnect = useReconnectLiveMcpServer(composerSessionId);
+  const liveMcpToggle = useSetLiveMcpServerEnabled(composerSessionId);
   const mcpSettingsHarness = nativeMcpHarness
     ? sessionHarness
     : hostMcpHarness && INVENTORY_HARNESS_IDS[hostMcpHarness];
@@ -3640,6 +3686,14 @@ function ComposerImpl(
   chipTokensRef.current = ownedChipTokens;
   dechipFileRef.current = dechipFile;
   const sendContext = { mentions: liveMentions, reviewComments: localReviewComments };
+  // A draft with quotes, files or mentions is sent as a message, so it always warms.
+  const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(
+    composerSessionId,
+    fullText,
+    (typed) =>
+      !carriesMessageContext(draft, files, sendContext) &&
+      slashCommandStaysInBrowser(typed, slashCommandNames, offeredBuiltinCommands),
+  );
   // Review comments are appended at send, which can make a bare `!` a command.
   const outgoingClassifyText = useMemo(
     () =>
@@ -4177,18 +4231,24 @@ function ComposerImpl(
       hasRegistryServers && registryCatalog.error
         ? "Couldn’t check MCP service connections."
         : undefined,
-      sessionHarness === "claude-sdk"
-        ? liveMcpStatusNote(liveMcpQuery.data, liveMcpQuery.isError)
+      liveMcpHarness
+        ? liveMcpStatusNote(liveMcpQuery.data, liveMcpQuery.isError, !isReadOnly)
         : undefined,
     ]
       .filter(Boolean)
       .join(" ") || undefined;
   const mcpServers = useMemo(() => {
     const liveByName = new Map((liveMcp ?? []).map((server) => [server.name, server]));
-    const takeLive = (liveName: string) => {
+    const takeLive = (liveName: string, hostEnabled?: boolean | null) => {
       const live = liveByName.get(liveName);
-      // An answer that omits a server means the session did not load it.
-      if (live === undefined) return liveMcp ? { live: { status: "not-loaded" } } : {};
+      if (live === undefined) {
+        if (!liveMcp) return {};
+        // A partial answer omits servers it hasn't seen; those are on unless Settings kept them off.
+        if (liveMcpPartial && hostEnabled !== false)
+          return { live: { status: "enabled" }, liveName };
+        // A full answer that omits a server means the session did not load it.
+        return { live: { status: "not-loaded" } };
+      }
       liveByName.delete(liveName);
       return liveMcpRowFields(live);
     };
@@ -4215,7 +4275,7 @@ function ComposerImpl(
           signIn: HOST_SIGN_IN_URL_RE.test(server.sign_in_url ?? "")
             ? { kind: "url", url: server.sign_in_url! }
             : undefined,
-          ...takeLive(liveMcpNameForHostServer(server)),
+          ...takeLive(liveMcpNameForHostServer(server), server.enabled),
         },
       ]),
     );
@@ -4272,6 +4332,7 @@ function ComposerImpl(
     registryCatalog.services,
     selectedAgent?.mcp_servers,
     liveMcp,
+    liveMcpPartial,
   ]);
 
   const slashCompletionCommands = mcpPanelRequested
@@ -4314,10 +4375,17 @@ function ComposerImpl(
   // Clear on both edges: a popup that rejects after the panel closes would
   // otherwise greet the next open with a stale message.
   const { clearError: clearLiveMcpReconnectError } = liveMcpReconnect;
+  const { clearError: clearLiveMcpToggleError } = liveMcpToggle;
   useEffect(() => {
     clearRegistrySignInError();
     clearLiveMcpReconnectError();
-  }, [showMcpServers, clearRegistrySignInError, clearLiveMcpReconnectError]);
+    clearLiveMcpToggleError();
+  }, [
+    showMcpServers,
+    clearRegistrySignInError,
+    clearLiveMcpReconnectError,
+    clearLiveMcpToggleError,
+  ]);
 
   // Mobile reserves the overlay height in the transcript's trailing padding.
   const composerFormRef = useRef<HTMLFormElement>(null);
@@ -4595,6 +4663,7 @@ function ComposerImpl(
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
+    interrupt = false,
     command,
   }: {
     resetNativeInputSession?: boolean;
@@ -4804,7 +4873,9 @@ function ComposerImpl(
     // interrupts.
     if (trimmed) appendEntry(fullText, storedReplyDraft);
     const sendFiles = files.length > 0 ? files : undefined;
-    if (queue) {
+    if (interrupt) {
+      onSend(outgoing.text, sendFiles, outgoing.replyDraft, { queue: false, interrupt });
+    } else if (queue) {
       onSend(outgoing.text, sendFiles, outgoing.replyDraft, { queue });
     } else if (draft.quotes.length > 0) {
       onSend(outgoing.text, sendFiles, outgoing.replyDraft);
@@ -4933,6 +5004,7 @@ function ComposerImpl(
       shouldSubmitFromKeyboard,
       shouldPreferSendOverCompletion,
       shouldSteerAllFromKeyboard,
+      shouldInterruptAndSendFromKeyboard,
     }: ComposerKeyIntent,
   ) => {
     // Ctrl+B backgrounds Claude Code's running task, as it does in the terminal view.
@@ -4955,6 +5027,12 @@ function ComposerImpl(
       if (!mentionListingPending) submit();
       // While unreachable or blocked from sending, the queue waits, so nothing is steered.
       if (!unreachable && sendBlockedReason === null) steerAllQueuedMessages(conversationId);
+      return;
+    }
+    // Mod+Alt+Enter stops the running turn and sends the draft first; idle, it just sends.
+    if (conversationId !== null && !hasPendingElicitation && shouldInterruptAndSendFromKeyboard) {
+      e.preventDefault();
+      if (!mentionListingPending) submit({ interrupt: true });
       return;
     }
     // "@"-mention menu navigation (shared useMentionBrowser) — mutually
@@ -5283,6 +5361,12 @@ function ComposerImpl(
             loadIntoComposer(target.text, target.files ?? [], { replyDraft: target.replyDraft });
           }}
           onSteer={(queueId) => steerMessage(queueId)}
+          onInterruptAndSend={
+            turnRunning && !isReadOnly && !initialDraftHeld
+              ? interruptAndSendQueuedMessage
+              : undefined
+          }
+          interruptPending={stopRequested}
           onReorder={reorderQueuedMessage}
           widthClassName="mx-3 w-auto"
         />
@@ -5520,6 +5604,11 @@ function ComposerImpl(
                   onMcpReconnect={isReadOnly ? undefined : liveMcpReconnect.reconnect}
                   mcpReconnectingName={liveMcpReconnect.reconnectingName}
                   mcpReconnectError={liveMcpReconnect.error}
+                  onMcpSetEnabled={
+                    isReadOnly || !liveMcpAnswer?.can_toggle ? undefined : liveMcpToggle.setEnabled
+                  }
+                  mcpToggling={liveMcpToggle.pending}
+                  mcpToggleError={liveMcpToggle.error}
                 />
               )}
               {/* Context usage — the ring's tray, in the slash menu's slot when that is closed. */}

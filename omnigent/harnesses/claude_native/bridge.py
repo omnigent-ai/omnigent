@@ -252,7 +252,11 @@ def _pinned_temp_parent() -> Path | None:
 # trusted parent (`/tmp`) is shared; everything under
 # `_BRIDGE_ROOT_PARENT` must be owned by the current uid and not be a
 # symlink — see :func:`_ensure_secure_dir`.
-_TRUSTED_PARENT = Path(tempfile.gettempdir())
+# Windows ``tempfile.gettempdir()`` can return an 8.3 short path (e.g.
+# ``ADMINI~1`` or ``RUNNER~1``) while callers pass the resolved long path.
+_TRUSTED_PARENT = (
+    Path(tempfile.gettempdir()).resolve() if IS_WINDOWS else Path(tempfile.gettempdir())
+)
 _BRIDGE_ROOT_PARENT = _TRUSTED_PARENT / f"omnigent-{stable_user_id()}"
 _BRIDGE_ROOT = _BRIDGE_ROOT_PARENT / "claude-native"
 # Markers for permission hooks parked on a verdict, keyed by SESSION id: the
@@ -1111,6 +1115,13 @@ class TranscriptReadResult:
         child-transcript batching uses these boundaries for partial checkpoints.
     :param stop_hook_feedback_at: Unix time of the latest ``Stop hook feedback``
         prompt in the batch, which Claude writes when a Stop hook blocks the stop.
+    :param undecodable_records: Complete lines the read couldn't decode to a
+        JSON object with a string type, e.g. ``1``.
+    :param invalid_utf8_records: Complete lines that aren't valid UTF-8, e.g. ``0``.
+    :param dropped_trailing_record: True when the file ends in a record without its
+        newline, which this read did not consume.
+    :param os_error: The error from opening the transcript, when it couldn't be
+        opened; nothing above was read then.
     """
 
     line_cursor: int
@@ -1122,6 +1133,17 @@ class TranscriptReadResult:
     latest_custom_title: str | None = None
     record_items: tuple[TranscriptRecordItems, ...] = ()
     stop_hook_feedback_at: float | None = None
+    # Records the read consumed but couldn't use: a line that isn't a JSON object, or
+    # whose type isn't a string.
+    undecodable_records: int = 0
+    # Complete lines that aren't valid UTF-8.
+    invalid_utf8_records: int = 0
+    # A trailing record without its newline, which this read leaves for a later poll.
+    dropped_trailing_record: bool = False
+    # The transcript couldn't be opened, so nothing above was read.
+    os_error: OSError | None = None
+    # The byte limit ended the read before the transcript's end, at ``byte_offset``.
+    byte_limit_reached: bool = False
 
 
 @dataclass(frozen=True)
@@ -1283,6 +1305,11 @@ class _JsonlReadResult:
     line_cursor: int
     byte_offset: int
     records: list[_JsonlRecord]
+    dropped_trailing_record: bool = False
+    # The file couldn't be opened, so ``records`` is empty.
+    os_error: OSError | None = None
+    # The byte limit ended the read before a record that would have passed it.
+    byte_limit_reached: bool = False
 
 
 @dataclass(frozen=True)
@@ -2076,6 +2103,10 @@ def prune_orphaned_bridge_dirs() -> int:
     return native_bridge_common.prune_orphaned_dirs(_BRIDGE_ROOT)
 
 
+# Claude Code stops offering its fullscreen renderer once it has been shown this many times.
+_CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS = 3
+
+
 def claude_global_config_path(
     cwd: Path | None = None, env: Mapping[str, str] | None = None
 ) -> Path:
@@ -2132,8 +2163,9 @@ def ensure_claude_workspace_trusted(
     per-directory "Do you trust the files in this folder?" dialog gated
     by ``projects["<abs cwd>"].hasTrustDialogAccepted``, an "Adding a new
     directory" question (2.1.326+) for each ``--add-dir`` gated by the same
-    key, and a "Make auto mode your default permission mode?" question gated
-    by ``hasSeenAutoDefaultNudge``. None fires a
+    key, a "Make auto mode your default permission mode?" question gated
+    by ``hasSeenAutoDefaultNudge``, and a "Try the new fullscreen renderer?"
+    offer gated by ``fullscreenUpsellSeenCount``. None fires a
     ``PermissionRequest`` hook, so on a host-spawned (web-UI-driven)
     session there is nobody at the terminal to answer them: Claude hangs
     and the web UI shows nothing. This is acute with
@@ -2205,6 +2237,12 @@ def ensure_claude_workspace_trusted(
     if data.get("hasSeenAutoDefaultNudge") is not True:
         data["hasSeenAutoDefaultNudge"] = True
         changed = True
+    # "Try the new fullscreen renderer?" startup offer. Its "Not now" raises the
+    # seen count to the cap, which also keeps the classic renderer Omnigent reads.
+    seen_count = data.get("fullscreenUpsellSeenCount")
+    if not isinstance(seen_count, int) or seen_count < _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS:
+        data["fullscreenUpsellSeenCount"] = _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS
+        changed = True
 
     # Per-directory trust gate. Claude keys its ``projects`` map by the
     # resolved absolute path, so match that exactly.
@@ -2212,7 +2250,8 @@ def ensure_claude_workspace_trusted(
     if not isinstance(projects, dict):
         raise ValueError(f"{config_path} 'projects' is not a JSON object; refusing to overwrite.")
     for directory in (workspace, *added_dirs):
-        project_key = str(directory.resolve())
+        # Forward slashes on Windows match the key format Claude Code writes.
+        project_key = directory.resolve().as_posix()
         project = projects.setdefault(project_key, {})
         if not isinstance(project, dict):
             raise ValueError(
@@ -4570,6 +4609,7 @@ def read_transcript_items_from_offset(
     settled_at: float | None = None,
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
+    byte_limit: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4604,12 +4644,16 @@ def read_transcript_items_from_offset(
         unchanged.
     :param legacy_agent_messages: Offline imports hide unproven historical
         team envelopes; preserve assistant response identity across them.
+    :param byte_limit: Most bytes past ``byte_offset`` to read, e.g. ``1048576``.
+        The read stops before a record that would pass it, as it does before a
+        partial line. ``None`` reads to the end.
     :returns: Parsed items plus updated line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
         transcript_path,
         byte_offset=byte_offset,
         start_line=start_line,
+        byte_limit=byte_limit,
     )
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
@@ -4619,10 +4663,13 @@ def read_transcript_items_from_offset(
     latest_model: str | None = None
     latest_custom_title: str | None = None
     stop_hook_feedback_at: float | None = None
+    undecodable_records = 0
+    invalid_utf8_records = 0
     record_items: list[TranscriptRecordItems] = []
     for record in read_result.records:
         parsed: list[ClaudeTranscriptItem] = []
         if record.text is None:
+            invalid_utf8_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
@@ -4630,15 +4677,23 @@ def read_transcript_items_from_offset(
         try:
             entry = json.loads(record.text)
         except json.JSONDecodeError:
+            undecodable_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
         if not isinstance(entry, dict):
+            undecodable_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
+        if not isinstance(entry.get("type"), str):
+            undecodable_records += 1
+        elif entry["type"] in ("user", "assistant"):
+            message = entry.get("message")
+            if not (isinstance(message, dict) and isinstance(message.get("role"), str)):
+                undecodable_records += 1
         previous_response_id = active_response_id
         active_response_id, parsed = _transcript_items_from_entry(
             entry,
@@ -4703,6 +4758,11 @@ def read_transcript_items_from_offset(
     return TranscriptReadResult(
         line_cursor=read_result.line_cursor,
         byte_offset=read_result.byte_offset,
+        undecodable_records=undecodable_records,
+        invalid_utf8_records=invalid_utf8_records,
+        dropped_trailing_record=read_result.dropped_trailing_record,
+        os_error=read_result.os_error,
+        byte_limit_reached=read_result.byte_limit_reached,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
@@ -5372,6 +5432,7 @@ def _read_complete_jsonl_records(
     byte_offset: int,
     start_line: int,
     emit_after_line: int | None = None,
+    byte_limit: int | None = None,
 ) -> _JsonlReadResult:
     """
     Read complete newline-terminated records from a JSONL file.
@@ -5388,6 +5449,9 @@ def _read_complete_jsonl_records(
     :param emit_after_line: When provided, complete records at or
         before this line number are counted for cursor migration but
         not decoded or stored.
+    :param byte_limit: When provided, the read stops before a record
+        that would take it more than this many bytes past where it
+        began, e.g. ``1048576``.
     :returns: Complete records plus updated line and byte cursors.
     """
     if byte_offset < 0:
@@ -5395,6 +5459,8 @@ def _read_complete_jsonl_records(
     if start_line < 0:
         raise ValueError(f"start_line must be non-negative, got {start_line}")
     records: list[_JsonlRecord] = []
+    dropped_trailing_record = False
+    byte_limit_reached = False
     cursor = start_line
     position = byte_offset
     try:
@@ -5407,12 +5473,22 @@ def _read_complete_jsonl_records(
                 position = 0
             else:
                 handle.seek(byte_offset)
+            limit_end = None if byte_limit is None else position + byte_limit
             while True:
                 record_start = position
-                raw = handle.readline()
+                if limit_end is None:
+                    raw = handle.readline()
+                else:
+                    # One byte more than is left shows whether the record would pass the limit.
+                    left = limit_end - position
+                    raw = handle.readline(left + 1)
+                    if len(raw) > left:
+                        byte_limit_reached = True
+                        break
                 if not raw:
                     break
                 if not raw.endswith(b"\n"):
+                    dropped_trailing_record = True
                     break
                 position = handle.tell()
                 cursor += 1
@@ -5430,16 +5506,19 @@ def _read_complete_jsonl_records(
                         text=text,
                     )
                 )
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         return _JsonlReadResult(
             line_cursor=start_line,
             byte_offset=byte_offset,
             records=[],
+            os_error=exc,
         )
     return _JsonlReadResult(
         line_cursor=cursor,
         byte_offset=position,
         records=records,
+        dropped_trailing_record=dropped_trailing_record,
+        byte_limit_reached=byte_limit_reached,
     )
 
 
@@ -6250,6 +6329,7 @@ def inject_slash_command(
     auto_confirm: bool = False,
     confirm_hint: str | None = None,
     ready_timeout_s: float | None = None,
+    before_input: Callable[[], None] | None = None,
 ) -> None:
     """
     Type a Claude Code slash command into the tmux pane and submit it.
@@ -6283,6 +6363,7 @@ def inject_slash_command(
         outliving the request. ``None`` waits like :func:`inject_user_message`
         — *timeout_s* as the base budget, extended while a live pane is still
         booting.
+    :param before_input: Optional guard run after readiness and before typing.
     :raises ValueError: If *command* is empty, does not start with
         ``/``, contains a newline, or *auto_confirm* is set without a
         *confirm_hint*.
@@ -6322,6 +6403,8 @@ def inject_slash_command(
             "Answer the pending Claude question or permission request before changing settings.",
             nothing_typed=True,
         )
+    if before_input is not None:
+        before_input()
     # Clear any draft the user is mid-typing; otherwise the command below
     # concatenates with their text and Enter submits
     # ``<their-draft>/effort high`` as a turn. Unlike Escape it does

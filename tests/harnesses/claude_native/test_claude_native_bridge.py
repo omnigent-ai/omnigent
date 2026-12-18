@@ -2479,6 +2479,39 @@ def _assistant_text_entry(uuid: str, text: str) -> dict[str, Any]:
     }
 
 
+def test_read_transcript_items_from_offset_stops_before_a_record_past_its_byte_limit(
+    tmp_path: Path,
+) -> None:
+    """
+    A byte limit counts from the read's offset and ends it before the record that would
+    pass it, at a byte offset a later read resumes from.
+    """
+    lines = [_transcript_line(_assistant_text_entry(f"a{n}", f"text {n}")) for n in range(4)]
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("".join(lines), encoding="utf-8")
+    start = len(lines[0])
+    two_records = len(lines[1]) + len(lines[2])
+
+    def read(byte_offset: int, byte_limit: int) -> claude_native_bridge.TranscriptReadResult:
+        return read_transcript_items_from_offset(
+            transcript_path,
+            byte_offset,
+            start_line=0,
+            agent_name="claude-native-ui",
+            byte_limit=byte_limit,
+        )
+
+    def records(result: claude_native_bridge.TranscriptReadResult) -> list[str]:
+        return [item.source_id.partition(":")[0] for item in result.items]
+
+    limited = read(start, two_records)
+    assert records(limited) == ["a1", "a2"]
+    assert limited.byte_limit_reached and limited.byte_offset == start + two_records
+    assert records(read(start, two_records - 1)) == ["a1"]
+    rest = read(limited.byte_offset, two_records)
+    assert records(rest) == ["a3"] and not rest.byte_limit_reached
+
+
 def test_scheduled_wake_opens_marked_turn(tmp_path: Path) -> None:
     """
     Assistant output inheriting a settled turn id opens a marked new turn.
@@ -11189,6 +11222,29 @@ def _redirect_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> Path:
     return home / ".claude.json"
 
 
+def test_ensure_trusted_keys_projects_with_forward_slashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The ``projects`` key is the POSIX-form resolved path Claude Code writes.
+
+    On Windows ``str()`` yields backslashes, which Claude Code never writes, so
+    the trust gate would miss. ``as_posix()`` makes the key match on every host.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    workspace = tmp_path / "worktrees" / "feature-y"
+    workspace.mkdir(parents=True)
+
+    ensure_claude_workspace_trusted(workspace)
+
+    projects = json.loads(config_path.read_text())["projects"]
+    expected_key = workspace.resolve().as_posix()
+    assert expected_key in projects
+    assert projects[expected_key]["hasTrustDialogAccepted"] is True
+    assert not any("\\" in key for key in projects)
+
+
 def test_ensure_trusted_creates_config_when_missing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -11219,6 +11275,9 @@ def test_ensure_trusted_creates_config_when_missing(
     # Declined auto-mode default question — without this Claude asks "Make
     # auto mode your default permission mode?" when settings pin another mode.
     assert data["hasSeenAutoDefaultNudge"] is True
+    # Declined fullscreen-renderer offer — without this Claude asks "Try the new
+    # fullscreen renderer?" with "Yes, try it" pre-selected.
+    assert data["fullscreenUpsellSeenCount"] == 3
     # Per-directory trust gate, keyed by the RESOLVED absolute path —
     # without this Claude shows "Do you trust the files in this folder?".
     assert data["projects"][str(workspace.resolve())]["hasTrustDialogAccepted"] is True
@@ -11251,7 +11310,31 @@ def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
 
     ensure_claude_workspace_trusted(workspace)
 
-    assert json.loads(config_path.read_text()) == {**existing, "hasSeenAutoDefaultNudge": True}
+    assert json.loads(config_path.read_text()) == {
+        **existing,
+        "hasSeenAutoDefaultNudge": True,
+        "fullscreenUpsellSeenCount": 3,
+    }
+
+
+@pytest.mark.parametrize(("existing_count", "expected_count"), [(1, 3), (7, 7), ("x", 3)])
+def test_ensure_trusted_declines_fullscreen_upsell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_count: object,
+    expected_count: int,
+) -> None:
+    """
+    The fullscreen-renderer offer's seen count is raised to its cap, never lowered.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    config_path.write_text(json.dumps({"fullscreenUpsellSeenCount": existing_count}))
+
+    ensure_claude_workspace_trusted(workspace)
+
+    assert json.loads(config_path.read_text())["fullscreenUpsellSeenCount"] == expected_count
 
 
 def test_ensure_trusted_preserves_existing_state(
@@ -11319,6 +11402,7 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     already = {
         "hasCompletedOnboarding": True,
         "hasSeenAutoDefaultNudge": True,
+        "fullscreenUpsellSeenCount": 3,
         "projects": {
             str(workspace.resolve()): {"hasTrustDialogAccepted": True},
             str(added_dir.resolve()): {"hasTrustDialogAccepted": True},
