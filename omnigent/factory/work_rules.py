@@ -36,6 +36,7 @@ from omnigent.factory.ticket_kinds import (
     is_kind_id,
     normalize_kind,
 )
+from omnigent.stores.project_store import FACTORY_APPROVAL_HISTORY_KEY
 
 # Version 1's required registry stays stable when later versions add built-ins.
 V1_KINDS = ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux")
@@ -286,6 +287,21 @@ def has_approval_policy_format(document: object) -> bool:
     )
 
 
+def claims_approval_policy(settings: Mapping[str, Any]) -> bool:
+    """A historical conversion cannot fall back to legacy approval authority."""
+    return FACTORY_APPROVAL_HISTORY_KEY in settings or has_approval_policy_format(
+        settings.get(WORK_RULES_SETTING)
+    )
+
+
+def _approval_history_issue(settings: Mapping[str, Any]) -> str | None:
+    if claims_approval_policy(settings) and not has_approval_policy_format(
+        settings.get(WORK_RULES_SETTING)
+    ):
+        return "Converted approval history is unavailable; the owner must save an explicit policy"
+    return None
+
+
 def prepare_approval_work_rules(
     settings: Mapping[str, Any], document: object
 ) -> ApprovalWorkRules:
@@ -431,6 +447,8 @@ class WorkRulesState:
 
 def inspect_work_rules(settings: Mapping[str, Any]) -> WorkRulesState:
     """Parse stored policy without selecting defaults or enabling a future format."""
+    if issue := _approval_history_issue(settings):
+        return WorkRulesState(status="invalid", error=issue)
     if WORK_RULES_SETTING not in settings:
         return WorkRulesState(status="unconfigured")
     document = settings[WORK_RULES_SETTING]
@@ -463,6 +481,8 @@ def project_work_rules(
     settings: Mapping[str, Any],
 ) -> WorkRules | ApprovalWorkRules | InvalidWorkRules:
     """Read versioned policy without breaking project reads or granting fallback authority."""
+    if issue := _approval_history_issue(settings):
+        return InvalidWorkRules(issue)
     if WORK_RULES_SETTING not in settings:
         return default_work_rules()
     document = settings[WORK_RULES_SETTING]

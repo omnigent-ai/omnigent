@@ -99,6 +99,7 @@ from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
     ApprovalWorkRules,
     check_work_rules_change,
+    claims_approval_policy,
     has_approval_policy_format,
     prepare_approval_work_rules,
     project_work_rules,
@@ -183,8 +184,11 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
 
     Opens the sealed part when there is one, which may cost a key call on a cold cache.
     """
-    settings = config.get(FACTORY_CONFIG_KEY)
-    return open_factory_settings(settings) if isinstance(settings, dict) else {}
+    stored = config.get(FACTORY_CONFIG_KEY)
+    settings = open_factory_settings(stored) if isinstance(stored, dict) else {}
+    if FACTORY_APPROVAL_HISTORY_KEY in config:
+        settings[FACTORY_APPROVAL_HISTORY_KEY] = config[FACTORY_APPROVAL_HISTORY_KEY]
+    return settings
 
 
 def factory_enabled(config: Mapping[str, Any]) -> bool:
@@ -462,9 +466,7 @@ def advance_approval_authority_generation(
     stored = config.get(FACTORY_CONFIG_KEY)
     if not isinstance(stored, dict):
         return
-    if FACTORY_APPROVAL_HISTORY_KEY not in config and not has_approval_policy_format(
-        stored.get(WORK_RULES_SETTING)
-    ):
+    if FACTORY_APPROVAL_HISTORY_KEY not in config and not claims_approval_policy(stored):
         return
     settings = factory_settings(config)
     document = settings.get(WORK_RULES_SETTING)
@@ -717,8 +719,10 @@ class SqlAlchemyFactorySettingsStore:
             if WORK_RULES_SETTING in checked:
                 proposed = checked[WORK_RULES_SETTING]
                 current_rules = project_work_rules(settings)
-                replacement = isinstance(current_rules, ApprovalWorkRules) or (
-                    isinstance(proposed, dict) and proposed.get("format") == 2
+                replacement = (
+                    FACTORY_APPROVAL_HISTORY_KEY in config
+                    or isinstance(current_rules, ApprovalWorkRules)
+                    or (isinstance(proposed, dict) and proposed.get("format") == 2)
                 )
                 if (
                     expected_work_rules is not None

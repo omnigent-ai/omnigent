@@ -236,6 +236,7 @@ def test_configuration_changes_keep_full_coverage(scope_module, path, before, af
         "tests/stores/test_host_store.py",
         "tests/db/test_utils.py",
         "tests/factory/test_ticket_journeys.py",
+        "tests/factory/test_ticket_contracts.py",
         "tests/conftest.py",
         "deploy/cockroachdb/docker-compose.yml",
         ".github/workflows/ci.yml",

@@ -132,7 +132,7 @@ from omnigent.factory.ticket_store import (
 from omnigent.factory.work_rules import (
     ApprovalWorkRules,
     InvalidWorkRules,
-    has_approval_policy_format,
+    claims_approval_policy,
     project_work_rules,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
@@ -987,9 +987,9 @@ def create_ticket(
 
 
 def _explicit_approval_context(project: Project) -> bool:
-    rules = project_work_rules(factory_settings(project.config))
-    stored = factory_settings(project.config).get("work_rules")
-    if isinstance(rules, InvalidWorkRules) and has_approval_policy_format(stored):
+    settings = factory_settings(project.config)
+    rules = project_work_rules(settings)
+    if isinstance(rules, InvalidWorkRules) and claims_approval_policy(settings):
         raise OmnigentError(
             "Approval policy is unreadable; owner repair is required", code=ErrorCode.CONFLICT
         )
@@ -1014,7 +1014,7 @@ def _approval_write_context(
 
 
 def _require_legacy_approval_context(project: Project) -> None:
-    if has_approval_policy_format(factory_settings(project.config).get("work_rules")):
+    if claims_approval_policy(factory_settings(project.config)):
         raise OmnigentError(
             "Approval policy changed; reload before editing the ticket", code=ErrorCode.CONFLICT
         )

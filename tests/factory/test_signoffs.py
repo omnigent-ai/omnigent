@@ -123,7 +123,11 @@ def test_configured_grants_require_real_humans_and_survive_only_current_generati
     from omnigent.errors import ErrorCode
     from omnigent.factory.approval_actions import ticket_approval_action
     from omnigent.factory.project_settings import factory_settings
-    from omnigent.factory.work_rules import work_rules_fingerprint
+    from omnigent.factory.work_rules import (
+        default_work_rules,
+        landing_policy,
+        work_rules_fingerprint,
+    )
     from omnigent.stores.project_store import FACTORY_APPROVAL_HISTORY_KEY
     from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
 
@@ -183,6 +187,32 @@ def test_configured_grants_require_real_humans_and_survive_only_current_generati
     assert ticket_approval_action(
         factory, editor, ticket, action="approve", key="legal-review", snapshot=stale["snapshot"]
     )["satisfied"]
+    with factory.tickets._session_immediate("overwrite_converted_policy_with_legacy") as session:
+        row = session.get(SqlProject, (0, project))
+        config = decode_config(row.config)
+        config["factory"]["work_rules"] = default_work_rules().document()
+        row.config = encode_config(config)
+    with pytest.raises(OmnigentError):
+        sign_off_actions.get_sign_offs(factory, editor, ticket)
+    with pytest.raises(OmnigentError):
+        sign_off_actions.approve_sign_off(factory, owner, ticket, key="risk-ok", snapshot="old")
+    with pytest.raises(OmnigentError):
+        tickets.update_ticket(factory, editor, ticket, title="No legacy fallback")
+    unavailable = factory_settings(factory.project(project).config)
+    landing, issue = landing_policy("feature", OWNER, OWNER, unavailable)
+    assert not landing.allowed and issue
+    restored = factory.settings.update(
+        project,
+        actor_user_id=OWNER,
+        changes={"work_rules": repaired_settings["work_rules"]},
+        expected_work_rules=work_rules_fingerprint(unavailable),
+        confirm_approval_conversion=True,
+    )
+    assert (
+        factory_settings(restored.config)["work_rules"]["policy_lineage"]
+        != repaired_settings["work_rules"]["policy_lineage"]
+    )
+    assert not ticket_approval_action(factory, editor, ticket)["satisfied"]
     factory.access_provider.revoke(owner.project, EDITOR, actor=OWNER)
     factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
     current = ticket_approval_action(factory, _caller(board, EDITOR), ticket)

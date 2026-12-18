@@ -26,8 +26,9 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.ticket_store import Ticket, TicketChange, TicketEvent
-from omnigent.factory.work_rules import has_approval_policy_format
+from omnigent.factory.work_rules import claims_approval_policy
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.stores.project_store import FACTORY_APPROVAL_HISTORY_KEY
 
 TICKET_ACTIONS = (PRODUCT_OK_LABEL, RISK_OK_LABEL)
 
@@ -107,8 +108,9 @@ def get_sign_offs(
 
 
 def _uses_approval_policy(caller: FactoryCaller) -> bool:
-    stored = factory_settings(caller.project.config).get("work_rules")
-    return has_approval_policy_format(stored)
+    return FACTORY_APPROVAL_HISTORY_KEY in caller.project.config or claims_approval_policy(
+        factory_settings(caller.project.config)
+    )
 
 
 def approve_sign_off(
