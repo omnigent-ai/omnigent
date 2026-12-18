@@ -239,6 +239,7 @@ describe("createSession", () => {
       id: "conv_abc",
       agentId: "agent_xyz",
       agentName: null,
+      agentType: null,
       runnerId: undefined,
       hostId: null,
       hostResumable: false,

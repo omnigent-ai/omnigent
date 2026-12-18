@@ -42,7 +42,7 @@ def test_subagent_composer_masks_overlap(
         card = page.locator("[data-composer-card]")
         expect(card.locator(".omni-glass-surface")).to_be_visible()
         tray_box, card_box = tray.bounding_box(), card.bounding_box()
-        label_box = tray.locator("span").bounding_box()
+        label_box = tray.locator("span").first.bounding_box()
         assert tray_box is not None and card_box is not None and label_box is not None
         assert label_box["y"] + label_box["height"] <= card_box["y"]
         assert tray_box["x"] >= card_box["x"]
@@ -53,7 +53,7 @@ def test_subagent_composer_masks_overlap(
 
     tray_box = tray.bounding_box()
     bar_box = bar.bounding_box()
-    label_box = tray.locator("span").bounding_box()
+    label_box = tray.locator("span").first.bounding_box()
     assert tray_box is not None and bar_box is not None and label_box is not None
     assert tray_box["x"] == pytest.approx(bar_box["x"], abs=1)
     assert tray_box["width"] == pytest.approx(bar_box["width"], abs=1)
