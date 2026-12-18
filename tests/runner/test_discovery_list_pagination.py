@@ -862,12 +862,17 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
 
 
 @pytest.mark.asyncio
-async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit() -> None:
+@pytest.mark.parametrize(
+    "page", [_server_page, _opaque_token_page], ids=["row-id-cursors", "opaque-tokens"]
+)
+async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit(
+    page: Callable[[httpx.Request, list[dict[str, object]]], httpx.Response],
+) -> None:
     """A huge account gets a cursor after the scan limit, and continuing finds the rest."""
     scan_limit = tool_dispatch._CREATED_SESSIONS_SCAN_LIMIT
     rows = _worker_rows(scan_limit + 10, {scan_limit + 5})
     requests: list[tuple[str, dict[str, str]]] = []
-    handler = _archive_scope_server(rows, requests, scoped_archives=True)
+    handler = _archive_scope_server(rows, requests, scoped_archives=True, page=page)
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://server"
@@ -970,6 +975,7 @@ async def test_sys_session_list_created_by_this_session_retries_a_failed_replay(
             arguments = {**arguments, "cursor": payload["page"]["next_cursor"]}
 
     assert replays >= failed_replay
+    assert payload["page"]["has_more"]["sessions"] is False
     assert listed == [f"conv_{index:04d}" for index in sorted(_CREATED_WORKERS)]
 
 
