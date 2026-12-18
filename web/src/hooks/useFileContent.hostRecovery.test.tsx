@@ -18,6 +18,7 @@ const SESSION = "conv_files";
 const PATH = "src/a.txt";
 const MISSING = "src/missing.txt";
 const LATE = "src/late.txt";
+const OTHER = "src/b.txt";
 const POLLED = [{ id: SESSION }];
 const ONLINE = { runner_online: true, host_online: true };
 const OFFLINE = { runner_online: false, host_online: false };
@@ -27,6 +28,7 @@ let liveness: typeof ONLINE | undefined;
 const fileRead = vi.fn<() => Promise<Response>>();
 const missingRead = vi.fn(() => Promise.resolve(response(404)));
 const lateRead = vi.fn(() => Promise.resolve(response(503)));
+const otherRead = vi.fn<() => Promise<Response>>();
 
 function response(status: number, body?: unknown): Response {
   return {
@@ -58,6 +60,7 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
   }
   if (url.includes(`/filesystem/${MISSING}`)) return missingRead();
   if (url.includes(`/filesystem/${LATE}`)) return lateRead();
+  if (url.includes(`/filesystem/${OTHER}`)) return otherRead();
   if (url.includes("/filesystem/")) return fileRead();
   return response(404);
 });
@@ -82,6 +85,7 @@ function renderFile() {
         file: useFileContent(SESSION, PATH),
         missing: useFileContent(SESSION, MISSING),
         late: useFileContent(SESSION, late),
+        other: useFileContent(SESSION, OTHER),
         serveable: useWorkspaceServeable(SESSION),
       };
     },
@@ -113,6 +117,8 @@ beforeEach(() => {
   fileRead.mockReset();
   missingRead.mockClear();
   lateRead.mockClear();
+  otherRead.mockReset();
+  otherRead.mockImplementation(content);
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -152,7 +158,7 @@ describe("useFileContent once the workspace can serve again", () => {
     expect(view.result.current.file.isFetching).toBe(false);
   });
 
-  it("reads once more when a read out as the workspace came back fails just after", async () => {
+  it("reads each failed file again once its own read settles, but not a file opened later", async () => {
     let fail!: () => void;
     fileRead
       .mockImplementationOnce(
@@ -162,10 +168,15 @@ describe("useFileContent once the workspace can serve again", () => {
           }),
       )
       .mockImplementation(content);
+    otherRead.mockImplementationOnce(unavailable);
     const view = renderFile();
     await waitFor(() => expect(fileRead).toHaveBeenCalledOnce());
+    await waitFor(() => expect(view.result.current.other.isError).toBe(true));
 
     await poll(view, ONLINE);
+    // A file whose read had already failed reads again without waiting for that one.
+    await waitFor(() => expect(view.result.current.other.data?.content).toBe("hi"));
+    expect(fileRead).toHaveBeenCalledOnce();
     // A file opened while that read is still out fails on its own, after the return.
     view.rerender({ late: LATE });
     await waitFor(() => expect(view.result.current.late.isError).toBe(true));
@@ -173,6 +184,7 @@ describe("useFileContent once the workspace can serve again", () => {
     await waitFor(() => expect(view.result.current.file.data?.content).toBe("hi"));
     await settle();
     expect(fileRead).toHaveBeenCalledTimes(2);
+    expect(otherRead).toHaveBeenCalledTimes(2);
     expect(lateRead).toHaveBeenCalledOnce();
   });
 
