@@ -14,8 +14,10 @@ import contextlib
 import hashlib
 import json
 import os
+import shlex
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -52,10 +54,12 @@ class _Answer:
 
 def _hung_claude_launcher(path: Path, spawn_log: Path) -> Path:
     """A ``claude`` that reports its version but never answers the model check."""
+    # BSD date has no %N, so the spawn time comes from Python's clock.
+    now = f"{shlex.quote(sys.executable)} -c 'import time; print(time.time())'"
     path.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "2.1.200 (Claude Code)"; exit 0; fi\n'
-        f'echo "$(date +%s.%N) $$" >> "{spawn_log}"\n'
+        f'echo "$({now}) $$" >> "{spawn_log}"\n'
         "exec sleep 600\n"
     )
     path.chmod(0o755)
