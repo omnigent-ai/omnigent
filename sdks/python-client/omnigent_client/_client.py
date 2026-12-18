@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _package_version
 from typing import Any, Literal, overload
 
 import httpx
 from pydantic import ValidationError
-
-from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
-from omnigent.server.schemas import UsageReport
-from omnigent.version import VERSION
 
 from ._errors import OmnigentError, raise_for_status, require_json_object, response_body
 from ._files import FilesNamespace
@@ -18,10 +16,17 @@ from ._http import is_loopback_url, session_url
 from ._query import QueryResult, QueryStream
 from ._responses import ResponsesNamespace
 from ._session import Session
+from ._session_host import default_transport
 from ._sessions import SessionsNamespace
 from ._sessions_chat import SessionsChat, ToolCallable
 from ._timeouts import _HELD_INPUT_READ_TIMEOUT_S
 from ._tool_handler import StreamHooks, ToolHandler
+from .wire import OMNIGENT_INTERNAL_WS_ORIGIN, UsageReport
+
+try:
+    VERSION = _package_version("omnigent-client")
+except PackageNotFoundError:  # running from a source tree without install metadata
+    VERSION = "0+unknown"
 
 # Default User-Agent for SDK requests, e.g. ``omnigent-client/0.22.0 python-httpx/0.28.1``.
 SDK_USER_AGENT = f"omnigent-client/{VERSION} python-httpx/{httpx.__version__}"
@@ -121,7 +126,8 @@ class OmnigentClient:
     :param transport: Optional ``httpx.AsyncBaseTransport`` that sends every
         request, e.g. a test ``httpx.MockTransport``. ``None`` routes each
         session request to its session's host across server replicas
-        (:class:`omnigent.session_host.SessionRoutingTransport`).
+        (``omnigent.session_host.SessionRoutingTransport``) when the
+        ``omnigent`` package is installed, and uses httpx's own otherwise.
     :param timeout: Timeout for non-streaming HTTP requests in seconds; 30
         when omitted. SSE streams use a 600-second read timeout so server-side
         tool execution can pause the stream for several minutes. Session
@@ -162,9 +168,8 @@ class OmnigentClient:
         if headers:
             default_headers.update(headers)
         if transport is None:
-            from omnigent.session_host import SessionRoutingTransport
-
-            transport = SessionRoutingTransport(trust_env=not is_loopback_url(self._base_url))
+            transport = default_transport(trust_env=not is_loopback_url(self._base_url))
+        transport_kwargs: dict[str, Any] = {} if transport is None else {"transport": transport}
         self._http = httpx.AsyncClient(
             headers=default_headers,
             auth=auth,
@@ -183,7 +188,7 @@ class OmnigentClient:
             # environment for local targets. Loopback is plain HTTP with
             # explicit headers, so losing netrc/CA env with it costs nothing.
             trust_env=not is_loopback_url(self._base_url),
-            transport=transport,
+            **transport_kwargs,
         )
 
         # A caller's own timeout wins; only the default waits out a held input.
@@ -393,7 +398,7 @@ class OmnigentClient:
         Fetch the calling user's aggregated LLM spend.
 
         Calls ``GET /v1/usage`` and validates the body into
-        :class:`omnigent.server.schemas.UsageReport`: UTC calendar-day
+        :class:`omnigent_client.wire.UsageReport`: UTC calendar-day
         windows (``cost_today``, ``cost_last_7d``, ``cost_last_30d``),
         the all-time ``total_cost_usd``, the ``daily_costs`` timeline
         and per-session ``sessions`` detail.
