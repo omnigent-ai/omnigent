@@ -2057,6 +2057,7 @@ def list_events(
     *,
     after: str | None = None,
     since_position: int | None = None,
+    before_position: int | None = None,
     limit: int = 50,
     newest_first: bool = False,
 ) -> dict[str, Any]:
@@ -2069,6 +2070,7 @@ def list_events(
             ticket.id,
             after=after,
             since_position=since_position,
+            before_position=before_position,
             limit=_page(limit),
             newest_first=newest_first,
         )
