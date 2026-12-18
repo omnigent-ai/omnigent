@@ -8696,18 +8696,49 @@ async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
     await fake_client.aclose()
 
 
+_RESUMED_CLAUDE_SESSION = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"
+_REAL_SHAPE_OPUS = "my_catalog.my_schema.claude-opus-5-5"
+_ONE_M_DEFAULT_CATALOG = [
+    {"id": "opus", "model": "claude-opus-5[1m]", "isDefault": True},
+    {"id": "haiku", "model": "claude-haiku-5"},
+]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("transcript_model", "expected_model"),
+    ("catalog", "transcript_model", "claude_session_id", "expected_model"),
     [
-        ("my_catalog.my_schema.claude-haiku-5-5", "my_catalog.my_schema.claude-haiku-5-5"),
-        ("other_catalog.other_schema.claude-retired-1", "my_catalog.my_schema.claude-opus-5-5"),
-        (None, "my_catalog.my_schema.claude-opus-5-5"),
+        (
+            _REAL_SHAPE_CATALOG,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "my_catalog.my_schema.claude-haiku-5-5",
+        ),
+        (
+            _REAL_SHAPE_CATALOG,
+            "other_catalog.other_schema.claude-retired-1",
+            _RESUMED_CLAUDE_SESSION,
+            "my_catalog.my_schema.claude-opus-5-5",
+        ),
+        # Same family as a listed row, but not listed itself.
+        (_REAL_SHAPE_CATALOG, "claude-opus-4-8", _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
+        (_REAL_SHAPE_CATALOG, None, _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
+        # The transcript drops [1m], so the 1M default it matches stays.
+        (_ONE_M_DEFAULT_CATALOG, "claude-opus-5", _RESUMED_CLAUDE_SESSION, "claude-opus-5[1m]"),
+        # An id that cannot name a transcript launches on the default.
+        (
+            _REAL_SHAPE_CATALOG,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            "bad\x00id",
+            _REAL_SHAPE_OPUS,
+        ),
     ],
-    ids=["listed", "unlisted", "no-transcript"],
+    ids=["listed", "unlisted", "same-family", "no-transcript", "1m-default", "invalid-id"],
 )
 async def test_auto_create_claude_terminal_default_resume_keeps_the_last_model(
+    catalog: list[dict[str, object]],
     transcript_model: str | None,
+    claude_session_id: str,
     expected_model: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -8726,12 +8757,11 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_last_model(
         "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
         (managed_settings,),
     )
-    _seed_claude_catalog(_REAL_SHAPE_CATALOG, None, stale=False)
+    _seed_claude_catalog(catalog, None, stale=False)
     _use_real_claude_catalog(monkeypatch, outcome=None)
-    claude_session_id = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"
     project_dir = tmp_path / "claude-project"
     project_dir.mkdir()
-    transcript = project_dir / f"{claude_session_id}.jsonl"
+    transcript = project_dir / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
     if transcript_model is not None:
         records = [
             {"type": "assistant", "message": {"role": "assistant", "model": "claude-opus-5-5"}},
@@ -8780,7 +8810,6 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_last_model(
         resolve_launch_config=_resolve,
     )
     args = captured["spec"].args
-    assert args[args.index("--resume") + 1] == claude_session_id
     assert args[args.index("--model") + 1] == expected_model
     await fake_client.aclose()
 

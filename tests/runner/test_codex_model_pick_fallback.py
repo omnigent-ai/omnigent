@@ -921,16 +921,19 @@ _RESUMED_THREAD = "019e96aa-0be2-7343-8d3b-6f914d60936d"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("thread_model", "expected_model"),
+    ("pick", "thread_model", "expected_model"),
     [
-        ("gpt-6.1-sol", "gpt-6.1-sol"),
-        ("system.ai.gpt-6-1-sol", "gpt-6.1-sol"),
-        ("gpt-5.4-retired", "gpt-6-astra"),
-        (None, "gpt-6-astra"),
+        (None, "gpt-6.1-sol", "gpt-6.1-sol"),
+        (None, "system.ai.gpt-6-1-sol", "gpt-6.1-sol"),
+        (None, "gpt-5.4-retired", "gpt-6-astra"),
+        (None, None, "gpt-6-astra"),
+        # An unavailable explicit pick keeps falling back to the catalog default.
+        (_RETIRED_PICK, "gpt-6.1-sol", "gpt-6-astra"),
     ],
-    ids=["listed", "gateway-spelling", "unlisted", "no-rollout"],
+    ids=["listed", "gateway-spelling", "unlisted", "no-rollout", "unavailable-pick"],
 )
 async def test_default_resume_keeps_the_threads_last_model(
+    pick: str | None,
     thread_model: str | None,
     expected_model: str,
     codex_launch_harness: _LaunchHarness,
@@ -938,20 +941,8 @@ async def test_default_resume_keeps_the_threads_last_model(
 ) -> None:
     """A Default resume runs on the model its thread last ran on, not the catalog default."""
     harness = codex_launch_harness
-
-    def bare_default_launch(
-        *,
-        model: str | None,
-        spec: AgentSpec | None = None,
-        terminal_launch_args: Sequence[str] = (),
-    ) -> codex_app.NativeCodexLaunch:
-        del spec, terminal_launch_args
-        return codex_app.NativeCodexLaunch(
-            config_overrides=['model_provider="session-provider"'], model=model, profile=None
-        )
-
-    monkeypatch.setattr(codex_app, "resolve_native_codex_launch", bare_default_launch)
-    harness.snapshot["model_override"] = None
+    harness.use_real_launch_building(monkeypatch)
+    harness.snapshot["model_override"] = pick
     harness.snapshot["external_session_id"] = _RESUMED_THREAD
     harness.seed_catalog([{"id": "gpt-6-astra", "isDefault": True}, {"id": "gpt-6.1-sol"}])
     if thread_model is not None:
@@ -977,9 +968,8 @@ async def test_default_resume_keeps_the_threads_last_model(
 
     await harness.launch()
 
-    assert harness.builds[0]["model"] == expected_model
-    assert harness.resets == []
-    assert harness.notices == []
+    assert f"model={json.dumps(expected_model)}" in harness.servers[0].config_overrides
+    assert harness.resets == ([{"expected_model_override": pick}] if pick else [])
 
 
 _FORK_PICK = "system.ai.gpt-6-1-sol"

@@ -6010,8 +6010,12 @@ async def _auto_create_codex_terminal(
             # A resumed thread keeps the model it last ran on while the list still
             # offers it: the catalog default can name another model (the first
             # launch may have run before the catalog was cached).
-            _resumed_model = await asyncio.to_thread(
-                _codex_resumed_thread_model, codex_home, launch_config.external_session_id
+            _resumed_model = (
+                await asyncio.to_thread(
+                    _codex_resumed_thread_model, codex_home, launch_config.external_session_id
+                )
+                if launch_config.model_override is None and unpinned_model is None
+                else None
             )
             _resumed_slug = (
                 codex_reachable_model_slug(_resumed_model, _codex_catalog)
@@ -10213,14 +10217,57 @@ def _claude_resumed_session_model(workspace: Path, external_session_id: str) -> 
         transcript is not on this host or no assistant record names a model.
     """
     from omnigent.harnesses.claude_native.bridge import claude_transcript_last_model
-    from omnigent.harnesses.claude_native.main import _claude_project_dir_for_cwd
+    from omnigent.harnesses.claude_native.main import (
+        _CLAUDE_SESSION_ID_RE,
+        _claude_project_dir_for_cwd,
+    )
 
+    if not _CLAUDE_SESSION_ID_RE.fullmatch(external_session_id):
+        return None
     try:
         return claude_transcript_last_model(
             _claude_project_dir_for_cwd(workspace) / f"{external_session_id}.jsonl"
         )
     except OSError:
         return None
+
+
+def _claude_resumed_catalog_model(rows: list[dict[str, object]], recorded: str) -> str | None:
+    """
+    Return the catalog's launch model for the model a resumed Claude session last ran on.
+
+    Claude strips ``[1m]`` before calling the API, so a transcript cannot tell a 1M
+    variant from its base model; when the catalog default is either one, the default
+    wins, keeping the launch a Default pin would have made.
+
+    :param rows: Catalog rows, e.g. ``[{"id": "opus[1m]", "model": "claude-opus-5"}]``.
+    :param recorded: The transcript's model, e.g. ``"claude-opus-5"``.
+    :returns: The matching row's launch model, or ``None`` when no row, or several
+        different rows, offer the model.
+    """
+    from omnigent.models.claude_model_vocabulary import prefix_folded_model_id
+    from omnigent.models.model_catalog_store import default_row
+
+    def base_model(model: object) -> str | None:
+        if not isinstance(model, str) or not model.strip():
+            return None
+        return prefix_folded_model_id(model).removesuffix("[1m]")
+
+    def launch_model(row: dict[str, object]) -> str | None:
+        return str(row.get("model") or row.get("id") or "") or None
+
+    target = base_model(recorded)
+    matches = [
+        row
+        for row in rows
+        if target is not None
+        and target in (base_model(row.get("id")), base_model(row.get("model")))
+    ]
+    default = default_row(rows)
+    if default is not None and any(row is default for row in matches):
+        return launch_model(default)
+    launch_models = {model for row in matches if (model := launch_model(row)) is not None}
+    return launch_models.pop() if len(launch_models) == 1 else None
 
 
 async def _auto_create_claude_terminal(
@@ -10907,14 +10954,11 @@ async def _auto_create_claude_terminal(
         if launch_model is None and launch_catalog:
             # A resumed session keeps the model it last ran on while the catalog
             # still serves it: the catalog default can name another model.
-            resumed_spelling: str | None = None
-            if resumed_claude_model and claude_catalog_serves_model(
-                launch_catalog, resumed_claude_model, claude_config
-            ):
-                resumed_spelling = (
-                    claude_catalog_launch_spelling(launch_catalog, resumed_claude_model)
-                    or resumed_claude_model
-                )
+            resumed_spelling = (
+                _claude_resumed_catalog_model(launch_catalog, resumed_claude_model)
+                if resumed_claude_model
+                else None
+            )
             if resumed_spelling:
                 _logger.info(
                     "claude session=%s resumes on its last model %r",
