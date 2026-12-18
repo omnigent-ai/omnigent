@@ -318,7 +318,8 @@ OpenAI-compatible endpoint, declare a `key`, `gateway` or `local` provider in
 or set `copilot: {backend: provider, provider: <name>}` to make it Copilot's
 default. Copilot then uses the SDK's bring-your-own-key mode: no GitHub token is
 used, the model id is the provider's own (a Claude model uses the provider's
-`anthropic` family, others `openai`), and the provider's `wire_api` selects Chat
+`anthropic` family and others `openai`; a provider with only one of the two
+serves every model through it), and the provider's `wire_api` selects Chat
 Completions or Responses. For Databricks, use `auth: {type: databricks, profile: …}`.
 
 ### Kimi Code

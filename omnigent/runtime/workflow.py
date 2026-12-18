@@ -2972,31 +2972,28 @@ def _configure_copilot_databricks_gateway(env: dict[str, str], provider: Provide
 def _configure_copilot_compatible_provider(env: dict[str, str], provider: ProviderEntry) -> None:
     """Emit Copilot's compatible-endpoint env for a key / gateway / local provider.
 
-    A Claude model uses the provider's ``anthropic`` family and a GPT-style model
-    its ``openai`` family; any other model uses ``openai``, else the only family
-    configured.
+    A Claude model uses the provider's ``anthropic`` family and any other model
+    its ``openai`` family. A provider with only one of the two serves every
+    model through it, as an OpenAI-compatible gateway does for Claude ids.
 
     :param env: Mutable spawn-env dict, modified in place.
     :param provider: The provider routing this launch.
-    :raises HarnessConfigurationError: If the provider has no family for the
-        model, or no model is set and the family has no default.
+    :raises HarnessConfigurationError: If the provider has neither family, or
+        no model is set and the family has no default.
     :raises OmnigentError: If the family's credential does not resolve.
     """
     model = env.get("HARNESS_COPILOT_MODEL")
-    token = model_family_token(model) if model is not None else "other"
-    candidates = {
-        "claude": (ANTHROPIC_FAMILY,),
-        "openai": (OPENAI_FAMILY,),
-    }.get(token, (OPENAI_FAMILY, ANTHROPIC_FAMILY))
+    is_claude = model is not None and model_family_token(model) == "claude"
+    candidates = (
+        (ANTHROPIC_FAMILY, OPENAI_FAMILY) if is_claude else (OPENAI_FAMILY, ANTHROPIC_FAMILY)
+    )
     family_name = next((name for name in candidates if name in provider.families), None)
     family = provider.family(family_name) if family_name is not None else None
     if family_name is None or family is None:
         raise HarnessConfigurationError(
-            "The Copilot harness needs a provider endpoint for this model's family "
-            "(anthropic for Claude models, openai otherwise). Add it to the provider "
-            "in ~/.omnigent/config.yaml or choose another model, and retry.",
-            diagnostic=f"provider {provider.name!r} has no {' or '.join(candidates)} family "
-            f"for model {model!r}.",
+            "The Copilot harness needs a provider with an anthropic or openai endpoint. "
+            "Add one to the provider in ~/.omnigent/config.yaml and retry.",
+            diagnostic=f"provider {provider.name!r} has no anthropic or openai family.",
         )
     model = model or family.default_model
     if model is not None:

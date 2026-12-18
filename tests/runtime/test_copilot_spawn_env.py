@@ -329,7 +329,7 @@ _COMPATIBLE_PROVIDER = {
 
 
 @pytest.mark.parametrize(
-    ("model", "base_url", "provider_type", "wire_api"),
+    ("model", "endpoint", "provider_type", "wire_api"),
     [
         ("claude-sonnet-4-6", "https://llm.example.com", "anthropic", None),
         ("gpt-5-5", "https://llm.example.com/v1", "openai", "completions"),
@@ -341,7 +341,7 @@ def test_provider_auth_naming_compatible_provider_routes_through_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     model: str | None,
-    base_url: str,
+    endpoint: str,
     provider_type: str,
     wire_api: str | None,
 ) -> None:
@@ -352,7 +352,7 @@ def test_provider_auth_naming_compatible_provider_routes_through_it(
     monkeypatch.setenv("GH_TOKEN", "gho_ambient")
     env = _build_copilot_spawn_env(_make_spec(model=model, auth=ProviderAuth(name="router")))
     assert env["HARNESS_COPILOT_GATEWAY"] == ""
-    assert env["HARNESS_COPILOT_PROVIDER_BASE_URL"] == base_url
+    assert env["HARNESS_COPILOT_PROVIDER_BASE_URL"] == endpoint
     assert env["HARNESS_COPILOT_PROVIDER_TYPE"] == provider_type
     assert env["HARNESS_COPILOT_PROVIDER_AUTH_COMMAND"] == "printf %s fixture-key"
     assert env.get("HARNESS_COPILOT_PROVIDER_WIRE_API") == wire_api
@@ -360,15 +360,32 @@ def test_provider_auth_naming_compatible_provider_routes_through_it(
     assert "HARNESS_COPILOT_GITHUB_TOKEN" not in env
 
 
-def test_provider_without_the_model_family_is_rejected(
+def test_claude_model_uses_the_only_family_an_openai_gateway_has(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     openai_only = {"kind": "gateway", "openai": _COMPATIBLE_PROVIDER["openai"]}
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"providers": {"router": openai_only}}))
     monkeypatch.setenv("ROUTER_KEY", "fixture-key")
-    with pytest.raises(HarnessConfigurationError, match="no anthropic family"):
+    env = _build_copilot_spawn_env(
+        _make_spec(model="anthropic/claude-sonnet-4.5", auth=ProviderAuth(name="router"))
+    )
+    assert env["HARNESS_COPILOT_PROVIDER_TYPE"] == "openai"
+    assert env["HARNESS_COPILOT_PROVIDER_BASE_URL"] == "https://llm.example.com/v1"
+    assert env["HARNESS_COPILOT_MODEL"] == "anthropic/claude-sonnet-4.5"
+
+
+def test_provider_without_an_anthropic_or_openai_family_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gemini_only = {
+        "kind": "key",
+        "gemini": {"base_url": "https://llm.example.com", "api_key_ref": "env:ROUTER_KEY"},
+    }
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"providers": {"router": gemini_only}}))
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    with pytest.raises(HarnessConfigurationError, match="no anthropic or openai family"):
         _build_copilot_spawn_env(
-            _make_spec(model="claude-sonnet-4-6", auth=ProviderAuth(name="router"))
+            _make_spec(model="gemini-3-pro", auth=ProviderAuth(name="router"))
         )
 
 

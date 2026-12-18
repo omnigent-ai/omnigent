@@ -1726,6 +1726,23 @@ def test_compatible_provider_config_matches_the_installed_sdk() -> None:
         wire_api="completions",
     )
     assert set(provider.provider_config("bearer")) <= provider_keys
+    anthropic = CopilotProviderConfig(
+        type="anthropic", base_url="https://llm.example.com", auth_command="true"
+    )
+    assert set(anthropic.provider_config("bearer")) <= provider_keys
+
+
+def test_anthropic_provider_sends_the_key_in_both_auth_headers() -> None:
+    provider = CopilotProviderConfig(
+        type="anthropic", base_url="https://llm.example.com", auth_command="true"
+    )
+    # Anthropic's API reads x-api-key (the SDK's api_key); gateways read the bearer.
+    assert provider.provider_config("fixture-key") == {
+        "type": "anthropic",
+        "base_url": "https://llm.example.com",
+        "api_key": "fixture-key",
+        "headers": {"Authorization": "Bearer fixture-key"},
+    }
 
 
 def test_executor_rejects_gateway_and_provider_together(tmp_path: Any) -> None:

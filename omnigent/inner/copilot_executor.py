@@ -178,11 +178,14 @@ class CopilotProviderConfig:
 
     def provider_config(self, bearer_token: str) -> dict[str, object]:
         """Build the SDK ``ProviderConfig`` for this endpoint."""
-        provider: dict[str, object] = {
-            "type": self.type,
-            "base_url": self.base_url,
-            "bearer_token": bearer_token,
-        }
+        provider: dict[str, object] = {"type": self.type, "base_url": self.base_url}
+        if self.type == "anthropic":
+            # Anthropic's own API reads ``x-api-key`` and gateways read the
+            # bearer, so send both, as Claude Code does for a key helper.
+            provider["api_key"] = bearer_token
+            provider["headers"] = {"Authorization": f"Bearer {bearer_token}"}
+        else:
+            provider["bearer_token"] = bearer_token
         if self.wire_api:
             provider["wire_api"] = self.wire_api
         return provider
