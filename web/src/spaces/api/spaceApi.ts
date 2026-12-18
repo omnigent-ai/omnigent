@@ -202,7 +202,7 @@ export function spaceRoutingKey(appId: string): string | undefined {
   return spaceRoutingKeys.get(appId);
 }
 
-function noteRoutingKey(appId: string, value: unknown): void {
+export function noteRoutingKey(appId: string, value: unknown): void {
   if (typeof value === "string" && ROUTING_KEY_PATTERN.test(value)) {
     spaceRoutingKeys.set(appId, value);
   }

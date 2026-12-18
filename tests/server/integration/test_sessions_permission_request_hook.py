@@ -44,6 +44,7 @@ from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
     PRE_RESOLVED_ELICITATION_TTL_S,
 )
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runtime import session_stream
 from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
@@ -663,10 +664,10 @@ async def test_top_level_elicitations_route_is_not_mounted(
       bite.
     """
     assert not any(
-        isinstance(route, APIRoute)
+        isinstance(original_route(route), APIRoute)
         and route.path == "/v1/elicitations/{elicitation_id}"
-        and "POST" in route.methods
-        for route in app.routes
+        and "POST" in (route.methods or ())
+        for route in iter_effective_routes(app.routes)
     ), "legacy POST /v1/elicitations/{elicitation_id} route is mounted again"
 
     resp = await client.post(

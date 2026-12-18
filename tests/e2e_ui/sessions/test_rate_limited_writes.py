@@ -201,7 +201,7 @@ def test_rate_limited_rename_lands_after_a_sustained_platform_limit(
 
 
 def test_rate_limited_title_instructions_save_goes_through_on_its_own(
-    page: Page, live_server: str
+    page: Page, live_server: str, clean_title_instructions: None
 ) -> None:
     """Saving the title instructions, refused twice: they are saved with no second try."""
     base_url = live_server

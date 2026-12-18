@@ -267,9 +267,18 @@ describe("routed ticket comments", () => {
   const reply =
     "Only you were asked to answer it. Read the ticket with omnigent_factory__ticket_get, then reply on it with omnigent_factory__ticket_comment in plain words for them, and act on it if it asks for work you can do.";
   const session = "c".repeat(32);
-  const relay = (role: string, then: string, from = session) =>
-    `Session \`${from}\`, ${role}, commented on ticket \`${ticketId}\`, which is in review.\n\n${fence(`session ${from}`, "Fixed in abc.")}\n\n${then} Reply with omnigent_factory__ticket_comment.`;
-  const reviewerThen = "Address what it raises, then say on the ticket what changed.";
+  const relay = (
+    role: string,
+    then: string,
+    from = session,
+    ending = " Reply with omnigent_factory__ticket_comment.",
+  ) =>
+    `Session \`${from}\`, ${role}, commented on ticket \`${ticketId}\`, which is in review.\n\n${fence(`session ${from}`, "Fixed in abc.")}\n\n${then}${ending}`;
+  const info = "It's for your information. No reply is needed.";
+  const reviewerThen =
+    'Address what it raises. Then reply on the ticket with what you changed or why no change is needed, ending with "Ready for re-review"; include the new commit SHA if you changed something.';
+  const readThen =
+    'Read it and act on anything it asks for. If it asks for work, reply on the ticket with what you changed or why no change is needed, ending with "Ready for re-review"; include the new commit SHA if you changed something. If it asks for nothing, no reply is needed.';
 
   it.each([
     [
@@ -291,9 +300,30 @@ describe("routed ticket comments", () => {
       "Fixed in abc.",
     ],
     [
+      "the Reviewer's comment with the address wording from earlier builds",
+      relay(
+        "the Reviewer",
+        'Address what it raises. Then say on the ticket what changed: if you changed something, include the new commit SHA or write "Ready for re-review".',
+      ),
+      "The Reviewer",
+      "Fixed in abc.",
+    ],
+    [
       "the worker's comment in review",
       relay("the ticket's worker", "Re-review what it points to and post your findings."),
       "The ticket's worker",
+      "Fixed in abc.",
+    ],
+    [
+      "the Lead's note in review",
+      relay("the Lead", info, session, ""),
+      "The Lead",
+      "Fixed in abc.",
+    ],
+    [
+      "another listed reviewer's comment to the worker",
+      relay("another reviewer", readThen),
+      "Another reviewer",
       "Fixed in abc.",
     ],
     // A deployment's own session ids, not only the default 32-hex ones.
@@ -392,6 +422,7 @@ describe("routed ticket comments", () => {
       "a Reviewer's relay with the worker's instructions",
       relay("the Reviewer", "Re-review what it points to and post your findings."),
     ],
+    ["an informational relay that still asks for a reply", relay("the Lead", info)],
     [
       "a worker's relay with the Reviewer's instructions",
       relay("the ticket's worker", "Address what it raises, then say on the ticket what changed."),
@@ -447,6 +478,21 @@ describe("review handoffs", () => {
 
 describe("router digests", () => {
   const other = "b".repeat(32);
+  it("accepts per-ticket ownership context in the existing sender headers", () => {
+    const lines = [
+      `Ticket \`${ticketId}\``,
+      'From Worker (session 1111): [Ticket owner at event: "first@example.test"]',
+      "- comment (agents): First follow-up",
+      `Ticket \`${other}\``,
+      "From Worker (session 1111): [Ticket owner at event: null]",
+      "- comment (agents): Second follow-up",
+    ];
+    const original = lines.map((line) => line.split(" [Ticket owner at event:")[0]!);
+    expect(parseTicketUpdateMessage(digest(lines))).toEqual(
+      parseTicketUpdateMessage(digest(original)),
+    );
+    expect(parseTicketUpdateMessage(digest(lines))?.ticketIds).toEqual([ticketId, other]);
+  });
   const digestCases = [
     {
       line: "- stage: Building → Agent review",
