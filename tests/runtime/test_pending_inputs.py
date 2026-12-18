@@ -682,10 +682,10 @@ def test_resend_whose_mirror_a_retained_message_took_is_not_declared_lost(
     assert [entry.pending_id for entry in second.uncertain] == [resend]
 
 
-def test_retention_checks_do_not_renormalize_message_text(
+def test_shell_classification_runs_at_most_once_per_entry_and_not_on_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Recording and eviction run on the event loop, so neither scans the whole body."""
+    """Recording and eviction run on the event loop, so neither repeats a body scan."""
     now = [1000.0]
     monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
     calls = []
@@ -695,13 +695,15 @@ def test_retention_checks_do_not_renormalize_message_text(
         "_shell_command_text",
         lambda content: calls.append(1) or original(content),
     )
-    for text in ("a" * 10_000, "!ls"):
-        pid = pending_inputs.record("conv_a", [_text_block(text)])
+    pids = [pending_inputs.record("conv_a", [_text_block(text)]) for text in ("a" * 10_000, "!ls")]
+    assert calls == []
+    for pid in pids:
         pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
     now[0] += pending_inputs._TTL_S + 1
-    assert pending_inputs.snapshot_for("conv_a") == []
-    assert not pending_inputs.has_pending("conv_a")
-    assert calls == []
+    for _ in range(3):
+        assert pending_inputs.snapshot_for("conv_a") == []
+        assert not pending_inputs.has_pending("conv_a")
+    assert len(calls) <= len(pids)
 
 
 def test_jumped_message_past_its_lease_drains_quietly_and_retention_is_bounded(

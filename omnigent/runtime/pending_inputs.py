@@ -341,8 +341,9 @@ class _Entry:
         pending, is left out of the snapshot, and a later match that jumps over
         it must not call it undelivered. A mirror of its own text still drains
         it normally: the agent did record it.
-    :param is_shell: Whether the content is a web ``!`` shell input. Set once
-        at construction, so retention checks never re-normalize large bodies.
+    :param is_shell: Whether the content is a web ``!`` shell input. Computed on
+        first use and cached, so recording does no body scan and retention
+        checks never repeat one.
     """
 
     pending_id: str
@@ -367,10 +368,13 @@ class _Entry:
     lifecycle_response_id: str | None = None
     retired: bool = False
     delivery_held_at: float | None = None
-    is_shell: bool = field(init=False, default=False)
+    _is_shell: bool | None = field(init=False, default=None, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        self.is_shell = _is_shell_input(self.content)
+    @property
+    def is_shell(self) -> bool:
+        if self._is_shell is None:
+            self._is_shell = bool(_shell_command_text(self.content))
+        return self._is_shell
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -1044,7 +1048,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
             drained.created_at
             if drained.created_at is not None
             and (
-                _is_shell_input(drained.content)
+                _shell_command_text(drained.content)
                 or (
                     drained.last_delivery_stage in _ACCEPTED_STAGES
                     and not drained.interrupted
@@ -1480,38 +1484,6 @@ def _strip_generated_markers(text: str, count: int) -> str:
             break
         text = stripped
     return text
-
-
-_NON_SPACE_RE = re.compile(r"\S")
-
-
-def _is_shell_input(content: list[dict[str, Any]]) -> bool:
-    """
-    Whether :func:`_shell_command_text` would find a command, without copying the body.
-
-    Reads only up to the first non-space character after the ``!`` prefix, so
-    the send path does no work proportional to a long message's size.
-    """
-    seen_bang = False
-    for block in content:
-        if not isinstance(block, dict) or block.get("type") not in {
-            "input_text",
-            "text",
-            "output_text",
-        }:
-            continue
-        text = block.get("text")
-        if not isinstance(text, str):
-            continue
-        pos = 0
-        while (found := _NON_SPACE_RE.search(text, pos)) is not None:
-            if seen_bang:
-                return True
-            if found.group() != "!":
-                return False
-            seen_bang = True
-            pos = found.end()
-    return False
 
 
 def _shell_command_text(content: list[dict[str, Any]]) -> str:
