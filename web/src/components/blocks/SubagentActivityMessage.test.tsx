@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import * as viewport from "@/hooks/useIsMobileViewport";
@@ -213,5 +213,20 @@ describe("sub-agent activity", () => {
     // The completion marker does not repeat the badges.
     rerender(view("returned"));
     expect(screen.queryByTestId("subagent-identity-badges")).toBeNull();
+
+    // A parent that is itself a sub-agent compares with its own model, which
+    // is unknown here even though its configured fallback matches.
+    act(() => {
+      queryClient.setQueryData(["session", "conv_parent"], {
+        id: "conv_parent",
+        parentSessionId: "conv_root",
+        llmModel: "claude-opus-4-8",
+        subagentModel: null,
+      } as Session);
+    });
+    rerender(view("delegated"));
+    const parentUnknown = screen.getByTestId("subagent-model-badge");
+    expect(parentUnknown.textContent).toBe("opus");
+    expect(parentUnknown).not.toHaveAttribute("data-inherited");
   });
 });

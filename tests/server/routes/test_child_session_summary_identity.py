@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, ResourceEventData
 from omnigent.server.routes._sessions import helpers
 from omnigent.server.routes._sessions.common import (
     _ACP_SUBAGENT_ID_LABEL_KEY,
@@ -185,21 +185,11 @@ async def test_late_reported_type_replaces_a_placeholder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A start flagged as a placeholder hides the type until a later start reports it."""
-    from omnigent.server import subagent_activity
-
     events: list[dict[str, Any]] = []
     monkeypatch.setattr(
         "omnigent.runtime.session_stream.publish",
         lambda _conversation_id, event: events.append(event),
     )
-    activity: list[str] = []
-    record_activity = subagent_activity.record_subagent_activity
-
-    async def count_activity(child_id: str, phase: str, *args: Any, **kwargs: Any) -> None:
-        activity.append(phase)
-        await record_activity(child_id, phase, *args, **kwargs)
-
-    monkeypatch.setattr(subagent_activity, "record_subagent_activity", count_activity)
     store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'identity.db'}")
     parent = store.create_conversation(kind="default", agent_id="0123456789abcdef" * 2)
 
@@ -208,11 +198,7 @@ async def test_late_reported_type_replaces_a_placeholder(
             type="external_subagent_start",
             data={"subagent_id": "ses_child", "tool_use_id": "call_1", **data},
         )
-        activity.clear()
-        child_id = await helpers._persist_external_subagent_start(parent.id, parent, body, store)
-        # Each start records the delegation exactly once.
-        assert activity == ["delegated"]
-        return child_id
+        return await helpers._persist_external_subagent_start(parent.id, parent, body, store)
 
     def created_events() -> list[str]:
         return [
@@ -232,3 +218,11 @@ async def test_late_reported_type_replaces_a_placeholder(
     # A redelivered start changes nothing and does not republish.
     assert await start({"agent_type": "explore", "description": "Explore the repo"}) == child_id
     assert created_events() == [child_id, child_id]
+    # The parent transcript holds one delegation for the child.
+    delegations = [
+        row
+        for row in store.list_items(parent.id, limit=50).data
+        if isinstance(row.data, ResourceEventData)
+        and row.data.event_type == "session.subagent.delegated"
+    ]
+    assert [row.data.resource_id for row in delegations] == [child_id]
