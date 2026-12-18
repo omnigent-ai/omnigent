@@ -17,6 +17,7 @@ import {
   withSpaceFullScreen,
 } from "@/lib/spaceRailTabs";
 import { startSpaceOpen } from "./openSpace";
+import { onSpaceOpenStart } from "./useOpenSpaceInPlace";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenIsInApp } from "./spaceNavigation";
 import { useLinkedSpacesSync, useSpace } from "./spaceQueries";
@@ -67,19 +68,30 @@ export function SpaceOpenPage() {
   useEffect(() => {
     if (data === undefined) return undefined;
     let cancelled = false;
+    // A space opened from the Spaces menu meanwhile wins: this open then changes nothing more.
+    let superseded = false;
+    const stopWatching = onSpaceOpenStart(() => {
+      superseded = true;
+    });
     setOpenError(undefined);
     const { atKnownSession, done } = startSpaceOpen(
       data,
       (url) => {
-        if (!cancelled) go(url);
+        if (!cancelled && !superseded) go(url);
       },
-      { fullScreen, loadedRows: loadedRowsRef.current, queryClient },
+      {
+        fullScreen,
+        loadedRows: loadedRowsRef.current,
+        queryClient,
+        wanted: () => !superseded,
+      },
     );
+    void done.finally(stopWatching).catch(() => {});
     // No cleanup at a known session: this page unmounts once the session opens, and that must
     // not cancel the call. The call itself checks whether the viewer has moved on.
     if (atKnownSession) return undefined;
     done.catch((failure: unknown) => {
-      if (!cancelled) setOpenError(failure);
+      if (!cancelled && !superseded) setOpenError(failure);
     });
     return () => {
       cancelled = true;

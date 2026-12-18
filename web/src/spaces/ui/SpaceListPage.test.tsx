@@ -305,18 +305,27 @@ describe("Space page", () => {
     });
     const location = () => screen.getByLabelText("location");
 
-    it("opens the space when it was clicked after Resume, whichever answers first", async () => {
-      renderWithSpaces(<SpaceListPage />, { path: "/space" });
-      fireEvent.click(
-        await screen.findByRole("button", { name: "Resume building Checkout watch" }),
-      );
-      fireEvent.click(screen.getByRole("button", { name: "Open Launch board" }));
-      await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
-      await act(async () => answerDraft(draft));
-      expect(location()).toHaveTextContent(/^\/space$/);
-      act(() => answerSession("session-board"));
-      await waitFor(() => expect(location()).toHaveTextContent("/c/session-board?space=board"));
-    });
+    it.each(["the draft", "the space"])(
+      "opens the space when it was clicked after Resume, when %s answers first",
+      async (first) => {
+        renderWithSpaces(<SpaceListPage />, { path: "/space" });
+        fireEvent.click(
+          await screen.findByRole("button", { name: "Resume building Checkout watch" }),
+        );
+        fireEvent.click(screen.getByRole("button", { name: "Open Launch board" }));
+        await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
+        if (first === "the draft") {
+          await act(async () => answerDraft(draft));
+          expect(location()).toHaveTextContent(/^\/space$/);
+          act(() => answerSession("session-board"));
+        } else {
+          act(() => answerSession("session-board"));
+          await waitFor(() => expect(location()).toHaveTextContent("/c/session-board?space=board"));
+          await act(async () => answerDraft(draft));
+        }
+        await waitFor(() => expect(location()).toHaveTextContent("/c/session-board?space=board"));
+      },
+    );
 
     it("resumes the build when Resume was clicked after the space", async () => {
       renderWithSpaces(<SpaceListPage />, { path: "/space" });

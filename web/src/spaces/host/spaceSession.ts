@@ -295,7 +295,7 @@ export function openSpaceAtKnownSession(
     remembered?.sessionId === sessionId && lastOpenedBeside.get(app.id) === remembered;
   return getSpaceSession(app.id)
     .then((sessionNow) => {
-      if (!stillStands()) return undefined;
+      if (!stillStands() || (wanted !== undefined && !wanted())) return undefined;
       if (sessionNow === sessionId) return showSpaceInSession(app.id, sessionId);
       lastOpenedBeside.delete(app.id);
       if (!onOpenedPage()) return undefined;

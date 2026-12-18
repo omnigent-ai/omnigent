@@ -14,6 +14,7 @@ import {
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { Link } from "@/lib/routing";
+import { Route, Routes } from "react-router-dom";
 import { setMutedProjects } from "@/lib/sessionMute";
 import {
   noteSpaceHandoffCover,
@@ -30,6 +31,7 @@ import {
 import { openSpaceInSession, spaceRailKey } from "@/spaces/host/spaceSession";
 import { PINNED_SPACES_COLLAPSED_STORAGE_KEY, SpaceSidebarNav } from "./SpaceSidebarNav";
 import { SPACE_SHELF_KEY, spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
+import { SpaceOpenPage } from "./SpaceOpenPage";
 import { renderWithSpaces, SPACES_INFO, spaceFixture } from "./testUtils";
 import { useChatStore } from "@/store/chatStore";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
@@ -206,6 +208,47 @@ describe("Space in the sidebar", () => {
       expect(answers.has("board")).toBe(false);
       expect(useSpaceRailRequest.getState().requested?.key).toBe(spaceRailKey("kpi"));
       expect(location).toHaveTextContent("/c/session-kpi?space=kpi");
+    });
+
+    it("opens a pinned space clicked while another space's link page is still opening", async () => {
+      const boardLookups: ((sessionId: string) => void)[] = [];
+      let clicked = false;
+      vi.mocked(getSpaceSession).mockImplementation(async (spaceId) => {
+        if (spaceId === "board") {
+          return new Promise<string>((resolve) => {
+            boardLookups.push(resolve);
+          });
+        }
+        if (!clicked) return null;
+        return new Promise<string>((resolve) => {
+          answers.set(spaceId, resolve);
+        });
+      });
+      renderWithSpaces(
+        <>
+          <SpaceSidebarNav active={false} />
+          <Routes>
+            <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
+          </Routes>
+        </>,
+        { path: { pathname: "/space/board", state: { inApp: true } } },
+      );
+      // The link page asks for its space's session, and the answer waits.
+      await waitFor(() => expect(boardLookups.length).toBeGreaterThanOrEqual(2));
+      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      clicked = true;
+      fireEvent.click(within(pinned).getByRole("link", { name: "KPI story" }));
+      await waitFor(() => expect(answers.has("kpi")).toBe(true));
+
+      // The link page's answer comes first: it gives way to the newer choice.
+      await act(async () => boardLookups.forEach((resolve) => resolve("session-board")));
+      const location = screen.getByLabelText("location");
+      expect(location).toHaveTextContent(/^\/space\/board$/);
+      expect(linkSpaceToSession).not.toHaveBeenCalledWith("board", expect.anything(), true, {});
+
+      await act(async () => answers.get("kpi")?.("session-kpi"));
+      await waitFor(() => expect(location).toHaveTextContent("/c/session-kpi?space=kpi"));
+      expect(useSpaceRailRequest.getState().requested?.key).toBe(spaceRailKey("kpi"));
     });
 
     it("leaves a viewer who went elsewhere during the lookup there", async () => {
