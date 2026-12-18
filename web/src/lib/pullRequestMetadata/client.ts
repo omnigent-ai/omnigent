@@ -97,6 +97,8 @@ export class PullRequestMetadataClient {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private flushing: Promise<void> = Promise.resolve();
   private closed = false;
+  /** Nothing is written to the device: no namespace, or another tab deleted or revoked it. */
+  private memoryOnly: boolean;
   private nextOverlay = 1;
   /** Settles once the namespace has loaded, or at once when nothing is kept on this device. */
   readonly ready: Promise<void>;
@@ -105,6 +107,7 @@ export class PullRequestMetadataClient {
 
   constructor(options: PullRequestMetadataClientOptions) {
     this.options = options;
+    this.memoryOnly = options.namespace === null;
     this.now = options.now ?? Date.now;
     this.ready = options.namespace ? this.start(options.namespace) : Promise.resolve();
   }
@@ -140,6 +143,7 @@ export class PullRequestMetadataClient {
   /** Keep memory only from now on: another tab deleted or revoked the database. */
   private stopPersisting(): void {
     if (typeof window !== "undefined") window.removeEventListener("pagehide", this.onPageHide);
+    this.memoryOnly = true;
     this.store?.close();
     this.store = null;
     this.channel?.close();
@@ -304,11 +308,14 @@ export class PullRequestMetadataClient {
   private noteReader(reader: CatalogReader, repository: string, readAt: number): boolean {
     const key = repositoryKey(reader, repository);
     const current = this.effective.get(key);
-    const same = current && current.login === reader.login && current.hostId === reader.hostId;
-    if (current && !same && readAt <= current.readAt) return false;
-    if (!current || readAt > current.readAt) {
+    // Each host stamps on its own clock, so another host's read_at says nothing about order:
+    // the session moved there, and its old host's readers are forgotten.
+    const hostChanged = current !== undefined && current.hostId !== reader.hostId;
+    const same = current && current.login === reader.login && !hostChanged;
+    if (current && !same && !hostChanged && readAt <= current.readAt) return false;
+    if (!current || hostChanged || readAt > current.readAt) {
       this.effective.set(key, { login: reader.login, hostId: reader.hostId, readAt });
-      if (current && !same) this.dropOthers(reader, repository, current.hostId !== reader.hostId);
+      if (current && !same) this.dropOthers(reader, repository, hostChanged);
     }
     return true;
   }
@@ -334,7 +341,9 @@ export class PullRequestMetadataClient {
 
   private identity(reader: CatalogReader, url: string): Identity | null {
     const parsed = parseCodeHostPullRequestUrl(url, [reader.githubHost]);
+    // An answer is about a pull request on the reader's own GitHub host, or about nothing.
     if (!parsed || parsed.provider !== "github") return null;
+    if (parsed.host !== reader.githubHost.toLowerCase()) return null;
     return { url: parsed.url, repository: parsed.repository, number: parsed.number };
   }
 
@@ -363,7 +372,7 @@ export class PullRequestMetadataClient {
     draft.lastUsedAt = this.now();
     this.entries.set(id, draft);
     this.pendingDeletes.delete(id);
-    this.pendingUpserts.add(id);
+    if (!this.memoryOnly) this.pendingUpserts.add(id);
     this.evictMemory();
     this.changed(id);
     this.scheduleFlush();
@@ -372,7 +381,7 @@ export class PullRequestMetadataClient {
   private drop(id: string, entry: CatalogEntry): void {
     this.entries.delete(id);
     this.pendingUpserts.delete(id);
-    this.pendingDeletes.set(id, entry.key);
+    if (!this.memoryOnly) this.pendingDeletes.set(id, entry.key);
     this.changed(id);
   }
 
@@ -402,7 +411,10 @@ export class PullRequestMetadataClient {
   private evictMemory(): void {
     const max = this.options.maxMemoryEntries ?? MAX_MEMORY_ENTRIES;
     if (this.entries.size <= max) return;
-    const idle = [...this.entries].filter(([id]) => !this.listeners.has(id));
+    // An entry still to be written stays until its flush, or the write would be lost.
+    const idle = [...this.entries].filter(
+      ([id]) => !this.listeners.has(id) && !this.pendingUpserts.has(id),
+    );
     idle.sort(([, left], [, right]) => left.lastUsedAt - right.lastUsedAt);
     for (const [id] of idle.slice(0, this.entries.size - max)) {
       this.entries.delete(id);

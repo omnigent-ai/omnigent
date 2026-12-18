@@ -46,6 +46,26 @@ function title(
   return client.get({ pr: PR, reader })?.data.title;
 }
 
+/** Rewrite the one stored entry, as another script on the origin could. */
+async function editStored(edit: (entry: { data: Record<string, unknown> }) => void): Promise<void> {
+  const database = await new Promise<IDBDatabase>((resolve) => {
+    const request = indexedDB.open(PULL_REQUEST_METADATA_DATABASE, 1);
+    request.onsuccess = () => resolve(request.result);
+  });
+  const transaction = database.transaction("entries", "readwrite");
+  const store = transaction.objectStore("entries");
+  const all = await new Promise<{ entry: { data: Record<string, unknown> } }[]>((resolve) => {
+    const request = store.getAll();
+    request.onsuccess = () => resolve(request.result);
+  });
+  edit(all[0].entry);
+  store.put(all[0]);
+  await new Promise((resolve) => {
+    transaction.oncomplete = resolve;
+  });
+  database.close();
+}
+
 async function databaseNames(): Promise<string[]> {
   return (await indexedDB.databases()).map((database) => database.name ?? "");
 }
@@ -95,6 +115,19 @@ describe("persistence", () => {
     expect(title(client)).toBe("Memory");
     expect(client.persisting).toBe(false);
     expect(open).not.toHaveBeenCalled();
+  });
+
+  it("drops a stored record whose URL isn't the pull request its key names", async () => {
+    const first = await tab();
+    first.recordRead(ACTIVE, URL, { readAt: 10, data: { title: "Moved" }, fields: ["title"] });
+    await first.flush();
+    first.close();
+    await editStored((entry) => {
+      entry.data.url = "https://github.com/example-org/example-repo/pull/8";
+      entry.data.number = 8;
+    });
+
+    expect(title(await tab())).toBeUndefined();
   });
 
   it("drops a stored record that fails validation instead of showing it", async () => {
@@ -175,6 +208,35 @@ describe("readers", () => {
     expect(title(client, ACTIVE)).toBeUndefined();
     expect(client.get({ pr: other, reader: ACTIVE })).toBeUndefined();
     expect(title(client, moved)).toBe("New host");
+  });
+
+  it("takes a new host's answer even when its clock is behind the old host's", async () => {
+    const client = await tab();
+    client.recordRead(ACTIVE, URL, {
+      readAt: 1_000_000,
+      data: { title: "Old host" },
+      fields: ["title"],
+    });
+    const moved = { ...ACTIVE, hostId: "host-2" };
+
+    client.recordRead(moved, URL, { readAt: 10, data: { title: "New host" }, fields: ["title"] });
+
+    expect(title(client, moved)).toBe("New host");
+    expect(title(client, ACTIVE)).toBeUndefined();
+  });
+
+  it("refuses an answer about a pull request on another GitHub host than the reader's", async () => {
+    const client = await tab(null);
+    const enterprise = { ...ACTIVE, githubHost: "code.example.com" };
+
+    client.recordRead(enterprise, URL, {
+      readAt: 10,
+      data: { title: "Elsewhere" },
+      fields: ["title"],
+    });
+
+    expect(client.get({ pr: PR, reader: enterprise })).toBeUndefined();
+    expect(client.get({ pr: PR, reader: ACTIVE })).toBeUndefined();
   });
 
   it("forgets a reader, or a whole session, in memory and on the device", async () => {
@@ -320,6 +382,20 @@ describe("the flag", () => {
 });
 
 describe("memory", () => {
+  it("keeps an entry with a pending write until its flush, however full memory is", async () => {
+    const client = await tab("user-1", { maxMemoryEntries: 1, flushDelayMs: 60_000 });
+    const url = (number: number) => `https://github.com/example-org/example-repo/pull/${number}`;
+    client.recordRead(ACTIVE, url(1), { readAt: 10, data: { title: "First" }, fields: ["title"] });
+    client.recordRead(ACTIVE, url(2), { readAt: 10, data: { title: "Second" }, fields: ["title"] });
+
+    expect(client.get({ pr: url(1), reader: ACTIVE })?.data.title).toBe("First");
+    await client.flush();
+    client.close();
+    const next = await tab();
+    expect(next.get({ pr: url(1), reader: ACTIVE })?.data.title).toBe("First");
+    expect(next.get({ pr: url(2), reader: ACTIVE })?.data.title).toBe("Second");
+  });
+
   it("evicts the least recently used entry nobody subscribes to", async () => {
     const client = await tab(null, { maxMemoryEntries: 2 });
     const url = (number: number) => `https://github.com/example-org/example-repo/pull/${number}`;
