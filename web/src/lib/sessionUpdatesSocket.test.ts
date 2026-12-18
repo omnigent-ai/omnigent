@@ -893,33 +893,6 @@ describe("sharing the updates socket between tabs", () => {
     close();
   });
 
-  it("reopens a moved project once immediately, then backs off on another move", async () => {
-    stubBrowser(false, true);
-    await loadTab();
-    const { resolveServerInfo } = await import("./capabilities");
-    const { showFactoryProject, watchTicketActivity } = await import("./ticketActivityUpdates");
-    await resolveServerInfo();
-    const leave = showFactoryProject("project");
-    const unwatch = watchTicketActivity({ project_id: "project", ticket_id: "ticket" }, vi.fn());
-    const first = latestWs();
-    first.open();
-    first.close(4411);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    expect(latestWs().url).toBe(first.url);
-    latestWs().open();
-    latestWs().close(4411);
-    vi.advanceTimersByTime(RECONNECT_BASE_MS / 2 - 1);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    vi.advanceTimersByTime(RECONNECT_BASE_MS);
-    expect(FakeWebSocket.instances).toHaveLength(3);
-    latestWs().open();
-    latestWs().close(4411);
-    expect(FakeWebSocket.instances).toHaveLength(3);
-    unwatch();
-    leave();
-    vi.advanceTimersByTime(500);
-  });
-
   it("gives the Factory socket the same late join, in a group of its own", async () => {
     stubBrowser(true);
     const { factoryUpdatesSocket: factory, sessionUpdatesSocket: sessions } = await loadTab();

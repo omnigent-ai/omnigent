@@ -79,7 +79,6 @@ export const HEARTBEAT_WATCHDOG_MS = 70_000;
 
 // The server closes a rate-limited socket with 1013, try again later.
 const RATE_LIMITED_CLOSE_CODE = 1013;
-const PROJECT_MOVED_CLOSE_CODE = 4411;
 const MAX_FAILED_PROJECT_OPENS = 3;
 const FACTORY_UPDATES_PATH = "/v1/factory/updates";
 let factoryProjectId: string | null = null;
@@ -142,7 +141,6 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private readonly statusListeners = new Set<() => void>();
   private connected = false;
   private failedAttempts = 0;
-  private retriedMove = false;
   private failedProjectOpens = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // When the pending reconnect was scheduled, and when it is due.
@@ -199,7 +197,6 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   /** Close the connection and stop reconnecting. */
   stop(): void {
     this.started = false;
-    this.retriedMove = false;
     this.failedProjectOpens = 0;
     // A later start() ramps from the base again instead of inheriting a
     // saturated delay from an outage that may be long over.
@@ -325,7 +322,6 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   refreshRouting(): void {
     if (!this.started || this.connectedUrl === buildUpdatesUrl(this.path)) return;
     this.failedProjectOpens = 0;
-    this.retriedMove = false;
     if (this.reconnectTimer !== null) return;
     this.stop();
     this.start();
@@ -376,14 +372,6 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       // after opening keeps backing off instead of redialing every 250 ms.
       if (wasHealthy) this.failedAttempts = 0;
       if (!this.started) return;
-      const moved = projectId !== null && event.code === PROJECT_MOVED_CLOSE_CODE;
-      if (moved && !this.retriedMove) {
-        // A new owner can accept immediately, but a stale router must not spin.
-        this.retriedMove = true;
-        this.redial();
-        return;
-      }
-      this.retriedMove = moved;
       this.scheduleReconnect(wasHealthy);
     };
   }
