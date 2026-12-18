@@ -737,23 +737,9 @@ describe("a role's session settings", () => {
     });
   });
 
-  it("offers the owner only their agent's modes that keep approval, Auto the most hands-off", async () => {
-    const cold = {
-      ...REVIEWER,
-      agent_id: "ag_missing",
-      session_overrides: { permission_mode: "plan" },
-      saved_permission_mode: "plan",
-      effective_harness: null,
-      effective_permission_mode: null,
-      available_permission_modes: [],
-    };
-    const codex = {
-      ...PLACED,
-      saved_permission_mode: "approve-for-me",
-      effective_harness: "codex-native",
-      effective_permission_mode: "approve-for-me",
-      available_permission_modes: ["read-only", "ask-for-approval", "approve-for-me"],
-    };
+  const codexModes = ["Project / agent default", "Read Only", "Ask for approval", "Approve for me"];
+
+  it("warns when removing the harness makes the owner's permission mode incompatible", async () => {
     const writer = identity({
       id: "writer",
       name: "Writer",
@@ -764,37 +750,40 @@ describe("a role's session settings", () => {
       effective_permission_mode: "plan",
       available_permission_modes: ["plan", "acceptEdits"],
     });
-    const routed = identity({
-      agent_id: "ag_codex",
-      session_overrides: { cost_control: "on", permission_mode: "plan" },
+    serve({ owned: true, identities: [LEAD, writer] });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    pick(dialog, "Writer");
+    await pickOption(dialog, "Agent", "Codex");
+    expect(dialog).not.toHaveTextContent("Harness: claude-native");
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent("Plan");
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove harness" }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "This permission mode is not offered for the selected harness",
+    );
+    expect(
+      within(dialog).getByRole("button", { name: "Remove permission_mode" }),
+    ).toBeInTheDocument();
+  });
+
+  it("lets the owner replace an unavailable agent and save a Codex mode", async () => {
+    const cold = {
+      ...REVIEWER,
+      agent_id: "ag_missing",
+      session_overrides: { permission_mode: "plan" },
       saved_permission_mode: "plan",
       effective_harness: null,
       effective_permission_mode: null,
       available_permission_modes: [],
-    });
-    const recorded = serve({
-      owned: true,
-      identities: [
-        LEAD,
-        cold,
-        codex,
-        writer,
-        { ...routed, id: "planner", name: "Planner" },
-        { ...routed, id: "editor", name: "Editor" },
-      ],
-    });
+    };
+    const recorded = serve({ owned: true, identities: [LEAD, cold] });
     renderHome();
     const dialog = await openTeam();
 
     // The Lead runs the project's default agent, which the project doesn't set here.
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
 
-    const codexModes = [
-      "Project / agent default",
-      "Read Only",
-      "Ask for approval",
-      "Approve for me",
-    ];
     pick(dialog, "Reviewer");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
     expect(within(dialog).getByRole("alert")).toHaveTextContent(
@@ -818,7 +807,19 @@ describe("a role's session settings", () => {
       session_overrides: { permission_mode: "read-only" },
     });
     await within(dialog).findByTestId("factory-team-saved");
+  });
 
+  it("offers Claude modes up to Auto and lets the owner restore the project default", async () => {
+    const codex = {
+      ...PLACED,
+      saved_permission_mode: "approve-for-me",
+      effective_harness: "codex-native",
+      effective_permission_mode: "approve-for-me",
+      available_permission_modes: ["read-only", "ask-for-approval", "approve-for-me"],
+    };
+    const recorded = serve({ owned: true, identities: [LEAD, codex] });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
     pick(dialog, "Designer");
     expect(dialog).toHaveTextContent("Harness: codex-native");
     expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
@@ -845,8 +846,8 @@ describe("a role's session settings", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove workspace" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
 
-    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
-    expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       agent_id: "ag_claude",
       session_overrides: { permission_mode: "auto", model: "gpt-5" },
     });
@@ -855,9 +856,30 @@ describe("a role's session settings", () => {
     );
     await pickOption(dialog, "Agent", "Project default");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded)).toHaveLength(3));
-    expect(JSON.parse(writes(recorded)[2].body!)).toMatchObject({ agent_id: null });
+    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+    expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
     await within(dialog).findByTestId("factory-team-saved");
+  });
+
+  it("offers Codex modes after changing Cost control or Model under Smart Routing", async () => {
+    const routed = identity({
+      agent_id: "ag_codex",
+      session_overrides: { cost_control: "on", permission_mode: "plan" },
+      saved_permission_mode: "plan",
+      effective_harness: null,
+      effective_permission_mode: null,
+      available_permission_modes: [],
+    });
+    const recorded = serve({
+      owned: true,
+      identities: [
+        LEAD,
+        { ...routed, id: "planner", name: "Planner" },
+        { ...routed, id: "editor", name: "Editor" },
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
 
     async function saveCodexMode(settings: Record<string, string>) {
       const priorWrites = writes(recorded).length;
@@ -875,6 +897,7 @@ describe("a role's session settings", () => {
     }
 
     pick(dialog, "Planner");
+    await enabledSelect(dialog, "Agent");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
     await pickOption(dialog, "Cost control", "Off");
     await saveCodexMode({ cost_control: "off" });
@@ -885,19 +908,6 @@ describe("a role's session settings", () => {
       target: { value: "new-model" },
     });
     await saveCodexMode({ cost_control: "on", model: "new-model" });
-
-    pick(dialog, "Writer");
-    await pickOption(dialog, "Agent", "Codex");
-    expect(dialog).not.toHaveTextContent("Harness: claude-native");
-    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent("Plan");
-    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Remove harness" }));
-    expect(within(dialog).getByRole("alert")).toHaveTextContent(
-      "This permission mode is not offered for the selected harness",
-    );
-    expect(
-      within(dialog).getByRole("button", { name: "Remove permission_mode" }),
-    ).toBeInTheDocument();
   });
 
   it("offers the owner the modes a role's harness accepts, and resets to inherit", async () => {
