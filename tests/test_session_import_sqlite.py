@@ -17,11 +17,31 @@ from pathlib import Path
 from unittest import mock
 
 from omnigent.session_import import local as local_import
+from omnigent.session_import.errors import (
+    MISSING_SQLITE_FIX_COMMANDS,
+    MISSING_SQLITE_MESSAGE,
+    mentions_missing_sqlite,
+)
 
 _LEGACY_ERROR = "No module named '_sqlite3'"
 
 
 class MissingSqliteTest(unittest.TestCase):
+    def test_message_names_the_module_and_one_fix_per_platform(self) -> None:
+        assert len(MISSING_SQLITE_MESSAGE) < 450
+        assert "_sqlite3" in MISSING_SQLITE_MESSAGE
+        labels = [fix["label"] for fix in MISSING_SQLITE_FIX_COMMANDS]
+        assert labels == ["macOS", "Linux"]
+        # Each command is pasteable as-is: no label or prose inside it.
+        for fix in MISSING_SQLITE_FIX_COMMANDS:
+            assert ":" not in fix["command"] and "(" not in fix["command"]
+
+    def test_detects_both_legacy_spellings(self) -> None:
+        assert mentions_missing_sqlite("ModuleNotFoundError: No module named '_sqlite3'")
+        assert mentions_missing_sqlite("No module named 'sqlite3'")
+        assert not mentions_missing_sqlite("No module named 'yaml'")
+        assert not mentions_missing_sqlite(None)
+
     def test_host_import_modules_load_without_sqlite(self) -> None:
         # A fresh interpreter, because this process already has sqlite3 loaded.
         with tempfile.TemporaryDirectory() as home:

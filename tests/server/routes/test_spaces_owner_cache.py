@@ -14,6 +14,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -64,11 +65,18 @@ _TWO_COLLECTIONS_SCHEMA = {
 
 
 @pytest.fixture(autouse=True)
-def _no_flag_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_flag_warmup(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     # Most cases exercise the cache right after the flag is on; the warm-up has its own test.
     from omnigent.server import spaces as spaces_routes
 
-    monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+    if "rollout_clock" not in request.fixturenames:
+        monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+
+
+@pytest.fixture
+def rollout_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    # Advance only the router clock. Real entry ages keep expiry from masking a missed reset.
+    return _shifted_clock(monkeypatch)
 
 
 # The space routes' store fixture, shared with those tests.
@@ -627,11 +635,67 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
         assert cached.json()["result"]["value"] == {"title": "v2"}
 
 
+class _ObservedPool(ThreadPoolExecutor):
+    """Observe submissions from the loop without inspecting the executor queue."""
+
+    def __init__(self, max_workers: int | None = None) -> None:
+        super().__init__(max_workers=max_workers)
+        self.submitted: list[Any] = []
+
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        job = super().submit(fn, *args, **kwargs)
+        self.submitted.append(job)
+        return job
+
+    def queued(self) -> int:
+        return sum(not job.running() and not job.done() for job in self.submitted)
+
+    async def wait_for_one_queued(self) -> None:
+        await poll_until_async(lambda: self.queued() == 1, timeout_s=5, interval_s=0.01)
+
+
+async def test_a_rejected_catch_up_can_be_retried(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    offset = _shifted_clock(monkeypatch)
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    other_app = _app(stores, tmp_path / "other", features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
+        space, base, record = await _published_record(client)
+        await _notified(owner.notify_acquired, space["id"])
+        offset[0] += 46
+        get = _rpc(space, "get", id=record["id"])
+        loop = asyncio.get_running_loop()
+        stopped = ThreadPoolExecutor(max_workers=1)
+        stopped.shutdown()
+        loop.set_default_executor(stopped)
+        try:
+            with pytest.raises(RuntimeError, match="cannot schedule new futures"):
+                await client.post(base, json=get, headers=_as(ALICE))
+        finally:
+            loop.set_default_executor(ThreadPoolExecutor())
+        assert _gate_bookkeeping(app)["catching_up"] == 0
+        assert _gate_bookkeeping(app)["acquired_at"] == 1
+        fetched = await client.post(base, json=get, headers=_as(ALICE))
+        assert fetched.status_code == 200, fetched.text
+        assert _gate_bookkeeping(app)["acquired_at"] == 0
+        replaced = await _replace(other, space, record, record["version"], "v2", "r2")
+        assert replaced.status_code == 200, replaced.text
+        cached = await client.post(base, json=get, headers=_as(ALICE))
+        assert cached.json()["result"]["value"] == {"title": "v1"}
+
+
 async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_reservation(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     offset = _shifted_clock(monkeypatch, process_wide=True)
     owner = _Ownership(True)
     owner_app = _app(
@@ -639,7 +703,7 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
     )
     other_app = _app(stores, tmp_path / "other", features="spaces")
     # One worker, occupied: the catch-up's job queues behind the blocker and is cancelled first.
-    executor = ThreadPoolExecutor(max_workers=1)
+    executor = _ObservedPool(max_workers=1)
     release_blocker = threading.Event()
     loop = asyncio.get_running_loop()
     loop.set_default_executor(executor)
@@ -675,14 +739,12 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
                 owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             )
             # The catch-up, the request's first worker job, waits behind the blocker.
-            await poll_until_async(
-                lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
-            )
+            await executor.wait_for_one_queued()
             queued.cancel()
             # The request has ended, cancelled, while its catch-up job still waits for the worker.
             with contextlib.suppress(asyncio.CancelledError):
                 await queued
-            assert executor._work_queue.qsize() == 1
+            assert executor.queued() == 1
             release_blocker.set()
             # One FIFO worker: once this job runs, the reset ran and its report reached the loop.
             await loop.run_in_executor(None, lambda: None)
@@ -804,12 +866,13 @@ async def test_a_replaced_account_loses_its_old_space_at_once_with_a_warm_owner_
 
 def _route_gate(app: Any) -> Callable[..., Any]:
     """The owner gate *app*'s spaces router installed on its routes."""
+    from omnigent.planes.routes import iter_effective_routes, original_route
     from omnigent.server import spaces as spaces_routes
 
     [gate] = {
-        type(route)._owner_gate
-        for route in app.routes
-        if getattr(type(route), "_owner_gate", spaces_routes._no_owner_gate)
+        type(original_route(route))._owner_gate
+        for route in iter_effective_routes(app.routes)
+        if getattr(type(original_route(route)), "_owner_gate", spaces_routes._no_owner_gate)
         is not spaces_routes._no_owner_gate
     }
     return gate
@@ -906,85 +969,87 @@ async def _reached(event: threading.Event, write: asyncio.Task) -> None:
     raise AssertionError("the write never reached the boundary")
 
 
-async def test_a_write_started_with_the_feature_off_bars_cached_serving_after_it_turns_on(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("transition", "operation"), [("enable", "replace"), ("grace", "rename")])
+async def test_uncached_write_spanning_cache_activation(
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    rollout_clock: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    transition: str,
+    operation: str,
 ) -> None:
-    # The write is held before its record commit, the feature turns on, and a read runs. The
-    # commit then lands and the write is held again, after it, before the request finishes.
-    app = _app(stores, tmp_path, features="spaces")
-    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
-    real_link = os.link
-    armed = {"on": False}
+    # Hold an uncached write on both sides of its filesystem commit. Eligibility changes
+    # during the first pause. No read may cache the old value while the write is pending.
+    owner = _Ownership(True)
+    enabled = "spaces,space_owner_cache"
+    features = "spaces" if transition == "enable" else enabled
+    app = _app(stores, tmp_path, features=features, ownership=owner)
     entered = threading.Event()
-    resume_commit = threading.Event()
+    resume = threading.Event()
     committed = threading.Event()
-    resume_after_commit = threading.Event()
+    finish = threading.Event()
+    rename = operation == "rename"
+    syscall = "replace" if rename else "link"
+    commit = getattr(os, syscall)
 
-    def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if (
-            armed["on"]
-            and "/data/cards/" in posix_path(target)
-            and "/.creates/" not in posix_path(target)
-        ):
-            armed["on"] = False
-            entered.set()
-            resume_commit.wait(10)
-            result = real_link(source, target, *args, **kwargs)
-            committed.set()
-            resume_after_commit.wait(10)
-            return result
-        return real_link(source, target, *args, **kwargs)
+    def held_commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        path = posix_path(target)
+        matches = (
+            path.endswith("/space.json")
+            if rename
+            else ("/data/cards/" in path and "/.creates/" not in path)
+        )
+        if not matches or entered.is_set():
+            return commit(source, target, *args, **kwargs)
+        entered.set()
+        assert resume.wait(10)
+        result = commit(source, target, *args, **kwargs)
+        committed.set()
+        assert finish.wait(10)
+        return result
 
-    monkeypatch.setattr(os, "link", held_link)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
+        metadata = f"/v1/spaces/{space['id']}"
+        if transition == "grace":
+            rollout_clock[0] += 301
+            await _notified(owner.notify_acquired, space["id"])
 
-        armed["on"] = True
-        write = asyncio.create_task(
-            client.post(
-                base,
-                json=_rpc(
-                    space,
-                    "replace",
-                    id=record["id"],
-                    if_version=record["version"],
-                    value={"title": "v2"},
-                    operation_id="r2",
-                ),
-                headers=_as(ALICE),
+        async def read() -> Any:
+            if rename:
+                return (await client.get(metadata, headers=_as(ALICE))).json()["name"]
+            result = await client.post(
+                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
             )
+            return result.json()["result"]["value"]
+
+        monkeypatch.setattr(os, syscall, held_commit)
+        write = asyncio.create_task(
+            client.patch(metadata, json={"name": "Gamma"}, headers=_as(ALICE))
+            if rename
+            else _replace(client, space, record, record["version"], "v2", "r2")
         )
         try:
             await _reached(entered, write)
-            app.state.feature_flags = on
-            # The first read after the feature is on warms up; the second may cache the old value.
-            await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
-            before_commit = await client.post(
-                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-            )
-            resume_commit.set()
+            if transition == "enable":
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": enabled})
+                await read()  # start the flag warm-up
+                rollout_clock[0] += 301
+            else:
+                rollout_clock[0] += 46
+            assert await read() == ("Board" if rename else {"title": "v1"})
+            resume.set()
             await _reached(committed, write)
-            after_commit = await client.post(
-                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-            )
-            resume_after_commit.set()
-            assert (await asyncio.wait_for(write, 10)).status_code == 200
+            expected = "Gamma" if rename else {"title": "v2"}
+            assert await read() == expected
         finally:
-            # Released on every path, so a failing test never leaves the write or the loop waiting.
-            resume_commit.set()
-            resume_after_commit.set()
-
-    assert before_commit.json()["result"]["value"] == {"title": "v1"}
-    assert after_commit.json()["result"]["value"] == {"title": "v2"}
+            resume.set()
+            finish.set()
+            response = await asyncio.wait_for(write, 10)
+        assert response.status_code == 200, response.text
+        assert await read() == expected
 
 
 async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_the_cache(
@@ -993,15 +1058,13 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
     # The catch-up is queued behind a blocked executor while the space changes hands; it finds
     # the acquisition moved and falls back to a tracked write, held at its filesystem commit. A
     # read during the hold must add nothing to the owner cache, and the read after it sees v2.
-    from concurrent.futures import ThreadPoolExecutor
-
     # Only the router's clock moves; the write deadline keeps real time.
     offset = _shifted_clock(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     owner_cache = _owner_cache_of(app)
     # Both workers are blocked, so the catch-up queues; the write's own worker call runs after it.
-    executor = ThreadPoolExecutor(max_workers=2)
+    executor = _ObservedPool(max_workers=2)
     release_blocker = threading.Event()
     workers_started: list[int] = []
     entered = threading.Event()
@@ -1061,10 +1124,8 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
             )
             # The write's catch-up is the only job queued, behind both blocked workers. The
             # acquisition moves only once that catch-up has reserved its generation.
-            await poll_until_async(
-                lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
-            )
-            assert executor._work_queue.qsize() == 1
+            await executor.wait_for_one_queued()
+            assert executor.queued() == 1
             await _notified(owner.notify_lost, space["id"])
             await _notified(
                 owner.notify_acquired, space["id"]
@@ -1119,32 +1180,18 @@ async def test_requests_overlapping_a_drain_completion_do_not_start_another_drai
         # The completing request resets the epoch in a worker that waits for the cache lock. Its
         # admission marks the drain as completing before it queues that worker, so the next
         # requests overlap the completion once that job is queued.
-        from concurrent.futures import ThreadPoolExecutor
-
-        pool = ThreadPoolExecutor()
-        queued = threading.Event()
-        real_submit = pool.submit
-
-        submitted: list[Any] = []
-
-        def signalling_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
-            job = real_submit(fn, *args, **keywords)
-            submitted.append(job)
-            queued.set()
-            return job
-
-        pool.submit = signalling_submit  # type: ignore[method-assign]
+        pool = _ObservedPool()
         asyncio.get_running_loop().set_default_executor(pool)
         holder, release = _hold_lock(_owner_cache_of(app))
         try:
             completing = asyncio.create_task(client.get(base, headers=_as(ALICE)))
-            await poll_until_async(queued.is_set, timeout_s=10, interval_s=0.01)
+            await poll_until_async(lambda: bool(pool.submitted), timeout_s=10, interval_s=0.01)
             # Requests overlapping the completion must not start another drain. Each is admitted
             # and queues its own job behind the held lock before the lock is released.
-            admitted = len(submitted)
+            admitted = len(pool.submitted)
             pending = [asyncio.create_task(client.get(base, headers=_as(ALICE))) for _ in range(3)]
             await poll_until_async(
-                lambda: len(submitted) >= admitted + 3, timeout_s=10, interval_s=0.01
+                lambda: len(pool.submitted) >= admitted + 3, timeout_s=10, interval_s=0.01
             )
         finally:
             release.set()
@@ -1306,7 +1353,6 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
-    from concurrent.futures import ThreadPoolExecutor
 
     # Only the router's clock moves; the write deadline keeps real time.
     offset = _shifted_clock(monkeypatch)
@@ -1330,7 +1376,7 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
         )
         record = created.json()["result"]
         # Both workers are blocked, so the first catch-up queues instead of running.
-        executor = ThreadPoolExecutor(max_workers=2)
+        executor = _ObservedPool(max_workers=2)
         release = threading.Event()
         loop = asyncio.get_running_loop()
         loop.set_default_executor(executor)
@@ -1342,10 +1388,8 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
             client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
         )
         # The first catch-up is queued behind the two blocked workers, and nothing else is queued.
-        await poll_until_async(
-            lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
-        )
-        assert executor._work_queue.qsize() == 1
+        await executor.wait_for_one_queued()
+        assert executor.queued() == 1
         # The space is lost and taken again while the first catch-up is still queued.
         await _notified(owner.notify_lost, space["id"])
         await _notified(owner.notify_acquired, space["id"])
@@ -1379,11 +1423,10 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
 
 
 async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, rollout_clock: list[float]
 ) -> None:
 
-    offset = _shifted_clock(monkeypatch)
-    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 300.0)
+    offset = rollout_clock
     owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache")
     other_app = _app(stores, tmp_path, features="spaces")
     async with (
@@ -1412,10 +1455,8 @@ async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(
 
 
 async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_on_again(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, rollout_clock: list[float]
 ) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     owner = _Ownership(True)
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
@@ -1429,6 +1470,7 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         ) as elsewhere,
     ):
         space, base, record = await _published_record(client)
+        rollout_clock[0] += 301
         await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )  # warm
@@ -1473,10 +1515,11 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         owner.answer = True
 
         # Re-enabled during a drain once more, with the whole-cache reset that the first request
-        # after it starts queued behind a busy worker. The warm-up is zero here, so only the
-        # pending reset keeps a read of another space from the cache from before. The first
+        # after it starts queued behind a busy worker. The warm-up ends while the
+        # reset still waits, so only that reset prevents a stale cache hit. The first
         # request is cancelled while its reset waits; once the reset runs, the cache serves again.
         other, other_base, other_record = await _published_record(client)
+        rollout_clock[0] += 301
         get_other = _rpc(other, "get", id=other_record["id"])
         await client.post(other_base, json=get_other, headers=_as(ALICE))  # cached
         app.state.feature_flags = off
@@ -1488,7 +1531,7 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         app.state.feature_flags = on
         loop = asyncio.get_running_loop()
         # One worker, occupied: the reset's job queues behind the blocker.
-        held = ThreadPoolExecutor(max_workers=1)
+        held = _ObservedPool(max_workers=1)
         release_blocker = threading.Event()
         try:
             loop.set_default_executor(held)
@@ -1498,16 +1541,15 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
             first = asyncio.create_task(
                 client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             )
-            await poll_until_async(
-                lambda: held._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
-            )
+            await held.wait_for_one_queued()
             # Later jobs run at once on another executor; the reset still waits for its worker.
             loop.set_default_executor(ThreadPoolExecutor(max_workers=4))
+            rollout_clock[0] += 301
             concurrent = await client.post(other_base, json=get_other, headers=_as(ALICE))
             first.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await first
-            assert held._work_queue.qsize() == 1
+            assert held.queued() == 1
             release_blocker.set()
             # One FIFO worker: once this job runs, the reset ran and its report reached the loop.
             await loop.run_in_executor(held, lambda: None)
@@ -1641,17 +1683,14 @@ class _UnknownFor(_Ownership):
 async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_it_returns(
     stores: SimpleNamespace,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    rollout_clock: list[float],
     first_after_return: str,
 ) -> None:
-    # The warm-up is shorter than an entry's max age, so only the drop when attestation returns
+    # Only the router clock advances, so the drop when attestation returns
     # keeps a space nobody read while it was withdrawn from serving its old value. The first
     # request after it returns may be a write refused because its own space's owner is unknown:
     # the drop it carries still runs, with the epoch unchanged and with a higher one.
-    from omnigent.server import spaces as spaces_routes
-
-    offset = _shifted_clock(monkeypatch)
-    monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 10.0)
+    offset = rollout_clock
     owner = _UnknownFor()
     owner_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
@@ -1670,7 +1709,7 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
             "untouched": await _published(owned),
             "unknown": await _published(owned),
         }
-        offset[0] += 11  # the first warm-up is over
+        offset[0] += 301  # the first warm-up is over
         records: dict[str, dict] = {}
         for which, space in spaces.items():
             created = await owned.post(
@@ -1730,7 +1769,7 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
         assert await read() == {"title": "v2"}
         await write_elsewhere("v3")
         assert await read() == {"title": "v3"}  # still uncached during the warm-up
-        offset[0] += 11  # the restarted warm-up is over
+        offset[0] += 301  # the restarted warm-up is over
         assert await read() == {"title": "v3"}  # cached again from here
         await write_elsewhere("v4")
         assert await read() == {"title": "v3"}
@@ -1750,7 +1789,7 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
         assert await read() == {"title": "v5"}
         await write_elsewhere("v6")
         assert await read() == {"title": "v6"}  # uncached during the new warm-up
-        offset[0] += 11
+        offset[0] += 301
         assert await read() == {"title": "v6"}
         await write_elsewhere("v7")
         assert await read() == {"title": "v6"}  # cached once it is over
@@ -1880,67 +1919,6 @@ async def test_turning_the_cache_off_keeps_fencing_writes_through_the_drain(
         app.state.feature_flags = on
 
     assert readback.json()["result"]["value"] == {"title": "v3"}
-
-
-async def test_a_cached_read_never_admits_a_value_an_uncached_rename_is_still_replacing(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A rename runs uncached during the grace period and stalls after its commit. Reads during
-    # the stall must see the committed name, not a record the cache filled before the commit.
-
-    # Only the router's clock moves; the write deadline keeps real time.
-    offset = _shifted_clock(monkeypatch)
-    started = threading.Event()
-    commit_gate = threading.Event()
-    committed = threading.Event()
-    finish_gate = threading.Event()
-    real_replace = os.replace
-    armed = {"on": False}  # armed once the setup is done, just before the rename
-
-    def replace_in_steps(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        # The rename's metadata commit (the replace onto space.json): held before it, and again
-        # after it has committed, so the rename is still in flight while reads run.
-        if armed["on"] and posix_path(target).endswith("/space.json"):
-            armed["on"] = False
-            started.set()
-            commit_gate.wait(10)
-            result = real_replace(source, target, *args, **kwargs)
-            committed.set()
-            finish_gate.wait(10)
-            return result
-        return real_replace(source, target, *args, **kwargs)
-
-    monkeypatch.setattr(os, "replace", replace_in_steps)
-    owner = _Ownership(True)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}"
-        await _notified(owner.notify_acquired, space["id"])
-
-        armed["on"] = True
-        rename = asyncio.create_task(
-            client.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
-        )
-        try:
-            assert await asyncio.to_thread(started.wait, 10)
-            offset[0] += 46  # the grace period is over while the rename is still in flight
-            before_commit = await client.get(base, headers=_as(ALICE))
-            assert before_commit.json()["name"] == "Board"
-
-            commit_gate.set()
-            assert await asyncio.to_thread(committed.wait, 10)
-            after_commit = await client.get(base, headers=_as(ALICE))
-            assert after_commit.json()["name"] == "Gamma"
-        finally:
-            # Released and settled on every path, so a failed check leaves no rename waiting.
-            commit_gate.set()
-            finish_gate.set()
-            renamed = await rename
-        assert renamed.status_code == 200, renamed.text
-        assert (await client.get(base, headers=_as(ALICE))).json()["name"] == "Gamma"
 
 
 async def test_an_ownership_loss_during_a_drain_refuses_the_accepted_write(
@@ -2300,7 +2278,6 @@ async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence
     # "queued-at-its-fence", that write's fence is checked once the loss is queued and before
     # the loop applies it: only the queued change refuses it.
     import sys
-    from concurrent.futures import ThreadPoolExecutor
 
     loop = asyncio.get_running_loop()
     executor = ThreadPoolExecutor(max_workers=1)  # one worker: a job behind it runs after it
@@ -2439,14 +2416,7 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=held), base_url="http://test"
     ) as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
         write = asyncio.create_task(
             client.post(
                 base,
@@ -2512,14 +2482,7 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
             transport=httpx.ASGITransport(app=other_app), base_url="http://test"
         ) as other,
     ):
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
         await _notified(owner.notify_acquired, space["id"])  # grace period: this read is uncached
 
         stalling["on"] = True
@@ -2543,22 +2506,27 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
         loop.set_exception_handler(lambda _loop, context: unobserved.append(context))
         try:
             await _reached(stalled, reading)  # the write is stalled in the store
-            reading.cancel()
-            await asyncio.sleep(0.05)
-            reading.cancel()  # a second cancellation while the request settles
+            assert reading.cancel()
+
+            def finish_tasks() -> list[asyncio.Task[Any]]:
+                return [
+                    task
+                    for task in asyncio.all_tasks()
+                    if getattr(task.get_coro(), "__name__", None) == "_finish_request"
+                ]
+
+            await poll_until_async(lambda: bool(finish_tasks()), timeout_s=5, interval_s=0.01)
+            [finishing] = finish_tasks()
+            assert not reading.done()
+            assert reading.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(reading, 5)
+            assert not finishing.done()
             release.set()
-            with contextlib.suppress(asyncio.CancelledError):
-                await reading
-            # The request has ended; its shielded finish may still be settling the worker.
-            finishing = [
-                task
-                for task in asyncio.all_tasks()
-                if getattr(task.get_coro(), "__name__", None) == "_finish_request"
-            ]
-            settled, _ = await asyncio.wait(finishing, timeout=10) if finishing else (set(), None)
-            assert len(settled) == len(finishing)
+            await asyncio.wait_for(asyncio.shield(finishing), 10)
             gc.collect()  # an unretrieved worker failure is reported when its task is freed
         finally:
+            release.set()
             loop.set_exception_handler(previous_handler)
         # The worker's failure was retrieved while the cancelled request settled.
         assert [context.get("message") for context in unobserved] == []
@@ -3519,23 +3487,23 @@ def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
         return real_open(file, *args, **kwargs)
 
     monkeypatch.setattr(io, "open", held_notes_open)
-    from omnigent.server import spaces as spaces_routes
-
-    # Counted, and delegated unchanged: no external event marks a join, since a joiner does no
-    # I/O between its authorization and the end of the load it joined.
+    # Observe two subscribers awaiting the same asyncio task before releasing the reader.
     joined = threading.Event()
-    single_flight_calls = [0]
-    original_single_flight = spaces_routes._single_flight
+    shield = asyncio.shield
+    waiting: set[asyncio.Task[Any]] = set()
 
-    def counting_single_flight(inflight, key, load):  # type: ignore[no-untyped-def]
-        task = original_single_flight(inflight, key, load)
-        single_flight_calls[0] += 1
-        if single_flight_calls[0] == 2:
-            # The joiner reached the shared load: it is provably in flight with the leader.
-            joined.set()
-        return task
+    def observe_wait(work: Any) -> Any:
+        result = shield(work)
+        if (
+            isinstance(work, asyncio.Task)
+            and getattr(work.get_coro(), "__name__", "") == "shared_load"
+        ):
+            if work in waiting:
+                joined.set()
+            waiting.add(work)
+        return result
 
-    monkeypatch.setattr(spaces_routes, "_single_flight", counting_single_flight)
+    monkeypatch.setattr(asyncio, "shield", observe_wait)
     wanted = _TWO_COLLECTIONS_SCHEMA
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client, schema=wanted)
@@ -4273,23 +4241,14 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
 
-    original_revoke = grants.revoke_for_space
-    failing = {"on": False}
     real_open = io.open
-
-    def committing_revoke(user_id: str, space_id: str) -> bool:
-        answer = original_revoke(user_id, space_id)
-        # The revoke is committed; from here the space's metadata cannot be read, so the
-        # re-check the revoke schedules next meets the failure, whenever it runs.
-        failing["on"] = True
-        return answer
+    target = ""
 
     def failing_metadata_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        if failing["on"] and str(file).endswith("space.json"):
+        if target and str(file).endswith("space.json") and not grants.list_for_space(target)[0]:
             raise OSError("metadata read failed")
         return real_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(grants, "revoke_for_space", committing_revoke)
     monkeypatch.setattr(io, "open", failing_metadata_open)
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
@@ -4301,6 +4260,7 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
                 owner.send_json(_subscribe(space))
                 assert owner.receive_json()["type"] == "snapshot"
 
+                target = space["id"]
                 removed = client.delete(
                     f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
                 )
@@ -4317,7 +4277,7 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
                 assert owner_closed.value.code == 4403
 
         # Storage restored: the revoked grant stays gone, and the owner watches again.
-        failing["on"] = False
+        target = ""
         _create(client, space, "After the failure", "c9")
         with pytest.raises(WebSocketDisconnect) as refused:
             with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as again:
@@ -5261,19 +5221,20 @@ def test_a_cancelled_revoke_still_invalidates_the_sockets(
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     entered = threading.Event()
     release = threading.Event()
-    original_revoke = grants.revoke_for_space
 
-    def held_revoke(user_id: str, space_id: str) -> bool:
-        entered.set()
-        release.wait(10)
-        if ending == "fails":
-            raise OSError("synthetic grant store failure")
-        return original_revoke(user_id, space_id)
+    class HeldRows(dict[str, int]):
+        def pop(self, *args: Any) -> Any:
+            entered.set()
+            assert release.wait(10)
+            if ending == "fails":
+                raise OSError("synthetic grant store failure")
+            return super().pop(*args)
 
-    monkeypatch.setattr(grants, "revoke_for_space", held_revoke)
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         _grant_read(client, space, BOB)
+        rows = grants._space_grants
+        monkeypatch.setitem(rows, space["id"], HeldRows(rows[space["id"]]))
         with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
             member.send_json(_subscribe(space))
             assert member.receive_json()["type"] == "snapshot"

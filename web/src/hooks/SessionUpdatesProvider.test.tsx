@@ -30,6 +30,7 @@ import {
   settleMuteSave,
 } from "@/lib/sessionMute";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
+import { commentsQueryKey } from "@/hooks/useComments";
 
 // Mock the socket transport so setWatched is observable and start/stop are
 // inert. subscribe/subscribeStatus return no-op unsubscribers.
@@ -611,6 +612,61 @@ describe("SessionUpdatesProvider host changes", () => {
 });
 
 describe("SessionUpdatesProvider comments fingerprint", () => {
+  it("applies a page of watched rows without scanning the query cache per session", () => {
+    const client = new QueryClient();
+    const ids = Array.from({ length: sidebarConfig.sessionPageSize }, (_, i) => `conv_${i}`);
+    seedConversations(client, ids);
+    const key = ["conversation-backfill", ids[1]];
+    client.setQueryData(key, conv(ids[1]));
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const items = ids.map((id) => wireItem(id, 1, 1_000));
+    const scans = vi.spyOn(client.getQueryCache(), "getAll");
+    onTestFinished(() => scans.mockRestore());
+
+    act(() => handler({ type: "snapshot", items: items.slice(0, 1) }));
+    const singleRowScans = scans.mock.calls.length;
+    scans.mockClear();
+    act(() => handler({ type: "snapshot", items }));
+
+    expect(client.getQueryData<Conversation>(key)?.comments_count).toBe(1);
+    expect(client.getQueryState(["conversation-backfill", ids[2]])).toBeUndefined();
+    expect(scans.mock.calls.length).toBeLessThanOrEqual(singleRowScans);
+  });
+
+  it("refreshes only the changed sessions' comments, including per-file queries", () => {
+    const client = new QueryClient();
+    const ids = ["conv_a", "conv_b", "conv_c"];
+    seedConversations(client, ids);
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const items = ids.map((id) => wireItem(id, 1, 1_000));
+    act(() => handler({ type: "snapshot", items }));
+    const fetchComments = vi.fn(async () => []);
+    const stop = new QueryObserver(client, {
+      queryKey: commentsQueryKey("conv_a"),
+      queryFn: fetchComments,
+      initialData: [],
+      staleTime: Infinity,
+    }).subscribe(() => {});
+    onTestFinished(stop);
+    const file = commentsQueryKey("conv_b", "file.txt");
+    const unchanged = commentsQueryKey("conv_c");
+    client.setQueryData(file, []);
+    client.setQueryData(unchanged, []);
+
+    act(() =>
+      handler({
+        type: "changed",
+        items: [wireItem("conv_a", 2, 2_000), wireItem("conv_b", 1, 2_000), items[2]],
+      }),
+    );
+
+    expect(fetchComments).toHaveBeenCalledTimes(1);
+    expect(client.getQueryState(file)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(unchanged)?.isInvalidated).toBe(false);
+  });
+
   it("invalidates the comments cache when a changed frame moves the fingerprint", () => {
     const client = new QueryClient();
     seedConversations(client, ["conv_a"]);
@@ -619,8 +675,7 @@ describe("SessionUpdatesProvider comments fingerprint", () => {
     const handler = frameHandler();
 
     // First sight also invalidates: a mutation between the comments
-    // query's fetch and this first frame would otherwise be swallowed as
-    // baseline (no-op when no comments query is mounted, so it's free).
+    // query's fetch and this first frame would otherwise be swallowed as baseline.
     act(() => handler({ type: "snapshot", items: [wireItem("conv_a", 0, null)] }));
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["comments", "conv_a"] });
     invalidate.mockClear();

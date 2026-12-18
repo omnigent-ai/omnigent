@@ -164,20 +164,29 @@ def _decoded(held: bytes) -> Any:
 
 def _release(detached: list[Any]) -> None:
     """Free detached cache tables a bounded number of entries at a time, outside the lock."""
+    # Walk nested tables depth first so the stack stays bounded by the nesting depth.
     while detached:
-        table = detached.pop()
-        while table:
-            for _ in range(min(_RELEASE_CHUNK, len(table))):
-                _key, value = table.popitem()
-                if isinstance(value, OrderedDict):
-                    detached.append(value)
-            time.sleep(0)  # let other threads take the interpreter between chunks
+        for _ in range(_RELEASE_CHUNK):
+            if not detached:
+                return
+            table = detached[-1]
+            if not table:
+                detached.pop()
+                continue
+            _key, value = table.popitem()
+            if isinstance(value, dict):  # includes OrderedDict and scoped-drop dictionaries
+                detached.append(value)
+        time.sleep(0)  # let other threads take the interpreter between chunks
 
 
 class SpaceCache:
     """Bounded, in-memory file cache shared by one process's spaces.
 
-    :param max_bytes: Total bytes of cached entries.
+    Budgets cover active entries. A reset detaches the old tables and frees them in chunks
+    outside the lock. New entries can coexist with those tables until reclamation finishes,
+    so process memory can temporarily exceed the budgets.
+
+    :param max_bytes: Total bytes of active cache entries.
     :param per_space_bytes: Bytes one space may hold; a space over it evicts its own oldest
         entries first, so one large space cannot push out every other.
     :param max_age_seconds: How long an entry may be served after it was filled. An older entry is
@@ -542,7 +551,15 @@ class SpaceCache:
 
     def _detach_all(self) -> list[Any]:
         """Empty the cache under the lock and hand back what it held, for :func:`_release`."""
-        detached: list[Any] = [self._entries, self._space_entries]
+        detached: list[Any] = [
+            self._entries,
+            self._space_entries,
+            self._space_bytes,
+            self._drops,
+            self._drop_bytes,
+            self._space_drops,
+            self._epochs,
+        ]
         self._entries = OrderedDict()
         self._space_entries = {}
         self._space_bytes = {}

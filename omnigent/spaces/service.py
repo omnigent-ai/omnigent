@@ -1353,22 +1353,16 @@ class SpaceService:
     def _make_template(self, space: Space) -> None:
         """Save a new space's template mode under its lifecycle lock. Until then the space is
         discoverable and reads as a space, so an ordinary grant or an agent's publish can land
-        meanwhile. After the save, the space is removed if it was published or an ordinary grant
-        was found.
+        meanwhile. The caller removes the space if it was published or an ordinary grant was
+        found.
 
         :raises Conflict: ``busy`` when either was found.
         """
-        try:
-            with self._lifecycle(space):
-                self._save_settings(space, mode="template", name=space.name)
-                published = self._publication(space) is not None
-                if not published and not self.access.has_grants_outside_mode(space.id, "template"):
-                    return
-        except BaseException:
-            # Unchecked, so the space can't be left as a template with ordinary grants.
-            self._discard_new_space(space)
-            raise
-        self._discard_new_space(space)
+        with self._lifecycle(space):
+            self._save_settings(space, mode="template", name=space.name)
+            published = self._publication(space) is not None
+            if not published and not self.access.has_grants_outside_mode(space.id, "template"):
+                return
         raise Conflict(
             "Someone changed the space while it was being created; try again",
             reason="busy",

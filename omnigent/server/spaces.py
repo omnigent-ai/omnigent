@@ -38,6 +38,7 @@ from starlette.websockets import WebSocketState
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.space_data_stream import (
     CLOSE_MOVED,
@@ -649,7 +650,7 @@ class _SpaceRoute(APIRoute):
                 if decision.drop is not None and space_id is not None:
                     # Off the loop: the drop waits for the cache lock, which workers hold. Run
                     # before any refusal, so a drop the decision carries is never skipped.
-                    await asyncio.to_thread(decision.drop, space_id)
+                    await to_thread_joined(decision.drop, space_id)
                 # An RPC's method is in its body: its handler refuses the writes among them.
                 if decision.unknown and _may_commit(request):
                     raise _ownership_unknown()
@@ -1516,7 +1517,8 @@ def create_spaces_router(
                 del catching_up[space_id]
             current = acquired_at.get(space_id)
             retired = current is not None and current[0] == generation
-            if retired:
+            # A failed drop releases the reservation but the next request must retry it.
+            if retired and error is None:
                 del acquired_at[space_id]
             if not done.done():
                 if error is not None:
@@ -1543,7 +1545,10 @@ def create_spaces_router(
             else:
                 _post(("caught_up", space_id, generation, done, None))
 
-        loop.run_in_executor(None, reset)
+        try:
+            loop.run_in_executor(None, reset)
+        except Exception as error:  # noqa: BLE001 - the executor rejected the job
+            _apply(("caught_up", space_id, generation, done, error))
         return done
 
     def _on_acquired(space_id: str) -> None:

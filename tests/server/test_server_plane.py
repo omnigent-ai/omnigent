@@ -21,14 +21,17 @@ from omnigent.factory.ticket_store import (
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.guards import CONVERSATION_READS, PlaneWriteError
 from omnigent.planes.routes import (
+    FACTORY_SETTINGS_ROUTE,
     PROJECT_SERVED_NOW,
     SHARED_ROUTES,
+    iter_effective_routes,
     record_route_planes,
     route_identity,
 )
 from omnigent.server import app as app_module
 from omnigent.server import session_live_state
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -84,13 +87,15 @@ def plane_app(runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pyte
 
 
 def _routes(app: FastAPI) -> list[tuple[str, tuple[str, ...], Any]]:
+    # Flatten fastapi 0.162's included-router markers so the inventory sees the
+    # real per-endpoint routes (paths with include prefixes applied).
     return [
         (
             route.path,
             tuple(sorted(getattr(route, "methods", ()) or ())),
             getattr(route, "endpoint", None),
         )
-        for route in app.routes
+        for route in iter_effective_routes(app.routes)
     ]
 
 
@@ -191,6 +196,19 @@ async def test_plane_route_mounting(
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project.id, actor_user_id=ALICE, changes={"enabled": True}
     )
+    agents = SqlAlchemyAgentStore(db_uri)
+    agent_id = uuid.uuid4().hex
+    agents.create(
+        agent_id=agent_id, name="plane-sample-agent", bundle_location=f"{agent_id}/bundle"
+    )
+    seeded = SqlAlchemyConversationStore(db_uri).create_conversation(
+        title="Plane sample", agent_id=agent_id
+    )
+    # Grant the requester ownership so a 404 can only come from the pruned
+    # route, never from the handler hiding an inaccessible session.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(ALICE)
+    permissions.grant(ALICE, seeded.id, LEVEL_OWNER)
     app = plane_app(plane)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -198,6 +216,10 @@ async def test_plane_route_mounting(
         health = await client.get("/health")
         assert health.status_code == 200 and health.json() == {"status": "ok"}
         factory = await client.get(FACTORY_PATH.format(project_id=project.id), headers=AS_ALICE)
+        # Session plane: retain_routes drops get_factory_settings, and the
+        # session-plane stub registered ahead of it turns that GET into an
+        # explicit 404 while the retained update on the same path still
+        # answers.
         assert factory.status_code == (200 if plane == "project" else 404), factory.text
         if plane == "session":
             updated = await client.put(
@@ -209,6 +231,12 @@ async def test_plane_route_mounting(
             assert updated.json()["enabled"] is False
         sessions = await client.get("/v1/sessions", headers=AS_ALICE)
         assert sessions.status_code == (404 if plane == "project" else 200), sessions.text
+        # The dropped-route sample over HTTP, with a positive control: the
+        # same owned-session read 404s on the project plane (a session read
+        # outside the served-now set) but succeeds on the session plane, so
+        # the 404 proves the pruning, not a missing grant.
+        session_read = await client.get(f"/v1/sessions/{seeded.id}", headers=AS_ALICE)
+        assert session_read.status_code == (404 if plane == "project" else 200), session_read.text
     routes = {(path, method) for path, methods, _ in _routes(app) for method in methods}
     recorded = record_route_planes(app.routes)
     if plane == "project":
@@ -216,7 +244,15 @@ async def test_plane_route_mounting(
             SHARED_ROUTES
         )
         assert routes == {(FACTORY_PATH, "GET"), ("/health", "GET"), *PROJECT_TICKET_WRITES}
-        assert len(app.routes) == len(PROJECT_SERVED_NOW) + len(SHARED_ROUTES)
+        # Count the flattened inventory: fastapi 0.162 groups included routes
+        # under one marker per router (see iter_effective_routes).
+        assert len(list(iter_effective_routes(app.routes))) == len(PROJECT_SERVED_NOW) + len(
+            SHARED_ROUTES
+        )
+    else:
+        # The stub makes that GET's 404 explicit; retain_routes must have
+        # really dropped the factory settings read from this plane's routes.
+        assert FACTORY_SETTINGS_ROUTE not in {route_identity(entry.route) for entry in recorded}
 
 
 @pytest.mark.asyncio

@@ -10,37 +10,17 @@ OSS runs one process, so the default :class:`SingleProcessOwnership` owns every 
 deployment that routes spaces replaces it through ``create_app(space_ownership=...)``, and may
 override :meth:`SpaceOwnership.routing_key` to match its own router.
 
-Before enabling ``space_owner_cache``:
+Caching requires exclusive, fenced ownership and a fence-capable store. Multi-process
+providers must withdraw attestation before admitting an unfenced writer and advance the
+epoch before re-attesting, even if no request observed the withdrawal. Push separately
+requires publication coverage. See designs/FEATURE_FLAGS.md for rollout and rollback.
 
-Caching needs the feature flag on *and* an ownership provider that attests to the write fence
-(:meth:`SpaceOwnership.writers_fenced` is True). Without attestation a process serves every
-request uncached, writes included, so turning the flag on alone never makes stale reads
-possible. The OSS default attests only when the operator sets ``owner_cache_single_process``
-(``create_app(owner_cache_single_process=True)``), which asserts one server process with
-exclusive access to the space storage.
-
-1. Serve each space from one process at a time: the default :class:`SingleProcessOwnership`
-   under that attestation, or a provider that guarantees exclusive ownership and reports a
-   cache epoch. Do not enable it when several processes share one local store.
-2. A multi-process provider attests only while every process that could write Spaces data runs
-   the write fence. It withdraws the attestation before any writer without the fence can run,
-   including during a rollback, and reports a new, higher cache epoch before it attests again:
-   a process that saw no request while attestation was withdrawn cannot tell it was, and the
-   new epoch drops what it cached. A withdrawal stops cached serving in each process at its
-   next request; cached serving resumes only after the warm-up that follows re-attestation.
-3. To roll back, turn the flag off and wait for the drain to end (the epoch reaches 0). During the
-   drain, new requests are served uncached, while ownership refusals and write fencing stay on;
-   the cache is dropped only when the drain ends. A process with the flag off writes without the
-   fence, so the provider's attestation (item 2) must already be withdrawn before it runs.
-4. A flag change must reach every process within the warm-up and the drain, 5 minutes each by
-   default.
-5. Clients that send the routing key ship first; that is the API break.
-6. Bounded staleness: a cached entry is served for at most the cache's max age (60 seconds by
+Bounded staleness: a cached entry is served for at most the cache's max age (60 seconds by
    default) after it was filled, then refilled from the store. Together with the time-bounded
    write fence and the grace period, this bounds how stale the owner can be after a write it
    missed (from another process, or a former owner's write that paused past the grace) to at
    most the max age.
-7. One writer runs outside the fence: account cleanup (:mod:`omnigent.spaces.accounts`) deletes
+One writer runs outside the fence: account cleanup (:mod:`omnigent.spaces.accounts`) deletes
    a deleted account's spaces directly and tells no cache. It runs only after the account's
    deletion has committed, which detaches its spaces, and removes each space's grants before
    deleting it. Permission checks are never cached, so no reader is let through to what an
@@ -133,7 +113,7 @@ class SpaceOwnership(ABC):
     def writers_fenced(self) -> bool:
         """Whether every process that could write Spaces data runs the write fence, so this
         process may serve cached reads. ``False`` by default: a provider must attest, under the
-        contract in item 2 of "Before enabling" in this module's docstring (including a new,
+        contract in this module’s docstring (including a new,
         higher :meth:`cache_epoch` before attesting again). Cached serving also needs a store
         that checks the fence (:attr:`~omnigent.stores.space_store.SpaceStore.runs_write_fence`).
         Called on every owner-cache decision, so it must not block and must be safe from any

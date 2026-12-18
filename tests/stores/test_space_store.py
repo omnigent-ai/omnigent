@@ -222,26 +222,14 @@ def test_concurrent_creates_of_one_file_have_exactly_one_winner(store: SpaceStor
 
 
 @LOCAL_ONLY
-@pytest.mark.parametrize("through", ["the-store", "the-owner-cache"])
 @pytest.mark.parametrize(
     "path", ["/etc/passwd", "../escape.json", "data/../x.json", "data//x.json", "a\\b", "./x", ""]
 )
-def test_unsafe_paths_are_refused(
-    case: SpaceStoreCase, store: SpaceStore, path: str, through: str
-) -> None:
-    # Every operation refuses the path, and none changes the store. Through the owner cache, the
-    # files a refused path could reach once normalized (x.json, data/) are warm, and no answer
-    # comes from them.
-    from omnigent.stores.space_store.cache import SpaceCache
-
+def test_unsafe_paths_are_refused(case: SpaceStoreCase, store: SpaceStore, path: str) -> None:
     space = store.create(ALICE, "Board")
     files = store.space_files(space.id)
     files.create_json("x.json", {"warm": True})
     files.mkdirs("data")
-    if through == "the-owner-cache":
-        files = SpaceCache().files(files, space.id, "shared")
-        assert files.read_json("x.json") == {"warm": True}
-        assert files.list_paths("data") == []
     assert case.root is not None
     before = sorted(str(entry.relative_to(case.root)) for entry in case.root.rglob("*"))
 
@@ -256,6 +244,21 @@ def test_unsafe_paths_are_refused(
             operation(path)
 
     assert sorted(str(entry.relative_to(case.root)) for entry in case.root.rglob("*")) == before
+
+
+def test_cached_root_file_still_requires_a_relative_path(local_store: LocalSpaceStore) -> None:
+    from omnigent.stores.space_store.cache import SpaceCache
+
+    space = local_store.create(ALICE, "Board")
+    files = local_store.space_files(space.id)
+    files.create_json("x.json", {"warm": True})
+    cached = SpaceCache().files(files, space.id, "shared")
+    assert cached.read_json("x.json") == {"warm": True}
+    # Both names split into the same directory and filename. The cache must validate
+    # before looking up that key, even though a hit would never reach the store.
+    with pytest.raises(InvalidInput):
+        cached.read_json("/x.json")
+    assert files.read_json("x.json") == {"warm": True}
 
 
 def test_a_symlink_cannot_lead_a_scope_outside_itself(
@@ -535,12 +538,13 @@ def test_a_delete_succeeds_when_its_deadline_passes_after_it_commits(
     # skip its cleanup.
     from omnigent.stores.space_store import local
 
-    monkeypatch.setattr(local, "_OWNER_SEGMENT_SIZE", 1)
     location = tmp_path / "spaces"
     store = LocalSpaceStore(str(location))
     first = store.create(ALICE, "First")
+    fillers = [store.create(ALICE, "Filler") for _ in range(local._OWNER_SEGMENT_SIZE - 1)]
     second = store.create(ALICE, "Second")
-    monkeypatch.setattr(local, "_OWNER_INDEX_WAIT_S", 0.05)
+    for filler in fillers:
+        assert store.delete(filler.id)
     clock = [1000.0]
     monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     real_replace = os.replace

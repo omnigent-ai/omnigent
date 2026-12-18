@@ -24,14 +24,13 @@ fence for file data, marked as data, not instructions.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
@@ -54,6 +53,7 @@ from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.router_source import require_router_source
+from omnigent.factory.runtime import collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_routes import (
@@ -62,9 +62,11 @@ from omnigent.factory.ticket_routes import (
     SessionLink,
     TicketCreate,
     TicketEdit,
+    handle_ticket_writes,
 )
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
@@ -119,9 +121,35 @@ class _TicketRef(_Arguments):
     ticket_id: str = Id
 
 
+_EVENT_AFTER = (
+    "For after, use the opaque cursor from the previous response's next_cursor, "
+    "never an event position."
+)
+
+
 class _TicketEvents(_TicketRef):
-    after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS)
+    after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS, description=_EVENT_AFTER)
+    since_position: int | None = Field(
+        default=None,
+        ge=0,
+        le=2**31 - 1,
+        description="Only return events with a greater position, even when paging with after.",
+    )
+    newest_first: bool = Field(default=False, description="Page from newer events to older ones.")
     limit: int = Field(default=_PAGE, ge=1, le=EVENT_PAGE_MAX)
+
+    @field_validator("after", mode="before")
+    @classmethod
+    def reject_event_position(cls, value: object) -> object:
+        if type(value) in (int, float) or (
+            isinstance(value, str)
+            and len(value) <= _CURSOR_MAX_CHARS
+            and value.strip().isdecimal()
+        ):
+            raise ValueError(
+                "Pass the previous response's next_cursor or use since_position for a number."
+            )
+        return value
 
 
 class _TicketSessions(_TicketRef):
@@ -296,17 +324,21 @@ class _Tool:
     run: _Run | None
 
 
-def _in_thread(action: Callable[..., Any], *names: str, **fixed: Any) -> _Run:
+def _in_thread(
+    action: Callable[..., Any], *names: str, with_launch_request: bool = False, **fixed: Any
+) -> _Run:
     """Run *action* (``factory, caller, *args, **kwargs``) off the event loop, passing
     the arguments named in *names* positionally and the rest as keywords."""
 
     async def run(call: _Call, arguments: BaseModel) -> Any:
         values = arguments.model_dump(exclude_unset=True)
         positional = [values.pop(name) for name in names]
+        if with_launch_request:
+            values["launch_request"] = call.request
         for name in _PAGING:
             if name in type(arguments).model_fields:
                 values[name] = getattr(arguments, name)
-        return await asyncio.to_thread(
+        return await to_thread_joined(
             action, call.factory, call.caller, *positional, **values, **fixed
         )
 
@@ -340,7 +372,9 @@ def _receipted(action: Callable[..., Any], *names: str) -> _Run:
 async def _update_identity(call: _Call, arguments: BaseModel) -> Any:
     """Update an identity, then carry a changed name or persona into its running sessions."""
     assert isinstance(arguments, _IdentityUpdate)
-    updated = await _in_thread(identities.update_identity, "identity_id")(call, arguments)
+    updated = await _in_thread(
+        identities.update_identity, "identity_id", with_launch_request=True
+    )(call, arguments)
     edited = arguments.model_fields_set
     if call.request is not None and ("name" in edited or "instructions" in edited):
         # The store accepts other spellings of an id; sessions carry its stored form.
@@ -364,11 +398,11 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     """The project's mandate and stages, and the identity this session works as."""
     project = call.caller.project
     tickets.require_level(call.caller, LEVEL_READ)
-    settings = await asyncio.to_thread(factory_settings, project.config)
+    settings = await to_thread_joined(factory_settings, project.config)
     mandate = settings.get("mandate")
     identity_id = (call.conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
     identity = (
-        await asyncio.to_thread(call.factory.identities.get_identity, project.id, identity_id)
+        await to_thread_joined(call.factory.identities.get_identity, project.id, identity_id)
         if identity_id
         else None
     )
@@ -400,7 +434,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
 async def _link(call: _Call, arguments: BaseModel) -> Any:
     assert isinstance(arguments, _SessionLink)
     session_id = arguments.session_id or call.conversation.id
-    return await asyncio.to_thread(
+    return await to_thread_joined(
         tickets.link_session,
         call.factory,
         call.caller,
@@ -412,7 +446,7 @@ async def _link(call: _Call, arguments: BaseModel) -> Any:
 
 async def _unlink(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, _SessionUnlink)
-    removed = await asyncio.to_thread(
+    removed = await to_thread_joined(
         tickets.unlink_session,
         call.factory,
         call.caller,
@@ -460,7 +494,7 @@ async def _set_reviewers(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             call.factory, call.caller, arguments.identity_ids, by_lead=True
         )
 
-    return await asyncio.to_thread(choose)
+    return await to_thread_joined(choose)
 
 
 async def _interrupt(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -499,7 +533,7 @@ async def _start(call: _Call, arguments: BaseModel) -> dict[str, Any]:
 
 async def _artifact_save(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, _ArtifactSave)
-    saved = await asyncio.to_thread(
+    saved = await to_thread_joined(
         files.save_text,
         call.factory,
         call.caller,
@@ -519,7 +553,7 @@ async def _artifact_list(call: _Call, arguments: BaseModel) -> _ToolText:
     assert isinstance(arguments, _ArtifactList)
     filters = arguments.model_dump(include={"kind", "since", "after", "limit"})
     if arguments.ticket_id is None:
-        page = await asyncio.to_thread(
+        page = await to_thread_joined(
             files.list_files, call.factory, call.caller, folder=arguments.folder, **filters
         )
     elif arguments.folder is not None:
@@ -528,7 +562,7 @@ async def _artifact_list(call: _Call, arguments: BaseModel) -> _ToolText:
             code=ErrorCode.INVALID_INPUT,
         )
     else:
-        page = await asyncio.to_thread(
+        page = await to_thread_joined(
             files.list_attachments, call.factory, call.caller, arguments.ticket_id, **filters
         )
     return _ToolText(files.fenced(page))
@@ -536,12 +570,12 @@ async def _artifact_list(call: _Call, arguments: BaseModel) -> _ToolText:
 
 async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
     assert isinstance(arguments, _FileView)
-    stored = await asyncio.to_thread(
+    stored = await to_thread_joined(
         files.stored_file, call.factory, call.caller, arguments.file_id
     )
     content: bytes | None = None
     if files.is_text(stored):
-        stored, content = await asyncio.to_thread(
+        stored, content = await to_thread_joined(
             files.read_file, call.factory, call.caller, stored
         )
     found: dict[str, Any] = {"file": files.file_view(call.caller.project.id, stored)}
@@ -561,7 +595,7 @@ async def _file_comments(call: _Call, arguments: BaseModel) -> _ToolText:
     assert isinstance(arguments, _FileComments)
     factory, caller, file_id = call.factory, call.caller, arguments.file_id
     if arguments.action == "list":
-        page = await asyncio.to_thread(
+        page = await to_thread_joined(
             file_comments.list_comments,
             factory,
             caller,
@@ -575,12 +609,12 @@ async def _file_comments(call: _Call, arguments: BaseModel) -> _ToolText:
     if arguments.action == "reply":
         if arguments.body is None:
             raise OmnigentError("reply needs body", code=ErrorCode.INVALID_INPUT)
-        comment = await asyncio.to_thread(
+        comment = await to_thread_joined(
             file_comments.reply, factory, caller, file_id, arguments.comment_id, arguments.body
         )
     else:
         status = "addressed" if arguments.action == "resolve" else "draft"
-        comment = await asyncio.to_thread(
+        comment = await to_thread_joined(
             file_comments.update_comment,
             factory,
             caller,
@@ -595,7 +629,8 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "project_ticket_file",
         "As the active Lead, file a request on another Factory board for the turn's person. "
-        "Needs Editor on both projects. Only title and description may be set. "
+        "Needs Editor on both projects, and the target owner must list this project in "
+        "board_readers. Only title and description may be set. "
         "Returns a receipt, without opening that board or its sessions. "
         "Up to 10 requests per source and target pair in a rolling hour.",
         FileTicket,
@@ -657,7 +692,10 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "ticket_events",
-        "Read a ticket's activity, oldest first." + _SCOPE,
+        "Read a ticket's activity, oldest first by default. Set newest_first to page backwards. "
+        "Use since_position to keep only events above that position, even with after. "
+        + _EVENT_AFTER
+        + _SCOPE,
         _TicketEvents,
         _in_thread(tickets.list_events, "ticket_id"),
     ),
@@ -725,7 +763,7 @@ TOOLS: tuple[_Tool, ...] = (
         "shown only when the owner is the one asking; owner_set lists which are set. Read "
         "it before adding one, to reuse a suitable role." + _SCOPE,
         _IdentityPage,
-        _in_thread(identities.list_identities),
+        _in_thread(identities.list_identities, with_launch_request=True),
     ),
     _Tool(
         "identity_create",
@@ -734,7 +772,7 @@ TOOLS: tuple[_Tool, ...] = (
         "reserved. Only the owner in person sets the agent reference and overrides that "
         "choose what runs as the owner." + _SCOPE,
         IdentityCreate,
-        _in_thread(identities.create_identity),
+        _in_thread(identities.create_identity, with_launch_request=True),
     ),
     _Tool(
         "identity_update",
@@ -894,7 +932,7 @@ class FactoryTools:
         try:
             parsed = parse_tool_arguments("session_interrupt", arguments)
             assert isinstance(parsed, _SessionInterrupt)
-            caller = await asyncio.to_thread(self._caller, conversation, actor)
+            caller = await to_thread_joined(self._caller, conversation, actor)
             await interrupt_session(
                 request, self._factory, caller, parsed.session_id, route_only=True
             )
@@ -903,6 +941,31 @@ class FactoryTools:
         return None
 
     async def call(
+        self,
+        conversation: Conversation,
+        name: str,
+        arguments: dict[str, Any],
+        actor: dict[str, str] | None,
+        *,
+        request: Request | None = None,
+    ) -> dict[str, Any]:
+        # Push the tool's ticket writes before it returns, as the ticket routes do after
+        # their response. The gateway's request is still open, so the push runs inline under
+        # its own bound. Every tool offloads its work joined (to_thread_joined), so even when
+        # the call is cancelled, a write's worker finishes, and its change is collected, before
+        # the finally below hands the changes to the push.
+
+        push = getattr(request.app.state, "factory_push", None) if request else None
+        with collect_ticket_writes() as changes:
+            try:
+                return await self._call(conversation, name, arguments, actor, request=request)
+            finally:
+                try:
+                    await handle_ticket_writes(None, push, changes)
+                except Exception:
+                    _logger.exception("Could not push a Factory tool's ticket writes")
+
+    async def _call(
         self,
         conversation: Conversation,
         name: str,
@@ -925,7 +988,7 @@ class FactoryTools:
 
                 try:
                     if isinstance(parsed, FileTicket):
-                        payload = await asyncio.to_thread(
+                        payload = await to_thread_joined(
                             file_ticket,
                             self._factory,
                             conversation,
@@ -933,7 +996,7 @@ class FactoryTools:
                             parsed,
                         )
                     else:
-                        payload = await asyncio.to_thread(
+                        payload = await to_thread_joined(
                             read_board,
                             self._factory,
                             conversation,
@@ -944,7 +1007,7 @@ class FactoryTools:
                     return _error(str(exc))
                 return _result(payload)
             owner = getattr(request.state, "factory_credential_owner", None) if request else None
-            caller = await asyncio.to_thread(self._caller, conversation, actor, owner)
+            caller = await to_thread_joined(self._caller, conversation, actor, owner)
             assert tool.run is not None
             payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
         except OmnigentError as exc:
