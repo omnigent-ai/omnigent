@@ -3999,6 +3999,13 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "pi-native", canLoadHostModels("pi-native"), {
     poll: selectedNativeHarness === "pi-native",
   });
+  const {
+    data: hostCursorModelOptions,
+    isLoading: hostCursorModelsLoading,
+    error: hostCursorModelsError,
+  } = useHostModelOptions(selectedHostId, "cursor-native", canLoadHostModels("cursor-native"), {
+    poll: selectedNativeHarness === "cursor-native",
+  });
   // Keep this host's cached choices while requests wait for readiness.
   // A fetched catalog, including an empty one, takes precedence.
   const cachedHostModels =
@@ -4042,6 +4049,12 @@ function NewChatLandingContent({
     hostPiModelOptions,
     hostPiModelsLoading || isHostModelCheckPending(hostPiModelsError),
     cachedHostModels?.pi,
+  );
+  const availableCursorModels = availableHostModels(
+    "cursor-native",
+    hostCursorModelOptions,
+    hostCursorModelsLoading || isHostModelCheckPending(hostCursorModelsError),
+    cachedHostModels?.cursor,
   );
   const {
     data: hostDevinModelOptions,
@@ -4171,6 +4184,12 @@ function NewChatLandingContent({
           })),
     [availablePiModels, sandboxSelected, sandboxCatalog],
   );
+  // Base Cursor models from the host's `cursor-agent models`; each id is a
+  // valid `--model` value for the first cursor-agent process.
+  const cursorModelOptions = useMemo(
+    () => (sandboxSelected ? (sandboxCatalog ?? []) : (availableCursorModels ?? [])),
+    [availableCursorModels, sandboxSelected, sandboxCatalog],
+  );
   const supportsPermissionMode = nativeAgentHasCapability(selectedAgent, "permissionMode");
   const supportsDevinMode = nativeAgentHasCapability(selectedAgent, "devinMode");
   const supportsApprovalMode = nativeAgentHasCapability(selectedAgent, "approvalMode");
@@ -4270,7 +4289,7 @@ function NewChatLandingContent({
         },
       ];
     }
-    if (supportsModelPicker && !supportsPermissionMode) {
+    if (supportsModelPicker && !supportsPermissionMode && !supportsCursorMode) {
       const modelValue =
         piModelOptions.find((model) => model.id === pickedModel)?.displayName ??
         defaultModelLabel(piModelOptions);
@@ -4352,7 +4371,20 @@ function NewChatLandingContent({
     if (supportsCursorMode) {
       const modeValue =
         CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.label ?? cursorExecMode;
-      return [{ label: "Mode", value: modeValue }, ...routingRow];
+      // Cursor is not a Smart Routing arm, so its Model row never shows routing.
+      const pickedCursorRow = cursorModelOptions.find((m) => m.id === pickedModel);
+      return [
+        {
+          label: "Model",
+          value: visibleModelLabel(
+            pickedCursorRow
+              ? nativeModelLabel(pickedCursorRow)
+              : defaultModelLabel(cursorModelOptions),
+          ),
+        },
+        { label: "Mode", value: modeValue },
+        ...sourceRows(cursorModelOptions),
+      ];
     }
     if (supportsAgySkipPermissions) {
       const skipValue =
@@ -4391,6 +4423,7 @@ function NewChatLandingContent({
     claudeModelOptions,
     codexModelOptions,
     piModelOptions,
+    cursorModelOptions,
     pickedEffort,
     permissionMode,
     approvalMode,
@@ -4418,9 +4451,11 @@ function NewChatLandingContent({
         ? devinModelOptions
         : selectedNativeHarness === "pi-native"
           ? piModelOptions
-          : selectedNativeHarness === "codex-native"
-            ? codexModelOptions
-            : [];
+          : selectedNativeHarness === "cursor-native"
+            ? cursorModelOptions
+            : selectedNativeHarness === "codex-native"
+              ? codexModelOptions
+              : [];
   const pickerModelsLoading =
     sandboxCatalogPending ||
     (!sandboxSelected &&
@@ -4433,7 +4468,9 @@ function NewChatLandingContent({
             ? hostPiModelsLoading
             : selectedNativeHarness === "devin-native"
               ? hostDevinModelsLoading
-              : false));
+              : selectedNativeHarness === "cursor-native"
+                ? hostCursorModelsLoading
+                : false));
   const pickerModelsError = sandboxSelected
     ? sandboxCatalogError || sandboxDefaultCatalogError
       ? new Error((sandboxCatalogError ?? sandboxDefaultCatalogError)!)
@@ -4444,7 +4481,9 @@ function NewChatLandingContent({
         ? hostCodexModelsError
         : selectedNativeHarness === "devin-native"
           ? hostDevinModelsError
-          : null;
+          : selectedNativeHarness === "cursor-native"
+            ? hostCursorModelsError
+            : null;
   const modelCatalogLookupEnabled = sandboxSelected
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
     : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
@@ -4537,6 +4576,7 @@ function NewChatLandingContent({
               claude: availableClaudeModels,
               codex: availableCodexModels,
               pi: availablePiModels,
+              cursor: availableCursorModels,
             },
           }
         : null,
@@ -4549,6 +4589,7 @@ function NewChatLandingContent({
       availableClaudeModels,
       availableCodexModels,
       availablePiModels,
+      availableCursorModels,
     ],
   );
   useEffect(() => {
@@ -4747,7 +4788,10 @@ function NewChatLandingContent({
                     data-testid="new-chat-model-catalog-reason"
                   >
                     {hostModelsLookupFailed
-                      ? "Couldn't load models."
+                      ? pickerModelsError instanceof HostModelCatalogUnavailable &&
+                        pickerModelsError.detail
+                        ? `Couldn't load models. ${pickerModelsError.detail}`
+                        : "Couldn't load models."
                       : (pickerModelsError?.message ?? "Models unavailable")}
                     {hostModelsLookupFailed && (
                       <button
@@ -4919,6 +4963,7 @@ function NewChatLandingContent({
     "codex-native": availableCodexModels,
     "pi-native": availablePiModels,
     "devin-native": hostDevinModelOptions,
+    "cursor-native": availableCursorModels,
   };
   const pickerEntrySummaries = Object.fromEntries(
     [...harnessEntries, ...agentEntries].map((agent) => {
@@ -4940,7 +4985,9 @@ function NewChatLandingContent({
               ? piModelOptions
               : native.iconKind === "devin"
                 ? devinModelOptions
-                : [];
+                : native.iconKind === "cursor"
+                  ? cursorModelOptions
+                  : [];
       const savedFusion = fusionOption(catalog)?.fusion;
       // Preserve saved IDs while host data is absent; an empty result is authoritative.
       const hostCatalogUnavailable =
@@ -5055,9 +5102,11 @@ function NewChatLandingContent({
         ? claudeModelOptions
         : selectedNativeHarness === "devin-native"
           ? devinModelOptions
-          : selectedNativeHarness === "codex-native"
-            ? codexModelOptions
-            : [];
+          : selectedNativeHarness === "cursor-native"
+            ? cursorModelOptions
+            : selectedNativeHarness === "codex-native"
+              ? codexModelOptions
+              : [];
   const projectDefaultModelValid =
     projectDefaultModel != null && projectModelVocab.some((m) => m.id === projectDefaultModel)
       ? projectDefaultModel
@@ -5210,6 +5259,15 @@ function NewChatLandingContent({
       );
     } else if (supportsCursorMode) {
       setCursorExecMode(resolve(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE));
+      // Only a row from this host's Cursor catalog may seed; another harness's
+      // pick left in the shared state must not ride a Cursor create.
+      setPickedModel(
+        projectSeed(cursorModelOptions) ??
+          (stored.model != null && cursorModelOptions.some((m) => m.id === stored.model)
+            ? stored.model
+            : ""),
+      );
+      setPickedEffort("");
     } else if (supportsAgySkipPermissions) {
       setAgySkipMode(resolve(AGY_NATIVE_SKIP_MODES, AGY_NATIVE_DEFAULT_SKIP_MODE));
     } else if (supportsDevinPermission) {
@@ -5226,6 +5284,7 @@ function NewChatLandingContent({
     claudeModelOptions,
     codexModelOptions,
     piModelOptions,
+    cursorModelOptions,
     projectDefaultModel,
     projectDefaultEffort,
     readRememberedHarnessOptions,
@@ -7973,8 +8032,12 @@ function NewChatLandingContent({
   let composerAppearance: "panel" | "glass" | "default" = "default";
   const isPlainNewSession = !floating && !onProjectHome && !siblingSourceId && !selectedProject;
   const showNewSessionHome = isPlainNewSession && !isMobileViewport;
+  // The starter cards only prefill a chat, so they stay off until they lead into Factory setup.
   const showFactoryIdeas =
-    showNewSessionHome && info !== "loading" && info.factory_available === true;
+    showNewSessionHome &&
+    info !== "loading" &&
+    info.factory_available === true &&
+    isFeatureEnabled(info, "factory_home_ideas");
   if (floating) composerAppearance = "panel";
   else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";

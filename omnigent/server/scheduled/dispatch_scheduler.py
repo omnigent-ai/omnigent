@@ -500,12 +500,16 @@ PollInterval = Callable[[], float]
 # Read at each poll: the seconds past its scheduled time over which a task's fire is
 # spread; 0 or less claims every due occurrence at the first poll.
 FireStagger = Callable[[], float]
-# Given the current time, when a trigger automation's busy session should next be checked,
-# skipping this poll unrecorded; ``None`` polls now. Asked only for trigger automations.
-BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
+# Given the current time and the trigger's poll delay in seconds, when a trigger
+# automation's busy session should next be checked, skipping this poll unrecorded; ``None``
+# polls now. Asked only for trigger automations.
+BusyUntil = Callable[[ScheduledTask, int, int], Awaitable[int | None]]
 # Whether the session an automation continues is still busy with an earlier prompt. Asked
 # only for automations whose ``overlap_mode`` isn't ``allow`` and that have no unfinished run.
 SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
+# Whether the session an automation continues waits on an approval or a question. Asked
+# only for automations whose ``overlap_mode`` is ``allow`` and that continue a session.
+SessionAwaitsAnswer = Callable[[ScheduledTask], Awaitable[bool]]
 
 # With a busy check, the server tries to poll a trigger automation this often instead of
 # following the trigger's saved schedule.
@@ -576,6 +580,7 @@ class ScheduledTaskDispatchHooks:
     poll_interval: PollInterval | None = None
     fire_stagger: FireStagger | None = None
     delivers_event_groups: bool = False
+    trigger_poll_policy: Callable[[], Callable[[ScheduledTask], int]] | None = None
 
     @property
     def groups_events(self) -> bool:
@@ -604,12 +609,15 @@ class PersistentTaskScheduler:
         on_fire: ClaimedFire,
         on_expired: ReconcileStartup,
         *,
+        on_purge: Callable[[ScheduledTask], None] | None = None,
         owned_hosts: OwnedHosts = _owns_every_host,
         dispatch_enabled: DispatchEnabled = _always_enabled,
         poll_interval: PollInterval | None = None,
         fire_stagger: FireStagger | None = None,
+        trigger_poll_policy: Callable[[], Callable[[ScheduledTask], int]] | None = None,
         busy_until: BusyUntil | None = None,
         session_busy: SessionBusy | None = None,
+        session_awaits_answer: SessionAwaitsAnswer | None = None,
         groups_events: bool = False,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
@@ -630,15 +638,21 @@ class PersistentTaskScheduler:
         store.check_dispatch_support()
         store.configure_dispatch(True)
         store.configure_trigger_polling(TRIGGER_POLL_SECONDS if busy_until is not None else None)
+        self._trigger_poll_seconds: Callable[[ScheduledTask], int] = lambda _task: (
+            TRIGGER_POLL_SECONDS
+        )
+        self._trigger_poll_policy = trigger_poll_policy
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
+        self._on_purge = on_purge
         self._owned_hosts = owned_hosts
         self._dispatch_enabled = dispatch_enabled
         self._poll_interval = poll_interval
         self._fire_stagger = fire_stagger
         self._busy_until = busy_until
         self._session_busy = session_busy
+        self._session_awaits_answer = session_awaits_answer
         # Whether *on_fire* delivers the events claimed with a run (its lease's followers);
         # otherwise each event run is claimed alone.
         self._groups_events = groups_events
@@ -795,6 +809,20 @@ class PersistentTaskScheduler:
         async with self._poll_lock:
             if self._stopped or not self._dispatching():
                 return
+            if self._trigger_poll_policy is not None:
+                try:
+                    policy = await asyncio.to_thread(self._trigger_poll_policy)
+                except Exception:
+                    _logger.warning(
+                        "Could not refresh trigger poll policy; using its default", exc_info=True
+                    )
+                    policy = None
+                self._trigger_poll_seconds = (
+                    policy if callable(policy) else lambda _task: TRIGGER_POLL_SECONDS
+                )
+                if self._busy_until is not None:
+                    # Writes until the next scan use these delays without reading the policy.
+                    self._store.configure_trigger_polling(self.trigger_poll_seconds)
             if self._recovery is None or self._recovery.done():
                 self._recovery = asyncio.create_task(
                     self._recover(), name="scheduled-task-recovery"
@@ -1021,12 +1049,13 @@ class PersistentTaskScheduler:
     async def _next_occurrence(self, task: ScheduledTask, now: int) -> int | None:
         """The saved schedule's next occurrence, or sooner for a trigger the server can check.
 
-        A trigger polls every ``TRIGGER_POLL_SECONDS`` but never past its saved schedule's
-        next occurrence, so a schedule that ends (``COUNT`` or ``UNTIL``) still ends it.
+        A trigger uses the live poll delay (default ``TRIGGER_POLL_SECONDS``), never past
+        its saved schedule's next occurrence, so ``COUNT`` or ``UNTIL`` still ends it.
         """
         occurrence = await asyncio.to_thread(next_scheduled_time, task, now)
         if occurrence is not None and self._busy_until is not None and is_trigger_automation(task):
-            return min(occurrence, now + TRIGGER_POLL_SECONDS)
+            delay = await asyncio.to_thread(self.trigger_poll_seconds, task)
+            return min(occurrence, now + delay)
         return occurrence
 
     async def _skip_busy_occurrence(self, task: ScheduledTask, *, now: int, next_run: int) -> bool:
@@ -1040,8 +1069,9 @@ class PersistentTaskScheduler:
             return False
         assert task.next_run_at is not None
         try:
+            recheck_s = await asyncio.to_thread(self.trigger_poll_seconds, task)
             with workspace_scope(task.workspace_id):
-                until = await self._busy_until(task, now)
+                until = await self._busy_until(task, now, recheck_s)
         except Exception:
             _logger.exception(
                 "Could not check whether task %s's session is busy; sending its prompt", task.id
@@ -1159,6 +1189,71 @@ class PersistentTaskScheduler:
         )
         return "deferred"
 
+    async def _skip_occurrence_awaiting_answer(
+        self, task: ScheduledTask, *, now: int, next_run: int | None, host_id: str | None
+    ) -> bool:
+        """Skip a due occurrence whose continued session waits on an approval or a question.
+
+        Asked only for a non-trigger automation that continues a session under ``allow``.
+        Nothing in the session runs until a person answers, so the occurrence is recorded as
+        ``skipped`` with ``session_awaiting_answer`` rather than delivered behind the wait.
+        A schedule's last occurrence always starts, as under ``skip``, and a failed check
+        starts the occurrence. Returns True when this occurrence must not be claimed.
+        """
+        if (
+            self._session_awaits_answer is None
+            or task.overlap_mode != "allow"
+            or task.kind != "automation"
+            or task.session_mode != "continue"
+            or task.session_id is None
+            or is_trigger_automation(task)
+            or next_run is None
+        ):
+            return False
+        assert task.next_run_at is not None
+        try:
+            with workspace_scope(task.workspace_id):
+                awaiting = await self._session_awaits_answer(task)
+        except Exception:
+            _logger.exception(
+                "Could not check whether task %s's session is waiting for an answer; "
+                "starting this occurrence",
+                task.id,
+            )
+            return False
+        if not awaiting:
+            return False
+        with workspace_scope(task.workspace_id):
+            run = await asyncio.to_thread(
+                self._store.skip_overlapping_occurrence,
+                task,
+                now=now,
+                next_run_at=next_run,
+                host_id=host_id,
+                running_since=None,
+                error_code="session_awaiting_answer",
+            )
+        if run is None:
+            # The task changed since it was listed; the next poll decides again.
+            return True
+        _log_event(
+            _logger.info,
+            "Skipped occurrence %s of task %s: its session is waiting for an answer",
+            task.next_run_at,
+            task.id,
+            extra=debug_event(
+                "scheduled_run_skipped_awaiting_answer",
+                task_id=task.id,
+                task_workspace_id=task.workspace_id,
+                scheduled_at=task.next_run_at,
+                trigger_key=scheduled_trigger_key(task.next_run_at),
+                target=task.execution_target,
+                run_id=run.id,
+                error_code=run.error_code,
+            ),
+        )
+        return True
+
     async def _previous_run_going(
         self, task: ScheduledTask, now: int
     ) -> Literal["run", "session"] | None:
@@ -1233,7 +1328,10 @@ class PersistentTaskScheduler:
             )
         try:
             self._cleanup_cursor = await asyncio.to_thread(
-                self._store.purge_deleted_tasks, after=self._cleanup_cursor, limit=self._batch_size
+                self._store.purge_deleted_tasks,
+                after=self._cleanup_cursor,
+                limit=self._batch_size,
+                **({"on_purged": self._on_purge} if self._on_purge is not None else {}),
             )
         except Exception:
             _logger.exception(
@@ -1351,6 +1449,30 @@ class PersistentTaskScheduler:
         transition.add_done_callback(
             lambda done: _log_safely(lambda: _log_late_recovery_failure(run, done))
         )
+
+    def trigger_poll_seconds(self, task: ScheduledTask) -> int:
+        """Seconds until a trigger automation's next check, from the latest scan's policy.
+
+        A delay that raises, or is not a positive whole number of seconds, is
+        ``TRIGGER_POLL_SECONDS``: zero or less would leave the trigger overdue at every poll.
+        """
+        try:
+            seconds = self._trigger_poll_seconds(task)
+        except Exception:
+            _logger.warning(
+                "Could not read the trigger poll delay of task %s; using its default",
+                task.id,
+                exc_info=True,
+            )
+            return TRIGGER_POLL_SECONDS
+        if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0:
+            return seconds
+        _logger.warning(
+            "Ignoring trigger poll delay %r of task %s, which is not a positive whole number",
+            seconds,
+            task.id,
+        )
+        return TRIGGER_POLL_SECONDS
 
     def _fire_stagger_seconds(self) -> float:
         """Return the live fire-stagger window, or 0 if there is none or it is unusable."""
@@ -1514,6 +1636,10 @@ class PersistentTaskScheduler:
                     # is always sent.
                     if next_run is not None and await self._skip_busy_occurrence(
                         task, now=now, next_run=next_run
+                    ):
+                        continue
+                    if await self._skip_occurrence_awaiting_answer(
+                        task, now=now, next_run=next_run, host_id=host_id
                     ):
                         continue
                     overlap = await self._defer_overlapping_occurrence(

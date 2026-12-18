@@ -2056,7 +2056,11 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline" and native_delivery is None:
+        if (
+            result.action == "decline"
+            and native_delivery is None
+            and policy_name != "codex_native_hook_review"
+        ):
             # Explicit user decline: interrupt the native harness before
             # returning the decline so the abort signal arrives first.
             await _forward_session_change_to_runner(

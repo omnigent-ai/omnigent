@@ -237,7 +237,8 @@ class LiveMCPServerStatus(BaseModel):
     :param name: Server name as the harness reports it, e.g. ``"docs"`` or
         ``"plugin:tools:docs"``.
     :param status: ``"connected"``, ``"failed"``, ``"needs-auth"``,
-        ``"pending"``, or ``"disabled"``; other harness values pass through.
+        ``"pending"``, ``"disabled"``, or ``"enabled"`` (on, connection unknown);
+        other harness values pass through.
     :param error: The harness's reason for a failed connection, or ``None``.
     :param scope: Where the harness loaded the server from, e.g. ``"user"``.
     """
@@ -259,6 +260,11 @@ class SessionLiveMCPServers(BaseModel):
         not answer). ``None`` when ``live`` is true.
     :param detail: Readable explanation for ``"unavailable"``, or ``None``.
     :param servers: The harness's servers; empty unless ``live``.
+    :param partial: ``True`` when ``servers`` lists only some servers, e.g.
+        claude-native's disabled ones and those it has already seen enabled; an
+        omitted server is then enabled with no known connection state, not unloaded.
+    :param can_toggle: ``True`` when the harness can enable and disable servers
+        in place.
     :param reconnect_error: On a reconnect response, the harness's reason the
         reconnect failed, or ``None`` when it succeeded.
     """
@@ -267,6 +273,8 @@ class SessionLiveMCPServers(BaseModel):
     reason: Literal["not_running", "unsupported", "unavailable"] | None = None
     detail: str | None = None
     servers: list[LiveMCPServerStatus] = Field(default_factory=list)
+    partial: bool = False
+    can_toggle: bool = False
     reconnect_error: str | None = None
 
 
@@ -277,6 +285,15 @@ class ReconnectLiveMCPServerRequest(BaseModel):
 
     # A blank name can never match a server, so reject it before asking the runner.
     name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+
+
+class SetLiveMCPServerEnabledRequest(BaseModel):
+    """Body for enabling or disabling one MCP server in a session's running harness."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    enabled: bool
 
 
 class MCPServerPatch(BaseModel):
@@ -2485,10 +2502,11 @@ class SessionResponse(BaseModel):
     :param host_online: Whether the session's host tunnel is live
         (status online and fresh within the host liveness TTL).
         ``None`` when the session has no ``host_id`` (CLI/local).
-        Used only to choose what the open view shows when
+        Used to choose what the open view shows when
         ``runner_online`` is ``False`` — host alive ⇒ "send a
         message to wake the runner"; host dead ⇒ "reconnect /
-        fork". Never participates in the reachability decision.
+        fork". The web client also uses it to time releasing sends held
+        for an offline host. Never participates in the reachability decision.
     :param host_resumable: Whether this session is bound to a dormant
         managed host the server can wake in place (its provider sets
         :attr:`SandboxLauncher.can_resume`). The open view reads it only
@@ -4112,6 +4130,10 @@ class SessionListItem(BaseModel):
     :param viewer_unread: Whether the *requesting user* explicitly
         marked this session unread. Per-viewer; lifts the active-row
         dot suppression on the client. ``False`` by default.
+    :param viewer_read_state_revision: Epoch-microsecond revision of the
+        *requesting user's* latest read-state write for this session, or
+        ``None``. Increases with every write on the serving replica;
+        in-memory only.
     :param search_snippet: Excerpt of the chat content that matched the
         request's ``search_query``, centered on the match with ``…``
         marking elided ends, so the search UI can show *where* a session
@@ -4158,6 +4180,7 @@ class SessionListItem(BaseModel):
     comments_updated_at: int | None = None
     viewer_last_seen: int | None = None
     viewer_unread: bool = False
+    viewer_read_state_revision: int | None = None
     search_snippet: str | None = None
     parent_session_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
@@ -6636,6 +6659,14 @@ HarnessStreamEvent = (
 
 
 # ── User settings ─────────────────────────────────────────────────
+
+
+class ManagedMemorySettings(BaseModel):
+    """The caller's workspace-wide choice, independent of service availability."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
 
 
 class SessionTitleInstructionsRequest(BaseModel):

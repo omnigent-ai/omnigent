@@ -229,24 +229,29 @@ export type HostModelCatalogStatus = "pending" | "unavailable" | "unsupported";
 /**
  * The host answered but has no catalog for the harness: its model check is
  * still running, it failed, or the harness lists none before launch. The
- * message is the picker's text for that status; `reason` keeps the cause.
+ * message is the picker's text for that status; `reason` keeps the cause and
+ * `detail` the host's own words, e.g. how to sign the harness in.
  */
 export class HostModelCatalogUnavailable extends Error {
   readonly status: HostModelCatalogStatus;
   readonly reason: string | null;
   readonly retryAfterMs: number | null;
+  readonly detail: string | null;
 
   constructor(
     message: string,
     status: HostModelCatalogStatus,
     reason: string | null,
     retryAfterMs: number | null,
+    detail: string | null = null,
   ) {
     super(message);
     this.name = "HostModelCatalogUnavailable";
     this.status = status;
     this.reason = reason;
     this.retryAfterMs = retryAfterMs;
+    // Only words that add to the picker's line, e.g. "run 'cursor-agent login'".
+    this.detail = detail && detail !== message ? detail : null;
   }
 }
 
@@ -357,6 +362,7 @@ async function fetchHostModelOptions(
       status,
       body.reason ?? null,
       typeof body.retry_after_s === "number" ? body.retry_after_s * 1_000 : null,
+      status === "unavailable" ? (body.error ?? null) : null,
     );
   }
   // Backward compatibility with servers that encoded probe failure in a 200.

@@ -168,9 +168,10 @@ describe("harness account routes", () => {
   it("uses the shared API error parser for non-string FastAPI detail", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ detail: [{ msg: "invalid" }] }, 422));
 
+    // The shared parser reads a validation error's first message.
     await expect(startHarnessLogin("host_1", "codex-native")).rejects.toMatchObject({
       status: 422,
-      message: "422 Error",
+      message: "invalid",
     });
   });
 
@@ -1395,6 +1396,10 @@ describe("host model check answers", () => {
       expect((result.current.error as HostModelCatalogUnavailable).status).toBe("unavailable"),
     );
     expect(result.current.error?.message).toBe("Couldn't load models.");
+    // The host's own words ride along for the picker; "still checking" keeps none.
+    expect((result.current.error as HostModelCatalogUnavailable).detail).toBe(
+      "Claude didn't answer the model check within 60 s on this host — see the host log.",
+    );
     // The failed check waits out the host's backoff, not the 15 s poll.
     await act(async () => vi.advanceTimersByTimeAsync(55_000));
     expect(fetchMock).toHaveBeenCalledTimes(2);
