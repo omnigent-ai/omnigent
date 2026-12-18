@@ -32,6 +32,7 @@ from starlette.responses import JSONResponse, Response
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
@@ -382,7 +383,7 @@ class _SpaceRoute(APIRoute):
                 if decision.drop is not None and space_id is not None:
                     # Off the loop: the drop waits for the cache lock, which workers hold. Run
                     # before any refusal, so a drop the decision carries is never skipped.
-                    await asyncio.to_thread(decision.drop, space_id)
+                    await to_thread_joined(decision.drop, space_id)
                 # An RPC's method is in its body: its handler refuses the writes among them.
                 if decision.unknown and _may_commit(request):
                     raise _ownership_unknown()

@@ -546,6 +546,15 @@ def test_a_cache_wide_or_whole_space_drop_refuses_fills_in_flight_and_frees_entr
         _ProbesTheLockWhenFreed(),
         cache.begin_fill(SPACE),
     )
+    if drop != "drop_space":
+
+        class ProbedPath(str):
+            def __del__(self) -> None:
+                _ProbesTheLockWhenFreed()
+
+        cache.drop_subtree(SPACE, SHARED, ProbedPath("data/removed"))
+        assert not lock_free_while_freed
+
     key = (SPACE, SHARED, "data/cards", "f", "late.json")
     with cache.filling(SPACE):
         in_flight = cache.begin_fill(SPACE)
@@ -560,13 +569,45 @@ def test_a_cache_wide_or_whole_space_drop_refuses_fills_in_flight_and_frees_entr
         cache.put_document(key, {"name": "stale"}, in_flight)
         assert cache.get(key) is _MISS  # the fill started before the drop is refused
         cache.put_document(key, {"name": "fresh"}, cache.begin_fill(SPACE))
-    assert lock_free_while_freed == [True]  # entries were freed with the lock released
+    assert lock_free_while_freed == ([True] if drop == "drop_space" else [True, True])
     assert cache.get(key) is not _MISS
     _write_behind_the_cache(scope, "data/cards/a.json", {"name": "A"})
     _write_behind_the_cache(scope, "data/cards/b.json", {"name": "B"})
     assert files.read_json("data/cards/a.json") == {"name": "A"}  # nothing survived the drop
     survived = {"name": "b"} if drop == "drop_space" else {"name": "B"}
     assert other.read_json("data/cards/b.json") == survived
+
+
+def test_reset_yields_during_scoped_drop_reclamation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.stores.space_store import cache as cache_module
+
+    cache = _cache()
+    freed = 0
+    progress: list[int] = []
+
+    class CountedPath(str):
+        def __del__(self) -> None:
+            nonlocal freed
+            freed += 1
+
+    # Enough records across spaces to span a release batch, without overflowing a space.
+    count = cache_module._RELEASE_CHUNK + 1
+    for index in range(count):
+        space = f"{index // cache_module._MAX_SCOPED_DROPS:032x}"
+        with cache.filling(space):
+            cache.put_document((space, SHARED, "data", "f", "a.json"), {}, cache.begin_fill(space))
+            cache.drop_subtree(space, SHARED, CountedPath(f"removed/{index}"))
+    assert freed == 0
+    monkeypatch.setattr(
+        cache_module,
+        "time",
+        SimpleNamespace(
+            sleep=lambda _: progress.append(freed), monotonic=cache_module.time.monotonic
+        ),
+    )
+    cache.drop_all()
+    assert freed == count
+    assert any(0 < completed < count for completed in progress)
 
 
 def test_a_whole_space_drop_of_a_large_space_never_serves_an_entry_it_has_not_yet_evicted(

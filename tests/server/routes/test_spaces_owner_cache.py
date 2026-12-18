@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -590,11 +591,28 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
         assert cached.json()["result"]["value"] == {"title": "v2"}
 
 
+class _ObservedPool(ThreadPoolExecutor):
+    """Observe submissions from the loop without inspecting the executor queue."""
+
+    def __init__(self, max_workers: int | None = None) -> None:
+        super().__init__(max_workers=max_workers)
+        self.submitted: list[Any] = []
+
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        job = super().submit(fn, *args, **kwargs)
+        self.submitted.append(job)
+        return job
+
+    def queued(self) -> int:
+        return sum(not job.running() and not job.done() for job in self.submitted)
+
+    async def wait_for_one_queued(self) -> None:
+        await poll_until_async(lambda: self.queued() == 1, timeout_s=5, interval_s=0.01)
+
+
 async def test_a_rejected_catch_up_can_be_retried(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     offset = _shifted_clock(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
@@ -624,8 +642,6 @@ async def test_a_rejected_catch_up_can_be_retried(
 async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_reservation(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     offset = _shifted_clock(monkeypatch, process_wide=True)
     owner = _Ownership(True)
     owner_app = _app(
@@ -633,7 +649,7 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
     )
     other_app = _app(stores, tmp_path / "other", features="spaces")
     # One worker, occupied: the catch-up's job queues behind the blocker and is cancelled first.
-    executor = ThreadPoolExecutor(max_workers=1)
+    executor = _ObservedPool(max_workers=1)
     release_blocker = threading.Event()
     loop = asyncio.get_running_loop()
     loop.set_default_executor(executor)
@@ -669,14 +685,12 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
                 owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             )
             # The catch-up, the request's first worker job, waits behind the blocker.
-            await poll_until_async(
-                lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
-            )
+            await executor.wait_for_one_queued()
             queued.cancel()
             # The request has ended, cancelled, while its catch-up job still waits for the worker.
             with contextlib.suppress(asyncio.CancelledError):
                 await queued
-            assert executor._work_queue.qsize() == 1
+            assert executor.queued() == 1
             release_blocker.set()
             # One FIFO worker: once this job runs, the reset ran and its report reached the loop.
             await loop.run_in_executor(None, lambda: None)
@@ -990,15 +1004,13 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
     # The catch-up is queued behind a blocked executor while the space changes hands; it finds
     # the acquisition moved and falls back to a tracked write, held at its filesystem commit. A
     # read during the hold must add nothing to the owner cache, and the read after it sees v2.
-    from concurrent.futures import ThreadPoolExecutor
-
     # Only the router's clock moves; the write deadline keeps real time.
     offset = _shifted_clock(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     owner_cache = _owner_cache_of(app)
     # Both workers are blocked, so the catch-up queues; the write's own worker call runs after it.
-    executor = ThreadPoolExecutor(max_workers=2)
+    executor = _ObservedPool(max_workers=2)
     release_blocker = threading.Event()
     workers_started: list[int] = []
     entered = threading.Event()
@@ -1058,10 +1070,8 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
             )
             # The write's catch-up is the only job queued, behind both blocked workers. The
             # acquisition moves only once that catch-up has reserved its generation.
-            await poll_until_async(
-                lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
-            )
-            assert executor._work_queue.qsize() == 1
+            await executor.wait_for_one_queued()
+            assert executor.queued() == 1
             await _notified(owner.notify_lost, space["id"])
             await _notified(
                 owner.notify_acquired, space["id"]
@@ -1116,32 +1126,18 @@ async def test_requests_overlapping_a_drain_completion_do_not_start_another_drai
         # The completing request resets the epoch in a worker that waits for the cache lock. Its
         # admission marks the drain as completing before it queues that worker, so the next
         # requests overlap the completion once that job is queued.
-        from concurrent.futures import ThreadPoolExecutor
-
-        pool = ThreadPoolExecutor()
-        queued = threading.Event()
-        real_submit = pool.submit
-
-        submitted: list[Any] = []
-
-        def signalling_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
-            job = real_submit(fn, *args, **keywords)
-            submitted.append(job)
-            queued.set()
-            return job
-
-        pool.submit = signalling_submit  # type: ignore[method-assign]
+        pool = _ObservedPool()
         asyncio.get_running_loop().set_default_executor(pool)
         holder, release = _hold_lock(_owner_cache_of(app))
         try:
             completing = asyncio.create_task(client.get(base, headers=_as(ALICE)))
-            await poll_until_async(queued.is_set, timeout_s=10, interval_s=0.01)
+            await poll_until_async(lambda: bool(pool.submitted), timeout_s=10, interval_s=0.01)
             # Requests overlapping the completion must not start another drain. Each is admitted
             # and queues its own job behind the held lock before the lock is released.
-            admitted = len(submitted)
+            admitted = len(pool.submitted)
             pending = [asyncio.create_task(client.get(base, headers=_as(ALICE))) for _ in range(3)]
             await poll_until_async(
-                lambda: len(submitted) >= admitted + 3, timeout_s=10, interval_s=0.01
+                lambda: len(pool.submitted) >= admitted + 3, timeout_s=10, interval_s=0.01
             )
         finally:
             release.set()
@@ -1303,7 +1299,6 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
-    from concurrent.futures import ThreadPoolExecutor
 
     # Only the router's clock moves; the write deadline keeps real time.
     offset = _shifted_clock(monkeypatch)
@@ -1327,7 +1322,7 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
         )
         record = created.json()["result"]
         # Both workers are blocked, so the first catch-up queues instead of running.
-        executor = ThreadPoolExecutor(max_workers=2)
+        executor = _ObservedPool(max_workers=2)
         release = threading.Event()
         loop = asyncio.get_running_loop()
         loop.set_default_executor(executor)
@@ -1339,10 +1334,8 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
             client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
         )
         # The first catch-up is queued behind the two blocked workers, and nothing else is queued.
-        await poll_until_async(
-            lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
-        )
-        assert executor._work_queue.qsize() == 1
+        await executor.wait_for_one_queued()
+        assert executor.queued() == 1
         # The space is lost and taken again while the first catch-up is still queued.
         await _notified(owner.notify_lost, space["id"])
         await _notified(owner.notify_acquired, space["id"])
@@ -1410,8 +1403,6 @@ async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(
 async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_on_again(
     stores: SimpleNamespace, tmp_path: Path, rollout_clock: list[float]
 ) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     owner = _Ownership(True)
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
@@ -1486,7 +1477,7 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         app.state.feature_flags = on
         loop = asyncio.get_running_loop()
         # One worker, occupied: the reset's job queues behind the blocker.
-        held = ThreadPoolExecutor(max_workers=1)
+        held = _ObservedPool(max_workers=1)
         release_blocker = threading.Event()
         try:
             loop.set_default_executor(held)
@@ -1496,9 +1487,7 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
             first = asyncio.create_task(
                 client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             )
-            await poll_until_async(
-                lambda: held._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
-            )
+            await held.wait_for_one_queued()
             # Later jobs run at once on another executor; the reset still waits for its worker.
             loop.set_default_executor(ThreadPoolExecutor(max_workers=4))
             rollout_clock[0] += 301
@@ -1506,7 +1495,7 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
             first.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await first
-            assert held._work_queue.qsize() == 1
+            assert held.queued() == 1
             release_blocker.set()
             # One FIFO worker: once this job runs, the reset ran and its report reached the loop.
             await loop.run_in_executor(held, lambda: None)
@@ -2235,7 +2224,6 @@ async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence
     # "queued-at-its-fence", that write's fence is checked once the loss is queued and before
     # the loop applies it: only the queued change refuses it.
     import sys
-    from concurrent.futures import ThreadPoolExecutor
 
     loop = asyncio.get_running_loop()
     executor = ThreadPoolExecutor(max_workers=1)  # one worker: a job behind it runs after it

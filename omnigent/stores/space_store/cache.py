@@ -164,14 +164,19 @@ def _decoded(held: bytes) -> Any:
 
 def _release(detached: list[Any]) -> None:
     """Free detached cache tables a bounded number of entries at a time, outside the lock."""
+    # Walk nested tables depth first so the stack stays bounded by the nesting depth.
     while detached:
-        table = detached.pop()
-        while table:
-            for _ in range(min(_RELEASE_CHUNK, len(table))):
-                _key, value = table.popitem()
-                if isinstance(value, OrderedDict):
-                    detached.append(value)
-            time.sleep(0)  # let other threads take the interpreter between chunks
+        for _ in range(_RELEASE_CHUNK):
+            if not detached:
+                return
+            table = detached[-1]
+            if not table:
+                detached.pop()
+                continue
+            _key, value = table.popitem()
+            if isinstance(value, dict):  # includes OrderedDict and scoped-drop dictionaries
+                detached.append(value)
+        time.sleep(0)  # let other threads take the interpreter between chunks
 
 
 class SpaceCache:
@@ -546,7 +551,15 @@ class SpaceCache:
 
     def _detach_all(self) -> list[Any]:
         """Empty the cache under the lock and hand back what it held, for :func:`_release`."""
-        detached: list[Any] = [self._entries, self._space_entries]
+        detached: list[Any] = [
+            self._entries,
+            self._space_entries,
+            self._space_bytes,
+            self._drops,
+            self._drop_bytes,
+            self._space_drops,
+            self._epochs,
+        ]
         self._entries = OrderedDict()
         self._space_entries = {}
         self._space_bytes = {}
