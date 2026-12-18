@@ -77,6 +77,16 @@ def test_record_opens_window_counted_from_request_time(tmp_path: Path) -> None:
     assert _window_expiry(tmp_path) == 1060
 
 
+def test_allow_window_open_matches_current_unrevoked_window(tmp_path: Path) -> None:
+    assert not policy_allow_cache.allow_window_open(tmp_path)
+    generation = policy_allow_cache.generation(tmp_path)
+    policy_allow_cache.record(tmp_path, generation, _NO_POLICY_ALLOW, requested_at=time.time())
+    assert policy_allow_cache.allow_window_open(tmp_path)
+
+    policy_allow_cache.invalidate(tmp_path)
+    assert not policy_allow_cache.allow_window_open(tmp_path)
+
+
 @pytest.mark.parametrize(
     "response",
     [

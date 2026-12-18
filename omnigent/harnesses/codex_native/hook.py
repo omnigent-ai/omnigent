@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import sys
 import time
@@ -98,6 +99,10 @@ def main(argv: list[str] | None = None) -> int:
         return _main_evaluate_policy(raw_argv[1:])
     if raw_argv and raw_argv[0] == "route-turn":
         return _main_route_turn(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "sender-context":
+        return _main_sender_context(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "submit-context":
+        return _main_submit_context(raw_argv[1:])
     print(
         f"omnigent codex hook: unknown subcommand {raw_argv[:1]!r}",
         file=sys.stderr,
@@ -277,6 +282,130 @@ def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--bridge-dir", required=True)
     return parser.parse_args(argv)
+
+
+def _main_sender_context(argv: list[str]) -> int:
+    """Return authenticated sender context for one correlated prompt hook."""
+    parser = argparse.ArgumentParser(
+        prog="python -m omnigent.harnesses.codex_native.hook sender-context"
+    )
+    parser.add_argument("--bridge-dir", required=True)
+    parser.add_argument("--public-key", required=True)
+    args = parser.parse_args(argv)
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(payload, dict) or payload.get("hook_event_name") != "UserPromptSubmit":
+        return 0
+    from omnigent.harnesses.codex_native.sender_context import take_context
+
+    context = take_context(Path(args.bridge_dir), payload, public_key=args.public_key)
+    if context:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "UserPromptSubmit",
+                        "additionalContext": context,
+                    }
+                }
+            )
+        )
+    return 0
+
+
+def _captured_subcommand(
+    function: Any, argv: list[str], raw: str
+) -> tuple[dict[str, object] | None, str]:
+    """Run one trusted hook phase against the same payload and capture stdout."""
+    output = io.StringIO()
+    previous_stdin = sys.stdin
+    try:
+        sys.stdin = io.StringIO(raw)
+        with contextlib.redirect_stdout(output):
+            function(argv)
+    finally:
+        sys.stdin = previous_stdin
+    rendered = output.getvalue()
+    if not rendered:
+        return {}, rendered
+    try:
+        parsed = json.loads(rendered)
+    except json.JSONDecodeError:
+        return None, rendered
+    return (parsed if isinstance(parsed, dict) else None), rendered
+
+
+def _main_submit_context(argv: list[str]) -> int:
+    """Run prompt policy, optional routing, then sender attribution in order."""
+    parser = argparse.ArgumentParser(
+        prog="python -m omnigent.harnesses.codex_native.hook submit-context"
+    )
+    parser.add_argument("--bridge-dir", required=True)
+    parser.add_argument("--public-key", required=True)
+    parser.add_argument("--turn-routing", action="store_true")
+    args = parser.parse_args(argv)
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        payload = None
+    bridge_dir = Path(args.bridge_dir)
+
+    context_consumed = False
+
+    def consume_sender_context() -> str | None:
+        nonlocal context_consumed
+        if context_consumed:
+            return None
+        context_consumed = True
+        if not isinstance(payload, dict) or payload.get("hook_event_name") != "UserPromptSubmit":
+            return None
+        from omnigent.harnesses.codex_native.sender_context import take_context
+
+        return take_context(bridge_dir, payload, public_key=args.public_key)
+
+    from omnigent.native import policy_allow_cache
+
+    try:
+        if policy_allow_cache.allow_window_open(bridge_dir):
+            policy, policy_raw = {}, ""
+        else:
+            policy, policy_raw = _captured_subcommand(
+                _main_evaluate_policy, ["--bridge-dir", args.bridge_dir], raw
+            )
+        if policy is None:
+            consume_sender_context()
+            sys.stdout.write(policy_raw)
+            return 0
+        blocked = policy.get("decision") == "block"
+        output = policy
+        if not blocked and args.turn_routing:
+            routing, routing_raw = _captured_subcommand(
+                _main_route_turn,
+                ["--bridge-dir", args.bridge_dir, "--harness", "codex-native"],
+                raw,
+            )
+            if routing is None:
+                consume_sender_context()
+                sys.stdout.write(routing_raw)
+                return 0
+            output.update(routing)
+            blocked = routing.get("decision") == "block"
+    except BaseException:
+        consume_sender_context()
+        raise
+
+    context = consume_sender_context()
+    if context and not blocked:
+        output["hookSpecificOutput"] = {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": context,
+        }
+    if output:
+        sys.stdout.write(json.dumps(output))
+    return 0
 
 
 def _main_route_turn(argv: list[str]) -> int:

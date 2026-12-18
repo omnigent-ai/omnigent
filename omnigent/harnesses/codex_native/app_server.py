@@ -200,6 +200,11 @@ _TRUSTED_HOOK_STATUSES = frozenset({"trusted", "managed"})
 # — we detect the old version up front and skip registration with a loud
 # warning rather than crash startup on an un-trustable hook.
 _MIN_POLICY_HOOK_CODEX_VERSION = (0, 129, 0)
+# UserPromptSubmit ``additionalContext`` predates the trusted-hook handshake
+# above and is present in every Codex version on which Omnigent enables hooks.
+# Unlike policy enforcement, an unparseable version is not proof, so sender
+# context stays off until a known supported version is observed.
+_MIN_SENDER_CONTEXT_CODEX_VERSION = _MIN_POLICY_HOOK_CODEX_VERSION
 # ``-c`` override that keeps codex's hooks feature on. A trusted project's
 # ``.codex/config.toml`` can set ``[features] hooks = false``, which hides the
 # Omnigent policy hook; the trust step then fails and the session runs with no
@@ -2837,6 +2842,24 @@ class CodexNativeAppServer:
         policy_hooks_supported = (
             codex_version is None or codex_version >= _MIN_POLICY_HOOK_CODEX_VERSION
         )
+        sender_context_supported = (
+            codex_version is not None and codex_version >= _MIN_SENDER_CONTEXT_CODEX_VERSION
+        )
+        from omnigent.harnesses.codex_native.sender_context import (
+            configure_protocol,
+            sender_context_public_key_for_runner,
+        )
+
+        sender_context_public_key: str | None = None
+        try:
+            configure_protocol(self.bridge_dir, supported=sender_context_supported)
+            if sender_context_supported:
+                sender_context_public_key = sender_context_public_key_for_runner(self.bridge_dir)
+        except (OSError, RuntimeError):
+            sender_context_supported = False
+            with contextlib.suppress(OSError, RuntimeError):
+                configure_protocol(self.bridge_dir, supported=False)
+            _logger.warning("Codex sender context disabled: protocol setup failed", exc_info=True)
         # When the runner advertises a route-subagent endpoint, the generated
         # hooks file owns hooks.json, so the user's copy is merged in rather
         # than symlinked over. The runner advertises it for auto-harness Smart
@@ -2964,6 +2987,7 @@ class CodexNativeAppServer:
                 # is the switch for the first-message routing hook. Same
                 # rendezvous-as-switch shape as the subagent router above.
                 turn_routing=_turn_router_advertised(self.bridge_dir),
+                sender_context_public_key=sender_context_public_key,
             )
             if self.ap_server_url:
                 write_policy_hook_config(
@@ -3716,6 +3740,7 @@ def _codex_policy_hooks_settings(
     python_executable: str | None,
     *,
     turn_routing: bool = False,
+    sender_context_public_key: str | None = None,
 ) -> _JsonObject:
     """
     Build the ``hooks.json`` payload registering the policy hook.
@@ -3745,9 +3770,19 @@ def _codex_policy_hooks_settings(
     from omnigent.native.tool_observer_hook import hook_settings
 
     observer = hook_settings(bridge_dir, python_executable or sys.executable, _POLICY_HOOK_MODULE)
-    prompt_submit: list[_JsonObject] = [hook]
-    if turn_routing:
-        prompt_submit.append(_codex_route_turn_hook(bridge_dir, python_executable))
+    if sender_context_public_key is not None:
+        prompt_submit = [
+            _codex_submit_context_hook(
+                bridge_dir,
+                python_executable,
+                public_key=sender_context_public_key,
+                turn_routing=turn_routing,
+            )
+        ]
+    else:
+        prompt_submit = [hook]
+        if turn_routing:
+            prompt_submit.append(_codex_route_turn_hook(bridge_dir, python_executable))
     return {
         "hooks": {
             "PreToolUse": [{"hooks": [hook]}],
@@ -3796,6 +3831,60 @@ def _codex_route_turn_hook(bridge_dir: Path, python_executable: str | None) -> _
     }
 
 
+def _codex_sender_context_hook(
+    bridge_dir: Path,
+    python_executable: str | None,
+    *,
+    public_key: str,
+) -> _JsonObject:
+    """Build the trusted UserPromptSubmit sender-context hook entry."""
+    return {
+        "type": "command",
+        "command": shlex.join(
+            [
+                python_executable or sys.executable,
+                "-I",
+                "-m",
+                _POLICY_HOOK_MODULE,
+                "sender-context",
+                "--bridge-dir",
+                str(bridge_dir),
+                "--public-key",
+                public_key,
+            ]
+        ),
+        "timeout": 2,
+    }
+
+
+def _codex_submit_context_hook(
+    bridge_dir: Path,
+    python_executable: str | None,
+    *,
+    public_key: str,
+    turn_routing: bool,
+) -> _JsonObject:
+    """Build the ordered policy, routing, and sender-context prompt hook."""
+    command = [
+        python_executable or sys.executable,
+        "-I",
+        "-m",
+        _POLICY_HOOK_MODULE,
+        "submit-context",
+        "--bridge-dir",
+        str(bridge_dir),
+        "--public-key",
+        public_key,
+    ]
+    if turn_routing:
+        command.append("--turn-routing")
+    return {
+        "type": "command",
+        "command": shlex.join(command),
+        "timeout": _POLICY_HOOK_TIMEOUT_SECONDS,
+    }
+
+
 def _write_codex_policy_hooks_file(
     codex_home: Path,
     bridge_dir: Path,
@@ -3805,6 +3894,7 @@ def _write_codex_policy_hooks_file(
     router_session_id: str | None = None,
     user_hooks_source: Path | None = None,
     turn_routing: bool = False,
+    sender_context_public_key: str | None = None,
 ) -> None:
     """
     Write ``hooks.json`` into the private CODEX_HOME (atomically).
@@ -3830,7 +3920,12 @@ def _write_codex_policy_hooks_file(
     :returns: None.
     """
     payloads: list[Mapping[str, object]] = [
-        _codex_policy_hooks_settings(bridge_dir, python_executable, turn_routing=turn_routing)
+        _codex_policy_hooks_settings(
+            bridge_dir,
+            python_executable,
+            turn_routing=turn_routing,
+            sender_context_public_key=sender_context_public_key,
+        )
     ]
     if router_bridge_dir is not None:
         payloads.append(

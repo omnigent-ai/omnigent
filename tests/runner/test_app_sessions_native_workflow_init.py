@@ -293,6 +293,12 @@ async def test_resolve_native_spawn_env_codex_failed_label_read_keeps_the_launch
     assert env is not None
     assert env[codex_bridge.CODEX_NATIVE_BRIDGE_DIR_ENV_VAR] == str(expected)
     assert env[codex_bridge.CODEX_NATIVE_REQUEST_SESSION_ID_ENV_VAR] == "conv_codex"
+    from omnigent.harnesses.codex_native.sender_context import (
+        CODEX_SENDER_CONTEXT_KEY_ENV_VAR,
+        sender_context_key_for_runner,
+    )
+
+    assert env[CODEX_SENDER_CONTEXT_KEY_ENV_VAR] == sender_context_key_for_runner(expected)
 
 
 @pytest.mark.asyncio

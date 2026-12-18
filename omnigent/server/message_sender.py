@@ -17,7 +17,7 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 # Harnesses whose executors read framework notices: OpenAI Agents as system
 # context, the Claude SDK and Claude Code through their prompt-hook context.
 # Others would drop the block or reject it, so they get the message as typed.
-_NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native"})
+_NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native", "codex-native"})
 
 
 def _notice_harness(harness: str | None) -> str | None:
@@ -78,6 +78,16 @@ def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> b
             text in {"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
             or text.startswith("!")
             or is_passthrough_slash_command(text)
+        )
+    if harness == "codex-native":
+        from omnigent.harnesses.codex_native.shell_input import shell_command_from_content
+        from omnigent.harnesses.codex_native.side_chat import is_side_chat_command
+        from omnigent.inner.codex_goal_command import goal_objective_from_content
+
+        return (
+            is_side_chat_command(text)
+            or shell_command_from_content(content) is not None
+            or goal_objective_from_content(content) is not None
         )
     return False
 

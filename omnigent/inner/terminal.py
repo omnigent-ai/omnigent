@@ -2037,6 +2037,23 @@ class TerminalInstance:
                     f"wait-for -S {_TMUX_START_ON_ATTACH_CHANNEL}",
                 ]
             )
+        if self.name == "codex":
+            # Sender context is disabled after any direct pane input. Control-mode
+            # attaches only mirror the terminal; an interactive TTY can type.
+            mark_external_input = "set-option -g @omnigent_codex_external_input 1"
+            option_commands.extend(
+                [
+                    ["set-option", "-gqo", "@omnigent_codex_external_input", "0"],
+                    ["set-hook", "-g", "after-send-keys", mark_external_input],
+                    ["set-hook", "-g", "after-paste-buffer", mark_external_input],
+                    [
+                        "set-hook",
+                        "-g",
+                        "client-attached[1]",
+                        f"if-shell -F '#{{client_control_mode}}' '' '{mark_external_input}'",
+                    ],
+                ]
+            )
         # ``pane-died`` is a window-scope hook that fires when remain-on-exit
         # keeps the pane alive after the inner process exits. We need to set
         # it AFTER new-session (not before) because window scope requires an
