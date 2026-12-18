@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import signal
 import time
 import uuid
 from dataclasses import dataclass
@@ -104,8 +105,12 @@ def _format_preview(capture: _StreamCapture, limit: int = MAX_WATCH_OUTPUT_CHARS
     return text
 
 
-async def _terminate_and_reap(proc: asyncio.subprocess.Process) -> None:
-    """Terminate the remembered process tree (even if leader exited) and close transport."""
+async def _terminate_and_reap(
+    proc: asyncio.subprocess.Process,
+    *,
+    owned_pgid: int | None = None,
+) -> None:
+    """Terminate the owned process tree (even if leader exited) and close transport."""
     try:
         await terminate_subprocess(
             proc,
@@ -113,6 +118,11 @@ async def _terminate_and_reap(proc: asyncio.subprocess.Process) -> None:
             kill_timeout=_REAP_WAIT_TIMEOUT_S,
             label="watch-check",
         )
+        # Sweep any surviving members of the positively-observed process group
+        # (``kill_tree`` skips group SIGKILL once ``proc.returncode`` is set).
+        if owned_pgid is not None and owned_pgid > 1 and owned_pgid != os.getpgrp():
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(owned_pgid, signal.SIGKILL)
     finally:
         close_subprocess_transport(proc)
 
@@ -256,6 +266,12 @@ async def _run_check_command(
             error=f"failed to launch command: {exc}",
         )
     remember_process_group(proc)
+    owned_pgid: int | None = None
+    if os.name == "posix" and proc.pid > 1:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            pgid = os.getpgid(proc.pid)
+            if pgid == proc.pid and pgid != os.getpgrp():
+                owned_pgid = pgid
 
     async def _collect() -> tuple[_StreamCapture, _StreamCapture, int | None]:
         out_task = asyncio.create_task(
@@ -282,7 +298,7 @@ async def _run_check_command(
             if any(t.result().overflowed for t in done):
                 for p in pending:
                     p.cancel()
-                await _terminate_and_reap(proc)
+                await _terminate_and_reap(proc, owned_pgid=owned_pgid)
                 for p in pending:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await p
@@ -295,12 +311,12 @@ async def _run_check_command(
             out_cap = out_task.result()
             err_cap = err_task.result()
             if out_cap.overflowed or err_cap.overflowed:
-                await _terminate_and_reap(proc)
+                await _terminate_and_reap(proc, owned_pgid=owned_pgid)
                 return out_cap, err_cap, None
             rc = await proc.wait()
             # Sweep the owned process group even on normal exit so detached
             # descendants that redirected stdio cannot accumulate across ticks.
-            await _terminate_and_reap(proc)
+            await _terminate_and_reap(proc, owned_pgid=owned_pgid)
             return out_cap, err_cap, rc
         except asyncio.CancelledError:
             for t in (out_task, err_task):
@@ -314,7 +330,7 @@ async def _run_check_command(
     try:
         out_cap, err_cap, rc = await asyncio.wait_for(_collect(), timeout=timeout_seconds)
     except TimeoutError:
-        await _terminate_and_reap(proc)
+        await _terminate_and_reap(proc, owned_pgid=owned_pgid)
         return _CheckResult(
             returncode=None,
             stdout=empty,
@@ -322,7 +338,7 @@ async def _run_check_command(
             error=f"check timed out after {timeout_seconds:g}s",
         )
     except asyncio.CancelledError:
-        await _terminate_and_reap(proc)
+        await _terminate_and_reap(proc, owned_pgid=owned_pgid)
         raise
 
     if out_cap.overflowed or err_cap.overflowed:
