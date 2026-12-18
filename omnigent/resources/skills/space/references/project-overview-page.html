@@ -13,6 +13,8 @@ Limits of the ticket data a Space can read (they are why the sections below are 
   - Tickets carry no completion date, so "shipped recently" goes by `updatedAt`. A finished ticket
     that is edited later shows up again with the newer date.
   - Tickets carry no kind (fix, feature, ...), no description and no comments.
+  - Each stage is read one page at a time, the newest 50 tickets. A section whose stage has more
+    says so; the Board has the rest. The page never calls an incomplete read "all clear".
   - Sections are not fixed. Pick them from what the project is about; remove or add entries.
 
 How it behaves (keep this when you adapt it):
@@ -21,7 +23,9 @@ How it behaves (keep this when you adapt it):
     error for it, and reads at once when shown. On an older host it cannot know when the Home tab is
     off screen: a ticket read then fails with UNAVAILABLE, which also covers server and network
     failures, so the page retries on a backoff, quietly at first, and never names a cause.
-  - It reads again about every 30 s while the document is visible, and when it becomes visible.
+  - It reads again about every 30 s while the document is visible, and when it becomes visible. Each
+    refresh is one read: if the page is hidden at any point during it, the whole result is dropped, the
+    last complete board stays on screen, and a new read starts when the page is shown.
 -->
 <!DOCTYPE html>
 <html>
@@ -82,7 +86,7 @@ How it behaves (keep this when you adapt it):
   .ov-empty svg { width: 3.75rem; height: 3.75rem; flex: none; }
   .ov-empty p { margin: 0; }
   .ov-empty .omni-button { margin-top: 0.6rem; }
-  .ov-older { padding: 0.65rem 1rem; border-top: 1px solid var(--omni-border); }
+  .ov-older { margin: 0; padding: 0.65rem 1rem; border-top: 1px solid var(--omni-border); color: var(--omni-text-muted); font-size: 0.8125em; }
   .ov-empty strong { display: block; color: var(--omni-text); font-weight: 600; }
 
   .ov-first { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 0.5rem; padding: 2.5rem 1.25rem; background: var(--omni-surface); border: 1px dashed var(--omni-border); border-radius: var(--omni-radius); }
@@ -144,7 +148,7 @@ How it behaves (keep this when you adapt it):
      limit    rows shown before "Show more" (default 6).
      art      the empty-section picture: "check" (all clear), "tray" (nothing here) or
               "spark" (nothing finished yet).
-     empty    [headline, one sentence] shown when the section has no tickets.
+     empty    [headline, one sentence] shown when the section has no tickets and the read was complete.
 ------------------------------------------------------------------------------------------ */
 const SECTIONS = [
   {
@@ -183,8 +187,9 @@ const FIRST_RUN = {
 const REFRESH_MS = 30000;      // re-read this often while the page is visible
 const RETRY_MS = [2000, 4000, 8000, 15000, 30000]; // after a failed read, in order
 const QUIET_FAILURES = 2;      // failed reads before the page says so (the Home tab may be off screen)
-const LIST_LIMIT = 50;         // tickets per page; a page read is also the server's largest
-const MAX_EXTRA_PAGES = 4;     // older pages a refresh re-reads per stage (five pages in all)
+const LIST_LIMIT = 50;         // tickets read per stage: one page, the server's largest
+// Said whenever a stage has more tickets than the page reads.
+const INCOMPLETE = ["Only the newest " + LIST_LIMIT + " tickets per stage are checked here.", "The Board has the rest."];
 const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 8 requests at a time
 
 /* ------------------------------------------------------------------------------------------
@@ -239,10 +244,9 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
   const hostVisibility = typeof client.ui.onVisibilityChange === "function";
   const isHidden = () => (hostVisibility ? !client.ui.visible : document.visibilityState !== "visible");
   const expanded = new Set();
-  const olderFailed = new Set();
-  // Stage ids come from the project, so any stage-keyed state is a Map, never a plain object.
-  const depth = new Map();   // stage id -> older pages the viewer asked for
-  let paging = false;
+  let generation = 0;        // counts reads; a result is published only by the read that is still current
+  let interrupted = false;   // the page was hidden at some point during the current read
+  // Stage ids come from the project, so stage-keyed state is a Map, never a plain object.
 
   /* ---- small helpers ---- */
   function h(tag, props, ...children) {
@@ -294,52 +298,43 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     return stages.filter((s) => wanted.includes(s.id.toLowerCase()) || wanted.includes(s.name.toLowerCase()));
   }
 
-  // Thrown to stop a read quietly when the page was hidden while it ran; the last board stays.
-  const PAUSED = { paused: true };
+  // Thrown to drop a read: the page was hidden while it ran, or a newer read began.
+  const DISCARDED = { discarded: true };
 
-  async function readBoard() {
-    if (isHidden()) throw PAUSED; // the queue may have held this read while the page was hidden
+  async function readBoard(mine) {
+    const dropped = () => interrupted || isHidden() || mine !== generation;
+    if (dropped()) throw DISCARDED;
     const summary = await client.tickets.summary();
-    if (isHidden()) throw PAUSED;
     const stages = summary.stages;
     const needed = [];
     for (const section of SECTIONS) {
       for (const stage of stagesFor(section, stages)) if (!needed.includes(stage.id)) needed.push(stage.id);
     }
     const tickets = new Map();
-    const cursors = new Map();
+    const more = new Map();   // stage id -> the stage has older tickets than the ones read
     let next = 0;
     let failed = false;
     let firstError = null;
     // A small pool, not one request per stage: the SDK refuses calls past its in-flight budget.
     async function worker() {
-      // A failure stops new work. The worker returns, so every started request settles first.
-      while (!failed && !isHidden() && next < needed.length) {
+      // A failure or an interruption stops new work. Started requests still settle before the
+      // workers return, so a retry never stacks on reads in flight.
+      while (!failed && !dropped() && next < needed.length) {
         const id = needed[next++];
         try {
-          let page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT });
-          let items = page.items;
-          let cursor = page.nextCursor || null;
-          // A refresh reads as deep as the viewer asked, one page after another, up to the cap.
-          for (let n = 0; n < Math.min(depth.get(id) || 0, MAX_EXTRA_PAGES) && cursor && !failed && !isHidden(); n += 1) {
-            page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT, cursor });
-            items = items.concat(page.items);
-            cursor = page.nextCursor || null;
-          }
-          tickets.set(id, items);
-          cursors.set(id, cursor);
+          const page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT });
+          tickets.set(id, page.items);
+          more.set(id, page.nextCursor != null);
         } catch (error) {
           if (!failed) { failed = true; firstError = error; }
           return;
         }
       }
     }
-    // The workers never reject, so this waits for all of them; only then does the load end and
-    // the gate open, and a retry can't stack on reads still in flight.
     await Promise.all(Array.from({ length: Math.min(READ_POOL, needed.length) }, worker));
+    if (dropped()) throw DISCARDED; // part of the board may be missing; never publish it
     if (failed) throw firstError;
-    if (isHidden()) throw PAUSED; // part of the board is missing: keep the last one, read on show
-    return { stages, tickets, cursors, at: Date.now() / 1000 };
+    return { stages, tickets, more, at: Date.now() / 1000 };
   }
 
   // Maps a failed read to what the page says. It never names a cause it cannot know.
@@ -364,32 +359,29 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     }
   }
 
-  // One read or older-page request runs at a time, so a refresh and "Check older tickets" can't
-  // replace each other's result; the one that arrives second waits and sees the first's depth.
-  let gate = Promise.resolve();
-  function exclusive(task) {
-    const run = gate.then(task, task);
-    gate = run.then(() => {}, () => {});
-    return run;
-  }
-
   function load() {
     if (inflight) return inflight;
     if (isHidden()) { render(); return Promise.resolve(); } // read when shown
-    inflight = exclusive(async () => {
+    generation += 1;
+    const mine = generation;
+    interrupted = false;
+    let retryNow = false;
+    inflight = (async () => {
       try {
         // Opened on its own or without tickets.read: there is no project to read.
         if (client.tickets.canRead === false) {
           failure = { kind: "unsupported" };
           return;
         }
-        board = await readBoard();
-        olderFailed.clear(); // a read that worked ends any older-page failure notice
+        board = await readBoard(mine);
         failure = null;
         failures = 0;
       } catch (error) {
-        // A read refused as the page was hidden is no failure: it is read again when shown.
-        if (error === PAUSED || (hostVisibility && isHidden())) return;
+        if (error === DISCARDED || (hostVisibility && isHidden())) {
+          // Not a failure: the last complete board stays, and the page reads again once it is shown.
+          retryNow = !isHidden();
+          return;
+        }
         failures += 1;
         const info = describe(error);
         // A retryable failure is shown only after a few tries: the Home tab may just be off screen.
@@ -400,8 +392,9 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
         inflight = null;
         render();
         schedule(); // armed here, after every read, so a failed first read still retries
+        if (retryNow) load(); // hidden and shown again during the read: start over at once
       }
-    });
+    })();
     return inflight;
   }
 
@@ -428,8 +421,12 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     failures = 0;
     load(); // the SDK shares identical reads made within a few seconds
   }
-  document.addEventListener("visibilitychange", shown);
-  if (hostVisibility) client.ui.onVisibilityChange((visible) => { if (visible) shown(); });
+  function visibilityChanged() {
+    if (isHidden()) interrupted = true; // a read that overlaps a hide is dropped, even if shown again
+    else shown();
+  }
+  document.addEventListener("visibilitychange", visibilityChanged);
+  if (hostVisibility) client.ui.onVisibilityChange(visibilityChanged);
 
   /* ---- rendering ---- */
   function skeleton() {
@@ -479,61 +476,20 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     const stages = stagesFor(section, board.stages);
     let items = [];
     let truncated = false;
-    let read = 0; // tickets read for this section so far, whatever the filter keeps
     for (const stage of stages) {
       const loaded = board.tickets.get(stage.id) || [];
-      read += loaded.length;
       for (const t of loaded) items.push({ t, stage });
-      if (board.cursors.get(stage.id)) truncated = true;
+      if (board.more.get(stage.id)) truncated = true;
     }
     items.sort((a, b) => b.t.updatedAt - a.t.updatedAt);
     if (section.recentDays) items = items.filter((x) => x.t.updatedAt >= now - section.recentDays * 86400);
     if (section.filter) items = items.filter((x) => section.filter(x.t));
     if (section.skipShown) items = items.filter((x) => !shown.has(x.t.id));
-    return { items, truncated, read };
-  }
-
-  // One more page for each of the section's stages that has one, only when the viewer asks.
-  function loadOlder(index) {
-    if (paging || !board) return;
-    paging = true;
-    olderFailed.delete(index);
-    render();
-    return exclusive(async () => {
-      const current = board;
-      try {
-        for (const stage of stagesFor(SECTIONS[index], current.stages)) {
-          if (isHidden()) return; // asked again after the page is shown
-          const cursor = current.cursors.get(stage.id);
-          if (!cursor) continue;
-          const page = await client.tickets.list({ stageId: stage.id, limit: LIST_LIMIT, cursor });
-          current.tickets.set(stage.id, (current.tickets.get(stage.id) || []).concat(page.items));
-          current.cursors.set(stage.id, page.nextCursor || null);
-          depth.set(stage.id, (depth.get(stage.id) || 0) + 1);
-        }
-        expanded.add(index);
-      } catch (error) {
-        // A read refused because the page was hidden is no failure; the cursor stays for another try.
-        if (!(hostVisibility && isHidden())) {
-          const info = describe(error);
-          // Retryable failures offer "try again" beside the button; the rest end the page's reads.
-          if (info.kind === "retry") olderFailed.add(index);
-          else { failure = info; schedule(); } // no refresh follows an error that would repeat
-        }
-      } finally {
-        paging = false;
-        render();
-      }
-    });
-  }
-
-  function olderButton(index) {
-    return h("button", { type: "button", class: "omni-button omni-button--secondary", disabled: paging, onclick: () => loadOlder(index) },
-      olderFailed.has(index) ? "Couldn't load, try again" : paging ? "Checking…" : "Check older tickets");
+    return { items, truncated };
   }
 
   function sectionCard(section, shown, index) {
-    const { items, truncated, read } = sectionTickets(section, shown);
+    const { items, truncated } = sectionTickets(section, shown);
     const open = expanded.has(index);
     const limit = section.limit || 6;
     const visible = open ? items : items.slice(0, limit);
@@ -546,19 +502,17 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
       section.hint && h("span", { class: "ov-hint" }, section.hint));
     let body;
     if (items.length === 0) {
-      // Only the newest tickets were read when more remain, so an empty list is not "nothing".
-      const [headline, sentence] = truncated
-        ? ["No match in the " + read + " tickets read so far", "Older tickets may still match."]
-        : section.empty || ["Nothing here", ""];
+      // Only the newest tickets of a stage are read, so with more behind them an empty list is not "nothing".
+      const [headline, sentence] = truncated ? INCOMPLETE : section.empty || ["Nothing here", ""];
       body = h("div", { class: "ov-empty" }, svg(truncated ? ART.search : ART[section.art] || ART.tray),
-        h("div", {}, h("p", {}, h("strong", {}, headline), sentence), truncated && olderButton(index)));
+        h("div", {}, h("p", {}, h("strong", {}, headline), sentence)));
     } else {
       body = [
         h("ul", { class: "ov-rows" }, visible.map((x) => ticketRow(x.t, section.stages === "open" || section.stages === "all" ? x.stage : null))),
         !open && items.length > limit && h("button", { type: "button", class: "ov-more", onclick: () => { expanded.add(index); render(); } },
           "Show " + (items.length - limit) + " more"),
-        (open || items.length <= limit) && truncated && h("div", { class: "ov-older" }, olderButton(index)),
-        open && !truncated && items.length > limit && h("button", { type: "button", class: "ov-more", onclick: () => { expanded.delete(index); render(); } }, "Show fewer"),
+        truncated && h("p", { class: "ov-older" }, INCOMPLETE.join(" ")),
+        open && items.length > limit && h("button", { type: "button", class: "ov-more", onclick: () => { expanded.delete(index); render(); } }, "Show fewer"),
       ];
     }
     return h("section", { class: "ov-section", "aria-labelledby": id }, head, body);

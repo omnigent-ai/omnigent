@@ -193,45 +193,24 @@ def test_a_board_with_nine_queried_stages_loads_within_the_request_budget(tmp_pa
     assert seen["reads"] == 10  # the summary and nine stage lists
 
 
-def test_a_match_beyond_the_first_page_is_never_reported_as_all_clear(tmp_path: Path) -> None:
-    # 51 tickets, newest created first: the only open question is the oldest-created one.
+def test_a_stage_with_more_than_one_page_is_never_reported_as_all_clear(tmp_path: Path) -> None:
+    # 51 tickets: the only open question is the oldest-created one, beyond the 50 that are read.
     items = [_ticket("open", f"Sample ticket {n}") for n in range(50)]
     items.append(_ticket("open", "Sample old question", needsInput=True))
-    seen = _run(tmp_path, _seed(items), [{"click": "Check older tickets"}])
-    first = seen["first"]
-    assert "You're all caught up" not in first["text"]
-    assert "No match in the 50 tickets read so far" in first["text"]
-    assert "Check older tickets" in first["text"]
-    after = seen["click#0"]
-    assert "Sample old question" in after["text"] and "No match in the" not in after["text"]
-    assert after["reads"] > first["reads"]  # one more page read, only because the viewer asked
-
-
-@pytest.mark.parametrize("stage_id", ["open", "constructor", "__proto__"])
-def test_a_refresh_reads_as_deep_as_the_viewer_asked(tmp_path: Path, stage_id: str) -> None:
-    # Stage ids come from the project, so inherited property names must work as ids too.
-    stages = [{**stage, "id": stage_id} if stage["id"] == "open" else stage for stage in STAGES]
-    items = [_ticket(stage_id, f"Sample ticket {n}") for n in range(50)]
-    items.append(_ticket(stage_id, "Sample old question", needsInput=True))
-    seen = _run(tmp_path, _seed(items, stages), [{"click": "Check older tickets"}, "fire"])
-    clicked, refreshed = seen["click#0"], seen["fire#1"]
-    assert "Sample old question" in clicked["text"]
-    assert "Sample old question" in refreshed["text"], "the older match survives the refresh"
-    # The summary, the four stage lists, and the one older page of the open stage.
-    assert refreshed["reads"] - clicked["reads"] == 6
-    assert refreshed["timers"] == 1
-
-
-def test_a_refresh_stops_at_five_pages_a_stage_and_offers_the_search_again(tmp_path: Path) -> None:
-    items = [_ticket("open", f"Sample ticket {n}") for n in range(250)]
-    items.append(_ticket("open", "Sample deep question", needsInput=True))  # on the sixth page
-    seen = _run(tmp_path, _seed(items), [{"click": "Check older tickets"}] * 5 + ["fire"])
-    deepest, refreshed = seen["click#4"], seen["fire#5"]
-    assert "Sample deep question" in deepest["text"]
-    # Summary, four stage lists, and four older pages of the open stage: the ceiling.
-    assert refreshed["reads"] - deepest["reads"] == 9
-    assert "Sample deep question" not in refreshed["text"]
-    assert "Check older tickets" in refreshed["text"]
+    seen = _run(tmp_path, _seed(items))["first"]
+    needs, progress, opened, shipped = seen["sectionTexts"]
+    for text in (needs, opened):  # the sections that read the stage with more behind it
+        assert "Only the newest 50 tickets per stage are checked here." in text
+        assert "The Board has the rest." in text
+    assert "all caught up" not in needs and "Needs you 0+" in needs  # the + says it was partial
+    assert "Open 50+" in opened
+    assert "Nothing in progress" in progress and "Nothing shipped" in shipped  # complete reads
+    assert "Check older" not in seen["text"] and seen["reads"] == 5  # one page per stage, no more
+    # A section whose stages are all complete still says it is complete.
+    complete = _run(tmp_path, _seed([_ticket("in_progress", "Sample task")]))["first"]
+    assert (
+        "You're all caught up" in complete["text"] and "Board has the rest" not in complete["text"]
+    )
 
 
 def test_a_failed_stage_read_waits_for_the_others_before_a_retry_can_start(tmp_path: Path) -> None:
@@ -262,36 +241,6 @@ def test_a_failed_stage_read_waits_for_the_others_before_a_retry_can_start(tmp_p
     final = result["wait#6"]
     assert final["listPeak"] <= 3
     assert "Sample task" in final["text"] and "Couldn't" not in final["text"]
-
-
-def test_a_refresh_that_overlaps_an_older_page_read_keeps_both_results(tmp_path: Path) -> None:
-    items = [_ticket("open", f"Sample ticket {n}") for n in range(50)]
-    items.append(_ticket("open", "Sample old question", needsInput=True))
-    seen = _run(
-        tmp_path,
-        _seed(items),
-        [
-            {"host": {"latencyMs": 600}},
-            {"click": "Check older tickets"},
-            {"host": {"latencyMs": 0}},  # the refresh would now be answered before the older page
-            "fire",
-            {"wait": 1500},
-        ],
-    )
-    final = seen["wait#4"]
-    assert "Sample old question" in final["text"]
-    assert "No match in the" not in final["text"]
-    assert final["timers"] == 1
-
-
-def test_a_recently_updated_old_ticket_beyond_the_first_page_can_be_found(tmp_path: Path) -> None:
-    items = [
-        _ticket("done", f"Sample finished {n}", updatedAgoSeconds=86400 * 30) for n in range(50)
-    ]
-    items.append(_ticket("done", "Sample old but touched today", updatedAgoSeconds=60))
-    seen = _run(tmp_path, _seed(items), [{"click": "Check older tickets"}])
-    assert "Nothing shipped this week" not in seen["first"]["text"]
-    assert "Sample old but touched today" in seen["click#0"]["text"]
 
 
 def test_a_read_refused_while_hidden_waits_quietly_then_loads(tmp_path: Path) -> None:
@@ -373,58 +322,6 @@ def test_hiding_the_page_during_the_first_read_is_quiet_and_recovers_when_shown(
     assert shown["timers"] == 1
 
 
-def test_hiding_during_an_older_page_read_is_no_failure_and_a_real_failure_clears_on_refresh(
-    tmp_path: Path,
-) -> None:
-    items = [_ticket("open", f"Sample ticket {n}") for n in range(50)]
-    items.append(_ticket("open", "Sample old question", needsInput=True))
-    hidden = _run(
-        tmp_path,
-        _seed(items),
-        [
-            {"host": {"latencyMs": 300}},
-            {"click": "Check older tickets"},
-            "hostHide",
-            {"wait": 800},
-            "hostShow",
-            {"wait": 1500},
-            {"click": "Check older tickets"},
-            {"wait": 1500},
-        ],
-    )
-    refused = hidden["wait#3"]
-    assert "Couldn't load, try again" not in refused["text"]
-    assert "Check older tickets" in refused["text"]
-    assert "Sample old question" in hidden["wait#7"]["text"]
-    broken = {"method": "tickets.v1.list", "code": "UNAVAILABLE", "count": 1}
-    failed = _run(
-        tmp_path,
-        _seed(items),
-        [{"host": {"failures": [broken]}}, {"click": "Check older tickets"}, "fire"],
-    )
-    assert "Couldn't load, try again" in failed["click#1"]["text"]
-    assert "Couldn't load, try again" not in failed["fire#2"]["text"]
-    refused = {"method": "tickets.v1.list", "code": "INVALID_ARGUMENT", "count": 1}
-    terminal = _run(
-        tmp_path,
-        _seed(items),
-        [{"host": {"failures": [refused]}}, {"click": "Check older tickets"}],
-    )["click#1"]
-    assert (
-        "won't keep trying" in terminal["text"]
-        and "Couldn't load, try again" not in terminal["text"]
-    )
-    later = _run(
-        tmp_path,
-        _seed(items),
-        [{"host": {"failures": [refused]}}, {"click": "Check older tickets"}, "fire"],
-    )
-    assert later["fire#2"]["reads"] == later["click#1"]["reads"], (
-        "no refresh after a terminal error"
-    )
-    assert later["fire#2"]["timers"] == 0
-
-
 def test_a_summary_that_arrives_after_the_page_is_hidden_starts_no_more_reads(
     tmp_path: Path,
 ) -> None:
@@ -442,6 +339,56 @@ def test_a_summary_that_arrives_after_the_page_is_hidden_starts_no_more_reads(
     assert paused["skeleton"] and "Couldn't" not in paused["text"] and paused["timers"] == 0
     shown = result["wait#3"]
     assert "Sample task" in shown["text"] and shown["reads"] > 1
+
+
+def test_a_read_interrupted_by_hiding_is_dropped_and_retried_with_the_last_board_kept(
+    tmp_path: Path,
+) -> None:
+    items = [
+        _ticket("in_progress", "Sample task"),
+        _ticket("done", "Sample shipped", updatedAgoSeconds=3600),  # the last stage read
+    ]
+    result = _run(
+        tmp_path,
+        _seed(items),
+        [
+            {"host": {"latencyMs": 300}},
+            "fire",  # a refresh starts: its summary and first three stage reads are in flight
+            {"wait": 400},
+            "hide",
+            {"wait": 700},  # the stage reads answer while hidden
+            "show",
+            {"wait": 2500},
+        ],
+    )
+    before = result["first"]
+    hidden = result["wait#4"]
+    assert hidden["text"] == before["text"], "nothing partial was published; the last board stays"
+    assert "Sample shipped" in hidden["text"] and not hidden["skeleton"]
+    assert hidden["timers"] == 0 and hidden["reads"] < before["reads"] + 6
+    final = result["wait#6"]
+    assert "Sample shipped" in final["text"] and "Couldn't" not in final["text"]
+    assert final["reads"] >= hidden["reads"] + 5, "showing the page started a fresh whole read"
+    assert final["timers"] == 1
+
+
+def test_a_transient_failure_after_a_good_board_keeps_it_with_a_notice_that_clears(
+    tmp_path: Path,
+) -> None:
+    failing = {"method": "tickets.v1.summary", "code": "UNAVAILABLE", "count": 3}
+    result = _run(
+        tmp_path,
+        _seed([_ticket("in_progress", "Sample task")]),
+        [{"host": {"failures": [failing]}}, "fire", "fire", "fire", "fire"],
+    )
+    for label in ("fire#1", "fire#2", "fire#3"):
+        assert "Sample task" in result[label]["text"], "the last board stays on screen"
+    assert (
+        "Couldn't refresh the board" not in result["fire#2"]["text"]
+    )  # still within the quiet tries
+    assert "Couldn't refresh the board" in result["fire#3"]["text"]
+    assert "Couldn't refresh the board" not in result["fire#4"]["text"]
+    assert "Sample task" in result["fire#4"]["text"]
 
 
 def test_a_page_hidden_from_the_start_waits_without_an_error_and_reads_when_shown(

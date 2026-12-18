@@ -141,7 +141,7 @@ function click(text) {
       pending.forEach((t) => t.fn());
     } else if (name === "hostHide") host.configure({ hidden: true });
     else if (name === "hostShow") host.configure({ hidden: false });
-    else if (name === "hide") doc.visibilityState = "hidden";
+    else if (name === "hide") { doc.visibilityState = "hidden"; (doc.listeners.visibilitychange || []).forEach((fn) => fn()); }
     else if (name === "show") { doc.visibilityState = "visible"; (doc.listeners.visibilitychange || []).forEach((fn) => fn()); }
     else if (name === "host") host.configure(action.host);
     else if (name === "click") click(action.click);
