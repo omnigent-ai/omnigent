@@ -1,3 +1,4 @@
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { type ComponentProps, useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -23,7 +24,8 @@ vi.mock("@/hooks/useHostSshTarget", () => ({ useHostSshTarget: () => null }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 
 import { useSession } from "@/hooks/useSession";
-import { FilesPanel, revealFolderInFilesPanel } from "./FilesPanel";
+import { SANDBOXED_REASON } from "./BrowseLocationBar";
+import { FilesPanel, fileListStatus, revealFolderInFilesPanel } from "./FilesPanel";
 import { FilesPanelDrawer } from "./FilesPanelDrawer";
 import { FolderTree } from "./FolderTree";
 import { SCROLL_RESTORE_BUDGET_MS } from "./useScrollRestore";
@@ -69,7 +71,13 @@ vi.mock("./WorkspacePicker", async (importOriginal) => ({
 }));
 
 // The panel reads the session's host to point the directory browser at it.
-vi.mock("@/hooks/useSession", () => ({
+let sandboxStarting = false;
+vi.mock("@/hooks/useSessionReconnect", () => ({
+  useSandboxStarting: () => sandboxStarting,
+}));
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(() => ({ session: { hostId: "host_test" } })),
 }));
 
@@ -201,6 +209,7 @@ function renderPanel({
   reachable = null,
   onFileSelect = vi.fn(),
   listsLoaded = true,
+  environment,
 }: {
   conversationId: string;
   flatView?: boolean;
@@ -220,6 +229,8 @@ function renderPanel({
   onFileSelect?: (path: string) => void;
   /** False: both list queries are disabled and hold no data (nothing could serve them). */
   listsLoaded?: boolean;
+  /** The environment query's state; defaults to a loaded environment. */
+  environment?: { data: unknown; isLoading: boolean; isError: boolean; error: Error | null };
 }) {
   useAllFilesMock.mockReturnValue(
     listsLoaded
@@ -232,7 +243,10 @@ function renderPanel({
       : (unloadedResult() as ReturnType<typeof useWorkspaceChangedFiles>),
   );
   useDirectoryMock.mockReturnValue(directoryResult());
-  useEnvironmentMock.mockReturnValue(environmentResult(workingDir, reachable));
+  useEnvironmentMock.mockReturnValue(
+    (environment as ReturnType<typeof useWorkspaceEnvironment> | undefined) ??
+      environmentResult(workingDir, reachable),
+  );
   useSearchMock.mockReturnValue(
     searchResult(treeSearchResults, isSearching, isSearchPlaceholder, isSearchTruncated),
   );
@@ -412,6 +426,63 @@ describe("FilesPanel hidden-files toggle icon", () => {
   });
 });
 
+describe("FilesPanel before the workspace environment answers", () => {
+  const environment = (state: { isLoading?: boolean; error?: Error }) => ({
+    data: undefined,
+    isLoading: state.isLoading ?? false,
+    isError: state.error !== undefined,
+    error: state.error ?? null,
+  });
+
+  it.each([false, true])(
+    "says it's loading, not that the list is empty (flatView=%s)",
+    (flatView) => {
+      renderPanel({
+        conversationId: "conv_env_pending",
+        flatView,
+        files: [],
+        listsLoaded: false,
+        environment: environment({ isLoading: true }),
+      });
+
+      expect(screen.getByText("Loading…")).toBeInTheDocument();
+      expect(screen.queryByText("No files in workspace")).not.toBeInTheDocument();
+      expect(screen.queryByText("No workspace changes yet")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([false, true])("shows why the environment failed (flatView=%s)", (flatView) => {
+    renderPanel({
+      conversationId: "conv_env_failed",
+      flatView,
+      files: [],
+      listsLoaded: false,
+      environment: environment({ error: new Error("environment unavailable") }),
+    });
+
+    expect(screen.getByText("Failed to load: environment unavailable")).toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      "the environment has loaded",
+      { data: undefined, isLoading: true, isError: false, error: null },
+      { data: {}, isLoading: false, isError: true, error: new Error("refetch failed") },
+    ],
+    [
+      "the list has data",
+      { data: { data: [] }, isLoading: false, isError: false, error: null },
+      { data: undefined, isLoading: false, isError: true, error: new Error("unavailable") },
+    ],
+  ])("keeps a list's own state once %s", (_case, list, environmentStatus) => {
+    expect(fileListStatus(list, environmentStatus)).toEqual({
+      isLoading: list.isLoading,
+      isError: false,
+      error: null,
+    });
+  });
+});
+
 describe("FilesPanel on an asleep sandbox", () => {
   it.each([true, false])(
     "says the sandbox is offline instead of an empty workspace (flatView=%s)",
@@ -425,12 +496,55 @@ describe("FilesPanel on an asleep sandbox", () => {
     },
   );
 
+  it("says the sandbox is starting while Reconnect host wakes it", () => {
+    useAsleepMock.mockReturnValue(true);
+    sandboxStarting = true;
+    try {
+      renderPanel({ conversationId: "conv_asleep", files: [], listsLoaded: false });
+      expect(screen.getByRole("status")).toHaveTextContent("Starting sandbox…");
+      expect(screen.queryByText("Send a message in the chat to start it again.")).toBeNull();
+    } finally {
+      sandboxStarting = false;
+    }
+  });
+
   it("keeps showing a list cached before the sandbox went offline", () => {
     useAsleepMock.mockReturnValue(true);
     renderPanel({ conversationId: "conv_asleep", files: [file("README.md")] });
 
     expect(screen.getByText("README.md")).toBeInTheDocument();
     expect(screen.queryByText("Sandbox is offline")).not.toBeInTheDocument();
+  });
+});
+
+describe("FilesPanel while its sandbox launches", () => {
+  afterEach(() => {
+    sandboxStarting = false;
+  });
+
+  it.each([true, false])(
+    "says the sandbox is starting instead of the failed environment read (flatView=%s)",
+    (flatView) => {
+      sandboxStarting = true;
+      renderPanel({
+        conversationId: "conv_launching",
+        flatView,
+        files: [],
+        listsLoaded: false,
+        environment: { data: undefined, isLoading: false, isError: true, error: new Error("409 ") },
+      });
+
+      expect(screen.getByRole("status")).toHaveTextContent("Starting sandbox…");
+      expect(screen.queryByText(/Failed to load/)).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps showing a list that loaded while the sandbox starts", () => {
+    sandboxStarting = true;
+    renderPanel({ conversationId: "conv_launching", files: [file("README.md")] });
+
+    expect(screen.getByText("README.md")).toBeInTheDocument();
+    expect(screen.queryByText("Starting sandbox…")).not.toBeInTheDocument();
   });
 });
 
@@ -1435,6 +1549,19 @@ describe("FilesPanel scroll position persistence", () => {
     return { result, section };
   }
 
+  it("windows the Changes list against the same scroll container", () => {
+    const { container } = renderPanel({
+      conversationId: "conv_scroll_changes",
+      flatView: true,
+      files: [],
+      changedFiles: [changedFile("src/app.ts")],
+    });
+
+    const section = container.querySelector("section");
+    expect(section).not.toBeNull();
+    expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].getScrollElement()).toBe(section);
+  });
+
   it("restores the saved scroll position when returning to a conversation", () => {
     const files = Array.from({ length: 50 }, (_, i) => file(`file-${i}.ts`));
 
@@ -1565,10 +1692,10 @@ describe("FilesPanel browse location", () => {
     roots: [{ path: "/home/user/proj", access: "write", origin: "cwd" }],
   };
 
-  it("stays a plain label when the session has nowhere else to go", () => {
+  it("stays a plain label when the session has nowhere else to go", async () => {
     // A confined agent with no declared grants can only ever see its
-    // workspace, so the navigation affordance must not appear at all --
-    // the panel looks exactly as it did before this control existed.
+    // workspace, so the path browser must not appear, and the up-arrow
+    // says why it can't leave the workspace.
     renderPanel({
       conversationId: "conv_confined",
       files: [],
@@ -1578,7 +1705,20 @@ describe("FilesPanel browse location", () => {
 
     expect(screen.queryByTestId("browse-location-path")).toBeNull();
     expect(screen.getByText("proj")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Go to parent folder" })).toBeDisabled();
+    const up = screen.getByRole("button", { name: "Go to parent folder" });
+    expect(up).toHaveAttribute("aria-disabled", "true");
+    act(() => up.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(SANDBOXED_REASON);
+
+    fireEvent.pointerDown(up);
+    fireEvent.click(up);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(SANDBOXED_REASON);
+    expect(screen.getByText("proj")).toBeInTheDocument();
+    expect(useAllFilesMock).not.toHaveBeenCalledWith(
+      "conv_confined",
+      expect.anything(),
+      "/home/user",
+    );
   });
 
   it("shows the full path, clickable, when the session is unconfined", () => {

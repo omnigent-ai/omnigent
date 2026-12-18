@@ -219,6 +219,25 @@ def test_invalid_public_callback_url_is_rejected(url):
         McpRegistryConfig(public_url=url, services=[])
 
 
+def test_env_catalog_uses_the_credential_cipher(db_uri, tmp_path, monkeypatch):
+    from omnigent.server import mcp_registry
+
+    monkeypatch.delenv("OMNIGENT_MCP_REGISTRY", raising=False)
+    assert mcp_registry.build_mcp_registry_from_env(db_uri) is None
+
+    catalog = tmp_path / "mcp-registry.yaml"
+    catalog.write_text(json.dumps({"services": [service().model_dump()]}))
+    monkeypatch.setenv("OMNIGENT_MCP_REGISTRY", str(catalog))
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda: None)
+    with pytest.raises(ValueError, match="cipher"):
+        mcp_registry.build_mcp_registry_from_env(db_uri)
+
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", _FakeCipher)
+    registry = mcp_registry.build_mcp_registry_from_env(db_uri)
+    assert isinstance(registry.store, CredentialStore)
+    assert list(registry.services) == ["tracker"]
+
+
 @pytest.mark.asyncio
 async def test_existing_provider_resolver_is_reused(registry):
     from omnigent.connections.github import GithubConnectionStore
@@ -283,6 +302,97 @@ async def test_http_permission_failure_after_successful_discovery(registry, monk
         await registry.execute("tracker", "alice", SimpleNamespace(), tool="read_ticket")
     assert "private-test-token" not in str(failure.value)
     assert calls.count("tools/call") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_count", [32, 256])
+async def test_catalog_allowlist_filtering_has_linear_comparison_cost(monkeypatch, tool_count):
+    comparisons = 0
+
+    class CountedName(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__eq__(other)
+
+    names = [f"tool_{index}" for index in range(tool_count)]
+    entry = service(auth="none", tools=list(reversed(names)))
+    # Preserve string equality and hashing while counting the filtering work.
+    entry.tools = [CountedName(name) for name in [*entry.tools, names[0], "missing"]]
+    registry = McpRegistry(McpRegistryConfig(services=[entry]), None)
+    pages = {
+        None: {"tools": [], "nextCursor": "first"},
+        "first": {
+            "tools": [
+                {"name": name, "inputSchema": {"type": "object"}}
+                for name in [*names[: tool_count // 2], "blocked_first"]
+            ],
+            "nextCursor": "last",
+        },
+        "last": {
+            "tools": [
+                {"name": name, "inputSchema": {"type": "object"}}
+                for name in ["blocked_last", *names[tool_count // 2 :], names[0]]
+            ]
+        },
+    }
+    cursors = []
+
+    def upstream(request):
+        if request.method == "GET":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        if message["method"] == "initialize":
+            result = {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "catalog-test", "version": "1"},
+            }
+        else:
+            cursor = message.get("params", {}).get("cursor")
+            cursors.append(cursor)
+            result = pages[cursor]
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    client_type = httpx.AsyncClient
+    # Keep the real registry and MCP client, replacing only the upstream HTTP service.
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(upstream), **kwargs),
+    )
+    tools = await registry.execute("tracker", "alice", SimpleNamespace())
+    assert [tool.name for tool in tools] == [*names, names[0]]
+    assert cursors == [None, "first", "last"]
+    assert 0 < comparisons <= 3 * tool_count + 10, comparisons
+
+    # A subsequent discovery must use the current allowlist, not a stale index.
+    entry.tools = ["blocked_last"]
+    updated = await registry.execute("tracker", "alice", SimpleNamespace())
+    assert [tool.name for tool in updated] == ["blocked_last"]
+
+
+@pytest.mark.parametrize(
+    "selected,expected",
+    [
+        (None, {"read_ticket", "delete_ticket"}),
+        ([], set()),
+        (["read_ticket"], {"read_ticket"}),
+        (["read_ticket", "read_ticket", "unlisted"], {"read_ticket"}),
+        (["unlisted"], set()),
+        (["READ_TICKET"], set()),
+    ],
+)
+def test_allowed_tool_names_preserves_session_restrictions(selected, expected):
+    entry = service(tools=["read_ticket", "delete_ticket", "read_ticket"])
+    assert entry.allowed_tool_names(selected) == expected
+    assert entry.tools == ["read_ticket", "delete_ticket", "read_ticket"]
+    entry.tools.append("added")
+    assert entry.allowed_tool_names() == {"read_ticket", "delete_ticket", "added"}
 
 
 @pytest.mark.asyncio
@@ -791,3 +901,27 @@ async def test_refresh_locks_release_after_waiters_finish_or_cancel(registry, mo
     await asyncio.sleep(0)
     gc.collect()
     assert not registry._locks
+
+
+async def test_tls_context_reuses_the_bundle_and_rereads_an_operator_ca(monkeypatch):
+    from omnigent.server import mcp_registry
+
+    built: list[object] = []
+
+    def build(**_kwargs):
+        built.append(object())
+        return built[-1]
+
+    monkeypatch.setattr(mcp_registry.httpx, "create_ssl_context", build)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    mcp_registry._bundled_tls_context.cache_clear()
+    try:
+        assert await mcp_registry._tls_context() is await mcp_registry._tls_context()
+        assert len(built) == 1
+        monkeypatch.setenv("SSL_CERT_DIR", "/opt/work/operator-ca")
+        first, second = await mcp_registry._tls_context(), await mcp_registry._tls_context()
+        assert first is not second
+        assert len(built) == 3
+    finally:
+        mcp_registry._bundled_tls_context.cache_clear()

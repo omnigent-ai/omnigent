@@ -1,8 +1,13 @@
 // Pure helpers for CodeViewer: file-type detection and DOM→offset mapping.
 // No React imports — these are plain functions, easy to unit-test in isolation.
 
+import type { Element as HastElement, ElementContent, Root } from "hast";
 import type { BundledLanguage } from "shiki";
 import type { ResolvedThemeMode } from "@/components/theme/themeMode";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
+import { isVideoFile } from "@/lib/video";
+
+import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 
 // ---------------------------------------------------------------------------
 // Shared selection type
@@ -51,13 +56,150 @@ export const MONACO_SPLIT_BREAKPOINT = 900;
  */
 export const SPLIT_DIFF_MIN_WIDTH = 920;
 
+/** Maximum UTF-8 byte size for opening Markdown in the rich editor. */
 export const MAX_RICH_MARKDOWN_BYTES = 1024 * 1024;
 
-/** Use source for large Markdown to bound the initial rich-rendering work. */
+/** Maximum UTF-8 byte size for opening Markdown in the rendered preview. */
+export const MAX_PREVIEW_MARKDOWN_BYTES = 1024 * 1024;
+
+/** Above this UTF-8 byte size, Preview uses chunks without comment anchors and shows the edit hint. */
+export const MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES = 256 * 1024;
+
+export function isMarkdownTooLargeForCommentablePreview(lang: string, content: string): boolean {
+  return (
+    lang === "markdown" &&
+    new TextEncoder().encode(content).byteLength > MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES
+  );
+}
+
+/** Above the rich-editor ceiling, Markdown opens in Preview when available, otherwise in Source. */
 export function isMarkdownTooLargeForRichView(lang: string, content: string): boolean {
   return (
     lang === "markdown" && new TextEncoder().encode(content).byteLength > MAX_RICH_MARKDOWN_BYTES
   );
+}
+
+/** Markdown above the preview ceiling has no Preview option and opens in Source. */
+export function isMarkdownTooLargeForPreview(lang: string, content: string): boolean {
+  return (
+    lang === "markdown" && new TextEncoder().encode(content).byteLength > MAX_PREVIEW_MARKDOWN_BYTES
+  );
+}
+
+interface HastNode {
+  type: string;
+  children?: readonly HastNode[];
+}
+
+/** True when a rehype tree holds raw HTML that rehype-raw must parse. */
+export function hasRawHtmlNode(node: HastNode): boolean {
+  return node.type === "raw" || (node.children?.some(hasRawHtmlNode) ?? false);
+}
+
+/** Top-level elements per `content-visibility` chunk of a deferred Markdown preview. */
+export const MARKDOWN_CHUNK_BLOCKS = 32;
+const MARKDOWN_BLOCK_ESTIMATE_REM = 2.5;
+
+/**
+ * Rehype plugin: wrap every run of {@link MARKDOWN_CHUNK_BLOCKS} top-level elements in
+ * `<div data-md-chunk>` so one `content-visibility` box covers many blocks, not one each.
+ */
+export function rehypeChunkBlocks() {
+  return (tree: Root) => {
+    const chunks: HastElement[] = [];
+    let current: ElementContent[] = [];
+    let blocks = 0;
+    const flush = () => {
+      if (current.length === 0) return;
+      chunks.push({
+        type: "element",
+        tagName: "div",
+        properties: {
+          dataMdChunk: "",
+          style: `contain-intrinsic-size:auto ${blocks * MARKDOWN_BLOCK_ESTIMATE_REM}rem`,
+        },
+        children: current,
+      });
+      current = [];
+      blocks = 0;
+    };
+    // A Markdown tree has no doctype, so every root child can sit inside a div.
+    for (const node of tree.children as ElementContent[]) {
+      current.push(node);
+      if (node.type === "element") blocks += 1;
+      if (blocks === MARKDOWN_CHUNK_BLOCKS) flush();
+    }
+    flush();
+    tree.children = chunks;
+  };
+}
+
+/**
+ * LRU of built values bounded by entry count and by the total length of their keys (for a
+ * rendered preview the key holds its source, so this caps the source kept alive). A build
+ * that throws caches nothing; a key longer than `maxSize` is built but not kept.
+ */
+export function createLruCache<V>(maxEntries: number, maxSize: number) {
+  const entries = new Map<string, V>();
+  let size = 0;
+  return (key: string, build: () => V): V => {
+    if (entries.has(key)) {
+      const hit = entries.get(key) as V;
+      entries.delete(key);
+      entries.set(key, hit);
+      return hit;
+    }
+    const value = build();
+    if (key.length > maxSize) return value;
+    entries.set(key, value);
+    size += key.length;
+    for (const oldest of entries.keys()) {
+      if (entries.size <= maxEntries && size <= maxSize) break;
+      entries.delete(oldest);
+      size -= oldest.length;
+    }
+    return value;
+  };
+}
+
+export type PreviewableViewMode = "editor" | "preview" | "source";
+
+/**
+ * Resolve the surface a file opens on. Markdown opens in the rich editor on every
+ * visit, and a mode picked during the visit applies only to it. Markdown above the rich
+ * ceiling opens in Preview where Preview is available and otherwise in source; HTML and notebooks have no rich editor, so "editor" means Preview.
+ */
+export function resolveFileViewMode({
+  isPreviewable,
+  lang,
+  largeMarkdown,
+  markdownVisitMode,
+  deepLinkedComment,
+  previewHidesComments = false,
+  preference,
+}: {
+  isPreviewable: boolean;
+  lang: string;
+  largeMarkdown: boolean;
+  /** Preview/Source picked during this visit to a large Markdown file. */
+  markdownVisitMode?: PreviewableViewMode;
+  /** A ?comment= link targets this file and needs a surface that shows anchors. */
+  deepLinkedComment: boolean;
+  /** The preview can't show comment anchors (a data table or chart), so such a link opens source. */
+  previewHidesComments?: boolean;
+  preference: PreviewableViewMode;
+}): PreviewableViewMode {
+  if (!isPreviewable) return "source";
+  if (deepLinkedComment && previewHidesComments) return "source";
+  // Markdown ignores the shared preference: a Source pick on one file (or on an
+  // HTML file) must not make every later Markdown file open in Source.
+  if (lang === "markdown" && markdownVisitMode) {
+    // An Edit picked before the size resolved means editable source for large files.
+    return largeMarkdown && markdownVisitMode === "editor" ? "source" : markdownVisitMode;
+  }
+  if (lang === "markdown" && largeMarkdown) return deepLinkedComment ? "source" : "preview";
+  if (lang === "markdown") return "editor";
+  return preference === "editor" ? "preview" : preference;
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +358,42 @@ export function isModelFile(path: string, contentType?: string | null): boolean 
   return getModelFormat(path, contentType) !== null;
 }
 
+/** Options for the preview predicates; Vega-Lite charts preview only while `vega_lite_charts` is on. */
+export interface RichPreviewOptions {
+  chartsEnabled: boolean;
+}
+
+/** HTML, notebooks, delimited tables and Vega-Lite charts: a preview with a Preview/Source toggle. */
+export function hasPreviewSourceToggle(
+  path: string,
+  { chartsEnabled }: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "html" ||
+    isNotebookPath(path) ||
+    isDataTablePath(path) ||
+    (chartsEnabled && isVegaLitePath(path))
+  );
+}
+
+/** Whether the app's file viewer shows `path` as something other than plain source text. */
+export function hasRichPreview(
+  path: string,
+  contentType: string | null | undefined,
+  options: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "markdown" ||
+    hasPreviewSourceToggle(path, options) ||
+    isImageFile(path, contentType) ||
+    isPdfFile(path, contentType) ||
+    isVideoFile(path, contentType) ||
+    isModelFile(path, contentType) ||
+    isSpreadsheetPath(path) ||
+    isBinaryPath(path)
+  );
+}
+
 /**
  * Theme-derived appearance for the 3D model preview, keyed by the app's
  * resolved light/dark mode.
@@ -269,94 +447,98 @@ export function modelViewerTheme(resolved: ResolvedThemeMode): ModelViewerTheme 
   return MODEL_VIEWER_THEMES[resolved];
 }
 
+/** The Shiki language for each file extension the viewer highlights. */
+export const LANGUAGE_BY_EXTENSION: Readonly<Record<string, BundledLanguage>> = {
+  js: "javascript",
+  jsx: "jsx",
+  ts: "typescript",
+  tsx: "tsx",
+  py: "python",
+  rs: "rust",
+  go: "go",
+  java: "java",
+  scala: "scala",
+  sc: "scala",
+  kt: "kotlin",
+  kts: "kotlin",
+  groovy: "groovy",
+  gradle: "groovy",
+  clj: "clojure",
+  cljs: "clojure",
+  cljc: "clojure",
+  ex: "elixir",
+  exs: "elixir",
+  erl: "erlang",
+  hrl: "erlang",
+  hs: "haskell",
+  ml: "ocaml",
+  mli: "ocaml",
+  rb: "ruby",
+  php: "php",
+  swift: "swift",
+  dart: "dart",
+  lua: "lua",
+  pl: "perl",
+  pm: "perl",
+  r: "r",
+  jl: "julia",
+  cs: "csharp",
+  c: "c",
+  cpp: "cpp",
+  cc: "cpp",
+  cxx: "cpp",
+  h: "c",
+  hpp: "cpp",
+  hh: "cpp",
+  m: "objective-c",
+  mm: "objective-c",
+  css: "css",
+  scss: "scss",
+  less: "less",
+  html: "html",
+  htm: "html",
+  xml: "xml",
+  svg: "xml",
+  vue: "vue",
+  svelte: "svelte",
+  astro: "astro",
+  json: "json",
+  jsonc: "json",
+  yaml: "yaml",
+  yml: "yaml",
+  toml: "toml",
+  ini: "ini",
+  cfg: "ini",
+  md: "markdown",
+  markdown: "markdown",
+  // MDX opens in the Markdown views, which show its JSX as inert text.
+  mdx: "markdown",
+  tex: "latex",
+  sh: "bash",
+  bash: "bash",
+  zsh: "bash",
+  ps1: "powershell",
+  bat: "bat",
+  cmd: "bat",
+  sql: "sql",
+  graphql: "graphql",
+  gql: "graphql",
+  proto: "proto",
+  dockerfile: "dockerfile",
+  diff: "diff",
+  patch: "diff",
+  csv: "csv",
+  cmake: "cmake",
+};
+
 export function detectLang(path: string): BundledLanguage | "text" {
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
-  const map: Record<string, BundledLanguage> = {
-    js: "javascript",
-    jsx: "jsx",
-    ts: "typescript",
-    tsx: "tsx",
-    py: "python",
-    rs: "rust",
-    go: "go",
-    java: "java",
-    scala: "scala",
-    sc: "scala",
-    kt: "kotlin",
-    kts: "kotlin",
-    groovy: "groovy",
-    gradle: "groovy",
-    clj: "clojure",
-    cljs: "clojure",
-    cljc: "clojure",
-    ex: "elixir",
-    exs: "elixir",
-    erl: "erlang",
-    hrl: "erlang",
-    hs: "haskell",
-    ml: "ocaml",
-    mli: "ocaml",
-    rb: "ruby",
-    php: "php",
-    swift: "swift",
-    dart: "dart",
-    lua: "lua",
-    pl: "perl",
-    pm: "perl",
-    r: "r",
-    jl: "julia",
-    cs: "csharp",
-    c: "c",
-    cpp: "cpp",
-    cc: "cpp",
-    cxx: "cpp",
-    h: "c",
-    hpp: "cpp",
-    hh: "cpp",
-    m: "objective-c",
-    mm: "objective-c",
-    css: "css",
-    scss: "scss",
-    less: "less",
-    html: "html",
-    htm: "html",
-    xml: "xml",
-    svg: "xml",
-    vue: "vue",
-    svelte: "svelte",
-    astro: "astro",
-    json: "json",
-    jsonc: "json",
-    yaml: "yaml",
-    yml: "yaml",
-    toml: "toml",
-    ini: "ini",
-    cfg: "ini",
-    md: "markdown",
-    markdown: "markdown",
-    tex: "latex",
-    sh: "bash",
-    bash: "bash",
-    zsh: "bash",
-    ps1: "powershell",
-    bat: "bat",
-    cmd: "bat",
-    sql: "sql",
-    graphql: "graphql",
-    gql: "graphql",
-    proto: "proto",
-    dockerfile: "dockerfile",
-    diff: "diff",
-    patch: "diff",
-    csv: "csv",
-    cmake: "cmake",
-  };
   // Files commonly identified by name rather than extension.
   const base = path.split(/[/\\]/).pop()?.toLowerCase() ?? "";
   if (base === "dockerfile") return "dockerfile";
   if (base === "makefile") return "make";
   if (base === "cmakelists.txt") return "cmake";
-  return map[ext] ?? "text";
+  return LANGUAGE_BY_EXTENSION[ext] ?? "text";
 }
 
 // ---------------------------------------------------------------------------
@@ -738,4 +920,15 @@ export function lineOverlapsSelection(
   for (let i = 0; i < lineIdx; i++) lineStart += rawLines[i].length + 1;
   const lineEnd = lineStart + rawLines[lineIdx].length;
   return start <= lineEnd && end > lineStart;
+}
+
+/** Files a diff can't show as text: images, PDFs, video, 3D models, other binaries. */
+export function hasNoTextDiff(path: string): boolean {
+  return (
+    isBinaryPath(path) ||
+    isImageFile(path) ||
+    isPdfFile(path) ||
+    isVideoFile(path) ||
+    isModelFile(path)
+  );
 }

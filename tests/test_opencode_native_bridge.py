@@ -6,6 +6,9 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import threading
 from pathlib import Path
 
@@ -36,6 +39,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     xdg_config_home_for_bridge_dir,
     xdg_data_home_for_bridge_dir,
 )
+from tests._helpers.native_bridge import write_dead_owner_marker
 
 
 @pytest.fixture
@@ -468,7 +472,9 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = prepare_bridge_dir("bridge_owner")
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").splitlines()[0] == str(
+        os.getpid()
+    )
 
 
 def test_prepare_bridge_dir_excludes_concurrent_orphan_prune(
@@ -481,7 +487,7 @@ def test_prepare_bridge_dir_excludes_concurrent_orphan_prune(
     bridge_dir = bridge_dir_for_bridge_id("same-session")
     bridge_dir.mkdir(parents=True)
     owner_marker = bridge_dir / "owner.pid"
-    owner_marker.write_text("999999", encoding="utf-8")
+    write_dead_owner_marker(owner_marker)
     session_data = xdg_data_home_for_bridge_dir(bridge_dir) / "storage" / "session.json"
     session_data.parent.mkdir(parents=True)
     session_data.write_text("preserve me", encoding="utf-8")
@@ -524,7 +530,7 @@ def test_prepare_bridge_dir_excludes_concurrent_orphan_prune(
     assert prepared_paths == [bridge_dir]
     assert bridge_dir.is_dir()
     assert session_data.read_text(encoding="utf-8") == "preserve me"
-    assert owner_marker.read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert owner_marker.read_text(encoding="utf-8").splitlines()[0] == str(os.getpid())
 
 
 def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
@@ -532,18 +538,13 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Prune removes only provably-dead-owner dirs; live and unmarked survive."""
-    import subprocess
-    import sys
-
     root = tmp_path / "opencode-native"
     root.mkdir(parents=True)
     monkeypatch.setattr(bridge, "_BRIDGE_ROOT", root)
 
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
-    (dead_dir / "owner.pid").write_text(str(dead.pid), encoding="utf-8")
+    write_dead_owner_marker(dead_dir / "owner.pid")
 
     live_dir = root / "liveowner"
     live_dir.mkdir()
@@ -779,6 +780,28 @@ def test_snapshot_opencode_database_copies_any_source_path(tmp_path: Path) -> No
         claim = conn.execute("SELECT time_suspended FROM session_v2").fetchone()[0]
     conn.close()
     assert claim is not None, "the user's live store must never be modified"
+
+
+def test_snapshot_skips_the_copy_without_sqlite(tmp_path: Path) -> None:
+    """The bridge imports on a Python without ``_sqlite3``; the snapshot reports no copy."""
+    source = tmp_path / "opencode.db"
+    source.write_text("not a db", encoding="utf-8")
+    dest_dir = tmp_path / "import-bridge"
+    script = textwrap.dedent(
+        f"""
+        import sys
+        sys.modules["_sqlite3"] = None  # import _sqlite3 -> ImportError
+        from pathlib import Path
+        from omnigent.harnesses.opencode_native.bridge import snapshot_opencode_database
+        assert snapshot_opencode_database(Path({str(source)!r}), Path({str(dest_dir)!r})) is False
+        print("ok")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300, check=False
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert result.stdout.strip().endswith("ok")
 
 
 def test_snapshot_opencode_database_source_path_with_uri_special_chars(tmp_path: Path) -> None:
