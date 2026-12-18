@@ -188,21 +188,27 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                         await emit(snapshot=True)
 
         async def ticker() -> None:
+            # Each read is due a fixed time after the previous read started, whatever it took.
+            read_at = time.monotonic()
             interval = await _rescan_seconds(websocket.app.state)
-            read_at = last_scan = time.monotonic()
+            last_scan = time.monotonic()
             while True:
                 # A slow rescan must not hold back the heartbeat the client's watchdog expects.
-                due = min(last_scan + interval, last_sent + HEARTBEAT_INTERVAL_S)
+                due = min(
+                    last_scan + interval,
+                    last_sent + HEARTBEAT_INTERVAL_S,
+                    read_at + HEARTBEAT_INTERVAL_S,
+                )
                 await asyncio.sleep(max(0.0, due - time.monotonic()))
+                if time.monotonic() - read_at >= HEARTBEAT_INTERVAL_S:
+                    read_at = time.monotonic()
+                    interval = await _rescan_seconds(websocket.app.state)
                 async with emit_lock:
                     if time.monotonic() - last_scan >= interval:
                         await emit()
                         last_scan = time.monotonic()
                     if time.monotonic() - last_sent >= HEARTBEAT_INTERVAL_S:
                         await send({"type": "heartbeat"})
-                if time.monotonic() - read_at >= HEARTBEAT_INTERVAL_S:
-                    interval = await _rescan_seconds(websocket.app.state)
-                    read_at = time.monotonic()
 
         async def wakes() -> None:
             while True:

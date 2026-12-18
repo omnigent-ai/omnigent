@@ -269,3 +269,35 @@ def test_deployment_rescan_interval_paces_remote_reads_but_not_heartbeats(
                     deadline=time.monotonic() + 5,
                 )
                 assert frame["type"] == "heartbeat"
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_the_rescan_interval_is_reread_at_every_heartbeat(board: Any, db_uri: str) -> None:
+    # Each read is due one heartbeat after the previous read started, so a read that takes
+    # time must not push the next one past the following heartbeat.
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    reads: list[float] = []
+
+    def read() -> float:
+        reads.append(time.monotonic())
+        time.sleep(0.02)
+        return 60.0
+
+    app.state.factory_updates_rescan_seconds = read
+    watch = {
+        "type": "watch",
+        "session_ids": [],
+        "tickets": [{"project_id": project, "ticket_id": ticket}],
+    }
+    with client.websocket_connect("/v1/factory/updates", headers=AS_BOB) as socket:
+        socket.send_json(watch)
+        _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 15)
+        _next_ticket(socket)
+        reads.clear()
+        heartbeats = 0
+        while heartbeats < 8:
+            _recv_until(socket, {"heartbeat"}, max_frames=30, deadline=time.monotonic() + 5)
+            heartbeats += 1
+    # Started at roughly every 0.1 s heartbeat, not every other one.
+    assert len(reads) >= heartbeats - 2, (len(reads), heartbeats)
