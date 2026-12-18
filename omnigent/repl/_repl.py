@@ -1768,6 +1768,20 @@ class _SessionsChatReplAdapter:
         # Set by run_repl: settles in-flight streamed prose before caught-up
         # items render, returning the ids of items it finished rendering.
         self._on_stream_gap: Callable[[list[dict[str, object]]], set[str]] | None = None
+        # Approval prompts shown and not yet resolved, from the stream or a
+        # snapshot read after a stream gap or on attach. Each prompts once.
+        self._shown_elicitation_ids: set[str] = set()
+        # Prompts resolved by any client; one still queued behind an open
+        # prompt is dropped instead of shown.
+        self._resolved_elicitation_ids: set[str] = set()
+        # One approval prompt at a time: the terminal has a single approval
+        # slot, and a second prompt would decline the one still open.
+        self._elicitation_lock = asyncio.Lock()
+        # Approval handlers queued for or holding the prompt: elicitation id ->
+        # (the session whose stream delivered it, the handler task). That
+        # session's snapshot lists the prompt (its own or a descendant's) until
+        # it is resolved.
+        self._awaiting_elicitations: dict[str, tuple[str, asyncio.Task[Any] | None]] = {}
         self._recover_task: asyncio.Task[None] | None = None
         self._recover_lock = asyncio.Lock()
         self._bind_lock = asyncio.Lock()
@@ -2528,6 +2542,7 @@ class _SessionsChatReplAdapter:
             self._stream_task = None
 
         self._session_id = new_session_id
+        self._suspend_other_sessions_prompts()
 
         session = await self._client.sessions.get(new_session_id)
         self._hydrate_from_session_snapshot(session)
@@ -2575,6 +2590,7 @@ class _SessionsChatReplAdapter:
         self._session_id = new_session_id
         self._readonly_view = read_only
         self._interactive_child = interactive and read_only
+        self._suspend_other_sessions_prompts()
         if self._stream_task is not None:
             self._stream_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -2656,6 +2672,8 @@ class _SessionsChatReplAdapter:
 
         Cancelled on REPL exit via ``_stream_task.cancel()``.
         """
+        from omnigent.server.schemas import ElicitationRequestEvent as _ElicitEv
+        from omnigent.server.schemas import ElicitationResolvedEvent as _ResolvedEv
         from omnigent.server.schemas import OutputItemDoneEvent as _OIDE
         from omnigent.server.schemas import OutputTextDeltaEvent as _TextDeltaEv
         from omnigent.server.schemas import SessionStatusEvent as _StatusEv
@@ -2672,6 +2690,12 @@ class _SessionsChatReplAdapter:
                 self._gap.begin_catch_up()
                 opened = asyncio.Event()
                 catch_up = asyncio.create_task(self._catch_up(opened))
+            # Approval prompts aren't items: one slim snapshot read per reopen
+            # finds the ones published while the stream was down.
+            prompts: asyncio.Task[None] | None = None
+            if reopening and self._on_event is not None:
+                opened = opened or asyncio.Event()
+                prompts = asyncio.create_task(self.show_pending_elicitations(opened))
             reopening = True
             try:
                 if _dbg:
@@ -2686,11 +2710,26 @@ class _SessionsChatReplAdapter:
                     else self._client.sessions.stream(self._session_id, opened=opened)
                 )
                 async for event in stream:
+                    if opened is not None:
+                        # An event means the stream is up, whether or not the
+                        # stream signalled it.
+                        opened.set()
                     if catch_up is not None:
                         # The gap renders before any live event.
                         await catch_up
                         catch_up = None
+                    if prompts is not None:
+                        await prompts
+                        prompts = None
                     self._stream_ready.set()
+                    if isinstance(event, _ElicitEv) and self._on_event is not None:
+                        if event.elicitation_id in self._shown_elicitation_ids:
+                            continue
+                        self._shown_elicitation_ids.add(event.elicitation_id)
+                        self._resolved_elicitation_ids.discard(event.elicitation_id)
+                    if isinstance(event, _ResolvedEv):
+                        self._shown_elicitation_ids.discard(event.elicitation_id)
+                        self._resolved_elicitation_ids.add(event.elicitation_id)
                     item = _stream_event_item(event)
                     if item is not None and self._gap.is_caught_up_copy(item):
                         continue
@@ -2721,6 +2760,9 @@ class _SessionsChatReplAdapter:
                 if catch_up is not None and opened is not None and opened.is_set():
                     await catch_up
                     catch_up = None
+                if prompts is not None and opened is not None and opened.is_set():
+                    await prompts
+                    prompts = None
                 # Clean close (server sent [DONE]). Reopen.
                 self._stream_ready.set()
                 await asyncio.sleep(backoff)
@@ -2728,11 +2770,15 @@ class _SessionsChatReplAdapter:
             except asyncio.CancelledError:
                 if catch_up is not None:
                     catch_up.cancel()
+                if prompts is not None:
+                    prompts.cancel()
                 raise
             except Exception as exc:  # noqa: BLE001 — reconnect on any error
                 # The next reopen reads from the same stored item again.
                 if catch_up is not None:
                     catch_up.cancel()
+                if prompts is not None:
+                    prompts.cancel()
                 # A failed attempt will not register; don't hold up the post.
                 self._stream_ready.set()
                 # Recoverable transport errors (peer closed mid-chunk,
@@ -2845,6 +2891,111 @@ class _SessionsChatReplAdapter:
             _log.info("Could not read items missed while the stream was down: %s", exc)
             return None
         return items, False
+
+    async def _read_pending_elicitations(
+        self, opened: asyncio.Event | None = None
+    ) -> list[dict[str, Any]] | None:
+        """Read the approval prompts the session is waiting on, in one slim snapshot read.
+
+        The stream has no replay and prompts aren't transcript items, so a
+        prompt published while the stream was down, or before this REPL
+        attached, is only in the snapshot's ``pending_elicitations``.
+
+        :param opened: When given, read only once the reopened stream is up,
+            so a prompt published after the read arrives live instead.
+        :returns: The pending ``response.elicitation_request`` event dicts,
+            or ``None`` if the read failed (the next reopen tries again) or
+            the server doesn't report them.
+        """
+        if opened is not None:
+            await opened.wait()
+        assert self._session_id is not None
+        try:
+            snapshot = await self._client.sessions.get(
+                self._session_id,
+                include_items=False,
+                include_liveness=False,
+                include_live_status=False,
+                include_usage=False,
+            )
+        except Exception as exc:  # noqa: BLE001 — best effort, like the item catch-up
+            _log.info("Could not read the session's pending approval prompts: %s", exc)
+            return None
+        return snapshot.pending_elicitations
+
+    def _show_pending_elicitations(self, pending: list[dict[str, Any]] | None) -> None:
+        """Prompt for pending approvals not shown yet, through the live event callback.
+
+        :param pending: Result of :meth:`_read_pending_elicitations`.
+        """
+        from pydantic import ValidationError
+
+        from omnigent.server.schemas import ElicitationRequestEvent
+
+        if not pending or self._on_event is None:
+            return
+        for raw in pending:
+            try:
+                event = ElicitationRequestEvent.model_validate(
+                    {**raw, "type": "response.elicitation_request"}
+                )
+            except ValidationError:
+                _log.info("Skipping a pending approval prompt the REPL can't parse")
+                continue
+            if event.elicitation_id in self._shown_elicitation_ids:
+                continue
+            self._shown_elicitation_ids.add(event.elicitation_id)
+            # Pending again, e.g. a re-ask that reuses a resolved id.
+            self._resolved_elicitation_ids.discard(event.elicitation_id)
+            self._on_event(event)
+
+    async def show_pending_elicitations(self, opened: asyncio.Event | None = None) -> None:
+        """Prompt for approvals the session is waiting on that this REPL hasn't shown.
+
+        One slim snapshot read, on attach or once a reopened stream is up, so
+        a prompt published after the read arrives live.
+
+        :param opened: Set by the SDK once a reopened stream is accepted;
+            ``None`` when the live stream is already open, e.g. on attach.
+        """
+        if self._session_id is None or self._on_event is None:
+            return
+        session_id = self._session_id
+        # Delivered on this session's stream before the read, so the read
+        # lists each one unless it was resolved.
+        awaiting = {e for e, (sid, _) in self._awaiting_elicitations.items() if sid == session_id}
+        pending = await self._read_pending_elicitations(opened)
+        if pending is None or self._session_id != session_id:
+            return
+        listed = {raw.get("elicitation_id") for raw in pending}
+        for elicitation_id in awaiting - listed:
+            if self._awaiting_elicitations.get(elicitation_id, (None,))[0] != session_id:
+                continue
+            # Resolved while the stream was down: settle it as its lost
+            # resolved event would, so prompts behind it aren't stuck (a
+            # URL-mode prompt can't be answered here).
+            from omnigent.server.schemas import ElicitationResolvedEvent
+
+            self._shown_elicitation_ids.discard(elicitation_id)
+            self._resolved_elicitation_ids.add(elicitation_id)
+            self._on_event(
+                ElicitationResolvedEvent(
+                    type="response.elicitation_resolved", elicitation_id=elicitation_id
+                )
+            )
+        self._show_pending_elicitations(pending)
+
+    def _suspend_other_sessions_prompts(self) -> None:
+        """Withdraw approval prompts delivered on another session's stream, sending no verdict.
+
+        After a switch their resolutions no longer arrive here, so they would
+        hold the one prompt slot. The prompt stays pending on the server and
+        that session's snapshot shows it again on return.
+        """
+        for elicitation_id, (session_id, task) in list(self._awaiting_elicitations.items()):
+            if session_id != self._session_id and task is not None:
+                self._shown_elicitation_ids.discard(elicitation_id)
+                task.cancel()
 
     async def _wait_for_turn_done(self, session_id: str) -> None:
         """Wait for the in-flight turn, checking the snapshot as a backstop.
@@ -3171,89 +3322,113 @@ class _SessionsChatReplAdapter:
         from omnigent_client._tool_handler import ElicitationRequestCtx
 
         elicitation_id = getattr(event, "elicitation_id", "")
-        hook = self._hooks.on_elicitation_request
-        if hook is None:
-            action = "decline"
-        else:
-            ctx = ElicitationRequestCtx(
-                elicitation_id=elicitation_id,
-                message=getattr(event, "message", ""),
-                requested_schema=getattr(event, "requested_schema", {}),
-                mode=getattr(event, "mode", "form"),
-                phase=getattr(event, "phase", ""),
-                policy_name=getattr(event, "policy_name", ""),
-                content_preview=getattr(event, "content_preview", ""),
-                response_id=self._current_response_id or "",
-                url=getattr(event, "url", None),
+        if elicitation_id and self._session_id is not None:
+            self._awaiting_elicitations[elicitation_id] = (
+                self._session_id,
+                asyncio.current_task(),
             )
-            try:
-                result = hook(ctx)
-                if inspect.isawaitable(result):
-                    result = await result
-                action = "accept" if result else "decline"
-            except Exception:  # noqa: BLE001
-                action = "decline"
-        # Build the resolve payload. For accept with a requestedSchema,
-        # populate ``content`` from the schema so the MCP server receives
-        # the form data it expects. Simple schemas (boolean, enum) are
-        # auto-filled; complex schemas that require free-form user input
-        # fall back to decline with a message to use the web UI.
-        resolve_payload: dict[str, object] = {"action": action}
-        if action == "accept":
-            schema = getattr(event, "requested_schema", None) or {}
-            content = _build_elicitation_content_from_schema(schema)
-            if content is not None:
-                resolve_payload["content"] = content
-            elif schema.get("properties"):
-                # Never leave the elicitation unresolved: any failure
-                # while prompting (or a user abort) declines, so the
-                # agent turn doesn't hang waiting on a verdict that the
-                # background task would otherwise never POST.
-                try:
-                    prompted = await self._prompt_schema_fields(schema)
-                except Exception:  # noqa: BLE001
-                    prompted = None
-                if prompted is not None:
-                    resolve_payload["content"] = prompted
+        try:
+            # Wait for any open approval prompt to be answered first.
+            async with self._elicitation_lock:
+                if elicitation_id in self._resolved_elicitation_ids:
+                    # Answered elsewhere while it waited its turn.
+                    return
+                hook = self._hooks.on_elicitation_request
+                if hook is None:
+                    action = "decline"
                 else:
-                    resolve_payload["action"] = "decline"
+                    ctx = ElicitationRequestCtx(
+                        elicitation_id=elicitation_id,
+                        message=getattr(event, "message", ""),
+                        requested_schema=getattr(event, "requested_schema", {}),
+                        mode=getattr(event, "mode", "form"),
+                        phase=getattr(event, "phase", ""),
+                        policy_name=getattr(event, "policy_name", ""),
+                        content_preview=getattr(event, "content_preview", ""),
+                        response_id=self._current_response_id or "",
+                        url=getattr(event, "url", None),
+                    )
+                    try:
+                        result = hook(ctx)
+                        if inspect.isawaitable(result):
+                            result = await result
+                        action = "accept" if result else "decline"
+                    except Exception:  # noqa: BLE001
+                        action = "decline"
+                # Build the resolve payload. For accept with a requestedSchema,
+                # populate ``content`` from the schema so the MCP server receives
+                # the form data it expects. Simple schemas (boolean, enum) are
+                # auto-filled; complex schemas that require free-form user input
+                # fall back to decline with a message to use the web UI.
+                resolve_payload: dict[str, object] = {"action": action}
+                if action == "accept":
+                    schema = getattr(event, "requested_schema", None) or {}
+                    content = _build_elicitation_content_from_schema(schema)
+                    if content is not None:
+                        resolve_payload["content"] = content
+                    elif schema.get("properties"):
+                        # Never leave the elicitation unresolved: any failure
+                        # while prompting (or a user abort) declines, so the
+                        # agent turn doesn't hang waiting on a verdict that the
+                        # background task would otherwise never POST.
+                        try:
+                            prompted = await self._prompt_schema_fields(schema)
+                        except Exception:  # noqa: BLE001
+                            prompted = None
+                        if prompted is not None:
+                            resolve_payload["content"] = prompted
+                        else:
+                            resolve_payload["action"] = "decline"
+        finally:
+            self._awaiting_elicitations.pop(elicitation_id, None)
+        if elicitation_id in self._resolved_elicitation_ids:
+            # Settled elsewhere while it was open; there is no verdict to send.
+            return
 
         # URL-based elicitation: deliver the verdict to the elicitation's
         # dedicated resolve URL rather than as an in-band ``approval`` event.
         # A transport error can happen after the server accepted the POST but
         # before the client received its response, so retrying is safe: the
         # server either accepts the retry or reports the elicitation resolved.
-        for attempt in range(3):
-            try:
-                await self._client.sessions.resolve_elicitation(
-                    session_id,
-                    elicitation_id,
-                    resolve_payload,
-                )
-                return
-            except OmnigentError as exc:
-                if exc.code == "not_found":
-                    # Another client may have resolved it while the terminal
-                    # prompt was open, or the first POST reached the server.
+        delivered = False
+        try:
+            for attempt in range(3):
+                try:
+                    await self._client.sessions.resolve_elicitation(
+                        session_id,
+                        elicitation_id,
+                        resolve_payload,
+                    )
+                    delivered = True
                     return
-                raise
-            except Exception as exc:
-                if not _is_recoverable_sse_transport_error(exc):
+                except OmnigentError as exc:
+                    if exc.code == "not_found":
+                        # Another client may have resolved it while the terminal
+                        # prompt was open, or the first POST reached the server.
+                        delivered = True
+                        return
                     raise
-                if attempt == 2:
-                    # One line here, postmortem behind DEBUG: the REPL
-                    # configures no log handlers, so a WARNING carrying
-                    # exc_info falls through to ``logging.lastResort`` and
-                    # paints a traceback over the TUI frame. Same split
-                    # ``_stream_pump`` makes for the same reason.
-                    _log.warning("Could not resolve elicitation after transport retries")
-                    _log.debug("elicitation resolve failed", exc_info=exc)
-                    # The elicitation is still parked server-side, so the
-                    # turn waits on a verdict that will never arrive. Say so
-                    # instead of leaving an apparently live prompt.
-                    self._emit_elicitation_resolve_error(exc)
-                    return
-                await asyncio.sleep(0.1 * (2**attempt))
+                except Exception as exc:
+                    if not _is_recoverable_sse_transport_error(exc):
+                        raise
+                    if attempt == 2:
+                        # One line here, postmortem behind DEBUG: the REPL
+                        # configures no log handlers, so a WARNING carrying
+                        # exc_info falls through to ``logging.lastResort`` and
+                        # paints a traceback over the TUI frame. Same split
+                        # ``_stream_pump`` makes for the same reason.
+                        _log.warning("Could not resolve elicitation after transport retries")
+                        _log.debug("elicitation resolve failed", exc_info=exc)
+                        # The elicitation is still parked server-side, so the
+                        # turn waits on a verdict that will never arrive. Say so
+                        # instead of leaving an apparently live prompt.
+                        self._emit_elicitation_resolve_error(exc)
+                        return
+                    await asyncio.sleep(0.1 * (2**attempt))
+        finally:
+            if not delivered:
+                # Still pending, so the next snapshot read prompts for it again.
+                self._shown_elicitation_ids.discard(elicitation_id)
 
     async def _prompt_schema_fields(
         self,
@@ -6359,6 +6534,8 @@ async def _attach_to_conversation(
         if redraw_screen:
             _clear_screen()
             host.output(fmt.welcome(ui_name, hints=WELCOME_HINTS))
+        if isinstance(session, _SessionsChatReplAdapter):
+            await session.show_pending_elicitations()
         return
     session.reset()
     session.resume_from_response(last_response_id)
@@ -6409,6 +6586,10 @@ async def _attach_to_conversation(
                 llm,
             )
         host.update_context_usage(tokens, cw)
+
+    # Prompts the session was already waiting on aren't items; show them last.
+    if isinstance(session, _SessionsChatReplAdapter):
+        await session.show_pending_elicitations()
 
 
 @_cmd("/fork", "Fork the current conversation into a new session")
