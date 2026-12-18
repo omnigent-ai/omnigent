@@ -20,7 +20,7 @@ export function FactoryNewTicketTrigger({
   compact = false,
   onOpen,
 }: {
-  appearance?: "primary" | "lane";
+  appearance?: "primary" | "secondary" | "lane";
   compact?: boolean;
   onOpen?: () => void;
 }) {
@@ -37,8 +37,8 @@ export function FactoryNewTicketTrigger({
         onOpen?.();
         replace(next);
       }}
-      variant={appearance === "lane" ? "ghost" : "default"}
-      size={compact ? "icon" : appearance === "lane" ? "sm" : "default"}
+      variant={appearance === "lane" ? "ghost" : appearance === "secondary" ? "outline" : "default"}
+      size={compact ? "icon" : "sm"}
       className={cn(
         appearance === "lane" && "justify-start text-muted-foreground",
         compact && "justify-center",
@@ -52,10 +52,18 @@ export function FactoryNewTicketTrigger({
 export function FactoryProjectActions({
   onNewTicket,
   compact = false,
+  secondary = false,
 }: {
   projectId: string;
   onNewTicket?: () => void;
   compact?: boolean;
+  secondary?: boolean;
 }) {
-  return <FactoryNewTicketTrigger onOpen={onNewTicket} compact={compact} />;
+  return (
+    <FactoryNewTicketTrigger
+      onOpen={onNewTicket}
+      compact={compact}
+      appearance={secondary ? "secondary" : "primary"}
+    />
+  );
 }
