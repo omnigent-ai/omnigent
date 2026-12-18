@@ -25,6 +25,7 @@ from tests.test_session_import_read_faults import (
     codex,
     jsonl,
 )
+from tests.test_session_import_trim import assert_importable
 
 _CODEX_ID = "0199a5c0-0000-7abc-8def-000000000001"
 _CLAUDE_ID = "c-budget"
@@ -88,11 +89,16 @@ class ReadBudgetTest(HomeTestCase):
         with unfinished.open("ab") as handle:
             handle.write(b'{"type":"assistant","message":{"role":"assis')
         cases = {
-            "claude": (_CLAUDE_ID, self.claude(claude_records), 1),
-            "claude-unfinished": ("c-unfinished", unfinished, 0),
-            "codex": (_CODEX_ID, codex(self.home, _CODEX_ID, _codex_lines(_CODEX_ID, 2)), 1),
+            "claude": (_CLAUDE_ID, self.claude(claude_records), 1, None),
+            "claude-unfinished": ("c-unfinished", unfinished, 0, None),
+            "codex": (
+                _CODEX_ID,
+                codex(self.home, _CODEX_ID, _codex_lines(_CODEX_ID, 2)),
+                1,
+                "/repo",
+            ),
         }
-        for case, (session_id, path, unread_texts) in cases.items():
+        for case, (session_id, path, unread_texts, workspace) in cases.items():
             source = case.partition("-")[0]
             with self.subTest(case=case):
                 size = path.stat().st_size
@@ -103,6 +109,8 @@ class ReadBudgetTest(HomeTestCase):
                 texts = _texts(whole)
                 assert _texts(short) == texts[: len(texts) - unread_texts]
                 assert short.title == whole.title
+                assert short.workspace == whole.workspace == workspace
+                assert_importable(short)
                 kept = len(short.items) - 1
                 notice = short.items[-1].data
                 assert isinstance(notice, ErrorData)

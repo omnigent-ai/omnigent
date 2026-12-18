@@ -601,6 +601,27 @@ class LoaderShapeTest(LoaderTrimTestCase):
         assert load_local_session("codex", _CODEX_ID).title == "Codex rename"
 
 
+def assert_importable(session: Any) -> None:
+    """What the CLI and the host would send passes the server's own validation."""
+    imports_module.ImportSessionRequest.model_validate(
+        {
+            "source": session.source,
+            "external_session_id": session.external_session_id,
+            "workspace": session.workspace,
+            "title": session.title,
+            "items": [
+                {
+                    "type": i.type,
+                    "response_id": i.response_id,
+                    "data": i.data.model_dump(mode="json", exclude_none=True),
+                }
+                for i in session.items
+            ],
+        }
+    )
+    assert len(session.items) <= local_module.IMPORT_MAX_ITEMS
+
+
 class _RecordingFile:
     """A real file object that records the size of each read made through it.
 
@@ -696,24 +717,7 @@ class BudgetTestCase(LoaderTrimTestCase):
             return load_local_session(source, session_id, **kwargs)  # type: ignore[arg-type]
 
     def assert_importable(self, session: Any) -> None:
-        """What the CLI and the host would send passes the server's own validation."""
-        imports_module.ImportSessionRequest.model_validate(
-            {
-                "source": session.source,
-                "external_session_id": session.external_session_id,
-                "workspace": session.workspace,
-                "title": session.title,
-                "items": [
-                    {
-                        "type": i.type,
-                        "response_id": i.response_id,
-                        "data": i.data.model_dump(mode="json", exclude_none=True),
-                    }
-                    for i in session.items
-                ],
-            }
-        )
-        assert len(session.items) <= IMPORT_MAX_ITEMS
+        assert_importable(session)
 
 
 class ClaudeBudgetTest(BudgetTestCase):
@@ -960,18 +964,6 @@ class ClaudeBudgetTest(BudgetTestCase):
 
 
 class CodexBudgetTest(BudgetTestCase):
-    def test_codex_stops_at_the_budget(self) -> None:
-        _write_codex(self.home, _CODEX_ID, [line for n in range(150) for line in _codex_turn(n)])
-        session = load_local_session("codex", _CODEX_ID)
-        full = self.full_read("codex", _CODEX_ID)
-        kept = len(session.items) - 1
-        assert 0 < kept < len(full.items)
-        assert session.items[:kept] == full.items[:kept]
-        assert _notice(session).message.endswith("later history was left out.")
-        # The injected <environment_context> message is meta, so the title is the first prompt.
-        assert session.title == "turn 0" and session.workspace == "/repo"
-        self.assert_importable(session)
-
     def test_codex_past_the_budget_starts_at_the_full_read_last_compaction(self) -> None:
         lines = [line for n in range(150) for line in _codex_turn(n)]
         # A compaction record with no history converts to nothing, so it isn't a baseline.
@@ -1158,25 +1150,6 @@ class TailWindowTest(BudgetTestCase):
                 )
                 assert session.workspace == full.workspace == "/w"
                 assert max(reads) <= budget + 1
-
-    def test_a_linear_legacy_pi_window_keeps_all_of_it(self) -> None:
-        # A legacy transcript has no parent links, so its window is all one branch, and
-        # whatever came before it was left out.
-        nodes: list[tuple[str, str | None, str]] = [
-            (f"e{n}", None, f"legacy {n}") for n in range(40)
-        ]
-        path = self.pi(nodes, version=1)
-        legacy = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-        for entry in legacy[1:]:
-            del entry["id"], entry["parentId"]
-        path.write_text("".join(json.dumps(r) + "\n" for r in legacy), encoding="utf-8")
-        self.budget(self.budget_from(path, "legacy 30"))
-        session = load_local_session("pi", "pi-tree")
-        assert [_text(item) for item in session.items[1:]] == [
-            f"legacy {n}" for n in range(30, 40)
-        ]
-        assert _err(session.items[0]).title == "Earlier history not imported"
-        assert session.earlier_history_omitted is True
 
     def test_a_window_without_a_readable_branch_is_unreadable(self) -> None:
         # A duplicate id in the window is still a broken parent chain, and a window whose
@@ -1400,6 +1373,7 @@ class TailWindowTest(BudgetTestCase):
                 self.budget(self.budget_from(path, "legacy 20"))
                 session = load_local_session("pi", "pi-tree")
                 assert session.earlier_history_omitted is True
+                assert _err(session.items[0]).title == "Earlier history not imported"
                 assert not [i for i in session.items if i.type == "compaction"]
                 assert [_text(i) for i in session.items[1:]] == [
                     f"legacy {n}" for n in range(20, 60)
