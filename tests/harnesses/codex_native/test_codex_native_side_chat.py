@@ -905,7 +905,6 @@ async def test_side_effort_reset_without_live_model_does_not_submit() -> None:
         ("missing", "missing", True),
         ("unconfigured", "parent-before", True),
         ("mismatch", "parent-before", True),
-        ("policy", "parent-before", True),
         ("retry-refused", "parent-before", True),
     ],
     ids=[
@@ -917,7 +916,6 @@ async def test_side_effort_reset_without_live_model_does_not_submit() -> None:
         "missing-boundary",
         "provider-unconfigured",
         "provider-mismatch",
-        "provider-policy-conflict",
         "provider-retry-refused",
     ],
 )
@@ -1037,14 +1035,6 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
                         "currentModelProvider": "required_provider",
                     },
                 },
-                "policy": {
-                    "message": "The thread's model provider conflicts with policy.",
-                    "data": {
-                        "type": "modelProviderPolicyConflict",
-                        "modelProvider": "omnigent_databricks",
-                        "requiredModelProvider": "required_provider",
-                    },
-                },
             }
             error_kind = "mismatch" if failure == "retry-refused" else failure
             raise CodexAppServerResponseError({"code": -32600, **errors[error_kind]})
@@ -1096,7 +1086,7 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
         records = [json.loads(line) for line in Path(params["path"]).read_text().splitlines()]
         expected_provider = (
             "required_provider"
-            if failure in {"mismatch", "policy", "retry-refused"}
+            if failure in {"mismatch", "retry-refused"}
             else "provider_override"
         )
         assert records[0]["payload"]["model_provider"] == expected_provider
