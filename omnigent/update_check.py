@@ -49,6 +49,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from omnigent.command_text import quote_argument, split_command
+
 if TYPE_CHECKING:
     # Imported only for type hints; the heavy/optional imports remain lazy
     # at runtime so importing this module stays cheap.
@@ -1503,11 +1505,9 @@ def _pip_invocation() -> str:
         ``shlex.split`` in :func:`_run_upgrade_command`), or ``"pip"``
         when no interpreter path is available.
     """
-    import shlex
-
     if not sys.executable:
         return "pip"
-    return f"{shlex.quote(sys.executable)} -m pip"
+    return f"{quote_argument(sys.executable)} -m pip"
 
 
 def _package_spec(*, version: str | None = None, extras: Collection[str] = ()) -> str:
@@ -1764,11 +1764,9 @@ def _run_upgrade_command(command: str, console: Console) -> int:
         command string). The caller treats any non-zero return as
         "upgrade failed" and falls back to the existing install.
     """
-    import shlex
-
     console.print(f"[yellow]Running:[/yellow] {command}")
     try:
-        argv = shlex.split(command)
+        argv = split_command(command)
         env = {**os.environ, "UV_LINK_MODE": "copy"} if argv[:2] == ["uv", "tool"] else None
         result = subprocess.run(argv, check=False, env=env)
     except (OSError, ValueError) as exc:

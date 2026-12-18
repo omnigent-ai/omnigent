@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import tomllib
 from pathlib import Path
 
@@ -49,6 +50,31 @@ def test_render_hooks_toml_is_valid_and_complete() -> None:
         # web verdict (else the injected keystroke never lands); 600 is kimi's
         # ceiling.
         assert hook["timeout"] == 600
+
+
+@pytest.mark.parametrize(
+    "python",
+    [
+        "/home/dev/John's projects/.venv/bin/python",
+        '/home/dev/my "env"/bin/python',
+        "/opt/a\\nb/bin/python",
+        "/home/dev/😀/bin/python",
+    ],
+)
+def test_hooks_toml_survives_quotes_and_backslashes_in_paths(python: str) -> None:
+    """Hook commands stay valid TOML and keep the real paths when they hold quote characters.
+
+    :param python: Interpreter path containing an apostrophe, double quote, backslash or emoji.
+    """
+    bridge_dir = Path('/tmp/it\'s a "bridge" 😀')
+
+    parsed = tomllib.loads(render_kimi_hooks_toml(bridge_dir=bridge_dir, python_executable=python))
+
+    assert len(parsed["hooks"]) == 2
+    for hook in parsed["hooks"]:
+        argv = shlex.split(hook["command"])
+        assert argv[0] == python
+        assert argv[argv.index("--bridge-dir") + 1] == str(bridge_dir)
 
 
 def test_build_session_home_preserves_user_config_and_appends_hooks(
