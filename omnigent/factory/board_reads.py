@@ -15,7 +15,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import not_found
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled, factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX, Ticket, parse_id
@@ -65,9 +65,22 @@ def require_open(factory: FactoryRuntime) -> None:
         raise not_found()
 
 
-def require_reader(own: Project, target: Project) -> None:
-    """Require the target owner's explicit permission for this source project."""
+#: A filing refusal the caller can act on, given once its user already has access to both projects.
+NOT_A_BOARD_READER = (
+    "The target project doesn't list this project in its board readers, so this project "
+    "can't file there. The target project's owner can add it under Rules, Board readers."
+)
+
+
+def require_reader(own: Project, target: Project, *, explain: bool = False) -> None:
+    """Require the target owner's explicit permission for this source project.
+
+    *explain* names the missing link instead of reporting the project as not found. Pass
+    it only once the caller's access to *target* is established, so it reveals nothing new.
+    """
     if own.id not in (factory_settings(target.config).get("board_readers") or []):
+        if explain:
+            raise OmnigentError(NOT_A_BOARD_READER, code=ErrorCode.NOT_FOUND)
         raise not_found()
 
 
@@ -79,7 +92,7 @@ def core_project(factory: FactoryRuntime, project_id: str | None) -> Project:
     if (
         project is None
         or not factory.enabled_for(project.user_id)
-        or factory_settings(project.config).get("enabled") is not True
+        or not factory_enabled(project.config)
     ):
         raise not_found()
     return project
@@ -128,10 +141,10 @@ def authorize_lead(
     for project in (own, target):
         if not factory.project_active(project):
             raise not_found()
-        if (factory.project_level(project, user_id) or 0) < LEVEL_READ:
+        if (factory.project_level(project, own.user_id) or 0) < LEVEL_READ:
             raise not_found()
-    if reading:
-        require_reader(own, target)
+    # Both projects' access is checked above, so a filing can say what's missing.
+    require_reader(own, target, explain=not reading)
     factory.require_coordination(
         source.id,
         "Reading another project's board" if reading else "Filing in another project",

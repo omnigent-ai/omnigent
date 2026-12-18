@@ -1186,6 +1186,68 @@ describe("PullRequestPanel", () => {
     });
   });
 
+  describe("projects and milestone", () => {
+    beforeEach(() => {
+      state.info!.data!.selected_pr_url = "https://github.com/acme/app/pull/6000";
+      state.info!.data!.pr!.labels = [];
+    });
+
+    it("lists projects and the milestone below labels, beside reviewers", () => {
+      state.info!.data!.pr!.reviewers = [];
+      state.info!.data!.pr!.projects = [
+        { title: "Roadmap", status: "In progress" },
+        { title: "Triage", status: null },
+      ];
+      state.info!.data!.pr!.milestone = {
+        title: "v1.2",
+        due_on: "2026-12-31T00:00:00Z",
+        url: "https://github.com/acme/app/milestone/3",
+      };
+      renderPanel();
+
+      const projects = screen.getByRole("list", { name: "Projects" });
+      expect(
+        within(projects)
+          .getAllByRole("listitem")
+          .map((item) => item.textContent),
+      ).toEqual(["Roadmap· In progress", "Triage"]);
+      const milestone = screen.getByRole("link", { name: "v1.2" });
+      expect(milestone).toHaveAttribute("href", "https://github.com/acme/app/milestone/3");
+      expect(milestone.parentElement).toHaveTextContent(/Due .*31.*2026|Due .*2026.*31/);
+
+      const labels = screen.getByRole("heading", { name: "Labels" }).closest("section")!;
+      const projectsSection = projects.closest("section")!;
+      const milestoneSection = milestone.closest("section")!;
+      expect(labels.parentElement).toContainElement(projectsSection);
+      expect(labels.parentElement).toContainElement(milestoneSection);
+      expect(
+        labels.compareDocumentPosition(projectsSection) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        projectsSection.compareDocumentPosition(milestoneSection) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      const reviewers = screen.getByRole("heading", { name: "Reviewers" }).closest("section")!;
+      expect(reviewers.parentElement!.parentElement).toContainElement(labels.parentElement);
+    });
+
+    it("says when the PR has no projects or milestone", () => {
+      state.info!.data!.pr!.projects = [];
+      state.info!.data!.pr!.milestone = null;
+      renderPanel();
+
+      expect(screen.getByText("No projects.")).toBeInTheDocument();
+      expect(screen.getByText("No milestone.")).toBeInTheDocument();
+    });
+
+    it("omits both when the host does not report them", () => {
+      renderPanel();
+
+      expect(screen.queryByRole("heading", { name: "Projects" })).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Milestone" })).toBeNull();
+    });
+  });
+
   describe("merge button", () => {
     beforeEach(() => {
       state.info!.data!.selected_pr_url = "https://github.com/acme/app/pull/6000";
@@ -1410,6 +1472,38 @@ describe("PullRequestPanel", () => {
     assertColors();
   });
 
+  it("shows a github.com commenter's picture, and initials elsewhere or for a bot", () => {
+    // jsdom never loads images; a finished one lets the avatar swap its initial for it.
+    vi.stubGlobal(
+      "Image",
+      class {
+        complete = true;
+        naturalWidth = 64;
+        addEventListener() {}
+        removeEventListener() {}
+      },
+    );
+    state.info!.data!.pr!.url = "https://github.com/acme/app/pull/6000";
+    state.info!.data!.pr!.comments = [
+      { author: "octocat", body: "Looks good", created_at: null, url: null },
+      { author: "renovate[bot]", body: "Rebased", created_at: null, url: null },
+    ];
+    const card = (author: string) => screen.getByText(author).closest("li")!;
+    const view = renderComments();
+    expect(card("octocat").querySelector("img")).toHaveAttribute(
+      "src",
+      "https://avatars.githubusercontent.com/octocat?s=64",
+    );
+    expect(card("renovate[bot]").querySelector("img")).toBeNull();
+    expect(within(card("renovate[bot]")).getByText("R")).toBeInTheDocument();
+    view.unmount();
+
+    state.info!.data!.pr!.url = "https://gitlab.example.com/acme/app/-/merge_requests/6000";
+    renderComments();
+    expect(card("octocat").querySelector("img")).toBeNull();
+    expect(within(card("octocat")).getByText("O")).toBeInTheDocument();
+  });
+
   it("interleaves commits and force pushes with comments without inflating their count", () => {
     const keyWarnings = watchKeyWarnings();
     state.info!.data!.pr!.comments = [
@@ -1573,7 +1667,7 @@ describe("PullRequestPanel", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "Request lookup failed. Try again shortly.",
     );
-    expect(screen.queryByText(/No open PR for/)).not.toBeInTheDocument();
+    expect(screen.queryByText("No PR linked to this session")).not.toBeInTheDocument();
   });
 
   it("keeps the no-PR state and linking available when another provider fails", () => {
@@ -1582,7 +1676,7 @@ describe("PullRequestPanel", () => {
     state.info!.data!.discovery_warnings = ["GitLab discovery failed. Refresh to retry."];
     renderPanel();
 
-    expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+    expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
     // The empty state shows the panel title, with no provider to name.
     expect(screen.getByRole("heading", { name: "Pull Requests" })).not.toHaveAttribute("title");
     expect(screen.getByText("Pull Requests")).not.toHaveClass("sr-only");
@@ -2671,11 +2765,13 @@ describe("PullRequestPanel", () => {
     expect(screen.queryByText("No changes vs base.")).not.toBeInTheDocument();
   });
 
-  it("shows a no-open-PR empty state (naming the branch) and hides the diff", () => {
+  it("shows a no-PR empty state (with the checkout's branch as context) and hides the diff", () => {
     state.info!.data!.pr = null;
     renderPanel();
-    expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
-    expect(screen.getByText("test/pr-view")).toBeInTheDocument();
+    expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
+    expect(screen.getByText(/Workspace checkout:/)).toHaveTextContent(
+      "Workspace checkout: test/pr-view",
+    );
     expect(screen.queryByTestId("diff")).toBeNull();
     expect(screen.queryByRole("button", { name: "Link a PR" })).not.toBeInTheDocument();
   });
@@ -3883,7 +3979,7 @@ describe("session PR selection", () => {
       renderPanel();
 
       expect(await screen.findByText(message)).toBeInTheDocument();
-      expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+      expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
     },
   );

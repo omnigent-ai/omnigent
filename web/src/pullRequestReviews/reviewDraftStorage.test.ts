@@ -35,9 +35,18 @@ describe("review drafts kept for this window", () => {
       "omnigent:review-drafts:v1:test:wrong",
       JSON.stringify({ v: 1, key: "wrong", value: { body: 3 } }),
     );
-    expect(drafts().loadAll()).toEqual([]);
+    const onReadError = vi.fn();
+    expect(drafts().loadAll(onReadError)).toEqual([]);
+    expect(onReadError).not.toHaveBeenCalled();
     drafts().save("pr", { body: "Readable" });
-    expect(drafts().loadAll()).toEqual([{ key: "pr", value: { body: "Readable" } }]);
+    drafts().save("pr/1", { body: "Refused" });
+    const nativeRead = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
+      if (key.endsWith(encodeURIComponent("pr/1"))) throw new Error("refused");
+      return nativeRead.call(this, key);
+    });
+    expect(drafts().loadAll(onReadError)).toEqual([{ key: "pr", value: { body: "Readable" } }]);
+    expect(onReadError.mock.calls).toEqual([["pr/1"]]);
   });
 
   it("never reads drafts other windows share in localStorage", () => {
@@ -49,13 +58,20 @@ describe("review drafts kept for this window", () => {
     window.localStorage.clear();
   });
 
-  it("fails closed when storage becomes unreachable after this window kept a draft", () => {
-    let reachable = true;
+  it("reports unreachable storage before and after this window keeps a draft", () => {
+    const onReadError = vi.fn();
+    let reachable = false;
     const kept = createWindowDrafts({
       namespace: "test",
       schema,
       storage: () => (reachable ? window.sessionStorage : null),
     });
+    expect(kept.loadAll(onReadError)).toEqual([]);
+    expect(onReadError.mock.calls).toEqual([[]]);
+    onReadError.mockClear();
+    reachable = true;
+    expect(kept.loadAll(onReadError)).toEqual([]);
+    expect(onReadError).not.toHaveBeenCalled();
     expect(kept.save("pr", { body: "Kept" })).toBe("saved");
     reachable = false;
     expect(kept.save("pr", { body: "Held" })).toBe("failed");
@@ -67,8 +83,10 @@ describe("review drafts kept for this window", () => {
       schema,
       storage: () => (reachable ? window.sessionStorage : null),
     });
-    expect(reloaded.loadAll()).toHaveLength(1);
+    expect(reloaded.loadAll(onReadError)).toEqual([{ key: "pr", value: { body: "Kept" } }]);
     reachable = false;
+    expect(reloaded.loadAll(onReadError)).toEqual([]);
+    expect(onReadError.mock.calls).toEqual([[]]);
     expect(reloaded.save("pr", null)).toBe("failed");
   });
 

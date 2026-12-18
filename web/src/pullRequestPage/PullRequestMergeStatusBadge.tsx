@@ -11,6 +11,7 @@ import {
   pullRequestHeaderStatus,
   type PullRequestStatusDisplay,
 } from "@/lib/pullRequestStatusDisplay";
+import { nearestScrollParent, scrollToStartWithin } from "@/lib/scrollParent";
 import { cn } from "@/lib/utils";
 import { MERGE_READINESS_BADGE_TONES } from "@/shell/PullRequestMergeReadiness";
 import { CheckRunsPopover } from "@/shell/PullRequestChecks";
@@ -186,7 +187,10 @@ export function revealMergeSection(root: HTMLElement | null): void {
   const reveal = () => {
     const section = root.querySelector<HTMLElement>(`[${MERGE_SECTION_ATTRIBUTE}]`);
     if (!section || section.closest("[hidden]")) return false;
-    section.scrollIntoView({ block: "start" });
+    // scrollIntoView would also scroll the pane's clipped ancestors, pushing the header away.
+    const scroller = nearestScrollParent(section);
+    if (scroller) scrollToStartWithin(section, scroller);
+    else section.scrollIntoView({ block: "start" });
     section.focus({ preventScroll: true });
     return true;
   };

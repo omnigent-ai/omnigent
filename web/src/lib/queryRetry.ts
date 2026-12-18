@@ -1,5 +1,4 @@
-import { WRONG_REPLICA_CODE } from "@/lib/identity";
-import { ApiError } from "@/lib/sessionsApi";
+import { ApiError, WRONG_REPLICA_CODE } from "@/lib/apiError";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
 
 // Pacing for automatic query retries. The delay doubles from 1 s up to 30 s and
@@ -16,6 +15,8 @@ export const RETRY_AFTER_JITTER = 0.25;
 
 // Client errors that a retry can fix: request timeout, too early, throttled.
 const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429]);
+// Refusals the same request meets again: no session, no access, no such route.
+const LASTING_REFUSAL_STATUSES = new Set([401, 403, 404]);
 
 /**
  * Whether repeating a failed request can succeed.
@@ -33,6 +34,17 @@ export function isRetryableRequestError(error: unknown): boolean {
     return error.status >= 500 || RETRYABLE_CLIENT_STATUSES.has(error.status);
   }
   return true;
+}
+
+/**
+ * Whether the server refused a request for good: no session, no access, or no
+ * such route. A read that hits one stops polling and hides what it showed.
+ *
+ * @param error - The query's or request's error.
+ * @returns `true` for an `ApiError` with status 401, 403 or 404.
+ */
+export function isLastingRefusal(error: unknown): error is ApiError & { status: 401 | 403 | 404 } {
+  return error instanceof ApiError && LASTING_REFUSAL_STATUSES.has(error.status);
 }
 
 /**

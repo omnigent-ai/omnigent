@@ -37,6 +37,13 @@ from tests._helpers.shell_lifecycle import detached_output_command
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="Linux pidfd and credential metadata"
 )
+_requires_pidfd_send_signal = pytest.mark.skipif(
+    not hasattr(signal, "pidfd_send_signal"), reason="CPython lacks signal.pidfd_send_signal"
+)
+_requires_pidfd = pytest.mark.skipif(
+    not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")),
+    reason="CPython lacks os.pidfd_open or signal.pidfd_send_signal",
+)
 
 _TOKEN = b"5" * 64
 _INIT_FD = 41
@@ -721,6 +728,7 @@ def test_result_parser_enforces_canonical_exit_code_boundaries(
     [None, ProcessLookupError("ended"), PermissionError("lost authority")],
     ids=["live", "already-exited", "lost-authority"],
 )
+@_requires_pidfd_send_signal
 def test_pinned_signaling_keeps_the_descriptor_and_reports_lost_authority(
     monkeypatch: pytest.MonkeyPatch, failure: OSError | None
 ) -> None:
@@ -916,6 +924,7 @@ def live_bwrap_request(tmp_path: Path, ending: str) -> Iterator[_LiveBwrapReques
 @pytest.mark.skipif(shutil.which("bwrap", path=os.defpath) is None, reason="requires Bubblewrap")
 @pytest.mark.parametrize("ending", ["complete", "timeout", "cancel"])
 @pytest.mark.timeout(60)
+@_requires_pidfd
 def test_real_request_retires_the_namespace_and_detached_output_holders(
     live_bwrap_request: _LiveBwrapRequest, ending: str
 ) -> None:

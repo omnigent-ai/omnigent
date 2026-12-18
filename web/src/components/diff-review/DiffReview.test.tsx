@@ -1007,8 +1007,17 @@ describe("DiffReview source layer", () => {
     const hovered = () => ({ lineNumber: 4, side: "deletions" });
     recorded().renderGutterUtility!(hovered, diffItem());
     expect(renderGutterUtility).toHaveBeenCalledWith(hovered, PATH);
-    render(<TooltipProvider>{recorded().renderHeaderMetadata!(diffItem())}</TooltipProvider>);
-    expect(screen.getByText(`extras for ${PATH}`)).toBeInTheDocument();
+    // The extras end the title, before the library's line counts, so those line up across files.
+    const header = render(
+      <TooltipProvider>{recorded().renderHeaderFilenameSuffix!(diffItem())}</TooltipProvider>,
+    );
+    expect(within(header.container).getByText(`extras for ${PATH}`)).toBeInTheDocument();
+    header.unmount();
+    const metadata = render(
+      <TooltipProvider>{recorded().renderHeaderMetadata!(diffItem())}</TooltipProvider>,
+    );
+    expect(within(metadata.container).queryByText(`extras for ${PATH}`)).toBeNull();
+    metadata.unmount();
     expect(screen.getByRole("button", { name: "Next conversation" })).toBeInTheDocument();
     expect(screen.getByText("Earlier conversations")).toBeInTheDocument();
     // The source's footer comes before the end space, so it stays reachable.
@@ -1453,6 +1462,41 @@ describe("the current file's actions in ⌘K", () => {
       available: false,
       reason: "It was deleted.",
     });
+  });
+
+  it("selects the file the reader scrolls to in the tree, its header pinned at the top", async () => {
+    HTMLElement.prototype.scrollBy = () => undefined;
+    render(<DiffReview {...twoFiles()} />);
+    const selected = async (path: string) =>
+      (await findTreeRow(path)).getAttribute("aria-selected") === "true";
+    await waitFor(async () => expect(await selected(FIRST)).toBe(true));
+
+    // The second file's header reaches the viewport's top.
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const item = this.dataset.reviewItem ?? "";
+      const [top, bottom] = item.endsWith(FIRST)
+        ? [-400, -5]
+        : item.endsWith(SECOND)
+          ? [-5, 600]
+          : [0, 600];
+      return {
+        top,
+        bottom,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: bottom - top,
+        x: 0,
+        y: top,
+      } as DOMRect;
+    });
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+
+    await waitFor(async () => expect(await selected(SECOND)).toBe(true));
+    expect(await selected(FIRST)).toBe(false);
   });
 
   const folderCommands = () =>

@@ -22,6 +22,8 @@ import {
   FolderIcon,
   GitPullRequestIcon,
   MessageSquareIcon,
+  PinIcon,
+  PinOffIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
@@ -35,6 +37,7 @@ import {
   parsePullRequestRefHref,
   pullRequestRefUrl,
   remarkPullRequestRefs,
+  type PullRequestRefOptions,
   type PullRequestRef,
 } from "@/components/ai-elements/pullRequestRefs";
 import {
@@ -61,16 +64,37 @@ import { withBasePath } from "@/lib/basePath";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
+import {
+  isPinned,
+  normalizePinnableUrl,
+  pinResultMessage,
+  pinSessionLink,
+  shortUrlLabel,
+  unpinSessionLink,
+  usePinnedSessionLinks,
+} from "@/lib/pinnedSessionLinks";
 import { cn } from "@/lib/utils";
-import { parseMentionPillTitle } from "@/lib/mentionPills";
+import {
+  parseMentionPillTitle,
+  type PersonMentionForm,
+  type RoleMentionForm,
+} from "@/lib/mentionPills";
+import { randomUUID } from "@/lib/randomUUID";
 import {
   useFileViewer,
   useFileViewerConversationId,
   useFolderOpener,
   useIsChangedPath,
+  useWorkspaceSandboxResumable,
   useWorkspacePaths,
 } from "@/shell/FileViewerContext";
-import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
+import {
+  looksLikeWorkspaceFilePath,
+  resolveChatFilePath,
+  useWorkspaceFileExists,
+  useWorkspaceServeable,
+} from "@/hooks/useWorkspaceChangedFiles";
 import {
   type PullRequestInfo,
   pullRequestInfoQueryKey,
@@ -94,6 +118,7 @@ import {
 import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { showToast } from "@/components/ui/toast";
+import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
 import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
 import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
 import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
@@ -142,7 +167,9 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const openFolder = useFolderOpener();
   const isChangedPath = useIsChangedPath();
   const conversationId = useFileViewerConversationId();
+  const sandboxResumable = useWorkspaceSandboxResumable();
   const { root, home } = useWorkspacePaths();
+  const serveable = useWorkspaceServeable(conversationId);
 
   // Agents cite a file with the position they mean, `docs/notes.md:12` or
   // `:12:7`. The position is not part of the filename, so no such path is ever
@@ -166,12 +193,21 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   // Only relative paths can be in the changed-files list (it speaks
   // workspace-relative); an outside-workspace absolute is never a change.
   const isChanged = !!linkPath && !linkPath.startsWith("/") && isChangedPath(linkPath);
-  // Explicit links also verify basenames; inline code keeps its path heuristic.
   const { exists, isDirectory, settled } = useWorkspaceFileExists(
     conversationId,
     openFile && linkPath && !isChanged ? linkPath : null,
     explicitLink || (resolution?.trusted ?? false) || isVideoFile(cited),
   );
+  // Keep recognized paths actionable while verification is pending or the
+  // resumable sandbox cannot serve them; request a wake only on activation.
+  const canOpenWithoutVerifiedListing =
+    !!linkPath &&
+    sandboxResumable &&
+    (!settled || serveable !== true) &&
+    (explicitLink ||
+      resolution?.trusted === true ||
+      looksLikeWorkspaceFilePath(cited) ||
+      isVideoFile(cited));
 
   // Only explicit links open folders; the Files tree navigates by host-absolute path.
   if (openFolder && explicitLink && isDirectory && linkPath && copyPath.startsWith("/")) {
@@ -185,7 +221,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     };
   }
 
-  if (!openFile || !linkPath || !(isChanged || exists)) {
+  if (!openFile || !linkPath || !(isChanged || exists || canOpenWithoutVerifiedListing)) {
     // An absolute / "~"-relative citation is unjudgeable until the workspace
     // root is known — resolution returning null then means "not yet", not
     // "never"; it self-resolves once the environment metadata loads.
@@ -205,14 +241,20 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     };
   }
   return {
-    open: () =>
-      citedLine === null
-        ? openFile(linkPath)
-        : openFile(linkPath, {
-            line: citedLine,
-            ...(citation.column ? { column: citation.column } : {}),
-            ...(citation.endLine ? { endLine: citation.endLine } : {}),
-          }),
+    open: () => {
+      if (sandboxResumable && serveable !== true && conversationId) {
+        requestSandboxWake(conversationId);
+      }
+      if (citedLine === null) {
+        openFile(linkPath);
+      } else {
+        openFile(linkPath, {
+          line: citedLine,
+          ...(citation.column ? { column: citation.column } : {}),
+          ...(citation.endLine ? { endLine: citation.endLine } : {}),
+        });
+      }
+    },
     unopenable: false,
     resolvedPath: linkPath,
     copyPath,
@@ -371,6 +413,55 @@ function ServerSessionLink({
   );
 }
 
+function ChatLinkPin({
+  href,
+  conversationId,
+  label,
+  children,
+}: {
+  href: string | undefined;
+  conversationId: string | undefined;
+  label: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const pins = usePinnedSessionLinks(conversationId);
+  const url = href ? normalizePinnableUrl(href) : null;
+  if (!url || !conversationId) return children;
+  const link = {
+    kind: "url" as const,
+    target: url.href,
+    label: typeof label === "string" && label.trim() ? label.trim() : shortUrlLabel(url),
+  };
+  const pinned = isPinned(pins, link);
+  const action = `${pinned ? "Unpin" : "Pin"} ${link.label}`;
+  return (
+    <span className="group/pinnable-link inline">
+      {children}
+      <button
+        type="button"
+        aria-label={action}
+        aria-pressed={pinned}
+        title={action}
+        data-testid="chat-link-pin"
+        className="ml-1 inline-flex align-middle text-muted-foreground opacity-60 hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 group-hover/pinnable-link:opacity-100"
+        onClick={() => {
+          const result = pinned
+            ? unpinSessionLink(conversationId, link)
+            : pinSessionLink(conversationId, link);
+          const message = pinResultMessage(result);
+          if (message) toast.error(message);
+        }}
+      >
+        {pinned ? (
+          <PinOffIcon className="size-3.5" aria-hidden />
+        ) : (
+          <PinIcon className="size-3.5" aria-hidden />
+        )}
+      </button>
+    </span>
+  );
+}
+
 /**
  * Anchor renderer for markdown links. A link to a workspace file, its href
  * parked on a fragment by `markWorkspaceFileLinks` and the real path moved to
@@ -385,7 +476,7 @@ function ServerSessionLink({
  * (long-press on touch): with no href, neither the browser nor the desktop shell
  * offers to copy it.
  */
-function WorkspaceFileLink({
+export function WorkspaceFileLink({
   href,
   children,
   className,
@@ -466,26 +557,30 @@ function WorkspaceFileLink({
     );
     if (!video) {
       return (
-        <WithChatPullRequestMenu
-          href={rebased}
-          reference={{
-            linkProps: { ...props, onClick },
-            plain: {
-              className: cn(STREAMDOWN_LINK_CLASS, className),
-              title: linkTitle,
-              attributes: STREAMDOWN_LINK_DATA,
-              children: label,
-            },
-            written: children === href ? undefined : children,
-          }}
-        >
-          {link}
-        </WithChatPullRequestMenu>
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          <WithChatPullRequestMenu
+            href={rebased}
+            reference={{
+              linkProps: { ...props, onClick },
+              plain: {
+                className: cn(STREAMDOWN_LINK_CLASS, className),
+                title: linkTitle,
+                attributes: STREAMDOWN_LINK_DATA,
+                children: label,
+              },
+              written: children === href ? undefined : children,
+            }}
+          >
+            {link}
+          </WithChatPullRequestMenu>
+        </ChatLinkPin>
       );
     }
     return (
       <>
-        {link}
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          {link}
+        </ChatLinkPin>
         <MessageVideo
           src={video}
           title={typeof children === "string" ? children : "Video recording"}
@@ -974,6 +1069,12 @@ function ZoomableMarkdownImage({
 /** Same pink as the composer's mention tokens, so a tag looks alike before and after send. */
 const MENTION_PILL_CLASS =
   "inline-flex max-w-full items-center gap-1 rounded-[4px] bg-brand-accent/10 px-1 align-baseline text-[0.95em] leading-snug text-brand-accent no-underline ring-2 ring-brand-accent/10 hover:bg-brand-accent/20";
+const PERSON_MENTION_ATTRIBUTE = "data-omnigent-person-mention";
+const PERSON_MENTION_TITLE_PREFIX = "omnigent-person-mention:";
+const NO_PERSON_MENTIONS: readonly PersonMentionForm[] = [];
+const NO_ROLE_MENTIONS: readonly RoleMentionForm[] = [];
+const ROLE_MENTION_ATTRIBUTE = "data-omnigent-role-mention";
+type TicketMentionForm = PersonMentionForm & { roleId?: string | null };
 
 /** A tagged file in a sent message; opens it like a workspace file link. */
 function FileMentionPill({
@@ -1010,7 +1111,18 @@ function FileMentionPill({
 }
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
-function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  const personName = trustedPersonMentionName(props);
+  if (personName !== null) {
+    const node = props.node as { properties?: Record<string, unknown> } | undefined;
+    const roleId = node?.properties?.[ROLE_MENTION_ATTRIBUTE];
+    return (
+      <PersonMentionPill
+        name={personName}
+        roleId={typeof roleId === "string" ? roleId : undefined}
+      />
+    );
+  }
   const target = parseMentionPillTitle(props.title);
   if (!target) return <WorkspaceFileLink {...props} />;
   if (target.kind === "file") {
@@ -1024,6 +1136,28 @@ function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) 
     <SessionMentionPill id={target.id} isSubagent={target.isSubagent}>
       {props.children}
     </SessionMentionPill>
+  );
+}
+
+function trustedPersonMentionName(
+  props: WithHastNode<React.ComponentPropsWithoutRef<"a">>,
+): string | null {
+  const direct = (props as Record<string, unknown>)[PERSON_MENTION_ATTRIBUTE];
+  if (typeof direct === "string" && direct) return direct;
+  const node = props.node as { properties?: Record<string, unknown> } | undefined;
+  const property = node?.properties?.[PERSON_MENTION_ATTRIBUTE];
+  return typeof property === "string" && property ? property : null;
+}
+
+/** A person or role tagged in a ticket comment. */
+function PersonMentionPill({ name, roleId }: { name: string; roleId?: string }) {
+  return (
+    <span
+      data-testid={roleId ? "role-mention-pill" : "person-mention-pill"}
+      className={cn(MENTION_PILL_CLASS, "cursor-default align-middle leading-5")}
+    >
+      <FactoryAvatar name={name} colorKey={roleId} className="size-3.5" />@{name}
+    </span>
   );
 }
 
@@ -1247,12 +1381,111 @@ function PlainTextFallback({ text, className }: { text: string; className?: stri
 
 interface MarkdownNode {
   type: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  value?: string;
   children?: MarkdownNode[];
 }
 
 interface MarkdownTextNode extends MarkdownNode {
   value?: string;
-  data?: { hName?: string };
+  data?: { hName?: string; hProperties?: Record<string, string> };
+  url?: string;
+  title?: string | null;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function personMentionTitle(marker: string, label: string): string {
+  return `${marker}${label}`;
+}
+
+/** Turn trusted roster and person forms into links for non-clickable mention chips. */
+function remarkPersonMentions(forms: readonly TicketMentionForm[], marker: string) {
+  const orderedForms = [...forms].sort((left, right) => right.form.length - left.form.length);
+  const labels = orderedForms.map((mention) => ({
+    mention,
+    pattern: new RegExp(`^${escapeRegExp(mention.form)}$`, "iu"),
+  }));
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}_@])@(${orderedForms
+      .map(({ form }) => escapeRegExp(form))
+      .join("|")})(?![\\p{L}\\p{N}_]|[.+@-]+[\\p{L}\\p{N}_])`,
+    "giu",
+  );
+  const mentionNodes = (value: string): MarkdownTextNode[] => {
+    const result: MarkdownTextNode[] = [];
+    let offset = 0;
+    for (const match of value.matchAll(pattern)) {
+      const index = match.index;
+      const form = match[1];
+      const candidates = form ? labels.filter((candidate) => candidate.pattern.test(form)) : [];
+      const roles = candidates.filter(({ mention }) => mention.roleId !== undefined);
+      if (index === undefined || roles.length > 1) continue;
+      const mention = (roles[0] ?? candidates[0])?.mention;
+      if (!mention) continue;
+      if (mention.roleId === null) continue;
+      const { label } = mention;
+      if (index > offset) result.push({ type: "text", value: value.slice(offset, index) });
+      result.push({
+        type: "link",
+        url: "#mention",
+        title: personMentionTitle(marker, String(forms.indexOf(mention))),
+        children: [{ type: "text", value: `@${label}` }],
+      });
+      offset = index + match[0].length;
+    }
+    if (offset < value.length) result.push({ type: "text", value: value.slice(offset) });
+    return result;
+  };
+  const visit = (node: MarkdownTextNode) => {
+    if (["code", "inlineCode", "link", "linkReference", "definition", "html"].includes(node.type))
+      return;
+    if (!node.children) return;
+    for (let index = 0; index < node.children.length; index += 1) {
+      const child = node.children[index] as MarkdownTextNode;
+      if (child.type === "text" && child.value?.includes("@")) {
+        const replacements = mentionNodes(child.value);
+        node.children.splice(index, 1, ...replacements);
+        index += replacements.length - 1;
+      } else {
+        visit(child);
+      }
+    }
+  };
+  return visit;
+}
+
+/** Hand trusted mention links to the person renderer after sanitizing strips custom attributes. */
+function rehypePersonMentions(forms: readonly TicketMentionForm[], marker: string) {
+  const titles = new Map(
+    forms.map((mention, index) => [personMentionTitle(marker, String(index)), mention]),
+  );
+  const visit = (node: MarkdownNode) => {
+    if (node.tagName === "a") {
+      const title = node.properties?.title;
+      const mention = typeof title === "string" ? titles.get(title) : undefined;
+      const label = mention?.label;
+      const child = node.children?.[0] as MarkdownTextNode | undefined;
+      if (
+        label &&
+        node.properties?.href === "#mention" &&
+        node.children?.length === 1 &&
+        child?.type === "text" &&
+        child.value === `@${label}`
+      ) {
+        node.properties = {
+          [PERSON_MENTION_ATTRIBUTE]: label,
+          ...(mention?.roleId ? { [ROLE_MENTION_ATTRIBUTE]: mention.roleId } : {}),
+        };
+        return;
+      }
+    }
+    node.children?.forEach(visit);
+  };
+  return visit;
 }
 
 /** Tag the leading token in mdast, as sanitize strips classes from raw HTML. */
@@ -1310,31 +1543,61 @@ export function FilePathAwareMessageResponse({
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
+  personMentions = NO_PERSON_MENTIONS,
+  roleMentions = NO_ROLE_MENTIONS,
   components: componentOverrides,
+  rehypePluginsAfterSanitizing,
   ...props
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
   literalHtml?: boolean;
-  linkPullRequestRefs?: boolean;
+  linkPullRequestRefs?: boolean | PullRequestRefOptions;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
 }) {
+  const mentionForms = useMemo(
+    () => [...roleMentions, ...personMentions.map(({ form, label }) => ({ form, label }))],
+    [roleMentions, personMentions],
+  );
   const components = useMemo(() => {
     const defaults =
       leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
     return componentOverrides ? { ...defaults, ...componentOverrides } : defaults;
   }, [leadingCommand, componentOverrides]);
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
+  const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
   // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
   const remarkPlugins = useMemo(
     () =>
-      breaks || literalHtml || linkPullRequestRefs || leadingCommand !== undefined
+      breaks ||
+      literalHtml ||
+      linkPullRequestRefs ||
+      mentionForms.length > 0 ||
+      leadingCommand !== undefined
         ? [
             ...Object.values(defaultRemarkPlugins),
             // Before the leading command split: PR splitting rebuilds text nodes, which
             // would drop its `kbd` tag, and its new nodes have no source position.
-            ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
+            ...(linkPullRequestRefs
+              ? [
+                  [
+                    remarkPullRequestRefs,
+                    typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {},
+                  ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
+                ]
+              : []),
+            ...(mentionForms.length > 0
+              ? [
+                  [remarkPersonMentions, mentionForms, personMentionMarker] as [
+                    typeof remarkPersonMentions,
+                    readonly TicketMentionForm[],
+                    string,
+                  ],
+                ]
+              : []),
             ...(literalHtml ? [remarkHtmlAsText] : []),
             ...(leadingCommand !== undefined
               ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
@@ -1342,7 +1605,22 @@ export function FilePathAwareMessageResponse({
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, leadingCommand],
+    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
+  );
+  const finalRehypePlugins = useMemo(
+    () => [
+      ...(mentionForms.length > 0
+        ? [
+            [rehypePersonMentions, mentionForms, personMentionMarker] as [
+              typeof rehypePersonMentions,
+              readonly TicketMentionForm[],
+              string,
+            ],
+          ]
+        : []),
+      ...(rehypePluginsAfterSanitizing ?? []),
+    ],
+    [mentionForms, personMentionMarker, rehypePluginsAfterSanitizing],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
@@ -1378,10 +1656,11 @@ export function FilePathAwareMessageResponse({
       <MessageResponse
         // Streamdown's memo ignores plugin changes, so a command published after
         // the first render needs a fresh tree.
-        key={leadingCommand}
+        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
         {...props}
         components={components}
         remarkPlugins={remarkPlugins}
+        rehypePluginsAfterSanitizing={finalRehypePlugins}
         markFileLinks
         // The shown text can trail the latest by one interval after the stream ends.
         isStreaming={isStreaming || throttledText !== normalizedText}
@@ -1413,11 +1692,17 @@ export function ProseMarkdown({
   className,
   components,
   allowWorkspaceImages,
+  personMentions,
+  roleMentions,
+  linkPullRequestRefs,
 }: {
   children: string;
   className?: string;
   components?: React.ComponentProps<typeof MessageResponse>["components"];
   allowWorkspaceImages?: boolean;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
+  linkPullRequestRefs?: boolean | PullRequestRefOptions;
 }) {
   return (
     <FilePathAwareMessageResponse
@@ -1426,6 +1711,9 @@ export function ProseMarkdown({
       literalHtml
       components={components}
       allowWorkspaceImages={allowWorkspaceImages}
+      personMentions={personMentions}
+      roleMentions={roleMentions}
+      linkPullRequestRefs={linkPullRequestRefs}
       className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
       {children}
