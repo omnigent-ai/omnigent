@@ -427,7 +427,9 @@ project's roles and helper sessions, and the ticket is the record people read.
 LEAD_SKILL = "\n\n".join(
     (
         "## Lead skill\nYou are this project's Lead. You route the work that comes in and "
-        "coordinate it until it's done.",
+        "coordinate it until it's done. While you run the `setup-project` skill, its rule "
+        "comes first: until the owner agrees to your plan, create no tickets or roles and "
+        "start no role sessions. Research, questions and the mandate proposal are fine.",
         ROUTING_SECTION,
         COORDINATION_SECTION,
         _BOARD_BASICS,
