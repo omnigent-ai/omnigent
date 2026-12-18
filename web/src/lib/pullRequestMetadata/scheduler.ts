@@ -239,12 +239,15 @@ export class PullRequestMetadataScheduler {
     this.now = options.now ?? Date.now;
     this.activity = options.activity ?? documentActivity();
     this.tabId = options.tabId ?? globalThis.crypto.randomUUID();
-    const locks = options.locks === undefined ? null : options.locks;
+    // A memory-only catalog (no stable server, no known viewer, or nothing kept on this
+    // device) runs alone: tabs on one origin may read different servers and viewers, so it
+    // joins no channel and takes no lock, and counts its calls in its own window.
+    const locks = options.locks && this.client.namespace ? options.locks : null;
     this.role = locks ? "forwarder" : "solo";
+    // A leader's own window backs its shared one; a tab without locks for a kept catalog
+    // shares the reader's minute with its other tabs blind, so it takes fewer.
     this.memoryWindow = memoryRateWindow(
-      this.role === "solo" && this.client.namespace
-        ? CALLS_PER_TAB_WITHOUT_LOCKS
-        : CALLS_PER_READER_PER_MINUTE,
+      !locks && this.client.namespace ? CALLS_PER_TAB_WITHOUT_LOCKS : CALLS_PER_READER_PER_MINUTE,
     );
     if (locks) this.channel = (options.channel ?? browserChannel)(SCHEDULER_CHANNEL);
     if (this.channel) this.channel.onmessage = (event) => void this.receive(event.data);

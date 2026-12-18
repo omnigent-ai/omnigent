@@ -214,8 +214,10 @@ async function tab(
     pacers?: AutomaticReadPacers;
   } = {},
 ) {
+  // Tabs that elect a leader keep a catalog: a memory-only one runs alone.
+  const persistent = options.persistent ?? !!options.locks;
   const client = new PullRequestMetadataClient({
-    namespace: options.persistent ? NAMESPACE : null,
+    namespace: persistent ? NAMESPACE : null,
     enabled: () => true,
     flushDelayMs: 0,
   });
@@ -537,7 +539,7 @@ describe("leadership", () => {
 
     // Hidden, it hands the lock to a tab that asked, which hasn't taken it yet.
     activity.set({ visible: false });
-    spy.postMessage({ type: "want-leader", namespace: "memory", tabId: "tab-b" });
+    spy.postMessage({ type: "want-leader", namespace: NAMESPACE.id, tabId: "tab-b" });
     await settle();
     expect(posted).toContainEqual(
       expect.objectContaining({ type: "stepped-down", tabId: "tab-a" }),
@@ -570,7 +572,7 @@ describe("leadership", () => {
     await settle();
     posted.length = 0;
 
-    spy.postMessage({ type: "leader", namespace: "memory", tabId: "tab-c", visible: true });
+    spy.postMessage({ type: "leader", namespace: NAMESPACE.id, tabId: "tab-c", visible: true });
     await settle();
 
     expect(posted).toContainEqual(
@@ -866,7 +868,7 @@ describe("a tab that hears a leader step down", () => {
     const hidden = await tab({ locks, channel, activity, tabId: "tab-b" });
     const spy = channel("observer");
 
-    spy.postMessage({ type: "stepped-down", namespace: "memory", tabId: "tab-a" });
+    spy.postMessage({ type: "stepped-down", namespace: NAMESPACE.id, tabId: "tab-a" });
     await flush();
     hidden.scheduler.want(TARGET, VISIBLE);
     await settle();
@@ -876,5 +878,27 @@ describe("a tab that hears a leader step down", () => {
     hidden.scheduler.want({ ...TARGET, url: urlOf(2) }, VISIBLE);
     await settle();
     expect(hidden.transport.calls.length).toBeGreaterThan(0);
+  });
+});
+
+describe("memory-only catalogs", () => {
+  it("run alone: two tabs exchange no messages and take no lock, each counting its own calls", async () => {
+    const locks = fakeLocks();
+    const tryAcquire = vi.spyOn(locks, "tryAcquire");
+    const channel = fakeChannels();
+    const observed: unknown[] = [];
+    const spy = channel("observer");
+    spy.onmessage = (event) => observed.push(event.data);
+    const first = await tab({ persistent: false, locks, channel, tabId: "tab-a" });
+    const second = await tab({ persistent: false, locks, channel, tabId: "tab-b" });
+
+    first.scheduler.want({ ...TARGET, url: urlOf(1) }, VISIBLE);
+    second.scheduler.want({ ...TARGET, sessionId: "conv_2", url: urlOf(2) }, VISIBLE);
+    await settle();
+
+    expect(observed).toEqual([]);
+    expect(tryAcquire).not.toHaveBeenCalled();
+    expect(first.transport.calls.map((entry) => entry.call.prUrls)).toEqual([[urlOf(1)]]);
+    expect(second.transport.calls.map((entry) => entry.call.prUrls)).toEqual([[urlOf(2)]]);
   });
 });
