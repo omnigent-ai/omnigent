@@ -285,7 +285,7 @@ def test_isolated_discovery_waits_for_transcript(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("prior_binding", "shared_store"), [(None, False), ("startup", False), (None, True)]
 )
-def test_forwarder_follows_chat_after_empty_startup_in_private_store(
+def test_forwarder_switches_from_empty_startup_only_in_private_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_binding: str | None, shared_store: bool
 ) -> None:
     from contextlib import asynccontextmanager
@@ -307,10 +307,12 @@ def test_forwarder_follows_chat_after_empty_startup_in_private_store(
 
     async def verify() -> None:
         reply_posted = asyncio.Event()
+        startup_published = asyncio.Event()
         client = AsyncMock()
 
         async def patch(_url, *, json):
             if json["external_session_id"] == "startup":
+                startup_published.set()
                 with sqlite3.connect(db) as con:
                     con.execute("INSERT INTO sessions VALUES ('chat', 'local', 1001.0, NULL)")
                     con.executemany(
@@ -350,7 +352,9 @@ def test_forwarder_follows_chat_after_empty_startup_in_private_store(
         )
         try:
             if shared_store:
-                await asyncio.sleep(0.5)
+                await asyncio.wait_for(startup_published.wait(), timeout=2.0)
+                # Let several polls run after the chat row is inserted.
+                await asyncio.sleep(0.2)
             else:
                 await asyncio.wait_for(reply_posted.wait(), timeout=2.0)
         finally:
@@ -775,15 +779,28 @@ async def test_forward_loop_repins_to_child_after_compaction(tmp_path, monkeypat
     # only message so we don't mirror it; compaction triggers the re-pin).
     f._write_state(bridge_dir, f._ForwardState(hermes_session_id="parent_1", last_id=1))
 
-    posted: list[f._MirrorItem] = []
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, Mock
 
-    async def _fake_post(_client, *, session_id, item):
-        posted.append(item)
-        # A re-pin skips the poll sleep, so bouncing back to the parent never reaches it.
-        if len(posted) > 2:
-            raise asyncio.CancelledError
+    posted: list[dict] = []
+    client = AsyncMock()
 
-    monkeypatch.setattr(f, "_post_conversation_item", _fake_post)
+    async def post(_url, *, json):
+        if json["type"] == "external_conversation_item":
+            posted.append(json["data"]["item_data"])
+            # Fail fast on an unexpected extra post; a bounce never reaches the patched sleep.
+            if len(posted) > 2:
+                raise asyncio.CancelledError
+        return Mock()
+
+    client.post.side_effect = post
+    client.patch.return_value = Mock()
+
+    @asynccontextmanager
+    async def fake_server(*_args, **_kwargs):
+        yield client
+
+    monkeypatch.setattr("omnigent.cli_auth.open_server_client", fake_server)
     monkeypatch.setattr(f, "_persist_hermes_compaction_item", lambda *a, **k: _noop())
 
     iteration = {"n": 0}
@@ -808,7 +825,7 @@ async def test_forward_loop_repins_to_child_after_compaction(tmp_path, monkeypat
         )
 
     # Re-pinned to the child and mirrored its messages.
-    roles = [i.item_data.get("role") for i in posted]
+    roles = [item.get("role") for item in posted]
     assert roles == ["user", "assistant"]
     assert f._read_state(bridge_dir).hermes_session_id == "child_1"
 
