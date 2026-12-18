@@ -128,6 +128,7 @@ import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
 import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
 import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
 import { useFileActionHostMounted } from "@/shell/fileCommands/fileActionStore";
+import { usePullRequestMetadataSession } from "@/lib/pullRequestMetadata/react";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -909,7 +910,11 @@ function ChatPullRequestReferenceLink({
   /** False while its reply streams in: nothing is read, and it shows neither status nor card. */
   active: boolean;
 }) {
-  const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
+  // The card reads what the session's host looks up, or the catalog where it serves one.
+  const catalog = usePullRequestMetadataSession(hostSession || null);
+  const looksUp =
+    usePullRequestMethodServed(hostSession, "lookupPullRequest") ||
+    (catalog !== null && pullRequest.provider === "github");
   const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
   const click = usePullRequestClickDescription(behavior, pullRequest, reference.plain.title);
   return (

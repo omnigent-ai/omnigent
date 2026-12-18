@@ -198,6 +198,15 @@ function rateLimitBudgets(
   return budgets;
 }
 
+/** When anything in `entry` was last read or confirmed, on the host's clock; 0 for never. */
+function newestStamp(entry: CatalogEntry): number {
+  return Math.max(
+    0,
+    ...Object.values(entry.setAt).map((stamp) => stamp.readAt),
+    ...Object.values(entry.confirmedAt),
+  );
+}
+
 function targetKey(target: Target): string {
   return JSON.stringify([
     target.sessionId,
@@ -633,12 +642,10 @@ export class PullRequestMetadataScheduler {
     if (need.visibility !== "visible") return null;
     const reviewsAt = this.reviewsDueAt(state, entry, need, now);
     const interval = confirmationInterval(entry, this.activity.current());
-    const at =
-      interval === null
-        ? null
-        : state.askedAt === undefined
-          ? now
-          : roundDue(state.askedAt + interval);
+    // An entry this tab hasn't asked about, as one loaded from IndexedDB, waits its interval
+    // from its newest read: a warm load paints with no host call.
+    const last = state.askedAt ?? newestStamp(entry);
+    const at = interval === null ? null : last === 0 ? now : roundDue(last + interval);
     if (reviewsAt !== null && (at === null || reviewsAt <= at))
       return { at: reviewsAt, mode: "cold_fill", priority: 2 };
     return at === null ? null : { at, mode, priority: 2 };
