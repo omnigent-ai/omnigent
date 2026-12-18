@@ -525,6 +525,9 @@ def home_space_section(home_space_id: str | None) -> str:
         '- Name it "<project name> overview", so you can tell it from another project\'s. '
         "Choose its contents from what the project is about, such as what needs the owner, "
         "the workstreams, what is blocked and what shipped.\n"
+        "- Start from the starter page, `references/project-overview-page.html` in the `space` "
+        "skill (open it with `read_skill_file`). Edit its `SECTIONS` block for this project "
+        "instead of writing a page from scratch.\n"
         "- Declare the `tickets.read` capability so it reads tickets live. Don't copy ticket "
         "data into its records.\n"
         "- Publish it, then ask the owner to link it: open the project's ⋯ menu, choose "

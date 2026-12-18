@@ -340,6 +340,11 @@ def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> N
         assert rule in offered, rule
 
 
+def test_the_offer_points_the_lead_at_the_starter_page() -> None:
+    assert "`references/project-overview-page.html`" in OFFERED_TEXT
+    assert "references/project-overview-page.html" not in LINKED_TEXT
+
+
 def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
     linked = for_session(
         LEAD,

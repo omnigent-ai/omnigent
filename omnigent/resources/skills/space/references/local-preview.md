@@ -111,6 +111,13 @@ A JSON object. Every field is optional; defaults in brackets.
   replaces it. A plain name caches the default page (100 records). To cache a watch that asks for
   another limit, give `{"collection": "...", "limit": N}`; the SDK serves a cached read only to a
   watch with the same limit.
+- `tickets`: `{"stages": [{"id", "name", "outcome"}], "items": [...]}`, which turns on `client.tickets`
+  (`canRead`). Each item has `stageId`, `title` and optionally `id`, `number`, `needsInput`,
+  `assignee` (`{"id", "name"}`), `ownedByViewer` and `updatedAgoSeconds` (age, so the page's
+  "2 h ago" stays stable). Counts and pages come from the items, newest first. Also
+  `ticketsAvailable` (defaults to true when `tickets` is present), `ticketProjectsAvailable`,
+  `ticketConsent: "denied"` (reads fail `PERMISSION_DENIED`) and `hidden: true` (the space starts off
+  screen). `references/project-overview-page.html` runs against this.
 - `sessions`, `pendingInput`: arrays the session calls return. Shapes as in `sdk.md`.
 
 Use made-up values only: never the person's real records, and never anything copied from a
@@ -143,6 +150,9 @@ A JSON list, run in order in each rendering. Each step is one key:
     applies the write and then fails the answer with `mayHaveApplied`, which checks retries and
     idempotency keys;
   - `outcomes`: as in the seed's `actions`, for later requests;
+  - `hidden`: `true` or `false` sends the SDK's visibility event, and ticket reads fail `UNAVAILABLE`
+    while it is `true`, as in the app. `ticketConsent`: `"granted"` or `"denied"` for later ticket reads.
+    A ticket read error is `failures` with method `tickets.v1.summary` or `tickets.v1.list`;
   - `height`: the frame's height in pixels. It stays until a step asks for `"auto"`, which goes back
     to sizing the frame to its content (the default).
 
@@ -203,7 +213,7 @@ allow writes the way the app does for a viewer's own records. Only `writeData` g
 
 The stand-in does not gate actions or navigation on a recent user click, as the web host does: a
 space's action or navigation request succeeds here without a click, so a check of that gate needs
-the real host. Viewer-scoped session and ticket data are not modelled either.
+the real host. Viewer-scoped session data is not modelled either, and tickets are only what the seed lists.
 
 `scripts/fake_host.js` implements the SDK's documented calls against memory. It does not enforce
 the revision's schemas or constraints, or the server's access rules beyond the seed's flags. A

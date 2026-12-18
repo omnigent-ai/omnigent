@@ -1,0 +1,6 @@
+[
+  {"expect_count": {"selector": ".ov-tile", "min": 4}},
+  {"expect_count": {"selector": ".ov-section", "min": 4}},
+  {"expect_text": {"selector": ".ov-section", "contains": "Needs you"}},
+  {"screenshot": "populated"}
+]

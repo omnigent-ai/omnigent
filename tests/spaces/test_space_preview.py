@@ -32,6 +32,9 @@ HAND_WRITTEN = {
     "palette.json",
     "example-seed.json",
     "example-steps.json",
+    "starter-seed.json",
+    "starter-empty-seed.json",
+    "starter-steps.json",
 }
 GENERATED = {"sdk_runtime.js", "design_kit.css", "frame_contract.json"}
 
@@ -997,3 +1000,42 @@ def test_the_driver_contains_a_space_that_navigates_its_frame_out(tmp_path: Path
             "no frame script errors, CSP violations or navigation reports",
         )
     ), failed
+
+
+def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Path) -> None:
+    seed = json.loads((SCRIPTS_DIR / "starter-seed.json").read_text())
+    node_steps = [
+        {"request": {"method": "tickets.v1.summary"}},
+        {"request": {"method": "tickets.v1.list", "params": {"stageId": "working", "limit": 1}}},
+        {"control": "hidden", "hidden": True},
+        {"request": {"method": "tickets.v1.summary"}},
+        {"control": "hidden", "hidden": False},
+        {"request": {"method": "tickets.v1.summary"}},
+    ]
+    scenario = {
+        "scriptsDir": str(SCRIPTS_DIR),
+        "contract": _contract(),
+        "seed": seed,
+        "context": _context(seed),
+        "steps": node_steps,
+    }
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is needed to run the stand-in host harness")
+    (tmp_path / "scenario.json").write_text(json.dumps(scenario))
+    completed = subprocess.run(
+        [node, str(HARNESS), str(tmp_path / "scenario.json")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    outcome = json.loads(completed.stdout)
+    assert outcome["init"]["ticketsAvailable"] is True
+    summary, page, refused, shown = outcome["responses"]
+    counts = {stage["id"]: stage["count"] for stage in summary["result"]["stages"]}
+    assert counts == {"open": 2, "working": 2, "review": 1, "done": 2}
+    assert len(page["result"]["items"]) == 1 and page["result"]["nextCursor"] == "1"
+    assert refused["error"]["code"] == "UNAVAILABLE"
+    assert shown["result"]["stages"]
+    assert any(event.get("event") == "ui.visibility" for event in outcome["events"])
