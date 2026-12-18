@@ -1054,11 +1054,11 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
     lookup = board.factory.project_session
     checked = []
 
-    def unavailable(project, session_id):
+    def unavailable(project, session_id, **options):
         if session_id in many:
             checked.append(session_id)
             return None
-        return lookup(project, session_id)
+        return lookup(project, session_id, **options)
 
     monkeypatch.setattr(board.factory, "project_session", unavailable)
     board.comment(project, paged, "Anyone still working?")
@@ -1645,7 +1645,11 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     await board.worker.run_pass()
     assert board.sent.turns == []
     reviewing = board.session(project, first)
-    await board.worker.run_pass()
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    # Each reviewer's session lookup reads only the labels it checks.
+    label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
+    assert len(label_reads) == 2 and all('labels."key" IN' in sql for sql in label_reads)
     handoffs = [(turn.session_id, turn.automatic) for turn in board.sent.turns]
     assert handoffs == [(reviewing, "ticket_update"), (also_listed, "ticket_update")]
     # A worker's comment still goes to the first reviewer, but the second reviewer's

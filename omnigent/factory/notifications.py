@@ -1712,7 +1712,9 @@ class FactoryNotifications:
         """The role's session while it still works as the role in this project."""
         if role is None:
             return None
-        session = self._runtime.project_session(project, role.active_session_id)
+        session = self._runtime.project_session(
+            project, role.active_session_id, label_keys=(PROJECT_IDENTITY_LABEL_KEY,)
+        )
         if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role.id:
             return None
         return session
