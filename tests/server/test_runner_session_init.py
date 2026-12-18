@@ -358,7 +358,7 @@ def test_init_envelope_carries_the_title_a_cold_resume_names_claude_after(
     assert envelope.snapshot.title == title
     from omnigent.runner.app import _claude_launch_metadata_from_envelope
 
-    assert _claude_launch_metadata_from_envelope(envelope).resume_title == "auth-refactor"
+    assert _claude_launch_metadata_from_envelope(envelope).session_name == "auth-refactor"
 
 
 @pytest.mark.parametrize(

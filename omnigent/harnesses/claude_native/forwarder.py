@@ -48,7 +48,6 @@ from omnigent.harnesses.claude_native.bridge import (
     read_claude_session_id,
     read_hook_events_from_offset,
     read_hook_events_since_with_position,
-    read_last_custom_title,
     read_message_deltas_from_offset,
     read_pane_signals,
     read_resume_cost_baseline,
@@ -1022,14 +1021,12 @@ class _ForwardDedupeState:
         sticky across polls, e.g. ``"auth-refactor"``. ``None`` until one
         is seen.
     :param posted_title: The name the session's Claude already holds:
-        the last title POSTed via ``external_session_title``, or the last
-        ``custom-title`` in the history this forwarder starts past (a cold
-        resume's rebuilt prefix, or what an earlier run read). Claude writes
-        that name again with later prompts and after ``/clear``, and posting
-        it back would overwrite a newer Omnigent title. Kept across
-        ``/clear`` and ``/fork`` rotations, since the name belongs to the
-        Claude process. Left behind ``observed_title`` on a failed POST so
-        the next poll retries.
+        the name it was launched with, or the last title POSTed via
+        ``external_session_title``. Claude writes that name again with later
+        prompts and after ``/clear``, and posting it back would overwrite a
+        newer Omnigent title. Kept across ``/clear`` and ``/fork`` rotations,
+        since the name belongs to the Claude process. Left behind
+        ``observed_title`` on a failed POST so the next poll retries.
     :param recorded_token_usage: Last token counters recorded on a
         ``claude_native.usage`` span as ``gen_ai.usage.*``. Deduped
         separately from ``usage`` because that snapshot also moves on
@@ -1048,8 +1045,6 @@ class _ForwardDedupeState:
     )
     observed_title: str | None = None
     posted_title: str | None = None
-    # Transcript whose skipped history already seeded ``posted_title``.
-    title_seeded_transcript: Path | None = None
     # Last DISPLAY cost (USD) POSTed as ``cumulative_cost_usd`` — the
     # statusLine total ``S`` verbatim (matches /cost in the Claude TUI).
     # Kept to suppress duplicate posts when S hasn't advanced.
@@ -1537,6 +1532,7 @@ async def forward_claude_transcript_to_session(
     skip_user_messages: bool = False,
     start_at_offset: int | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    launch_name: str | None = None,
 ) -> None:
     """
     Tail Claude's JSONL transcript and mirror semantic items into AP.
@@ -1564,6 +1560,9 @@ async def forward_claude_transcript_to_session(
         cold-resume path: the exact prefix is known before launch, where a
         live end-offset measured after Claude boots can skip a prompt the
         executor injected in the meantime.
+    :param launch_name: Name the launch gave Claude with ``--name``, e.g.
+        ``"auth-refactor"``. Claude writes it to the transcript, which is
+        not a ``/rename`` to mirror. ``None`` when the launch gave none.
     :param poll_interval_s: Seconds between transcript polls.
     :param auth: Optional httpx Auth that mints a fresh bearer token
         per request, e.g. ``_server_auth(profile)`` for a Databricks
@@ -1597,7 +1596,7 @@ async def forward_claude_transcript_to_session(
     # Dedupe: Claude rewrites the same usage block every poll until
     # the next assistant entry; only POST on real change. Mutated in
     # place by ``_forward_available_items`` and carried across polls.
-    dedupe = _ForwardDedupeState()
+    dedupe = _launch_dedupe(launch_name)
     # Size-keyed transcript cost cache for ``_forward_session_cost`` — keeps
     # the per-poll cost reconciliation from re-parsing unchanged transcripts.
     # Reset on /clear and /fork rotations alongside ``dedupe``.
@@ -3960,6 +3959,7 @@ async def supervise_forwarder(
     skip_user_messages: bool = False,
     start_at_offset: int | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    launch_name: str | None = None,
 ) -> None:
     """
     Run :func:`forward_claude_transcript_to_session` under a restart supervisor.
@@ -3999,6 +3999,7 @@ async def supervise_forwarder(
     :param start_at_offset: Byte length of a resume prefix this launch
         synthesized. Forwarded verbatim; see
         :func:`forward_claude_transcript_to_session`.
+    :param launch_name: Name the launch gave Claude. Forwarded verbatim.
     :param poll_interval_s: Seconds between transcript polls inside
         the forwarder loop. Forwarded verbatim.
     :param auth: Optional httpx Auth that mints a fresh bearer token
@@ -4023,6 +4024,7 @@ async def supervise_forwarder(
                 skip_user_messages=skip_user_messages,
                 start_at_offset=start_at_offset,
                 event_dispatcher=event_dispatcher,
+                launch_name=launch_name,
             )
             # The forwarder loop is ``while True`` and is not expected
             # to return normally. Treat any normal return as a crash
@@ -5879,35 +5881,19 @@ def _rotated_dedupe(dedupe: _ForwardDedupeState) -> _ForwardDedupeState:
     :param dedupe: The rotated-away session's dedupe state.
     :returns: Fresh state that keeps only ``posted_title``.
     """
-    return _ForwardDedupeState(
-        observed_title=dedupe.posted_title, posted_title=dedupe.posted_title
-    )
+    return _launch_dedupe(dedupe.posted_title)
 
 
-async def _seed_title_dedupe(dedupe: _ForwardDedupeState, state: TranscriptForwardState) -> None:
+def _launch_dedupe(launch_name: str | None) -> _ForwardDedupeState:
     """
-    Record the name in the history this forwarder skips as already posted.
+    Start a forwarder's dedupe state, knowing the name Claude holds.
 
-    Runs once per transcript. A cold resume's rebuilt prefix names the session
-    after its Omnigent title, and Claude writes that name again after the
-    cursor; it is not a rename to mirror.
-
-    :param dedupe: Per-session dedupe state; mutated in place.
-    :param state: The transcript cursor, whose ``byte_offset`` ends the
-        skipped history.
+    :param launch_name: Name Claude holds, e.g. ``"auth-refactor"``, which
+        it writes to the transcript without anyone running ``/rename``.
+        ``None`` when unknown.
+    :returns: Fresh state with that name recorded as already posted.
     """
-    if dedupe.title_seeded_transcript == state.transcript_path:
-        return
-    # Mark it even with nothing skipped: later polls must not seed from what they read.
-    dedupe.title_seeded_transcript = state.transcript_path
-    if not state.byte_offset:
-        return
-    title = await asyncio.to_thread(
-        read_last_custom_title, state.transcript_path, state.byte_offset
-    )
-    if title is not None:
-        dedupe.observed_title = title
-        dedupe.posted_title = title
+    return _ForwardDedupeState(observed_title=launch_name, posted_title=launch_name)
 
 
 async def _forward_available_items(
@@ -5945,7 +5931,6 @@ async def _forward_available_items(
     """
     if compaction_retry_tracker is None:
         compaction_retry_tracker = retry_tracker
-    await _seed_title_dedupe(dedupe, state)
     if dedupe.settled_response_id is None and state.settled_response_id is not None:
         # Restart recovery: adopt the persisted settle so a forwarder
         # restart inside a scheduled-wake gap still marks the wake.
@@ -7590,9 +7575,9 @@ async def _post_title_change_if_new(
     Mirror an observed ``/rename`` title to the session, deduped.
 
     Unlike :func:`_post_model_change_if_new`, the FIRST observation is
-    posted rather than used to seed the baseline silently: past the
-    history :func:`_seed_title_dedupe` records, a ``custom-title`` that
-    differs from the name Claude already holds comes from ``/rename``.
+    posted rather than used to seed the baseline silently: a ``custom-title``
+    that differs from the name Claude already holds (see
+    :func:`_launch_dedupe`) comes from ``/rename``.
 
     A steady-state poll reads only records past its byte cursor, so the
     dedupe is not for the ordinary case — it covers the cursor rewind /

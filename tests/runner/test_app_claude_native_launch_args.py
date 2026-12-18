@@ -382,6 +382,35 @@ def test_build_claude_native_base_args_resume_prefix(
 
 
 @pytest.mark.parametrize(
+    ("resume", "expected"),
+    [
+        (None, ("--name=auth-refactor", "--effort", "high", "--verbose")),
+        ("sid-1", ("--resume", "sid-1", "--name=auth-refactor", "--effort", "high", "--verbose")),
+    ],
+    ids=["fresh", "resume"],
+)
+def test_build_claude_native_base_args_names_every_launch(
+    resume: str | None, expected: tuple[str, ...]
+) -> None:
+    """
+    The session's name goes in as one ``--name=`` token, fresh or resumed.
+
+    One token keeps a name that starts with ``-`` from reading as an option,
+    and on a resume it replaces whatever name the transcript held.
+    """
+    assert (
+        _build_claude_native_base_args(
+            reasoning_effort="high",
+            model_override=None,
+            terminal_launch_args=["--verbose"],
+            resume_external_session_id=resume,
+            launch_name="auth-refactor",
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
     ("terminal_launch_args", "items_status", "pages", "has_prior_history", "expected", "requests"),
     [
         (["--verbose"], 200, [["--verbose"]], True, False, 0),

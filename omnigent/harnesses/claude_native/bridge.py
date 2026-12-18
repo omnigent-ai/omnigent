@@ -10823,12 +10823,11 @@ def _custom_title_from_transcript_entry(entry: _JsonObject) -> str | None:
     """
     Return ``customTitle`` from a ``custom-title`` transcript record.
 
-    Claude Code appends this metadata record when the operator renames
-    the session from the pane (``/rename``), and appends it again with later
-    prompts and at the start of a cleared session. A cold resume's rebuilt
-    transcript carries one too. It carries no ``message``, so it renders no
-    conversation item; the forwarder mirrors a new one onto the Omnigent
-    session title instead.
+    Claude Code appends this metadata record when the session is named,
+    by ``/rename`` or ``--name``, and appends it again with later prompts
+    and at the start of a cleared session. It carries no ``message``, so it
+    renders no conversation item; the forwarder mirrors a new name onto the
+    Omnigent session title instead.
 
     Only the explicit user title is read. Claude also writes an
     ``aiTitle`` record holding its own generated summary, which is
@@ -10845,37 +10844,6 @@ def _custom_title_from_transcript_entry(entry: _JsonObject) -> str | None:
     if isinstance(title, str) and title.strip():
         return title
     return None
-
-
-def read_last_custom_title(transcript_path: Path, byte_offset: int) -> str | None:
-    """
-    Return the last ``custom-title`` name among a transcript's first bytes.
-
-    :param transcript_path: Claude JSONL transcript.
-    :param byte_offset: Length of the prefix to scan, e.g. ``5920``; a record
-        that crosses it is not read.
-    :returns: The name, e.g. ``"auth-refactor"``, or ``None`` when the prefix
-        holds none or the file can't be read.
-    """
-    title: str | None = None
-    consumed = 0
-    try:
-        with transcript_path.open("rb") as handle:
-            for line in handle:
-                consumed += len(line)
-                if consumed > byte_offset:
-                    break
-                if b'"custom-title"' not in line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict):
-                    title = _custom_title_from_transcript_entry(entry) or title
-    except OSError:
-        return None
-    return title
 
 
 def read_claude_context_state(bridge_dir: Path) -> _JsonObject | None:

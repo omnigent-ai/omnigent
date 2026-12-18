@@ -4029,7 +4029,6 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
     # A missing transcript must not replay an already consumed initial prompt.
     synth_calls: list[str] = []
     synth_costs: list[float | None] = []
-    synth_titles: list[str | None] = []
 
     async def _fake_synth(
         client: Any,
@@ -4040,17 +4039,15 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         bridge_dir: Path,
         resume_copy: bool = False,
         resume_cost_usd: float | None = None,
-        resume_title: str | None = None,
         reference_boundary: str | None = None,
     ) -> Path | None:
-        """Record the resume id, cost and title, and optionally provide a transcript."""
+        """Record the resume id and cost and optionally provide a transcript."""
         assert not resume_copy
         assert reference_boundary is None
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
         del client, session_id, workspace
         synth_calls.append(external_session_id)
         synth_costs.append(resume_cost_usd)
-        synth_titles.append(resume_title)
         if not resume_transcript_available:
             return None
         transcript_path = tmp_path / f"{external_session_id}.jsonl"
@@ -4146,13 +4143,14 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         assert synth_calls == [snapshot_external_id]
         # A cold resume keeps counting from the session's own cost.
         assert synth_costs == [1.25]
-        # And keeps its name.
-        assert synth_titles == ["auth-refactor"]
     else:
         assert len(synth_calls) == int(fork_carry_history)
         # A fork's rebuild starts its own count.
         assert synth_costs == [None] * int(fork_carry_history)
-        assert synth_titles == [None] * int(fork_carry_history)
+    # Every launch, fresh or resumed, is named after the session, and the
+    # forwarder knows that name is not a rename.
+    assert "--name=auth-refactor" in launched_args
+    assert forwarder_kwargs.get("launch_name") == "auth-refactor"
 
     # Startup gets image guidance; session-title metadata stays out of it. A
     # resumed conversation can replay its recorded system prompt, so a resume
@@ -4220,7 +4218,6 @@ async def test_auto_create_claude_terminal_resumes_a_copy_while_a_background_job
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
-        resume_title: str | None = None,
         reference_boundary: str | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
@@ -4291,7 +4288,6 @@ async def test_auto_create_claude_terminal_resumes_in_place_when_the_registry_ch
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
-        resume_title: str | None = None,
         reference_boundary: str | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
@@ -4912,7 +4908,6 @@ async def test_auto_create_claude_terminal_cold_resume_fallback_uses_pre_wipe_br
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
-        resume_title: str | None = None,
         reference_boundary: str | None = None,
     ) -> Path:
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)

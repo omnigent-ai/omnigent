@@ -175,6 +175,7 @@ from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
     is_session_closed,
+    parse_session_title,
     title_without_closed_marker,
 )
 
@@ -3538,7 +3539,7 @@ async def _send_to_existing_session(
             }
         )
     display_title = title_without_closed_marker(_optional_string(snap_data.get("title")))
-    parsed = _parse_session_title(display_title)
+    parsed = parse_session_title(display_title)
     # A sys_session_create child keeps its verbatim title and has no
     # sub_agent_name, so when the title does not parse as "<agent>:<title>"
     # the identity comes from the snapshot's agent fields instead.
@@ -6587,49 +6588,6 @@ def _with_memory_dates(value: object) -> object:
     return converted
 
 
-@dataclass
-class _ParsedTitle:
-    """
-    A child-session title split into its agent + instance components.
-
-    :param agent: The agent/tool segment, e.g. ``"researcher"`` or
-        ``"claude-native-ui"``; ``None`` when the title has no colon
-        (a top-level/legacy row that isn't a sub-agent).
-    :param title: The instance label segment, e.g. ``"auth"`` or
-        ``"1"``; ``None`` in the same no-colon case.
-    """
-
-    agent: str | None
-    title: str | None
-
-
-def _parse_session_title(raw_title: str | None) -> _ParsedTitle:
-    """
-    Split a child-session title into agent + instance label.
-
-    Mirrors the server's ``_child_session_summary_from_conversation``
-    parse: the canonical ``"<agent>:<title>"`` form written by
-    ``sys_session_send``, plus the 3-segment ``"ui:<agent>:<label>"``
-    form written by the Web UI "Add agent" flow. Legacy closed suffixes
-    are stripped before parsing so display/tool output stays human
-    readable. Returns both fields ``None`` when the title has no colon
-    (a top-level conversation that is not a sub-agent).
-
-    :param raw_title: The conversation ``title``, e.g.
-        ``"researcher:auth"`` or ``"ui:claude-native-ui:1"``; may be
-        ``None``.
-    :returns: The parsed agent/title pair.
-    """
-    display_title = title_without_closed_marker(raw_title)
-    if not display_title or ":" not in display_title:
-        return _ParsedTitle(agent=None, title=None)
-    head, _, tail = display_title.partition(":")
-    if head == "ui" and ":" in tail:
-        agent, _, label = tail.partition(":")
-        return _ParsedTitle(agent=agent, title=label)
-    return _ParsedTitle(agent=head, title=tail)
-
-
 def _truncate_activity(
     text: str | None,
     *,
@@ -8897,7 +8855,7 @@ async def _session_close_via_rest(
     )
     if scope_error is not None:
         return scope_error
-    parsed = _parse_session_title(_optional_string(target_snap.get("title")))
+    parsed = parse_session_title(_optional_string(target_snap.get("title")))
     if parsed.agent is None or parsed.title is None:
         return json.dumps({"error": "session_not_a_sub_agent", "conversation_id": target_id})
     new_title = f"{parsed.agent}:{parsed.title}{_CLOSED_TITLE_INFIX}{target_id}"
@@ -8976,7 +8934,7 @@ async def _fetch_peek_meta(
     body = _string_object_dict(snap.json())
     if body is None:
         return _PeekMeta(agent=None, title=None, pending_elicitations=[])
-    parsed = _parse_session_title(_optional_string(body.get("title")))
+    parsed = parse_session_title(_optional_string(body.get("title")))
     raw_pending = body.get("pending_elicitations")
     pending = _json_object_list(raw_pending)
     return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)

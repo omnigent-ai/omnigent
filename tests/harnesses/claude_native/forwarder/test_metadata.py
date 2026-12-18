@@ -26,6 +26,9 @@ from omnigent.util.http_retry import RateLimitGate
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from tests.harnesses.claude_native.forwarder._support import (
     _CapturedRequest,
+    _get_recorded_request,
+    _start_recording_server,
+    _wait_for_json_state,
 )
 
 
@@ -394,32 +397,27 @@ async def _title_posts_after_forwarding(
 
 
 @pytest.mark.asyncio
-async def test_forwarder_does_not_echo_the_name_a_cold_resume_gave_claude(tmp_path: Path) -> None:
+async def test_forwarder_does_not_echo_the_name_claude_was_launched_with(tmp_path: Path) -> None:
     """
-    The name in the skipped history is the one Claude holds, not a rename.
+    The name a launch gave Claude with ``--name`` is not a rename.
 
-    A cold resume's rebuilt prefix names Claude after the Omnigent title,
-    and Claude writes that name again with each prompt. Posting it back would
-    overwrite a title renamed in the web UI since the resume; a ``/rename``
-    typed in the pane afterwards is still mirrored.
+    Claude writes that name to the transcript at startup and again with each
+    prompt. Posting it back would overwrite a title renamed in the web UI
+    since the launch; a ``/rename`` typed in the pane afterwards is still
+    mirrored.
     """
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     transcript_path = tmp_path / "session.jsonl"
-    prefix = _name_records("auth-refactor")
-    transcript_path.write_text(prefix + _name_records("auth-refactor"), encoding="utf-8")
-    dedupe = forwarder._ForwardDedupeState()
+    transcript_path.write_text(_name_records("auth-refactor") * 2, encoding="utf-8")
+    dedupe = forwarder._launch_dedupe("auth-refactor")
 
     assert (
         await _title_posts_after_forwarding(
-            transcript_path,
-            byte_offset=len(prefix.encode()),
-            dedupe=dedupe,
-            bridge_dir=bridge_dir,
+            transcript_path, byte_offset=0, dedupe=dedupe, bridge_dir=bridge_dir
         )
         == []
     )
-    assert dedupe.posted_title == "auth-refactor"
 
     end = transcript_path.stat().st_size
     with transcript_path.open("a", encoding="utf-8") as handle:
@@ -430,31 +428,80 @@ async def test_forwarder_does_not_echo_the_name_a_cold_resume_gave_claude(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_forwarder_keeps_claudes_name_across_a_rotation(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "rotation", ["_maybe_rotate_session_on_clear", "_maybe_rotate_session_on_fork"]
+)
+async def test_forwarder_keeps_claudes_name_across_a_rotation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rotation: str,
+) -> None:
     """
     A ``/clear`` or ``/fork`` replacement starts knowing the name Claude holds.
 
-    Claude opens the cleared transcript with its name. The replacement session
+    Claude opens the new transcript with its name. The replacement session
     takes the current Omnigent title, which may be newer, and posting the
-    name back would revert it.
+    name back would revert it. Drives the forwarder loop, so a rotation
+    branch that starts a blank dedupe state fails here.
     """
     bridge_dir = tmp_path / "bridge"
-    bridge_dir.mkdir()
-    cleared_path = tmp_path / "cleared.jsonl"
-    cleared_path.write_text(_name_records("auth-refactor"), encoding="utf-8")
-    dedupe = forwarder._ForwardDedupeState(
-        observed_title="auth-refactor", posted_title="auth-refactor", observed_model="m"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(_name_records("auth-refactor"), encoding="utf-8")
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
     )
+    rotations = iter(["conv_new"])
 
-    rotated = forwarder._rotated_dedupe(dedupe)
+    async def _rotate_once(**_kwargs: object) -> str | None:
+        """
+        Rotate to ``conv_new`` on the first poll only.
 
-    assert rotated.observed_model is None
-    assert (
-        await _title_posts_after_forwarding(
-            cleared_path, byte_offset=0, dedupe=rotated, bridge_dir=bridge_dir
+        :param _kwargs: The rotation function's arguments, unused.
+        :returns: ``"conv_new"`` once, then ``None``.
+        """
+        return next(rotations, None)
+
+    monkeypatch.setattr(forwarder, rotation, _rotate_once)
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+            launch_name="auth-refactor",
         )
-        == []
     )
+    try:
+        first_records_end = transcript_path.stat().st_size
+        await _wait_for_json_state(
+            bridge_dir / "transcript_forwarder.json",
+            lambda payload: payload.get("byte_offset") == first_records_end,
+        )
+        with transcript_path.open("a", encoding="utf-8") as handle:
+            handle.write(_name_records("payments"))
+        while True:
+            request = await _get_recorded_request(server)
+            if request["body"].get("type") == "external_session_title":
+                break
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert request["path"] == "/v1/sessions/conv_new/events"
+    assert request["body"]["data"] == {"title": "payments"}
 
 
 @pytest.mark.asyncio

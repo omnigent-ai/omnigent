@@ -36,6 +36,7 @@ from omnigent.runtime.tool_result_replay import (
 )
 from omnigent.util.http_retry import retry_wait_seconds
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.util.session_lifecycle import child_session_label
 
 # termios/tty are POSIX-only and drive the native (tmux/PTY) Claude terminal,
 # which is disabled on Windows. Guard the import so static checking keeps the
@@ -345,9 +346,6 @@ def _managed_settings_paths() -> tuple[Path, ...]:
 _CLAUDE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 # Transcript record Claude Code restores a resumed session's running cost from.
 _CLAUDE_COST_STATE_RECORD_TYPE = "cost-state"
-# Transcript records Claude Code restores a resumed session's name from, as `/rename` writes them.
-_CLAUDE_CUSTOM_TITLE_RECORD_TYPE = "custom-title"
-_CLAUDE_AGENT_NAME_RECORD_TYPE = "agent-name"
 _RESUME_ACTION_SWITCH = "switch"
 _RESUME_ACTION_MOVE = "move"
 _RESUME_ACTION_LEAVE = "leave"
@@ -452,6 +450,9 @@ class PreparedClaudeTerminal:
     :param tmux_target: tmux ``-t`` target for the terminal pane,
         e.g. ``"main"``. ``None`` when unavailable. Paired with
         ``tmux_socket`` for the direct attach.
+    :param launch_name: Name this invocation launched Claude with
+        (``--name``), e.g. ``"auth-refactor"``, which the forwarder must
+        not mirror back as a rename. ``None`` when it passed none.
     """
 
     session_id: str
@@ -461,6 +462,7 @@ class PreparedClaudeTerminal:
     cold_resumed: bool = False
     tmux_socket: Path | None = None
     tmux_target: str | None = None
+    launch_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -4683,6 +4685,7 @@ async def _attach_with_transcript_forwarder(
                 agent_name=agent_name,
                 start_at_end=skip_existing_transcript,
                 auth=auth,
+                launch_name=prepared.launch_name,
             ),
             name="claude-native-transcript-forwarder",
         )
@@ -5809,6 +5812,7 @@ async def _prepare_claude_terminal(
         # and the warn-and-fallback path — share this hazard, so a
         # single ``cold_resumed`` flag covers both.
         cold_resumed = False
+        launch_name: str | None = None
         bridge_id: str | None = None
         if session_id is not None:
             record_startup_event("session_resolved", session_id=session_id)
@@ -5882,6 +5886,19 @@ async def _prepare_claude_terminal(
                 progress_message="Restoring Claude session...",
             )
             cold_resume_args = await _resolve_cold_resume_args(client, session_id)
+            session_name = next(
+                (
+                    arg.removeprefix("--name=")
+                    for arg in cold_resume_args
+                    if arg.startswith("--name=")
+                ),
+                None,
+            )
+            launch_name = claude_launch_name(session_name, claude_args)
+            if launch_name is None:
+                cold_resume_args = tuple(
+                    arg for arg in cold_resume_args if not arg.startswith("--name=")
+                )
             _mark_startup_step(
                 startup_profiler,
                 "cold resume args resolved",
@@ -5960,6 +5977,7 @@ async def _prepare_claude_terminal(
         cold_resumed=cold_resumed,
         tmux_socket=launch_tmux.socket,
         tmux_target=launch_tmux.target,
+        launch_name=launch_name,
     )
 
 
@@ -6016,8 +6034,9 @@ async def _resolve_cold_resume_args(
 
     :param client: HTTP client for the Omnigent server.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
-    :returns: ``("--resume", "<claude_sid>")`` or ``()`` when no id is
-        mapped or there is no resumable history.
+    :returns: ``("--resume", "<claude_sid>")``, or ``()`` when no id is
+        mapped or there is no resumable history; followed by
+        ``"--name=<name>"`` when the session has a title.
     :raises click.ClickException: Conversation missing or not claude-native.
     """
     resp = await client.get(f"/v1/sessions/{url_component(session_id)}")
@@ -6045,6 +6064,10 @@ async def _resolve_cold_resume_args(
             f"(wrapper={wrapper!r}). Use `{cli_invocation()} run --resume "
             f"{session_id}` to resume it through the right runtime.",
         )
+    session_name = claude_session_name(
+        payload.get("title"), parent_session_id=payload.get("parent_session_id")
+    )
+    name_args = (f"--name={session_name}",) if session_name else ()
     external_session_id = payload.get("external_session_id")
     if not isinstance(external_session_id, str) or not external_session_id:
         # Omnigent conv survives; claude side starts fresh. Warn on
@@ -6056,7 +6079,7 @@ async def _resolve_cold_resume_args(
         )
         click.echo(f"warning: {message}", err=True)
         _logger.warning(message)
-        return ()
+        return name_args
     resume_session_id = _claude_resume_session_id(external_session_id, session_id=session_id)
     transcript = await _ensure_local_claude_resume_transcript(
         client,
@@ -6066,9 +6089,6 @@ async def _resolve_cold_resume_args(
         bridge_dir=bridge_dir_for_bridge_id(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
         resume_copy=resume_session_id != external_session_id,
         resume_cost_usd=_claude_resume_cost_from_snapshot(payload),
-        resume_title=_claude_resume_title(
-            payload.get("title"), parent_session_id=payload.get("parent_session_id")
-        ),
     )
     if transcript is None:
         # No resumable records: ``claude --resume`` against an empty (or
@@ -6080,8 +6100,8 @@ async def _resolve_cold_resume_args(
         )
         click.echo(f"warning: {message}", err=True)
         _logger.warning(message)
-        return ()
-    return ("--resume", resume_session_id)
+        return name_args
+    return ("--resume", resume_session_id, *name_args)
 
 
 # Namespace for the stable id a held Claude session's resume copy gets.
@@ -6192,13 +6212,14 @@ def _claude_cost_state_record(external_session_id: str, cost_usd: float) -> _Jso
     }
 
 
-def _claude_resume_title(title: object, *, parent_session_id: object) -> str | None:
+def claude_session_name(title: object, *, parent_session_id: object) -> str | None:
     """
-    Pick the name a cold-resumed Claude session takes from its Omnigent title.
+    Pick the name a Claude session takes from its Omnigent title.
 
     A child spawned as ``"<agent>:<label>"`` (or ``"ui:<agent>:<label>"``) is
-    named after its label. Whitespace collapses to single spaces, as the
-    server stores a terminal rename, so the name is one line.
+    named after its label, as the session list shows it. Whitespace collapses
+    to single spaces, as the server stores a terminal rename, so the name is
+    one line.
 
     :param title: The session's title, e.g. ``"auth-refactor"``.
     :param parent_session_id: The parent session's id, e.g. ``"conv_parent"``,
@@ -6208,38 +6229,28 @@ def _claude_resume_title(title: object, *, parent_session_id: object) -> str | N
     if not isinstance(title, str):
         return None
     if parent_session_id:
-        from omnigent.runner.tool_dispatch import _parse_session_title
-        from omnigent.util.session_lifecycle import title_without_closed_marker
-
-        title = _parse_session_title(title).title or title_without_closed_marker(title) or ""
+        title = child_session_label(title)
     return " ".join(title.split()) or None
 
 
-def _claude_session_name_records(external_session_id: str, title: str) -> list[_JsonObject]:
+def claude_launch_name(session_name: str | None, launch_args: Sequence[str]) -> str | None:
     """
-    Build the records Claude Code restores a resumed session's name from.
+    Return the name Omnigent launches Claude with, unless the user picked one.
 
-    ``/rename`` writes both: ``custom-title`` names the session in the prompt
-    box and the ``/resume`` picker, and ``agent-name`` is the name other
-    sessions address it by.
+    An explicit ``-n``/``--name`` in the user's args wins, as an explicit
+    ``--model`` does.
 
-    :param external_session_id: Claude session id the records belong to, e.g.
-        ``"02857840-6362-408f-b41f-309e396ed7c6"``.
-    :param title: Name to restore, e.g. ``"auth-refactor"``.
-    :returns: The JSONL records.
+    :param session_name: Name from :func:`claude_session_name`, e.g.
+        ``"auth-refactor"``, or ``None``.
+    :param launch_args: The user's pass-through Claude args.
+    :returns: The name to pass as ``--name=<name>``, or ``None``.
     """
-    return [
-        {
-            "type": _CLAUDE_CUSTOM_TITLE_RECORD_TYPE,
-            "customTitle": title,
-            "sessionId": external_session_id,
-        },
-        {
-            "type": _CLAUDE_AGENT_NAME_RECORD_TYPE,
-            "agentName": title,
-            "sessionId": external_session_id,
-        },
-    ]
+    for arg in launch_args:
+        if arg == "--":
+            break
+        if arg in ("-n", "--name") or arg.startswith("--name="):
+            return None
+    return session_name
 
 
 async def _ensure_local_claude_resume_transcript(
@@ -6251,7 +6262,6 @@ async def _ensure_local_claude_resume_transcript(
     bridge_dir: Path | None = None,
     resume_copy: bool = False,
     resume_cost_usd: float | None = None,
-    resume_title: str | None = None,
     reference_boundary: str | None = None,
 ) -> Path | None:
     """
@@ -6287,11 +6297,6 @@ async def _ensure_local_claude_resume_transcript(
         from it instead of from zero, and the bridge dir records it so the
         forwarder can tell whether Claude did. ``None`` when there is no cost
         to restore, such as for a fork, which starts its own.
-    :param resume_title: The session's Omnigent title, e.g. ``"auth-refactor"``,
-        which the rebuilt transcript gives the resumed Claude as its name.
-        Claude writes it again with later prompts; the forwarder takes the
-        name in the prefix it skips as already posted, so it never mirrors
-        it back as a rename. ``None`` leaves the session unnamed.
     :param reference_boundary: Hidden note placed after the history a side chat
         copied from its parent, e.g. the reference-only instruction. ``None``
         for sessions that inherited nothing.
@@ -6354,8 +6359,6 @@ async def _ensure_local_claude_resume_transcript(
     # launches fresh instead of resuming nothing.
     if not records:
         return None
-    if resume_title is not None:
-        records.extend(_claude_session_name_records(external_session_id, resume_title))
     if resume_cost_usd is not None:
         records.append(_claude_cost_state_record(external_session_id, resume_cost_usd))
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

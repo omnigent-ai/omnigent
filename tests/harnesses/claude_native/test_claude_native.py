@@ -6774,52 +6774,6 @@ async def test_ensure_local_claude_resume_transcript_restores_the_session_cost(
     assert records[-1]["totalCostUSD"] == 1.25
 
 
-@pytest.mark.parametrize("resume_title", ["auth-refactor", None], ids=["title", "no-title"])
-@pytest.mark.asyncio
-async def test_ensure_local_claude_resume_transcript_restores_the_session_name(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    resume_title: str | None,
-) -> None:
-    """
-    The rebuilt transcript names the resumed Claude after the session's title.
-
-    ``claude --resume`` restores a session's name only from its ``custom-title``
-    and ``agent-name`` records. Without them a cold-resumed session comes back
-    unnamed, and other sessions can no longer reach it by name. The
-    ``cost-state`` record stays last.
-    """
-    from omnigent.harnesses.claude_native import bridge as claude_bridge
-
-    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
-    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
-    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
-    client = await _httpx_client_with_canned_response(None, 200)
-    async with client:
-        written = await claude_native._ensure_local_claude_resume_transcript(
-            client,
-            session_id="conv_abc",
-            external_session_id="sid123",
-            workspace=tmp_path / "workspace",
-            resume_cost_usd=1.25,
-            resume_title=resume_title,
-        )
-
-    assert written is not None
-    records = [json.loads(line) for line in written.read_text(encoding="utf-8").splitlines()]
-    name_records = [
-        record for record in records if record.get("type") in {"custom-title", "agent-name"}
-    ]
-    assert records[-1]["type"] == "cost-state"
-    if resume_title is None:
-        assert name_records == []
-        return
-    assert name_records == [
-        {"type": "custom-title", "customTitle": "auth-refactor", "sessionId": "sid123"},
-        {"type": "agent-name", "agentName": "auth-refactor", "sessionId": "sid123"},
-    ]
-
-
 @pytest.mark.parametrize(
     ("title", "parent_session_id", "expected"),
     [
@@ -6847,20 +6801,20 @@ async def test_ensure_local_claude_resume_transcript_restores_the_session_name(
         "not-a-string",
     ],
 )
-def test_claude_resume_title_picks_the_display_name(
+def test_claude_session_name_picks_the_display_name(
     title: object,
     parent_session_id: str | None,
     expected: str | None,
 ) -> None:
     """
-    A resumed Claude takes the session's display name, on one line.
+    Claude is launched under the session's display name, on one line.
 
     A child is named after its label, as the session list shows it. A newline
     would break the name, and the server collapses whitespace in a terminal
     rename, so the name is collapsed the same way.
     """
     assert (
-        claude_native._claude_resume_title(title, parent_session_id=parent_session_id) == expected
+        claude_native.claude_session_name(title, parent_session_id=parent_session_id) == expected
     )
 
 
@@ -6869,7 +6823,7 @@ async def test_resolve_cold_resume_args_restores_the_session_cost_and_name(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A CLI cold resume carries the session's own cost and title into the transcript."""
+    """A CLI cold resume restores the session's own cost and launches under its name."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     projects = tmp_path / "projects"
@@ -6885,7 +6839,7 @@ async def test_resolve_cold_resume_args_restores_the_session_cost_and_name(
     async with client:
         args = await claude_native._resolve_cold_resume_args(client, "conv_abc")
 
-    assert args == ("--resume", "claude-uuid-abc")
+    assert args == ("--resume", "claude-uuid-abc", "--name=auth-refactor")
     transcript = (
         projects
         / claude_native._sanitize_claude_project_name(str(workspace.resolve()))
@@ -6894,9 +6848,39 @@ async def test_resolve_cold_resume_args_restores_the_session_cost_and_name(
     records = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines()]
     assert records[-1]["type"] == "cost-state"
     assert records[-1]["totalCostUSD"] == 2.5
-    assert records[-3:-1] == claude_native._claude_session_name_records(
-        "claude-uuid-abc", "auth-refactor"
+
+
+@pytest.mark.asyncio
+async def test_resolve_cold_resume_args_names_a_fresh_launch() -> None:
+    """A session with no Claude history to resume still launches under its name."""
+    snapshot = _conversation_response_body(
+        labels={"omnigent.wrapper": "claude-code-native-ui"}, external_session_id=None
     )
+    snapshot["title"] = "auth-refactor"
+    client = await _httpx_client_with_canned_response(snapshot, 200)
+    async with client:
+        args = await claude_native._resolve_cold_resume_args(client, "conv_abc")
+
+    assert args == ("--name=auth-refactor",)
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "expected"),
+    [
+        ((), "auth-refactor"),
+        (("--permission-mode", "auto"), "auth-refactor"),
+        (("-n", "mine"), None),
+        (("--name", "mine"), None),
+        (("--name=mine",), None),
+        (("--", "-n"), "auth-refactor"),
+    ],
+    ids=["none", "other-args", "short", "long", "joined", "after-separator"],
+)
+def test_claude_launch_name_yields_to_the_users_name(
+    launch_args: tuple[str, ...], expected: str | None
+) -> None:
+    """An explicit name in the user's Claude args wins over the session's."""
+    assert claude_native.claude_launch_name("auth-refactor", launch_args) == expected
 
 
 @pytest.mark.parametrize(
@@ -7369,10 +7353,21 @@ async def test_resolve_cold_resume_args_warning_lands_in_logger(
 # ── _prepare_claude_terminal cold-resume integration ─────────
 
 
+@pytest.mark.parametrize(
+    ("user_args", "expected_name_args", "expected_launch_name"),
+    [
+        ((), ("--name=auth-refactor",), "auth-refactor"),
+        (("-n", "mine"), (), None),
+    ],
+    ids=["session-name", "user-name"],
+)
 @pytest.mark.asyncio
 async def test_prepare_claude_terminal_cold_resume_injects_external_session_id(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    user_args: tuple[str, ...],
+    expected_name_args: tuple[str, ...],
+    expected_launch_name: str | None,
 ) -> None:
     """
     Cold-resume threads ``--resume <claude_sid>`` into the args
@@ -7408,9 +7403,9 @@ async def test_prepare_claude_terminal_cold_resume_injects_external_session_id(
 
         :param _client: Unused HTTP client.
         :param _session_id: Unused conversation id.
-        :returns: Fixed ``("--resume", "claude-sid-abc")``.
+        :returns: Fixed ``("--resume", "claude-sid-abc", "--name=auth-refactor")``.
         """
-        return ("--resume", "claude-sid-abc")
+        return ("--resume", "claude-sid-abc", "--name=auth-refactor")
 
     async def _fake_fetch_labels(
         _client: object,
@@ -7506,7 +7501,7 @@ async def test_prepare_claude_terminal_cold_resume_injects_external_session_id(
             session_id="conv_abc",
             runner_id="runner_xyz",
             session_bundle=None,
-            claude_args=("--print", "hello"),
+            claude_args=(*user_args, "--print", "hello"),
             command="claude",
             append_system_prompt="Wrapper bridge instructions.",
         )
@@ -7523,9 +7518,14 @@ async def test_prepare_claude_terminal_cold_resume_injects_external_session_id(
     assert captured_terminal_args["claude_args"] == (
         "--resume",
         "claude-sid-abc",
+        *expected_name_args,
+        *user_args,
         "--print",
         "hello",
     )
+    # The forwarder must not mirror the name Omnigent launched with; a name
+    # the user passed is theirs, so it is mirrored as before.
+    assert prepared.launch_name == expected_launch_name
     # Cold resume launches a new terminal (no early reattach return), so raw
     # author instructions must reach --append-system-prompt exactly as given.
     assert captured_terminal_args["append_system_prompt"] == "Wrapper bridge instructions."
