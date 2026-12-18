@@ -18,6 +18,7 @@ PACKAGE_DIRS = {
     "omnigent-client": Path("sdks/python-client"),
     "omnigent-ui-sdk": Path("sdks/ui"),
     "omnigent-slack": Path("integrations/slack"),
+    "omnigent-a2ui": Path("integrations/a2ui"),
 }
 
 

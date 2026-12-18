@@ -153,6 +153,12 @@ def test_upgrade_appends_only_owner_team_and_downgrade_keeps_it(
     assert _project_fields(engine) == ("Platform", "alice", 1)
 
 
+def _current_revisions(database: sa.Engine) -> tuple[str, ...]:
+    """Applied revisions; a fork's own migration branch may sit beside the chain under test."""
+    current = _get_current_db_revision(database)
+    return current if isinstance(current, tuple) else (current,)
+
+
 def _fail_stamp(*args: object, **kwargs: object) -> None:
     raise RuntimeError("version stamp interrupted")
 
@@ -193,16 +199,19 @@ def test_downgrade_retries_after_a_failed_or_lost_stamp(
     with engine.begin() as connection:
         connection.execute(table.insert(), {**_PROJECT, "user_id": "alice"})
         connection.execute(table.update().values(owner_team="platform"))
+    # Start from this revision, not from head: a fork's own migration branch may
+    # be joined above it, and stays applied beside the chain under test.
+    _migrate_on_one_connection(engine, _REVISION, downgrade=True)
     with monkeypatch.context() as patch:
         patch.setattr(HeadMaintainer, "update_to_step", _fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _REVISION in _current_revisions(engine)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _PREVIOUS in _current_revisions(engine)
     _lose_stamp(engine, _REVISION, _PREVIOUS)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _PREVIOUS in _current_revisions(engine)
     assert _columns(engine).count("owner_team") == 1
     assert _owner_teams(engine) == ["platform"]
     assert _project_fields(engine) == ("Platform", "alice", 1)
