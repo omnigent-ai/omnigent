@@ -24,6 +24,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import { workspaceServeable } from "@/hooks/workspaceServeable";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
@@ -57,13 +58,9 @@ export function useSessionActive(conversationId: string | undefined): boolean {
 }
 
 /**
- * Whether the workspace file panel can be served for this session.
- *
- * `false` only when we *know* neither source can answer: the runner is
- * offline AND the host is offline or not host-bound. While either liveness
- * is still unknown the query is allowed to fire — an offline runner with a
- * live host is served over the host tunnel, and if the host turns out to be
- * down the query just 503s and shows the reconnect hint anyway.
+ * Whether the workspace file panel can be served for this session; see
+ * {@link workspaceServeable}. If the host turns out to be down while unknown,
+ * the query just 503s and shows the reconnect hint anyway.
  *
  * Returns `false` to disable the query, or `true`/`undefined` (unknown)
  * to let it run — matching the tri-state semantics the query `enabled`
@@ -72,13 +69,7 @@ export function useSessionActive(conversationId: string | undefined): boolean {
 export function useWorkspaceServeable(conversationId: string | undefined): boolean | undefined {
   const runnerOnline = useSessionRunnerOnline(conversationId);
   const hostOnline = useSessionHostOnline(conversationId);
-  if (runnerOnline !== false) return runnerOnline; // online or unknown → serve
-  // Runner known-offline: block only when the host is *known* unavailable
-  // (`false` down, `null` not host-bound). While host liveness is still
-  // `undefined` (e.g. a stream push flipped the runner before host resolved),
-  // stay unknown so the query fires — the host may serve it.
-  if (hostOnline === undefined) return undefined;
-  return hostOnline === true;
+  return workspaceServeable(runnerOnline, hostOnline);
 }
 
 /**

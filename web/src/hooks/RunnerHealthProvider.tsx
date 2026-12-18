@@ -33,10 +33,12 @@ import {
   useRef,
   useState,
 } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { isTempConvId } from "@/store/chatStore";
 import { type RunnerHealthInput, useRunnerHealth } from "@/hooks/useRunnerHealth";
 import { useSession } from "@/hooks/useSession";
+import { readFailedFilesAgain, workspaceServeable } from "@/hooks/workspaceServeable";
 
 const RunnerHealthContext = createContext<Map<string, boolean>>(new Map());
 const HostHealthContext = createContext<Map<string, boolean | null>>(new Map());
@@ -183,6 +185,21 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
       return merged;
     }, [polledHealth, streamHost]),
   );
+  // Files read before a session's workspace was known to serve, e.g. on page load, read once
+  // more if they fail. After an offline spell re-enabling the query is the read.
+  const queryClient = useQueryClient();
+  const lastServeable = useRef(new Map<string, boolean | undefined>());
+  useEffect(() => {
+    const serveable = new Map<string, boolean | undefined>();
+    const nowKnown = new Set<string>();
+    for (const id of new Set([...runnerHealth.keys(), ...hostHealth.keys()])) {
+      const now = workspaceServeable(runnerHealth.get(id), hostHealth.get(id));
+      if (now === true && lastServeable.current.get(id) === undefined) nowKnown.add(id);
+      serveable.set(id, now);
+    }
+    lastServeable.current = serveable;
+    if (nowKnown.size > 0) readFailedFilesAgain(queryClient, nowKnown);
+  }, [runnerHealth, hostHealth, queryClient]);
   // Host version is poll-only: the version doesn't ride the sidebar stream,
   // and the popover that reads it only ever shows the open session, which is
   // always in the fallback poll set above.

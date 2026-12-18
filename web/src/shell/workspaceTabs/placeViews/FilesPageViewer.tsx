@@ -28,6 +28,7 @@ import { type Comment, useComments } from "@/hooks/useComments";
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import { useFileContent } from "@/hooks/useFileContent";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
+import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useStickyScroll } from "@/lib/fileViewPreferences";
@@ -41,6 +42,7 @@ import { type ActiveSelection, type SaveStatus, hasRichPreview } from "@/shell/c
 import { workspaceFolderName } from "@/shell/breadcrumbPaths";
 import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
 import { FileViewer } from "@/shell/FileViewer";
+import { RunnerAsleepHint } from "@/shell/RunnerAsleepHint";
 import { type FilePosition, useWorkspacePaths } from "@/shell/FileViewerContext";
 import { SaveStatusChip } from "@/shell/SaveStatusChip";
 import { useMarkdownCommentRemap } from "@/shell/useMarkdownCommentRemap";
@@ -110,6 +112,7 @@ export function FilesPageViewer({
   );
   const file = useFileContent(conversationId, path, { visible: active });
   const sandbox = useSandboxResume(conversationId);
+  const serveable = useWorkspaceServeable(conversationId);
   const contentType = file.data?.content_type;
   const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
   // Rich previews show in the app's viewer, as in the classic panel; it then draws the toolbar row.
@@ -139,8 +142,15 @@ export function FilesPageViewer({
   // A rich file, or bytes that aren't text under a name that doesn't say so, has one toolbar
   // row: the app viewer's. Another linked comment opens its thread afresh.
   if (file.data && text === null) return <ComparisonFileViewer key={commentId} {...viewerProps} />;
-  // A failed refresh keeps the last content, so an open editor and its edits stay.
-  if (file.isError && !file.data) {
+  // Until the file is read: the stopped sandbox, a host that can't be woken from here (the
+  // read starts once it is back), or the read in progress.
+  let placeholder = <Spinner aria-label={`Loading ${path}`} />;
+  if (sandbox.status !== "none") {
+    placeholder = <SandboxResumeNoticeView view={sandbox} purpose="open this file" />;
+  } else if (serveable === false) {
+    placeholder = <RunnerAsleepHint />;
+  } else if (file.isError && !file.data) {
+    // A failed refresh keeps the last content, so an open editor and its edits stay.
     return (
       <UnreadableFile
         viewer={viewerProps}
@@ -191,13 +201,7 @@ export function FilesPageViewer({
       }
     >
       {!file.data || text === null ? (
-        <div className="flex flex-1 items-center justify-center">
-          {sandbox.status === "none" ? (
-            <Spinner aria-label={`Loading ${path}`} />
-          ) : (
-            <SandboxResumeNoticeView view={sandbox} purpose="open this file" />
-          )}
-        </div>
+        <div className="flex flex-1 items-center justify-center">{placeholder}</div>
       ) : (
         <TextFile
           conversationId={conversationId}

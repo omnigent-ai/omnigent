@@ -1486,6 +1486,17 @@ say the sandbox is starting while it runs or the server reports its launch.
 another message after its runner restarts. Also open a sub-agent's conversation
 and send a follow-up after its parent runner is replaced.
 
+**Files while the host is down:** open a file in the tabs sidebar's Files tab or
+the classic file viewer of a session whose host is stopped. In the Files tab, a
+resuming sandbox shows its progress and a host that can't be woken from here
+shows **Agent is asleep**, in place of the failed read or a spinner that never
+ends; the classic viewer shows them as a banner above its error. Once the host
+is back the file loads. A file whose read failed before the session's liveness
+was known, for example on page load, is read once more when it turns out online;
+a missing file keeps its error
+(`web/src/shell/workspaceTabs/placeViews/FilesPageViewer.hostRecovery.test.tsx`,
+`web/src/hooks/useFileContent.hostRecovery.test.tsx`).
+
 **Missing workspace, desktop and mobile:** open a conversation whose working
 directory is no longer available and choose **Continue in another directory…**
 on the error card. The dialog explains the new session and missing files, then

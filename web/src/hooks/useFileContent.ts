@@ -31,6 +31,7 @@ import {
   useWorkspaceServeable,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { fileWritesSettled } from "@/hooks/useWriteFileContent";
+import { sessionFileContentKey } from "@/hooks/workspaceServeable";
 import { useChatStore } from "@/store/chatStore";
 
 // The primary workspace environment is always "default".  This hook targets
@@ -381,7 +382,7 @@ export function fileContentPollInterval(
  */
 export function fileContentQuery(serverId: string, path: string, sshTarget?: string | null) {
   return {
-    queryKey: ["file-content", serverId, path],
+    queryKey: [...sessionFileContentKey(serverId), path],
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       await fileWritesSettled(serverId, path);
       // Cancelled while waiting (a newer write started): don't send the read.
