@@ -94,6 +94,7 @@ class Feature(StrEnum):
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
+    FACTORY_HOME_IDEAS = "factory_home_ideas"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
@@ -588,6 +589,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
         owner="web",
         review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_HOME_IDEAS,
+        description="Show Agent Factory starter cards on the New session homepage",
+        owner="web",
+        review_by_release="0.29.0",
     ),
     FeatureDefinition(
         feature=Feature.FLOATING_COMPOSER,
