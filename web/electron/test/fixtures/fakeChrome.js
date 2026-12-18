@@ -96,12 +96,28 @@ function reply(message) {
         params: { sessionId: params.sessionId },
       });
     case "Target.setDiscoverTargets":
+      // The user closes the sign-in window before discovery has answered.
+      if (behaviour.closeBeforeDiscover) {
+        pagesOpen = false;
+        write({ method: "Target.targetDestroyed", params: { targetId } });
+      }
       return write({ id, result: {} });
     case "Fake.closeAllPages":
-      // The user closed the sign-in window; Chrome on macOS keeps running.
+      // The user closed the sign-in window; Chrome on macOS keeps running. A managed
+      // sign-in reopens in a new profile's window shortly after (`reopenAfterMs`).
       pagesOpen = false;
       write({ id, result: {} });
-      return write({ method: "Target.targetDestroyed", params: { targetId } });
+      write({ method: "Target.targetDestroyed", params: { targetId } });
+      if (params.reopenAfterMs !== undefined) {
+        setTimeout(() => {
+          pagesOpen = true;
+          write({
+            method: "Target.targetCreated",
+            params: { targetInfo: { targetId, type: "page" } },
+          });
+        }, params.reopenAfterMs);
+      }
+      return undefined;
     case "Fake.hang":
       return undefined;
     case "Fake.closePipe":

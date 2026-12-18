@@ -221,7 +221,7 @@ describe("macChrome — CDP over the pipe", () => {
     );
     const answer = await session.sendCommand("Runtime.evaluate", { expression: "1+1" });
     assert.equal(answer.result.value, "ran 1+1");
-    assert.deepEqual(messages, [["Runtime.consoleAPICalled", session.sessionId]]);
+    assert.deepEqual(messages, [["Runtime.consoleAPICalled", ""]]);
 
     const split = await connection.send("Fake.split", { repeat: 3 });
     assert.equal(split.text, "héllo ✓".repeat(3));
@@ -640,7 +640,7 @@ describe("macChrome — file safety", () => {
 describe("macChrome — sign-in window and reset", () => {
   it("relaunches headed on the start page, then headless once its last page closes", async () => {
     const fake = fakeChrome();
-    const owner = makeOwner(fake);
+    const owner = makeOwner(fake, { signInGraceMs: 50 });
     await owner.ensure();
     const connection = await owner.signInHeaded("https://accounts.google.com/");
     const headed = fake.launches()[1].argv;
@@ -698,5 +698,125 @@ describe("macChrome — sign-in window and reset", () => {
     fs.symlinkSync(elsewhere, owner.paths.profile);
     await assert.rejects(owner.reset(), { reason: "unsafe_path" });
     assert.equal(fs.readFileSync(path.join(elsewhere, "keep"), "utf8"), "x");
+  });
+});
+
+describe("macChrome — sign-in window lifetime", () => {
+  it("keeps the window through a managed sign-in's hand-off to a new profile's window", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake, { signInGraceMs: 300 });
+    const connection = await owner.signInHeaded("https://accounts.google.com/");
+    const stops = [];
+    owner.on("stopped", (event) => stops.push(event));
+    await connection.send("Fake.closeAllPages", { reopenAfterMs: 100 });
+    await sleep(600);
+    assert.deepEqual(stops, []);
+    assert.equal(owner.status().state, MAC_CHROME_STATES.running);
+    assert.equal(owner.status().headed, true);
+    const stopped = once(owner, "stopped");
+    await connection.send("Fake.closeAllPages");
+    assert.deepEqual(await stopped, { reason: "signed_in" });
+  });
+
+  it("sees a window closed before discovery answered", async () => {
+    const owner = makeOwner(fakeChrome({ perLaunch: { 0: { closeBeforeDiscover: true } } }), {
+      signInGraceMs: 50,
+    });
+    const stopped = once(owner, "stopped");
+    await owner.signInHeaded("https://accounts.google.com/");
+    assert.deepEqual(await stopped, { reason: "signed_in" });
+  });
+
+  it("refuses everyone but the sign-in itself while the window is up", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake, { signInGraceMs: 50 });
+    const signingIn = owner.signInHeaded("https://accounts.google.com/");
+    await sleep(0);
+    await assert.rejects(owner.ensure(), { reason: "signing_in" });
+    const connection = await signingIn;
+    await assert.rejects(owner.ensure(), { reason: "signing_in" });
+    assert.equal(owner.prelaunch(), false, "no profile has run before here");
+    const stopped = once(owner, "stopped");
+    await connection.send("Fake.closeAllPages");
+    await stopped;
+    const headless = await owner.ensure();
+    assert.notEqual(headless, connection);
+    assert.equal(owner.status().headed, false);
+    assert.equal(fake.launches().length, 2);
+  });
+
+  it("holds Chrome for the window's lifetime, so the idle stop doesn't close it", async () => {
+    const owner = makeOwner(fakeChrome(), { idleStopMs: 80, signInGraceMs: 50 });
+    const connection = await owner.signInHeaded("https://accounts.google.com/");
+    await sleep(300);
+    assert.equal(owner.status().state, MAC_CHROME_STATES.running);
+    const stopped = once(owner, "stopped");
+    await connection.send("Fake.closeAllPages");
+    assert.deepEqual(await stopped, { reason: "signed_in" });
+  });
+});
+
+describe("macChrome — back-off with retrying callers", () => {
+  it("lets a caller skip one wait, then fails fast instead of launching in a loop", async () => {
+    const fake = fakeChrome({ exitImmediately: 3 });
+    const owner = makeOwner(fake, { restartBackoffMs: [250, 500] });
+    const reasons = [];
+    const deadline = Date.now() + 700;
+    while (Date.now() < deadline) {
+      // oxlint-disable-next-line no-await-in-loop -- a caller retrying every 20 ms
+      const error = await owner.ensure().then(
+        () => null,
+        (caught) => caught,
+      );
+      if (error) reasons.push(error.reason);
+      // oxlint-disable-next-line no-await-in-loop -- a caller retrying every 20 ms
+      await sleep(20);
+    }
+    const launches = fake.launches().length;
+    // The first launch, one skipped wait, then only the back-off's own restarts.
+    assert.ok(launches <= 4, `${launches} launches`);
+    assert.ok(reasons.includes("restarting"));
+    const restarting = await owner.ensure().catch((caught) => caught);
+    if (restarting?.reason === "restarting") assert.ok(restarting.restartInMs > 0);
+  });
+
+  it("tells a waiting caller when Chrome tries again, rather than relaunching a crash loop for it", async () => {
+    const fake = fakeChrome({ crashAfterMs: 30 });
+    const owner = makeOwner(fake, { restartBackoffMs: [400] });
+    await owner.ensure();
+    await once(owner, "exited");
+    // The first wait after a run may be skipped.
+    await owner.ensure();
+    await once(owner, "exited");
+    const error = await owner.ensure().catch((caught) => caught);
+    assert.equal(error?.reason, "restarting");
+    assert.ok(error.restartInMs > 0 && error.restartInMs <= 400);
+    assert.equal(fake.launches().length, 2);
+  });
+});
+
+describe("macChrome — reset, thoroughly", () => {
+  it("stops a Chrome an earlier run left on the profile, and removes chrome.log", async () => {
+    const fake = fakeChrome();
+    const signals = [];
+    let alive = true;
+    const owner = makeOwner(fake, {
+      killGraceMs: 150,
+      processCommand: async () =>
+        alive
+          ? `${fake.executablePath} --headless=new about:blank --user-data-dir=${owner.paths.profile}`
+          : null,
+      kill: (pid, signal) => {
+        signals.push([pid, signal]);
+        alive = false;
+      },
+    });
+    fs.mkdirSync(owner.paths.profile, { recursive: true });
+    fs.symlinkSync("mac.local-4242", path.join(owner.paths.profile, "SingletonLock"));
+    fs.writeFileSync(owner.paths.log, "launch failed at https://private.example/");
+    await owner.reset();
+    assert.deepEqual(signals, [[4242, "SIGTERM"]]);
+    assert.equal(fs.existsSync(owner.paths.profile), false);
+    assert.equal(fs.existsSync(owner.paths.log), false);
   });
 });

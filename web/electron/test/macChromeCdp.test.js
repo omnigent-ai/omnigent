@@ -186,7 +186,8 @@ describe("macChromeCdp — page sessions", () => {
     chrome.send({ method: "Page.frameNavigated", params: {}, sessionId: "OTHER" });
     chrome.send({ method: "Target.targetCreated", params: {} });
     await tick();
-    assert.deepEqual(sessionEvents, [["Page.frameNavigated", { frame: { id: "F" } }, "S1"]]);
+    // Electron's webContents.debugger gives the page's own events "" for their session.
+    assert.deepEqual(sessionEvents, [["Page.frameNavigated", { frame: { id: "F" } }, ""]]);
     assert.deepEqual(allEvents, [
       ["Page.frameNavigated", "S1"],
       ["Page.frameNavigated", "OTHER"],
@@ -361,7 +362,7 @@ describe("macChromeCdp — session edge cases", () => {
     chrome.send({ method: "Runtime.executionContextCreated", params: {}, sessionId: "CHILD" });
     await tick();
     assert.deepEqual(events, [
-      ["Target.attachedToTarget", "S1"],
+      ["Target.attachedToTarget", ""],
       ["Runtime.executionContextCreated", "CHILD"],
     ]);
     session.sendCommand("Runtime.enable", {}, "CHILD").catch(() => {});
@@ -393,6 +394,29 @@ describe("macChromeCdp — session edge cases", () => {
     assert.equal(chrome.sent().at(-1).sessionId, "WORKER");
     chrome.send({ id: chrome.sent().at(-1).id, result: {} });
     await sent;
+    connection.close();
+  });
+
+  it("forgets a child's own children when it detaches", async () => {
+    const { connection, chrome, session } = await attachedSession();
+    chrome.send({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "FRAME" },
+      sessionId: "S1",
+    });
+    chrome.send({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "WORKER" },
+      sessionId: "FRAME",
+    });
+    await tick();
+    assert.ok(session.childSessions.has("WORKER"));
+    chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "FRAME" } });
+    await tick();
+    assert.equal(session.childSessions.has("FRAME"), false);
+    assert.equal(session.childSessions.has("WORKER"), false);
+    assert.equal(connection.childOwners.has("WORKER"), false);
+    await assert.rejects(session.sendCommand("Runtime.enable", {}, "WORKER"), /does not belong/);
     connection.close();
   });
 });

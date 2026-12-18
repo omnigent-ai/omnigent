@@ -195,7 +195,10 @@ class CdpPageSession extends EventEmitter {
     if (!this.attached) return;
     this.attached = false;
     this.connection.sessions.delete(this.sessionId);
-    for (const child of this.childSessions) this.connection.childOwners.delete(child);
+    for (const child of this.childSessions) {
+      this.connection.childOwners.delete(child);
+      this.connection.childParents.delete(child);
+    }
     this.childSessions.clear();
     emitSafely(this, "detach", {}, reason);
   }
@@ -215,6 +218,8 @@ class CdpConnection extends EventEmitter {
     this.sessions = new Map();
     // Child session id → the page session that owns it.
     this.childOwners = new Map();
+    // Child session id → the session that attached it (the page, or another child).
+    this.childParents = new Map();
     this.earlyDetaches = new Set();
     this.closed = false;
     this.closeReason = null;
@@ -287,8 +292,19 @@ class CdpConnection extends EventEmitter {
     if (method === "Target.attachedToTarget" && owner && params.sessionId) {
       owner.childSessions.add(params.sessionId);
       this.childOwners.set(params.sessionId, owner);
+      this.childParents.set(params.sessionId, sessionId);
     }
-    if (owner) emitSafely(owner, "message", {}, method, params, sessionId);
+    // As Electron's webContents.debugger does, the page's own events carry "" for their session.
+    if (owner) {
+      emitSafely(
+        owner,
+        "message",
+        {},
+        method,
+        params,
+        sessionId === owner.sessionId ? "" : sessionId,
+      );
+    }
     if (method === "Target.detachedFromTarget" && params.sessionId) {
       this.dropSession(params.sessionId);
     }
@@ -302,8 +318,13 @@ class CdpConnection extends EventEmitter {
     }
     const owner = this.childOwners.get(sessionId);
     if (owner) {
+      // Its own children (a frame's workers) go with it.
+      for (const [child, parent] of [...this.childParents]) {
+        if (parent === sessionId) this.dropSession(child);
+      }
       owner.childSessions.delete(sessionId);
       this.childOwners.delete(sessionId);
+      this.childParents.delete(sessionId);
       return;
     }
     this.earlyDetaches.add(sessionId);
