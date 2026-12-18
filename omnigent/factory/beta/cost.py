@@ -43,7 +43,8 @@ from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
 from fastapi import APIRouter, Depends, Request
 
-from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.db_models import current_workspace_id
+from omnigent.factory.background import background_scope
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
@@ -247,7 +248,7 @@ class CostBuffer:
             because the gate is closed or the write failed.
         """
         runtime = self._runtime
-        with workspace_scope(workspace):
+        with background_scope(workspace):
             try:
                 # The first two checks run no query. The project's gate then asks the
                 # project owner's flag, not the session owner's, so a shared member's
