@@ -59,9 +59,7 @@ _MATCH_FIELDS: Final[dict[str, str]] = {
     "first_setup_match": "first_setup_patterns",
 }
 _MAX_COPY_SIGN_IN_DOMAINS: Final[int] = 50
-_MAX_PROFILE_SETUP_TEXT: Final[int] = 16_384
-_MAX_PROFILE_SETUP_ITEMS: Final[int] = 256
-_MAX_PROFILE_SETUP_DEPTH: Final[int] = 8
+_MAX_PROFILE_SETUP_JSON_LENGTH: Final[int] = 16_384
 _MAX_PROFILE_PATTERNS: Final[int] = 64
 _MAX_PROFILE_PATTERN_LENGTH: Final[int] = 4_096
 _DOMAIN_LABEL: Final[re.Pattern[str]] = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -143,9 +141,8 @@ class ChromeBrowserProfileSetup(BaseModel):
     ``*_match`` is ``"prefix"`` holds plain addresses instead, matched as prefixes
     (:func:`address_prefix_matches`).
 
-    Settings, including forward-compatible JSON extras, are limited to 256 items,
-    eight nesting levels and 16,384 text characters. Each pattern list has at most
-    64 entries, and each pattern or start URL has at most 4,096 characters.
+    Limits: 16,384 compact JSON characters including extras, 64 patterns per list,
+    and 4,096 characters per pattern or start URL.
     """
 
     # Keys a newer version understands are kept, so passing the setting on keeps them.
@@ -183,7 +180,6 @@ class ChromeBrowserProfileSetup(BaseModel):
         """Check prefix-mode addresses and lower-case their scheme and host, as Chrome does."""
         if not isinstance(data, Mapping):
             return data
-        _check_profile_setup_size(data)
         normalized = dict(data)
         for match_field, patterns_field in _MATCH_FIELDS.items():
             value = normalized.get(patterns_field)
@@ -216,6 +212,11 @@ class ChromeBrowserProfileSetup(BaseModel):
                 # Huge repeat counts overflow, and deep nesting recurses too far.
                 except (re.error, OverflowError, RecursionError) as exc:
                     raise ValueError(f"{patterns_field} isn't a valid regular expression") from exc
+        if (
+            len(json.dumps(self._json_object, separators=(",", ":")))
+            > _MAX_PROFILE_SETUP_JSON_LENGTH
+        ):
+            raise ValueError("profile setup JSON must be at most 16384 characters")
         return self
 
     def needs_setup(self, url: str, *, setup_completed: bool) -> bool:
@@ -283,38 +284,6 @@ class ChromeBrowserProfileSetup(BaseModel):
         if payload.get("setup_start_url") is None:
             payload.pop("setup_start_url", None)
         return payload
-
-
-def _check_profile_setup_size(data: Mapping[str, Any]) -> None:
-    """Bound serialization of known fields and JSON extras, including nested containers."""
-    remaining_text = _MAX_PROFILE_SETUP_TEXT
-    remaining_items = _MAX_PROFILE_SETUP_ITEMS
-    pending: list[tuple[Any, int]] = [(data, 0)]
-    while pending:
-        value, depth = pending.pop()
-        remaining_items -= 1
-        if remaining_items < 0 or depth > _MAX_PROFILE_SETUP_DEPTH:
-            raise ValueError("profile setup has too many items or nesting levels")
-        if isinstance(value, str):
-            remaining_text -= len(value)
-            if remaining_text < 0:
-                raise ValueError("profile setup text must be at most 16384 characters in total")
-        elif isinstance(value, Mapping):
-            if len(value) * 2 > remaining_items - len(pending):
-                raise ValueError("profile setup has too many items")
-            for key, item in value.items():
-                if not isinstance(key, str):
-                    raise ValueError("profile setup keys must be strings")
-                pending.extend(((key, depth + 1), (item, depth + 1)))
-        elif isinstance(value, (list, tuple)):
-            if len(value) > remaining_items - len(pending):
-                raise ValueError("profile setup has too many items")
-            pending.extend((item, depth + 1) for item in value)
-        elif isinstance(value, int):
-            if value.bit_length() > 64:
-                raise ValueError("profile setup integers must fit within 64 bits")
-        elif value is not None and not isinstance(value, (bool, float)):
-            raise ValueError("profile setup extras must contain only JSON values")
 
 
 def profile_setup_error(exc: ValidationError) -> str:
