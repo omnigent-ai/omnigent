@@ -218,7 +218,8 @@ class SysWatchSetTool(Tool):
             "One-shot by default (auto-cancels on wake); set repeat=true with "
             "mode='on_change' to update the baseline and keep watching until "
             "ttl_seconds expires or sys_watch_cancel is called. Runs in this "
-            "runner's memory (not durable across runner restarts)."
+            "runner's memory (not durable across runner restarts) and keeps the "
+            "runner active until it triggers, expires, or is cancelled."
         )
 
     def get_schema(self) -> dict[str, Any]:

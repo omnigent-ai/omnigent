@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.inner._proc import process_alive
 from omnigent.runner import app as runner_app
 from omnigent.runner import watch as runner_watch
 from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
@@ -101,17 +102,6 @@ class _ChunkedAsyncStream:
         if not self._chunks:
             return b""
         return self._chunks.pop(0)
-
-
-def _pid_alive(pid: int) -> bool:
-    """Return True if ``pid`` still exists (POSIX)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
 
 
 @pytest.mark.asyncio
@@ -445,7 +435,7 @@ async def test_watch_cleans_up_descendants_on_normal_exit_and_cancel(
     assert normal_res.returncode == 0
     detached_pid = int(detached_pid_file.read_text(encoding="utf-8").strip())
     if os.name == "posix":
-        await poll_until_async(lambda: not _pid_alive(detached_pid), timeout_s=3.0)
+        await poll_until_async(lambda: not process_alive(detached_pid), timeout_s=3.0)
 
     _FastClock(monkeypatch, real_sleep_s=0.03)
     grand_pid_file = tmp_path / "grand.pid"
@@ -493,7 +483,7 @@ async def test_watch_cleans_up_descendants_on_normal_exit_and_cancel(
         assert json.loads(cancel_raw)["status"] == "cancelled"
 
         if os.name == "posix":
-            await poll_until_async(lambda: not _pid_alive(grand_pid), timeout_s=4.0)
+            await poll_until_async(lambda: not process_alive(grand_pid), timeout_s=4.0)
 
         cancel_again = await execute_tool(
             tool_name="sys_watch_cancel",
@@ -732,7 +722,7 @@ async def test_watch_ttl_interrupts_blocked_subprocess_and_stops_silently(
     assert res_timeout.error is not None and "timed out" in res_timeout.error
     if blocked_pid_file.exists() and os.name == "posix":
         blocked_pid = int(blocked_pid_file.read_text(encoding="utf-8").strip())
-        await poll_until_async(lambda: not _pid_alive(blocked_pid), timeout_s=3.0)
+        await poll_until_async(lambda: not process_alive(blocked_pid), timeout_s=3.0)
 
     # 2. In-flight check crossing TTL expires and never triggers; silent TTL unregisters.
     clock = _FastClock(monkeypatch, real_sleep_s=0.02)

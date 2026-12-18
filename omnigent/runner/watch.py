@@ -379,6 +379,8 @@ def _deliver_untrusted_output_to_inbox(
         payload["untrusted_stderr"] = untrusted_stderr
     if error is not None:
         payload["error"] = error
+    from omnigent.runner import subagent_work as _subagent_work
+
     bounded_put(
         session_inbox,
         {
@@ -391,6 +393,7 @@ def _deliver_untrusted_output_to_inbox(
         cap=INBOX_CAP,
         what="watch inbox",
         session_id=conversation_id,
+        on_evict=_subagent_work.release_evicted_subagent_completion,
     )
     return True
 
