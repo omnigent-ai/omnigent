@@ -879,6 +879,9 @@ class ExecutorAdapter(HarnessApp):
             content = _extract_injection_content(
                 injection.input,
                 preserve_content_blocks=executor.preserves_message_content_blocks(),
+                keep_framework_notices=getattr(
+                    executor, "preserves_framework_notices", lambda: False
+                )(),
             )
             if not content:
                 _logger.warning(
@@ -1837,8 +1840,9 @@ def _extract_injection_content(
     input_value: str | list[dict[str, Any]],
     *,
     preserve_content_blocks: bool,
+    keep_framework_notices: bool = False,
 ) -> str | list[dict[str, Any]]:
-    """Extract only the newest user input, preserving blocks for capable executors."""
+    """Extract the newest user input and context blocks a capable executor consumes."""
     content: Any = input_value
     if isinstance(input_value, list) and any(_is_role_keyed_message(item) for item in input_value):
         newest_user = next(
@@ -1855,7 +1859,19 @@ def _extract_injection_content(
         return _normalize_message_content(content, preserve_content_blocks=True)
     if isinstance(content, str):
         return content
-    return _join_text_blocks(content) if isinstance(content, list) else ""
+    if not isinstance(content, list):
+        return ""
+    text = _join_text_blocks(content)
+    notices = [
+        block
+        for block in content
+        if keep_framework_notices
+        and isinstance(block, dict)
+        and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
+    ]
+    if not text or not notices:
+        return text
+    return [{"type": "input_text", "text": text}, *notices]
 
 
 def _translate_input_to_messages(

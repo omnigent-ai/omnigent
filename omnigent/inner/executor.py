@@ -881,6 +881,10 @@ class Executor:
         """Whether fresh and queued input must retain original content block boundaries."""
         return False
 
+    def preserves_framework_notices(self) -> bool:
+        """Whether flattened queued input retains server-written framework notices."""
+        return False
+
     def preserves_empty_initiating_message(self) -> bool:
         """Whether an empty final user message must survive history filtering."""
         return False

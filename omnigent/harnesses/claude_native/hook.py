@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import contextlib
 import json
 import math
@@ -25,6 +26,7 @@ from omnigent.harnesses.claude_native.bridge import (
     CLAUDE_INSTRUCTIONS_UPDATE_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
     CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
+    FrameworkContextVerification,
     _offset_after_last_main_reply,
     approval_wait_marker_path,
     hold_approval_wait_marker,
@@ -35,9 +37,11 @@ from omnigent.harnesses.claude_native.bridge import (
     read_permission_hook_config,
     read_seen_claude_session_ids,
     record_hook_event,
+    take_pending_framework_context,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
+    verify_pending_framework_context_record,
     write_active_session_id,
 )
 from omnigent.native.elicitation_reattach import (
@@ -192,6 +196,13 @@ def main(argv: list[str] | None = None) -> int:
         return _main_evaluate_policy(raw_argv[1:])
     if raw_argv and raw_argv[0] == "route-turn":
         return _main_route_turn(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "verify-relay-response":
+        return _main_verify_relay_response(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "relay-challenge":
+        if len(raw_argv) != 1:
+            return 1
+        sys.stdout.write(secrets.token_hex(16))
+        return 0
     if raw_argv and raw_argv[0] in ("framework-context", "startup-context", "instructions-update"):
         return _main_framework_context(
             raw_argv[1:],
@@ -212,11 +223,54 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(payload, dict):
         print("omnigent claude hook: expected JSON object", file=sys.stderr)
         return 0
+    framework_context_verifier = None
+    if args.framework_record_public_key is not None:
+        public_key = args.framework_record_public_key
+
+        def framework_context_verifier(entry: dict[str, str]) -> FrameworkContextVerification:
+            return FrameworkContextVerification(
+                verify_pending_framework_context_record(entry, public_key), False
+            )
+
     output = record_hook_payload(
-        Path(args.bridge_dir), payload, conversation_url=args.conversation_url
+        Path(args.bridge_dir),
+        payload,
+        conversation_url=args.conversation_url,
+        framework_context_verifier=framework_context_verifier,
     )
     if output is not None:
         print(json.dumps(output))
+    return 0
+
+
+def _main_verify_relay_response(argv: list[str]) -> int:
+    """Print a relay response only when the runner signed this request."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    if len(argv) != 2 or argv[0] != "--public-key":
+        return 1
+    try:
+        public_key = base64.b64decode(argv[1], altchars=b"-_", validate=True)
+        challenge, request, envelope_raw = sys.stdin.buffer.read().split(b"\0", 2)
+        payload = json.loads(request)
+        envelope = json.loads(envelope_raw)
+        if not isinstance(payload, dict) or not isinstance(envelope, dict):
+            return 1
+        response_encoded = envelope.get("payload")
+        signature_encoded = envelope.get("signature")
+        if not isinstance(response_encoded, str) or not isinstance(signature_encoded, str):
+            return 1
+        response = base64.b64decode(response_encoded, altchars=b"-_", validate=True)
+        signature = base64.b64decode(signature_encoded, altchars=b"-_", validate=True)
+        canonical_request = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        Ed25519PublicKey.from_public_bytes(public_key).verify(
+            signature,
+            b"response\0" + challenge + b"\0" + canonical_request + b"\0" + response,
+        )
+    except (InvalidSignature, OSError, TypeError, ValueError, json.JSONDecodeError):
+        return 1
+    sys.stdout.buffer.write(response)
     return 0
 
 
@@ -227,6 +281,8 @@ def record_hook_payload(
     conversation_url: str | None = None,
     env: Mapping[str, str] | None = None,
     diagnostics: TextIO | None = None,
+    framework_context_verifier: Callable[[dict[str, str]], FrameworkContextVerification]
+    | None = None,
 ) -> dict[str, object] | None:
     """
     Record one Claude hook event for the forwarder.
@@ -260,6 +316,14 @@ def record_hook_payload(
     if payload.get("hook_event_name") == "SessionEnd":
         # SessionEnd is diagnostic evidence, not a status or transcript change.
         return None
+    framework_context = None
+    if payload.get("hook_event_name") == "UserPromptSubmit":
+        prompt = payload.get("prompt")
+        framework_context = take_pending_framework_context(
+            bridge_dir,
+            prompt if isinstance(prompt, str) else None,
+            context_verifier=framework_context_verifier,
+        )
     _annotate_resume_session_context(bridge_dir, payload)
     if payload.get("hook_event_name") == "SessionStart" and payload.get("source") == "clear":
         rotated_session_id = _rotate_session_on_clear(bridge_dir)
@@ -280,6 +344,13 @@ def record_hook_payload(
     url = _conversation_url_for_active_session(bridge_dir, conversation_url)
     if url and payload.get("hook_event_name") == "SessionStart":
         return {"systemMessage": f"Open this session in Omnigent: {url}"}
+    if framework_context:
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": framework_context,
+            }
+        }
     return None
 
 
@@ -1432,6 +1503,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m omnigent.harnesses.claude_native.hook")
     parser.add_argument("--bridge-dir", required=True)
     parser.add_argument("--conversation-url")
+    parser.add_argument("--framework-record-public-key")
     return parser.parse_args(argv)
 
 
@@ -1476,6 +1548,11 @@ def _main_framework_context(
         if claimed_path is not None:
             with contextlib.suppress(OSError):
                 claimed_path.unlink(missing_ok=True)
+    text = "".join(
+        line
+        for line in text.splitlines(keepends=True)
+        if not line.lstrip().casefold().startswith("message sender:")
+    )
     if text:
         sys.stdout.write(
             json.dumps(

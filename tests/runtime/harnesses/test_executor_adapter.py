@@ -1885,6 +1885,36 @@ def test_translate_input_to_messages_empty_initiating_item_requires_opt_in(
     }
 
 
+def test_injection_content_keeps_framework_notices_only_for_capable_executor() -> None:
+    from omnigent.runtime.harnesses._executor_adapter import _extract_injection_content
+
+    content = [
+        {"type": "input_text", "text": "review"},
+        {"type": "_omnigent_framework_notice", "context": "Message sender: Alice"},
+        {
+            "type": "_omnigent_framework_notice",
+            "source_metadata": {"width": 6000, "height": 4000},
+        },
+    ]
+
+    assert _extract_injection_content(
+        content, preserve_content_blocks=False, keep_framework_notices=True
+    ) == [
+        {"type": "input_text", "text": "review"},
+        {"type": "_omnigent_framework_notice", "context": "Message sender: Alice"},
+        {
+            "type": "_omnigent_framework_notice",
+            "source_metadata": {"width": 6000, "height": 4000},
+        },
+    ]
+    assert (
+        _extract_injection_content(
+            content, preserve_content_blocks=False, keep_framework_notices=False
+        )
+        == "review"
+    )
+
+
 @pytest.mark.parametrize("executor_name", ["acp", "goose", "qwen", "default"])
 @pytest.mark.parametrize("content", ["", [], [{"type": "input_text", "text": ""}]])
 async def test_adapter_only_preserves_empty_input_for_opted_in_executors(

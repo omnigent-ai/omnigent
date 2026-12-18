@@ -2037,6 +2037,18 @@ class TerminalInstance:
                     f"wait-for -S {_TMUX_START_ON_ATTACH_CHANNEL}",
                 ]
             )
+        if self.name == "claude":
+            count_write = 'set-option -gF @other_writes "#{e|+:#{@other_writes},1}"'
+            count_tty_attach = f"if-shell -F '#{{client_control_mode}}' '' '{count_write}'"
+            option_commands.extend(
+                [
+                    ["set-option", "-g", "@other_writes", "0"],
+                    ["set-hook", "-g", "after-send-keys", count_write],
+                    ["set-hook", "-g", "after-paste-buffer", count_write],
+                    ["set-hook", "-g", "client-attached[1]", count_tty_attach],
+                    ["set-option", "-g", "@track_input", "1"],
+                ]
+            )
         # ``pane-died`` is a window-scope hook that fires when remain-on-exit
         # keeps the pane alive after the inner process exits. We need to set
         # it AFTER new-session (not before) because window scope requires an

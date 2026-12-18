@@ -1242,6 +1242,30 @@ async def test_list_terminals_forwards_pagination_params_to_runner(
     assert fake_runner.get_params == [{"order": "asc", "limit": "1000"}]
 
 
+@pytest.mark.asyncio
+async def test_claude_framework_context_key_proxies_to_runner(
+    client: httpx.AsyncClient,
+) -> None:
+    """The local wrapper gets the public verifier through the server."""
+    payload = {"public_key": "runner-public-key"}
+    fake_runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+
+    response = await client.get(
+        f"/v1/sessions/{session_id}/resources/claude-framework-context-key"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == payload
+    assert fake_runner.calls == [
+        (
+            "GET",
+            f"/v1/sessions/{session_id}/resources/claude-framework-context-key",
+        )
+    ]
+
+
 def _terminals_only_payload() -> dict[str, object]:
     return {
         "object": "list",

@@ -615,6 +615,74 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
     assert info["token"]
 
 
+@pytest.mark.asyncio
+async def test_sender_verifier_uses_the_registered_terminal_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _ReapableStubResourceRegistry(tmp_path)
+    session_id = f"conv_{uuid.uuid4().hex[:12]}"
+    instance = make_test_terminal_instance("claude", "main", tmp_path)
+    registry.terminal_registry._by_conversation[session_id] = {("claude", "main"): instance}
+    bridge_dir = bridge_dir_for_bridge_id(session_id)
+    prepare_bridge_dir(session_id, workspace=tmp_path)
+    tmux_queries: list[tuple[str, str, str]] = []
+
+    def take_submission(socket_path: str, tmux_target: str, entry_id: str) -> bool:
+        tmux_queries.append((socket_path, tmux_target, entry_id))
+        return True
+
+    monkeypatch.setattr(bridge, "_take_runner_submission_id", take_submission)
+    real_start = bridge.start_tool_relay
+    verifiers: list[Callable[[dict[str, str]], bridge.FrameworkContextVerification]] = []
+    relays: list[bridge.ClaudeNativeToolRelay] = []
+
+    def capture_start(**kwargs: Any) -> bridge.ClaudeNativeToolRelay:
+        verifiers.append(kwargs["framework_context_verifier"])
+        relay = real_start(**kwargs)
+        relays.append(relay)
+        return relay
+
+    monkeypatch.setattr(bridge, "start_tool_relay", capture_start)
+    app = create_runner_app(
+        resource_registry=registry,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+            key_response = await client.get(
+                f"/v1/sessions/{session_id}/resources/claude-framework-context-key"
+            )
+            assert key_response.status_code == 200
+            assert key_response.json() == {
+                "public_key": bridge.framework_context_public_key(bridge_dir)
+            }
+            response = await _launch_terminal(client, session_id, bridge_inject_dir=True)
+            assert response.status_code == 200, response.text
+            assert len(verifiers) == 1
+            signing_key = bridge._framework_context_key_for_runner(bridge_dir)
+            entry = {
+                "id": "a" * 32,
+                "prompt": "prompt-digest",
+                "retry_prompt": "",
+                "attachment": "attachment guidance",
+                "sender": "Message sender: Alice",
+            }
+            entry["signature"] = bridge._framework_context_signature(entry, signing_key)
+
+            assert verifiers[0](entry) == bridge.FrameworkContextVerification(True, True)
+            assert tmux_queries == [(str(instance.socket_path), "main", "a" * 32)]
+
+            instance.running = False
+            assert verifiers[0](entry) == bridge.FrameworkContextVerification(True, False)
+            assert tmux_queries == [(str(instance.socket_path), "main", "a" * 32)]
+            await client.delete(f"/v1/sessions/{session_id}")
+    finally:
+        for relay in relays:
+            relay.close()
+        shutil.rmtree(bridge_dir, ignore_errors=True)
+
+
 @pytest.mark.parametrize("app", [True], indirect=True)
 async def test_native_observer_uses_first_original_and_skips_git_reads(
     relay_env: _RelayEnv,

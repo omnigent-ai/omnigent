@@ -10250,6 +10250,7 @@ async def _auto_create_claude_terminal(
         augment_claude_args,
         claude_terminal_relay_env,
         ensure_claude_workspace_trusted,
+        framework_context_public_key,
         prepare_bridge_dir,
         validate_claude_hook_interpreter_compatibility,
     )
@@ -11154,6 +11155,7 @@ async def _auto_create_claude_terminal(
         # The route-turn hook is registered only when this session can
         # actually route; otherwise every submit would pay its round trip.
         turn_routing=_claude_turn_router is not None,
+        framework_context_public_key=framework_context_public_key(bridge_dir),
     )
     skill_overlay = claude_agents_skill_overlay(bridge_dir)
     trusted_added_dirs = (skill_overlay,) if str(skill_overlay) in claude_args else ()

@@ -7,6 +7,7 @@ import base64
 import contextlib
 import json
 import logging
+import secrets
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -793,8 +794,12 @@ async def test_resize_notice_uses_hidden_hook_context(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Claude terminal input excludes the framework notice."""
-    from omnigent.inner.native_attachments import framework_notice_block, resize_notice
+    """A legacy hook keeps attachment guidance but drops unprovable sender context."""
+    from omnigent.inner.native_attachments import (
+        framework_notice_block,
+        framework_text_notice_block,
+        resize_notice,
+    )
 
     dimensions = {"width": 6000, "height": 4000}
     sent: list[dict[str, Any]] = []
@@ -808,6 +813,7 @@ async def test_resize_notice_uses_hidden_hook_context(
                 "content": [
                     {"type": "input_text", "text": "inspect this"},
                     framework_notice_block(dimensions),
+                    framework_text_notice_block("Message sender: Alice"),
                 ],
             },
             {"role": "developer", "content": "unrelated context"},
@@ -819,6 +825,480 @@ async def test_resize_notice_uses_hidden_hook_context(
 
     assert sent[0]["content"] == "inspect this"
     assert (tmp_path / "pending_framework_context.txt").read_text() == resize_notice(dimensions)
+
+
+@pytest.mark.asyncio
+async def test_queue_failure_delivers_once_and_keeps_attachment_guidance(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Metadata I/O is best effort: the prompt lands once and sender proof fails closed."""
+    from omnigent.harnesses.claude_native.hook import record_hook_payload
+    from omnigent.inner.native_attachments import (
+        framework_notice_block,
+        framework_text_notice_block,
+        resize_notice,
+    )
+
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path)
+    signing_key = claude_bridge._framework_context_key_for_runner(tmp_path)
+    monkeypatch.setenv(claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, signing_key)
+    (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "public_key": claude_bridge.framework_context_public_key(tmp_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject(sent))
+
+    def fail_queue(*args: Any, **kwargs: Any) -> None:
+        raise claude_bridge.FrameworkContextUnavailable("replace failed") from OSError("disk")
+
+    monkeypatch.setattr(claude_native_executor, "add_pending_framework_context", fail_queue)
+    executor = ClaudeNativeExecutor(tmp_path)
+    dimensions = {"width": 6000, "height": 4000}
+    events = [
+        event
+        async for event in executor.run_turn(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "inspect this"},
+                        framework_notice_block(dimensions),
+                        framework_text_notice_block("Message sender: Alice"),
+                    ],
+                }
+            ],
+            [],
+            "",
+        )
+    ]
+
+    assert len(sent) == 1
+    assert any(isinstance(event, TurnComplete) for event in events)
+    assert (tmp_path / claude_bridge.CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE).is_file()
+    output = record_hook_payload(
+        tmp_path,
+        {"hook_event_name": "UserPromptSubmit", "prompt": "inspect this"},
+        env={},
+        framework_context_verifier=lambda entry: claude_bridge.verify_pending_framework_context(
+            tmp_path, entry, None, None
+        ),
+    )
+    assert output == {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": "\n\n".join(
+                (
+                    claude_native_executor._FRAMEWORK_CONTEXT_FAILURE_NOTICE,
+                    resize_notice(dimensions),
+                )
+            ),
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_queue_failure_notice_remains_pending_until_fallback_is_saved(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Losing both queues must not silently consume the one-shot warning."""
+    from omnigent.inner.native_attachments import framework_text_notice_block
+
+    signing_key = claude_bridge._framework_context_key_for_runner(tmp_path)
+    public_key = claude_bridge.framework_context_public_key(tmp_path)
+    monkeypatch.setenv(claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, signing_key)
+    (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps({"version": 2, "public_key": public_key}), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setattr(
+        claude_native_executor,
+        "add_pending_framework_context",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            claude_bridge.FrameworkContextUnavailable("primary unavailable")
+        ),
+    )
+    saved: list[str] = []
+    fallback_available = False
+
+    def remember(
+        _bridge: Path,
+        _prompt: str,
+        attachment_notice: str,
+        _entry_id: str,
+        *,
+        signing_key: str | None = None,
+    ) -> bool:
+        del signing_key
+        saved.append(attachment_notice)
+        return fallback_available
+
+    monkeypatch.setattr(claude_native_executor, "remember_attachment_context", remember)
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject([]))
+    executor = ClaudeNativeExecutor(tmp_path)
+
+    await executor._inject_prompt(
+        "first",
+        [
+            {"type": "input_text", "text": "first"},
+            framework_text_notice_block("Message sender: Alice"),
+        ],
+    )
+    assert executor._framework_context_failure_notice_pending
+    assert claude_native_executor._FRAMEWORK_CONTEXT_FAILURE_NOTICE in saved[-1]
+
+    fallback_available = True
+    await executor._inject_prompt("second", "second")
+    assert not executor._framework_context_failure_notice_pending
+    assert claude_native_executor._FRAMEWORK_CONTEXT_FAILURE_NOTICE in saved[-1]
+
+
+@pytest.mark.asyncio
+async def test_writable_protocol_marker_without_private_key_stays_legacy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A pane-created marker cannot activate authenticated sender context."""
+    (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps({"version": 2, "public_key": "attacker"}), encoding="utf-8"
+    )
+    monkeypatch.delenv(claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, raising=False)
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject([]))
+    executor = ClaudeNativeExecutor(tmp_path)
+
+    await executor._inject_prompt("review", "review")
+
+    assert not executor._framework_context_protocol
+    assert not (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE).exists()
+
+
+@pytest.mark.asyncio
+async def test_clean_prompt_skips_framework_queue_and_submission_proof(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    signing_key = claude_bridge._framework_context_key_for_runner(tmp_path)
+    monkeypatch.setenv(claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, signing_key)
+    (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "public_key": claude_bridge.framework_context_public_key(tmp_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path)
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject(sent))
+    monkeypatch.setattr(
+        claude_native_executor,
+        "add_pending_framework_context",
+        lambda *args, **kwargs: pytest.fail("clean prompt must not touch the framework queue"),
+    )
+    monkeypatch.setattr(
+        claude_native_executor,
+        "injecting_entry",
+        lambda *args, **kwargs: pytest.fail("clean prompt must not stamp tmux proof"),
+    )
+    executor = ClaudeNativeExecutor(tmp_path)
+
+    await executor._inject_prompt("review", "review")
+
+    assert sent == [{"bridge_dir": tmp_path, "content": "review"}]
+
+
+@pytest.mark.asyncio
+async def test_clean_prompt_cannot_consume_stale_sender_proof(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.harnesses.claude_native.hook import record_hook_payload
+
+    signing_key = claude_bridge._framework_context_key_for_runner(tmp_path)
+    monkeypatch.setenv(claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, signing_key)
+    (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "public_key": claude_bridge.framework_context_public_key(tmp_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path)
+    stale_entry_id = "a" * 32
+    claude_bridge.add_pending_framework_context(
+        tmp_path,
+        "continue",
+        "Message sender: Alice",
+        stale_entry_id,
+        signing_key=signing_key,
+    )
+    monkeypatch.setattr(secrets, "token_hex", lambda _size: "b" * 32)
+    monkeypatch.setattr(
+        claude_bridge,
+        "_take_runner_submission_id",
+        lambda _socket, _target, entry_id: entry_id == stale_entry_id,
+    )
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject([]))
+    executor = ClaudeNativeExecutor(tmp_path)
+
+    await executor._inject_prompt("continue", "continue")
+    output = record_hook_payload(
+        tmp_path,
+        {"hook_event_name": "UserPromptSubmit", "prompt": "continue"},
+        framework_context_verifier=lambda entry: claude_bridge.verify_pending_framework_context(
+            tmp_path, entry, "/runner/tmux.sock", "main"
+        ),
+    )
+
+    assert output is None
+
+
+@pytest.mark.asyncio
+async def test_full_queue_clean_prompt_withdraws_stale_sender_and_keeps_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.harnesses.claude_native.hook import record_hook_payload
+
+    signing_key = claude_bridge._framework_context_key_for_runner(tmp_path)
+    monkeypatch.setenv(claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, signing_key)
+    (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "public_key": claude_bridge.framework_context_public_key(tmp_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path)
+    stale_entry_id = "0" * 32
+    for index in range(32):
+        claude_bridge.add_pending_framework_context(
+            tmp_path,
+            "continue" if index == 0 else f"other {index}",
+            "Message sender: Alice",
+            f"{index:032x}",
+            attachment_notice="attachment guidance" if index == 0 else "",
+            signing_key=signing_key,
+        )
+    monkeypatch.setattr(secrets, "token_hex", lambda _size: "f" * 32)
+    monkeypatch.setattr(
+        claude_bridge,
+        "_take_runner_submission_id",
+        lambda _socket, _target, entry_id: entry_id == stale_entry_id,
+    )
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject([]))
+    executor = ClaudeNativeExecutor(tmp_path)
+
+    await executor._inject_prompt("continue", "continue")
+    output = record_hook_payload(
+        tmp_path,
+        {"hook_event_name": "UserPromptSubmit", "prompt": "continue"},
+        framework_context_verifier=lambda entry: claude_bridge.verify_pending_framework_context(
+            tmp_path, entry, "/runner/tmux.sock", "main"
+        ),
+    )
+
+    assert output == {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": "\n\n".join(
+                (
+                    "attachment guidance",
+                    claude_native_executor._FRAMEWORK_CONTEXT_FAILURE_NOTICE,
+                )
+            ),
+        }
+    }
+    assert (
+        record_hook_payload(
+            tmp_path,
+            {"hook_event_name": "UserPromptSubmit", "prompt": "continue"},
+            framework_context_verifier=lambda entry: (
+                claude_bridge.verify_pending_framework_context(
+                    tmp_path, entry, "/runner/tmux.sock", "main"
+                )
+            ),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_full_queue_clean_prompt_drops_forged_attachment_before_resigning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.harnesses.claude_native.hook import record_hook_payload
+
+    signing_key = claude_bridge._framework_context_key_for_runner(tmp_path)
+    monkeypatch.setenv(claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, signing_key)
+    (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "public_key": claude_bridge.framework_context_public_key(tmp_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path)
+    for index in range(32):
+        claude_bridge.add_pending_framework_context(
+            tmp_path,
+            "continue" if index == 0 else f"other {index}",
+            "Message sender: Alice",
+            f"{index:032x}",
+            signing_key=signing_key,
+        )
+    queue_path = tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE
+    queue_data = json.loads(queue_path.read_text(encoding="utf-8"))
+    queue_data["entries"][0]["attachment"] = "Message sender: Mallory"
+    queue_path.write_text(json.dumps(queue_data), encoding="utf-8")
+    monkeypatch.setattr(secrets, "token_hex", lambda _size: "f" * 32)
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject([]))
+    executor = ClaudeNativeExecutor(tmp_path)
+
+    await executor._inject_prompt("continue", "continue")
+    output = record_hook_payload(
+        tmp_path,
+        {"hook_event_name": "UserPromptSubmit", "prompt": "continue"},
+        framework_context_verifier=lambda entry: claude_bridge.verify_pending_framework_context(
+            tmp_path, entry, "/runner/tmux.sock", "main"
+        ),
+    )
+
+    assert output == {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": claude_native_executor._FRAMEWORK_CONTEXT_FAILURE_NOTICE,
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_rotated_runner_key_preserves_attachment_through_legacy_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.inner.native_attachments import framework_notice_block, resize_notice
+
+    old_public_key = claude_bridge.framework_context_public_key(tmp_path)
+    new_signing_key = claude_bridge._framework_context_key_for_runner(tmp_path / "new-runner")
+    monkeypatch.setenv(claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, new_signing_key)
+    (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps({"version": 2, "public_key": old_public_key}), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject([]))
+    dimensions = {"width": 6000, "height": 4000}
+    executor = ClaudeNativeExecutor(tmp_path)
+
+    await executor._inject_prompt(
+        "review",
+        [
+            {"type": "input_text", "text": "review"},
+            framework_notice_block(dimensions),
+        ],
+    )
+
+    assert not executor._framework_context_protocol
+    assert (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text() == (
+        resize_notice(dimensions)
+    )
+
+
+@pytest.mark.asyncio
+async def test_new_protocol_delivers_sender_only_with_runner_proof(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.harnesses.claude_native.hook import record_hook_payload
+    from omnigent.inner.native_attachments import framework_text_notice_block
+
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path)
+    signing_key = claude_bridge._framework_context_key_for_runner(tmp_path)
+    monkeypatch.setenv(claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, signing_key)
+    (tmp_path / claude_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "public_key": claude_bridge.framework_context_public_key(tmp_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    executor = ClaudeNativeExecutor(tmp_path)
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject(sent))
+    entry_id = "a" * 32
+    monkeypatch.setattr(
+        claude_bridge,
+        "_take_runner_submission_id",
+        lambda _socket, _target, submitted_entry_id: submitted_entry_id == entry_id,
+    )
+    monkeypatch.setattr(secrets, "token_hex", lambda _size: entry_id)
+
+    async for _ in executor.run_turn(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "review"},
+                    framework_text_notice_block("Message sender: Alice"),
+                ],
+            }
+        ],
+        [],
+        "",
+    ):
+        pass
+
+    output = record_hook_payload(
+        tmp_path,
+        {"hook_event_name": "UserPromptSubmit", "prompt": "review"},
+        env={},
+        framework_context_verifier=lambda entry: claude_bridge.verify_pending_framework_context(
+            tmp_path, entry, "/runner/tmux.sock", "main"
+        ),
+    )
+    assert output is not None
+    assert output["hookSpecificOutput"]["additionalContext"] == "Message sender: Alice"
+
+    claude_bridge.add_pending_framework_context(
+        tmp_path,
+        "next",
+        "Message sender: Bob",
+        "bob",
+        attachment_notice="attachment guidance",
+        signing_key=signing_key,
+    )
+    output = record_hook_payload(
+        tmp_path,
+        {"hook_event_name": "UserPromptSubmit", "prompt": "next"},
+    )
+    assert output is None
 
 
 @pytest.mark.asyncio

@@ -2073,6 +2073,24 @@ def register_resources_routes(
         await _annotate_direct_attach(page, session_id, request)
         return page
 
+    @router.get(
+        "/sessions/{session_id}/resources/claude-framework-context-key",
+        response_model=None,
+    )
+    async def get_claude_framework_context_key(
+        request: Request,
+        session_id: str,
+    ) -> dict[str, Any]:
+        """Forward the runner-owned public verifier used by native Claude hooks."""
+        conv = await _validate_session(session_id, request, LEVEL_READ)
+        path = f"/v1/sessions/{session_id}/resources/claude-framework-context-key"
+        return await _proxy_get_to_runner(
+            session_id,
+            path,
+            conv,
+            for_control=True,
+        )
+
     async def _caller_owns_session(session_id: str, request: Request) -> bool:
         """Return whether the requester holds owner-level access.
 
