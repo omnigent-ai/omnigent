@@ -484,6 +484,7 @@ def store_work_rules(settings: dict[str, Any], document: object) -> None:
     saved = check_work_rules_change(settings, document)
     if saved is None:
         return
+    repairing = saved["format"] == 1 and _APPROVALS_KEY in settings
     if saved["format"] == 2:
         # Retain each prior profile's requirements on old servers. Newly configured
         # profiles start with their legacy defaults. Never infer them from custom rules.
@@ -509,3 +510,6 @@ def store_work_rules(settings: dict[str, Any], document: object) -> None:
         validate_work_rules(saved)
         settings[_APPROVALS_KEY] = approvals
     settings[WORK_RULES_SETTING] = saved
+    # A strict repair may fix the registry alone. Preserve approvals that now validate.
+    if repairing and isinstance(project_work_rules(settings), InvalidWorkRules):
+        del settings[_APPROVALS_KEY]

@@ -991,6 +991,7 @@ def test_work_rules_settings_validation_grid(
     # Guards atomic, fail-closed policy validation across schema, limits and owner authority.
     from copy import deepcopy
 
+    from omnigent.factory.signoffs import land_gate
     from omnigent.factory.work_rules import (
         check_work_rules_change,
         default_work_rules,
@@ -1102,6 +1103,23 @@ def test_work_rules_settings_validation_grid(
             who: {"allowed": False, "requires": requirements} for who in ("owner", "non_owner")
         }
     strict["kinds"].append({**deepcopy(strict["kinds"][0]), "id": "incident"})
+    # A strict owner repair must replace corrupt approvals without opening landing.
+    with pytest.raises(OmnigentError, match="Keep the current approval rules"):
+        store_work_rules(stored, strict)
+    stored["work_rules"] = {"format": 99}
+    store_work_rules(stored, strict)
+    restored = project_work_rules(stored).document()
+    assert restored and restored["approvals"] == unified["approvals"]
+    stored["work_rules_approvals"] = [{"unknown": True}]
+    labels = [{"key": "kind", "value": "feature"}]
+    stage = default_stages().initial
+    blocked = land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER, settings=stored)
+    assert not blocked.may_land and "repair work_rules" in blocked.reasons[0]
+    store_work_rules(stored, strict)
+    assert project_work_rules(stored).document() == strict
+    repaired = land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER, settings=stored)
+    assert not repaired.may_land and any("Work rules block landing" in r for r in repaired.reasons)
+
     relaxations = [
         (("kinds", -1, "file_by"), "existing_editors"),
         (("kinds", -1, "land", "non_owner"), None),
