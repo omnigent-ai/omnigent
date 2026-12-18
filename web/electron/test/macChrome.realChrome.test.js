@@ -10,7 +10,14 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 
-const { CHROME_EXECUTABLE, MacChrome } = require("../src/macChrome");
+const { CdpConnection } = require("../src/macChromeCdp");
+const {
+  CHROME_EXECUTABLE,
+  MacChrome,
+  chromeEnvironment,
+  chromeLaunchArgs,
+  launchPipeChrome,
+} = require("../src/macChrome");
 
 const enabled =
   process.env.OMNIGENT_REAL_CHROME_TEST === "1" &&
@@ -79,7 +86,8 @@ describe(
       assert.ok(perCommandMs < 20, `round trip ${perCommandMs} ms`);
     });
 
-    it("never runs a page's speculation rules: no prefetch or prerender Chrome's request holds can't see", async () => {
+    /** Which of a speculation-rules page's two candidates `connection`'s Chrome fetched. */
+    async function speculated(connection) {
       const hits = [];
       const site = http.createServer((request, response) => {
         hits.push(request.url);
@@ -97,7 +105,6 @@ describe(
         site.listen(0, "127.0.0.1", resolve);
       });
       try {
-        const connection = await owner.ensure();
         const { targetInfos } = await connection.send("Target.getTargets");
         const tab = targetInfos.find((target) => target.type === "page");
         const page = await connection.attachToTarget(tab.targetId);
@@ -111,15 +118,40 @@ describe(
           url: `http://127.0.0.1:${site.address().port}/`,
         });
         await loaded;
-        await sleep(3000);
-        assert.deepEqual(
-          hits.filter((url) => url !== "/favicon.ico"),
-          ["/"],
-        );
+        const deadline = Date.now() + 3000;
+        // oxlint-disable-next-line no-await-in-loop -- waits for speculation that may never come
+        while (hits.length < 3 && Date.now() < deadline) await sleep(100);
         await page.detach();
+        return hits.filter((url) => url === "/prefetched" || url === "/prerendered").sort();
       } finally {
         site.close();
       }
+    }
+
+    it("never runs a page's speculation rules, which a Chrome left as it is does", async () => {
+      // Control: the same Chrome on a fresh profile, without the owner's preference.
+      const controlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-real-control-"));
+      const handle = launchPipeChrome({
+        executablePath: CHROME_EXECUTABLE,
+        args: chromeLaunchArgs({ userDataDir: path.join(controlDir, "profile") }),
+        env: chromeEnvironment(os.userInfo()),
+        logPath: path.join(controlDir, "chrome.log"),
+      });
+      const control = new CdpConnection(handle.transport);
+      try {
+        await control.send("Browser.getVersion");
+        assert.deepEqual(
+          await speculated(control),
+          ["/prefetched", "/prerendered"],
+          "without the preference, this Chrome speculates; else this test proves nothing",
+        );
+      } finally {
+        await control.send("Browser.close").catch(() => {});
+        await Promise.race([handle.exited, sleep(5000)]);
+        handle.kill("SIGKILL");
+        fs.rmSync(controlDir, { recursive: true, force: true });
+      }
+      assert.deepEqual(await speculated(await owner.ensure()), []);
     });
 
     it("opens a page, not the profile picker, when the profile has a second, signed-out profile", async () => {
@@ -156,7 +188,7 @@ describe(
       const script = `
       const { MacChrome } = require(${JSON.stringify(path.join(__dirname, "..", "src", "macChrome.js"))});
       const owner = new MacChrome({ userDataPath: ${JSON.stringify(userDataPath)}, server: "https://real.example.com", user: "orphan" });
-      owner.ensure().then(() => console.log(owner.status().pid));
+      owner.ensure().then(() => console.log(owner.chrome.pid));
       setInterval(() => {}, 60000);`;
       const app = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "inherit"] });
       const chromePid = await new Promise((resolve, reject) => {
