@@ -670,7 +670,7 @@ describe("sharing the updates socket between tabs", () => {
   let releaseIdentity: () => void;
   let requestedPaths: string[];
 
-  function stubBrowser(flagOn: boolean): void {
+  function stubBrowser(flagOn: boolean, projectUpdates = false): void {
     names = [];
     requestedPaths = [];
     const identityGate = new Promise<void>((resolve) => {
@@ -687,6 +687,7 @@ describe("sharing the updates socket between tabs", () => {
         JSON.stringify({
           features: { shared_session_updates_socket: flagOn, factory: true },
           ticket_activity_push: true,
+          factory_project_updates: projectUpdates,
         }),
       );
     });
@@ -757,6 +758,72 @@ describe("sharing the updates socket between tabs", () => {
     await settle();
     expect(names.some((name) => name.includes("user-1"))).toBe(true);
     socket.stop();
+  });
+
+  it("follows only the displayed project and resends its watch after rapid switches", async () => {
+    stubBrowser(false, true);
+    await loadTab();
+    const { resolveServerInfo } = await import("./capabilities");
+    const { showFactoryProject, watchTicketActivity } = await import("./ticketActivityUpdates");
+    await resolveServerInfo();
+    const ticket = { project_id: "second", ticket_id: "ticket" };
+    const unwatch = watchTicketActivity(ticket, vi.fn());
+    vi.advanceTimersByTime(500);
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    const leave = showFactoryProject("first", "page");
+    vi.advanceTimersByTime(500);
+    const first = latestWs();
+    first.open();
+    expect(new URL(first.url).pathname).toBe("/v1/projects/first/factory/updates");
+    expect(first.sent.at(-1)).not.toMatchObject({ tickets: [ticket] });
+
+    leave();
+    const interim = showFactoryProject("interim", "page");
+    vi.advanceTimersByTime(300);
+    interim();
+    const close = showFactoryProject("second", "page");
+    vi.advanceTimersByTime(499);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(first.closeCount).toBe(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const second = latestWs();
+    const url = new URL(second.url);
+    expect(url.pathname).toBe("/v1/projects/second/factory/updates");
+    expect(url.search).toBe("?omnigent_slice_key=second");
+    second.open();
+    expect(second.sent).toEqual([{ type: "watch", session_ids: [], tickets: [ticket] }]);
+    close();
+    vi.advanceTimersByTime(500);
+    expect(second.closeCount).toBe(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    unwatch();
+  });
+
+  it("reopens a moved project once immediately, then backs off on another move", async () => {
+    stubBrowser(false, true);
+    await loadTab();
+    const { resolveServerInfo } = await import("./capabilities");
+    const { showFactoryProject } = await import("./ticketActivityUpdates");
+    await resolveServerInfo();
+    const leave = showFactoryProject("project", "page");
+    vi.advanceTimersByTime(500);
+    const first = latestWs();
+    first.open();
+    first.close(4411);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(latestWs().url).toBe(first.url);
+    latestWs().open();
+    latestWs().close(4411);
+    vi.advanceTimersByTime(RECONNECT_BASE_MS / 2 - 1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    vi.advanceTimersByTime(RECONNECT_BASE_MS);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    latestWs().close(4411);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    leave();
+    vi.advanceTimersByTime(500);
   });
 
   it("gives the Factory socket the same late join, in a group of its own", async () => {

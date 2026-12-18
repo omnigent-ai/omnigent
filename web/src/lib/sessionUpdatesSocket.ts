@@ -79,6 +79,9 @@ export const HEARTBEAT_WATCHDOG_MS = 70_000;
 
 // The server closes a rate-limited socket with 1013, try again later.
 const RATE_LIMITED_CLOSE_CODE = 1013;
+const PROJECT_MOVED_CLOSE_CODE = 4411;
+const FACTORY_UPDATES_PATH = "/v1/factory/updates";
+let factoryProjectId: string | null = null;
 
 // A socket must stay open this long before its close resets the backoff ramp
 // (and, while hidden, earns the fast retry), so a server that accepts and then
@@ -110,9 +113,13 @@ export const HEALTHY_CONNECTION_MS = 5_000;
  * @returns The fully-qualified WebSocket URL.
  */
 function buildUpdatesUrl(path = "/v1/sessions/updates"): string {
+  if (path === FACTORY_UPDATES_PATH && factoryProjectId !== null) {
+    const key = encodeURIComponent(factoryProjectId);
+    return resolveWebSocketUrl(`/v1/projects/${key}/factory/updates?${SLICE_KEY_PARAM}=${key}`);
+  }
   if (!isHostRoutingEnabled()) return resolveWebSocketUrl(path);
   return resolveWebSocketUrl(
-    `${path}?omnigent_slice_key=${encodeURIComponent(updatesRoutingKey())}`,
+    `${path}?${SLICE_KEY_PARAM}=${encodeURIComponent(updatesRoutingKey())}`,
   );
 }
 
@@ -134,6 +141,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private readonly statusListeners = new Set<() => void>();
   private connected = false;
   private failedAttempts = 0;
+  private retriedMove = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // When the pending reconnect was scheduled, and when it is due.
   private reconnectScheduledAt = 0;
@@ -167,19 +175,25 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   /** Open the connection (idempotent). */
   start(): void {
     if (this.started) return;
-    if (this.path === "/v1/factory/updates" && getCachedServerInfo()?.ticket_activity_push !== true)
-      return;
+    if (this.path === FACTORY_UPDATES_PATH) {
+      const info = getCachedServerInfo();
+      if (info?.factory_project_updates) {
+        if (factoryProjectId === null) return;
+      } else if (info?.ticket_activity_push !== true) return;
+    }
     this.started = true;
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
     this.unsubscribeRecovered = subscribeServerRecovered(this.onServerRecovered);
-    this.connect();
+    if (this.path === FACTORY_UPDATES_PATH && factoryProjectId !== null) this.redial();
+    else this.connect();
   }
 
   /** Close the connection and stop reconnecting. */
   stop(): void {
     this.started = false;
+    this.retriedMove = false;
     // A later start() ramps from the base again instead of inheriting a
     // saturated delay from an outage that may be long over.
     this.failedAttempts = 0;
@@ -350,7 +364,19 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       // Only a connection that stayed up restarts the ramp; one dropped right
       // after opening keeps backing off instead of redialing every 250 ms.
       if (wasHealthy) this.failedAttempts = 0;
-      if (this.started) this.scheduleReconnect(wasHealthy);
+      if (!this.started) return;
+      const moved =
+        this.path === FACTORY_UPDATES_PATH &&
+        factoryProjectId !== null &&
+        event.code === PROJECT_MOVED_CLOSE_CODE;
+      if (moved && !this.retriedMove) {
+        // A new owner can accept immediately, but a stale router must not spin.
+        this.retriedMove = true;
+        this.redial();
+        return;
+      }
+      this.retriedMove = moved;
+      this.scheduleReconnect(wasHealthy);
     };
   }
 
@@ -475,7 +501,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
         JSON.stringify({
           type: "watch",
           session_ids: this.watched,
-          ...(this.path === "/v1/factory/updates" && this.ticketsEnabled
+          ...(this.path === FACTORY_UPDATES_PATH && this.ticketsEnabled
             ? { tickets: this.tickets }
             : {}),
         }),
@@ -577,10 +603,22 @@ sessionUpdatesSocket.subscribeStatus(() => {
 
 /** Factory watches use their own connection and tab-sharing scope. */
 export const factoryUpdatesSocket = new SharedSessionUpdates(
-  new SessionUpdatesSocket("/v1/factory/updates"),
-  () => sharedUpdatesEnvironment("/v1/factory/updates"),
+  new SessionUpdatesSocket(FACTORY_UPDATES_PATH),
+  () => sharedUpdatesEnvironment(FACTORY_UPDATES_PATH),
   sharedUpdatesEligibilityPending,
 );
+
+/** Move both the transport and its tab-sharing group to the displayed project. */
+export function setFactoryUpdatesProject(projectId: string | null): void {
+  if (factoryProjectId === projectId) return;
+  factoryProjectId = projectId;
+  if (projectId === null) {
+    factoryUpdatesSocket.stop();
+    return;
+  }
+  factoryUpdatesSocket.refreshRouting();
+  factoryUpdatesSocket.start();
+}
 
 /**
  * Resolve with the first pushed session row matching `match`.
