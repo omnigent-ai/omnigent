@@ -1281,6 +1281,44 @@ class TailWindowTest(BudgetTestCase):
         suffix = from_last_compaction(session.items)
         assert suffix is not None and [i.type for i in suffix] == ["compaction", "message"]
 
+    def test_a_legacy_compaction_in_a_window_is_dropped(self) -> None:
+        # A legacy compaction names its first kept entry by its index from the file's start.
+        # A window starting at entry 20 doesn't hold that start, so wherever the index
+        # points, before the window or inside it, the window import keeps no compaction.
+        # Read whole, the compaction keeps its entries as before.
+        for first_kept_index in (10, 30):
+            with self.subTest(first_kept_index=first_kept_index):
+                nodes: list[tuple[str, str | None, str]] = [
+                    (f"e{n}", None, f"legacy {n}") for n in range(60)
+                ]
+                path = self.pi(nodes, version=1)
+                records = [
+                    json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                ]
+                for entry in records[1:]:
+                    del entry["id"], entry["parentId"]
+                records.append(
+                    {
+                        "type": "compaction",
+                        "summary": "legacy summary",
+                        "firstKeptEntryIndex": first_kept_index,
+                    }
+                )
+                path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+                whole = self.full_read("pi", "pi-tree")
+                (data,) = [i.data for i in whole.items if isinstance(i.data, CompactionData)]
+                assert data.compacted_messages is not None
+                assert [m["content"][0]["text"] for m in data.compacted_messages[1:]] == [
+                    f"legacy {n}" for n in range(first_kept_index - 1, 60)
+                ]
+                self.budget(self.budget_from(path, "legacy 20"))
+                session = load_local_session("pi", "pi-tree")
+                assert session.earlier_history_omitted is True
+                assert not [i for i in session.items if i.type == "compaction"]
+                assert [_text(i) for i in session.items[1:]] == [
+                    f"legacy {n}" for n in range(20, 60)
+                ]
+
     def test_a_window_over_the_cap_keeps_its_last_items_and_resends_its_compaction(self) -> None:
         # The window holds 20 items under a cap of 10: the import keeps its last 9. Its
         # compaction is the 6th, which that cut leaves out, so the resend starts there.

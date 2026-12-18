@@ -2326,7 +2326,11 @@ def _pi_active_branch(
             legacy_entry_id = f"legacy-{index}"
             entry["id"] = legacy_entry_id
             entry["parentId"] = legacy_parent_id
-            if entry.get("type") == "compaction":
+            if entry.get("type") == "compaction" and starts_mid_file:
+                # Its entry index counts from the file's start, which a window doesn't hold,
+                # so it has no boundary there and converts to nothing.
+                entry.pop("firstKeptEntryId", None)
+            elif entry.get("type") == "compaction":
                 kept_index = entry.get("firstKeptEntryIndex")
                 if type(kept_index) is int and 0 < kept_index <= index:
                     entry["firstKeptEntryId"] = f"legacy-{kept_index}"
