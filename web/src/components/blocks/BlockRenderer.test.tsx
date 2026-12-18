@@ -453,8 +453,8 @@ describe("BlockRenderer dispatch", () => {
     expect(screen.getByText(/• second/)).toBeDefined();
   });
 
-  it("keeps a settled streamed reply's markdown as it rendered while streaming", () => {
-    // Streaming mode closes unclosed syntax; a streamed reply keeps that once it settles.
+  it("renders a settled streamed reply's markdown as written", () => {
+    // Unclosed syntax is closed only while text streams, so a settled reply matches its reload.
     const { container } = render(
       <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
         <BlockRenderer
@@ -466,7 +466,8 @@ describe("BlockRenderer dispatch", () => {
       </FileViewerContext.Provider>,
     );
 
-    expect(container.querySelector("em")).toHaveTextContent("settled");
+    expect(container.querySelector("em")).toBeNull();
+    expect(container).toHaveTextContent("*settled");
   });
 
   it.each([

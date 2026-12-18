@@ -416,6 +416,16 @@ describe("MessageResponse", () => {
     expect(container.firstElementChild).toHaveClass("wrap-anywhere");
   });
 
+  it("closes unfinished emphasis only while the text streams", () => {
+    const { container, rerender } = render(
+      <MessageResponse isStreaming>{"Some **bold"}</MessageResponse>,
+    );
+    expect(container.querySelector("[data-streamdown=strong]")?.textContent).toBe("bold");
+
+    rerender(<MessageResponse>{'The stray "__" mark.\n\nLast line.'}</MessageResponse>);
+    expect(container.textContent).toMatch(/Last line\.$/);
+  });
+
   it("keeps wrap-anywhere alongside a caller-supplied className", () => {
     const { container } = render(
       <MessageResponse className="math-config-a">same text</MessageResponse>,

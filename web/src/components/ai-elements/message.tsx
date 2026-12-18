@@ -898,6 +898,8 @@ export const MessageResponse = memo(
                   // Let links open on a plain click (and cmd/ctrl-click in a new tab)
                   // instead of Streamdown's default "Open external link?" modal.
                   linkSafety={CHAT_LINK_SAFETY}
+                  // Close unfinished emphasis only while text grows; a lone "__" in finished text stays as written.
+                  parseIncompleteMarkdown={isStreaming}
                   {...props}
                   BlockComponent={StreamingTextBlock}
                   components={messageComponents}
