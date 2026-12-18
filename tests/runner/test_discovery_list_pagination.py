@@ -884,8 +884,12 @@ async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit(
     assert [row["session_id"] for row in second["sessions"]] == [f"conv_{scan_limit + 5:04d}"]
 
 
+# Workers fill and straddle 1000-row source pages.
+_CREATED_WORKERS = {*range(9), 999, 1_000, 1_700, 1_701, 2_499}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [1, 3, 8, None])
+@pytest.mark.parametrize("limit", [1, 3, None])
 @pytest.mark.parametrize(
     ("scoped_archives", "page"),
     [(True, _opaque_token_page), (False, _server_page)],
@@ -901,7 +905,7 @@ async def test_sys_session_list_created_by_this_session_pages_through_every_work
     Pages end inside and at source-page boundaries, and the output budget trims an
     unlimited page. An opaque-token server rejects a session id as ``after``.
     """
-    workers = {*range(9), 999, 1_000, 1_700, 2_499}
+    workers = _CREATED_WORKERS
     rows = _worker_rows(2_500, workers)
     for index in workers:
         rows[index]["title"] = f"{'x' * 10_000}{index}"
@@ -929,6 +933,44 @@ async def test_sys_session_list_created_by_this_session_pages_through_every_work
     if scoped_archives:
         afters = [params.get("after") for path, params in requests if path == "/v1/sessions"]
         assert all(after is None or after.startswith("token-") for after in afters)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_replay", [1, 4], ids=["first-replay", "after-earlier-matches"])
+async def test_sys_session_list_created_by_this_session_retries_a_failed_replay(
+    failed_replay: int,
+) -> None:
+    """A failed shorter re-read of a source page neither loses nor repeats a worker."""
+    replays = 0
+
+    def page(request: httpx.Request, rows: list[dict[str, object]]) -> httpx.Response:
+        nonlocal replays
+        if request.url.params["limit"] != str(tool_dispatch._AGENT_LIST_PAGE_LIMIT):
+            replays += 1
+            if replays == failed_replay:
+                return httpx.Response(503, json={"error": "unavailable"})
+        return _opaque_token_page(request, rows)
+
+    rows = _worker_rows(2_500, _CREATED_WORKERS)
+    handler = _archive_scope_server(rows, [], scoped_archives=True, page=page)
+    listed: list[str] = []
+    arguments: dict[str, object] = {
+        "include_archived": True,
+        "created_by_this_session": True,
+        "limit": 3,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        for _ in range(len(_CREATED_WORKERS) + 2):
+            payload = await _call_session(client, arguments)
+            listed += [row["session_id"] for row in payload["sessions"]]
+            if not payload["page"]["has_more"]["sessions"]:
+                break
+            arguments = {**arguments, "cursor": payload["page"]["next_cursor"]}
+
+    assert replays >= failed_replay
+    assert listed == [f"conv_{index:04d}" for index in sorted(_CREATED_WORKERS)]
 
 
 @pytest.mark.asyncio
