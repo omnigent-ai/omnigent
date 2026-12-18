@@ -922,7 +922,7 @@ def test_list_latest_message_items_for_conversations(
     assert result["5eca720dc2bc6cdc3a99028d7bd0f917"] == []
 
 
-def test_latest_message_items_query_omits_search_text(
+def test_latest_message_items_statement_omits_search_text(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """The ranked-message subquery must not select the heavy ``search_text``
@@ -935,10 +935,10 @@ def test_latest_message_items_query_omits_search_text(
     still carries the visible text, proving the preview reads ``data``.
     """
     from omnigent.stores.conversation_store.sqlalchemy_store import (
-        _latest_message_items_query,
+        _latest_message_items_statement,
     )
 
-    query = _latest_message_items_query(["8af356d908005a65f872c246158c6293"], 1)
+    query = _latest_message_items_statement(1)
     columns = {c.key for c in query.selected_columns}
     assert "search_text" not in columns
     # The columns _to_item + the preview actually consume must all be present.
@@ -1178,14 +1178,15 @@ def test_latest_message_arms_fit_the_dialect_bind_ceiling() -> None:
 
     from omnigent.stores.conversation_store.sqlalchemy_store import (
         _latest_message_arms_per_statement,
-        _latest_message_items_query,
+        _latest_message_items_statement,
     )
 
     for dialect_name, ceiling in (("cloudflare_d1", 100), ("sqlite", 999)):
         arms = _latest_message_arms_per_statement(dialect_name)
-        ids = [uuid.uuid4().hex for _ in range(arms)]
-        compiled = _latest_message_items_query(ids, 10).compile(dialect=sqlite.dialect())
-        assert len(compiled.params) <= ceiling
+        compiled = _latest_message_items_statement(arms).compile(dialect=sqlite.dialect())
+        # Positional placeholders, counting each repeat of a shared bind.
+        assert compiled.positiontup is not None
+        assert len(compiled.positiontup) <= ceiling
         assert arms <= 500
 
 
