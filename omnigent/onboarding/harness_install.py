@@ -190,6 +190,13 @@ DEVIN_KEY = "devin"
 
 _DEVIN_INSTALL_HINT = "curl -fsSL https://cli.devin.ai/install.sh | bash"
 
+# omp (oh-my-pi) is a pi-protocol coding agent installed via the
+# ``@oh-my-pi/pi-coding-agent`` npm package. It authenticates through the same
+# provider credential model as pi (an API key / gateway written from the UI or
+# ``omni setup``), so it carries a ``package`` and a pi-style auth step rather
+# than a vendor login. The ``omp`` binary must be on PATH.
+OMP_KEY = "omp"
+
 # Anthropic recommends its native installer over ``npm install -g``: it writes
 # to a user-writable ``~/.local/bin`` and self-updates, so it sidesteps the
 # EACCES failure on a root-owned npm global prefix.
@@ -242,6 +249,16 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         # The ``--approve`` / non-interactive trust override requires
         # ``pi >= 0.79.0``; older CLIs would prompt mid-session.
         min_version=_PI_MIN_VERSION,
+    ),
+    # omp (oh-my-pi) speaks pi's RPC protocol and installs via its own npm
+    # package. No CLI version floor is enforced: omp versions on its own clock
+    # and the bridge degrades gracefully on older builds (the launch
+    # feature-detects ``--auto-approve`` rather than assuming it), matching the
+    # omp-native runner path which skips a version floor.
+    OMP_KEY: HarnessInstallSpec(
+        "omp",
+        "omp",
+        "@oh-my-pi/pi-coding-agent",
     ),
     # Pin the install to the supported 2.0.x line. The same bounds are enforced
     # in setup via ``min_version`` / ``max_version_exclusive`` so the
@@ -427,6 +444,13 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
     # gates on the same binary through the catalog.
     "devin-native": DEVIN_KEY,
     "native-devin": DEVIN_KEY,
+    # Native omp TUI (``omp-native``, via ``omnigent omp``) wraps the ``omp``
+    # CLI; the ``native-omp`` reversed spelling and the bare ``omp`` surface
+    # gate on the same binary. omp speaks pi's RPC protocol but is a distinct
+    # harness, so it gates on its own install spec.
+    "omp-native": OMP_KEY,
+    "native-omp": OMP_KEY,
+    OMP_KEY: OMP_KEY,
 }
 
 
@@ -443,6 +467,9 @@ _UI_INSTALLABLE_HARNESS_TO_KEY: dict[str, str] = {
     PI_KEY: PI_KEY,
     OPENCODE_KEY: OPENCODE_KEY,
     QWEN_KEY: QWEN_KEY,
+    # omp (oh-my-pi) ships via npm and authenticates through the same provider
+    # credential model as pi, so it is one-click installable like pi.
+    OMP_KEY: OMP_KEY,
 }
 
 # Builtin ACP CLI harnesses (omnigent/acp_cli_harnesses.py) with an npm package
@@ -591,6 +618,18 @@ _UI_AUTH_STEP_BY_KEY: dict[str, SetupStep] = {
         # "ready").
         title="Set up authentication",
         detail="Add an API key or a gateway so Pi can run.",
+        action="auth",
+        command=None,
+        status_key="authed",
+    ),
+    OMP_KEY: SetupStep(
+        kind="auth",
+        # omp speaks pi's RPC protocol and uses the same provider-credential
+        # model as pi: an API key / gateway written from the UI or ``omni setup``.
+        # No subscription CLI login, so ``command=None`` (the form omits that
+        # option). ``status_key="authed"`` keeps the step trackable.
+        title="Set up authentication",
+        detail="Add an API key or a gateway so omp can run.",
         action="auth",
         command=None,
         status_key="authed",
