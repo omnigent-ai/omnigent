@@ -497,12 +497,7 @@ def _discover_session_id(
 
 
 def _is_unused_root_session(db_path: Path, hermes_session_id: str) -> bool:
-    """Whether *hermes_session_id* is a root session with no messages yet.
-
-    Hermes can record an empty startup session before the session that receives
-    the chat, so only such a binding may be replaced. A compaction child or a
-    session with messages is the live transcript. Returns ``False`` on any error.
-    """
+    """Whether *hermes_session_id* is an empty root, like Hermes' startup session."""
     con = _connect_ro(db_path)
     if con is None:
         return False
