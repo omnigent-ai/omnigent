@@ -38,51 +38,24 @@ def _unsandboxed_spec() -> Any:
 
 
 class _WatchPostRecorder:
-    """``httpx.MockTransport`` handler for ``/policies/evaluate`` and watcher wake POSTs."""
+    """``httpx.MockTransport`` handler that records watcher wake POSTs."""
 
-    def __init__(
-        self,
-        *,
-        watch_aware_evaluator: bool = True,
-        policy_verdict: str = "POLICY_ACTION_ALLOW",
-        advertise_watch_approval: bool = True,
-        eval_started: asyncio.Event | None = None,
-        eval_release: asyncio.Event | None = None,
-    ) -> None:
-        self.watch_aware_evaluator = watch_aware_evaluator
-        self.policy_verdict = policy_verdict
-        self.advertise_watch_approval = advertise_watch_approval
-        self.eval_started = eval_started
-        self.eval_release = eval_release
+    def __init__(self, *, release_wake: asyncio.Event | None = None) -> None:
+        self.release_wake = release_wake
+        self.wake_started = asyncio.Event()
         self.posts: list[dict[str, Any]] = []
         self.post_seen = asyncio.Event()
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/v1/info":
-            body: dict[str, Any] = {}
-            if self.advertise_watch_approval:
-                body["session_watch_approval"] = True
-            return httpx.Response(200, json=body)
-        if request.method == "POST" and request.url.path.endswith("/policies/evaluate"):
-            if self.eval_started is not None:
-                self.eval_started.set()
-            if self.eval_release is not None:
-                await self.eval_release.wait()
-            headers = (
-                {runner_watch.WATCH_APPROVAL_CHECKED_HEADER: "1"}
-                if self.watch_aware_evaluator
-                else {}
-            )
-            return httpx.Response(
-                200,
-                json={"result": self.policy_verdict, "reason": "test verdict"},
-                headers=headers,
-            )
+        self.wake_started.set()
+        if self.release_wake is not None:
+            await self.release_wake.wait()
         self.posts.append(
             {
                 "url": request.url.path,
                 "method": request.method,
                 "json": json.loads(request.content),
+                "timeout": request.extensions.get("timeout"),
             }
         )
         self.post_seen.set()
@@ -181,16 +154,25 @@ async def test_watch_refuses_older_server_missing_inbox_and_confined_environment
     )
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
-    # Mixed-fleet rolling deploy: older evaluator returns ALLOW without the watch-checked header
-    # even though /v1/info on another replica advertises session_watch_approval=True.
-    mixed_fleet_old_eval = _WatchPostRecorder(
-        watch_aware_evaluator=False,
-        policy_verdict="POLICY_ACTION_ALLOW",
-        advertise_watch_approval=True,
-    )
+    # Older server forwarding /mcp/execute without watchApprovalChecked=True must fail closed
+    # before running any command, with zero extra HTTP calls.
+    recorder = _WatchPostRecorder()
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(mixed_fleet_old_eval), base_url="http://server"
+        transport=httpx.MockTransport(recorder), base_url="http://server"
     ) as client:
+        unverified_raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps({"command": cmd, "interval_seconds": 60}),
+            conversation_id="conv_watch_old_srv",
+            server_client=client,
+            agent_spec=_unsandboxed_spec(),
+            session_inbox=inbox,
+            watch_approval_checked=False,
+        )
+        assert "confirm watch approval" in json.loads(unverified_raw)["error"]
+        assert not marker.exists()
+        assert len(recorder.posts) == 0
+
         # Missing inbox (async disabled) must fail closed before executing anything.
         no_inbox_raw = await execute_tool(
             tool_name="sys_watch_set",
@@ -199,38 +181,9 @@ async def test_watch_refuses_older_server_missing_inbox_and_confined_environment
             server_client=client,
             agent_spec=_unsandboxed_spec(),
             session_inbox=None,
+            watch_approval_checked=True,
         )
         assert "inbox" in json.loads(no_inbox_raw)["error"]
-        assert not marker.exists()
-
-        raw = await execute_tool(
-            tool_name="sys_watch_set",
-            arguments=json.dumps({"command": cmd, "interval_seconds": 60}),
-            conversation_id="conv_watch_old_srv",
-            server_client=client,
-            agent_spec=_unsandboxed_spec(),
-            session_inbox=inbox,
-        )
-        assert "does not support watch approval" in json.loads(raw)["error"]
-        assert not marker.exists()
-
-    # Watch-aware evaluator returning DENY must fail closed before executing the command.
-    denied_eval = _WatchPostRecorder(
-        watch_aware_evaluator=True,
-        policy_verdict="POLICY_ACTION_DENY",
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(denied_eval), base_url="http://server"
-    ) as client:
-        raw_denied = await execute_tool(
-            tool_name="sys_watch_set",
-            arguments=json.dumps({"command": cmd, "interval_seconds": 60}),
-            conversation_id="conv_watch_denied",
-            server_client=client,
-            agent_spec=_unsandboxed_spec(),
-            session_inbox=inbox,
-        )
-        assert "not approved" in json.loads(raw_denied)["error"]
         assert not marker.exists()
 
     confined_specs = [
@@ -251,7 +204,7 @@ async def test_watch_refuses_older_server_missing_inbox_and_confined_environment
             terminals={"term": SimpleNamespace()},
         ),
     ]
-    new_server = _WatchPostRecorder(advertise_watch_approval=True)
+    new_server = _WatchPostRecorder()
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(new_server), base_url="http://server"
     ) as client:
@@ -263,6 +216,7 @@ async def test_watch_refuses_older_server_missing_inbox_and_confined_environment
                 server_client=client,
                 agent_spec=spec,
                 session_inbox=inbox,
+                watch_approval_checked=True,
             )
             assert "host-command authority" in json.loads(raw)["error"]
             assert not marker.exists()
@@ -318,6 +272,7 @@ async def test_watch_on_change_delivers_untrusted_output_via_inbox(
             server_client=client,
             agent_spec=_unsandboxed_spec(),
             session_inbox=inbox,
+            watch_approval_checked=True,
         )
         res = json.loads(raw)
         assert res["status"] == "watching"
@@ -380,6 +335,7 @@ async def test_watch_on_exit_zero_wakes_only_on_success(
             server_client=client,
             agent_spec=_unsandboxed_spec(),
             session_inbox=inbox,
+            watch_approval_checked=True,
         )
         res = json.loads(raw)
         assert res["status"] == "watching"
@@ -437,6 +393,7 @@ async def test_watch_bounded_streaming_tail_change_and_two_pipe_overflow(
             server_client=client,
             agent_spec=_unsandboxed_spec(),
             session_inbox=inbox,
+            watch_approval_checked=True,
         )
         assert json.loads(raw)["status"] == "watching"
 
@@ -508,6 +465,7 @@ async def test_watch_cleans_up_descendants_on_normal_exit_and_cancel(
             server_client=client,
             agent_spec=_unsandboxed_spec(),
             session_inbox=inbox,
+            watch_approval_checked=True,
         )
         wid = json.loads(raw)["watch_id"]
         await poll_until_async(grand_pid_file.exists, timeout_s=4.0)
@@ -542,37 +500,30 @@ async def test_watch_registration_lifecycle_probe_teardown_caller_cancel_and_cap
     """Covers teardown during probe, caller cancel, and completed-probe cap interleaving."""
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
-    # 1. Session teardown during /policies/evaluate authorization leaves no live watcher.
-    eval_started = asyncio.Event()
-    eval_release = asyncio.Event()
-    paused_recorder = _WatchPostRecorder(eval_started=eval_started, eval_release=eval_release)
+    # 1. Held REQUEST approval on /events uses _ASK_GATE_DELIVERY_TIMEOUT (> 30s) and delivers.
+    release_wake = asyncio.Event()
+    held_recorder = _WatchPostRecorder(release_wake=release_wake)
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(paused_recorder), base_url="http://server"
+        transport=httpx.MockTransport(held_recorder), base_url="http://server"
     ) as client:
-        reg_task = asyncio.create_task(
-            execute_tool(
-                tool_name="sys_watch_set",
-                arguments=json.dumps(
-                    {
-                        "command": f"{sys.executable} -c 'print(1)'",
-                        "baseline": "1",
-                        "interval_seconds": 60,
-                        "ttl_seconds": 600,
-                    }
-                ),
-                conversation_id="conv_watch_probe_del",
+        wake_task = asyncio.create_task(
+            runner_watch._post_watch_wake(
                 server_client=client,
-                agent_spec=_unsandboxed_spec(),
-                session_inbox=inbox,
+                conversation_id="conv_watch_held_wake",
+                watch_id="watch_held_1",
+                event="triggered",
+                note="held approval",
+                metadata_lines=["exit_code=0"],
             )
         )
-        await asyncio.wait_for(eval_started.wait(), timeout=2.0)
-        for tmr in runner_app._session_timers.pop("conv_watch_probe_del", {}).values():
-            tmr.cancel()
-        eval_release.set()
-        probe_res = json.loads(await reg_task)
-        assert "error" in probe_res
-        assert not runner_app._session_timers.get("conv_watch_probe_del")
+        await asyncio.wait_for(held_recorder.wake_started.wait(), timeout=2.0)
+        release_wake.set()
+        await asyncio.wait_for(wake_task, timeout=2.0)
+    assert len(held_recorder.posts) == 1
+    assert held_recorder.posts[0]["timeout"]["read"] == (
+        runner_watch._ASK_GATE_DELIVERY_TIMEOUT.read
+    )
+    assert held_recorder.posts[0]["timeout"]["read"] > 30.0
 
     # 2. Caller cancellation (asyncio.wait_for) during baseline propagates TimeoutError.
     recorder = _WatchPostRecorder()
@@ -591,6 +542,7 @@ async def test_watch_registration_lifecycle_probe_teardown_caller_cancel_and_cap
                     server_client=client,
                     agent_spec=_unsandboxed_spec(),
                     session_inbox=inbox,
+                    watch_approval_checked=True,
                 ),
                 timeout=0.15,
             )
@@ -612,6 +564,7 @@ async def test_watch_registration_lifecycle_probe_teardown_caller_cancel_and_cap
                 server_client=client,
                 agent_spec=_unsandboxed_spec(),
                 session_inbox=inbox,
+                watch_approval_checked=True,
             )
         )
         await poll_until_async(base_started.exists, timeout_s=3.0)
@@ -639,6 +592,7 @@ async def test_watch_registration_lifecycle_probe_teardown_caller_cancel_and_cap
                     server_client=client,
                     agent_spec=_unsandboxed_spec(),
                     session_inbox=inbox,
+                    watch_approval_checked=True,
                 )
                 created_ids.append(json.loads(raw_i)["watch_id"])
 
@@ -663,6 +617,7 @@ async def test_watch_registration_lifecycle_probe_teardown_caller_cancel_and_cap
                         server_client=client,
                         agent_spec=_unsandboxed_spec(),
                         session_inbox=inbox,
+                        watch_approval_checked=True,
                     )
                 )
                 assert "active watchers" in competing["error"]
@@ -714,6 +669,7 @@ async def test_watch_on_change_repeat_updates_baseline(
                 server_client=client,
                 agent_spec=_unsandboxed_spec(),
                 session_inbox=inbox,
+                watch_approval_checked=True,
             )
             res = json.loads(raw)
             assert res["status"] == "watching"
@@ -786,6 +742,7 @@ async def test_watch_ttl_interrupts_blocked_subprocess_and_stops_silently(
             server_client=client,
             agent_spec=_unsandboxed_spec(),
             session_inbox=inbox,
+            watch_approval_checked=True,
         )
         wid = json.loads(raw)["watch_id"]
         await asyncio.sleep(0.06)
@@ -815,6 +772,7 @@ async def test_watch_ttl_interrupts_blocked_subprocess_and_stops_silently(
             server_client=client,
             agent_spec=_unsandboxed_spec(),
             session_inbox=inbox,
+            watch_approval_checked=True,
         )
         wid_s = json.loads(raw_s)["watch_id"]
         await poll_until_async(
@@ -857,6 +815,7 @@ async def test_watch_consecutive_errors_reset_and_untrusted_stderr_in_inbox(
             server_client=client,
             agent_spec=_unsandboxed_spec(),
             session_inbox=inbox,
+            watch_approval_checked=True,
         )
         assert "initial baseline check exited with status 2" in json.loads(bad_raw)["error"]
 
@@ -876,6 +835,7 @@ async def test_watch_consecutive_errors_reset_and_untrusted_stderr_in_inbox(
             server_client=client,
             agent_spec=_unsandboxed_spec(),
             session_inbox=inbox,
+            watch_approval_checked=True,
         )
         wid = json.loads(raw)["watch_id"]
         await asyncio.wait_for(recorder.post_seen.wait(), timeout=4.0)

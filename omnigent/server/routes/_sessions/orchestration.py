@@ -16781,10 +16781,13 @@ async def _handle_mcp_tools_call(
                 rpc_id, -32000, f"No runner bound for session {session_id!r}"
             )
         try:
+            exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
+            if namespaced_name == "sys_watch_set":
+                exec_params["watchApprovalChecked"] = True
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
                 json=_runner_execute_body(
-                    {"name": namespaced_name, "arguments": arguments},
+                    exec_params,
                     step="initial",
                 ),
                 # ``sys_session_send`` returns a launch handle immediately; this

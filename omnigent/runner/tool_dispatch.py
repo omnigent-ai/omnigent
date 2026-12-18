@@ -9013,6 +9013,7 @@ async def execute_tool(
     invocation_id: str | None = None,
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
+    watch_approval_checked: bool = False,
 ) -> str:
     """
     Execute a tool and return the output string.
@@ -9313,6 +9314,7 @@ async def execute_tool(
                     runner_workspace=runner_workspace,
                     agent_spec=agent_spec,
                     session_inbox=session_inbox,
+                    watch_approval_checked=watch_approval_checked,
                 )
             else:
                 output = await execute_watch_cancel(

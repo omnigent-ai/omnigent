@@ -26,7 +26,6 @@ import hashlib
 import json
 import logging
 import os
-import signal
 import time
 import uuid
 from dataclasses import dataclass
@@ -42,6 +41,7 @@ from omnigent.inner._subprocess_lifecycle import (
 )
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import strip_runner_auth_secrets
+from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
 from omnigent.tools.builtins.watch import (
     MAX_WATCH_OUTPUT_CHARS,
     WatchConfig,
@@ -105,7 +105,7 @@ def _format_preview(capture: _StreamCapture, limit: int = MAX_WATCH_OUTPUT_CHARS
 
 
 async def _terminate_and_reap(proc: asyncio.subprocess.Process) -> None:
-    """Terminate the owned process group (even if the shell leader exited) and close transport."""
+    """Terminate the remembered process tree (even if leader exited) and close transport."""
     try:
         await terminate_subprocess(
             proc,
@@ -113,11 +113,6 @@ async def _terminate_and_reap(proc: asyncio.subprocess.Process) -> None:
             kill_timeout=_REAP_WAIT_TIMEOUT_S,
             label="watch-check",
         )
-        # If the leader exited before remember_process_group could observe it,
-        # its PID is still the isolated session/process-group ID on POSIX.
-        if os.name == "posix" and proc.pid > 1 and proc.pid != os.getpgrp():
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
     finally:
         close_subprocess_transport(proc)
 
@@ -226,58 +221,6 @@ def _has_unsandboxed_host_command_authority(agent_spec: object) -> bool:
         return False
 
     return False
-
-
-WATCH_APPROVAL_CHECKED_HEADER = "X-Omnigent-Watch-Approval-Checked"
-
-
-async def _authorize_watch_registration(
-    server_client: httpx.AsyncClient,
-    conversation_id: str,
-    args: dict[str, Any],
-) -> str | None:
-    """
-    Authorize ``sys_watch_set`` directly against the server's policy evaluator.
-
-    Binds authorization to the exact ``POST /v1/sessions/{id}/policies/evaluate``
-    response so a rolling deployment with mixed older and newer server replicas
-    cannot allow watch registration via an older evaluator plus a separate
-    newer ``/v1/info`` probe.
-
-    :returns: ``None`` when authorized by a watch-aware evaluator, otherwise a
-        fail-closed error message.
-    """
-    url = f"/v1/sessions/{conversation_id}/policies/evaluate"
-    body = {
-        "event": {
-            "type": "PHASE_TOOL_CALL",
-            "data": {"name": "sys_watch_set", "arguments": args},
-        }
-    }
-    try:
-        resp = await wait_out_rate_limits(
-            lambda: server_client.post(url, json=body, timeout=30.0),
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-    except (httpx.HTTPError, ValueError):
-        return (
-            "failed to verify watch authorization with the server policy evaluator; "
-            "watcher was not registered"
-        )
-
-    if resp.headers.get(WATCH_APPROVAL_CHECKED_HEADER.lower()) != "1":
-        return (
-            "the policy evaluator that processed sys_watch_set does not support "
-            "watch approval; upgrade the server before using sys_watch_set"
-        )
-
-    verdict = payload.get("result") if isinstance(payload, dict) else None
-    if verdict in ("POLICY_ACTION_ALLOW", "ALLOW"):
-        return None
-    reason = payload.get("reason") if isinstance(payload, dict) else None
-    detail = f": {reason}" if isinstance(reason, str) and reason else ""
-    return f"sys_watch_set was not approved by session policy ({verdict}){detail}"
 
 
 async def _run_check_command(
@@ -464,7 +407,9 @@ async def _post_watch_wake(
     url = f"/v1/sessions/{conversation_id}/events"
     try:
         resp = await wait_out_rate_limits(
-            lambda wake=wake: server_client.post(url, json=wake, timeout=30.0),
+            lambda wake=wake: server_client.post(
+                url, json=wake, timeout=_ASK_GATE_DELIVERY_TIMEOUT
+            ),
             budget_s=_WATCH_WAKE_RATE_LIMIT_BUDGET_S,
         )
         if resp.status_code == 429:
@@ -759,14 +704,15 @@ async def execute_watch_set(
     runner_workspace: str | Path | None = None,
     agent_spec: object = None,
     session_inbox: asyncio.Queue[dict[str, Any]] | None = None,
+    watch_approval_checked: bool = False,
 ) -> str:
     """
     Register a runner-side watcher for ``conversation_id``.
 
-    Reserves watcher capacity and session-teardown ownership BEFORE the first
-    ``await`` (including the ``/v1/info`` capability probe and any automatic
-    baseline capture), so session deletion during registration cannot recreate
-    the deleted session's timer map or leave an orphaned watcher running.
+    Requires ``watch_approval_checked=True``, stamped by the server's central
+    ``_handle_mcp_tools_call`` only after the session's watch-aware policy
+    engine has approved this exact call. Reserves watcher capacity and
+    session-teardown ownership before any automatic baseline await.
     """
     from omnigent.runner import app as _app
 
@@ -775,6 +721,15 @@ async def execute_watch_set(
         return json.dumps({"error": validated})
     if server_client is None or conversation_id is None:
         return json.dumps({"error": "sys_watch_set requires server_client and conversation_id"})
+    if not watch_approval_checked:
+        return json.dumps(
+            {
+                "error": (
+                    "server did not confirm watch approval for this call; upgrade the "
+                    "server before using sys_watch_set"
+                )
+            }
+        )
     if session_inbox is None:
         return json.dumps(
             {
@@ -808,32 +763,6 @@ async def execute_watch_set(
     deadline = _monotonic() + validated.ttl_seconds
     watch_id = f"{_WATCH_ID_PREFIX}{uuid.uuid4().hex}"
 
-    # Reserve ownership BEFORE the first await (the policy authorization call).
-    auth_error: list[str | None] = [None]
-
-    async def _run_auth() -> None:
-        auth_error[0] = await _authorize_watch_registration(server_client, conversation_id, args)
-
-    auth_task: asyncio.Task[None] = asyncio.create_task(
-        _run_auth(),
-        name=f"watch-auth-{watch_id}",
-    )
-    _app.register_timer(conversation_id, watch_id, auth_task)
-    _, step_err = await _await_owned_step(
-        conversation_id,
-        watch_id,
-        auth_task,
-        cancel_error="session closed or watcher cancelled during authorization check",
-    )
-    if step_err is not None:
-        return json.dumps({"error": step_err})
-    if auth_error[0] is not None:
-        _unregister_if_owned(conversation_id, watch_id, auth_task)
-        return json.dumps({"error": auth_error[0]})
-    if _monotonic() >= deadline:
-        _unregister_if_owned(conversation_id, watch_id, auth_task)
-        return json.dumps({"error": "watcher registration exceeded ttl_seconds"})
-
     baseline_digest: str | None = None
     if validated.mode == "on_change":
         if validated.baseline is not None:
@@ -841,7 +770,6 @@ async def execute_watch_set(
         else:
             remaining = deadline - _monotonic()
             if remaining <= 0:
-                _unregister_if_owned(conversation_id, watch_id, auth_task)
                 return json.dumps({"error": "initial baseline check exceeded ttl_seconds"})
             baseline_timeout = min(validated.timeout_seconds, remaining)
             baseline_result: list[_CheckResult | None] = [None]

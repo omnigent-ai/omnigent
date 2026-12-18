@@ -233,6 +233,7 @@ def register_mcp_routes(
             arguments = cast(_JsonObject, params.get("arguments") or {})
             input_responses = cast(_JsonObject | None, params.get("inputResponses"))
             request_state = cast(str | None, params.get("requestState"))
+            watch_approval_checked = params.get("watchApprovalChecked") is True
             if not tool_name:
                 return JSONResponse(
                     status_code=200,
@@ -392,6 +393,7 @@ def register_mcp_routes(
                         effective_harness=_session_harness_name(session_id),
                         wake_on_async_result=wake_on_async_result,
                         request_compaction=request_origin_compaction,
+                        watch_approval_checked=watch_approval_checked,
                         session_workspace=await _session_explicit_workspace(session_id),
                     )
                 except Exception as exc:

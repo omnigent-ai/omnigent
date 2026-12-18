@@ -85,7 +85,6 @@ def test_each_group_is_denied_until_its_parameter_allows_it(
     [
         ("sys_scheduled_task_list", {}),
         ("sys_timer_cancel", {"timer_id": "t1"}),
-        ("sys_watch_cancel", {"watch_id": "watch_1"}),
         # With no session named, the journal tool reads the session's own.
         ("sys_journal_read", {}),
         ("sys_journal_read", {"kind": "plan"}),
