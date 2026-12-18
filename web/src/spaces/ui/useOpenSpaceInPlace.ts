@@ -87,21 +87,33 @@ export function useOpenSpaceInPlace(): {
       current.current.mounted = false;
     };
   }, []);
+  // Each pending open hears every move of the page, so leaving it ends the open even if Back
+  // returns to the same entry before the open's answer comes.
+  const pageMoves = useRef(new Set<() => void>());
+  useEffect(() => {
+    for (const listener of pageMoves.current) listener();
+  }, [location.key]);
   const openingId = useSyncExternalStore(subscribeOpening, openingSpaceId, openingSpaceId);
 
   const open = useCallback(
     (spaceOrId: Space | string) => {
       const spaceId = typeof spaceOrId === "string" ? spaceOrId : spaceOrId.id;
       const startedAt = current.current.locationKey;
+      let left = false;
+      const onPageMove = () => {
+        if (current.current.locationKey !== startedAt) left = true;
+      };
+      pageMoves.current.add(onPageMove);
       const token = ++latestOpen;
       for (const listener of startListeners) listener();
       const latest = () => token === latestOpen;
       // A viewer who went elsewhere meanwhile, or chose another space, stays with that.
       const stillHere = () =>
-        latest() && current.current.mounted && current.current.locationKey === startedAt;
+        latest() && !left && current.current.mounted && current.current.locationKey === startedAt;
       const fullScreen = current.current.isMobile || spaceOpensFullScreen(spaceId);
       setOpeningSpace({ token, spaceId });
       const settle = () => {
+        pageMoves.current.delete(onPageMove);
         if (openingSpace?.token === token) setOpeningSpace(null);
       };
       // Only the first move checks the page: a later one (the server naming another session)

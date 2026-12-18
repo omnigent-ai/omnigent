@@ -13,7 +13,7 @@ import {
 } from "@/hooks/useUnseenConversations";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { Link } from "@/lib/routing";
+import { Link, useNavigate } from "@/lib/routing";
 import { Route, Routes } from "react-router-dom";
 import { setMutedProjects } from "@/lib/sessionMute";
 import {
@@ -53,6 +53,16 @@ afterEach(() => {
   resetSpaceRailRequests();
   resetReadStateForTests();
 });
+
+/** Goes back one entry, as the browser's Back does. */
+function BackButton() {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate(-1)}>
+      Back
+    </button>
+  );
+}
 
 describe("Space in the sidebar", () => {
   it("lists the viewer's pinned spaces under Space, each opening beside its session from where it is", async () => {
@@ -211,6 +221,15 @@ describe("Space in the sidebar", () => {
     });
 
     it("opens a pinned space clicked while another space's link page is still opening", async () => {
+      // The link page's space details wait too, so the pin is clicked before its open starts.
+      let answerBoardDetails: (space: ReturnType<typeof spaceFixture>) => void = () => {};
+      vi.mocked(getSpace).mockImplementation(async (spaceId) =>
+        spaceId === "board"
+          ? new Promise((resolve) => {
+              answerBoardDetails = resolve;
+            })
+          : spaceFixture({ id: spaceId }),
+      );
       const boardLookups: ((sessionId: string) => void)[] = [];
       let clicked = false;
       vi.mocked(getSpaceSession).mockImplementation(async (spaceId) => {
@@ -233,12 +252,15 @@ describe("Space in the sidebar", () => {
         </>,
         { path: { pathname: "/space/board", state: { inApp: true } } },
       );
-      // The link page asks for its space's session, and the answer waits.
-      await waitFor(() => expect(boardLookups.length).toBeGreaterThanOrEqual(2));
+      await waitFor(() => expect(getSpace).toHaveBeenCalledWith("board", expect.anything()));
       const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
       clicked = true;
       fireEvent.click(within(pinned).getByRole("link", { name: "KPI story" }));
       await waitFor(() => expect(answers.has("kpi")).toBe(true));
+      // Then the link page's details come, and it asks for its space's session.
+      const rowReads = boardLookups.length;
+      await act(async () => answerBoardDetails(spaceFixture({ id: "board" })));
+      await waitFor(() => expect(boardLookups.length).toBeGreaterThan(rowReads));
 
       // The link page's answer comes first: it gives way to the newer choice.
       await act(async () => boardLookups.forEach((resolve) => resolve("session-board")));
@@ -251,47 +273,65 @@ describe("Space in the sidebar", () => {
       expect(useSpaceRailRequest.getState().requested?.key).toBe(spaceRailKey("kpi"));
     });
 
-    it("leaves a viewer who went elsewhere during the lookup there", async () => {
-      renderWithSpaces(
-        <>
-          <SpaceSidebarNav active={false} />
-          <Link to="/c/elsewhere">Elsewhere</Link>
-        </>,
-        { path: "/c/another" },
-      );
-      await clickPin("KPI story");
-      await waitFor(() => expect(answers.has("kpi")).toBe(true));
-      fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
-      const location = screen.getByLabelText("location");
-      expect(location).toHaveTextContent(/^\/c\/elsewhere$/);
-      // Its answer names the page the viewer went to: the space still doesn't take it over.
-      await act(async () => answers.get("kpi")?.("elsewhere"));
-      expect(location).toHaveTextContent(/^\/c\/elsewhere$/);
-      expect(linkSpaceToSession).not.toHaveBeenCalled();
-      expect(useSpaceRailRequest.getState().requested).toBeNull();
-    });
+    it.each([
+      ["stays there", false, /^\/c\/elsewhere$/],
+      ["comes Back", true, /^\/c\/another$/],
+    ])(
+      "leaves a viewer who went elsewhere during the lookup and %s where they are",
+      async (_, goBack, stays) => {
+        renderWithSpaces(
+          <>
+            <SpaceSidebarNav active={false} />
+            <Link to="/c/elsewhere">Elsewhere</Link>
+            <BackButton />
+          </>,
+          { path: "/c/another" },
+        );
+        await clickPin("KPI story");
+        await waitFor(() => expect(answers.has("kpi")).toBe(true));
+        fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
+        const location = screen.getByLabelText("location");
+        expect(location).toHaveTextContent(/^\/c\/elsewhere$/);
+        // Back returns to the page the pin was clicked on: leaving it still ended the open.
+        if (goBack) fireEvent.click(screen.getByRole("button", { name: "Back" }));
+        expect(location).toHaveTextContent(stays);
+        // Its answer names the page the viewer went to: the space still doesn't take it over.
+        await act(async () => answers.get("kpi")?.("elsewhere"));
+        expect(location).toHaveTextContent(stays);
+        expect(linkSpaceToSession).not.toHaveBeenCalled();
+        expect(useSpaceRailRequest.getState().requested).toBeNull();
+      },
+    );
 
-    it("doesn't show the space's page after a failure once the viewer went elsewhere", async () => {
-      let fail: (error: Error) => void = () => {};
-      vi.mocked(getSpace).mockImplementation(
-        () =>
-          new Promise((_, reject) => {
-            fail = reject;
-          }),
-      );
-      renderWithSpaces(
-        <>
-          <SpaceSidebarNav active={false} />
-          <Link to="/c/elsewhere">Elsewhere</Link>
-        </>,
-        { path: "/c/another" },
-      );
-      await clickPin("KPI story");
-      await waitFor(() => expect(getSpace).toHaveBeenCalledWith("kpi", expect.anything()));
-      fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
-      await act(async () => fail(new Error("gone")));
-      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/elsewhere$/);
-    });
+    it.each([
+      ["stays there", false, /^\/c\/elsewhere$/],
+      ["comes Back", true, /^\/c\/another$/],
+    ])(
+      "doesn't show the space's page after a failure once the viewer left, and %s",
+      async (_, goBack, stays) => {
+        let fail: (error: Error) => void = () => {};
+        vi.mocked(getSpace).mockImplementation(
+          () =>
+            new Promise((_resolve, reject) => {
+              fail = reject;
+            }),
+        );
+        renderWithSpaces(
+          <>
+            <SpaceSidebarNav active={false} />
+            <Link to="/c/elsewhere">Elsewhere</Link>
+            <BackButton />
+          </>,
+          { path: "/c/another" },
+        );
+        await clickPin("KPI story");
+        await waitFor(() => expect(getSpace).toHaveBeenCalledWith("kpi", expect.anything()));
+        fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
+        if (goBack) fireEvent.click(screen.getByRole("button", { name: "Back" }));
+        await act(async () => fail(new Error("gone")));
+        expect(screen.getByLabelText("location")).toHaveTextContent(stays);
+      },
+    );
   });
 
   it("shows a pinned space's own page when it can't be opened", async () => {

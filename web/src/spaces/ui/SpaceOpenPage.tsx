@@ -51,6 +51,16 @@ export function SpaceOpenPage() {
   // The sessions the sidebar has loaded, read as the open begins: a session among them exists.
   const loadedRows = useContext(SidebarDataContext)?.loadedRows;
   const loadedRowsRef = useRef(loadedRows);
+  // A space opened from the Spaces menu while this page is up wins, even before this page's
+  // own open starts: this page then opens nothing until the viewer retries it.
+  const supersededRef = useRef(false);
+  useEffect(
+    () =>
+      onSpaceOpenStart(() => {
+        supersededRef.current = true;
+      }),
+    [],
+  );
   loadedRowsRef.current = loadedRows;
 
   const data = space.data;
@@ -69,21 +79,23 @@ export function SpaceOpenPage() {
     if (data === undefined) return undefined;
     let cancelled = false;
     // A space opened from the Spaces menu meanwhile wins: this open then changes nothing more.
-    let superseded = false;
+    // Watched past this page's unmount too, for the open's remembered-session correction.
+    let supersededLater = false;
     const stopWatching = onSpaceOpenStart(() => {
-      superseded = true;
+      supersededLater = true;
     });
+    const superseded = () => supersededRef.current || supersededLater;
     setOpenError(undefined);
     const { atKnownSession, done } = startSpaceOpen(
       data,
       (url) => {
-        if (!cancelled && !superseded) go(url);
+        if (!cancelled && !superseded()) go(url);
       },
       {
         fullScreen,
         loadedRows: loadedRowsRef.current,
         queryClient,
-        wanted: () => !superseded,
+        wanted: () => !superseded(),
       },
     );
     void done.finally(stopWatching).catch(() => {});
@@ -91,7 +103,7 @@ export function SpaceOpenPage() {
     // not cancel the call. The call itself checks whether the viewer has moved on.
     if (atKnownSession) return undefined;
     done.catch((failure: unknown) => {
-      if (!cancelled && !superseded) setOpenError(failure);
+      if (!cancelled && !superseded()) setOpenError(failure);
     });
     return () => {
       cancelled = true;
@@ -117,6 +129,8 @@ export function SpaceOpenPage() {
         spaceId={spaceId}
         error={error}
         onRetry={() => {
+          // The viewer asks for this space again, over any earlier choice.
+          supersededRef.current = false;
           if (space.isError) void space.refetch();
           else {
             // Cleared here, so the opening screen begins before the attempt opens the space.
