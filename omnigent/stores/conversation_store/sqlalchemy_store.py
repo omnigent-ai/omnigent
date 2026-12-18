@@ -42,6 +42,7 @@ from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
+from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
 from omnigent.db.account_authority import AccountAuthority, require_active_account
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
@@ -9575,6 +9576,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(f"{_SANDBOX_REPO_LABEL_KEY}.")
                 and not (source_workspace_missing and key.startswith("omnigent.last_task_error_"))
             }
+            # Someone other than the owner reached the source's tree (its root carries every
+            # mark), and the fork inherits that history: it keeps the embedded browser too.
+            if FOREIGN_INPUT_LABEL_KEY not in fork_labels and (
+                source.root_conversation_id != source_conversation_id
+                and _fetch_labels(
+                    session, source.root_conversation_id, keys=(FOREIGN_INPUT_LABEL_KEY,)
+                )
+            ):
+                fork_labels[FOREIGN_INPUT_LABEL_KEY] = "1"
             source_workspace = source_meta_ref.workspace if source_meta_ref else None
             source_ext_session = source_meta_ref.external_session_id if source_meta_ref else None
             # ``terminal_launch_args`` are CLI-specific launch flags. A fork

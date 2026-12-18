@@ -304,6 +304,35 @@ async def test_a_child_someone_else_creates_marks_its_tree(
     assert _marked(db_uri, target["id"]) is foreign
 
 
+@pytest.mark.parametrize("written", ["root", "grandchild"])
+async def test_a_fork_of_an_unmarked_child_in_a_marked_tree_keeps_the_mark(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+    written: str,
+) -> None:
+    _source, root, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("admin")
+    permissions.set_admin("admin", True)
+    child = await _child_of(auth_app, root, "alice")
+    grandchild = await _child_of(auth_app, {"agent_id": root["agent_id"], "id": child}, "alice")
+    target = root["id"] if written == "root" else grandchild
+
+    await _post_as(auth_app, f"/v1/sessions/{target}/events", _MESSAGE, "admin")
+    assert not _marked(db_uri, child)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
+    ) as person:
+        forked = await person.post(
+            f"/v1/sessions/{child}/fork", json={}, headers={"X-Forwarded-Email": "alice"}
+        )
+    assert forked.status_code == 201, forked.text
+
+    # The fork is a new root carrying the child's history, which the foreign input reached.
+    assert _marked(db_uri, forked.json()["id"])
+
+
 async def test_writes_are_marked_under_a_mount_prefix(
     auth_app: FastAPI,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
