@@ -1078,30 +1078,40 @@ def test_latest_message_query_seeks_only_each_conversations_newest_rows(
 
 
 def test_list_latest_message_items_chunks_conversations_per_statement(
-    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+    conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """More conversations than fit one statement's bound parameters are read in
-    chunks, and the merged result matches ``list_items`` per conversation."""
-    from omnigent.stores.conversation_store import sqlalchemy_store
+    chunks at the production chunk size, and the merged result matches
+    ``list_items`` per conversation (unknown ids map to empty lists)."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        _latest_message_arms_per_statement,
+    )
 
-    monkeypatch.setattr(sqlalchemy_store, "_latest_message_arms_per_statement", lambda _name: 2)
+    arms = _latest_message_arms_per_statement(conversation_store._conv_engine.dialect.name)
     conversations = [conversation_store.create_conversation(title=f"c{i}") for i in range(5)]
     for index, conversation in enumerate(conversations):
         conversation_store.append(
             conversation.id, [_message(f"{index} {n}") for n in range(index + 1)] + [_reasoning()]
         )
-    ids = [conversation.id for conversation in conversations]
+    unknown_ids = [uuid.uuid4().hex for _ in range(arms - 2)]
+    # The first statement holds conversations 0 and 1; 2-4 spill into the second.
+    ids = [
+        conversations[0].id,
+        *unknown_ids,
+        *(conversation.id for conversation in conversations[1:]),
+    ]
 
     with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         result = conversation_store.list_latest_message_items_for_conversations(ids, 3)
 
-    assert sum("latest_messages" in statement for statement in statements) == 3, statements
+    assert sum("latest_messages" in statement for statement in statements) == 2, statements
     assert list(result) == ids
-    for conversation_id in ids:
+    assert all(result[unknown_id] == [] for unknown_id in unknown_ids)
+    for conversation in conversations:
         assert (
-            result[conversation_id]
+            result[conversation.id]
             == conversation_store.list_items(
-                conversation_id, limit=3, order="desc", type="message"
+                conversation.id, limit=3, order="desc", type="message"
             ).data
         )
 
