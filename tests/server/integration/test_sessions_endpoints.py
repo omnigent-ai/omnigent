@@ -52,6 +52,7 @@ from omnigent.server.routes._sessions.helpers import (
     _NativeTerminalEnsureOutcome,
     _RunnerForwardResult,
 )
+from omnigent.server.schemas import PaginatedList
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.session_recovery import SessionRecovery
 from omnigent.spec.types import SkillSpec
@@ -5429,11 +5430,17 @@ async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_ali
     )
     assert posted.status_code in (200, 201, 202), posted.text
 
-    resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
+    # One wide character can widen a whole page if it passes through a Python string.
+    with patch.object(
+        PaginatedList, "model_dump_json", autospec=True, side_effect=PaginatedList.model_dump_json
+    ) as dump_text:
+        resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
 
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "application/json"
+    dump_text.assert_not_called()
     page = resp.json()
+    assert resp.content == PaginatedList(**page).model_dump_json(by_alias=True).encode()
     item = next(i for i in page["data"] if i.get("content") == content)
     assert item["model"] == "worker"
     assert "agent" not in item
@@ -7009,6 +7016,11 @@ _CONTENT_POLICY_REFUSAL_DETAIL = (
     "API Error: Sonnet 4 can't help with this. Start a new session to continue.\n\n"
     "Send feedback with /feedback or learn more: https://www.anthropic.com/legal/aup"
 )
+# The start of a gateway-served OpenAI model's cybersecurity refusal, as Claude Code reports it.
+_CYBER_SAFEGUARD_REFUSAL_DETAIL = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+    "rephrasing your request."
+)
 _CONTENT_POLICY_REFUSAL_CARD = {
     "title": "The model's safeguards blocked this message",
     "cause": (
@@ -7169,6 +7181,14 @@ _CODEX_PROVIDER_DISK_FULL_CARD = {
         ),
         (
             _CONTENT_POLICY_REFUSAL_DETAIL,
+            "content_policy_refusal",
+            _CONTENT_POLICY_REFUSAL_CARD,
+            "claude-code-native-ui",
+            False,
+            {},
+        ),
+        (
+            _CYBER_SAFEGUARD_REFUSAL_DETAIL,
             "content_policy_refusal",
             _CONTENT_POLICY_REFUSAL_CARD,
             "claude-code-native-ui",
@@ -9603,71 +9623,204 @@ async def test_relay_tool_call_ask_decline_does_not_record_checkpoint(
     assert (await _evaluate_tool(client, sid)).get("verdict") == "pending"
 
 
+@pytest.mark.parametrize(
+    ("actor_access_revoked", "has_turn_actor", "different_caller"),
+    [(False, True, False), (False, True, True), (True, True, True), (False, False, False)],
+    ids=["actor-authorized", "different-actor", "actor-revoked", "no-turn-actor"],
+)
 async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
-    client: httpx.AsyncClient,
+    auth_client: httpx.AsyncClient,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    actor_access_revoked: bool,
+    has_turn_actor: bool,
+    different_caller: bool,
 ) -> None:
-    """Approving an MCP relay ``tools/call`` ASK records the checkpoint (no re-prompt).
-
-    The MCP proxy gate parks a soft-threshold ASK as an ``input_required``
-    result; the client re-sends (retry) carrying the approval. The deciding
-    policy's ``state_updates`` (the cost checkpoint) must be applied on that
-    approved retry — otherwise it is dropped and re-prompts every call. This
-    is the path openai-agents / MCP-relay sessions actually use (distinct from
-    the native ``/policies/evaluate`` and the ``function_call`` query paths).
-    The retry's tool execution fails here (no runner bound), but the policy
-    write is applied before execution, which is what we assert.
-    """
+    """A shared-session approval retains its stored actor and executes only once."""
     from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import (
+        _TURN_ACTOR_LABEL,
+        _pending_policy_ask_writes,
+    )
+    from omnigent.spec.types import Phase
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.integration.test_session_agent_owner import _share_editor
+    from tests.server.test_factory_turn_actor import _forward_user_input
 
-    agent = await create_test_agent(client, guardrails=_COST_GUARD_SOFT_GUARDRAILS)
-    session = await _create_session(client, agent["id"])
-    sid = session["id"]
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    alice, bob = "alice@example.test", "bob@example.test"
+    stored_actor = alice if has_turn_actor else None
+    if not has_turn_actor:
+        monkeypatch.setattr("omnigent.server.mcp_identity.mcp_policy_actor", lambda *_args: None)
+    credential_user = bob if different_caller else alice
+    auth_client.headers["X-Forwarded-Email"] = alice
+    agent = await create_test_agent(
+        auth_client, user=alice, guardrails=_COST_GUARD_SOFT_GUARDRAILS
+    )
+    parent_session_id = agent["_session_id"]
+    await _share_editor(auth_client, parent_session_id, alice, bob)
+    other_session = await _create_session(auth_client, agent["id"])
+    await _share_editor(auth_client, other_session["id"], alice, bob)
     store = SqlAlchemyConversationStore(db_uri)
+    sid = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent_session_id, agent_id=agent["id"]
+    ).id
+    binding = "test-approval-turn-runner"
+    store.set_runner_id(sid, token_bound_runner_id(binding))
+    executions: list[dict[str, Any]] = []
+    evaluations = []
+    actor_access_checks = []
+    conversation_reads = []
+    actor_access_parent_reads = []
+    evaluate = orchestration._evaluate_policy_with_fresh_engine
+    check_access = orchestration.check_session_access
+    get_conversation = SqlAlchemyConversationStore.get_conversation
 
-    resp = await client.post(
-        f"/v1/sessions/{sid}/events",
-        json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.1}},
-    )
-    assert resp.status_code == 202, resp.text
+    def capture_conversation_read(self, conversation_id, *args, **kwargs):
+        conversation_reads.append(conversation_id)
+        return get_conversation(self, conversation_id, *args, **kwargs)
 
-    # First tools/call → over the $0.05 checkpoint → ASK (input_required).
-    resp = await client.post(
-        f"/v1/sessions/{sid}/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "mcp__test__echo", "arguments": {}},
-        },
-    )
-    assert resp.status_code == 200, resp.text
-    result = resp.json()["result"]
-    assert result["resultType"] == "input_required", result
-    request_state = result["requestState"]
-    eid = next(iter(result["inputRequests"]))
+    def capture_actor_access(user_id, session_id, required_level, *args, **kwargs):
+        actor_access_checks.append((user_id, session_id, required_level))
+        reads_before = len(conversation_reads)
+        allowed = check_access(user_id, session_id, required_level, *args, **kwargs)
+        actor_access_parent_reads.extend(
+            conversation_id
+            for conversation_id in conversation_reads[reads_before:]
+            if conversation_id == parent_session_id
+        )
+        return allowed
 
-    # Not recorded until approve.
-    assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
+    async def capture_evaluation(session_id, spec, conversation_store, conv, context):
+        evaluations.append(context)
+        return await evaluate(session_id, spec, conversation_store, conv, context)
 
-    # Retry carrying the approval → the deferred checkpoint must persist
-    # (the subsequent tool exec errors for lack of a runner, after the write).
-    await client.post(
-        f"/v1/sessions/{sid}/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
+    def runner_response(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/mcp/execute"):
+            executions.append(json.loads(request.content))
+            return httpx.Response(200, json={"result": {"output": "executed"}})
+        return httpx.Response(202, json={"queued": True})
+
+    monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", capture_evaluation)
+    monkeypatch.setattr(orchestration, "check_session_access", capture_actor_access)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", capture_conversation_read)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner_response), base_url="http://runner.test"
+    ) as runner:
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", AsyncMock(return_value=runner))
+        response = await auth_client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.1}},
+        )
+        assert response.status_code == 202, response.text
+        await _forward_user_input(store, sid, created_by=alice)
+        headers = {RUNNER_TUNNEL_TOKEN_HEADER: binding}
+
+        async def call(params, session_id=sid, *, caller=credential_user):
+            response = await auth_client.post(
+                f"/v1/sessions/{session_id}/mcp",
+                headers={**headers, "X-Forwarded-Email": caller},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+            )
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        elicitation_id = None
+        try:
+            initial = await call({"name": "mcp__test__echo", "arguments": {}})
+            result = initial["result"]
+            assert result["resultType"] == "input_required", result
+            elicitation_id = next(iter(result["inputRequests"]))
+            pending = _pending_policy_ask_writes[elicitation_id]
+            assert pending.mcp_call_identity == (
+                sid,
+                "mcp__test__echo",
+                stored_actor,
+                credential_user,
+            )
+            assert not executions
+            assert not actor_access_checks
+            assert (store.get_conversation(parent_session_id).session_state or {}).get(
+                _ASK_APPROVED_KEY
+            ) is None
+
+            await _forward_user_input(store, sid, created_by=bob)
+            assert store.get_conversation(sid).labels[_TURN_ACTOR_LABEL] == bob
+            if actor_access_revoked:
+                SqlAlchemyPermissionStore(db_uri).revoke(alice, parent_session_id)
+            approval = await auth_client.post(
+                f"/v1/sessions/{sid}/events",
+                headers={"X-Forwarded-Email": credential_user},
+                json={
+                    "type": "approval",
+                    "data": {"elicitation_id": elicitation_id, "action": "accept"},
+                },
+            )
+            assert approval.status_code == 202, approval.text
+            retry = {
                 "name": "mcp__test__echo",
                 "arguments": {},
-                "requestState": request_state,
-                "inputResponses": {eid: {"action": "accept"}},
-            },
-        },
-    )
-    recorded = (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY)
-    assert recorded == 0.05, f"checkpoint not recorded on MCP approve: {recorded!r}"
+                "requestState": result["requestState"],
+                "inputResponses": {elicitation_id: {"action": "accept"}},
+            }
+            if actor_access_revoked:
+                refused = await call(retry)
+                assert "error" in refused, refused
+                assert refused["error"]["code"] == -32000, refused
+                assert not executions
+                assert _pending_policy_ask_writes.get(elicitation_id) is pending
+                assert (store.get_conversation(parent_session_id).session_state or {}).get(
+                    _ASK_APPROVED_KEY
+                ) is None
+                assert actor_access_checks == [(alice, sid, LEVEL_EDIT)]
+                assert not actor_access_parent_reads, actor_access_parent_reads
+                assert len(evaluations) == 1
+                return
+            for params, target in [
+                (retry, other_session["id"]),
+                ({**retry, "name": "mcp__test__different"}, sid),
+                ({**retry, "arguments": {"changed": True}}, sid),
+            ]:
+                refused = await call(params, target)
+                assert "error" in refused, refused
+                assert _pending_policy_ask_writes.get(elicitation_id) is pending
+                assert not executions
+
+            refused = await call(retry, caller=alice if different_caller else bob)
+            assert refused["error"]["message"] == "Approval does not match this call"
+            assert _pending_policy_ask_writes.get(elicitation_id) is pending
+            assert not executions
+
+            approved = await call(retry)
+            assert "result" in approved, approved
+            assert approved["result"]["content"][0]["text"] == "executed"
+            assert executions == [
+                {"method": "tools/call", "params": {"name": "mcp__test__echo", "arguments": {}}}
+            ]
+            assert (store.get_conversation(parent_session_id).session_state or {}).get(
+                _ASK_APPROVED_KEY
+            ) == 0.05
+            assert [context.phase for context in evaluations] == [
+                Phase.TOOL_CALL,
+                Phase.TOOL_CALL,
+                Phase.TOOL_RESULT,
+            ]
+            expected_actor = {"run_as": stored_actor} if has_turn_actor else None
+            assert all(context.actor == expected_actor for context in evaluations)
+            replay = await call(retry)
+            assert replay["error"]["message"] == "Elicitation not found or already resolved"
+            assert len(executions) == 1
+            assert actor_access_checks == (
+                [(alice, sid, LEVEL_EDIT)] if has_turn_actor and different_caller else []
+            )
+            assert not actor_access_parent_reads, actor_access_parent_reads
+        finally:
+            if elicitation_id is not None:
+                _pending_policy_ask_writes.pop(elicitation_id, None)
 
 
 async def test_post_external_model_change_publishes_session_model(
@@ -15228,4 +15381,5 @@ async def test_session_items_empty_cursor_behaves_like_omitted(
 
     assert omitted.status_code == 200, omitted.text
     assert with_empty.status_code == 200, with_empty.text
+    assert omitted.content == PaginatedList().model_dump_json(by_alias=True).encode()
     assert with_empty.json()["data"] == omitted.json()["data"]

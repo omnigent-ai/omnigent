@@ -156,7 +156,8 @@ vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequest
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<typeof PullRequestPageRouteModule>()),
   // As the real hook, a view with no session asks for no route.
-  usePullRequestPageRoute: (sessionId: string) => (sessionId ? pullRequestPage.route : null),
+  usePullRequestNewPage: (sessionId: string) =>
+    pullRequestPage.route === "loading" ? "loading" : !!sessionId && pullRequestPage.route !== null,
 }));
 // Pull request facts a test knows already, as if the session had read them; null reads the cache.
 const knownPullRequests = vi.hoisted(() => ({

@@ -18,6 +18,7 @@ export const base = "/v1/projects/project";
 export const key = factoryKeys.file("project", "file");
 export const file: ProjectFile = {
   id: "file",
+  revision: "first",
   filename: "notes.md",
   title: "Design notes",
   description: "",
@@ -53,6 +54,7 @@ export const json = (value: unknown, status = 200) =>
 export interface RequestRow {
   url: URL;
   method: string;
+  headers: Headers;
   body: BodyInit | null | undefined;
 }
 export async function serve(owner: string | null = OWNER) {
@@ -76,6 +78,7 @@ export async function serve(owner: string | null = OWNER) {
     const row = {
       url: new URL(String(input), "http://localhost"),
       method: init?.method ?? "GET",
+      headers: new Headers(init?.headers),
       body: init?.body,
     };
     state.requests.push(row);
