@@ -17,38 +17,107 @@ import {
   type HarnessLoginStatus,
 } from "@/lib/harnessLogins";
 
+interface ConnectField {
+  key: string;
+  label: string;
+  type: "password" | "datetime-local" | "select";
+  required?: boolean;
+  placeholder?: string;
+  options?: { value: string; label: string }[];
+  validate?: (value: string) => string | null;
+}
+
 interface CliCopy {
   name: string;
-  /** What to paste, and how the credential object is built from it. */
-  placeholder: string;
   hint: string;
-  credential: (pasted: string) => Record<string, unknown>;
+  /** Only the fields the server needs — never a pasted JSON blob. */
+  fields: ConnectField[];
 }
+
+const ACCESS_TOKEN: ConnectField = {
+  key: "access_token",
+  label: "Access token",
+  type: "password",
+  required: true,
+  placeholder: "Paste access token",
+};
+const REFRESH_TOKEN: ConnectField = {
+  key: "refresh_token",
+  label: "Refresh token (optional, enables server-side refresh)",
+  type: "password",
+  placeholder: "Paste refresh token",
+};
+const EXPIRY: ConnectField = {
+  key: "expires_at",
+  label: "Access token expiry (optional)",
+  type: "datetime-local",
+  validate: (value) =>
+    value && new Date(value).getTime() <= Date.now() ? "Expiry is in the past." : null,
+};
 
 const CLI_COPY: Record<HarnessLoginCli, CliCopy> = {
   codex: {
     name: "Codex",
-    placeholder: "Paste your Codex access token",
-    hint: "A ChatGPT Business/Enterprise access token. It is stored encrypted and only vended to your server-launched sessions.",
-    credential: (pasted) => ({ access_token: pasted.trim() }),
+    hint: "A ChatGPT Business/Enterprise access token. Workspace and expiry are read from the token; it is stored encrypted and only vended to your server-launched sessions.",
+    fields: [{ ...ACCESS_TOKEN, label: "Codex access token" }],
   },
   claude: {
     name: "Claude Code",
-    placeholder: "Paste ~/.claude/.credentials.json contents",
-    hint: "The credentials JSON from a machine signed in with your enterprise account. Refresh tokens stay on the server; sessions receive access tokens only.",
-    credential: (pasted) => JSON.parse(pasted) as Record<string, unknown>,
+    hint: "From a machine signed in with your enterprise account (claudeAiOauth in ~/.claude/.credentials.json). Refresh tokens stay on the server; sessions receive access tokens only.",
+    fields: [
+      ACCESS_TOKEN,
+      REFRESH_TOKEN,
+      EXPIRY,
+      {
+        key: "subscription_type",
+        label: "Subscription type (optional)",
+        type: "select",
+        options: [
+          { value: "", label: "Not sure" },
+          { value: "enterprise", label: "Enterprise" },
+          { value: "team", label: "Team" },
+          { value: "max", label: "Max (personal)" },
+          { value: "pro", label: "Pro (personal)" },
+          { value: "free", label: "Free (personal)" },
+        ],
+      },
+    ],
   },
   antigravity: {
     name: "Antigravity",
-    placeholder: "Paste the antigravity-oauth-token JSON",
-    hint: "The token JSON from a machine signed in with your enterprise account. Refresh tokens stay on the server; sessions receive access tokens only.",
-    credential: (pasted) => JSON.parse(pasted) as Record<string, unknown>,
+    hint: "From a machine signed in with your enterprise account (antigravity-oauth-token). Refresh tokens stay on the server; sessions receive access tokens only.",
+    fields: [
+      ACCESS_TOKEN,
+      REFRESH_TOKEN,
+      EXPIRY,
+      {
+        key: "auth_method",
+        label: "Auth method (optional)",
+        type: "select",
+        options: [
+          { value: "", label: "Not sure" },
+          { value: "oauth", label: "Workspace / enterprise OAuth" },
+          { value: "consumer", label: "Consumer account (personal)" },
+        ],
+      },
+    ],
   },
   copilot: {
     name: "GitHub Copilot",
-    placeholder: "Paste a fine-grained PAT (github_pat_…)",
     hint: "A fine-grained personal access token with only the Copilot Requests permission.",
-    credential: (pasted) => ({ access_token: pasted.trim() }),
+    fields: [
+      {
+        key: "access_token",
+        label: "Fine-grained PAT",
+        type: "password",
+        required: true,
+        placeholder: "github_pat_…",
+        validate: (value) =>
+          value.trim().startsWith("github_pat_")
+            ? null
+            : "Must be a fine-grained PAT starting with github_pat_.",
+      },
+    ],
   },
 };
 
@@ -68,7 +137,7 @@ function connectionState(status: HarnessLoginStatus): ConnectionState {
 function HarnessLoginCard({ cli }: { cli: HarnessLoginCli }) {
   const copy = CLI_COPY[cli];
   const [status, setStatus] = useState<CardState>("loading");
-  const [pasted, setPasted] = useState("");
+  const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState<HarnessLoginAttempt | null>(null);
@@ -87,26 +156,37 @@ function HarnessLoginCard({ cli }: { cli: HarnessLoginCli }) {
     void refresh();
   }, [refresh]);
 
+  const fieldError = (field: ConnectField): string | null => {
+    const value = fieldValues[field.key] ?? "";
+    if (field.required && !value.trim()) return null; // button stays disabled
+    return field.validate?.(value) ?? null;
+  };
+  const formValid = copy.fields.every(
+    (field) => (!field.required || (fieldValues[field.key] ?? "").trim()) && !fieldError(field),
+  );
+
   const onConnect = useCallback(async () => {
     setBusy(true);
     setError(null);
     try {
-      let credential: Record<string, unknown>;
-      try {
-        credential = copy.credential(pasted);
-      } catch {
-        setError("That doesn't look like valid JSON. Paste the whole credentials file.");
-        return;
+      // Submit only the necessary fields; omit blanks. Expiry goes as
+      // epoch seconds; the server derives/defaults everything else.
+      const credential: Record<string, unknown> = {};
+      for (const field of copy.fields) {
+        const value = (fieldValues[field.key] ?? "").trim();
+        if (!value) continue;
+        credential[field.key] =
+          field.type === "datetime-local" ? new Date(value).getTime() / 1000 : value;
       }
       await connectHarnessLogin(cli, credential);
-      setPasted("");
+      setFieldValues({});
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't connect. Please try again.");
     } finally {
       setBusy(false);
     }
-  }, [cli, copy, pasted, refresh]);
+  }, [cli, copy, fieldValues, refresh]);
 
   const onStartLogin = useCallback(async () => {
     setBusy(true);
@@ -329,19 +409,60 @@ function HarnessLoginCard({ cli }: { cli: HarnessLoginCli }) {
               </div>
             </div>
           )}
-          <textarea
-            value={pasted}
-            onChange={(e) => setPasted(e.target.value)}
-            placeholder={copy.placeholder}
-            rows={cli === "claude" || cli === "antigravity" ? 4 : 2}
-            data-testid={`harness-login-${cli}-input`}
-            className="w-full rounded-lg border border-border bg-transparent px-2.5 py-2 font-mono text-xs outline-none placeholder:text-muted-foreground/50"
-          />
+          {copy.fields.map((field) => {
+            const inputId = `harness-login-${cli}-${field.key}`;
+            const invalid = fieldError(field);
+            const inputClass =
+              "h-9 w-full rounded-lg border border-border bg-transparent px-2.5 font-mono text-xs outline-none placeholder:text-muted-foreground/50";
+            return (
+              <div key={field.key} className="flex flex-col gap-1">
+                <label htmlFor={inputId} className="text-xs font-medium">
+                  {field.label}
+                  {field.required ? " *" : ""}
+                </label>
+                {field.type === "select" ? (
+                  <select
+                    id={inputId}
+                    value={fieldValues[field.key] ?? ""}
+                    onChange={(e) =>
+                      setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                    }
+                    data-testid={`harness-login-${cli}-${field.key}`}
+                    className={inputClass}
+                  >
+                    {field.options?.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id={inputId}
+                    type={field.type}
+                    autoComplete="off"
+                    value={fieldValues[field.key] ?? ""}
+                    onChange={(e) =>
+                      setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                    }
+                    placeholder={field.placeholder}
+                    data-testid={`harness-login-${cli}-${field.key}`}
+                    className={inputClass}
+                  />
+                )}
+                {invalid && (
+                  <span role="alert" className="text-xs text-destructive">
+                    {invalid}
+                  </span>
+                )}
+              </div>
+            );
+          })}
           <div className="flex items-center gap-2">
             <Button
               size="sm"
               className="h-9"
-              disabled={busy || !pasted.trim()}
+              disabled={busy || !formValid}
               data-testid={`harness-login-${cli}-connect`}
               onClick={() => void onConnect()}
             >

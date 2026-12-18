@@ -75,7 +75,7 @@ describe("HarnessLoginsSettingsGroup", () => {
       api.statuses.codex = status({ connected: true, tenant: { workspace_id: "ws-example" } });
     });
     render(<HarnessLoginsSettingsGroup />);
-    const input = await screen.findByTestId("harness-login-codex-input");
+    const input = await screen.findByTestId("harness-login-codex-access_token");
     fireEvent.change(input, { target: { value: "token-123" } });
     fireEvent.click(screen.getByTestId("harness-login-codex-connect"));
     expect(await screen.findByText(/Connected/)).toBeTruthy();
@@ -89,13 +89,24 @@ describe("HarnessLoginsSettingsGroup", () => {
       new Error("Claude login is a personal plan; enterprise-only allowlist is configured"),
     );
     render(<HarnessLoginsSettingsGroup />);
-    const input = await screen.findByTestId("harness-login-claude-input");
-    fireEvent.change(input, {
-      target: { value: JSON.stringify({ claudeAiOauth: { accessToken: "x" } }) },
+    const input = await screen.findByTestId("harness-login-claude-access_token");
+    expect((input as HTMLInputElement).type).toBe("password");
+    fireEvent.change(input, { target: { value: "claude-access" } });
+    fireEvent.change(screen.getByTestId("harness-login-claude-refresh_token"), {
+      target: { value: "claude-refresh" },
+    });
+    fireEvent.change(screen.getByTestId("harness-login-claude-subscription_type"), {
+      target: { value: "max" },
     });
     fireEvent.click(screen.getByTestId("harness-login-claude-connect"));
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toContain("personal plan");
+    // Only the necessary flat fields are submitted — no JSON blob.
+    expect(api.connect).toHaveBeenCalledWith("claude", {
+      access_token: "claude-access",
+      refresh_token: "claude-refresh",
+      subscription_type: "max",
+    });
   });
 
   it("shows expiring and revoked states from connection_status", async () => {
@@ -169,7 +180,7 @@ describe("HarnessLoginsSettingsGroup", () => {
       });
       render(<HarnessLoginsSettingsGroup />);
       // Paste/import fallback remains available alongside the broker flow.
-      expect(await screen.findByTestId("harness-login-claude-input")).toBeTruthy();
+      expect(await screen.findByTestId("harness-login-claude-access_token")).toBeTruthy();
       fireEvent.click(screen.getByTestId("harness-login-claude-signin"));
       expect(await screen.findByTestId("harness-login-claude-url")).toBeTruthy();
       expect(screen.getByText(/never one anyone sent you/)).toBeTruthy();

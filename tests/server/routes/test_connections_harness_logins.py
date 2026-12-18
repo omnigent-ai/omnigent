@@ -244,6 +244,73 @@ def test_antigravity_and_copilot_shapes(db_uri: str) -> None:
     assert broad.status_code == 422
 
 
+def test_flat_field_connect_claude_and_antigravity(db_uri: str) -> None:
+    """Settings form shape: only necessary fields, no JSON blob."""
+    expires_at = time.time() + 3600
+    claude_client, _ = _app(db_uri, HarnessLoginConfig(cli="claude"))
+    response = claude_client.post(
+        "/v1/connections/claude/connect",
+        json={
+            "credential": {
+                "access_token": "claude-access",
+                "refresh_token": "claude-refresh-secret",
+                "expires_at": expires_at,
+                "subscription_type": "enterprise",
+            }
+        },
+        headers=_ALICE,
+    )
+    assert response.status_code == 200
+    assert abs(response.json()["expires_at"] - expires_at) < 1
+    vend = claude_client.get("/v1/hosts/host1/credentials/claude", headers=_HOST)
+    assert vend.json()["token"] == "claude-access"
+    assert "claude-refresh-secret" not in vend.text
+
+    # Personal plan via the flat field is rejected under an allowlist,
+    # and a user-typed organization_id never satisfies the allowlist.
+    restricted, store = _app(
+        db_uri,
+        HarnessLoginConfig(
+            cli="claude", allowlists={"allowed_organization_ids": ("org-example",)}
+        ),
+    )
+    bob = {"x-test-user": "bob@example.com"}
+    for credential in (
+        {"access_token": "x", "subscription_type": "max"},
+        {"access_token": "x", "organization_id": "org-example"},
+    ):
+        rejected = restricted.post(
+            "/v1/connections/claude/connect", json={"credential": credential}, headers=bob
+        )
+        assert rejected.status_code == 422
+    assert store.get("bob@example.com") is None
+
+    agy_client, _ = _app(db_uri, HarnessLoginConfig(cli="antigravity"))
+    response = agy_client.post(
+        "/v1/connections/antigravity/connect",
+        json={
+            "credential": {
+                "access_token": "agy-access",
+                "refresh_token": "agy-refresh-secret",
+                "expires_at": expires_at,
+                "auth_method": "oauth",
+            }
+        },
+        headers=_ALICE,
+    )
+    assert response.status_code == 200
+    vend = agy_client.get("/v1/hosts/host1/credentials/antigravity", headers=_HOST)
+    assert vend.json()["token"] == "agy-access"
+    assert "agy-refresh-secret" not in vend.text
+    # Access token alone is enough; everything else is optional.
+    minimal = agy_client.post(
+        "/v1/connections/antigravity/connect",
+        json={"credential": {"access_token": "agy-access-2"}},
+        headers={"x-test-user": "carol@example.com"},
+    )
+    assert minimal.status_code == 200
+
+
 def test_flag_off_gates_routes_and_vending(db_uri: str) -> None:
     config = HarnessLoginConfig(cli="codex", enabled=lambda: False)
     client, _store = _app(db_uri, config)

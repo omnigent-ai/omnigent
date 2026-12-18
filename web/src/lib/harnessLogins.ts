@@ -4,8 +4,9 @@
  *
  * A user connects their enterprise harness login once; the server stores
  * it encrypted and vends access tokens to their managed sandboxes. The
- * connect payload shape is per CLI (pasted token, or harvested credential
- * JSON); the server validates it and enforces enterprise allowlists.
+ * connect payload is flat fields per CLI (access token, optional refresh
+ * token / expiry / plan marker); the server validates it and enforces
+ * enterprise allowlists.
  */
 
 import { authenticatedFetch } from "./identity";

@@ -268,13 +268,24 @@ def _parse_codex(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
 
 
 def _parse_claude(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    # Preferred: flat fields from the Settings form (access_token,
+    # refresh_token, expires_at, subscription_type) — only what vend,
+    # refresh and the personal-plan check need. The harvested
+    # credentials-file shape (claudeAiOauth) stays accepted for the
+    # login broker and API compatibility. Tenant identity is never
+    # taken from user-typed fields; allowlists need vendor attestation.
     oauth = payload.get("claudeAiOauth")
-    if not isinstance(oauth, dict):
-        raise HarnessLoginError("Claude credentials must carry a claudeAiOauth object")
-    access_token = _require_string(oauth, "accessToken", label="Claude access token")
-    refresh_token = oauth.get("refreshToken")
-    expires_at_ms = oauth.get("expiresAt")
-    subscription_type = oauth.get("subscriptionType")
+    if isinstance(oauth, dict):
+        access_token = _require_string(oauth, "accessToken", label="Claude access token")
+        refresh_token = oauth.get("refreshToken")
+        expires_at_ms = oauth.get("expiresAt")
+        expires_at = expires_at_ms / 1000 if isinstance(expires_at_ms, (int, float)) else None
+        subscription_type = oauth.get("subscriptionType")
+    else:
+        access_token = _require_string(payload, "access_token", label="Claude access token")
+        refresh_token = payload.get("refresh_token")
+        expires_at = _expiry_epoch(payload.get("expires_at"))
+        subscription_type = payload.get("subscription_type")
     tenant: dict[str, Any] = {}
     if isinstance(subscription_type, str) and subscription_type:
         tenant["subscription_type"] = subscription_type
@@ -282,7 +293,7 @@ def _parse_claude(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str,
     if isinstance(refresh_token, str) and refresh_token:
         secret["refresh_token"] = refresh_token
     metadata = {
-        "expires_at": expires_at_ms / 1000 if isinstance(expires_at_ms, (int, float)) else None,
+        "expires_at": expires_at,
         "status": "connected",
         _TENANT_METADATA_KEY: tenant,
     }
@@ -290,11 +301,20 @@ def _parse_claude(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str,
 
 
 def _parse_antigravity(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    # Preferred: flat fields from the Settings form (access_token,
+    # refresh_token, expires_at, auth_method). The harvested token-file
+    # shape (token object) stays accepted for the login broker and API
+    # compatibility. Domain/project tenant identity is never taken from
+    # user-typed fields; allowlists need vendor attestation.
     token = payload.get("token")
-    if not isinstance(token, dict):
-        raise HarnessLoginError("Antigravity token must carry a token object")
-    access_token = _require_string(token, "access_token", label="Antigravity access token")
-    refresh_token = token.get("refresh_token")
+    if isinstance(token, dict):
+        access_token = _require_string(token, "access_token", label="Antigravity access token")
+        refresh_token = token.get("refresh_token")
+        expires_at = _expiry_epoch(token.get("expiry"))
+    else:
+        access_token = _require_string(payload, "access_token", label="Antigravity access token")
+        refresh_token = payload.get("refresh_token")
+        expires_at = _expiry_epoch(payload.get("expires_at", payload.get("expiry")))
     auth_method = payload.get("auth_method")
     tenant: dict[str, Any] = {}
     if isinstance(auth_method, str) and auth_method:
@@ -303,7 +323,7 @@ def _parse_antigravity(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict
     if isinstance(refresh_token, str) and refresh_token:
         secret["refresh_token"] = refresh_token
     metadata = {
-        "expires_at": _expiry_epoch(token.get("expiry")),
+        "expires_at": expires_at,
         "status": "connected",
         _TENANT_METADATA_KEY: tenant,
     }
