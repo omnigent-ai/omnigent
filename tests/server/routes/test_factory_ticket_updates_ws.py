@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,10 +18,11 @@ from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketSto
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.server.auth import LEVEL_READ
 from tests._helpers.statements import recorded_statements
+from tests._helpers.websocket import receive_json_before
 from tests.server.routes.test_session_updates_ws import _recv_until
 from tests.server.routes.test_session_updates_ws import fast_rescan as fast_rescan
 from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _shares
-from tests.server.test_project_access_provider import ALICE
+from tests.server.test_project_access_provider import ALICE, BOB
 
 
 @pytest.fixture
@@ -59,9 +62,10 @@ def board(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
 
 @pytest.mark.usefixtures("factory_fast_rescan")
 @pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("project_socket", [False, True])
 # Real socket isolation and resume guard transport wiring that a local helper review misses.
 def test_ticket_writes_reach_shared_viewers_and_reconnect(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, remote: bool
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, remote: bool, project_socket: bool
 ) -> None:
     app, client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
@@ -74,7 +78,8 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         "tickets": [{"project_id": project, "ticket_id": ticket}],
     }
     actor = EventActor(user_id=ALICE)
-    with client.websocket_connect("/v1/factory/updates", headers=AS_BOB) as socket:
+    path = f"/v1/projects/{project}/factory/updates" if project_socket else "/v1/factory/updates"
+    with client.websocket_connect(path, headers=AS_BOB) as socket:
         socket.send_json(watch)
         snapshot = _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 15)
         assert snapshot["items"] == []
@@ -107,7 +112,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
                 "ticket_id": ticket,
             }
             _shares(db_uri, project, LEVEL_READ)
-    with client.websocket_connect("/v1/factory/updates", headers=AS_BOB) as socket:
+    with client.websocket_connect(path, headers=AS_BOB) as socket:
         socket.send_json(watch)
         assert _next_ticket(socket) == changed
     assert app.state.factory._ticket_listeners == []
@@ -159,11 +164,12 @@ def test_off_and_no_ticket_watch_do_not_read_factory(
         app, _provider = _app(db_uri, tmp_path, "factory" if enabled else "")
         client = TestClient(app)
         # A route inventory catches accidental mounting even when a handshake refuses access.
-        assert (
-            any(route.path == "/v1/factory/updates" for route in iter_effective_routes(app.routes))
-            is enabled
-        )
-        assert client.get("/v1/info").json()["ticket_activity_push"] is enabled
+        paths = {route.path for route in iter_effective_routes(app.routes)}
+        for path in ("/v1/factory/updates", "/v1/projects/{project_id}/factory/updates"):
+            assert (path in paths) is enabled
+        info = client.get("/v1/info").json()
+        assert info["ticket_activity_push"] is enabled
+        assert info["factory_project_updates"] is enabled
         with recorded_statements(db_uri) as statements:
             with client.websocket_connect("/v1/sessions/updates", headers=AS_ALICE) as socket:
                 message: dict[str, Any] = {"type": "watch", "session_ids": []}
@@ -301,3 +307,107 @@ def test_the_rescan_interval_is_reread_at_every_heartbeat(board: Any, db_uri: st
             heartbeats += 1
     # Started at roughly every 0.1 s heartbeat, not every other one.
     assert len(reads) >= heartbeats - 2, (len(reads), heartbeats)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_project_watch_drops_other_projects_before_applying_limit(board: Any, db_uri: str) -> None:
+    _app, client, project, ticket = board
+    other = client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE).json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        other, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    with client.websocket_connect(
+        f"/v1/projects/{other}/factory/updates", headers=AS_ALICE
+    ) as socket:
+        socket.send_json(
+            {"type": "watch", "tickets": [{"project_id": project, "ticket_id": ticket}]}
+        )
+        assert socket.receive_json() == {"type": "snapshot", "items": []}
+        assert receive_json_before(socket, time.monotonic() + 5)["type"] == "heartbeat"
+    path = f"/v1/projects/{project}/factory/updates"
+    with (
+        recorded_statements(db_uri) as statements,
+        client.websocket_connect(path, headers=AS_ALICE) as socket,
+    ):
+        assert statements == []
+        socket.send_json(
+            {
+                "type": "watch",
+                "tickets": [
+                    {"project_id": other, "ticket_id": uuid.uuid4().hex}
+                    for _ in range(ticket_updates.MAX_WATCHED_TICKETS)
+                ]
+                + [{"project_id": project, "ticket_id": ticket}],
+            }
+        )
+        assert _next_ticket(socket)["ticket_id"] == ticket
+
+
+@pytest.mark.asyncio
+async def test_shared_viewer_rescan_reads_lead_once(board: Any, db_uri: str) -> None:
+    app, _client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    with closing(
+        ticket_updates.SocketTickets(app.state.factory, BOB, project_id=project)
+    ) as watcher:
+        watcher.watch({"tickets": [{"project_id": project, "ticket_id": ticket}]})
+        with recorded_statements(db_uri) as statements:
+            initial = [frame["type"] async for frame in watcher.frames(snapshot=True)]
+            assert initial == ["ticket_activity"]
+        assert sum("FROM project_identities" in sql for sql in statements) == 1, statements
+        with recorded_statements(db_uri) as statements:
+            assert [frame async for frame in watcher.frames()] == []
+        assert sum("FROM project_identities" in sql for sql in statements) == 1, statements
+
+
+@pytest.mark.asyncio
+async def test_project_watch_bounds_foreign_entries(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _client, project, ticket = board
+    other = uuid.uuid4().hex
+    entries = [
+        {"project_id": other, "ticket_id": uuid.uuid4().hex}
+        for _ in range(ticket_updates.MAX_WATCH_ENTRIES * 2)
+    ]
+    entries.append({"project_id": project, "ticket_id": ticket})
+    parse = Mock(wraps=ticket_updates.parse_id)
+    monkeypatch.setattr(ticket_updates, "parse_id", parse)
+    with closing(
+        ticket_updates.SocketTickets(app.state.factory, ALICE, project_id=project)
+    ) as watcher:
+        watcher.watch({"type": "watch", "tickets": entries})
+        assert parse.call_count == 2 * ticket_updates.MAX_WATCH_ENTRIES
+        assert [frame async for frame in watcher.frames()] == []
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize("access", ["shared", "non_member", "owner_disabled"])
+def test_project_socket_checks_access_on_watch(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, access: str
+) -> None:
+    app, client, project, ticket = board
+    if access != "non_member":
+        _shares(db_uri, project, LEVEL_READ)
+    if access == "owner_disabled":
+        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda user: user == BOB)
+        assert app.state.factory.may_be_enabled()
+    path = f"/v1/projects/{project}/factory/updates"
+    with (
+        recorded_statements(db_uri) as statements,
+        client.websocket_connect(path, headers=AS_BOB) as socket,
+    ):
+        assert statements == []
+        socket.send_json(
+            {"type": "watch", "tickets": [{"project_id": project, "ticket_id": ticket}]}
+        )
+        assert socket.receive_json() == {"type": "snapshot", "items": []}
+        deadline = time.monotonic() + 5
+        frame = receive_json_before(socket, deadline)
+        if access == "shared":
+            assert frame["type"] == "ticket_activity"
+            assert frame["ticket_id"] == ticket
+        else:
+            assert frame == {"type": "ticket_removed", "project_id": project, "ticket_id": ticket}
+            for _ in range(2):
+                assert receive_json_before(socket, deadline)["type"] == "heartbeat"
