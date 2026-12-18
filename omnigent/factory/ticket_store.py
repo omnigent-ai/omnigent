@@ -493,12 +493,6 @@ def notification_singleton_recipient(
         raise EnvelopeDecodeError("invalid singleton notification reservation") from exc
 
 
-def notification_singleton_input_id(event: TicketEvent) -> str:
-    """The stable saved-input key for a singleton digest."""
-    key = f"factory-digest-singleton-v1:{event.workspace_id}:{event.project_id}:{event.id}"
-    return hashlib.sha256(key.encode()).hexdigest()[:32]
-
-
 @dataclass(frozen=True)
 class TicketChange:
     """What one ticket write does, chosen from the ticket as locked.
@@ -2385,17 +2379,6 @@ class SqlAlchemyProjectTicketStore:
                     SqlUser.deleted_at.is_(None),
                 )
             )
-
-    def get_event(
-        self, project_id: str, ticket_id: str, event_id: str, *, session: Session
-    ) -> TicketEvent | None:
-        """Read one event by its complete key in an existing authorized transaction."""
-        key = self._ticket_key(project_id, ticket_id)
-        event_id = _require_id(event_id, "event")
-        if key is None:
-            return None
-        row = get_envelope_row(session, SqlProjectTicketEvent, (*key, event_id))
-        return _event(row, self._session_ids) if row is not None else None
 
     def notification_event(self, event: PendingNotification | TicketEvent) -> TicketEvent | None:
         """Load an outbox event only after its workspace and project gates pass."""

@@ -277,7 +277,6 @@ class StartupInputContext:
     input_created_at: int | None = None
     factory_level_cap: int | None = None
     factory_source_session_id: str | None = None
-    ticket_delivery: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
 
@@ -761,8 +760,6 @@ class ManagedStartupInputs:
                 )
             }
         )
-        if automatic == "ticket_update" and isinstance(item.data, MessageData):
-            item.data = item.data.model_copy(update={"ticket_delivery": session_id})
         append = partial(
             self.conversations.append,
             session_id,
@@ -1598,9 +1595,6 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
-                ticket_delivery=current.data.ticket_delivery
-                if isinstance(current.data, MessageData)
-                else None,
             )
             event = SessionEventInput(
                 type=item.type,

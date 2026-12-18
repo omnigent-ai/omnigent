@@ -885,7 +885,6 @@ def create_ticket(
     related_ids: Sequence[str] = (),
     external_ref: str | None = None,
     source_ticket_id: str | None = None,
-    source_event_id: str | None = None,
     follow_up_for: str | None = None,
 ) -> dict[str, Any]:
     """File a ticket, in the project's initial stage unless *stage_id* names another.
@@ -921,13 +920,12 @@ def create_ticket(
     related = _related(None, related_ids)
     if follow_up_for not in (None, "source_owner", "caller"):
         raise _invalid("Choose source_owner or caller for follow-up attribution")
-    if (follow_up_for is not None or source_event_id is not None) and source_ticket_id is None:
+    if follow_up_for is not None and source_ticket_id is None:
         raise _invalid("Follow-up attribution requires a source ticket")
     if follow_up_for == "source_owner" and caller.source_session_id is None:
         raise _invalid("Direct human follow-ups use the caller as requester and owner")
     attribution = follow_up_for or ("source_owner" if caller.source_session_id else "caller")
     source_id = parse_id(source_ticket_id) if source_ticket_id is not None else None
-    event_id = parse_id(source_event_id) if source_event_id is not None else None
     if source_ticket_id is not None:
         if source_id is None:
             raise _ticket_not_found()
@@ -935,13 +933,6 @@ def create_ticket(
         created["source_ticket_id"] = source_id
     current = caller
     current_reads: _Reads | None = None
-    from omnigent.factory.follow_ups import prepare_input_source, verified_source_event
-
-    input_source = (
-        prepare_input_source(factory, caller)
-        if source_id is not None and attribution == "source_owner" and event_id is not None
-        else None
-    )
 
     def settle_creation(requester: str | None, reads: _Reads) -> list[tuple[str, dict[str, Any]]]:
         settled = _settle(
@@ -981,17 +972,8 @@ def create_ticket(
         source = factory.tickets.get_ticket(caller.project.id, source_id, session=session)
         if source is None:
             raise _ticket_not_found()
-        automatic = (
-            attribution == "source_owner"
-            and event_id is not None
-            and input_source is not None
-            and verified_source_event(factory, current, source, event_id, session, input_source)
-        )
-        audit = {"follow_up_for": "source_owner" if automatic else "caller"}
-        if automatic:
-            assert event_id is not None
-            audit["source_event_id"] = event_id
-        requester = source.owner_id if automatic else caller.user_id
+        audit = {"follow_up_for": attribution}
+        requester = source.owner_id if attribution == "source_owner" else caller.user_id
         return requester, settle_creation(requester, current_reads), audit
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:

@@ -6,13 +6,7 @@ Omnigent continues to use canonical harness identifiers internally.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from omnigent.harness_plugins import harness_aliases, native_harnesses
-
-if TYPE_CHECKING:
-    from omnigent.entities import Conversation
-    from omnigent.spec import AgentSpec
 
 HARNESS_ALIASES: dict[str, str] = harness_aliases()
 
@@ -23,20 +17,6 @@ HARNESS_ALIASES: dict[str, str] = harness_aliases()
 # canonical spellings for native agents, so no executor-type aliasing is needed
 # here.
 NATIVE_HARNESSES: frozenset[str] = native_harnesses()
-
-
-def session_harness(conversation: Conversation | None, spec: AgentSpec | None) -> str | None:
-    """Resolve wrapper, session override, then the effective (possibly child) spec."""
-    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
-    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
-
-    if conversation is not None:
-        wrapper = native_coding_agent_for_wrapper_label(conversation.labels.get(WRAPPER_LABEL_KEY))
-        if wrapper is not None:
-            return wrapper.harness
-        if conversation.harness_override:
-            return conversation.harness_override
-    return spec.executor.harness_kind if spec is not None else None
 
 
 def canonicalize_harness(harness: str | None) -> str | None:

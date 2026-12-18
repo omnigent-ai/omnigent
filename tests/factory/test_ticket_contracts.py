@@ -30,11 +30,9 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
-from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.factory_followups import saved_ticket_digest
 from tests._helpers.statements import recorded_statements
 from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
 from tests.server.conftest import mock_llm as mock_llm
@@ -1093,7 +1091,7 @@ def test_ticket_event_owner_context_preserves_author_and_snapshot(service: Any) 
     }
 
 
-@pytest.mark.parametrize("change", ["owner", "unowned", "access", "missing", "harness", "bundle"])
+@pytest.mark.parametrize("change", ["owner", "unowned", "access", "missing"])
 def test_follow_up_resolves_source_and_authority_in_write_transaction(
     service: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -1104,26 +1102,11 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
     shares = SqlProjectShareProvider(db_uri)
     shares.grant(owner.project, collaborator, LEVEL_EDIT, actor=ALICE)
     session = uuid.uuid4().hex
-    agents = SqlAlchemyAgentStore(db_uri)
-    agent = agents.create(
-        agent_id=uuid.uuid4().hex, name="Follow-up worker", bundle_location="bundle"
-    )
-    monkeypatch.setattr(factory, "agent_store", agents)
     SqlAlchemyConversationStore(db_uri).create_conversation(
-        conversation_id=session,
-        project_id=owner.project.id,
-        agent_id=agent.id,
-        harness_override="openai-agents",
+        conversation_id=session, project_id=owner.project.id
     )
     caller = replace(owner, user_id=collaborator, level=LEVEL_EDIT, source_session_id=session)
     monkeypatch.setattr(factory, "_session_owner", lambda _conversation: collaborator)
-    source_event, _ = saved_ticket_digest(
-        factory,
-        owner.project.id,
-        source["id"],
-        session,
-        EventActor(user_id=collaborator, session_id=uuid.uuid4().hex),
-    )
     from omnigent.db.query_context import current_query_name
 
     changed = False
@@ -1135,17 +1118,11 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
         changed = True
         if change == "access":
             shares.grant(owner.project, collaborator, LEVEL_READ, actor=ALICE)
-        elif change == "harness":
-            SqlAlchemyConversationStore(db_uri).update_conversation(
-                caller.source_session_id, harness_override="codex-native"
-            )
-        elif change == "bundle":
-            agents.update(agent.id, bundle_location="replacement-bundle")
         else:
             with factory.tickets._engine.begin() as connection:
                 query = (
                     sa.update(SqlProjectTicket).values(
-                        owner_id=collaborator if change == "owner" else None
+                        owner_id="new-owner@example.test" if change == "owner" else None
                     )
                     if change in ("owner", "unowned")
                     else sa.delete(SqlProjectTicket)
@@ -1154,19 +1131,18 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
 
     sa.event.listen(factory.tickets._engine, "checkout", changed_before_write)
     try:
-        if change in ("owner", "unowned", "harness", "bundle"):
+        if change in ("owner", "unowned"):
             result = tickets.create_ticket(
                 factory,
                 caller,
                 title="Follow-up",
                 source_ticket_id=source["id"],
                 follow_up_for="source_owner",
-                source_event_id=source_event.id,
             )
             assert (
                 result["requested_by"]
                 == result["owner_id"]
-                == (None if change == "unowned" else collaborator)
+                == (None if change == "unowned" else "new-owner@example.test")
             )
         else:
             with pytest.raises(OmnigentError) as raised:
@@ -1181,248 +1157,6 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
     finally:
         sa.event.remove(factory.tickets._engine, "checkout", changed_before_write)
     assert changed
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "batch",
-        "singleton",
-        "system",
-        "unverified_batch",
-        "unverified_singleton",
-        "owner",
-        "human",
-        "different_actor",
-        "other_recipient",
-        "singleton_other_recipient",
-        "other_source",
-        "missing_event",
-        "missing_input",
-        "pending_input",
-        "input_author",
-        "old_input",
-        "old_event",
-        "future_event",
-        "unsettled",
-        "malformed",
-        "no_reservation",
-        "explicit_caller",
-        "no_evidence",
-        "later_user",
-        "later_pending_user",
-        "later_assistant",
-        "later_assistant_input",
-        "later_legacy_assistant",
-        "later_authored_assistant",
-        "window_boundary",
-        "window_exhausted",
-        "slash_input",
-        "terminal_input",
-    ],
-)
-def test_follow_up_requires_reserved_recent_delivery(
-    service: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    from omnigent.db.db_models import SqlConversationItem
-    from omnigent.entities import MessageData, NewConversationItem
-    from omnigent.entities.conversation import SlashCommandData, TerminalCommandData
-    from omnigent.factory import follow_ups
-    from omnigent.factory.board_scan import SYSTEM_ACTOR
-    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
-
-    factory, owner = service
-    monkeypatch.setattr(factory, "_project_store", SqlAlchemyProjectStore(db_uri))
-    source = tickets.create_ticket(factory, owner, title="Source")
-    collaborator = "editor@example.test"
-    SqlProjectShareProvider(db_uri).grant(owner.project, collaborator, LEVEL_EDIT, actor=ALICE)
-    conversations = SqlAlchemyConversationStore(db_uri)
-    recipient = uuid.uuid4().hex
-    agents = SqlAlchemyAgentStore(db_uri)
-    agent = agents.create(
-        agent_id=uuid.uuid4().hex, name="Follow-up worker", bundle_location="bundle"
-    )
-    monkeypatch.setattr(factory, "agent_store", agents)
-    conversations.create_conversation(
-        conversation_id=recipient,
-        project_id=owner.project.id,
-        agent_id=agent.id,
-        harness_override="openai-agents",
-    )
-    monkeypatch.setattr(factory, "_session_owner", lambda _conversation: collaborator)
-    caller = replace(owner, user_id=collaborator, level=LEVEL_EDIT, source_session_id=recipient)
-    actor = EventActor(user_id=collaborator, session_id=uuid.uuid4().hex)
-    if case == "human":
-        actor = EventActor(user_id=collaborator)
-    elif case == "system":
-        actor = EventActor(user_id=collaborator, agent_id=SYSTEM_ACTOR)
-    elif case == "owner":
-        actor = EventActor(user_id=owner.user_id)
-        caller = replace(caller, user_id=owner.user_id)
-    if case in ("other_recipient", "singleton_other_recipient"):
-        recipient = uuid.uuid4().hex
-        conversations.create_conversation(conversation_id=recipient, project_id=owner.project.id)
-    event, input_id = saved_ticket_digest(
-        factory,
-        owner.project.id,
-        source["id"],
-        recipient,
-        actor,
-        singleton=case in ("singleton", "singleton_other_recipient", "unverified_singleton"),
-        server_delivery=case not in ("unverified_batch", "unverified_singleton"),
-    )
-    if case in ("other_recipient", "singleton_other_recipient"):
-        # Matching input content/id in another session cannot replace its reservation.
-        assert caller.source_session_id is not None
-        conversations.append(
-            caller.source_session_id,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id="delivered-turn",
-                    stable_id=input_id,
-                    data=MessageData(role="user", content=[]).model_copy(
-                        update={"ticket_delivery": caller.source_session_id}
-                    ),
-                    created_by=actor.user_id,
-                )
-            ],
-        )
-    if case.startswith(("later_", "window_")):
-        count = (
-            follow_ups.RECENT_INPUT_ITEMS - (case == "window_boundary")
-            if case.startswith("window_")
-            else 1
-        )
-        conversations.append(
-            recipient,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id=PENDING_INPUT_RESPONSE_ID
-                    if case == "later_pending_user"
-                    else "subsequent-turn",
-                    data=MessageData(
-                        role="user"
-                        if case in ("later_user", "later_pending_user")
-                        else "assistant",
-                        agent=None if case in ("later_user", "later_pending_user") else "agent",
-                        content=[],
-                    ).model_copy(
-                        update={
-                            "execution_input": (
-                                None
-                                if case == "later_legacy_assistant"
-                                else case == "later_assistant_input"
-                            )
-                        }
-                    ),
-                    created_by=actor.user_id
-                    if case in ("later_user", "later_pending_user", "later_authored_assistant")
-                    else None,
-                )
-                for _ in range(count)
-            ],
-        )
-    if case in ("slash_input", "terminal_input"):
-        conversations.append(
-            recipient,
-            [
-                NewConversationItem(
-                    type="slash_command" if case == "slash_input" else "terminal_command",
-                    response_id="subsequent-turn",
-                    data=SlashCommandData(agent="agent", name="skill", arguments="")
-                    if case == "slash_input"
-                    else TerminalCommandData(kind="input", input="pwd"),
-                    created_by=actor.user_id,
-                )
-            ],
-        )
-    if case == "different_actor":
-        caller = replace(caller, user_id=owner.user_id)
-    if case == "other_source":
-        source = tickets.create_ticket(factory, owner, title="Another source")
-    if case == "old_input":
-        saved = conversations.get_item(recipient, input_id)
-        assert saved is not None
-        monkeypatch.setattr(follow_ups, "now_epoch", lambda: saved.created_at + 301)
-    if case in ("old_event", "future_event", "unsettled", "malformed", "no_reservation"):
-        with factory.tickets._session_immediate("prepare_followup_event") as session:
-            row = ticket_store.get_envelope_row(
-                session,
-                SqlProjectTicketEvent,
-                (0, event.project_id, event.ticket_id, event.id),
-            )
-            if case == "old_event":
-                row.created_at -= follow_ups.EVENT_MAX_AGE_SECONDS + 1
-            elif case == "future_event":
-                row.created_at += 30
-            elif case == "unsettled":
-                row.notification_state = ticket_store.NOTIFICATION_BATCH_PENDING
-            else:
-                payload = dict(row.payload)
-                if case == "malformed":
-                    payload[ticket_store.BATCH_PAYLOAD_KEY] = {"version": "bad"}
-                else:
-                    payload.pop(ticket_store.BATCH_PAYLOAD_KEY)
-                row.payload = payload
-                ticket_store.flush_envelope_rows(session)
-    if case in ("missing_input", "pending_input", "input_author"):
-        with factory.tickets._engine.begin() as connection:
-            statement = (
-                sa.delete(SqlConversationItem)
-                if case == "missing_input"
-                else sa.update(SqlConversationItem).values(
-                    **(
-                        {"response_id": PENDING_INPUT_RESPONSE_ID}
-                        if case == "pending_input"
-                        else {"created_by": "other@example.test"}
-                    )
-                )
-            )
-            connection.execute(
-                statement.where(
-                    SqlConversationItem.conversation_id == recipient,
-                    SqlConversationItem.id == input_id,
-                )
-            )
-    with recorded_statements(db_uri) as statements:
-        result = tickets.create_ticket(
-            factory,
-            caller,
-            title="Follow-up",
-            source_ticket_id=source["id"],
-            source_event_id=None
-            if case == "no_evidence"
-            else (uuid.uuid4().hex if case == "missing_event" else event.id),
-            follow_up_for="caller" if case == "explicit_caller" else None,
-        )
-    verified = case in (
-        "batch",
-        "singleton",
-        "system",
-        "owner",
-        "later_assistant",
-        "window_boundary",
-    )
-    assert (
-        result["requested_by"]
-        == result["owner_id"]
-        == (source["owner_id"] if verified else caller.user_id)
-    )
-    created = factory.tickets.list_events(owner.project.id, result["id"], limit=1).items[0]
-    assert created.actor == caller.actor
-    assert created.payload["follow_up_for"] == ("source_owner" if verified else "caller")
-    assert created.payload.get("source_event_id") == (event.id if verified else None)
-    event_reads = [sql for sql in statements if "FROM project_ticket_events" in sql]
-    # _with_ask reads the newly created ticket; proof adds at most one keyed event read.
-    assert len(event_reads) <= (1 if case in ("explicit_caller", "no_evidence") else 2)
-    input_reads = [sql for sql in statements if "FROM conversation_items" in sql]
-    assert len(input_reads) <= (0 if case in ("explicit_caller", "no_evidence") else 2)
-    assert all(
-        "ORDER BY conversation_items.position DESC" in sql and "LIMIT" in sql
-        for sql in input_reads
-    )
 
 
 def test_ticket_number_backfill_is_bounded_ordered_and_resumable(

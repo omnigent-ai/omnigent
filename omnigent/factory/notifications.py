@@ -115,7 +115,6 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
     TicketValueTooLargeError,
     notification_batch,
-    notification_singleton_input_id,
     notification_singleton_recipient,
 )
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
@@ -1132,8 +1131,13 @@ class FactoryNotifications:
             return True
         return await self._deliver_batch(project, batch)
 
+    @staticmethod
+    def _singleton_input_id(event: TicketEvent) -> str:
+        key = f"factory-digest-singleton-v1:{event.workspace_id}:{event.project_id}:{event.id}"
+        return hashlib.sha256(key.encode()).hexdigest()[:32]
+
     def _singleton_retry_key(self, event: TicketEvent) -> tuple[int, str, str]:
-        return event.workspace_id, event.project_id, notification_singleton_input_id(event)
+        return event.workspace_id, event.project_id, self._singleton_input_id(event)
 
     async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:
         return await self._deliver_digest(project, batch, batch.input_id)

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
@@ -436,14 +436,6 @@ class MessageData(BaseModel):
     is_meta: bool = Field(default=False, exclude_if=lambda value: value is False)
     user_authored: bool = Field(default=False, exclude_if=lambda value: value is False)
     origin: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    # Server-owned recipient of an automatic ticket delivery, never accepted from input.
-    ticket_delivery: SkipJsonSchema[str | None] = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    # True for forwarded input, False for trusted runner output; None is unverified.
-    execution_input: SkipJsonSchema[bool | None] = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     interrupted: bool = Field(default=False, exclude_if=lambda value: value is False)
     stream_message_id: str | None = None
@@ -457,16 +449,6 @@ class MessageData(BaseModel):
     def reject_framework_blocks(cls, content: list[dict[str, Any]]) -> list[dict[str, Any]]:
         reject_authored_framework_notices(content)
         return content
-
-    @field_validator("ticket_delivery", mode="before")
-    @classmethod
-    def read_stored_ticket_delivery(cls, value: Any, info: ValidationInfo) -> Any:
-        return value if info.context and info.context.get("from_storage") else None
-
-    @field_validator("execution_input", mode="before")
-    @classmethod
-    def read_stored_execution_input(cls, value: Any, info: ValidationInfo) -> Any:
-        return value if info.context and info.context.get("from_storage") else None
 
     @field_validator("phase", "origin", mode="before")
     @classmethod
@@ -1009,9 +991,7 @@ NON_CONTENT_ITEM_TYPES: frozenset[str] = frozenset(
 )
 
 
-def parse_item_data(
-    item_type: str, raw: dict[str, Any], *, from_storage: bool = False
-) -> ItemData:
+def parse_item_data(item_type: str, raw: dict[str, Any]) -> ItemData:
     """
     Parse a raw dict into the appropriate ItemData model.
 
@@ -1020,14 +1000,13 @@ def parse_item_data(
     :param item_type: The item type string, e.g. ``"message"``,
         ``"function_call"``.
     :param raw: The raw dict from the DB ``data`` column.
-    :param from_storage: Retain server-owned provenance only when decoding stored rows.
     :returns: A validated ItemData instance.
     :raises ValueError: If ``item_type`` is unknown.
     """
     cls = ITEM_TYPE_TO_DATA_CLS.get(item_type)
     if cls is None:
         raise ValueError(f"unknown item type: {item_type!r}")
-    return cls.model_validate(raw, context={"from_storage": from_storage})  # type: ignore[return-value]
+    return cls(**raw)  # type: ignore[return-value]
 
 
 def _validate_type_matches_data(item_type: str, data: ItemData) -> None:
@@ -1170,9 +1149,7 @@ class ConversationItem(BaseModel):
             "type": self.type,
             "status": self.status,
             "created_at": self.created_at,
-            **self.data.model_dump(
-                exclude_none=True, by_alias=True, exclude={"ticket_delivery", "execution_input"}
-            ),
+            **self.data.model_dump(exclude_none=True, by_alias=True),
             # created_by is present only for human-authored items;
             # omitted (not null) for agent/tool/system messages so the
             # two stay distinguishable, matching exclude_none above.

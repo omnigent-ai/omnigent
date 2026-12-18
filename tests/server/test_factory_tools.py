@@ -361,7 +361,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
         tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_create"
     )
     assert "source_ticket_id" in create_schema["inputSchema"]["properties"]
-    assert "source_event_id" in create_schema["inputSchema"]["properties"]
+    assert "follow_up_for" in create_schema["inputSchema"]["properties"]
     assert "source_ticket_id" not in create_schema["inputSchema"].get("required", [])
     failed, follow_up = await _call(
         client, agent, "ticket_create", title="Follow-up", source_ticket_id=ticket["id"]

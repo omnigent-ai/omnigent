@@ -198,13 +198,12 @@ answer is not an approval or sign-off.
 - Split work into separate tickets only for outcomes tracked on their own, and connect
   them with `related_ids`. A link implies no order or blocking;
   `omnigent_factory__ticket_related` lists them.
-- For an automatic follow-up, pass `source_ticket_id` and its triggering `source_event_id`
-  from `omnigent_factory__ticket_events` to `omnigent_factory__ticket_create`.
-  The source must be in this project. A verified recent digest for this session uses its
-  owner for both requester and owner; missing or unverified delivery uses the caller.
-  The source is related. Direct and legacy deliveries without a reservation use the caller.
+- When you decide to extend an existing ticket, pass its `source_ticket_id` to
+  `omnigent_factory__ticket_create`. The server uses that ticket's current owner for
+  both requester and owner, and relates the source. The source must be in this project.
   When a person explicitly requests the new ticket, also pass `follow_up_for="caller"`
-  to use the person this session acts for as requester and owner. Never substitute an
+  to use the person this session acts for. Choose from the current request context;
+  a source link alone does not mean a human request was autonomous. Never supply an
   arbitrary user identity; if someone else asked, name them in the description.
 - When you file for someone else, such as a person in Slack, say who asked in the
   description.

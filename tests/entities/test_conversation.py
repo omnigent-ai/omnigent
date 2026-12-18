@@ -8,7 +8,6 @@ from omnigent.entities.conversation import (
     ConversationItem,
     MessageData,
     humanize_mention_markers,
-    parse_item_data,
     synthesize_conversation_title,
 )
 
@@ -39,27 +38,6 @@ def test_to_api_dict_omits_created_by_when_none() -> None:
     """Agent/system items omit ``created_by`` so they stay distinguishable."""
     api = _message_item(None).to_api_dict()
     assert "created_by" not in api
-
-
-@pytest.mark.parametrize("execution_input", [True, False])
-def test_ticket_delivery_provenance_is_storage_only(execution_input: bool) -> None:
-    raw = {
-        "role": "user",
-        "content": [],
-        "ticket_delivery": "recipient",
-        "execution_input": execution_input,
-    }
-    assert MessageData.model_validate(raw).ticket_delivery is None
-    assert parse_item_data("message", raw).ticket_delivery is None
-    stored = parse_item_data("message", raw, from_storage=True)
-    assert stored.ticket_delivery == "recipient"
-    assert stored.execution_input is execution_input
-    assert MessageData.model_validate(raw).execution_input is None
-    assert parse_item_data("message", raw).execution_input is None
-    item = _message_item("author@example.test").model_copy(update={"data": stored})
-    assert "ticket_delivery" not in item.to_api_dict()
-    assert "execution_input" not in item.to_api_dict()
-    assert MessageData.model_validate(stored.model_dump()).ticket_delivery is None
 
 
 def test_to_api_dict_exposes_interrupted_assistant_marker() -> None:

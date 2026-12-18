@@ -31,7 +31,6 @@ from omnigent.entities import Conversation
 from omnigent.entities import Policy as StoredPolicy
 from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.harness_aliases import session_harness as _session_harness
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
@@ -164,6 +163,28 @@ def _required_approval_specs(
     if canonicalize_harness(harness) in _UNREVIEWED_REMINDER_HARNESSES:
         return (_ASK_ON_ADD_POLICY_SPEC, _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC)
     return _REQUIRED_APPROVAL_SPECS
+
+
+def _session_harness(conversation: Conversation | None, spec: AgentSpec) -> str | None:
+    """
+    The harness *conversation* runs, as the server resolves a native session's.
+
+    A native wrapper's label wins, since a wrapper-only session can keep a non-native
+    agent declaration; then the session's harness override, then the agent's executor.
+
+    :param conversation: The refreshed conversation row, or ``None`` when there is none.
+    :param spec: The agent spec the session runs, the child's for a sub-agent.
+    :returns: The harness, e.g. ``"claude-native"``.
+    """
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
+
+    if conversation is None:
+        return spec.executor.harness_kind
+    wrapper = native_coding_agent_for_wrapper_label(conversation.labels.get(WRAPPER_LABEL_KEY))
+    if wrapper is not None:
+        return wrapper.harness
+    return conversation.harness_override or spec.executor.harness_kind
 
 
 # The policy caches below are pure caches over the DB and are reached from

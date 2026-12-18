@@ -149,68 +149,6 @@ def _stub_runner(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("denied", [False, True])
-async def test_posted_assistant_output_preserves_policy_and_persistence(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, db_uri: str, denied: bool
-) -> None:
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-
-    forwarded: list[dict[str, Any]] = []
-    runner = _stub_runner(monkeypatch, forwarded)
-    evaluated = []
-
-    async def output_policy(session_id, conversation, body, *args, **kwargs):
-        evaluated.append(body.data["content"])
-        if denied:
-            return {
-                "verdict": "deny",
-                "reason": "output gated",
-                "_denied_body": SessionEventInput(
-                    type="message",
-                    data={
-                        "role": "assistant",
-                        "agent": "agent",
-                        "content": [
-                            {"type": "output_text", "text": "[Denied by policy: output gated]"}
-                        ],
-                    },
-                ),
-            }
-        return None
-
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_events._evaluate_output_policy", output_policy
-    )
-    try:
-        agent = await create_test_agent(client)
-        create = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
-        assert create.status_code == 201, create.text
-        session_id = create.json()["id"]
-        content = [{"type": "output_text", "text": "Assistant output"}]
-        response = await client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={
-                "type": "message",
-                "data": {"role": "assistant", "agent": "agent", "content": content},
-            },
-        )
-        assert response.status_code == 202, response.text
-        assert evaluated == [content]
-        messages = SqlAlchemyConversationStore(db_uri).list_items(session_id).data
-        assert len(messages) == 1
-        assert messages[0].data.content == (
-            [{"type": "output_text", "text": "[Denied by policy: output gated]"}]
-            if denied
-            else content
-        )
-        assert messages[0].data.execution_input is True
-        assert messages[0].data.ticket_delivery is None
-        assert any(turn.get("type") == "message" for turn in forwarded)
-    finally:
-        await runner.aclose()
-
-
-@pytest.mark.asyncio
 async def test_web_send_persists_under_its_stable_id_and_dedupes_a_retry(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
