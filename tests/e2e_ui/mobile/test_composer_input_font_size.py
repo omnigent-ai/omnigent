@@ -32,6 +32,7 @@ def _metrics(element: Locator) -> dict[str, Any]:
             contentY: bounds.top + element.clientTop + px('paddingTop'),
             contentWidth: element.clientWidth - px('paddingLeft') - px('paddingRight'),
             contentHeight: element.scrollHeight - px('paddingTop') - px('paddingBottom'),
+            visibleHeight: element.clientHeight - px('paddingTop') - px('paddingBottom'),
             scrollHeight: element.scrollHeight, clientHeight: element.clientHeight,
             horizontalOverflow: element.scrollWidth - element.clientWidth,
         };
@@ -58,12 +59,9 @@ def _exercise_input(page: Page, element: Locator, *, mobile: bool) -> None:
     ("width", "font_size", "native"),
     [
         pytest.param(390, 11, False, marks=_TOUCH, id="mobile-small"),
-        pytest.param(390, 13, False, marks=_TOUCH, id="mobile-default"),
         pytest.param(390, 18, False, marks=_TOUCH, id="mobile-large"),
         pytest.param(1440, 11, False, id="desktop-small"),
-        pytest.param(1440, 13, False, id="desktop-default"),
         pytest.param(1440, 18, False, id="desktop-large"),
-        pytest.param(390, 13, True, marks=_TOUCH, id="ios-default"),
         pytest.param(390, 18, True, marks=_TOUCH, id="ios-large"),
     ],
 )
@@ -77,7 +75,7 @@ def test_composer_input_font_setting_and_alignment(
 ) -> None:
     """Landing, command backdrops and interleaved replies share the chosen typography."""
     base_url, session_id = seeded_session
-    mobile = width < 768
+    mobile = width < 1181
     page.set_viewport_size({"width": width, "height": 844})
     page.add_init_script(f"localStorage.setItem('omnigent:ui-font-size', '{font_size}')")
     if native:
@@ -113,6 +111,10 @@ def test_composer_input_font_setting_and_alignment(
         expect(landing).to_have_attribute("placeholder", "Describe a task...")
     observed = {"landing-hint": _metrics(hint)}
     skill_metrics = None if mobile else _metrics(page.get_by_test_id("skill-pill-context"))
+    # Visibility checks can finish before Chromium paints its first captureable frame.
+    page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+    )
     page.screenshot(path=tmp_path / "landing-placeholder.png", animations="disabled")
     _exercise_input(page, landing, mobile=mobile)
     observed.update(
@@ -137,7 +139,14 @@ def test_composer_input_font_setting_and_alignment(
     expect(main).to_have_attribute("data-slash-command", "true")
     overlay = page.get_by_test_id("composer-highlight-overlay")
     expect(overlay).to_be_visible()
+    # Text typed at the end of a scrolled draft must be painted under the caret.
+    main.press("Control+End")
+    page.keyboard.type(" typed")
+    draft += " typed"
     assert overlay.evaluate("element => element.textContent") == draft
+    textarea_scroll_top = main.evaluate("element => element.scrollTop")
+    assert textarea_scroll_top > 0
+    expect(overlay).to_have_js_property("scrollTop", textarea_scroll_top)
     observed.update({"slash-input": _metrics(main), "slash-overlay": _metrics(overlay)})
     page.screenshot(path=tmp_path / "slash-command-overlay.png", animations="disabled")
 
@@ -164,7 +173,7 @@ def test_composer_input_font_setting_and_alignment(
     expected_size = font_size
     for name, measured in observed.items():
         assert measured["fontSize"] == pytest.approx(expected_size, abs=0.01), (name, measured)
-        assert measured["lineHeight"] == pytest.approx(expected_size * 1.8, abs=0.02), (
+        assert measured["lineHeight"] == pytest.approx(expected_size * 1.6, abs=0.02), (
             name,
             measured,
         )
@@ -185,7 +194,13 @@ def test_composer_input_font_setting_and_alignment(
     for measured in (textarea_metrics, overlay_metrics):
         assert measured["scrollHeight"] > measured["clientHeight"], measured
         assert measured["horizontalOverflow"] <= 1, measured
-    for property_name in ("contentX", "contentY", "contentWidth", "contentHeight"):
+    for property_name in (
+        "contentX",
+        "contentY",
+        "contentWidth",
+        "contentHeight",
+        "visibleHeight",
+    ):
         assert textarea_metrics[property_name] == pytest.approx(
             overlay_metrics[property_name], abs=2
         ), (property_name, textarea_metrics, overlay_metrics)

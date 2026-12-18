@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import { rankedSlashCommandNames } from "@/components/SlashCommandMenu";
 
 function commandContinuationLength(token: string | undefined, tokenSuffix: string, cmd: string) {
@@ -23,7 +24,6 @@ const NO_LABELS: Readonly<Record<string, string>> = {};
 export interface SlashCompletionKeyEvent {
   key: string;
   shiftKey: boolean;
-  altKey?: boolean;
   preventDefault: () => void;
 }
 
@@ -44,9 +44,11 @@ export interface UseSlashCompletionOptions {
   commands: Record<string, string>;
   /** Explicit skill inventory, including names that collide with built-ins. */
   skills: Record<string, string>;
+  /** Built-in names that also occur in the leading skill inventory. */
+  builtinNames?: ReadonlySet<string>;
   /** Skill display names by prefixed command; a query may match either. */
   labels?: Readonly<Record<string, string>>;
-  textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  textareaRef?: RefObject<ComposerTextTarget | null>;
   /**
    * The command prefix this surface's inventory uses ("$" for codex-native,
    * "/" otherwise). "/" always opens the menu as well.
@@ -85,7 +87,7 @@ export interface UseSlashCompletionResult {
   /** Display names the ranking matched against, for the menu to reuse. */
   labels: Readonly<Record<string, string>>;
   inline: boolean;
-  onSelectionChange: (element: HTMLTextAreaElement) => void;
+  onSelectionChange: (element: ComposerTextTarget) => void;
   complete: (cmd: string) => { text: string; caret: number };
   /** Whether the suggestions menu is open. */
   open: boolean;
@@ -113,6 +115,7 @@ export function useSlashCompletion({
   text,
   commands,
   skills,
+  builtinNames: leadingBuiltinNames,
   labels = NO_LABELS,
   textareaRef,
   prefix,
@@ -144,7 +147,11 @@ export function useSlashCompletion({
   const builtinNames = new Set(
     Object.keys(commands).filter((name) => !Object.hasOwn(skills, name)),
   );
+  if (!inline) leadingBuiltinNames?.forEach((name) => builtinNames.add(name));
   const menuCommands = inline ? skills : commands;
+  const menuLabels = inline
+    ? labels
+    : Object.fromEntries(Object.entries(labels).filter(([name]) => !builtinNames.has(name)));
   const baseOpen = Boolean(hasPrefix) && caret === selectionEnd && /^[\w:-]*$/.test(tokenSuffix);
   const isDismissed =
     dismissed?.text === text && dismissed.start === start && dismissed.end === end;
@@ -161,7 +168,7 @@ export function useSlashCompletion({
   // Kept in sync with what the menu renders so keyboard nav indexes into
   // the same list.
   const baseMatches = baseOpen
-    ? rankedSlashCommandNames(menuCommands, baseQuery, builtinNames, labels)
+    ? rankedSlashCommandNames(menuCommands, baseQuery, builtinNames, menuLabels)
     : [];
   const query = open ? baseQuery : "";
   const matches = open ? baseMatches : [];
@@ -228,8 +235,7 @@ export function useSlashCompletion({
       if (
         !shouldPreferSendOverCompletion &&
         (e.key === "Tab" ||
-          // Alt+Enter is no completion chord (nor a newline); it does nothing.
-          (e.key === "Enter" && !e.shiftKey && !e.altKey && (!mobile || mobileEnterCompletes))) &&
+          (e.key === "Enter" && !e.shiftKey && (!mobile || mobileEnterCompletes))) &&
         index >= 0
       ) {
         e.preventDefault();
@@ -240,7 +246,7 @@ export function useSlashCompletion({
     return false;
   }
 
-  function onSelectionChange(element: HTMLTextAreaElement) {
+  function onSelectionChange(element: ComposerTextTarget) {
     const next = { text: element.value, start: element.selectionStart, end: element.selectionEnd };
     setSelection((previous) =>
       previous?.text === next.text && previous.start === next.start && previous.end === next.end
@@ -275,7 +281,7 @@ export function useSlashCompletion({
     commands: menuCommands,
     inline,
     builtinNames,
-    labels,
+    labels: menuLabels,
     onSelectionChange,
     complete: (cmd) => {
       const consumedContinuation = commandContinuationLength(token, tokenSuffix, cmd);

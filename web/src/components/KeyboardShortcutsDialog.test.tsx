@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
 
 import {
   KeyboardShortcutsDialog,
@@ -7,6 +8,8 @@ import {
   openKeyboardShortcuts,
 } from "./KeyboardShortcutsDialog";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
+import { useMarkPanesViewFallback } from "@/shell/panesViewGate";
+import { useChatStore } from "@/store/chatStore";
 
 // The pinned-session row shows in both shells; only its chord differs (Alt in
 // the browser). Default the mock to browser (false); flip per-test for native.
@@ -17,12 +20,18 @@ const supportsDesktopCommands = vi.fn(() => false);
 const contentSearchEnabled = vi.fn(() => false);
 const gridsEnabled = vi.fn(() => false);
 const splitTerminalEnabled = vi.fn(() => false);
+const panesViewEnabled = vi.fn(() => false);
+const siblingSessionsEnabled = vi.fn(() => false);
+const quickPickEnabled = vi.fn(() => false);
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({
+    sibling_sessions: siblingSessionsEnabled(),
     features: {
       workspace_content_search: contentSearchEnabled(),
       grid_sessions_display_ui: gridsEnabled(),
       splittable_terminal_view_ui: splitTerminalEnabled(),
+      workspace_sidebar_v2: panesViewEnabled(),
+      quick_pick_palette: quickPickEnabled(),
     },
   }),
 }));
@@ -31,9 +40,12 @@ vi.mock("@/lib/nativeBridge", () => ({
   isElectronShell: () => isElectronShell(),
   supportsBrowser: () => supportsBrowser(),
   supportsDesktopCommands: () => supportsDesktopCommands(),
+  shellRoutesDesktopCommands: () => false,
   // DialogContent (rendered here) reads isIOSShell to size modals for the iOS
   // keyboard; this suite exercises the browser path, so it's always false.
   isIOSShell: () => false,
+  // The panes view's gate reads these; this suite is a desktop browser.
+  isAndroidShell: () => false,
 }));
 
 beforeEach(() => {
@@ -44,6 +56,9 @@ beforeEach(() => {
   contentSearchEnabled.mockReturnValue(false);
   gridsEnabled.mockReturnValue(false);
   splitTerminalEnabled.mockReturnValue(false);
+  panesViewEnabled.mockReturnValue(false);
+  siblingSessionsEnabled.mockReturnValue(false);
+  quickPickEnabled.mockReturnValue(false);
   localStorage.clear();
 });
 afterEach(() => {
@@ -64,11 +79,12 @@ function keysFor(label: string): string[] {
 }
 
 describe("KeyboardShortcutsList composer rows", () => {
-  it("shows Enter to send and Shift+Enter for a new line by default", () => {
+  it("shows Enter to send and Shift+Enter or Alt+Enter for a new line by default", () => {
     render(<KeyboardShortcutsList />);
 
     expect(keysFor("Send message")).toEqual(["↵"]);
-    expect(keysFor("New line in message")).toEqual(["⇧", "↵"]);
+    expect(keysFor("New line in message")).toEqual(["⇧", "↵", "Alt", "↵"]);
+    expect(screen.getByText("New line in message").closest("li")).toHaveTextContent("⇧↵orAlt↵");
   });
 
   it("shows Ctrl+Enter to send and Enter for a new line in alternate mode", () => {
@@ -79,11 +95,11 @@ describe("KeyboardShortcutsList composer rows", () => {
     expect(keysFor("New line in message")).toEqual(["↵"]);
   });
 
-  it("does not advertise inactive composer chords on touch-primary devices", () => {
+  it("does not advertise inactive composer chords in the mobile layout", () => {
     const matchMedia = window.matchMedia;
     vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
       ...matchMedia(query),
-      matches: query.includes("pointer: coarse"),
+      matches: query.includes("max-width"),
     }));
     render(<KeyboardShortcutsList />);
 
@@ -94,7 +110,11 @@ describe("KeyboardShortcutsList composer rows", () => {
 
 describe("KeyboardShortcutsList settings layout", () => {
   it("groups shortcut rows into settings cards", () => {
-    render(<KeyboardShortcutsList variant="settings" />);
+    render(
+      <MemoryRouter>
+        <KeyboardShortcutsList variant="settings" />
+      </MemoryRouter>,
+    );
 
     const heading = screen.getByRole("heading", { name: "General" });
     const list = heading.closest("section")?.querySelector("ul");
@@ -130,16 +150,57 @@ describe("KeyboardShortcutsDialog", () => {
     expect(keysFor("Split terminal down")).toEqual(["Ctrl", "Alt", "-"]);
   });
 
+  it("leaves the classic Split terminal keys out where the panes view splits with its own", () => {
+    splitTerminalEnabled.mockReturnValue(true);
+    panesViewEnabled.mockReturnValue(true);
+    render(<KeyboardShortcutsList />);
+    expect(screen.queryByText("Split terminal right")).toBeNull();
+    expect(screen.queryByText("Split terminal down")).toBeNull();
+    // The panes view still moves between its panes with these.
+    expect(keysFor("Focus next pane")).toEqual(["Ctrl", "Alt", "⇧", "]"]);
+  });
+
+  it("lists the classic Split terminal keys again where the open session's panes view fell back", () => {
+    splitTerminalEnabled.mockReturnValue(true);
+    panesViewEnabled.mockReturnValue(true);
+    useChatStore.setState({ conversationId: "conv_fallback" });
+    function FallbackShown() {
+      useMarkPanesViewFallback("conv_fallback");
+      return null;
+    }
+    render(
+      <>
+        <FallbackShown />
+        <KeyboardShortcutsList />
+      </>,
+    );
+    expect(keysFor("Split terminal right")).toEqual(["Ctrl", "Alt", "⇧", "\\"]);
+    useChatStore.setState({ conversationId: null });
+  });
+
   it("advertises the session-search chord without taking the Print shortcut", () => {
     render(<KeyboardShortcutsList />);
     expect(keysFor("Find a session by name")).toEqual(["Ctrl", "Alt", "S"]);
   });
 
+  it("shows Add nested agent only when sibling sessions are available", () => {
+    const { rerender } = render(<KeyboardShortcutsList />);
+    expect(screen.queryByText("Add nested agent")).toBeNull();
+    siblingSessionsEnabled.mockReturnValue(true);
+    rerender(<KeyboardShortcutsList />);
+    expect(keysFor("Add nested agent")).toEqual(["Ctrl", "Alt", "A"]);
+  });
+
   it("keeps native new-session keys and updates the Settings reference", () => {
-    const { rerender } = render(<KeyboardShortcutsList variant="settings" />);
+    const settingsList = () => (
+      <MemoryRouter>
+        <KeyboardShortcutsList variant="settings" />
+      </MemoryRouter>
+    );
+    const { rerender } = render(settingsList());
     expect(keysFor("Start a new session")).toEqual(["Ctrl", "Shift", "O"]);
     isNativeShell.mockReturnValue(true);
-    rerender(<KeyboardShortcutsList variant="settings" />);
+    rerender(settingsList());
     expect(keysFor("Start a new session")).toEqual(["Ctrl", "N"]);
     expect(keysFor("Toggle conversations sidebar")).toEqual(["Ctrl", "B"]);
     expect(keysFor("Toggle workspace sidebar")).toEqual(["Ctrl", "⇧", "B"]);
@@ -161,14 +222,15 @@ describe("KeyboardShortcutsDialog", () => {
     expect(screen.getByText("Open command palette")).toBeTruthy();
     expect(keysFor("Open Settings")).toEqual(["Ctrl", "Alt", ","]);
     expect(keysFor("Rename current session")).toEqual(["Ctrl", "Alt", "R"]);
+    expect(keysFor("Mark current session unread or read")).toEqual(["Ctrl", "Alt", "U"]);
     expect(screen.getByText("Show keyboard shortcuts")).toBeTruthy();
     expect(screen.getByText("Send message")).toBeTruthy();
     expect(keysFor("Open model picker")).toEqual(["Ctrl", "⇧", "M"]);
     expect(keysFor("Cycle permission mode (in session)")).toEqual(["⇧", "Tab"]);
     expect(screen.getByText("Recall previous prompt")).toBeTruthy();
-    expect(screen.getByText("Go back")).toBeTruthy();
-    expect(keysFor("Go back")).toEqual(["Ctrl", "["]);
-    expect(keysFor("Go forward")).toEqual(["Ctrl", "]"]);
+    // A browser tab keeps its own Back and Forward.
+    expect(screen.queryByText("Go back")).toBeNull();
+    expect(screen.queryByText("Go forward")).toBeNull();
     expect(keysFor("Toggle Chat / Terminal view")).toEqual(["Ctrl", "Alt", "\\"]);
     expect(screen.getByText("Toggle conversations sidebar")).toBeTruthy();
     expect(screen.getByText("Toggle workspace sidebar")).toBeTruthy();
@@ -213,24 +275,38 @@ describe("KeyboardShortcutsDialog", () => {
   it("shows the pinned-session shortcut with the Alt chord in a plain browser", () => {
     render(<KeyboardShortcutsDialog />);
     toggleViaHotkey();
-    const row = screen.getByText("Jump to a sidebar session (1–10)").closest("li");
+    const row = screen.getByText("Jump to a sidebar session (1–9)").closest("li");
     expect(row).toBeTruthy();
-    // Browser chord adds Alt (jsdom navigator is non-mac → "Alt") + the 1…0 chip.
+    // Browser chord adds Alt (jsdom navigator is non-mac → "Alt") + the 1…9 chip.
     expect(within(row!).getByText("Alt")).toBeTruthy();
-    expect(within(row!).getByText("1…0")).toBeTruthy();
+    expect(within(row!).getByText("1…9")).toBeTruthy();
   });
 
   it("shows the pinned-session shortcut without Alt in the Electron shell", () => {
     isNativeShell.mockReturnValue(true);
     render(<KeyboardShortcutsDialog />);
     toggleViaHotkey();
-    const row = screen.getByText("Jump to a sidebar session (1–10)").closest("li");
+    const row = screen.getByText("Jump to a sidebar session (1–9)").closest("li");
     expect(row).toBeTruthy();
     expect(within(row!).queryByText("Alt")).toBeNull();
-    expect(within(row!).getByText("1…0")).toBeTruthy();
+    expect(within(row!).getByText("1…9")).toBeTruthy();
   });
 
-  it("shows the recent-session switcher only in Electron", () => {
+  it("lists Next and Previous session for Ctrl+Tab in Electron with quick_pick_palette on", () => {
+    isNativeShell.mockReturnValue(true);
+    isElectronShell.mockReturnValue(true);
+    const { rerender } = render(<KeyboardShortcutsList />);
+    expect(keysFor("Switch recent sessions")).toEqual(["Ctrl", "Tab"]);
+    expect(screen.queryByText("Next session")).toBeNull();
+
+    quickPickEnabled.mockReturnValue(true);
+    rerender(<KeyboardShortcutsList />);
+    expect(screen.queryByText("Switch recent sessions")).toBeNull();
+    expect(keysFor("Next session")).toEqual(["Ctrl", "Tab"]);
+    expect(keysFor("Previous session")).toEqual(["Ctrl", "⇧", "Tab"]);
+  });
+
+  it("shows the recent-session switcher and Back/Forward only in Electron", () => {
     const { rerender } = render(<KeyboardShortcutsList />);
     expect(screen.queryByText("Switch recent sessions")).toBeNull();
 
@@ -238,6 +314,8 @@ describe("KeyboardShortcutsDialog", () => {
     isElectronShell.mockReturnValue(true);
     rerender(<KeyboardShortcutsList />);
     expect(keysFor("Switch recent sessions")).toEqual(["Ctrl", "Tab"]);
+    expect(keysFor("Go back")).toEqual(["Ctrl", "["]);
+    expect(keysFor("Go forward")).toEqual(["Ctrl", "]"]);
     expect(
       screen.getByRole("heading", { name: "Navigation" }).closest("section")?.querySelector("li"),
     ).toHaveTextContent("Switch recent sessions");
@@ -280,19 +358,17 @@ describe("KeyboardShortcutsList question rows", () => {
 
     expect(keysFor("Next question, or submit all answers")).toEqual(["↵"]);
     expect(keysFor("Pick a question option by number")).toEqual(["1…9"]);
-    expect(keysFor("Cancel pending question")).toEqual(["Esc"]);
   });
 
-  it("hides the question keys on touch-primary devices", () => {
+  it("hides the question keys in the mobile layout", () => {
     const matchMedia = window.matchMedia;
     vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
       ...matchMedia(query),
-      matches: query.includes("pointer: coarse"),
+      matches: query.includes("max-width"),
     }));
     render(<KeyboardShortcutsList />);
 
     expect(screen.queryByText("Next question, or submit all answers")).toBeNull();
     expect(screen.queryByText("Pick a question option by number")).toBeNull();
-    expect(screen.queryByText("Cancel pending question")).toBeNull();
   });
 });
