@@ -119,12 +119,20 @@ def test_legacy_approval_predicate_skips_state_read(
 
 @pytest.mark.parametrize("lock_project", [False, True])
 def test_current_project_guard_precedes_ask_and_reuses_project_lock(
-    store: Any, project: str, ticket: Any, lock_project: bool
+    store: Any, project: str, ticket: Any, lock_project: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raised = store.append_event(
         project, ticket.id, kind="ask", payload={"question": "Review?"}, actor=ACTOR
     )
     order = []
+    prepare = ticket_store._prepare_fresh_project_read
+
+    def prepare_before_reads(session: Any, dialect: Any) -> None:
+        assert statements == []
+        order.append("prepare")
+        prepare(session, dialect)
+
+    monkeypatch.setattr(ticket_store, "_prepare_fresh_project_read", prepare_before_reads)
 
     def guard(current: Any) -> None:
         assert current.id == project
@@ -159,7 +167,7 @@ def test_current_project_guard_precedes_ask_and_reuses_project_lock(
             check_project=check if lock_project else None,
             latest_kind="ask",
         )
-    assert order == (["guard", "check", "edit"] if lock_project else ["guard", "edit"])
+    assert order == (["guard", "check", "edit"] if lock_project else ["prepare", "guard", "edit"])
     assert len(statements) == 3
     assert store.get_ticket(project, ticket.id).title == "Guarded edit"
 
@@ -230,42 +238,110 @@ def test_current_project_guard_without_project_lock_rejects_earlier_callback(
     assert statements == []
 
 
-@pytest.mark.parametrize(
-    ("name", "isolation", "supported"),
-    [
-        ("sqlite", "SERIALIZABLE", True),
-        ("mysql", "REPEATABLE READ", True),
-        ("mysql", "READ COMMITTED", True),
-        ("mysql", "SERIALIZABLE", False),
-        ("mysql", "READ UNCOMMITTED", False),
-        ("postgresql", "READ COMMITTED", True),
-        ("postgresql", "REPEATABLE READ", False),
-        ("cockroachdb", "READ COMMITTED", True),
-        ("cockroachdb", "SERIALIZABLE", False),
-        ("postgresql", None, False),
-        ("unknown", "READ COMMITTED", False),
-    ],
-)
-def test_current_project_guard_requires_supported_cached_isolation(
-    name: str, isolation: str | None, supported: bool
+@pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])
+def test_current_project_guard_selects_isolation_without_queries_and_restores_pool(
+    driver: str,
 ) -> None:
-    dialect = SimpleNamespace(name=name, default_isolation_level=isolation)
-    if supported:
-        ticket_store._require_fresh_project_read(dialect)
-    else:
-        with pytest.raises(ticket_store.TicketProjectConflictError, match="isolation"):
-            ticket_store._require_fresh_project_read(dialect)
+    from sqlalchemy.dialects.postgresql.psycopg import PGDialect_psycopg
+    from sqlalchemy.dialects.postgresql.psycopg2 import PGDialect_psycopg2
+    from sqlalchemy.engine import URL, Engine
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import QueuePool
+
+    class DriverConnection:
+        autocommit = False
+        isolation_level = 3
+
+        def set_isolation_level(self, level: int) -> None:
+            self.isolation_level = level
+
+        def rollback(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    # No cursor/execute API: any SQL added to preparation or reset fails this test.
+    raw = DriverConnection()
+    dialect = PGDialect_psycopg() if driver == "psycopg" else PGDialect_psycopg2()
+    dialect.default_isolation_level = "REPEATABLE READ"
+    dialect._isolation_lookup = {"READ COMMITTED": 2, "REPEATABLE READ": 3}
+    engine = Engine(QueuePool(lambda: raw), dialect, URL.create("postgresql+" + driver))
+    try:
+        with engine.connect() as connection:
+            with Session(bind=connection) as session:
+                ticket_store._prepare_fresh_project_read(session, dialect)
+                assert raw.isolation_level == 2
+                assert connection.get_execution_options()["isolation_level"] == "READ COMMITTED"
+                with pytest.raises(ticket_store.TicketProjectConflictError, match="before"):
+                    ticket_store._prepare_fresh_project_read(session, dialect)
+        assert raw.isolation_level == 3
+        with engine.connect():
+            assert raw.isolation_level == 3
+    finally:
+        engine.dispose()
 
 
-def test_current_project_guard_unsupported_isolation_stops_before_project_read(
+def test_current_project_guard_keeps_pg_repeatable_read_edits_fresh(
     store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    check_isolation = ticket_store._require_fresh_project_read
+    from omnigent.db.utils import make_named_managed_session_maker
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    if store._engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL snapshots need a PostgreSQL test database")
+    engine = store._engine.execution_options(isolation_level="REPEATABLE READ")
+    monkeypatch.setattr(
+        store,
+        "_session_immediate",
+        make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.factory.ticket_store", immediate=True
+        ),
+    )
+    store.edit_ticket(
+        project,
+        ticket.id,
+        actor=ACTOR,
+        check_current_project=lambda current: current.id == project,
+        edit=lambda *_args: ticket_store.TicketChange(title="Legacy edit"),
+    )
+    before = store.get_ticket(project, ticket.id)
+    original_ticket_row = ticket_store._ticket_row
+    assert before.title == "Legacy edit"
+
+    def convert_after_ticket_lock(session: Any, *args: Any, **kwargs: Any) -> Any:
+        row = original_ticket_row(session, *args, **kwargs)
+        assert session.connection().get_execution_options()["isolation_level"] == "READ COMMITTED"
+        with store._session_immediate("convert_project_during_legacy_edit") as other:
+            other.get(SqlProject, (0, project)).config = encode_config({"converted": True})
+        return row
+
+    def refuse_converted(current: Any) -> None:
+        assert current.config["converted"] is True
+        raise OmnigentError("Project policy changed", code=ErrorCode.CONFLICT)
+
+    monkeypatch.setattr(ticket_store, "_ticket_row", convert_after_ticket_lock)
+    with pytest.raises(OmnigentError, match="policy changed"):
+        store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            check_current_project=refuse_converted,
+            edit=lambda *_args: pytest.fail("Pre-conversion edit must be refused"),
+        )
+    monkeypatch.setattr(ticket_store, "_ticket_row", original_ticket_row)
+    assert store.get_ticket(project, ticket.id) == before
+
+
+def test_current_project_guard_unsupported_isolation_stops_before_ticket_read(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare = ticket_store._prepare_fresh_project_read
     monkeypatch.setattr(
         ticket_store,
-        "_require_fresh_project_read",
-        lambda _dialect: check_isolation(
-            SimpleNamespace(name="postgresql", default_isolation_level="REPEATABLE READ")
+        "_prepare_fresh_project_read",
+        lambda session, _dialect: prepare(
+            session, SimpleNamespace(name="mysql", default_isolation_level="SERIALIZABLE")
         ),
     )
     with (
@@ -280,7 +356,7 @@ def test_current_project_guard_unsupported_isolation_stops_before_project_read(
             latest_kind="ask",
             edit=lambda *_args: pytest.fail("Unsafe edit"),
         )
-    assert len(statements) == 1
+    assert statements == []
     assert store.get_ticket(project, ticket.id) == ticket
 
 
