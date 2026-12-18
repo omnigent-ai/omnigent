@@ -572,6 +572,37 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
         assert "source role binding is no longer current" in refused.text
 
 
+async def test_a_role_from_another_project_keeps_its_home_binding(board: Any, db_uri: str) -> None:
+    # A role filed in its own project edits another board it may edit, checked against the
+    # binding in its home project, and loses that once its home role moves on.
+    client, app, target = board
+    home = await _project(client, db_uri)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        target, actor_user_id=ALICE, changes={"board_readers": [home]}
+    )
+    worker = await _create(client, home, "Worker")
+    plain = await _create(client, target, "Plain")
+    agent = _agent_in(db_uri, home)
+    source_id = agent[ORCHESTRATION_SOURCE_HEADER]
+    SqlAlchemyConversationStore(db_uri).set_labels(source_id, {PROJECT_IDENTITY_LABEL_KEY: worker})
+    identities = app.state.factory.identities
+    assert identities.set_active_session(home, worker, source_id)
+
+    edited = await client.patch(
+        _url(target, f"/{plain}"), json={"instructions": "From a neighbour."}, headers=agent
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["instructions"] == "From a neighbour."
+
+    replacement = _agent_in(db_uri, home)[ORCHESTRATION_SOURCE_HEADER]
+    assert identities.set_active_session(home, worker, replacement)
+    refused = await client.patch(
+        _url(target, f"/{plain}"), json={"instructions": "Stale."}, headers=agent
+    )
+    assert refused.status_code == 403, refused.text
+    assert "source role binding is no longer current" in refused.text
+
+
 async def test_retired_identities_start_no_sessions_and_the_router_has_a_default(
     board: Any, db_uri: str
 ) -> None:
