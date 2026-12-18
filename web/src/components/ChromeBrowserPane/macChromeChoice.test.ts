@@ -36,7 +36,8 @@ const decide = (facts: Partial<MacChromeFacts>) =>
 describe("decideMacChrome", () => {
   it("shows this Mac's Chrome for an unbound session, binding it here", () => {
     expect(decide({})).toEqual({ kind: "mac", bind: true });
-    expect(decide({ device: null })).toEqual({ kind: "mac", bind: false });
+    // Without its own id this desktop can't be bound, so the agent would never reach it.
+    expect(decide({ device: null })).toEqual({ kind: "retry" });
   });
 
   it("shows this Mac's Chrome for a session already bound here", () => {

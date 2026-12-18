@@ -205,11 +205,75 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
           return false;
         },
       });
-      assert.deepEqual(asked, [{ domains: ["example.com"], profileName: "Work", cookieCount: 2 }]);
+      assert.deepEqual(asked, [
+        {
+          sites: [{ domain: "example.com", count: 2 }],
+          requested: 1,
+          profileName: "Work",
+          cookieCount: 2,
+        },
+      ]);
       assert.equal(result.status, "refused");
       assert.equal(result.reason, "declined");
+      // A no says nothing of which sites had cookies.
+      assert.deepEqual(result.domains, []);
+      assert.deepEqual(result.domains_without_cookies, []);
+      assert.equal(result.source_profile, undefined);
       assert.equal(keychain, false);
       assert.deepEqual(chrome.calls, []);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("names only the sites that have cookies, so decoys can't hide the real ones", async () => {
+    const root = everydayChrome([
+      [".bank.example", "S", "s", true],
+      [".bank.example", "T", "t", true],
+      [".mail.example", "M", "m", true],
+    ]);
+    const asked = [];
+    try {
+      const decoys = Array.from({ length: 8 }, (_, index) => `decoy${index}.example`);
+      await copySignInsToMacChrome({
+        domains: [...decoys, "bank.example", "mail.example"],
+        connect: async () => cookieChrome(),
+        rootDir: root,
+        readPassword: async () => PASSWORD,
+        confirm: async (request) => {
+          asked.push(request);
+          return false;
+        },
+      });
+      assert.deepEqual(asked[0].sites, [
+        { domain: "bank.example", count: 2 },
+        { domain: "mail.example", count: 1 },
+      ]);
+      assert.equal(asked[0].requested, 10);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("asks even when no site has cookies, and a no looks the same", async () => {
+    const root = everydayChrome([[".example.com", "A", "a", true]]);
+    let asked = 0;
+    try {
+      const result = await copySignInsToMacChrome({
+        domains: ["nothing.example"],
+        connect: async () => cookieChrome(),
+        rootDir: root,
+        confirm: async (request) => {
+          asked += 1;
+          assert.equal(request.cookieCount, 0);
+          return false;
+        },
+      });
+      assert.equal(asked, 1);
+      assert.deepEqual(
+        [result.status, result.reason, result.domains_without_cookies],
+        ["refused", "declined", []],
+      );
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

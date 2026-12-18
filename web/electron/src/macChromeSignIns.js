@@ -250,6 +250,28 @@ async function copySignInsToMacChrome({
     domains_without_cookies: without,
     source_profile: profile.name,
   };
+  // Main's own count per site: what the user approves is what has cookies, not the renderer's list.
+  const sitesWithCookies = domains
+    .map((domain) => ({
+      domain,
+      count: [...selected.values()].filter((sitesOfRow) => sitesOfRow.includes(domain)).length,
+    }))
+    .filter((site) => site.count > 0)
+    .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
+  // Asked for every request, cookies or not, and a no says nothing of either: the renderer learns
+  // which sites have cookies only from a copy the user approved.
+  const approved = await confirm({
+    sites: sitesWithCookies,
+    requested: domains.length,
+    profileName: profile.name,
+    cookieCount: selected.size,
+  });
+  if (!approved) {
+    return emptyCopyResult("refused", {
+      reason: "declined",
+      error: "The copy wasn't confirmed, so nothing was copied.",
+    });
+  }
   // Nothing to add, so the Keychain isn't asked either.
   if (selected.size === 0) return emptyCopyResult("ok", base);
   const signingIn = () =>
@@ -257,18 +279,6 @@ async function copySignInsToMacChrome({
       ...base,
       error: "Finish signing in in the Chrome window first, then copy again.",
     });
-  const approved = await confirm({
-    domains,
-    profileName: profile.name,
-    cookieCount: selected.size,
-  });
-  if (!approved) {
-    return emptyCopyResult("refused", {
-      ...base,
-      reason: "declined",
-      error: "The copy wasn't confirmed, so nothing was copied.",
-    });
-  }
   // Chrome is reached before the Keychain is asked, so a refused copy prompts for nothing.
   try {
     await connect();

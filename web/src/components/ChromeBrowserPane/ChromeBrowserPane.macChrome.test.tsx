@@ -8,11 +8,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
 import { resetChromeBrowser } from "./chromeBrowserSetupApi";
-import { chooseMacChrome, type MacChromeChoice, takeOverOnThisMac } from "./macChromeChoice";
+import {
+  chooseMacChrome,
+  type MacChromeChoice,
+  sessionBoundToThisMac,
+  takeOverOnThisMac,
+} from "./macChromeChoice";
 import type * as SetupApiModule from "./chromeBrowserSetupApi";
 import type * as LocalSocketModule from "./macChromeLocalSocket";
 import type { MacChromeViewerBridge } from "@/lib/macChrome";
-import { notifyMacChromeAction } from "@/lib/macChrome";
+import { noteEmbeddedFallback, notifyMacChromeAction } from "@/lib/macChrome";
 import { forgetAgentUsesThisMacChrome } from "./macChromeAgentSessions";
 
 /** A server attach or a Mac viewer port: what the pane sent, and what it hears. */
@@ -63,6 +68,7 @@ vi.mock("@/lib/openLinkInApp", () => ({ openLinkOutsideChromeBrowser: () => true
 vi.mock("./macChromeChoice", () => ({
   chooseMacChrome: vi.fn(),
   takeOverOnThisMac: vi.fn(),
+  sessionBoundToThisMac: vi.fn(async () => true),
 }));
 vi.mock("./chromeBrowserSetupApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SetupApiModule>()),
@@ -235,6 +241,25 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     expect(FakeSocket.server).toHaveLength(0);
     expect(FakeSocket.mac).toHaveLength(1);
     expect(chooseMacChrome).not.toHaveBeenCalled();
+  });
+
+  it("goes back to the host once another Mac took the session", async () => {
+    await act(async () => notifyMacChromeAction("conv_1", "navigate"));
+    vi.mocked(sessionBoundToThisMac).mockResolvedValueOnce(false);
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await settle();
+    expect(FakeSocket.mac).toHaveLength(0);
+    expect(FakeSocket.server).toHaveLength(1);
+  });
+
+  it("goes back to the host's Chrome when the agent's action ran embedded after all", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive(FakeSocket.server[0]);
+    await act(async () => notifyMacChromeAction("conv_1", "navigate"));
+    expect(FakeSocket.mac).toHaveLength(1);
+    await act(async () => noteEmbeddedFallback("conv_1", "navigate"));
+    expect(FakeSocket.mac[0].readyState).toBe(3);
+    expect(FakeSocket.server).toHaveLength(2);
   });
 
   it("goes back to host first once the agent's use of this Mac is stopped", async () => {

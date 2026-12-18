@@ -213,7 +213,9 @@ server or the host. The Mac needs the desktop app and Google Chrome in
   Chrome its agent doesn't drive): the tab shows the Mac's Chrome, the one the
   agent uses, from its first action until you stop the agent using it. (Each
   desktop window learns this from the agent's actions it runs, so another window
-  or a reload shows the host's Chrome until the agent's next action.)
+  or a reload shows the host's Chrome until the agent's next action; the tab
+  checks the session is still bound to this Mac each time it attaches, and
+  goes back to the host's Chrome when an action runs in the embedded Browser.)
 - **Where it runs.** Chrome runs headless on the Mac, at 2x, driven over a
   DevTools pipe: it has no debugging port, so no other program on the Mac can
   reach it. Frames go straight from Electron to the tab and never reach the
@@ -248,13 +250,14 @@ Sign-ins run on the Mac, from the tab's **⋯** menu:
   you can add or remove sites for this copy. As on a host, a site includes its
   subdomains and its parent domains' cookies, and whole top-level domains or
   shared suffixes such as `co.uk` or `github.io` are refused. The desktop app
-  asks you to confirm, naming the sites and how many cookies it found, before it
-  touches the Keychain; macOS then asks whether Omnigent may use "Chrome Safe
+  asks you to confirm, naming the sites that have cookies and how many each has
+  (or that none has), before it touches the Keychain; macOS then asks whether Omnigent may use "Chrome Safe
   Storage". The key and the cookies stay in the desktop app.
 - The server's `needs_setup_patterns` and `first_setup_patterns` apply here as on
   a host: on a page they match, the tab offers the sign-in window. A
   `first_setup_patterns` page stops counting once a sign-in window has finished
-  since the desktop app started.
+  since the desktop app started. Python-only syntax the tab can't read, and
+  patterns whose shape could take long to match, are skipped on the Mac.
 - **Reset browser…** deletes the shared profile, signing it out everywhere.
 
 ## Make it the default browser

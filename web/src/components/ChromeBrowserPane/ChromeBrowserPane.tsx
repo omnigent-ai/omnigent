@@ -87,7 +87,7 @@ import {
   resetChromeBrowser,
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
-import { chooseMacChrome, takeOverOnThisMac } from "./macChromeChoice";
+import { chooseMacChrome, sessionBoundToThisMac, takeOverOnThisMac } from "./macChromeChoice";
 import { type ChromeBrowserSocket, MacChromeLocalSocket } from "./macChromeLocalSocket";
 import {
   type DeploymentSignInSetting,
@@ -768,11 +768,11 @@ export function ChromeBrowserPane({
     // session's agent acts in this Mac's Chrome: the tab shows the Chrome the agent drives.
     const showsAgentsMac = () =>
       macBridge !== null && !readOnly && agentUsesThisMacChrome(conversationId);
-    transportRef.current = showsAgentsMac() ? "mac" : "host";
-    // The agent's first action here moves the tab off a host Chrome the agent doesn't use.
-    const unsubscribeAgentMac = onAgentUsesThisMacChrome(conversationId, () => {
-      if (disposed || transportRef.current !== "host" || !showsAgentsMac()) return;
-      transportRef.current = "mac";
+    transportRef.current = "host";
+    // Shown because the agent acts in this Mac's Chrome, not because the host has none.
+    let viaAgent = false;
+    const switchTransport = (transport: "host" | "mac") => {
+      transportRef.current = transport;
       if (retryTimer !== null) clearTimeout(retryTimer);
       retryTimer = null;
       const shown = socketRef.current;
@@ -780,6 +780,18 @@ export function ChromeBrowserPane({
       shown?.close(1000);
       setStatus("connecting");
       connect();
+    };
+    // The agent's first action here moves the tab off a host Chrome the agent doesn't use, and an
+    // action it ran in the embedded Browser after all moves it back.
+    const unsubscribeAgentMac = onAgentUsesThisMacChrome(conversationId, (usesThisMac) => {
+      if (disposed) return;
+      if (usesThisMac && transportRef.current === "host" && showsAgentsMac()) {
+        viaAgent = true;
+        switchTransport("mac");
+      } else if (!usesThisMac && viaAgent && transportRef.current === "mac") {
+        viaAgent = false;
+        switchTransport("host");
+      }
     });
     let macFrameTimer: ReturnType<typeof setTimeout> | null = null;
     const stopMacTimers = () => {
@@ -984,6 +996,8 @@ export function ChromeBrowserPane({
               setStatus("reconnecting");
               retryTimer = setTimeout(connect, offlineRedialDelay(failedAttempts));
             } else if (choice.kind === "elsewhere" || choice.kind === "unavailable") {
+              // Another Mac has it now: this window's record of the agent here is stale.
+              forgetAgentUsesThisMacChrome(conversationId);
               if (retryTimer !== null) clearTimeout(retryTimer);
               retryTimer = null;
               fallBackFromLink();
@@ -1040,7 +1054,21 @@ export function ChromeBrowserPane({
     };
 
     setStatus("connecting");
-    connect();
+    if (showsAgentsMac()) {
+      // The record is this window's own: the binding says whether the agent still acts here.
+      void sessionBoundToThisMac(conversationId).then((here) => {
+        if (disposed) return;
+        if (here) {
+          viaAgent = true;
+          transportRef.current = "mac";
+        } else {
+          forgetAgentUsesThisMacChrome(conversationId);
+        }
+        connect();
+      });
+    } else {
+      connect();
+    }
     return () => {
       disposed = true;
       unsubscribeAgentMac();

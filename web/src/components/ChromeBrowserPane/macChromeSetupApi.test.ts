@@ -117,8 +117,42 @@ describe("macChromeNeedsSetup", () => {
     expect(macChromeNeedsSetup(prefix, "https://sso.example.com/login", false)).toBe(true);
     expect(macChromeNeedsSetup(prefix, "https://sso.example.com.evil.test/", false)).toBe(false);
     // A pattern JS can't read never matches.
-    const broken = setting({ needsSetup: { patterns: ["(?P<x>a)"], match: "regex" } });
+    const broken = setting({ needsSetup: { patterns: ["(?#comment)a("], match: "regex" } });
     expect(macChromeNeedsSetup(broken, "a", false)).toBe(false);
+  });
+
+  it("reads the Python syntax servers use: inline flags, named groups, \\Z", () => {
+    const python = setting({
+      needsSetup: {
+        patterns: [
+          "(?i)https://accounts\\.google\\.com/.*",
+          "https://(?P<h>sso)\\.example\\.com/(?P=h)/.*",
+          "https://login\\.example\\.com/done\\Z",
+        ],
+        match: "regex",
+      },
+    });
+    expect(macChromeNeedsSetup(python, "https://ACCOUNTS.google.com/x", false)).toBe(true);
+    expect(macChromeNeedsSetup(python, "https://sso.example.com/sso/start", false)).toBe(true);
+    expect(macChromeNeedsSetup(python, "https://login.example.com/done", false)).toBe(true);
+  });
+
+  it("never runs a pattern that could backtrack, or on a huge address", () => {
+    const risky = setting({ needsSetup: { patterns: ["https://(a+)+x"], match: "regex" } });
+    const started = performance.now();
+    expect(macChromeNeedsSetup(risky, `https://${"a".repeat(40)}!`, false)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(50);
+    const any = setting({ needsSetup: { patterns: ["https://.*"], match: "regex" } });
+    expect(macChromeNeedsSetup(any, "https://example.com/", false)).toBe(true);
+    expect(macChromeNeedsSetup(any, `https://example.com/${"x".repeat(3000)}`, false)).toBe(false);
+  });
+
+  it("compares a literal pattern as text", () => {
+    const literal = setting({
+      needsSetup: { patterns: ["https://sso\\.example\\.com/login.*"], match: "regex" },
+    });
+    expect(macChromeNeedsSetup(literal, "https://sso.example.com/login?next=/", false)).toBe(true);
+    expect(macChromeNeedsSetup(literal, "https://ssoXexample.com/login", false)).toBe(false);
   });
 
   it("covers no page without a sign-in start page", () => {

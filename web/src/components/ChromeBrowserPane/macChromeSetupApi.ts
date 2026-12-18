@@ -91,15 +91,66 @@ function prefixMatches(prefix: string, url: string): boolean {
   return rest === "" || !BARE_ORIGIN.test(trimmed) || "/?#".includes(rest[0]);
 }
 
+// Longer addresses and patterns aren't matched: a page controls its address, and the UI thread
+// must never spend long on one.
+const MAX_MATCHED_URL = 2048;
+const MAX_PATTERN = 512;
+// A literal address, optionally followed by `.*`: compared as text, with no regex at all.
+const LITERAL_PATTERN = /^((?:\\[^a-zA-Z0-9]|[^\\.*+?()[\]{}|^$])*)(\.\*)?$/;
+// A quantified group that itself repeats, such as `(a+)+`: the shape that backtracks badly.
+const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[*+}](?:[^()\\]|\\.)*\)[*+{]/;
+
+type CompiledPattern = (url: string) => boolean;
+const compiled = new Map<string, CompiledPattern | null>();
+let warnedUnusable = false;
+
+/**
+ * A server pattern (Python `re`, matched with `fullmatch`) as a check this pane can run safely:
+ * text comparison for a literal, a translated RegExp otherwise, or null when it can't be run
+ * here (unknown syntax, or a shape that backtracks), which never matches.
+ */
+function compilePattern(pattern: string): CompiledPattern | null {
+  if (compiled.has(pattern)) return compiled.get(pattern) ?? null;
+  let check: CompiledPattern | null = null;
+  const literal = pattern.length <= MAX_PATTERN ? LITERAL_PATTERN.exec(pattern) : null;
+  if (literal) {
+    const text = literal[1].replace(/\\(.)/g, "$1");
+    check = literal[2] ? (url) => url.startsWith(text) : (url) => url === text;
+  } else if (pattern.length <= MAX_PATTERN && !NESTED_QUANTIFIER.test(pattern)) {
+    let source = pattern;
+    let flags = "";
+    // Python's leading inline flags, named groups and string anchors, in JS's spelling.
+    const inline = /^\(\?([aiLmsux]+)\)/.exec(source);
+    if (inline) {
+      source = source.slice(inline[0].length);
+      if (inline[1].includes("i")) flags += "i";
+      if (inline[1].includes("s")) flags += "s";
+    }
+    source = source
+      .replace(/\(\?P</g, "(?<")
+      .replace(/\(\?P=(\w+)\)/g, "\\k<$1>")
+      .replace(/\\A/g, "^")
+      .replace(/\\Z/g, "$");
+    try {
+      const regex = new RegExp(`^(?:${source})$`, flags);
+      check = (url) => regex.test(url);
+    } catch {
+      check = null;
+    }
+  }
+  if (check === null && !warnedUnusable) {
+    warnedUnusable = true;
+    console.warn("[mac-chrome] a sign-in pattern can't be matched here and is skipped");
+  }
+  compiled.set(pattern, check);
+  return check;
+}
+
 function matchesAny({ patterns, match }: PagePatterns, url: string): boolean {
+  if (url.length > MAX_MATCHED_URL) return false;
   return patterns.some((pattern) => {
     if (match === "prefix") return prefixMatches(pattern, url);
-    try {
-      // Python's fullmatch; a pattern JS can't read never matches, as the server checked it.
-      return new RegExp(`^(?:${pattern})$`).test(url);
-    } catch {
-      return false;
-    }
+    return compilePattern(pattern)?.(url) ?? false;
   });
 }
 
