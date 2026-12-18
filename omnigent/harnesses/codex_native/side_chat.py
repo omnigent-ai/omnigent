@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+from omnigent.util.http_retry import wait_out_rate_limits
 
 if TYPE_CHECKING:  # runtime imports are lazy to avoid a forwarder<->side_chat cycle
     import httpx
@@ -183,9 +184,13 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
                     ):
                         model_provider = required_provider
                         if unconfigured_provider is not None:
-                            parent_response = await active.ap_client.get(
-                                f"/v1/sessions/{url_component(child['parent_session_id'])}",
-                                params={"include_usage": "false"},
+                            parent_path = (
+                                f"/v1/sessions/{url_component(child['parent_session_id'])}"
+                            )
+                            parent_response = await wait_out_rate_limits(
+                                lambda: active.ap_client.get(
+                                    parent_path, params={"include_usage": "false"}
+                                )
                             )
                             parent_response.raise_for_status()
                             workspace = _side_chat_workspace(bridge_dir, parent_response.json())
