@@ -8712,6 +8712,16 @@ _ONE_M_DEFAULT_CATALOG = [
     {"id": "opus", "model": "claude-opus-5"},
     {"id": "opus[1m]", "model": "claude-opus-5[1m]", "isDefault": True},
 ]
+_GLM = "my_catalog.my_schema.glm-5-3"
+# A non-Claude model listed twice: its report keeps [1m], so it must match exactly.
+_GLM_PLAIN_DEFAULT_CATALOG = [
+    {"id": _GLM, "model": _GLM, "isDefault": True},
+    {"id": f"{_GLM}[1m]", "model": f"{_GLM}[1m]"},
+]
+_GLM_1M_DEFAULT_CATALOG = [
+    {"id": _GLM, "model": _GLM},
+    {"id": f"{_GLM}[1m]", "model": f"{_GLM}[1m]", "isDefault": True},
+]
 
 
 @pytest.mark.asyncio
@@ -8754,6 +8764,24 @@ _ONE_M_DEFAULT_CATALOG = [
             "claude-opus-5[1m]",
             id="1m-default",
         ),
+        pytest.param(
+            _GLM_PLAIN_DEFAULT_CATALOG,
+            False,
+            None,
+            f"{_GLM}[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            f"{_GLM}[1m]",
+            id="1m-other-plain-default",
+        ),
+        pytest.param(
+            _GLM_1M_DEFAULT_CATALOG,
+            False,
+            None,
+            _GLM,
+            _RESUMED_CLAUDE_SESSION,
+            _GLM,
+            id="plain-other-1m-default",
+        ),
         # A stale catalog cannot vouch for the reported model: launch bare.
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
@@ -8764,7 +8792,7 @@ _ONE_M_DEFAULT_CATALOG = [
             None,
             id="stale-listed",
         ),
-        # A same-family model no row lists is not a match.
+        # An unlisted model falls back, even when the catalog lists its family.
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
@@ -8773,15 +8801,6 @@ _ONE_M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             _REAL_SHAPE_OPUS,
             id="same-family",
-        ),
-        pytest.param(
-            _REAL_SHAPE_WITH_GLM,
-            False,
-            None,
-            "other_catalog.other_schema.claude-retired-1",
-            _RESUMED_CLAUDE_SESSION,
-            _REAL_SHAPE_OPUS,
-            id="unlisted",
         ),
         # An unavailable explicit pick keeps falling back to the catalog default.
         pytest.param(
@@ -8848,9 +8867,15 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         _rebuilt_transcript,
     )
     captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
     fake_client = httpx.AsyncClient(
-        base_url="http://test-server",
-        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
     )
 
     async def _resolve() -> None:
@@ -8880,6 +8905,9 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
     )
     args = captured["spec"].args
     assert (args[args.index("--model") + 1] if "--model" in args else None) == expected_model
+    if pick is None:
+        # The resume pins its launch only; the session stays on Default.
+        assert [body for body in patches if "model_override" in body] == []
     await fake_client.aclose()
 
 

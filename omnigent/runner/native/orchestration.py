@@ -10206,21 +10206,6 @@ def _snapshot_reported_model(snapshot: Mapping[str, object]) -> str | None:
     return concrete_reported_model(snapshot.get("reported_model"))
 
 
-def _same_model_ignoring_1m(model: str, other: str) -> bool:
-    """
-    Whether two Claude model ids name the same model, ignoring the ``[1m]`` marker.
-
-    :param model: A model id, e.g. ``"claude-opus-5"``.
-    :param other: Another model id, e.g. ``"claude-opus-5[1m]"``.
-    :returns: ``True`` when they differ at most by catalog prefix, case or ``[1m]``.
-    """
-    from omnigent.models.claude_model_vocabulary import prefix_folded_model_id
-
-    return prefix_folded_model_id(model).removesuffix("[1m]") == prefix_folded_model_id(
-        other
-    ).removesuffix("[1m]")
-
-
 async def _auto_create_claude_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -10903,6 +10888,12 @@ async def _auto_create_claude_terminal(
             # reported model may have been retired since it was cached.
             resumed_model: str | None = None
             reported_model = launch_metadata.reported_model
+            from omnigent.models.claude_model_vocabulary import (
+                LONG_CONTEXT_MARKER,
+                canonical_claude_id,
+                normalized_model_id,
+            )
+
             if (
                 reported_model
                 and session_external_id is not None
@@ -10915,10 +10906,15 @@ async def _auto_create_claude_terminal(
                     if resumed_default is not None
                     else None
                 )
-                # Claude Code reports a Claude model without [1m], so a report of the
-                # default's model keeps the default row and its 1M window.
-                if resumed_default_model and _same_model_ignoring_1m(
-                    reported_model, resumed_default_model
+                # Claude Code reports a Claude model without [1m], so a bare Claude
+                # report of the default's model keeps the default row and its 1M
+                # window. Other models keep the marker and match exactly.
+                if (
+                    resumed_default_model
+                    and canonical_claude_id(reported_model) is not None
+                    and not reported_model.lower().endswith(LONG_CONTEXT_MARKER)
+                    and normalized_model_id(reported_model)
+                    == normalized_model_id(resumed_default_model)
                 ):
                     resumed_model = resumed_default_model
                 else:
