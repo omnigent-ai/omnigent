@@ -448,6 +448,16 @@ class TcpEgressRoute:
     allowed_cidrs: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class TcpEgressLoopbackBinding:
+    """One Linux-only loopback listener mapped to a named TCP egress route."""
+
+    name: str
+    host: str
+    loopback_ip: str
+    port: int
+
+
 @dataclass
 class CredentialProxyEntry:
     """One normalized host binding for the secretless credential proxy.
