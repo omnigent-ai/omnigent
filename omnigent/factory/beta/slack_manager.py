@@ -936,6 +936,7 @@ def ensure_manager(
     agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
     *,
     placement: ManagerPlacement,
+    mcp_services: tuple[str, ...] = (),
     held: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Rebuild a canonical watcher; the binding is the only source of desired state.
@@ -991,7 +992,12 @@ def ensure_manager(
             and not has_scheduled_task_grants(factory.slack_manager_permissions, previous_id)
         )
         if callable(agent_id):
-            agent_id, _services = agent_id(None)
+            linked = (
+                generated
+                and previous is not None
+                and factory_target(previous.prompt) == (project.id, binding_id)
+            )
+            agent_id, mcp_services = agent_id(previous if linked else None)
         task_id = (
             previous_id
             if reserved
@@ -1075,6 +1081,7 @@ def ensure_manager(
                 agent_id,
                 "UTC",
                 session_mode="continue",
+                mcp_services=mcp_services,
                 kind="automation",
                 # A marked first start is active now: its first fire creates the session.
                 state="active" if marked else "paused",
@@ -1217,8 +1224,6 @@ def repair_sandbox_manager(
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-    if callable(agent_id):
-        agent_id, _services = agent_id(None)
     try:
         target = (project.id, binding_id)
         with manager_operation(factory.beta, project.id, binding_id) as payload:
@@ -1238,6 +1243,9 @@ def repair_sandbox_manager(
                 and payload.get("created_manager_task_id") == task.id
                 and factory_target(task.prompt) == target
             )
+            mcp_services = ()
+            if callable(agent_id):
+                agent_id, mcp_services = agent_id(task if live else None)
             saved = payload.get(RECOVERY_FIELD)
             recovery = saved if isinstance(saved, dict) else None
             if recovery is not None and task_id is not None and recovery.get("task_id") != task_id:
@@ -1277,6 +1285,7 @@ def repair_sandbox_manager(
                 binding_id,
                 agent_id,
                 placement=replace(placement, guard=None),
+                mcp_services=mcp_services,
                 held=payload,
             )
     finally:
@@ -1295,9 +1304,11 @@ def _refuse_a_start_in_flight(tasks: ScheduledTaskStore, task: ScheduledTask) ->
 
     if task.state != "active" or task.session_id is None:
         return
-    if tasks.get_in_flight_run_for_conversation(
-        task.session_id, running_since=int(time.time()) - STALE_RUN_MAX_AGE_SECONDS
-    ):
+    now = int(time.time())
+    run = tasks.get_in_flight_run_for_conversation(
+        task.session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
+    )
+    if run is not None and (run.fired_at or run.scheduled_at) > now - SETTLE_SECONDS:
         raise OmnigentError(ALREADY_STARTING, code=ErrorCode.CONFLICT)
 
 
@@ -1373,7 +1384,15 @@ def _settled_record(
         now = int(time.time())
         run = tasks.get_in_flight_run_for_conversation(
             session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
-        ) or _unfinished_run(tasks, task.id, now - STALE_RUN_MAX_AGE_SECONDS)
+        )
+        # A continued start may not name the conversation until dispatch finishes.
+        unfinished = _unfinished_run(tasks, task.id, now - STALE_RUN_MAX_AGE_SECONDS)
+        if unfinished is not None and (
+            run is None
+            or (unfinished.fired_at or unfinished.scheduled_at)
+            > (run.fired_at or run.scheduled_at)
+        ):
+            run = unfinished
         if run is not None or session.live_status in ("running", "waiting"):
             began = (run.fired_at or run.scheduled_at) if run is not None else session.updated_at
             if now - began < SETTLE_SECONDS:

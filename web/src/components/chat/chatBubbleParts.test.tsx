@@ -5,7 +5,9 @@ import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ELICITATION_RESPONSE_PREFIX,
+  type AnyBlock,
   type ElicitationBlock,
+  isPendingBlockingElicitation,
   orderedTranscriptItemIds,
 } from "@/lib/blocks";
 import { buildBubbles, type Bubble } from "@/lib/renderItems";
@@ -573,6 +575,107 @@ afterEach(() => {
   vi.unstubAllGlobals();
   useChatStore.setState(initialStoreState);
   usePlanStops.setState({ requests: {}, settledStops: {} });
+});
+
+describe("AssistantBubble approval scans", () => {
+  function freezeSnapshot(blocks: AnyBlock[]): AnyBlock[] {
+    for (const block of blocks) Object.freeze(block);
+    Object.freeze(blocks);
+    return blocks;
+  }
+
+  it("shares one scan per transcript snapshot across bubbles and unrelated store updates", () => {
+    const blocks = freezeSnapshot(
+      Array.from({ length: 1_000 }, (_, index) => ({
+        type: "compaction",
+        ctx: {
+          agent: null,
+          depth: 0,
+          turn: 0,
+          timestamp: 0,
+          responseId: `response-${index}`,
+          itemId: `item-${index}`,
+        },
+      })),
+    );
+    const scan = vi.spyOn(Array.prototype, "some");
+    const approvalScans = (snapshot: AnyBlock[]) =>
+      scan.mock.results.filter(
+        (_, index) =>
+          scan.mock.contexts[index] === snapshot &&
+          scan.mock.calls[index]?.[0] === isPendingBlockingElicitation,
+      );
+    useChatStore.setState({ blocks });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        {Array.from({ length: 12 }, (_, index) => (
+          <BubbleView
+            key={`bubble-${index}`}
+            bubble={{
+              kind: "assistant",
+              responseId: `response-${index}`,
+              stableId: `item-${index}`,
+              lifecycle: "completed",
+              error: null,
+              items: [],
+            }}
+          />
+        ))}
+      </QueryClientProvider>,
+    );
+    expect(approvalScans(blocks)).toHaveLength(1);
+
+    act(() => useChatStore.setState({ flashItemId: "response-0" }));
+    expect(approvalScans(blocks)).toHaveLength(1);
+
+    const pending = freezeSnapshot([...blocks, questionCard()]);
+    act(() => useChatStore.setState({ blocks: pending }));
+    expect(approvalScans(pending)).toHaveLength(1);
+    expect(approvalScans(pending)[0]?.value).toBe(true);
+
+    const answered = freezeSnapshot([
+      ...blocks,
+      questionCard({ status: "responded", response: { action: "accept" } }),
+    ]);
+    act(() => useChatStore.setState({ blocks: answered }));
+    expect(approvalScans(answered)).toHaveLength(1);
+    expect(approvalScans(answered)[0]?.value).toBe(false);
+
+    act(() => useChatStore.setState({ blocks: pending }));
+    expect(approvalScans(pending)).toHaveLength(1);
+  });
+
+  it.each([true, false])("preserves fold eligibility for isBlocking=%s", async (isBlocking) => {
+    const pending = questionCard({ isBlocking: isBlocking ? undefined : false });
+    useChatStore.setState({ blocks: freezeSnapshot([pending]), sessionStatus: "idle" });
+    const bubble: Extract<Bubble, { kind: "assistant" }> = {
+      kind: "assistant",
+      responseId: "response-approval",
+      stableId: "approval-work",
+      lifecycle: "completed",
+      error: null,
+      items: [
+        { kind: "reasoning", itemId: "thought", text: "Checking the result", duration: 1 },
+        { kind: "text", itemId: "answer", text: "Ready", final: true },
+      ],
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BubbleView bubble={bubble} isLastAssistant />
+      </QueryClientProvider>,
+    );
+    if (isBlocking) {
+      expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+      act(() =>
+        useChatStore.setState({
+          blocks: freezeSnapshot([
+            { ...pending, status: "responded", response: { action: "accept" } },
+          ]),
+        }),
+      );
+    }
+    await waitFor(() => expect(screen.getByTestId("turn-worked-fold")).toBeInTheDocument());
+  });
 });
 
 describe("Mermaid diagram width", () => {

@@ -269,6 +269,9 @@ Reviewer, each with its own instructions and exactly one live session.
   If it's unclear whether someone wants a lasting role or a one-off helper, ask them.
 - `omnigent_factory__identity_update` edits any role except the Lead, the router and the
   reviewers, which are the owner's to edit. Only the owner deletes or retires a role.
+- Once you've created the role that reviews changes, mark it with
+  `omnigent_factory__reviewer_set`. It works only from your own session and while the
+  project has no reviewer; after that, the owner changes reviewers in the Team panel.
 
 ### Handing work to a role
 An assignment or an agent comment mentioning a role does not dispatch work. Complete

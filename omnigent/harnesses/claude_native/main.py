@@ -148,6 +148,7 @@ from omnigent.models.claude_model_vocabulary import (
     claude_model_alias,
     served_canonical_overrides,
 )
+from omnigent.native._native_resume_backup import keep_original_resume_transcript
 from omnigent.native._native_resume_hint import echo_native_resume_hint
 from omnigent.native.native_coding_agents import native_shell_terminal_spec
 from omnigent.native.native_terminal import (
@@ -6206,6 +6207,8 @@ async def _ensure_local_claude_resume_transcript(
     wrapper always rewrites it from committed Omnigent items before launch so
     Omnigent remains the source of truth when a previous local Claude JSONL
     has diverged.
+    The first local transcript it replaces is kept beside it as
+    ``<sid>.jsonl.omnigent-backup``.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g.
@@ -6300,6 +6303,9 @@ async def _ensure_local_claude_resume_transcript(
         if resume_copy:
             # Publish the marker first so import never sees an unmarked copy.
             target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
+        else:
+            # A resume copy is Omnigent's own file; only the user's original is kept.
+            keep_original_resume_transcript(target)
         os.replace(tmp, target)
     except OSError as exc:
         raise click.ClickException(
@@ -6837,6 +6843,8 @@ def _claude_transcript_record_from_session_item(
                 return None
             record_type = "user"
             message = {"role": "user", "content": user_content}
+            if item.get("is_meta") is True:
+                extra["isMeta"] = True
         elif role == "assistant":
             assistant_content = _claude_assistant_content_from_api_blocks(item.get("content"))
             if assistant_content is None and allow_native_message_content:

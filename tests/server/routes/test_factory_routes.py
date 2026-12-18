@@ -30,6 +30,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.factory.work_rules import default_work_rules
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -160,8 +161,9 @@ def _factory_routes(app: FastAPI) -> list[tuple[str, str]]:
     """Every route Factory mounts, as ``(method, path)``."""
     return sorted(
         (method, route.path)
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.endpoint.__module__.startswith("omnigent.factory")
+        for route in iter_effective_routes(app.routes)
+        if isinstance(original_route(route), APIRoute)
+        and original_route(route).endpoint.__module__.startswith("omnigent.factory")
         for method in route.methods
     )
 
@@ -897,15 +899,51 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     project_id = await _project(client, db_uri)
     _share(db_uri, project_id, LEVEL_MANAGE)
     url = f"/v1/projects/{project_id}/factory/settings"
-    kinds = default_work_rules().document()["kinds"]
+    project_url = f"/v1/projects/{project_id}"
+    opened = await client.get(f"{project_url}/factory", headers=AS_ALICE)
+    assert opened.headers["ETag"] == f'"{opened.json()["work_rules_fingerprint"]}"'
+    defaults = opened.json()["work_rules"]
+    assert defaults == default_work_rules().document()
+    config = (await client.get(project_url, headers=AS_ALICE)).json()["config"]
+    assert "work_rules" not in config["factory"]
+    kinds = defaults["kinds"]
+    kinds[0].update(name="Enhancement", file_by="owner", start={"instructions": "Plan first"})
+    kinds[0]["land"]["owner"]["requires"].append("risk-ok")
     document = {"format": 1, "kinds": [*kinds, {"id": "incident", "name": "Incident"}]}
-    saved = await client.patch(url, json={"work_rules": document}, headers=AS_ALICE)
+    saved = await client.patch(
+        url,
+        json={"work_rules": document},
+        headers={**AS_ALICE, "If-Match": opened.headers["ETag"]},
+    )
     assert saved.status_code == 200, saved.text
     rules = saved.json()["work_rules"]
+    assert rules["kinds"][:-1] == kinds
     assert rules["kinds"][-1]["land"]["non_owner"] is None
+    config["factory"]["work_rules"] = rules
+    assert (await client.get(project_url, headers=AS_ALICE)).json()["config"] == config
     assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).json()[
         "work_rules"
     ] == rules
+    # A client without a precondition can still save. Its edit invalidates an open draft.
+    draft = saved.json()["work_rules"]
+    rules["kinds"][0]["start"]["instructions"] = "Plan and verify"
+    legacy = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["work_rules"] == rules
+    fingerprint = saved.json()["work_rules_fingerprint"]
+    assert legacy.json()["work_rules_fingerprint"] != fingerprint
+
+    draft["kinds"][1]["name"] = "Defect"
+    stale = await client.patch(
+        url,
+        json={"work_rules": draft},
+        headers={**AS_ALICE, "If-Match": f'"{fingerprint}"'},
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "conflict"
+    assert "Work rules changed elsewhere. Reload before saving." in stale.text
+    assert (await client.get(project_url, headers=AS_ALICE)).json()["config"] == config
+
     chosen = {"allowed": True, "requires": ["approved", "product-ok"]}
     rules["kinds"][-1]["land"]["non_owner"] = chosen
     for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
@@ -1108,6 +1146,7 @@ async def test_without_a_cipher_factory_settings_are_stored_in_plain_text(
     assert _stored_config(db_uri, project_id)["factory"] == {
         "enabled": True,
         "mandate": "Plain mandate.",
+        "reviewer_choice_open": True,
     }
 
 
@@ -1439,7 +1478,9 @@ async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls
     assert key_service.batch_sizes == batch_sizes
     factory = {item["id"]: item["config"]["factory"] for item in listed.json()["data"]}
     expected = {
-        project_id: {"enabled": True} if outage else {"enabled": True, "mandate": mandate}
+        project_id: {"enabled": True}
+        if outage
+        else {"enabled": True, "mandate": mandate, "reviewer_choice_open": True}
         for project_id, mandate in mandates.items()
     }
     assert {project_id: factory[project_id] for project_id in mandates} == expected

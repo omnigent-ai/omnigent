@@ -624,6 +624,8 @@ async def test_wait_until_ready_polls_api_info_and_records_version(
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     server.process = _FakeProc()  # type: ignore[assignment]
+    # The listener-ownership check has its own tests; this fake process holds no port.
+    monkeypatch.setattr(OpenCodeNativeServer, "_owns_listener", lambda self: True)
     seen: list[tuple[str, str]] = []
     statuses = iter([503, 200])
 
@@ -648,6 +650,8 @@ async def test_wait_until_ready_fails_fast_on_rejected_password(
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     server.process = _FakeProc()  # type: ignore[assignment]
+    # The listener-ownership check has its own tests; this fake process holds no port.
+    monkeypatch.setattr(OpenCodeNativeServer, "_owns_listener", lambda self: True)
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

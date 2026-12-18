@@ -59,12 +59,15 @@ class _Kept:
     check_run_pages: int | None
     checks: bool
     etags: dict[str, str] = field(default_factory=dict)
+    # Its head has more check runs than are probed, so nothing about it is probed or reused
+    # until another head is read: probing would pay for a request on every poll.
+    too_many_check_runs: bool = False
 
 
 _clock = time.monotonic
 _lock = threading.Lock()
-# By (PR url, the account token's digest).
-_kept: OrderedDict[tuple[str, str], _Kept] = OrderedDict()
+# By (PR url, the account token's digest), and the kind of read for any but the info read.
+_kept: OrderedDict[tuple[str, ...], _Kept] = OrderedDict()
 # Bumped by every change the host makes and by the flag turning off, so a read that overlapped
 # one is never kept.
 _generation = 0
@@ -165,19 +168,24 @@ class Pass:
         :data:`REUSE_SECONDS`, else ``None`` and the caller reads.
     """
 
-    key: tuple[str, str]
+    key: tuple[str, ...]
     generation: int
     data: dict[str, Any] | None
     etags: dict[str, str]
     check_run_pages: int | None
+    # ``False`` when nothing was probed, for a head with too many check runs.
+    probed: bool = True
 
 
 def probe(
-    key: tuple[str, str],
+    key: tuple[str, ...],
     repository: str,
     number: int,
     ask: Probe,
     run_all: Callable[[list[Callable[[], ProbeAnswer]]], list[ProbeAnswer]],
+    *,
+    endpoints: list[str] | None = None,
+    reuse_seconds: float = REUSE_SECONDS,
 ) -> Pass:
     """Ask GitHub whether the PR changed since the read kept for *key*.
 
@@ -187,12 +195,18 @@ def probe(
     :param key: ``(PR url, account token digest)``.
     :param ask: Sends one conditional request as the key's account.
     :param run_all: Runs the probes, e.g. concurrently, returning their answers in order.
+    :param endpoints: The URLs to probe, for a read other than the info read; by default the
+        PR's issue and its head's checks.
+    :param reuse_seconds: How old a kept read may be and still stand in.
     """
     with _lock:
         current = _generation
         kept = _kept.get(key)
         kept_etags = dict(kept.etags) if kept else {}
-    endpoints = _endpoints(repository, number, kept)
+    if kept is not None and kept.too_many_check_runs:
+        return Pass(key, current, None, {}, None, probed=False)
+    if endpoints is None:
+        endpoints = _endpoints(repository, number, kept)
     answers = run_all(
         [
             (lambda endpoint=endpoint: ask(endpoint, kept_etags.get(endpoint)))
@@ -216,7 +230,7 @@ def probe(
             and endpoint.endswith("&page=1")
         ):
             pages = _pages(answer.total_count)
-    fresh = kept is not None and _clock() - kept.read_at < REUSE_SECONDS
+    fresh = kept is not None and _clock() - kept.read_at < reuse_seconds
     data = copy.deepcopy(kept.data) if unchanged and fresh and kept is not None else None
     return Pass(key, current, data, etags, pages)
 
@@ -237,8 +251,9 @@ def keep(
 ) -> None:
     """Keep a read the caller just made, with the ETags its probes got before it.
 
-    Nothing is kept when the host changed the PR since the probes began, or when it has too
-    many check runs to probe. A head that moved drops the old head's check ETags.
+    Nothing is kept when the host changed the PR since the probes began. A head with too many
+    check runs to probe is marked, so it isn't probed again until another head is read. A head
+    that moved drops the old head's check ETags.
 
     :param head_sha: The read's head commit; anything but a full SHA keeps nothing.
     :param reusable: ``False`` for a read that mustn't stand in for later ones; it also drops
@@ -253,6 +268,10 @@ def keep(
             _kept.pop(read.key, None)
             return
         previous = _kept.get(read.key)
+        if not read.probed and previous is not None and previous.head_sha == sha:
+            # Still the head with too many check runs: it stays unprobed, and recently used.
+            _kept.move_to_end(read.key)
+            return
         etags = dict(read.etags)
         pages = read.check_run_pages
         if previous is None or previous.head_sha != sha or not checks or not previous.checks:
@@ -263,9 +282,9 @@ def keep(
             }
             pages = None
         if pages is not None and pages > _MAX_CHECK_RUN_PAGES:
-            _kept.pop(read.key, None)
-            return
-        _kept[read.key] = _Kept(copy.deepcopy(data), _clock(), sha, pages, checks, etags)
+            _kept[read.key] = _Kept({}, _clock(), sha, pages, checks, too_many_check_runs=True)
+        else:
+            _kept[read.key] = _Kept(copy.deepcopy(data), _clock(), sha, pages, checks, etags)
         _kept.move_to_end(read.key)
         while len(_kept) > _KEPT_LIMIT:
             _kept.popitem(last=False)

@@ -21,6 +21,7 @@ import {
   UI_FONT_SIZE_MAX,
   UI_FONT_SIZE_MIN,
   UI_FONT_SIZE_MOBILE_DEFAULT,
+  UI_FONT_SIZE_MOBILE_QUERY,
 } from "./lib/uiFontPreferences";
 import { WorkspacePanel } from "./shell/WorkspacePanel";
 
@@ -50,8 +51,8 @@ const cssSource = `${generatedPaletteCssSource}\n${indexCssSource}`;
 // every rule-extraction below so the block grammar lives in one place.
 const cssBlocks = [...cssSource.matchAll(/[^{}]+\{[^{}]*\}/g)];
 
-// The layout variants and native-shell `@media` rules repeat Tailwind's md breakpoint in rem.
-const BREAKPOINT_MD = `${MOBILE_BREAKPOINT_PX / 16}rem`;
+// The layout variants and native-shell `@media` rules repeat the JS md breakpoint in px.
+const BREAKPOINT_MD = `${MOBILE_BREAKPOINT_PX}px`;
 /** `BREAKPOINT_MD` as regex source. */
 const BREAKPOINT_MD_SOURCE = BREAKPOINT_MD.replace(/[\\.]/g, "\\$&");
 
@@ -1060,6 +1061,7 @@ describe("index.css composer and menu surfaces", () => {
 describe("index.css md breakpoint", () => {
   it("keeps Tailwind's md breakpoint on the JS mobile breakpoint", () => {
     expect(cssSource).toContain(`--breakpoint-md: ${BREAKPOINT_MD};`);
+    expect(UI_FONT_SIZE_MOBILE_QUERY).toBe(`not all and (min-width: ${BREAKPOINT_MD})`);
   });
 });
 

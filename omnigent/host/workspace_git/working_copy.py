@@ -118,7 +118,7 @@ class ComparisonUnavailableError(Exception):
     :param field: Which requested revision the problem is about, if any.
     :param reference: For NO_BRANCH_POINT, the ref compared with.
     :param shallow: For NO_BRANCH_POINT, whether the clone is shallow.
-    :param detail: For GIT_FAILED, Git's last error line.
+    :param detail: For GIT_FAILED, the command and exit code or the problem Git reported.
     """
 
     def __init__(
@@ -155,6 +155,12 @@ _PROBLEM_BY_GIT_PROBLEM = {
     GitProblem.PARTIAL_CLONE_NEEDS_NEWER_GIT: COMPARISON_PROBLEM_PARTIAL_CLONE_NEEDS_NEWER_GIT,
     GitProblem.INVALID_REVISION: COMPARISON_PROBLEM_INVALID_REVISION,
     GitProblem.UNSAFE_CONFIGURATION: COMPARISON_PROBLEM_GIT_FAILED,
+    GitProblem.INDEX_LOCKED: COMPARISON_PROBLEM_GIT_FAILED,
+    GitProblem.UNKNOWN_REVISION: COMPARISON_PROBLEM_GIT_FAILED,
+    GitProblem.INDEX_CORRUPT: COMPARISON_PROBLEM_GIT_FAILED,
+    GitProblem.CONFIG_INVALID: COMPARISON_PROBLEM_GIT_FAILED,
+    GitProblem.PERMISSION_DENIED: COMPARISON_PROBLEM_GIT_FAILED,
+    GitProblem.DUBIOUS_OWNERSHIP: COMPARISON_PROBLEM_GIT_FAILED,
     GitProblem.FAILED: COMPARISON_PROBLEM_GIT_FAILED,
 }
 

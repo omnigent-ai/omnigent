@@ -1,16 +1,26 @@
 .new-session-home {
   --home-composer-bg: var(--background);
   --home-composer-border: color-mix(in srgb, var(--foreground) 12%, transparent);
+  --home-composer-focus-border: color-mix(in srgb, var(--foreground) 16%, transparent);
   --home-tray-bg: color-mix(in srgb, var(--foreground) 4%, var(--background));
-  --home-glow-warm: rgb(254 215 170 / 32%);
-  --home-glow-cool: rgb(196 181 253 / 32%);
+  /* Adjacent accent hues tint the bottom edge and the light-mode glow. */
+  --home-composer-accent: oklch(from var(--primary) clamp(0.62, l, 0.78) min(c, 0.16) h);
+  --home-edge-start: oklch(from var(--home-composer-accent) l c calc(h - 22));
+  --home-edge-end: oklch(from var(--home-composer-accent) l c calc(h + 22));
+  --home-glow-opacity: 12%;
+  --home-glow-start: color-mix(
+    in srgb,
+    var(--home-edge-start) var(--home-glow-opacity),
+    transparent
+  );
+  --home-glow-end: color-mix(in srgb, var(--home-edge-end) var(--home-glow-opacity), transparent);
   --home-glow-blur: 18px;
-  --home-edge-opacity: 0.8;
+  --home-edge-opacity: 0.6;
   --home-card-bg: color-mix(in srgb, var(--foreground) 2.5%, var(--background));
   --home-card-hover: color-mix(in srgb, var(--foreground) 4.5%, var(--background));
   --home-card-border: color-mix(in srgb, var(--foreground) 10%, transparent);
-  --home-card-warm: rgb(254 215 170 / 18%);
-  --home-card-cool: rgb(221 214 254 / 24%);
+  --home-card-warm: color-mix(in srgb, var(--home-edge-start) 12%, transparent);
+  --home-card-cool: color-mix(in srgb, var(--home-edge-end) 16%, transparent);
   --home-badge-bg: rgb(238 242 255);
   --home-badge-fg: rgb(49 46 129);
   scrollbar-gutter: stable;
@@ -19,16 +29,18 @@
 .dark .new-session-home {
   --home-composer-bg: color-mix(in srgb, var(--foreground) 5%, var(--background));
   --home-composer-border: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --home-composer-focus-border: color-mix(in srgb, var(--foreground) 12%, transparent);
   --home-tray-bg: color-mix(in srgb, var(--foreground) 3%, var(--background));
-  --home-glow-warm: rgb(0 0 0 / 34%);
-  --home-glow-cool: rgb(0 0 0 / 34%);
+  --home-composer-accent: oklch(from var(--primary) clamp(0.64, l, 0.8) min(c, 0.14) h);
+  --home-glow-start: rgb(0 0 0 / 34%);
+  --home-glow-end: rgb(0 0 0 / 34%);
   --home-glow-blur: 8px;
-  --home-edge-opacity: 0.2;
+  --home-edge-opacity: 0.25;
   --home-card-bg: color-mix(in srgb, var(--foreground) 3%, var(--background));
   --home-card-hover: color-mix(in srgb, var(--foreground) 5%, var(--background));
   --home-card-border: color-mix(in srgb, var(--foreground) 8%, transparent);
-  --home-card-warm: rgb(251 146 60 / 6%);
-  --home-card-cool: rgb(167 139 250 / 10%);
+  --home-card-warm: color-mix(in srgb, var(--home-edge-start) 6%, transparent);
+  --home-card-cool: color-mix(in srgb, var(--home-edge-end) 10%, transparent);
   --home-badge-bg: rgb(129 140 248 / 12%);
   --home-badge-fg: rgb(199 210 254);
 }
@@ -52,12 +64,27 @@
 .new-session-home-heading h1 {
   font-size: var(--text-3xl);
   color: var(--foreground);
-  letter-spacing: -0.02em;
+  letter-spacing: -0.03em;
   text-wrap: balance;
 }
 
 .new-session-home-surface {
   isolation: isolate;
+}
+
+.new-session-home-surface:focus-within {
+  --home-glow-opacity: 16%;
+  --home-glow-start: color-mix(
+    in srgb,
+    var(--home-edge-start) var(--home-glow-opacity),
+    transparent
+  );
+  --home-glow-end: color-mix(in srgb, var(--home-edge-end) var(--home-glow-opacity), transparent);
+}
+
+.dark .new-session-home-surface:focus-within {
+  --home-glow-start: rgb(0 0 0 / 42%);
+  --home-glow-end: rgb(0 0 0 / 42%);
 }
 
 .new-session-home-surface::before,
@@ -73,23 +100,29 @@
   bottom: -4px;
   height: 24px;
   z-index: -1;
-  background: linear-gradient(90deg, var(--home-glow-warm), var(--home-glow-cool));
+  background: linear-gradient(90deg, var(--home-glow-start), var(--home-glow-end));
   filter: blur(var(--home-glow-blur));
+}
+
+.dark .new-session-home-surface::before {
+  bottom: -2px;
+  height: 16px;
 }
 
 .new-session-home-surface::after {
   bottom: 0;
-  height: 1px;
+  height: 0.5px;
   z-index: 31;
   opacity: var(--home-edge-opacity);
+  transition: opacity 150ms ease;
   background: linear-gradient(
     90deg,
     transparent,
-    #fed7aa 8%,
-    #f9a8d4 32%,
-    #c4b5fd 50%,
-    #f9a8d4 68%,
-    #fed7aa 92%,
+    var(--home-edge-start) 8%,
+    var(--home-composer-accent) 32%,
+    var(--home-edge-end) 50%,
+    var(--home-composer-accent) 68%,
+    var(--home-edge-start) 92%,
     transparent
   );
 }
@@ -98,6 +131,19 @@
   background: var(--home-composer-bg);
   border: 1px solid var(--home-composer-border);
   box-shadow: none;
+  transition: border-color 150ms ease;
+}
+
+.new-session-home .new-session-home-surface:focus-within .composer-reference-surface {
+  border-color: var(--home-composer-focus-border);
+}
+
+.new-session-home-surface:focus-within::after {
+  opacity: 0.72;
+}
+
+.dark .new-session-home-surface:focus-within::after {
+  opacity: 0.65;
 }
 
 .new-session-home .new-session-home-surface .composer-context-bar {
@@ -120,7 +166,7 @@
 }
 
 .home-factory {
-  padding-bottom: 120px;
+  padding-bottom: 32px;
 }
 
 .home-factory-copy {
@@ -280,6 +326,11 @@
   border: 1px solid var(--home-card-border);
   border-radius: 50%;
   background: var(--background);
+}
+
+.dark .home-avatar-harness {
+  border: 2px solid color-mix(in srgb, var(--foreground) 14%, var(--background));
+  background: color-mix(in srgb, var(--foreground) 3%, var(--background));
 }
 
 @keyframes home-avatar-travel {
