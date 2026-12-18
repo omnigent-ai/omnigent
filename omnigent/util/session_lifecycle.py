@@ -11,16 +11,6 @@ CLOSED_LABEL_VALUE = "true"
 CLOSED_TITLE_INFIX = ":closed:"
 
 
-def closed_title_marker(conversation_id: str) -> str:
-    """
-    Return the legacy closed suffix for *conversation_id*.
-
-    :param conversation_id: The closed session's own id, e.g. ``"conv_abc123"``.
-    :returns: The suffix the close path appends, e.g. ``":closed:conv_abc123"``.
-    """
-    return f"{CLOSED_TITLE_INFIX}{conversation_id}"
-
-
 def _same_id(left: str, right: str) -> bool:
     """Whether two id spellings (bare, dashed, ``conv_``-prefixed, any case) name one row."""
     if left == right:

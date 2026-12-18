@@ -14,7 +14,7 @@ task row, so the fixture only needs a parent conversation and a child.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import pytest
@@ -1244,6 +1244,34 @@ def test_peek_keeps_user_title_text_containing_closed_infix(
     assert "error" not in payload
     assert payload["agent"] == "researcher"
     assert payload["title"] == "my :closed: notes"
+
+
+@pytest.mark.parametrize(
+    "spell_id",
+    [
+        pytest.param(lambda row_id: f"conv_{row_id}", id="pre-migration-conv-prefix"),
+        pytest.param(str.upper, id="uppercase"),
+    ],
+)
+def test_peek_strips_a_tombstone_written_in_another_spelling_of_the_rows_id(
+    session_fixture: _Fixture, spell_id: Callable[[str], str]
+) -> None:
+    """Older closes wrote ``:closed:conv_<hex>``; peek must still recover the bare title.
+
+    :param spell_id: How the older close spelled this row's id in the marker.
+    """
+    row_id = session_fixture.child_conv_id
+    session_fixture.conv_store.update_conversation(
+        row_id, title=f"researcher:auth:closed:{spell_id(row_id)}"
+    )
+    raw = SysSessionGetHistoryTool().invoke(
+        json.dumps({"conversation_id": row_id}),
+        session_fixture.ctx,
+    )
+    payload = json.loads(raw)
+    assert "error" not in payload
+    assert payload["agent"] == "researcher"
+    assert payload["title"] == "auth"
 
 
 def test_history_and_close_preserve_colon_rich_titles(
