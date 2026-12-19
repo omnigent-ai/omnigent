@@ -75,6 +75,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     AgyDeliveryStoppedAfterSubmitError,
     AgyDeliveryStoppedError,
+    AgyDeliveryStoppedWithDraftError,
     AgyMessageNotSentError,
     agy_no_turn_command,
     agy_terminal_alive,
@@ -226,9 +227,10 @@ class AntigravityNativeExecutor(Executor):
         :param content: User-supplied content (string or content blocks).
         :returns: ``True`` when agy accepted the steering message, ``False``
             when there was no text to send, agy never got it, or the turn was stopped
-            before it reached agy.
+            before its draft showed in agy's input box.
         :raises InjectionDeliveryAmbiguous: When delivery failed, or the turn was stopped,
-            after a submit key, so agy may already hold the message and it must not be resent.
+            after a submit key, so agy may already hold the message and it must not be resent;
+            or the turn was stopped with the draft left in agy's input box.
         """
         del session_key
         text = _content_to_text(content, self._bridge_dir)
@@ -239,6 +241,9 @@ class AntigravityNativeExecutor(Executor):
         stop = threading.Event() if turn_interrupt is None else turn_interrupt.typing_stop
         try:
             failure = await self._deliver(text, stop=stop)
+        except AgyDeliveryStoppedWithDraftError as exc:
+            # A re-run would be refused while this draft is still in agy's input box.
+            raise InjectionDeliveryAmbiguous(str(exc)) from exc
         except AgyDeliveryStoppedError:
             return False
         except AgyDeliveryStoppedAfterSubmitError as exc:

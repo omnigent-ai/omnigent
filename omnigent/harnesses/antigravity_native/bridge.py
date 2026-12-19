@@ -2143,6 +2143,10 @@ class AgyDeliveryStoppedError(AgyMessageNotSentError):
     """The turn was stopped before any submit key reached agy, so agy never got its message."""
 
 
+class AgyDeliveryStoppedWithDraftError(AgyDeliveryStoppedError):
+    """The turn was stopped after its pasted message showed in agy's input box, unsent."""
+
+
 class AgyDeliveryStoppedAfterSubmitError(_AgyMessageMaybeSentError):
     """The turn was stopped after a submit key reached agy, which may hold its message."""
 
@@ -3274,6 +3278,8 @@ def _paste_and_submit(
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before the submit key.
     :raises AgyDeliveryStoppedError: When *stop* is set before the submit.
+    :raises AgyDeliveryStoppedWithDraftError: When *stop* is set before the submit but
+        after the draft showed in agy's input box.
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, the TUI has exited, a tmux command fails, the pasted
         draft never renders, or the submit never starts a turn.
@@ -3281,17 +3287,24 @@ def _paste_and_submit(
     with _before_submit():
         _raise_if_stopped(stop)
         draft = _paste_draft(bridge_dir, socket_path, tmux_target, content=content, stop=stop)
-    _submit_and_verify(
-        bridge_dir,
-        socket_path,
-        tmux_target,
-        needle=draft.needle,
-        baseline_region=draft.baseline_region,
-        draft_seen=draft.draft_seen,
-        extra_needles=draft.extra_needles,
-        pasted=draft.pasted,
-        stop=stop,
-    )
+    try:
+        _submit_and_verify(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            needle=draft.needle,
+            baseline_region=draft.baseline_region,
+            draft_seen=draft.draft_seen,
+            extra_needles=draft.extra_needles,
+            pasted=draft.pasted,
+            stop=stop,
+        )
+    except AgyDeliveryStoppedError as exc:
+        if not draft.draft_seen:
+            raise
+        raise AgyDeliveryStoppedWithDraftError(
+            "the turn was stopped with its message left unsent in agy's input box"
+        ) from exc
 
 
 def _agy_unframed_prompt_rows(lines: list[str], *, pasted: str = "") -> list[int]:
