@@ -3009,6 +3009,8 @@ function NewChatLandingContent({
     accept: fileAccept,
     addFiles,
     removeFile,
+    releaseFiles,
+    reclaimFiles,
     restoreFiles,
     onPaste,
     clearError,
@@ -6025,6 +6027,7 @@ function NewChatLandingContent({
       restoresDraftText || appendsToRestoredDraft
         ? (restoredDraft ?? storedDraft)?.mentions
         : undefined,
+    chipFiles: { release: releaseFiles, reclaim: reclaimFiles },
   });
   resetTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
