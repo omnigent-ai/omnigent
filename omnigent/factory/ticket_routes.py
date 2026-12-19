@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic.json_schema import SkipJsonSchema
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
@@ -97,6 +98,26 @@ class TicketCreate(BaseModel):
     stage_id: Id | None = None
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+    # Accept follow-up arguments before advertising them to mixed-version callers.
+    source_ticket_id: SkipJsonSchema[Id | None] = Field(
+        default=None,
+        description=(
+            "Optional same-project source ticket for a follow-up (Editor required). "
+            "It is linked as related; follow_up_for selects requester and owner. "
+            "No source labels or approvals are copied; the actual filer stays in the audit."
+        ),
+    )
+    follow_up_for: SkipJsonSchema[Literal["source_owner", "caller"] | None] = Field(
+        default=None,
+        description=(
+            "With source_ticket_id: source_owner attributes an autonomous follow-up to the "
+            "source owner; caller attributes a deliberately requested follow-up to the current "
+            "person. Defaults to source_owner for agent calls and caller for direct human calls. "
+            "Direct human calls must use caller. An agent acting on an explicit human "
+            "request must select caller (the person this session acts for). "
+            "Approval rules use the chosen requester; audit and permissions keep the caller."
+        ),
+    )
     external_ref: str | None = Field(
         default=None,
         min_length=1,
@@ -140,7 +161,8 @@ class TicketSignOff(BaseModel):
     """A human signs off on one requirement from the view they read."""
 
     model_config = ConfigDict(extra="forbid")
-    key: Literal["product-ok", "risk-ok"]
+    key: str = Field(pattern=r"^(product-ok|risk-ok|[0-9a-f]{32})$")
+    withdraw: StrictBool = False
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -596,9 +618,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         after: Cursor = None,
         newest_first: bool = False,
         since_position: int | None = Query(default=None, ge=0, le=2**31 - 1),
+        before_position: int | None = Query(default=None, ge=1, le=2**31 - 1),
         limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
     ) -> dict[str, Any]:
-        """Activity in position order; *newest_first* pages backwards through older events."""
+        """Activity between exclusive position bounds; *newest_first* pages backwards."""
         page = await run(
             request,
             caller,
@@ -606,6 +629,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             ticket_id,
             after=after,
             since_position=since_position,
+            before_position=before_position,
             limit=limit,
             newest_first=newest_first,
         )

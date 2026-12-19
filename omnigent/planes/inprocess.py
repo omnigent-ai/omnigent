@@ -476,8 +476,13 @@ class InProcessRoleSessions:
                 and entry.task.exception() is None
             ):
                 previous = entry.task.result()
-                existing = await asyncio.to_thread(
-                    self._conversations.get_conversation, previous.session_id
+                # Keep a lost bind available for discard, but never replay it to a later Start.
+                existing = (
+                    None
+                    if isinstance(previous, LocalRoleSessionReply)
+                    else await asyncio.to_thread(
+                        self._conversations.get_conversation, previous.session_id
+                    )
                 )
                 reusable = (
                     existing is not None

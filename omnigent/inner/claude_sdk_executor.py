@@ -2531,6 +2531,7 @@ def prepare_claude_cli_path(
                     allow_private_destinations=sandbox_spec.egress_allow_private_destinations,
                     require_auth=True,
                     credential_rewrites=credential_runtime.rewrites,
+                    mtls_identities=credential_runtime.mtls_identities,
                     request_body_transform=request_body_transform,
                     model_access=model_access,
                 )

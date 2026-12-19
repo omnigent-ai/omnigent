@@ -62,11 +62,7 @@ from omnigent.factory.project_settings import (
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
-from omnigent.factory.session_overlay import (
-    identity_create_fields,
-    identity_launch_labels,
-    with_project_defaults,
-)
+from omnigent.factory.session_overlay import identity_create_fields, identity_launch_labels
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
@@ -238,12 +234,20 @@ class TicketActivityChange:
 class TicketActivityHint:
     """Post-commit activity hint for open updates sockets, never ticket-event listeners.
 
+    A hint also goes out when access to a project changes (a share granted or revoked,
+    Factory turned on or off, the project deleted), naming the whole project, so open
+    sockets recheck access once instead of polling for it.
+
     :param ticket_ids: The tickets, or ``None`` for every ticket of the project.
+    :param remote: Whether another server sent it through :meth:`FactoryRuntime.
+        ticket_activity_received`. A deployment that forwards hints to other servers
+        forwards only local ones, so a hint never loops back.
     """
 
     workspace_id: int
     project_id: str
     ticket_ids: frozenset[str] | None
+    remote: bool = False
 
 
 def _tell_activity(runtime: Any, hint: TicketActivityHint) -> None:
@@ -1122,6 +1126,20 @@ class FactoryRuntime:
             return
         _tell_activity(self, TicketActivityHint(current_workspace_id(), project_id, ids))
 
+    def ticket_activity_received(
+        self, workspace_id: int, project_id: str, ticket_ids: Iterable[str] | None = None
+    ) -> None:
+        """Tell activity listeners about a hint another server sent, marked ``remote``.
+
+        For a deployment whose ticket writes are served on more than one server: it
+        forwards each local hint (see :meth:`on_ticket_activity`) to the server holding
+        the project's open sockets, which calls this. Runs no query.
+        """
+        ids = None if ticket_ids is None else frozenset(ticket_ids)
+        if ids is not None and not ids:
+            return
+        _tell_activity(self, TicketActivityHint(workspace_id, project_id, ids, remote=True))
+
     def ticket_events_written(
         self, ticket: Ticket | TicketEvent, events: Sequence[TicketEvent] = ()
     ) -> None:
@@ -1570,9 +1588,9 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        launch_settings = with_project_defaults(
-            identity.session_overrides, project.config, managed=managed
-        )
+        from omnigent.factory.identities import identity_launch_settings
+
+        launch_settings = identity_launch_settings(project, identity, managed=managed)
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
         agent = None
@@ -1682,10 +1700,13 @@ class FactoryRuntime:
     def grant_project(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
         """Grant access through the deployment's sharing policy."""
         self._access_provider.grant(project, user_id, level, actor=actor)
+        # A changed level can narrow what an open panel may read.
+        self.ticket_activity_hinted(project.id)
 
     def revoke_project(self, project: Project, user_id: str, *, actor: str) -> None:
         """Revoke access through the deployment's sharing policy."""
         self._access_provider.revoke(project, user_id, actor=actor)
+        self.ticket_activity_hinted(project.id)
 
     def project_level(
         self,

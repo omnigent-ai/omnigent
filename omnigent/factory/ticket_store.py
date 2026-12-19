@@ -18,6 +18,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Generic, TypeVar, cast
 
@@ -96,6 +97,7 @@ EVENT_KINDS: dict[str, int] = {
     "execution": 3,
     "output": 4,
     "ask": 5,
+    "ticket_approval": 6,
 }
 _EVENT_KIND_NAMES = {code: name for name, code in EVENT_KINDS.items()}
 
@@ -119,6 +121,8 @@ ACTOR_LEVEL_CAP_PAYLOAD_KEY = "actor_level_cap"
 #: Set by the store alone on a label edit that leaves needs-human and the assignee unchanged.
 #: An event written without it, such as by an older server, is not treated as routine.
 LABEL_ROUTINE_PAYLOAD_KEY = "label_routine"
+#: Informational owner snapshot in the public event payload, independent of its author.
+TICKET_OWNER_PAYLOAD_KEY = "ticket_owner_id"
 # Readers must hide this key before digest workers begin writing frozen manifests.
 BATCH_PAYLOAD_KEY = "notification_batch"
 BATCH_TEXT_MAX_BYTES = 8192
@@ -934,6 +938,10 @@ class SqlAlchemyProjectTicketStore:
         labels: Iterable[dict[str, str]] = (),
         related_ids: Sequence[str] = (),
         requested_by: str | None = None,
+        choose_requester: Callable[
+            [Session], tuple[str | None, Sequence[tuple[str, dict[str, Any]]], dict[str, Any]]
+        ]
+        | None = None,
         payload: dict[str, Any] | None = None,
         events: Sequence[tuple[str, dict[str, Any]]] = (),
     ) -> tuple[Ticket, list[TicketEvent]]:
@@ -947,11 +955,12 @@ class SqlAlchemyProjectTicketStore:
         before the ticket commits. *events* are ``(kind, payload)`` pairs recorded
         after the ``created`` event. *check_project* runs under the project lock
         using the write session, before the ticket is created.
+        *choose_requester* returns attribution, its events and creation audit fields in
+        that session after the project check, replacing *requested_by* and *events*.
         """
         project_id = _require_id(project_id, "project")
         if (stage_id is None) == (choose_stage is None):
             raise TicketStoreError("give stage_id or choose_stage")
-        _check_kinds(kind for kind, _ in events)
         ticket_id = uuid.uuid4().hex
         checked_labels = _labels(labels)
         packed_related = _pack_related(related_ids)
@@ -965,6 +974,10 @@ class SqlAlchemyProjectTicketStore:
                 raise TicketProjectNotFoundError("project not found")
             if check_project is not None:
                 check_project(session, project)
+            requester, recorded_events, attribution = (
+                choose_requester(session) if choose_requester else (requested_by, events, {})
+            )
+            _check_kinds(kind for kind, _ in recorded_events)
             stage, recorded = (
                 choose_stage(project) if choose_stage is not None else (stage_id or "", {})
             )
@@ -990,7 +1003,7 @@ class SqlAlchemyProjectTicketStore:
                 labels=checked_labels,
                 related_ids=packed_related,
                 latest_update="",
-                requested_by=requested_by,
+                requested_by=requester,
                 comment_count=0,
                 next_event_position=1,
                 created_at=now,
@@ -999,10 +1012,10 @@ class SqlAlchemyProjectTicketStore:
             _keep_filter_columns(session, row)
             if numbers_ready:
                 session.add(row)
-            created = {**(payload or {}), **recorded}
+            created = {**(payload or {}), **attribution, **recorded}
             event_rows = [_event_row(row, 0, "created", created, actor, now, self._session_ids)]
             session.add(event_rows[0])
-            for kind, event_payload in events:
+            for kind, event_payload in recorded_events:
                 event_rows.append(
                     _append(
                         session, row, kind, event_payload, actor, session_ids=self._session_ids
@@ -1043,12 +1056,21 @@ class SqlAlchemyProjectTicketStore:
                 raise TicketNumberConflictError("ticket number allocation conflicted") from exc
             raise
 
-    def get_ticket(self, project_id: str, ticket_id: str) -> Ticket | None:
-        """The ticket by primary key, or ``None``."""
+    def get_ticket(
+        self,
+        project_id: str,
+        ticket_id: str,
+        *,
+        session: Session | None = None,
+    ) -> Ticket | None:
+        """The ticket by primary key, or ``None``; lock it in a supplied write session."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
         numbers_ready = self._ticket_numbers_ready()
+        if session is not None:
+            row = _ticket_row(session, key, include_number=numbers_ready, with_for_update=True)
+            return _ticket(row) if row is not None else None
         with self._session("select_ticket") as session:
             row = _ticket_row(
                 session,
@@ -2220,13 +2242,19 @@ class SqlAlchemyProjectTicketStore:
                 latest[row.ticket_id] = _event(row, self._session_ids)
         return latest
 
-    def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
+    def latest_event(
+        self, project_id: str, ticket_id: str, kind: str, *, session: Session | None = None
+    ) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None or kind not in EVENT_KINDS:
             return None
-        with self._session("select_latest_ticket_event") as session:
-            row = session.execute(_latest_event_query(key, kind)).scalars().first()
+        with (
+            nullcontext(session)
+            if session is not None
+            else self._session("select_latest_ticket_event")
+        ) as read:
+            row = read.execute(_latest_event_query(key, kind)).scalars().first()
             return _event(row, self._session_ids) if row is not None else None
 
     def recent_events(
@@ -3652,6 +3680,7 @@ def _event_row(
         for key, value in payload.items()
         if key not in (ACTOR_LEVEL_CAP_PAYLOAD_KEY, LABEL_ROUTINE_PAYLOAD_KEY)
     }
+    stored_payload[TICKET_OWNER_PAYLOAD_KEY] = ticket.owner_id
     if actor.level_cap is not None:
         stored_payload[ACTOR_LEVEL_CAP_PAYLOAD_KEY] = actor.level_cap
     if label_routine:
