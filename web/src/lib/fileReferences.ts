@@ -1,11 +1,7 @@
-
-
-/** A cited path with the line position split off. */
 export interface FileCitation {
   path: string;
   line: number | null;
   column?: number;
-  /** Last line of a cited range; only set when it follows `line`. */
   endLine?: number;
   hasPosition: boolean;
 }
@@ -13,7 +9,6 @@ export interface FileCitation {
 const COLON_POSITION_SUFFIX = /:(\d+)(?::(\d+)|[-–](\d+)|(?:,\d+)+)?$/;
 const HASH_POSITION_SUFFIX = /#L(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C\d+)?)?$/i;
 
-/** Splits a trailing line position off `text`, keeping the path as written. */
 export function splitFileCitation(text: string): FileCitation {
   const match = text.match(COLON_POSITION_SUFFIX) ?? text.match(HASH_POSITION_SUFFIX);
   if (!match || match.index === undefined) return { path: text, line: null, hasPosition: false };
@@ -30,7 +25,6 @@ export function splitFileCitation(text: string): FileCitation {
   };
 }
 
-/** File name plus cited position, or null when the text has no directory. */
 export function shortFileCitationLabel(text: string): string | null {
   const { path } = splitFileCitation(text);
   const trimmed = path.replace(/\/+$/, "");
@@ -41,7 +35,6 @@ export function shortFileCitationLabel(text: string): string | null {
 
 const TRAILING_LINE_NOTE = /^\s*\((?:lines?|L)\s*(\d+)(?:\s*[-–]\s*L?(\d+))?\)/i;
 
-/** The line position a parenthesized note right after a reference cites, if any. */
 export function trailingLineNote(text: string): { line: number; endLine?: number } | null {
   const match = text.match(TRAILING_LINE_NOTE);
   if (!match) return null;
@@ -51,28 +44,15 @@ export function trailingLineNote(text: string): { line: number; endLine?: number
   return { line, ...(Number.isSafeInteger(endLine) && endLine > line ? { endLine } : {}) };
 }
 
-
-/** Where the reference text came from; it decides how much shape evidence is needed. */
 export type FileReferenceSource = "link" | "code" | "prose";
 
-/** A parsed file or folder reference, before anything checks that it exists. */
 export interface FileReference {
-  /** The reference as written, including any position. */
   text: string;
   citation: FileCitation;
-  /** Written with a trailing slash, so it can only name a folder. */
   folderHint: boolean;
-  /**
-   * Paths to try, most likely first, with the position and trailing slash
-   * removed. Still as the agent wrote them (relative, `~/`, `../` or absolute);
-   * the resolver maps each onto the session's filesystem.
-   */
   candidates: string[];
-  /** True when the text has a directory part, so it is not just a file name. */
   hasDirectory: boolean;
-  /** Per-candidate positions when candidates come from different texts (prose extents). */
   candidateCitations?: FileCitation[];
-  /** Per-candidate folder hints when candidates come from different texts. */
   candidateFolderHints?: boolean[];
 }
 
@@ -107,12 +87,10 @@ function looksLikeFileName(name: string): boolean {
   return FILE_NAME_WITH_EXTENSION.test(name) || EXTENSIONLESS_FILE_NAMES.has(name);
 }
 
-/** `a/` and `b/` are the old/new sides of a unified diff, not real folders. */
 function withoutDiffPrefix(path: string): string | null {
   return /^[ab]\/[^/]/.test(path) ? path.slice(2) : null;
 }
 
-/** Drops leading `./` segments, which name the working folder itself. */
 function withoutDotSlash(path: string): string {
   let result = path;
   while (result.startsWith("./")) result = result.slice(2);
@@ -137,12 +115,6 @@ function fileUriPath(text: string): string | null {
   return path + url.hash;
 }
 
-/**
- * Parses `text` as one file or folder reference, or returns null when its
- * shape can't name a local path. `source` sets how much evidence is needed:
- * a link target is an explicit claim, inline code needs a path-like shape, and
- * prose needs a directory, a file extension or a position.
- */
 export function parseFileReference(raw: string, source: FileReferenceSource): FileReference | null {
   let text = source === "link" ? raw : raw.trim();
   if (source !== "link") text = text.replace(/^(["'])(.*)\1$/, "$2");
@@ -193,12 +165,6 @@ export function parseFileReference(raw: string, source: FileReferenceSource): Fi
   return { text: raw, citation, folderHint, candidates, hasDirectory };
 }
 
-/**
- * Whether a reference that names no file where it was written is worth a
- * workspace-wide search for a file whose path ends in it. Agents cite files
- * relative to the repository root or a subfolder (`cli.py:753`,
- * `checks/src/lib.rs`); a bare word with a dot (`process.env`) is not worth it.
- */
 export function worthSearching(reference: FileReference): boolean {
   if (reference.folderHint || reference.candidates[0]?.startsWith("/")) return false;
   if (reference.candidates[0]?.startsWith("~") || reference.candidates[0]?.startsWith("..")) {
@@ -222,16 +188,8 @@ const KNOWN_FILE_EXTENSIONS = new Set(
   ).split(" "),
 );
 
-
-/** A reference found in a run of prose, with the longest text it could span. */
 export interface ProseFileReference {
   start: number;
-  /**
-   * Each way the reference could end, longest first. A path anchored at `/`,
-   * `~/` or `./` may run on through spaces (`~/My Notes/plan.md`), so every
-   * extension up to the end of the clause is offered; the resolver keeps the
-   * longest that exists.
-   */
   extents: { end: number; reference: FileReference }[];
 }
 
@@ -258,12 +216,6 @@ function countOf(text: string, char: string): number {
   return count;
 }
 
-/**
- * One reference covering every way a prose reference could end (see
- * {@link ProseFileReference}), longest first, so a resolver can try them in
- * order. `text` is the longest extent as written; `lengths` are each extent's
- * length into it.
- */
 export function mergeProseExtents(
   text: string,
   lengths: number[],
@@ -297,13 +249,11 @@ export function mergeProseExtents(
   };
 }
 
-/** `Makefile:12`: an extensionless file name with a position, which has no `/` or `.`. */
 function isPositionedFileName(token: string): boolean {
   const citation = splitFileCitation(token);
   return citation.hasPosition && EXTENSIONLESS_FILE_NAMES.has(citation.path);
 }
 
-/** Finds file and folder references in a run of plain prose text. */
 export function findProseFileReferences(text: string): ProseFileReference[] {
   const tokens = [...text.matchAll(/\S+/g)].map((match) => ({
     start: match.index ?? 0,

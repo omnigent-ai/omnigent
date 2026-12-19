@@ -1278,10 +1278,6 @@ describe("file references beyond backticks and links", () => {
     });
   }
 
-  /**
-   * Answers searches with `found` and every directory listing with `listed`;
-   * `searchPages` overrides the answer to a search for one file name.
-   */
   function routeFetch(
     listed: string[],
     found: string[] = [],

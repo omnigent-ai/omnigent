@@ -1,4 +1,3 @@
-
 import type React from "react";
 import { useMemo } from "react";
 import { CopyIcon } from "lucide-react";
@@ -42,7 +41,6 @@ export type WithHastNode<T> = T & { node?: unknown };
 export const STREAMDOWN_LINK_CLASS = "wrap-anywhere font-medium text-link underline";
 const FILE_LINK_CLASS = cn(STREAMDOWN_LINK_CLASS, "decoration-dotted underline-offset-2");
 
-/** Keyboard activation for a non-button element given `role="button"`. */
 function activateOnKey(action: () => void) {
   return (event: React.KeyboardEvent) => {
     if (event.key === "Enter" || event.key === " ") {
@@ -59,12 +57,6 @@ function lineNotePosition(note: unknown): { line: number; endLine?: number } | n
   return { line, ...(Number.isSafeInteger(endLine) && endLine > line ? { endLine } : {}) };
 }
 
-/**
- * Inline `code` that names an existing file or folder renders as a link; any
- * other span (`git status`, `useState`, a missing path) stays styled code.
- * A link shows the file name and position; the full text stays its accessible
- * name and hover title.
- */
 export function InlineCodeFileReference({
   children,
   className,
@@ -118,11 +110,6 @@ export function InlineCodeFileReference({
   );
 }
 
-/**
- * A path found in plain prose. It links once a check finds the file; until
- * then, and when nothing is there, it is the text as written. A path that may
- * run on through spaces links the longest stretch that names a real file.
- */
 export function ProseFileReference({
   children,
   node: _node,
@@ -182,7 +169,6 @@ export function ProseFileReference({
   );
 }
 
-/** Prose left over after a reference, scanned again for references of its own. */
 function ProseText({ text }: { text: string }) {
   const references = useMemo(() => findProseFileReferences(text), [text]);
   const parts: React.ReactNode[] = [];
@@ -208,13 +194,6 @@ function ProseText({ text }: { text: string }) {
   return parts;
 }
 
-/**
- * A markdown link whose target is a local path (moved onto a data attribute by
- * `markWorkspaceFileLinks`, its href parked on an inert fragment). It opens the
- * FileViewer or the Files tree, plays a video, or, when the path names nothing,
- * stays text: with feedback on activation once the path is known to be dead.
- * Every form offers "Copy path" on right-click, since there is no href to copy.
- */
 export function MarkdownFileLink({
   path,
   children,
@@ -316,7 +295,6 @@ export function MarkdownFileLink({
   );
 }
 
-/** Whether link text names the same file and position the link opens. */
 function citesSamePlace(
   text: string,
   target: string,
@@ -338,13 +316,11 @@ function citesSamePlace(
   );
 }
 
-/** Opens a tagged file or folder from a sent message's mention pill. */
 export function useMentionedFile(path: string): (() => void) | null {
   const reference = useMemo(() => parseFileReference(path, "link"), [path]);
   return useFileReference(reference, { openWhileAsleep: true }).open;
 }
 
-/** Right-click menu for a file link: the shared file actions, or Copy path without them. */
 function FileLinkContextMenu({
   copyPath,
   targetPath,
@@ -355,7 +331,6 @@ function FileLinkContextMenu({
   copyPath: string;
   targetPath: string | null;
   directory: boolean;
-  /** Opens the file at the cited position; `null` while the link can't open it. */
   onOpen: (() => void) | null;
   children: React.ReactElement;
 }) {
@@ -370,7 +345,6 @@ function FileLinkContextMenu({
   );
 }
 
-/** Right-click menu that copies the path a file link names. */
 function CopyPathMenu({ path, children }: { path: string; children: React.ReactElement }) {
   const copyPath = () =>
     void copyText(path).then(
@@ -390,7 +364,6 @@ function CopyPathMenu({ path, children }: { path: string; children: React.ReactE
   );
 }
 
-/** The shared file actions for the file a link names. */
 function FileCommandsMenu({
   path,
   directory,
@@ -414,7 +387,6 @@ function FileCommandsMenu({
   );
 }
 
-/** Mounted only while the menu is open, so links at rest don't derive their actions. */
 function FileLinkMenuItems({
   target,
   onOpen,

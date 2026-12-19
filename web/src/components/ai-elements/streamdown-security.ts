@@ -299,12 +299,6 @@ const NO_PROSE_REFERENCES = new Set([
   PROSE_FILE_REFERENCE_TAG,
 ]);
 
-/**
- * Finds file references in prose text and wraps each in a
- * {@link PROSE_FILE_REFERENCE_TAG} element, and records a `(lines 10–12)` note
- * written right after an inline code span on that span. The renderer checks
- * each reference against the filesystem; one that names nothing stays text.
- */
 export function markProseFileReferences() {
   const visit = (node: HastElement) => {
     if (node.type === "element") {

@@ -1,4 +1,3 @@
-
 import { useEffect } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import type { FileReference } from "@/lib/fileReferences";
@@ -25,42 +24,25 @@ import {
   useWorkspaceSandboxResumable,
 } from "@/shell/FileViewerContext";
 
-/**
- * - `file` / `folder`: found; `open` shows it (null for a folder with no Files tree).
- * - `pending`: not verified yet (check in flight, errored, or root unknown).
- * - `missing`: every candidate was checked and none exists.
- * - `invalid`: no candidate resolves to a path the session could open.
- * - `unavailable`: this surface has no FileViewer, so nothing can open.
- */
 export type FileReferenceStatus =
   "file" | "folder" | "pending" | "missing" | "invalid" | "unavailable";
 
 export interface ResolvedFileReference {
   status: FileReferenceStatus;
   open: (() => void) | null;
-  /** The path that opens (workspace-relative or host-absolute), or the first tried; "" when none. */
   path: string;
-  /** Clipboard form: host-absolute when the workspace root is known, else as written. */
   copyPath: string;
-  /** Index of the winning candidate in `reference.candidates`, or -1. */
   candidateIndex: number;
 }
 
 export interface FileReferenceOptions {
-  /** Allow the workspace-wide search fallback for this reference. */
   search?: boolean;
-  /** A position cited outside the reference text, e.g. `(lines 10–12)` after it. */
   position?: FilePosition | null;
-  /** Open the first candidate unverified while a resumable sandbox can't list it. */
   openWhileAsleep?: boolean;
 }
 
 type CandidateResolution = { path: string } | "pending" | null;
 
-/**
- * Maps one candidate onto what the filesystem API opens, "pending" while the
- * workspace root (or home) it needs is unknown, or null when it never can.
- */
 export function resolveReferenceCandidate(
   candidate: string,
   root: string | null,
@@ -78,7 +60,6 @@ export function resolveReferenceCandidate(
   return null;
 }
 
-/** Collapses `.`/`..` segments of an absolute path; "" when it climbs above `/`. */
 function normalizeAbsolute(path: string): string {
   const out: string[] = [];
   for (const segment of path.split("/")) {
@@ -100,7 +81,6 @@ function candidateState(listing: DirListingPage | null | undefined, path: string
   return verdict.settled ? "missing" : "pending";
 }
 
-/** Resolves `reference` (null when the text isn't one) to an openable file or folder. */
 export function useFileReference(
   reference: FileReference | null,
   options: FileReferenceOptions = {},
@@ -248,7 +228,8 @@ export function useFileReference(
   if (!openFile) return { ...base, status: "unavailable", open: null };
 
   const wake = () => {
-    if (sandboxResumable && serveable !== true && conversationId) requestSandboxWake(conversationId);
+    if (sandboxResumable && serveable !== true && conversationId)
+      requestSandboxWake(conversationId);
   };
   const openAt = (path: string) => () => {
     wake();
@@ -294,12 +275,10 @@ function firstRenderedAt(key: string): number {
   return time;
 }
 
-/** True when a query's answer predates `renderedAt`, so its "not there" may be out of date. */
 function missIsOutdated(query: { dataUpdatedAt: number }, renderedAt: number): boolean {
   return query.dataUpdatedAt < renderedAt;
 }
 
-/** Relative candidates a search result's path may end with (absolute and `~` ones never match). */
 function searchSuffixes(paths: (string | null)[]): string[] {
   return paths.filter((path): path is string => !!path && !path.startsWith("/"));
 }
