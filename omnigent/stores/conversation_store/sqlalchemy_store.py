@@ -37,6 +37,7 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy.dialects.sqlite.base import SQLiteDialect
 from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
@@ -378,6 +379,171 @@ _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
 )
 # Labels an agent-output append reads under the row lock it already takes.
 _AGENT_OUTPUT_LABEL_KEYS = (*_SCHEDULED_RUN_ACTIVITY_LABEL_KEYS, RUN_INTERRUPTED_AT_LABEL_KEY)
+
+
+# Transaction-wide candidate ceiling for bounded append stable-ID probes (<= 10,001).
+_APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL = 10_000
+# SQLite/Cloudflare D1 bind workspace_id, conversation_id, id, LIMIT, and OFFSET per branch.
+_APPEND_STABLE_ID_BINDS_PER_BRANCH = 5
+
+
+def _append_stable_id_batch_size(dialect_name: str, is_sqlite_family: bool) -> int:
+    """Return the per-UNION-ALL stable-ID batch size respecting dialect bind-parameter ceilings."""
+    if dialect_name == "cloudflare_d1":
+        return max(
+            1,
+            min(
+                _APPEND_STABLE_ID_PROBE_BATCH,
+                _D1_MAX_BOUND_PARAMETERS // _APPEND_STABLE_ID_BINDS_PER_BRANCH,
+            ),
+        )
+    if is_sqlite_family:
+        return max(
+            1,
+            min(
+                _APPEND_STABLE_ID_PROBE_BATCH,
+                _SQLITE_MAX_BOUND_PARAMETERS // _APPEND_STABLE_ID_BINDS_PER_BRANCH,
+            ),
+        )
+    return _APPEND_STABLE_ID_PROBE_BATCH
+
+
+def _latest_eligible_stored_items_by_id(
+    session: Session,
+    conversation_id: str,
+    item_ids: Sequence[str],
+    *,
+    excluded_pending_ids: Collection[str] = (),
+) -> list[SqlConversationItem]:
+    """
+    Return the newest eligible stored row per id in *item_ids* within a fixed candidate budget.
+
+    ``created_at`` is part of ``conversation_items``'s primary key
+    ``(workspace_id, conversation_id, id, created_at)``, so one id can own several rows.
+    Each batch probes stable ids newest-first with subquery-wrapped ``UNION ALL`` equality seeks
+    (``ORDER BY created_at DESC LIMIT 1``, matching ``_read_pending_input_statuses`` so SQLite,
+    Cloudflare D1, MySQL, PostgreSQL, and CockroachDB share one SQL shape within each dialect's
+    bind-parameter ceiling). Only when an id in *excluded_pending_ids* hits a newest
+    ``pending_input`` row does the helper walk older timestamps descending via ``keyset_after``
+    until the first non-pending row or EOF.
+
+    Total probes and continuation rows examined across the locked ``append`` transaction are
+    capped at ``_APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL`` (10,000 <= 10,001); exhausting the
+    budget raises ``OmnigentError(ErrorCode.CONFLICT)`` rather than silently truncating.
+    """
+    in_conversation = (
+        SqlConversationItem.workspace_id == current_workspace_id(),
+        SqlConversationItem.conversation_id == conversation_id,
+    )
+    dialect = session.get_bind().dialect
+    dialect_name = dialect.name
+    batch_size = _append_stable_id_batch_size(dialect_name, isinstance(dialect, SQLiteDialect))
+    # Normalize to bare 32-char lowercase hex so Python order matches BINARY(16)/BLOB byte order.
+    canonical_ids = sorted({uuid_to_bytes(item_id).hex() for item_id in item_ids})
+    canonical_excluded = {uuid_to_bytes(item_id).hex() for item_id in excluded_pending_ids}
+    candidates_examined = 0
+    winners: list[SqlConversationItem] = []
+
+    start = 0
+    while start < len(canonical_ids):
+        remaining_budget = _APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL - candidates_examined
+        if remaining_budget <= 0:
+            raise OmnigentError(
+                "Too many historical rows examined while probing stable item IDs",
+                code=ErrorCode.CONFLICT,
+            )
+        batch = canonical_ids[start : start + min(batch_size, remaining_budget)]
+        start += len(batch)
+        branches = [
+            select(SqlConversationItem)
+            .with_hint(SqlConversationItem, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .where(*in_conversation, SqlConversationItem.id == item_id)
+            .order_by(desc(SqlConversationItem.created_at))
+            .limit(1)
+            for item_id in batch
+        ]
+        if len(branches) == 1:
+            batch_rows = list(session.scalars(branches[0]).all())
+        else:
+            combined = union_all(*(select(branch.subquery()) for branch in branches))
+            batch_rows = list(
+                session.scalars(select(SqlConversationItem).from_statement(combined)).all()
+            )
+        candidates_examined += len(batch)
+        newest_by_id = {row.id: row for row in batch_rows}
+        for item_id in batch:
+            newest = newest_by_id.get(item_id)
+            if newest is None:
+                continue
+            if not (
+                item_id in canonical_excluded and newest.response_id == PENDING_INPUT_RESPONSE_ID
+            ):
+                winners.append(newest)
+                continue
+            # Newest row is an excluded pending input for a replacement; walk older timestamps
+            # descending until the first non-pending row or EOF within the aggregate budget.
+            after_created_at = newest.created_at
+            while True:
+                remaining_budget = _APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL - candidates_examined
+                if remaining_budget <= 0:
+                    raise OmnigentError(
+                        "Too many historical rows examined while probing stable item IDs",
+                        code=ErrorCode.CONFLICT,
+                    )
+                chunk_size = min(_APPEND_STABLE_ID_PROBE_BATCH, remaining_budget)
+                tail = list(
+                    session.scalars(
+                        select(SqlConversationItem)
+                        .with_hint(
+                            SqlConversationItem,
+                            "FORCE INDEX (PRIMARY)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            *in_conversation,
+                            SqlConversationItem.id == item_id,
+                            keyset_after(
+                                dialect_name,
+                                (SqlConversationItem.created_at,),
+                                (after_created_at,),
+                                descending=True,
+                            ),
+                        )
+                        .order_by(desc(SqlConversationItem.created_at))
+                        .limit(chunk_size)
+                    ).all()
+                )
+                candidates_examined += len(tail)
+                eligible = next(
+                    (row for row in tail if row.response_id != PENDING_INPUT_RESPONSE_ID),
+                    None,
+                )
+                if eligible is not None:
+                    winners.append(eligible)
+                    break
+                if len(tail) < chunk_size:
+                    break
+                after_created_at = tail[-1].created_at
+    return winners
+
+
+def _last_item_position(session: Session, conversation_id: str) -> int:
+    """Return the highest item position stored for *conversation_id*, or ``-1`` if empty."""
+    position = session.scalar(
+        select(SqlConversationItem.position)
+        .with_hint(
+            SqlConversationItem,
+            "FORCE INDEX (ix_conversation_items_conversation_id_position)",
+            dialect_name="mysql",
+        )
+        .where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+        )
+        .order_by(SqlConversationItem.position.desc())
+        .limit(1)
+    )
+    return -1 if position is None else position
 
 
 def _is_agent_output(item: NewConversationItem) -> bool:
@@ -5535,33 +5701,46 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Idempotent-append probe: rows already stored under a stable id are
             # those items' result. Each id is a bind parameter, so probe in bounded
             # batches; the lock just taken serializes concurrent retries.
+            bounded = bounded_store_reads_enabled()
             stable_ids = list(
                 dict.fromkeys(item.stable_id for item in items if item.stable_id is not None)
             )
             deduped_by_id: dict[str, ConversationItem] = {}
             if stable_ids:
-                existing_rows: list[SqlConversationItem] = []
-                for start in range(0, len(stable_ids), _APPEND_STABLE_ID_PROBE_BATCH):
-                    batch = stable_ids[start : start + _APPEND_STABLE_ID_PROBE_BATCH]
-                    existing_rows.extend(
-                        session.execute(
-                            select(SqlConversationItem).where(
-                                SqlConversationItem.workspace_id == current_workspace_id(),
-                                SqlConversationItem.conversation_id == conversation_id,
-                                SqlConversationItem.id.in_(batch),
+                replaced_ids = {
+                    item.replaces_pending_id
+                    for item in items
+                    if item.replaces_pending_id is not None
+                }
+                if bounded:
+                    existing_rows = _latest_eligible_stored_items_by_id(
+                        session,
+                        conversation_id,
+                        stable_ids,
+                        excluded_pending_ids=replaced_ids,
+                    )
+                else:
+                    existing_rows = []
+                    for start in range(0, len(stable_ids), _APPEND_STABLE_ID_PROBE_BATCH):
+                        batch = stable_ids[start : start + _APPEND_STABLE_ID_PROBE_BATCH]
+                        existing_rows.extend(
+                            session.execute(
+                                select(SqlConversationItem).where(
+                                    SqlConversationItem.workspace_id == current_workspace_id(),
+                                    SqlConversationItem.conversation_id == conversation_id,
+                                    SqlConversationItem.id.in_(batch),
+                                )
                             )
+                            .scalars()
+                            .all()
                         )
-                        .scalars()
-                        .all()
-                    )
-                replaced_ids = {item.replaces_pending_id for item in items}
-                existing_rows = [
-                    row
-                    for row in existing_rows
-                    if not (
-                        row.id in replaced_ids and row.response_id == PENDING_INPUT_RESPONSE_ID
-                    )
-                ]
+                    existing_rows = [
+                        row
+                        for row in existing_rows
+                        if not (
+                            row.id in replaced_ids and row.response_id == PENDING_INPUT_RESPONSE_ID
+                        )
+                    ]
                 decoded = self._decode_item_data_batch([row.data for row in existing_rows])
                 deduped_by_id.update(
                     {
@@ -5777,6 +5956,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             # persist the counter below so every later append is scan-free.
             if conv_row is not None and conv_row.next_position is not None:
                 next_pos = conv_row.next_position
+            elif bounded:
+                next_pos = _last_item_position(session, conversation_id) + 1
             else:
                 next_pos = (
                     session.execute(
