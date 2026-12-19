@@ -378,6 +378,7 @@ def _assert_upgrade_survives(
     )
 
 
+@pytest.mark.timeout(_HOOK_TIMEOUT_S + 60)
 def test_expired_databricks_login_block_names_relogin_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
