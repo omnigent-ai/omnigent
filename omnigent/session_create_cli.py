@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from dataclasses import dataclass
+from typing import Literal
 
 import click
 import httpx
@@ -43,25 +45,40 @@ class ScriptedSession:
     What ``omnigent session create`` asks the server for.
 
     :param agent_id: Agent to bind, or ``None`` to take the project's saved agent.
-    :param host_id: Connected host to run on, e.g. ``"host_abc123"``.
-    :param workspace: Absolute directory on *host_id*, or ``None`` to take the
-        project's saved workspace.
+    :param host_id: External: connected host to run on, e.g. ``"host_abc123"``.
+        Managed: optional unused id for the new sandbox host; ``None`` lets the
+        server mint one.
+    :param workspace: External: absolute directory on *host_id*, or ``None`` to
+        take the project's saved workspace. Managed: git repository URL
+        (optionally ``#<branch>``) to clone, or ``None`` for an empty sandbox.
     :param title: Session title, e.g. ``"Fix flaky test"``.
     :param project_id: Project to file the session in, e.g. ``"proj_123"``.
     :param model: Model override, e.g. ``"claude-sonnet-4-6"``.
     :param reasoning_effort: Reasoning effort, e.g. ``"high"``.
     :param permission_mode: Permission mode in the harness's vocabulary, e.g.
         ``"auto"`` for Claude.
+    :param host_type: ``"external"`` to run on a connected host, or ``"managed"``
+        for a server-provisioned sandbox.
+    :param sandbox_provider: Managed only: the server's sandbox provider, e.g.
+        ``"modal"``; ``None`` takes the server's first.
+    :param initial_message: Managed only: the first message, saved with the
+        create as ``initial_input`` instead of being queued afterwards.
+    :param mcp_registry_services: Server-configured MCP registry service ids to
+        enable, e.g. ``("github",)``.
     """
 
     agent_id: str | None
-    host_id: str
+    host_id: str | None
     workspace: str | None
     title: str | None = None
     project_id: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
     permission_mode: str | None = None
+    host_type: Literal["external", "managed"] = "external"
+    sandbox_provider: str | None = None
+    initial_message: str | None = None
+    mcp_registry_services: tuple[str, ...] = ()
 
 
 def resolve_agent_id(
@@ -106,8 +123,10 @@ def create_body(spec: ScriptedSession) -> JsonObject:
     :param spec: The requested session.
     :returns: The request body.
     """
-    body: JsonObject = {"host_type": "external", "host_id": spec.host_id}
+    body: JsonObject = {"host_type": spec.host_type}
     optional_fields: dict[str, str | None] = {
+        "host_id": spec.host_id,
+        "sandbox_provider": spec.sandbox_provider,
         "agent_id": spec.agent_id,
         "workspace": spec.workspace,
         "title": spec.title,
@@ -117,7 +136,62 @@ def create_body(spec: ScriptedSession) -> JsonObject:
         "permission_mode": spec.permission_mode,
     }
     body.update({key: value for key, value in optional_fields.items() if value is not None})
+    if spec.initial_message is not None:
+        body["initial_input"] = _user_message_event(spec.initial_message)
+    if spec.mcp_registry_services:
+        body["mcp_registry_services"] = list(spec.mcp_registry_services)
     return body
+
+
+def _user_message_event(text: str) -> JsonObject:
+    """
+    Build a user message event carrying *text*.
+
+    :param text: The message, e.g. ``"Fix the flaky test"``.
+    :returns: The event, as ``/events`` and ``initial_input`` take it.
+    """
+    return {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+    }
+
+
+def read_server_info(client: httpx.Client) -> JsonObject:
+    """
+    Read the server's ``GET /v1/info`` capabilities.
+
+    :param client: Authenticated client for the server.
+    :returns: The info object.
+    :raises click.ClickException: When the server cannot be read.
+    """
+    resp = client.get("/v1/info", timeout=_READ_TIMEOUT)
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(rejection)
+    if resp.status_code >= 400:
+        raise click.ClickException(
+            f"Could not read the server's capabilities ({resp.status_code}): {server_error(resp)}"
+        )
+    return _json_object(resp)
+
+
+def managed_sandbox_host_id(info: JsonObject, requested: str | None) -> str | None:
+    """
+    Choose the id for a managed session's new sandbox host.
+
+    :param info: The server's ``GET /v1/info`` object.
+    :param requested: The caller's ``--host-id``, or ``None``.
+    :returns: The id to send, or ``None`` when the server picks it.
+    :raises click.ClickException: When *requested* is set but the server cannot
+        accept a chosen sandbox host id.
+    """
+    if info.get("request_managed_sandbox_host_id") is not True:
+        if requested is not None:
+            raise click.ClickException(
+                "This server does not accept --host-id for --host-type managed; "
+                "omit it and the server picks the sandbox host's id."
+            )
+        return None
+    return requested if requested is not None else uuid.uuid4().hex
 
 
 def project_has_saved_workspace(client: httpx.Client, project_id: str) -> bool:
@@ -204,13 +278,11 @@ def queue_message(client: httpx.Client, session_id: str, text: str) -> None:
     :raises click.ClickException: When the server refused, denied or did not
         confirm the message.
     """
-    event = {
-        "type": "message",
-        "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
-    }
     try:
         resp = client.post(
-            f"/v1/sessions/{session_id}/events", json=event, timeout=_MESSAGE_TIMEOUT
+            f"/v1/sessions/{session_id}/events",
+            json=_user_message_event(text),
+            timeout=_MESSAGE_TIMEOUT,
         )
     except httpx.HTTPError as exc:
         raise click.ClickException(

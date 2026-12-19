@@ -413,17 +413,65 @@ def test_wedged_flush_still_dies_by_signal_after_the_deadline(tmp_path: Path) ->
 
 _STARTUP_CHILD = """
 import faulthandler
-import functools, json, signal, sys, time
+import functools, json, signal, sys, threading, time
 from pathlib import Path
 import omnigent.git_credential_github as git_credential_github
 import omnigent.host.connect as connect
+import omnigent.host.crash_reporting as cr
 import omnigent.process_logging as process_logging
 
 rows_path = sys.argv[1]
 stacks_file = open(sys.argv[3], "w")
+trace_file = open(sys.argv[4], "ab", buffering=0)
 faulthandler.register(signal.SIGUSR2, file=stacks_file, all_threads=True)
 # An inherited SIG_IGN would make the host skip its stop-signal handler.
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+# Temporary diagnostic to remove with the startup signal fix.
+def trace(event):
+    try:
+        line = (
+            f"{time.time():.6f} {threading.current_thread().name} "
+            f"_signal_exit_started={cr._signal_exit_started.is_set()} {event}\\n"
+        )
+        trace_file.write(line.encode())
+    except Exception:
+        pass
+
+def snapshot(when):
+    threads = [
+        dict(name=thread.name, ident=thread.ident, native_id=thread.native_id,
+             daemon=thread.daemon, alive=thread.is_alive())
+        for thread in threading.enumerate()
+    ]
+    handler = signal.getsignal(signal.SIGTERM)
+    module = getattr(handler, "__module__", "?")
+    name = getattr(handler, "__qualname__", handler)
+    trace(f"{when} SIGTERM={module}.{name} wrapped={handler is stop_wrapper} threads={threads}")
+
+def traced(original):
+    @functools.wraps(original)
+    def wrapper(signum, *args):
+        trace(f"enter {original.__name__} signum={signum}")
+        try:
+            return original(signum, *args)
+        finally:
+            trace(f"exit {original.__name__} signum={signum}")
+    return wrapper
+
+real_install = cr.install_host_signal_handlers
+
+def install_and_snapshot():
+    restore = real_install()
+    snapshot("after install")
+    return restore
+
+cr.install_host_signal_handlers = install_and_snapshot
+stop_wrapper = traced(cr._on_stop_signal)
+cr._on_stop_signal = stop_wrapper
+cr._exit_on_signal = traced(cr._exit_on_signal)
+# The exit worker normally re-raises the signal without returning.
+cr._die_by_signal = traced(cr._die_by_signal)
 
 def send(batch):
     with open(rows_path, "a") as f:
@@ -435,8 +483,10 @@ connect.configure_process_logging = functools.partial(
 )
 
 def stuck_startup(*_args, **_kwargs):
+    snapshot("before SIGTERM")
     print("ready", flush=True)
-    time.sleep(60)  # e.g. a slow credential broker
+    while True:
+        time.sleep(0.05)
 
 git_credential_github.begin_host_github_setup = stuck_startup
 connect.run_host_process(
@@ -498,6 +548,7 @@ def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
     """A stop signal before the host loop starts still reports and drains."""
     rows_path = tmp_path / "rows.jsonl"
     stacks_path = tmp_path / "child-stacks.txt"
+    trace_path = tmp_path / "child-signals.txt"
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -506,6 +557,7 @@ def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
             str(rows_path),
             str(tmp_path / "config.yaml"),
             str(stacks_path),
+            str(trace_path),
         ],
         stdout=subprocess.PIPE,
         # The test never reads stderr, so discard it before a full pipe can block the child.
@@ -526,6 +578,10 @@ def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
                 exc.add_note(_startup_timeout_diagnostics(proc, stacks_path))
             except OSError as diagnostic_error:
                 exc.add_note(f"Child diagnostics unavailable: {diagnostic_error}")
+            try:
+                exc.add_note("Child signal trace:\n" + trace_path.read_text(errors="replace"))
+            except OSError as trace_error:
+                exc.add_note(f"Child signal trace unavailable: {trace_error}")
             raise
     finally:
         pending_error = sys.exception()

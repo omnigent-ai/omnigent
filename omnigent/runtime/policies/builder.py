@@ -30,6 +30,7 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
 from omnigent.entities import Policy as StoredPolicy
 from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
@@ -41,9 +42,9 @@ from omnigent.policies.schema import (
     SESSION_COST_UNPRICED_APPROVED_KEY,
 )
 from omnigent.policies.types import PolicyLLMClient
+from omnigent.policy_label_guard import reject_policy_label_writes
 from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
 from omnigent.runtime.policies.engine import PolicyEngine
-from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     AgentSpec,
@@ -121,6 +122,18 @@ _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     ),
 )
 
+# Native Claude Code and Codex run a valid reminder without the review, like their timers.
+_ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
+    name="__ask_on_scheduled_task_change",
+    # Its callable allows every event but a tool call.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
+    function=FunctionRef(
+        path="omnigent.policies.builtins.safety.ask_on_scheduled_task_change_except_reminders",
+        arguments=None,
+    ),
+)
+_UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native"})
+
 # Appended after the session, agent, and admin policies (see _required_approval_specs).
 _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
     _ASK_ON_ADD_POLICY_SPEC,
@@ -136,7 +149,8 @@ def _required_approval_specs(
 
     Adding a policy always asks. A session whose harness doesn't ask a person, in a
     mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
-    check instead of the review, so malformed changes are still refused.
+    check instead of the review, so malformed changes are still refused. Native Claude
+    Code and Codex sessions otherwise keep the review for everything but a reminder.
 
     :param conversation: The refreshed conversation row, or ``None`` when there is none.
     :param harness: The harness the session runs, e.g. ``"claude-native"``.
@@ -146,6 +160,8 @@ def _required_approval_specs(
 
     if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
         return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
+    if canonicalize_harness(harness) in _UNREVIEWED_REMINDER_HARNESSES:
+        return (_ASK_ON_ADD_POLICY_SPEC, _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC)
     return _REQUIRED_APPROVAL_SPECS
 
 
@@ -1254,7 +1270,7 @@ def _seed_and_load_labels(
     :returns: Full post-seed snapshot of the conversation's
         labels.
     """
-    reject_level_cap_labels(label_defs)
+    reject_policy_label_writes(label_defs)
     if existing is None:
         existing = _load_existing_labels(conversation_id, conversation_store)
     to_seed = {

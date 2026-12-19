@@ -2,8 +2,7 @@
 
 The ``agy`` CLI authenticates via a browser OAuth flow on first interactive run
 — it has no ``agy login`` / ``agy auth status`` subcommand. *Where* and *how* it
-persists the resulting token is **platform-specific**, and has moved between
-agy releases:
+persists the resulting token is **platform-specific**:
 
 As of agy 1.1.13, it can instead use a non-empty ambient ``GEMINI_API_KEY``
 with ``modelProvider: "gemini"`` in its settings.
@@ -14,9 +13,8 @@ with ``modelProvider: "gemini"`` in its settings.
       {"access_token": "ya29.…", "refresh_token": "1//0g…",
        "expiry_date": …, "id_token": "eyJ…", "scope": "…", "token_type": "Bearer"}
 
-- Linux through agy 1.0.10 writes ``~/.gemini/antigravity-cli/antigravity-oauth-token``
-  — the OAuth object **nested under** ``token`` (verified live against agy
-  1.0.10):
+- Linux on agy 1.0.10 writes ``~/.gemini/antigravity-cli/antigravity-oauth-token``
+  — the OAuth object **nested under** ``token`` (verified live):
 
   .. code-block:: json
 
@@ -24,34 +22,30 @@ with ``modelProvider: "gemini"`` in its settings.
        "token": {"access_token": "ya29.…", "refresh_token": "1//0g…",
                  "token_type": "Bearer", "expiry": "…"}}
 
-- macOS on agy 1.1.7+ writes **no token file at all** — the OAuth credential
-  goes into the **Keychain**. A signed-in Mac therefore has neither file above,
-  and a file-only check locks the user out of a harness they can actually run.
+- Google documents OS keyring storage (macOS Keychain, Linux Secret
+  Service/dbus, or Windows Credential Manager) at
+  https://antigravity.google/docs/cli/install/. Keyring-only storage was
+  observed with agy 1.2.8 on Linux.
 
-- Linux on agy 1.5.x can likewise write no token file — the OAuth credential
-  goes into the Secret Service keyring instead (verified live against agy
-  1.5.30: a signed-in host had neither file above, ``agy models`` succeeded,
-  and agy's own log recorded ``keyringAuth: loaded token`` /
-  ``authenticated via keyring``). agy still falls back to the token file when
-  the keyring times out (per a string embedded in the agy 1.5.30 binary), so
-  the file check remains the first signal; it just can no longer be the only
-  one on Linux.
+- Linux on agy 1.5.x can carry its OAuth token in the Secret Service keyring
+  instead (verified live against agy 1.5.30: a signed-in, file-less host
+  carried exactly one Secret Service item, ``agy models`` succeeded, and
+  agy's own log recorded ``keyringAuth: loaded token`` / ``authenticated via
+  keyring``). Reading that entry directly is a local D-Bus call, unlike the
+  network round trip ``agy models`` makes.
 
-Detection is file-first with a platform-specific keyring/CLI fallback,
-mirroring :func:`omnigent.onboarding.ambient._claude_login_detected` (Claude
-Code has the same Keychain split). A non-empty ``access_token`` /
-``refresh_token`` string — flat (macOS) or nested under ``token`` (Linux) —
-counts as a completed login. When no file carries one, macOS asks the CLI
-itself via :func:`omnigent.onboarding.harness_install.harness_cli_logged_in`,
-which runs ``agy models`` (exit 0 only when signed in) and so reads the
-credential wherever agy stored it, Keychain included; Linux instead checks
-the OS keyring directly, in a short-lived subprocess
-(:func:`_agy_linux_keyring_has_token`), rather than paying for an
-``agy models`` round trip (which fetches the model list over the network) on
-every readiness refresh. The secret it reads to make that check never leaves
-that subprocess — only a boolean exit code does.
+Detection accepts the API key first, then legacy token files. On Linux it
+then probes the OS Secret Service keyring directly, in a short-lived
+subprocess (:func:`_agy_linux_keyring_has_token`): a usable entry answers
+``True`` without ever starting ``agy``, so a signed-in host needs neither
+network access nor a wait on a possibly slow ``agy models`` round trip. When
+that probe finds nothing usable, fails, or the platform isn't Linux,
+detection falls back — exactly as it does on macOS and Windows — to asking
+the CLI via :func:`omnigent.onboarding.harness_install.harness_cli_logged_in`.
+Its bounded, non-interactive ``agy models`` probe reads credentials wherever
+agy stored them and exits 0 only when signed in.
 
-The macOS fallback asks the CLI rather than inspecting
+The fallback asks the CLI rather than inspecting
 ``~/.gemini/antigravity-cli/settings.json`` because omnigent's own CLI launch
 path creates that file under the real home before agy ever starts
 (:func:`omnigent.harnesses.antigravity_native.bridge.ensure_agy_feedback_survey_disabled`).
@@ -70,8 +64,8 @@ remains the authoritative check.
 
 This module feeds a readiness path that must never raise, so every probe turns
 failure — an unreadable home, a missing ``agy`` binary, a hung or non-zero
-``agy models``, or an unavailable, slow, or killed-on-timeout OS keyring probe
-— into ``False``.
+``agy models``, or an unavailable, slow, or killed-on-timeout Linux keyring
+probe — into ``False``.
 """
 
 from __future__ import annotations
@@ -88,12 +82,11 @@ from omnigent.onboarding.provider_config import GEMINI_FAMILY
 
 _GEMINI_DIR: Path = Path(os.path.expanduser("~")) / ".gemini"
 
-# Where ``agy`` writes its OAuth token after the first interactive sign-in when
-# it uses file-backed storage. The location is platform-specific (verified
-# against agy 1.0.10), so detection checks both: macOS uses
-# ``oauth_creds.json``; Linux uses ``antigravity-cli/antigravity-oauth-token``.
-# Neither file exists for a keyring-backed login (agy 1.1.7+ on macOS, agy
-# 1.5.x on Linux) — see :func:`gemini_auth_has_credential`'s platform fallbacks.
+# Where older ``agy`` versions write their OAuth token after sign-in. The
+# location is platform-specific (verified against agy 1.0.10), so detection
+# checks both: macOS uses ``oauth_creds.json``; Linux uses
+# ``antigravity-cli/antigravity-oauth-token``. Neither file exists for a
+# keyring-backed login — see :func:`gemini_auth_has_credential`'s fallbacks.
 DEFAULT_GEMINI_OAUTH_CREDS: Path = _GEMINI_DIR / "oauth_creds.json"
 LINUX_GEMINI_OAUTH_TOKEN: Path = _GEMINI_DIR / "antigravity-cli" / "antigravity-oauth-token"
 GEMINI_OAUTH_CRED_PATHS: tuple[Path, ...] = (DEFAULT_GEMINI_OAUTH_CREDS, LINUX_GEMINI_OAUTH_TOKEN)
@@ -293,35 +286,37 @@ def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
     unset, checks every known platform location
     (:data:`GEMINI_OAUTH_CRED_PATHS`) and returns ``True`` if any carries a
     usable token — so a logged-in user is recognized on both macOS
-    (``oauth_creds.json``) and Linux
-    (``antigravity-cli/antigravity-oauth-token``). When no file carries a
-    token, falls back to a platform-specific probe: macOS asks the CLI itself
-    (:func:`omnigent.onboarding.harness_install.harness_cli_logged_in`, which
-    runs ``agy models``), because agy 1.1.7+ keeps the credential in the
-    Keychain and writes no token file; Linux instead checks the OS keyring
-    directly (:func:`_agy_linux_keyring_has_token`), because agy 1.5.x can
-    likewise keep the credential in the Secret Service and write no token
-    file. With *creds_path* set, checks only that file — the caller named the
-    signal it wants, so no fallback runs.
+    (``oauth_creds.json``) and Linux (``antigravity-cli/antigravity-oauth-token``).
+    When no file carries a token, Linux then probes the OS Secret Service
+    keyring directly (:func:`_agy_linux_keyring_has_token`) before asking the
+    CLI, because that probe is a local D-Bus call rather than the network
+    round trip ``agy models`` makes; a usable entry there returns ``True``
+    without ever starting ``agy``. When that probe finds nothing usable,
+    fails, or the platform isn't Linux, detection falls back — on every
+    platform, Linux included — to asking the CLI itself via a bounded,
+    non-interactive ``agy models`` probe
+    (:func:`omnigent.onboarding.harness_install.harness_cli_logged_in`), which
+    also detects credentials in other OS keyrings there. With *creds_path*
+    set, checks only that file — the caller named the signal it wants, so no
+    fallback runs.
 
     A file counts as a completed login when it parses as a JSON object with a
     non-empty ``access_token`` / ``refresh_token`` string, flat or nested under
-    ``token``. The Linux keyring fallback applies the same stripped-non-empty
-    rule to the Secret Service secret it reads (inside its own subprocess —
-    see :func:`_agy_linux_keyring_usable_sync`). Neither the file check nor
-    either fallback can detect server-side revocation except the macOS CLI
-    one, which actually calls the provider.
+    ``token``. The Linux keyring probe applies the same stripped-non-empty rule
+    to the Secret Service secret it reads (inside its own subprocess — see
+    :func:`_agy_linux_keyring_usable_sync`). Neither the file check nor the
+    keyring probe can detect server-side revocation; the CLI fallback can.
 
     Never raises — an unreadable file or home directory, a missing ``agy``
     binary, a hung or failing ``agy models``, and an unavailable, slow, or
-    killed-on-timeout OS keyring probe all read as ``False``.
+    killed-on-timeout Linux keyring probe all read as ``False``.
 
     :param creds_path: A specific credential file to check; ``None`` checks all
         of :data:`GEMINI_OAUTH_CRED_PATHS`, then the platform fallback.
     :returns: ``True`` when a usable Gemini credential is present — an ambient
-        API key, a token file on any platform, a Keychain credential seen
-        through the macOS CLI fallback, or a Secret Service entry seen through
-        the Linux keyring fallback. ``False`` when none is available.
+        API key, a token file on any platform, a Secret Service entry seen
+        through the Linux keyring probe, or a keyring/Keychain credential seen
+        through the CLI fallback. ``False`` when none is available.
     """
     api_key = os.environ.get(_GEMINI_API_KEY_ENV)
     if api_key is not None and api_key.strip():
@@ -331,22 +326,19 @@ def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
         return True
     if creds_path is not None:
         return False
-    if sys.platform == "darwin":
-        # agy 1.1.7+ on macOS keeps OAuth in the Keychain and writes no token file,
-        # so only the CLI can see the login. Resolved through the module so a test
-        # can monkeypatch it without this call site caching the old function.
-        try:
-            return harness_install.harness_cli_logged_in(GEMINI_FAMILY)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            # Readiness must never raise: a probe that cannot run is "no credential".
-            return False
-    if sys.platform.startswith("linux"):
-        # agy 1.5.x on Linux can likewise keep OAuth in the Secret Service and
-        # write no token file; check the keyring directly, rather than paying
-        # for an ``agy models`` network round trip on every readiness
-        # refresh.
-        return _agy_linux_keyring_has_token()
-    return False
+    if sys.platform.startswith("linux") and _agy_linux_keyring_has_token():
+        # A usable Secret Service entry answers the question without ever
+        # starting ``agy`` — no network wait, verified offline.
+        return True
+    # Modern agy can keep OAuth solely in the OS keyring on any platform.
+    # Ask its status command rather than inferring login from settings files.
+    try:
+        return harness_install.harness_cli_logged_in(
+            GEMINI_FAMILY, timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Readiness must never raise: a probe that cannot run is "no credential".
+        return False
 
 
 def gemini_login_detected() -> bool:
@@ -361,10 +353,9 @@ def gemini_login_detected() -> bool:
 
     :returns: ``True`` when ``GEMINI_API_KEY`` is non-empty, a token file
         (macOS ``~/.gemini/oauth_creds.json``, Linux
-        ``~/.gemini/antigravity-cli/antigravity-oauth-token``) carries a
-        usable credential, or — on macOS, where agy 1.1.7+ stores OAuth in the
-        Keychain — ``agy models`` reports a signed-in CLI, or — on Linux,
-        where agy 1.5.x can store OAuth in the Secret Service — an unlocked
-        agy keyring entry carries a usable secret; ``False`` otherwise.
+        ``~/.gemini/antigravity-cli/antigravity-oauth-token``) carries a usable
+        credential, a Linux Secret Service entry carries a usable secret, or
+        ``agy models`` reports a signed-in CLI (including other OS keyring
+        credentials); ``False`` otherwise.
     """
     return gemini_auth_has_credential()

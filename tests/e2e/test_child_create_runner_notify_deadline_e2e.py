@@ -46,13 +46,27 @@ _SLOW_SETUP_SITECUSTOMIZE = textwrap.dedent(
 
 
     def _patch(routing):
-        handle = routing.Route.handle
+        # Wrap APIRoute.handle, not starlette's Route.handle: on fastapi 0.162
+        # APIRoute dispatches included routes through its own handle (calling
+        # the effective route context's ASGI app directly), so the starlette
+        # method never runs for them.
+        handle = routing.APIRoute.handle
 
         async def slow_setup(self, scope, receive, send):
+            fastapi_scope = scope.get("fastapi")
+            effective = (
+                fastapi_scope.get("effective_route_context")
+                if isinstance(fastapi_scope, dict)
+                else None
+            )
+            # The prefix-applied template on fastapi 0.162 (the original
+            # route object's path lacks the include prefix); the route's own
+            # path otherwise.
+            path = getattr(effective, "path", None) or getattr(self, "path", "")
             if (
                 scope.get("type") == "http"
                 and scope.get("method") == "POST"
-                and getattr(self, "path", "") == "/v1/sessions"
+                and path == "/v1/sessions"
                 and "omnigent.runner.app" in sys.modules
             ):
                 import asyncio
@@ -91,12 +105,12 @@ _SLOW_SETUP_SITECUSTOMIZE = textwrap.dedent(
                 return result
             return await handle(self, scope, receive, send)
 
-        routing.Route.handle = slow_setup
+        routing.APIRoute.handle = slow_setup
 
 
-    import starlette.routing
+    import fastapi.routing
 
-    _patch(starlette.routing)
+    _patch(fastapi.routing)
     """
 )
 

@@ -4,16 +4,16 @@ Covers both real ``agy`` token formats — macOS ``oauth_creds.json``
 (``access_token`` / ``refresh_token``) and Linux
 ``antigravity-cli/antigravity-oauth-token`` (``{auth_method, token}``) — the
 dual-path default that recognizes a logged-in user on either platform, the
-macOS-only ``agy models`` fallback that covers agy 1.1.7+, which keeps OAuth in
-the Keychain and writes no token file, and the Linux-only OS keyring fallback
-that covers agy 1.5.x, which can likewise keep OAuth in the Secret Service and
-write no token file. The Linux file shape was confirmed live against agy
-1.0.10 on k3s; the Linux keyring shape was confirmed live against agy 1.5.30.
+cross-platform ``agy models`` fallback for credentials stored in the OS
+keyring, and the Linux-only OS keyring probe (agy 1.5.x, which can keep OAuth
+in the Secret Service and write no token file) that runs ahead of it. The
+Linux file shape was confirmed live against agy 1.0.10 on k3s; the Linux
+keyring shape was confirmed live against agy 1.5.30.
 
-The Linux keyring fallback applies the same stripped-non-empty rule as the
-file check to the secret it reads, but only inside its own short-lived
-subprocess — the value itself never crosses back into this process, in tests
-or in production.
+The Linux keyring probe applies the same stripped-non-empty rule as the file
+check to the secret it reads, but only inside its own short-lived subprocess
+— the value itself never crosses back into this process, in tests or in
+production.
 """
 
 from __future__ import annotations
@@ -24,11 +24,13 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from omnigent.onboarding import gemini_auth as ga
 from omnigent.onboarding import harness_install
+from omnigent.onboarding.harness_install import harness_cli_logged_in
 
 # Captured before the autouse fixture below stubs ``ga._agy_linux_keyring_has_token``
 # to "absent", so the tests that exercise the real implementation can restore
@@ -101,9 +103,9 @@ def _isolate_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep detection off the developer's real machine.
 
     Points the default credential paths at an empty tmp home, neutralizes the
-    macOS CLI fallback, and stubs the Linux keyring fallback to "absent", so
-    no test reads a real ``~/.gemini``, shells out to a real ``agy models``,
-    or queries this machine's real OS keyring — any of which, on a signed-in
+    CLI fallback, and stubs the Linux keyring probe to "absent", so no test
+    reads a real ``~/.gemini``, shells out to a real ``agy models``, or
+    queries this machine's real OS keyring — any of which, on a signed-in
     host, would flip the not-logged-in assertions. Tests opt back in to
     exactly the signal they exercise.
 
@@ -111,13 +113,14 @@ def _isolate_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     :param tmp_path: pytest's per-test temporary directory fixture.
     :returns: None.
     """
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     home = tmp_path / "gemini-home"
     monkeypatch.setattr(
         ga,
         "GEMINI_OAUTH_CRED_PATHS",
         (home / "oauth_creds.json", home / "antigravity-cli" / "antigravity-oauth-token"),
     )
-    monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key: False)
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key, **kwargs: False)
     monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", lambda: False)
 
 
@@ -243,23 +246,15 @@ def test_default_checks_both_platform_paths(
 
 
 # ---------------------------------------------------------------------------
-# macOS Keychain fallback (agy 1.1.7+)
+# OS keyring fallback
 # ---------------------------------------------------------------------------
 
 
-def test_macos_keychain_login_detected_via_cli(monkeypatch: pytest.MonkeyPatch) -> None:
-    """On macOS with no token file, a signed-in CLI counts as logged in.
-
-    agy 1.1.7+ puts the OAuth credential in the Keychain and writes neither
-    ``oauth_creds.json`` nor ``antigravity-oauth-token``, so a file-only check
-    reported ``antigravity-native`` as unconfigured and refused to launch it for
-    a user who was in fact signed in. ``agy models`` reads the Keychain, so it
-    sees the login the files cannot.
-    """
-    monkeypatch.setattr(ga.sys, "platform", "darwin")
+def test_keyring_login_detected_via_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A signed-in CLI detects a keyring login even when no token file exists."""
     seen_keys: list[str] = []
 
-    def _fake_logged_in(key: str) -> bool:
+    def _fake_logged_in(key: str, *, timeout: float) -> bool:
         seen_keys.append(key)
         return True
 
@@ -280,30 +275,155 @@ def test_omnigent_written_settings_json_is_not_a_login(
     credential would leave the launch gate permanently satisfied for a user who
     never signed in. Only the CLI verdict may decide.
     """
-    monkeypatch.setattr(ga.sys, "platform", "darwin")
     _write(
         tmp_path / "gemini-home" / "antigravity-cli" / "settings.json",
         {"showFeedbackSurvey": False},
     )
-    monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key: False)
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key, **kwargs: False)
     assert ga.gemini_login_detected() is False
 
 
-def test_non_darwin_never_runs_cli_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Off macOS the ``agy models`` CLI fallback never runs.
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "timeout", "missing"])
+def test_keyring_login_uses_bounded_cli_probe(
+    monkeypatch: pytest.MonkeyPatch, platform: str, outcome: str
+) -> None:
+    """Keyring-only logins use the non-interactive status command on every OS."""
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", harness_cli_logged_in)
+    monkeypatch.setattr(harness_install, "_LOGIN_PROBE_CACHE", {})
+    monkeypatch.setattr(harness_install, "resolve_cli_binary", lambda name: "/mock/bin/agy")
+    run = Mock(return_value=subprocess.CompletedProcess([], 0 if outcome == "success" else 1))
+    if outcome == "timeout":
+        run.side_effect = subprocess.TimeoutExpired(
+            cmd="agy models", timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S
+        )
+    elif outcome == "missing":
+        run.side_effect = FileNotFoundError("agy unavailable")
+    monkeypatch.setattr(harness_install, "run_isolated", run)
 
-    Linux has its own fallback (the OS keyring, exercised below) instead of
-    paying for an ``agy models`` subprocess — and, unlike the Keychain, a
-    Linux Secret Service query doesn't need one. The stub raises if called, so
-    any non-darwin invocation of the CLI fallback fails this test.
-    """
-    monkeypatch.setattr(ga.sys, "platform", "linux")
-    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", lambda: False)
+    assert ga.gemini_login_detected() is (outcome == "success")
+    run.assert_called_once_with(
+        ["/mock/bin/agy", "models"],
+        timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        cwd=None,
+    )
 
-    def _must_not_call(key: str) -> bool:
-        raise AssertionError(f"CLI fallback must not run off macOS (key={key!r})")
+
+def test_unresolved_cli_does_not_start_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unavailable agy binary reads as not ready without spawning a process."""
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", harness_cli_logged_in)
+    monkeypatch.setattr(harness_install, "resolve_cli_binary", lambda name: None)
+    run = Mock(side_effect=AssertionError("unresolved CLI must not start a subprocess"))
+    monkeypatch.setattr(harness_install, "run_isolated", run)
+
+    assert ga.gemini_login_detected() is False
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_api_key_short_circuits_cli_fallback(
+    monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    """An API key avoids the CLI probe even when no token file exists."""
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    probe = Mock(side_effect=AssertionError("API key must bypass the CLI"))
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", probe)
+    assert ga.gemini_login_detected() is True
+    probe.assert_not_called()
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_token_file_short_circuits_cli_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str
+) -> None:
+    """A usable token file wins without paying for a subprocess."""
+    monkeypatch.setattr(sys, "platform", platform)
+    macos = _write(tmp_path / "oauth_creds.json", {"access_token": "ya29.macos"})
+    monkeypatch.setattr(ga, "GEMINI_OAUTH_CRED_PATHS", (macos,))
+
+    def _must_not_call(key: str, *, timeout: float) -> bool:
+        raise AssertionError(f"file-present path must not invoke the CLI (key={key!r})")
 
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", _must_not_call)
+    assert ga.gemini_login_detected() is True
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_explicit_creds_path_skips_cli_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str
+) -> None:
+    """An explicit *creds_path* checks only that file — the fallback stays off.
+
+    The caller named the signal it wants, so a Keychain login must not rescue a
+    file it explicitly asked about. Pinned because the carve-out is load-bearing
+    for the documented semantics and for test isolation.
+    """
+    monkeypatch.setattr(sys, "platform", platform)
+
+    def _must_not_call(key: str, *, timeout: float) -> bool:
+        raise AssertionError(f"explicit creds_path must not invoke the CLI (key={key!r})")
+
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", _must_not_call)
+    assert ga.gemini_auth_has_credential(tmp_path / "nope.json") is False
+
+
+# ---------------------------------------------------------------------------
+# Readiness must never raise
+# ---------------------------------------------------------------------------
+
+
+def test_unreadable_home_reads_as_no_credential(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An inaccessible ~/.gemini reads as not-logged-in rather than raising.
+
+    This verdict feeds the daemon's hello frame and readiness refresh loop, both
+    of which call it unguarded, so one odd-permission home must not abort them.
+    """
+    home = tmp_path / "locked"
+    (home / "antigravity-cli").mkdir(parents=True)
+    macos = home / "oauth_creds.json"
+    linux = home / "antigravity-cli" / "antigravity-oauth-token"
+    macos.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(ga, "GEMINI_OAUTH_CRED_PATHS", (macos, linux))
+    home.chmod(0o000)
+    try:
+        assert ga.gemini_login_detected() is False
+    finally:
+        # Restore before tmp_path cleanup, which cannot remove a mode-000 dir.
+        home.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("spawn failed"),
+        subprocess.TimeoutExpired(
+            cmd="agy models", timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S
+        ),
+        subprocess.SubprocessError("boom"),
+        ValueError("bad args"),
+    ],
+)
+def test_cli_fallback_failure_reads_as_no_credential(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """A fallback that cannot run reads as not-logged-in rather than raising.
+
+    ``harness_cli_logged_in`` already absorbs a missing binary, a non-zero exit,
+    and a timeout; this pins the outer contract so a future change there cannot
+    turn a probe failure into a crashed readiness poll.
+    """
+
+    def _raise(key: str, *, timeout: float) -> bool:
+        raise error
+
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", _raise)
     assert ga.gemini_login_detected() is False
 
 
@@ -322,7 +442,7 @@ def test_linux_keyring_login_detected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ga.sys, "platform", "linux")
     monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", lambda: True)
 
-    def _must_not_call(key: str) -> bool:
+    def _must_not_call(key: str, **kwargs: object) -> bool:
         raise AssertionError(f"CLI fallback must not run on Linux (key={key!r})")
 
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", _must_not_call)
@@ -334,6 +454,24 @@ def test_linux_keyring_absent_not_detected(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(ga.sys, "platform", "linux")
     monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", lambda: False)
     assert ga.gemini_login_detected() is False
+
+
+def test_linux_keyring_miss_falls_through_to_cli_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Linux keyring miss (or probe failure, which also surfaces as a miss —
+    see :func:`_agy_linux_keyring_has_token`'s own fail-closed contract) falls
+    through to the CLI probe rather than reporting not-logged-in outright.
+    """
+    monkeypatch.setattr(ga.sys, "platform", "linux")
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", lambda: False)
+    seen_keys: list[str] = []
+
+    def _fake_logged_in(key: str, *, timeout: float) -> bool:
+        seen_keys.append(key)
+        return True
+
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", _fake_logged_in)
+    assert ga.gemini_login_detected() is True
+    assert seen_keys == ["gemini"]
 
 
 def test_linux_token_file_short_circuits_keyring_fallback(
@@ -362,6 +500,26 @@ def test_linux_explicit_creds_path_skips_keyring_fallback(
 
     monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _must_not_call)
     assert ga.gemini_auth_has_credential(tmp_path / "nope.json") is False
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_non_linux_never_runs_keyring_probe(
+    monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    """Off Linux the Secret Service probe never runs — only the CLI fallback.
+
+    The Linux keyring probe is a Secret Service/D-Bus call that has no
+    equivalent wiring on macOS or Windows, so it must stay off there; the
+    stub raises if called, so any off-Linux invocation fails this test.
+    """
+    monkeypatch.setattr(ga.sys, "platform", platform)
+
+    def _must_not_call() -> bool:
+        raise AssertionError(f"keyring probe must not run off Linux (platform={platform!r})")
+
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _must_not_call)
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key, **kwargs: True)
+    assert ga.gemini_login_detected() is True
 
 
 # ---------------------------------------------------------------------------
@@ -609,90 +767,3 @@ def test_linux_keyring_login_detected_integrated(monkeypatch: pytest.MonkeyPatch
         ),
     )
     assert ga.gemini_login_detected() is True
-
-
-def test_token_file_short_circuits_cli_fallback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A usable token file wins on macOS without paying for a subprocess."""
-    monkeypatch.setattr(ga.sys, "platform", "darwin")
-    macos = _write(tmp_path / "oauth_creds.json", {"access_token": "ya29.macos"})
-    monkeypatch.setattr(ga, "GEMINI_OAUTH_CRED_PATHS", (macos,))
-
-    def _must_not_call(key: str) -> bool:
-        raise AssertionError(f"file-present path must not invoke the CLI (key={key!r})")
-
-    monkeypatch.setattr(harness_install, "harness_cli_logged_in", _must_not_call)
-    assert ga.gemini_login_detected() is True
-
-
-def test_explicit_creds_path_skips_cli_fallback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """An explicit *creds_path* checks only that file — the fallback stays off.
-
-    The caller named the signal it wants, so a Keychain login must not rescue a
-    file it explicitly asked about. Pinned because the carve-out is load-bearing
-    for the documented semantics and for test isolation.
-    """
-    monkeypatch.setattr(ga.sys, "platform", "darwin")
-
-    def _must_not_call(key: str) -> bool:
-        raise AssertionError(f"explicit creds_path must not invoke the CLI (key={key!r})")
-
-    monkeypatch.setattr(harness_install, "harness_cli_logged_in", _must_not_call)
-    assert ga.gemini_auth_has_credential(tmp_path / "nope.json") is False
-
-
-# ---------------------------------------------------------------------------
-# Readiness must never raise
-# ---------------------------------------------------------------------------
-
-
-def test_unreadable_home_reads_as_no_credential(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """An inaccessible ~/.gemini reads as not-logged-in rather than raising.
-
-    This verdict feeds the daemon's hello frame and readiness refresh loop, both
-    of which call it unguarded, so one odd-permission home must not abort them.
-    """
-    home = tmp_path / "locked"
-    (home / "antigravity-cli").mkdir(parents=True)
-    macos = home / "oauth_creds.json"
-    linux = home / "antigravity-cli" / "antigravity-oauth-token"
-    macos.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(ga, "GEMINI_OAUTH_CRED_PATHS", (macos, linux))
-    home.chmod(0o000)
-    try:
-        assert ga.gemini_login_detected() is False
-    finally:
-        # Restore before tmp_path cleanup, which cannot remove a mode-000 dir.
-        home.chmod(0o700)
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        OSError("spawn failed"),
-        subprocess.TimeoutExpired(cmd="agy models", timeout=30),
-        subprocess.SubprocessError("boom"),
-        ValueError("bad args"),
-    ],
-)
-def test_cli_fallback_failure_reads_as_no_credential(
-    monkeypatch: pytest.MonkeyPatch, error: Exception
-) -> None:
-    """A fallback that cannot run reads as not-logged-in rather than raising.
-
-    ``harness_cli_logged_in`` already absorbs a missing binary, a non-zero exit,
-    and a timeout; this pins the outer contract so a future change there cannot
-    turn a probe failure into a crashed readiness poll.
-    """
-    monkeypatch.setattr(ga.sys, "platform", "darwin")
-
-    def _raise(key: str) -> bool:
-        raise error
-
-    monkeypatch.setattr(harness_install, "harness_cli_logged_in", _raise)
-    assert ga.gemini_login_detected() is False

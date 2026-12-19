@@ -34,6 +34,7 @@
 
 import type { ApprovalSendFailure } from "@/lib/approvalSendFailure";
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
+import { isClaudeMcpUrlConsent } from "@/lib/claudeMcpUrl";
 import {
   type ComponentProps,
   createContext,
@@ -156,7 +157,7 @@ function questionPromptTitle(policyName: string, phase: string, message: string)
  * structured schema), but kept for MCP-elicitation paths that may
  * emit this shape.
  */
-function extractOptionLabels(schema: Record<string, unknown>): string[] {
+function extractOptionLabels(schema: Record<string, unknown>, phase: string): string[] {
   const properties = schema.properties;
   if (!properties || typeof properties !== "object") return [];
   // Only when ``answer`` is the whole question. A schema pairing it with, say,
@@ -165,8 +166,17 @@ function extractOptionLabels(schema: Record<string, unknown>): string[] {
   if (Object.keys(properties as Record<string, unknown>).length !== 1) return [];
   const answer = (properties as Record<string, unknown>).answer;
   if (!answer || typeof answer !== "object") return [];
+  const required = schema.required;
+  if (
+    phase !== "ask_user_question" &&
+    (!Array.isArray(required) || !required.includes("answer") || Object.hasOwn(answer, "default"))
+  )
+    return [];
+  // Preserve server-supplied display labels in the schema form.
+  if (Array.isArray((answer as Record<string, unknown>).enumNames)) return [];
   const enumValues = (answer as Record<string, unknown>).enum;
   if (!Array.isArray(enumValues)) return [];
+  if (enumValues.some((value) => typeof value !== "string" || value.length === 0)) return [];
   return enumValues.filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 
@@ -289,8 +299,8 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
 }
 
 /**
- * Whether the viewer may answer the prompts in the chat below. A read-only viewer sees
- * "Waiting for an editor." instead of the answer controls.
+ * Whether the viewer may answer the prompts in the chat below. A viewer without edit access
+ * is told so instead of seeing the answer controls.
  */
 export const ApprovalAnswerableContext = createContext(true);
 
@@ -486,6 +496,11 @@ interface ApprovalCardProps {
    * sessions other than the chat store's active one.
    */
   onSubmit?: SubmitApprovalFn;
+  /**
+   * Hides the verdict actions in a structurally read-only session, where an answer
+   * would resume the turn; the request stays visible to explain why it is parked.
+   */
+  readOnly?: boolean;
   /** Set when the prompt was mirrored up from a sub-agent session. */
   requester?: SubagentRequester | null;
   /** Extra classes for the card container, e.g. to drop its border when embedded. */
@@ -520,6 +535,7 @@ export function ApprovalCard({
   codexPersistModes = EMPTY_CODEX_PERSIST_MODES,
   agyPermission,
   onSubmit,
+  readOnly: structurallyReadOnly = false,
   requester,
   className,
 }: ApprovalCardProps) {
@@ -535,7 +551,7 @@ export function ApprovalCard({
   const answerableFromContext = useContext(ApprovalAnswerableContext);
   const answerable = answerableProp ?? answerableFromContext;
   // A send the server refused as forbidden means the viewer can't answer either.
-  const readOnly = !answerable || sendFailure?.reason === "forbidden";
+  const readOnly = structurallyReadOnly || !answerable || sendFailure?.reason === "forbidden";
   const submitVerdict: SubmitApprovalFn =
     onSubmit ??
     ((id, action, content, meta) => {
@@ -632,7 +648,7 @@ export function ApprovalCard({
   // string. Anything else falls back to the binary card.
   const planMarkdown = exitPlanModePlan(exitPlanMode);
   const isExitPlanMode = planMarkdown !== null;
-  const optionLabels = askPayload === null ? extractOptionLabels(requestedSchema) : [];
+  const optionLabels = askPayload === null ? extractOptionLabels(requestedSchema, phase) : [];
   const isAskUserQuestion = askPayload !== null;
   const isMultiChoice = optionLabels.length > 0;
   // Any other schema that names fields: a free-form string, several
@@ -646,6 +662,7 @@ export function ApprovalCard({
   // external MCP server, etc.) — show a link. Our own /approve/...
   // paths are handled inline with approve/reject buttons.
   const isExternalUrl = typeof url === "string" && url.length > 0 && !url.startsWith("/approve/");
+  const isClaudeMcpUrl = isExternalUrl && isClaudeMcpUrlConsent(policyName, url);
   // What the header's "· <tag>" slot shows. Native bridges stamp a synthetic
   // `policy_name` (provenance, not a policy anyone wrote), so name the product
   // that asked — and show nothing when the stamp names no vendor. A real policy
@@ -887,8 +904,15 @@ export function ApprovalCard({
   const retrySend = sendFailure
     ? () => submit(elicitationId, sendFailure.action, sendFailure.content, sendFailure.meta)
     : undefined;
-  const waitingForEditor = (
-    <span className="text-sm text-muted-foreground">Waiting for an editor.</span>
+  // No editor can answer in a structurally read-only session.
+  const readOnlyNotice = structurallyReadOnly ? (
+    <span className="text-xs italic">
+      This session is read only, so this request can't be answered here.
+    </span>
+  ) : (
+    <span className="text-sm text-muted-foreground">
+      Only people with edit access can answer this request.
+    </span>
   );
   const sendFailureText =
     sendFailure?.reason === "offline" ? "Not sent. You're offline." : "Not sent. Couldn't send.";
@@ -940,7 +964,7 @@ export function ApprovalCard({
             </p>
           )}
           {readOnly
-            ? waitingForEditor
+            ? readOnlyNotice
             : unconfirmed &&
               nativeDelivery.action && (
                 <div className="flex flex-wrap gap-2">
@@ -1051,6 +1075,9 @@ export function ApprovalCard({
     } else if (acceptedPersist === "always") {
       icon = <CheckIcon className="size-4 text-success" />;
       label = "Always allowed";
+    } else if (accepted && isClaudeMcpUrl) {
+      icon = <CheckIcon className="size-4 text-success" />;
+      label = "Link allowed";
     } else if (accepted) {
       icon = <CheckIcon className="size-4 text-success" />;
       label = isExitPlanMode ? "Plan approved" : "Approved";
@@ -1191,7 +1218,7 @@ export function ApprovalCard({
                 <div className="text-ui text-foreground">
                   <FilePathAwareMessageResponse>{planMarkdown}</FilePathAwareMessageResponse>
                 </div>
-                {waitingForEditor}
+                {readOnlyNotice}
               </>
             ) : (
               <ExitPlanModeReview
@@ -1207,7 +1234,7 @@ export function ApprovalCard({
           readOnly ? (
             <>
               <ReadOnlyQuestions questions={askPayload.questions} />
-              {waitingForEditor}
+              {readOnlyNotice}
             </>
           ) : (
             <AskUserQuestionForm
@@ -1231,7 +1258,7 @@ export function ApprovalCard({
                 <code className="rounded bg-muted px-1 py-0.5 font-mono">{codexCommand.cwd}</code>
               </span>
             )}
-            {readOnly ? waitingForEditor : codexCommandButtons}
+            {readOnly ? readOnlyNotice : codexCommandButtons}
           </>
         ) : (
           <>
@@ -1270,16 +1297,39 @@ export function ApprovalCard({
                     ))}
                   </ul>
                 )}
-                {waitingForEditor}
+                {readOnlyNotice}
               </>
             ) : isExternalUrl ? (
               <div className={cn("flex flex-wrap gap-2 pt-1", MOBILE_CHOICE_LIST_CLASS)}>
+                {isClaudeMcpUrl && (
+                  <p className="w-full text-sm text-muted-foreground">
+                    Allowing the link gives consent to open it. Complete authorization on the
+                    external page.
+                  </p>
+                )}
                 <Button size="sm" className={MOBILE_CHOICE_CLASS} asChild>
                   <a href={url!} target="_blank" rel="noopener noreferrer">
                     <ExternalLinkIcon className="mr-1 size-3.5" />
                     Open approval page
                   </a>
                 </Button>
+                {isClaudeMcpUrl && (
+                  <>
+                    <Button size="sm" variant="outline" onClick={() => submitBinary("accept")}>
+                      Allow link
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => submitBinary("decline")}>
+                      Decline
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => submit(elicitationId, "cancel")}
+                    >
+                      Cancel
+                    </Button>
+                  </>
+                )}
               </div>
             ) : isSchemaForm ? (
               <ElicitationSchemaForm
@@ -1325,9 +1375,12 @@ export function ApprovalCard({
 export function ElicitationCard({
   item,
   onSubmit,
+  readOnly,
 }: {
   item: Extract<RenderItem, { kind: "elicitation" }>;
   onSubmit?: SubmitApprovalFn;
+  /** Hides the verdict actions. See ``ApprovalCardProps.readOnly``. */
+  readOnly?: boolean;
 }) {
   // A sub-agent's prompt is mirrored into its ancestors' streams with
   // ``targetSessionId`` naming the sub-agent that asked.
@@ -1361,6 +1414,7 @@ export function ElicitationCard({
       codexPersistModes={item.codexPersistModes}
       agyPermission={item.agyPermission}
       onSubmit={onSubmit}
+      readOnly={readOnly}
       requester={requester}
       sendFailure={item.sendFailure ?? null}
     />

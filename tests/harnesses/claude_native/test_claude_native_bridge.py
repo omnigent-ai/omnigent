@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import queue
+import re
 import shlex
 import shutil
 import socket
@@ -131,6 +132,16 @@ def _composer_pane(draft: str = "") -> str:
 def _load_invocation_settings(args: list[str]) -> dict[str, Any]:
     settings_path = Path(args[args.index("--settings") + 1])
     return json.loads(settings_path.read_text(encoding="utf-8"))
+
+
+# Hook commands run with a pinned PATH export whose directories may contain
+# "python" in their names; interpreter checks apply to the command body.
+_PATH_EXPORT_RE = re.compile(r"PATH=(?:'[^']*'|[^;])*; export PATH; ")
+
+
+def _command_without_pinned_path(command: str) -> str:
+    """The hook command with its ``PATH=...; export PATH;`` prefixes removed."""
+    return _PATH_EXPORT_RE.sub("", command)
 
 
 @pytest.fixture
@@ -2468,6 +2479,39 @@ def _assistant_text_entry(uuid: str, text: str) -> dict[str, Any]:
     }
 
 
+def test_read_transcript_items_from_offset_stops_before_a_record_past_its_byte_limit(
+    tmp_path: Path,
+) -> None:
+    """
+    A byte limit counts from the read's offset and ends it before the record that would
+    pass it, at a byte offset a later read resumes from.
+    """
+    lines = [_transcript_line(_assistant_text_entry(f"a{n}", f"text {n}")) for n in range(4)]
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("".join(lines), encoding="utf-8")
+    start = len(lines[0])
+    two_records = len(lines[1]) + len(lines[2])
+
+    def read(byte_offset: int, byte_limit: int) -> claude_native_bridge.TranscriptReadResult:
+        return read_transcript_items_from_offset(
+            transcript_path,
+            byte_offset,
+            start_line=0,
+            agent_name="claude-native-ui",
+            byte_limit=byte_limit,
+        )
+
+    def records(result: claude_native_bridge.TranscriptReadResult) -> list[str]:
+        return [item.source_id.partition(":")[0] for item in result.items]
+
+    limited = read(start, two_records)
+    assert records(limited) == ["a1", "a2"]
+    assert limited.byte_limit_reached and limited.byte_offset == start + two_records
+    assert records(read(start, two_records - 1)) == ["a1"]
+    rest = read(limited.byte_offset, two_records)
+    assert records(rest) == ["a3"] and not rest.byte_limit_reached
+
+
 def test_scheduled_wake_opens_marked_turn(tmp_path: Path) -> None:
     """
     Assistant output inheriting a settled turn id opens a marked new turn.
@@ -4621,7 +4665,9 @@ def test_generated_claude_subprocesses_pin_runner_tmpdir(
         for hook in entry["hooks"]
         if "/venv/bin/python" in hook["command"]
     ]
-    assert len(python_commands) == 21
+    assert len(python_commands) == 23
+    elicitation_command = settings["hooks"]["Elicitation"][0]["hooks"][0]["command"]
+    assert elicitation_command in python_commands
     expected_tmpdir = f"env TMPDIR={shlex.quote(str(runner_tmpdir))}"
     assert all(expected_tmpdir in command for command in python_commands)
 
@@ -5091,18 +5137,57 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 
 
 # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
-# changes get Omnigent's human review, and a workflow run's timer and journal calls happen
-# unattended.
+# changes get Omnigent's human review, and the rest are called unattended or only read or
+# change the session's own work. Memory tools go through a hook instead.
 _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_session_compact",
     "mcp__omnigent__sys_scheduled_task_create",
     "mcp__omnigent__sys_scheduled_task_update",
-    "mcp__omnigent__sys_timer_set",
-    "mcp__omnigent__sys_timer_cancel",
     "mcp__omnigent__sys_journal_read",
     "mcp__omnigent__sys_journal_write_plan",
     "mcp__omnigent__sys_journal_write_status",
     "mcp__omnigent__sys_journal_write_note",
+    "mcp__omnigent__sys_timer_set",
+    "mcp__omnigent__sys_timer_cancel",
+    "mcp__omnigent__sys_watch_cancel",
+    "mcp__omnigent__sys_reminder_set",
+    "mcp__omnigent__sys_workflow_list",
+    "mcp__omnigent__sys_workflow_load",
+    "mcp__omnigent__sys_workflow_save",
+    "mcp__omnigent__sys_workflow_request_input",
+    "mcp__omnigent__sys_read_inbox",
+    "mcp__omnigent__sys_session_list",
+    "mcp__omnigent__sys_session_get_info",
+    "mcp__omnigent__sys_session_get_history",
+    "mcp__omnigent__sys_scheduled_task_list",
+    "mcp__omnigent__sys_list_models",
+    "mcp__omnigent__sys_advise_models",
+    "mcp__omnigent__sys_agent_list",
+    "mcp__omnigent__sys_agent_get",
+    "mcp__omnigent__sys_policy_registry",
+    "mcp__omnigent__sys_terminal_list",
+    "mcp__omnigent__sys_terminal_read",
+    "mcp__omnigent__sys_files_list",
+    "mcp__omnigent__sys_files_download",
+    "mcp__omnigent__sys_user_inbox_list",
+    "mcp__omnigent__load_skill",
+    "mcp__omnigent__read_skill_file",
+    "mcp__omnigent__list_comments",
+    "mcp__omnigent__sys_space_list",
+    "mcp__omnigent__sys_space_get",
+    "mcp__omnigent__sys_space_describe",
+    "mcp__omnigent__sys_space_action_list",
+    "mcp__omnigent__sys_space_comment_list",
+    "mcp__omnigent__sys_space_revision_get",
+    "mcp__omnigent__sys_session_rename",
+    "mcp__omnigent__sys_session_link_pr",
+    "mcp__omnigent__sys_project_update",
+    "mcp__omnigent__sys_trigger_subscription_update",
+    "mcp__omnigent__sys_cancel_task",
+    "mcp__omnigent__sys_cancel_async",
+    "mcp__omnigent__sys_user_inbox_post",
+    "mcp__omnigent__update_comment",
+    "mcp__omnigent__ui_open_file",
 )
 
 
@@ -5170,7 +5255,11 @@ def test_augment_claude_args_omits_attachment_rule_for_pattern_cache_path(
         )
     )
 
-    assert settings.get("permissions") == {
+    # This test covers allow rules and the mode.
+    permissions = dict(settings.get("permissions") or {})
+    permissions.pop("ask", None)
+    permissions.pop("deny", None)
+    assert permissions == {
         **(expected_permissions or {}),
         "allow": list(_OMNIGENT_ALLOW_RULES),
     }
@@ -11133,6 +11222,29 @@ def _redirect_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> Path:
     return home / ".claude.json"
 
 
+def test_ensure_trusted_keys_projects_with_forward_slashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The ``projects`` key is the POSIX-form resolved path Claude Code writes.
+
+    On Windows ``str()`` yields backslashes, which Claude Code never writes, so
+    the trust gate would miss. ``as_posix()`` makes the key match on every host.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    workspace = tmp_path / "worktrees" / "feature-y"
+    workspace.mkdir(parents=True)
+
+    ensure_claude_workspace_trusted(workspace)
+
+    projects = json.loads(config_path.read_text())["projects"]
+    expected_key = workspace.resolve().as_posix()
+    assert expected_key in projects
+    assert projects[expected_key]["hasTrustDialogAccepted"] is True
+    assert not any("\\" in key for key in projects)
+
+
 def test_ensure_trusted_creates_config_when_missing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -11163,6 +11275,9 @@ def test_ensure_trusted_creates_config_when_missing(
     # Declined auto-mode default question — without this Claude asks "Make
     # auto mode your default permission mode?" when settings pin another mode.
     assert data["hasSeenAutoDefaultNudge"] is True
+    # Declined fullscreen-renderer offer — without this Claude asks "Try the new
+    # fullscreen renderer?" with "Yes, try it" pre-selected.
+    assert data["fullscreenUpsellSeenCount"] == 3
     # Per-directory trust gate, keyed by the RESOLVED absolute path —
     # without this Claude shows "Do you trust the files in this folder?".
     assert data["projects"][str(workspace.resolve())]["hasTrustDialogAccepted"] is True
@@ -11195,7 +11310,31 @@ def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
 
     ensure_claude_workspace_trusted(workspace)
 
-    assert json.loads(config_path.read_text()) == {**existing, "hasSeenAutoDefaultNudge": True}
+    assert json.loads(config_path.read_text()) == {
+        **existing,
+        "hasSeenAutoDefaultNudge": True,
+        "fullscreenUpsellSeenCount": 3,
+    }
+
+
+@pytest.mark.parametrize(("existing_count", "expected_count"), [(1, 3), (7, 7), ("x", 3)])
+def test_ensure_trusted_declines_fullscreen_upsell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_count: object,
+    expected_count: int,
+) -> None:
+    """
+    The fullscreen-renderer offer's seen count is raised to its cap, never lowered.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    config_path.write_text(json.dumps({"fullscreenUpsellSeenCount": existing_count}))
+
+    ensure_claude_workspace_trusted(workspace)
+
+    assert json.loads(config_path.read_text())["fullscreenUpsellSeenCount"] == expected_count
 
 
 def test_ensure_trusted_preserves_existing_state(
@@ -11263,6 +11402,7 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     already = {
         "hasCompletedOnboarding": True,
         "hasSeenAutoDefaultNudge": True,
+        "fullscreenUpsellSeenCount": 3,
         "projects": {
             str(workspace.resolve()): {"hasTrustDialogAccepted": True},
             str(added_dir.resolve()): {"hasTrustDialogAccepted": True},
@@ -13754,6 +13894,11 @@ _DETAILED_TRANSCRIPT_PANE = """\
 _WRAPPED_DETAILED_TRANSCRIPT_PANE = _DETAILED_TRANSCRIPT_PANE.replace(
     "ctrl+o to toggle", "ctrl+o to\n  toggle"
 )
+# Claude Code 2.1.325 lists scroll and open-in-editor keys in the same footer.
+_SCROLL_DETAILED_TRANSCRIPT_PANE = _DETAILED_TRANSCRIPT_PANE.replace(
+    "ctrl+o to toggle · ? for shortcuts",
+    "ctrl+o to toggle · ↑↓ scroll · v to open in code · ? for shortcuts",
+)
 
 # A sliver-height pane holding a multi-line draft: Claude Code renders the
 # box's opening rule and the draft's first row, then runs out of screen —
@@ -15197,6 +15342,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         (_DETAILED_TRANSCRIPT_PANE, False),
         (_DETAILED_TRANSCRIPT_PANE, True),
         (_WRAPPED_DETAILED_TRANSCRIPT_PANE, False),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE, False),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE, True),
     ],
     ids=[
         "reverse-search",
@@ -15215,6 +15362,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         "detailed-transcript",
         "detailed-transcript-after-preflight",
         "wrapped-detailed-transcript",
+        "scroll-detailed-transcript",
+        "scroll-detailed-transcript-after-preflight",
     ],
 )
 def test_inject_user_message_restores_an_occupied_input_box_first(
@@ -15335,8 +15484,33 @@ def test_a_single_transcript_view_frame_does_not_draw_a_toggle(
         (_DETAILED_TRANSCRIPT_PANE + _IDLE_PANE, False),
         (_composer_pane(_DETAILED_TRANSCRIPT_PANE), False),
         (_DETAILED_TRANSCRIPT_PANE.split("\n", 2)[2], False),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE, True),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE.replace("ctrl+o to", "ctrl+o to\n "), True),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE.removesuffix("          verbose\n"), True),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE + _IDLE_PANE, False),
+        (_composer_pane(_SCROLL_DETAILED_TRANSCRIPT_PANE), False),
+        (
+            _SCROLL_DETAILED_TRANSCRIPT_PANE.replace("? for shortcuts", "? for shortcuts, please"),
+            False,
+        ),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE.replace(" · v to open in code", ""), False),
     ],
-    ids=["view", "wrapped", "no-verbose", "old-composer", "quoted", "draft", "no-rule"],
+    ids=[
+        "view",
+        "wrapped",
+        "no-verbose",
+        "old-composer",
+        "quoted",
+        "draft",
+        "no-rule",
+        "scroll-view",
+        "scroll-wrapped",
+        "scroll-no-verbose",
+        "scroll-quoted",
+        "scroll-draft",
+        "scroll-trailing-text",
+        "scroll-partial-keys",
+    ],
 )
 def test_detailed_transcript_view_requires_its_live_footer(pane: str, expected: bool) -> None:
     assert claude_native_bridge._detailed_transcript_view_shown(pane) is expected
@@ -16688,7 +16862,8 @@ def test_message_display_shell_command_round_trips(tmp_path: Path) -> None:
     args = augment_claude_args((), bridge_dir=tmp_path)
     settings = _load_invocation_settings(args)
     command = settings["hooks"]["MessageDisplay"][0]["hooks"][0]["command"]
-    assert "python" not in command, f"per-chunk path must not spawn python: {command}"
+    body = _command_without_pinned_path(command)
+    assert "python" not in body, f"per-chunk path must not spawn python: {command}"
 
     payload = {
         "hook_event_name": "MessageDisplay",
@@ -16733,7 +16908,8 @@ def test_statusline_shell_command_captures_and_chains(
     args = augment_claude_args((), bridge_dir=tmp_path)
     settings = _load_invocation_settings(args)
     command = settings["statusLine"]["command"]
-    assert "python" not in command, f"statusLine path must not spawn python: {command}"
+    body = _command_without_pinned_path(command)
+    assert "python" not in body, f"statusLine path must not spawn python: {command}"
 
     payload = json.dumps(
         {
@@ -17052,10 +17228,12 @@ async def test_policy_hook_command_answers_inside_no_policy_allow_window(
 
 
 @pytest.mark.asyncio
-async def test_relay_answer_for_a_switched_bridge_opens_no_window(
+async def test_relay_refuses_a_switched_bridge_and_opens_no_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The relay evaluates its own session, so a bridge that moved on gets no window."""
+    """A relay refuses a bridge that has switched sessions."""
+    from urllib.error import HTTPError
+
     client = _ScriptedPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17063,12 +17241,16 @@ async def test_relay_answer_for_a_switched_bridge_opens_no_window(
         config = json.loads(config_path.read_text()) if config_path.exists() else {}
         config_path.write_text(json.dumps({**config, "active_session_id": "conv_switched"}))
 
-        body = await asyncio.to_thread(
-            _relay_request_raw, bridge_dir, "/hook/claude/evaluate-policy", _PRE_TOOL_USE_PAYLOAD
-        )
+        with pytest.raises(HTTPError) as error:
+            await asyncio.to_thread(
+                _relay_request_raw,
+                bridge_dir,
+                "/hook/claude/evaluate-policy",
+                _PRE_TOOL_USE_PAYLOAD,
+            )
 
-        assert body == ""
-        assert client.calls == 1
+        assert error.value.code == 409
+        assert client.calls == 0
         assert policy_allow_cache._read_state(bridge_dir)[0] == 0
     finally:
         relay.close()
@@ -17318,6 +17500,8 @@ async def test_curl_evaluate_policy_command_round_trips(
     bridge dir with no relay must replay stdin into the Python hook
     (which owns the direct-server path and fail-closed shaping).
     """
+    # This test injects curl and date through PATH.
+    monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
     client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "curl says no"})
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17481,6 +17665,8 @@ async def test_curl_evaluate_policy_command_keeps_the_relay_token_private(
     refusing proxy, the verdict would come from the Python fallback ("ask")
     instead of the relay ("deny").
     """
+    # This test injects curl through PATH.
+    monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
     client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "curl says no"})
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17747,7 +17933,12 @@ def test_lifecycle_hook_runs_python_after_a_timeout_that_sent_nothing(
     if shutil.which(shell) is None:
         pytest.skip(f"{shell} is not installed")
     python, runs = _fake_hook_python(tmp_path)
-    settings = claude_native_bridge.build_hook_settings(tmp_path, python_executable=str(python))
+    # This test injects curl through PATH.
+    with pytest.MonkeyPatch.context() as guard_off:
+        guard_off.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
+        settings = claude_native_bridge.build_hook_settings(
+            tmp_path, python_executable=str(python)
+        )
     command = _unmatched_hook_command(settings, "UserPromptSubmit", "/hook/claude/event")
     payload = json.dumps({"hook_event_name": "UserPromptSubmit"})
     (tmp_path / "tool_relay.env").write_text(
@@ -18747,6 +18938,74 @@ def test_approval_wait_marker_tracks_a_parked_permission_hook(
         claude_native_bridge.approval_wait_marker_path("conv_wait", bridge_dir=bridge_dir)
         == marker
     )
+
+
+def test_dead_approval_wait_owner_does_not_hold_input(tmp_path: Path, monkeypatch) -> None:
+    """A killed hook must not leave its prompt holding input for the full TTL."""
+    from omnigent.native.owner_claim import current_boot_id, current_pid_namespace
+
+    if current_pid_namespace() is None or (
+        sys.platform.startswith("linux") and current_boot_id() is None
+    ):
+        pytest.skip("qualified process identity is unavailable")
+    bridge_dir = tmp_path / "claude-native" / "session-bridge"
+    (bridge_dir.parent / "approval-waits").mkdir(parents=True)
+    script = """
+import os, sys
+from pathlib import Path
+from omnigent.harnesses.claude_native.bridge import (
+    approval_wait_marker_path, hold_approval_wait_marker,
+)
+marker = approval_wait_marker_path('conv_test', bridge_dir=Path(sys.argv[1]))
+with hold_approval_wait_marker(marker):
+    print(marker, flush=True)
+    os._exit(0)
+"""
+    run = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(bridge_dir)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    marker = Path(run.stdout.strip())
+    assert marker.exists()
+    assert not claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+    assert marker.exists(), "a reader must not unlink a marker a newer owner may reuse"
+    live_marker = claude_native_bridge.approval_wait_marker_path(
+        "conv_test", bridge_dir=bridge_dir
+    )
+    with claude_native_bridge.hold_approval_wait_marker(live_marker):
+        assert claude_native_bridge.fresh_approval_wait_markers(
+            "conv_test", bridge_dir=bridge_dir
+        ) == [live_marker.name]
+    # A recycled PID is indistinguishable from the original alive owner here.
+    monkeypatch.setattr("omnigent.inner._proc.process_alive", lambda _pid: True)
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+
+
+def test_approval_wait_owner_claims_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    """Keep unknown, other-namespace and live or reused owners as pending."""
+    from omnigent.native.owner_claim import current_pid_namespace, write_owner_claim
+
+    own_namespace = current_pid_namespace()
+    bridge_dir = tmp_path / "claude-native" / "session-bridge"
+    (bridge_dir.parent / "approval-waits").mkdir(parents=True)
+    marker = claude_native_bridge.approval_wait_marker_path("conv_test", bridge_dir=bridge_dir)
+    marker.touch()
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+
+    # A same-namespace PID that still exists, including a reused PID, is conservative.
+    write_owner_claim(marker.parent, filename=marker.name)
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+    monkeypatch.setattr("omnigent.inner._proc.process_alive", lambda _pid: False)
+    monkeypatch.setattr("omnigent.native.owner_claim.current_pid_namespace", lambda: "other")
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+    monkeypatch.setattr("omnigent.native.owner_claim.current_pid_namespace", lambda: None)
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+    monkeypatch.setattr("omnigent.native.owner_claim.current_pid_namespace", lambda: own_namespace)
+    monkeypatch.setattr("omnigent.native.owner_claim.current_boot_id", lambda: "other-boot")
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
 
 
 def test_hold_approval_wait_marker_refreshes_until_released(

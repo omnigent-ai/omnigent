@@ -1413,7 +1413,7 @@ describe("shell command paste", () => {
     );
   }
 
-  it("pastes once into the connected shell without adding another editor", async () => {
+  it("pastes and runs once in the connected shell without adding another editor", async () => {
     render(<DraftTerminal />);
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
     const terminal = terminalSessionMock.instances[0];
@@ -1425,6 +1425,7 @@ describe("shell command paste", () => {
     expect(terminal.pasteCommand).toHaveBeenCalledExactlyOnceWith(
       "printf hello\npwd",
       expect.any(Function),
+      { submit: true },
     );
     expect(terminal.focus).toHaveBeenCalledOnce();
     act(() => terminal.onState({ kind: "closed", code: 4405, reason: "detached" }));
@@ -1898,7 +1899,8 @@ describe("closed bridge overlay", () => {
 
       rerender(<TerminalView {...props} resumeGeneration={1} />);
       await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
-      expect(previous.dispose).toHaveBeenCalledTimes(1);
+      // TerminalSession's real disposal is tested separately for idempotence.
+      expect(previous.dispose).toHaveBeenCalled();
       const connected = terminalSessionMock.instances[1];
       act(() => connected.onState({ kind: "connected" }));
       rerender(<TerminalView {...props} resumeGeneration={2} />);

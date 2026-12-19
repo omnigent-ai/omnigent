@@ -182,8 +182,10 @@ async def test_patch_switches_between_schedule_and_events(client: httpx.AsyncCli
 
 
 async def test_a_session_event_shows_as_a_pending_run(
-    client: httpx.AsyncClient, db_uri: str
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Recording wakes the scheduler, which could start the run before it is read here.
+    monkeypatch.setattr(session_triggers, "_scheduler_wake", None)
     created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
     task_id = created.json()["id"]
     conversations = SqlAlchemyConversationStore(db_uri)

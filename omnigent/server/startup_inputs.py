@@ -20,7 +20,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from starlette.datastructures import Headers
 
 from omnigent.db.account_authority import account_authority_scope
-from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.db_models import LABEL_VALUE_MAX_LEN, current_workspace_id, workspace_scope
 from omnigent.entities.conversation import (
     Conversation,
     ConversationItem,
@@ -45,32 +45,28 @@ from omnigent.server.scheduled.telemetry import (
     scheduled_run_scope,
     start_fire_stage,
 )
-from omnigent.server.schemas import SessionEventInput, SessionStartupInput
+from omnigent.server.schemas import ErrorDetail, SessionEventInput, SessionStartupInput
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    STARTUP_FAILURE_LABEL_KEYS,
+    STARTUP_FAILURE_SETTLED_BY_LABEL,
     STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
+    STARTUP_WITHDRAWN,
     ConversationNotFoundError,
     ConversationStore,
     DeliveryClaim,
     LabelChange,
+    StartupAttemptSuperseded,
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
 
 _logger = logging.getLogger(__name__)
-# Terminal startup state of a launch withdrawn before it ran (a refused or
-# superseded move). Nothing queues behind it, and an input admitted just before
-# it was set settles itself when it sees it.
-STARTUP_WITHDRAWN = "withdrawn"
-# The move claim a startup was withdrawn or failed under. A move settles while
-# it still holds the session, so a message held for it can be saved after; this
-# tells that message the startup is settled, while a later move's claim, held
-# before that move marks its own startup pending, isn't taken for it.
-STARTUP_SETTLED_BY_LABEL = "omnigent.startup.settled_by"
 _WITHDRAWN_INPUT_NOTE = (
     "The message wasn't sent: the sandbox launch it was waiting for was withdrawn. Send it again."
 )
@@ -172,6 +168,22 @@ def _persisted_send_time(raw_time: str) -> float | None:
     if not math.isfinite(sent_at) or sent_at > now + _SEND_TIME_CLOCK_SKEW_S:
         return None
     return min(sent_at, now)
+
+
+def failed_managed_launch_reason(conv: Conversation) -> str | None:
+    """Read a hostless launch's durable failure; an empty string means legacy detail is absent."""
+    if (
+        conv.host_id is not None
+        or conv.runner_id is not None
+        or conv.labels.get(STARTUP_LABEL) != "failed"
+    ):
+        return None
+    if conv.labels.get(STARTUP_FAILURE_SETTLED_BY_LABEL, "") != conv.labels.get(
+        STARTUP_SETTLED_BY_LABEL, ""
+    ):
+        # An older replica settled a later launch without replacing these detail labels.
+        return ""
+    return "".join(conv.labels.get(key, "") for key in STARTUP_FAILURE_LABEL_KEYS)
 
 
 def _settled_startup(conv: Conversation) -> str | None:
@@ -767,6 +779,7 @@ class ManagedStartupInputs:
             self.conversations.append,
             session_id,
             [item],
+            **({"label_change": LabelChange(STARTUP_LABEL, lambda _: "pending")} if first else {}),
             **({"delivery_claim": delivery_claim} if delivery_claim is not None else {}),
         )
         if factory_level_cap is None:
@@ -786,11 +799,7 @@ class ManagedStartupInputs:
                 "This input id already belongs to a different message",
                 code=ErrorCode.CONFLICT,
             )
-        if first:
-            await to_thread_joined(
-                self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
-            )
-        else:
+        if not first:
             conv = await asyncio.to_thread(
                 self.conversations.get_conversation,
                 session_id,
@@ -840,33 +849,55 @@ class ManagedStartupInputs:
         :param move_claim: The claim of the move whose launch failed, which it
             still holds, or ``None`` for a create's launch.
         """
-        undelivered = False
+
+        def failure_details(message: str) -> dict[str, str]:
+            return {
+                STARTUP_FAILURE_SETTLED_BY_LABEL: move_claim or "",
+                **{
+                    key: message[index * LABEL_VALUE_MAX_LEN : (index + 1) * LABEL_VALUE_MAX_LEN]
+                    for index, key in enumerate(STARTUP_FAILURE_LABEL_KEYS)
+                },
+            }
+
         labels = {STARTUP_LABEL: "failed"}
         if move_claim is not None:
             labels[STARTUP_SETTLED_BY_LABEL] = move_claim
-        if await asyncio.to_thread(self.conversations.get_conversation, session_id) is not None:
+        if isinstance(reason, str):
+            labels.update(failure_details(reason))
+        try:
+            undelivered = await to_thread_joined(
+                self.conversations.settle_launch_failure, session_id, labels
+            )
+        except (ConversationNotFoundError, StartupAttemptSuperseded):
+            # Leave the new attempt's queued inputs alone.
+            return await reason() if callable(reason) else reason
+        if callable(reason):
+            # Only deferred diagnostics can arrive after another attempt has started.
+            reason = await reason()
             with contextlib.suppress(ConversationNotFoundError):
-                await asyncio.to_thread(self.conversations.set_labels, session_id, labels)
-            for item in await asyncio.to_thread(
-                self.conversations.list_pending_inputs, session_id
-            ):
-                if item.status == "in_progress":
-                    undelivered |= await asyncio.to_thread(
-                        self.conversations.transition_pending_input,
-                        session_id,
-                        item.id,
-                        expected="in_progress",
-                        status="failed",
-                        created_at=item.created_at,
-                    )
-        reason = await reason() if callable(reason) else reason
-        if undelivered:
-            await self._report_failure(
-                session_id,
-                "launch_failed",
-                f"The message could not be delivered: {reason[:1000]}",
+                await to_thread_joined(
+                    self.conversations.set_labels, session_id, failure_details(reason)
+                )
+        claim = move_claim or ""
+        if undelivered and await self._launch_still_failed(session_id, claim):
+            await await_joined(
+                self._report_failure(
+                    session_id,
+                    "launch_failed",
+                    f"The message could not be delivered: {reason[:1000]}",
+                    startup_failure_claim=claim,
+                )
             )
         return reason
+
+    async def _launch_still_failed(self, session_id: str, claim: str) -> bool:
+        labels = await asyncio.to_thread(
+            self.conversations.get_labels, session_id, (STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL)
+        )
+        return (
+            labels.get(STARTUP_LABEL) == "failed"
+            and labels.get(STARTUP_SETTLED_BY_LABEL, "") == claim
+        )
 
     async def release_held_inputs(
         self, session_id: str, message: str, *, move_claim: str | None
@@ -877,8 +908,9 @@ class ManagedStartupInputs:
         The session keeps running where it is (its old host, or one that took
         it before the sandbox was ready). Messages held for the sandbox were
         never sent: they are failed with *message* so the user can send them
-        again. The startup becomes :data:`STARTUP_WITHDRAWN` first, so later
-        messages reach that host and one admitted meanwhile settles itself.
+        again. A pending startup becomes :data:`STARTUP_WITHDRAWN` first, so
+        later messages reach that host and one admitted meanwhile settles itself.
+        A create withdrawn after a failed attach keeps that failure.
 
         :param session_id: The session the launch was for.
         :param message: Transcript note for the held messages, e.g. why they
@@ -886,11 +918,22 @@ class ManagedStartupInputs:
         :param move_claim: The claim of the move whose launch this was, or
             ``None`` for a create's launch.
         """
-        labels = {STARTUP_LABEL: STARTUP_WITHDRAWN}
-        if move_claim is not None:
-            labels[STARTUP_SETTLED_BY_LABEL] = move_claim
         with contextlib.suppress(ConversationNotFoundError):
-            await asyncio.to_thread(self.conversations.set_labels, session_id, labels)
+            if move_claim is None:
+                # A late create must not overwrite another replica's failed attach.
+                await asyncio.to_thread(
+                    self.conversations.replace_label_if,
+                    session_id,
+                    STARTUP_LABEL,
+                    expected="pending",
+                    value=STARTUP_WITHDRAWN,
+                )
+            else:
+                await asyncio.to_thread(
+                    self.conversations.set_labels,
+                    session_id,
+                    {STARTUP_LABEL: STARTUP_WITHDRAWN, STARTUP_SETTLED_BY_LABEL: move_claim},
+                )
         undelivered = False
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if item.status == "in_progress":
@@ -976,7 +1019,7 @@ class ManagedStartupInputs:
                 )
         return count
 
-    async def accepts(self, conv: Conversation, app: Any) -> bool:
+    async def accepts(self, conv: Conversation, app: Any, client_holds: bool = False) -> bool:
         """Whether a new message must wait behind the session's startup."""
         from omnigent.server.managed_hosts import is_move_claim
 
@@ -989,12 +1032,18 @@ class ManagedStartupInputs:
         state = conv.labels.get(STARTUP_LABEL)
         if state not in ("pending", "ready"):
             return False
-        # A failed launch can't deliver anything; the message path reports why.
-        # The tracker knows on the launching replica, the label everywhere.
         tracker = getattr(app.state, "managed_launches", None)
         launch = tracker.get(conv.id) if tracker is not None else None
         if launch is not None and launch.error is not None:
-            return False
+            # A newer remote startup can queue sends. Clients holding their own
+            # message use the rendezvous to recheck the conflicting outcome.
+            return (
+                state == "pending"
+                and conv.host_id is None
+                and conv.runner_id is None
+                and not launch.owns_startup_failure(conv)
+                and not client_holds
+            )
         if await self.has_undelivered(conv.id):
             return True
         if state != "pending":
@@ -1281,12 +1330,13 @@ class ManagedStartupInputs:
 
     def drains_here(self, app: Any, conv: Conversation) -> bool:
         """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
-        of the session's managed host, or else of its runner."""
+        of the session's host, or else of its runner."""
         if conv.archived or conv.agent_id is None:
             return False
         if conv.host_id is not None:
-            connection = self.hosts.get(conv.host_id)
-            if connection is not None and connection.registered_with_managed_token:
+            # A host that restarted doesn't relaunch an idle session's runner. Delivery
+            # goes through the session's event route, which relaunches it like a message.
+            if self.hosts.get(conv.host_id) is not None:
                 return True
         tunnels = getattr(app.state, "tunnel_registry", None)
         return (
@@ -1616,6 +1666,26 @@ class ManagedStartupInputs:
                 sent = True
                 log_prompt_sent(session_id, input_id=item.id, dispatch_id=dispatch_id)
                 start_fire_stage("post_delivery", session_id=session_id)
+                if (
+                    item.id == initial_input_id(session_id)
+                    and conv.labels.get(MANAGER_TARGET_LABEL)
+                    and factory_may_be_enabled(app.state.feature_flags)
+                ):
+                    from omnigent.factory.slack_manager_fire import clear_manager_initializing
+
+                    tasks = getattr(app.state, "scheduled_task_store", None)
+                    if tasks is not None:
+                        try:
+                            watcher = await asyncio.to_thread(
+                                tasks.get, conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+                            )
+                            if watcher is not None and watcher.session_id == session_id:
+                                await clear_manager_initializing(app.state, watcher)
+                        except Exception:
+                            _logger.exception(
+                                "Unable to clear manager initializing marker for session %s",
+                                session_id,
+                            )
                 if not response.get("pending_id") and not response.get("item_id"):
                     # Native overlays such as /btw have no transcript echo.
                     from omnigent.server.routes.sessions import (
@@ -1993,11 +2063,15 @@ class ManagedStartupInputs:
 
     async def cancel(self, session_id: str) -> None:
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
-        labels = await asyncio.to_thread(
-            self.conversations.get_labels, session_id, (STARTUP_LABEL,)
-        )
-        if not items and labels.get(STARTUP_LABEL) != "pending":
-            return
+        # Skip an idle queue. Settlement rechecks the state under lock before
+        # changing any inputs, even if a failure committed after this read.
+        if not items or all(item.status == "failed" for item in items):
+            labels = await asyncio.to_thread(
+                self.conversations.get_labels, session_id, (STARTUP_LABEL,)
+            )
+            state = labels.get(STARTUP_LABEL)
+            if state == "failed" or (not items and state != "pending"):
+                return
         key = (current_workspace_id(), session_id)
         interrupted = await to_thread_joined(
             self.conversations.settle_pending_inputs, session_id, cancel=True
@@ -2015,16 +2089,24 @@ class ManagedStartupInputs:
             drain[1].set()
 
     async def _report_failure(
-        self, session_id: str, failure_id: str, message: str, *, publish_status: bool = True
+        self,
+        session_id: str,
+        failure_id: str,
+        message: str,
+        *,
+        publish_status: bool = True,
+        startup_failure_claim: str | None = None,
     ) -> None:
         """Record and broadcast a startup failure, and by default fail the session."""
+        from omnigent.server.routes._sessions.common import _session_sandbox_status_cache
         from omnigent.server.routes.sessions import (
             _publish_external_conversation_item,
             _publish_sandbox_status,
             _publish_status,
         )
 
-        if (
+        previous_status = _session_sandbox_status_cache.get(session_id)
+        if startup_failure_claim is None and (
             await asyncio.to_thread(self.conversations.get_conversation, session_id, label_keys=())
             is None
         ):
@@ -2045,13 +2127,28 @@ class ManagedStartupInputs:
                     ),
                 )
             ],
+            startup_failure_claim=startup_failure_claim,
         )
+        if startup_failure_claim is not None:
+            # The note was fenced under the append lock. A recovery can also
+            # start after it commits, while the event loop awaits the result.
+            if not persisted or not await self._launch_still_failed(
+                session_id, startup_failure_claim
+            ):
+                return
+            if _session_sandbox_status_cache.get(session_id) is not previous_status:
+                return
         for item in persisted:
             if not item.deduplicated:
                 _publish_external_conversation_item(session_id, item)
         if publish_status:
             _publish_sandbox_status(session_id, "failed", message)
-            _publish_status(session_id, "failed", failure_origin="startup_input_failed")
+            _publish_status(
+                session_id,
+                "failed",
+                failure_origin="startup_input_failed",
+                failure_detail=ErrorDetail(code="startup_input_failed", message=message),
+            )
 
     async def shutdown(self) -> None:
         self._factory_idle_unsubscribe()
