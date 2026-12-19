@@ -1506,6 +1506,7 @@ def register_events_routes(
         *,
         peer_source: Any,
         author: str | None,
+        source_reads: tuple[dict[str, Any], dict[str, Any]] | None = None,
     ) -> None:
         """Mark the session if this turn-starting input, posted as its owner, isn't theirs.
 
@@ -1513,6 +1514,9 @@ def register_events_routes(
         :class:`ForeignSessionWriteMiddleware`. This catches what arrives with the
         owner's identity: a runner-attributed author who isn't the owner, or a peer
         message from a session that couldn't drive the owner's Mac Chrome itself.
+
+        :param source_reads: The rows and owner grants the peer source's check already read
+            in this request, so its provenance check doesn't read them again.
         """
         reason: str | None = None
         if peer_source is not None:
@@ -1529,7 +1533,9 @@ def register_events_routes(
                 multi_user=auth_provider is not None,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
-                conversation_cache={},
+                # A copy: rows this walk reads carry only the labels it needs.
+                conversation_cache=dict(source_reads[0]) if source_reads else {},
+                grant_cache=source_reads[1] if source_reads else None,
             ):
                 reason = f"session {peer_source.id}"
         elif author is not None and await asyncio.to_thread(
@@ -2230,6 +2236,11 @@ def register_events_routes(
                 user_id,
                 peer_source=peer_source,
                 author=body_created_by,
+                source_reads=getattr(
+                    getattr(request, "state", None), "orchestration_source_reads", None
+                )
+                if peer_source is not None
+                else None,
             )
         if body.type == "message":
             # The runtime origin is server-set provenance, used only where sender

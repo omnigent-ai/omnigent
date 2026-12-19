@@ -86,6 +86,56 @@ async def _mac_chrome_offered(
         await asyncio.gather(request, return_exceptions=True)
 
 
+async def test_a_peer_messages_provenance_check_reuses_the_sources_reads(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """With the flag on, checking the source adds only its bounded grant page."""
+    import dataclasses
+    from collections import Counter
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    source, target, _captured = peers
+    flags = auth_app.state.feature_flags
+    off_flags = dataclasses.replace(
+        flags, enabled_features=flags.enabled_features - {Feature.CHROME_BROWSER}
+    )
+
+    def kind(statement: str) -> str:
+        if statement.startswith("SELECT conversations.workspace_id, conversations.id,"):
+            return "session row"
+        if statement.startswith("SELECT session_permissions.workspace_id AS"):
+            return "grant by key"
+        if statement.startswith("SELECT session_permissions.workspace_id, session_permissions"):
+            return "grant page"
+        return statement
+
+    async def reads(on: bool) -> Counter[str]:
+        auth_app.state.feature_flags = flags if on else off_flags
+        try:
+            # Warm the per-process caches, then measure a steady-state message.
+            assert (await _send(auth_client, source, target)).get("queued") is True
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                assert (await _send(auth_client, source, target)).get("queued") is True
+        finally:
+            auth_app.state.feature_flags = flags
+        return Counter(
+            kind(statement)
+            for statement in statements
+            if not is_write_statement(statement) and not statement.startswith("PRAGMA")
+        )
+
+    off, on = await reads(False), await reads(True)
+    # The target's owner check and the source's one bounded grant page; the source's rows
+    # and owner grant come from its orchestration check.
+    assert on - off == Counter({"grant by key": 1, "grant page": 1})
+    assert not off - on
+
+
 @pytest.mark.parametrize("source_shared", [False, True])
 async def test_a_peer_message_from_a_session_others_can_steer_marks_its_target(
     auth_client: httpx.AsyncClient,
@@ -631,8 +681,8 @@ async def test_an_editors_write_reads_its_grant_once(
     # The session row, then the editor's own grant on the root.
     assert await write() == (1, 1)
     assert _marked(db_uri, target["id"])
-    # A marked session has nothing left to mark: its row says so.
-    assert await write() == (1, 0)
+    # A session known to be marked has nothing left to mark: no read at all.
+    assert await write() == (0, 0)
 
 
 async def test_the_owner_cache_is_kept_per_workspace(

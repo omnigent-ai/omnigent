@@ -7,6 +7,7 @@ from fastapi import Request
 
 from omnigent.db.db_models import normalize_uuid
 from omnigent.entities import Conversation
+from omnigent.entities.permission import SessionPermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -84,6 +85,7 @@ def require_owned_session(
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
     owner_private: bool = False,
     grant_page_limit: int | None = None,
+    grant_cache: dict[str, SessionPermission | None] | None = None,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -95,6 +97,7 @@ def require_owned_session(
     A conversation cache may be shared within one request when every ownership
     check uses the same label projection. With *owner_private*, *grant_page_limit*
     bounds the read of each session's grants, counting a session with more as shared.
+    A *grant_cache* holds *user_id*'s owner-check grants by session within one request.
     """
     if label_keys is not None:
         label_keys = tuple(
@@ -134,11 +137,14 @@ def require_owned_session(
         if current.parent_conversation_id is not None:
             current = get(current.parent_conversation_id)
             continue
-        grant = (
-            permissions.get(user_id, current.id)
-            if min_level == LEVEL_OWNER
-            else permissions.get_direct(user_id, current.id)
-        )
+        if min_level != LEVEL_OWNER:
+            grant = permissions.get_direct(user_id, current.id)
+        elif grant_cache is not None and current.id in grant_cache:
+            grant = grant_cache[current.id]
+        else:
+            grant = permissions.get(user_id, current.id)
+            if grant_cache is not None:
+                grant_cache[current.id] = grant
         if grant is None or grant.level < min_level:
             break
         if private:
@@ -176,6 +182,7 @@ def require_private_bound_source(
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
     conversation_cache: dict[str, Conversation | None] | None = None,
     owner_private: bool = False,
+    grant_cache: dict[str, SessionPermission | None] | None = None,
 ) -> Conversation:
     """Resolve the header's source as a private owned session on the caller's runner."""
     source = require_owned_session(
@@ -187,6 +194,7 @@ def require_private_bound_source(
         project_message_check=project_message_check,
         conversation_cache=conversation_cache,
         owner_private=owner_private,
+        grant_cache=grant_cache,
     )
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:
@@ -291,6 +299,7 @@ def require_orchestration_source(
     target_root: Conversation | None = None
     project_message = False
     ownership_cache: dict[str, Conversation | None] = {}
+    source_grants: dict[str, SessionPermission | None] = {}
 
     def destination_root() -> Conversation:
         nonlocal target_root
@@ -327,9 +336,12 @@ def require_orchestration_source(
         permissions,
         project_message_check=project_message_allowed if target_id is not None else None,
         conversation_cache=ownership_cache,
+        grant_cache=source_grants,
     )
     # The root this check read, for a caller that would otherwise read it again.
     request.state.orchestration_source_root = ownership_cache.get(source.root_conversation_id)
+    # Every row (all labels) and owner grant it read, for a later check of the same source.
+    request.state.orchestration_source_reads = (ownership_cache, source_grants)
     if project_message:
         from omnigent.server.routes._auth_helpers import attribution_user
         from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL

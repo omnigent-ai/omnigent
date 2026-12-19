@@ -41,6 +41,7 @@ from omnigent.chrome_browser_desktop_binding import (
     PROVENANCE_TRACKED_LABEL_KEY,
 )
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.entities.permission import SessionPermission
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags, deployment_gate_enabled
@@ -139,6 +140,7 @@ def session_takes_only_owner_input(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     conversation_cache: dict[str, Conversation | None],
+    grant_cache: dict[str, SessionPermission | None] | None = None,
 ) -> bool:
     """
     Whether the session passes both rules for *owner*: only they can add input to it now,
@@ -152,7 +154,8 @@ def session_takes_only_owner_input(
 
     :param multi_user: Whether the server has signed-in users (an auth provider).
     :param conversation_cache: Rows this request already read, with the ownership labels
-        and the foreign-input mark; filled with the rows the walk reads.
+        and the provenance labels; filled with the rows the walk reads.
+    :param grant_cache: *owner*'s grants this request already read, by session.
     """
     if not multi_user or owner == RESERVED_USER_LOCAL:
         # One local user: only the owner can post. Its own session's mark still counts.
@@ -178,6 +181,7 @@ def session_takes_only_owner_input(
             label_keys=PROVENANCE_LABEL_KEYS,
             conversation_cache=conversation_cache,
             grant_page_limit=OWNER_PRIVATE_GRANT_PAGE,
+            grant_cache=grant_cache,
         )
     except OmnigentError:
         return False
@@ -348,6 +352,10 @@ class ForeignSessionWriteMiddleware:
         self._owners: WorkspaceScopedCache[tuple[str, str], bool] = WorkspaceScopedCache(
             lambda: cachetools.LRUCache(maxsize=4096)
         )
+        # Sessions known to be marked; a mark is never cleared, so later writes need no read.
+        self._marked: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
+            lambda: cachetools.LRUCache(maxsize=4096)
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (
@@ -373,15 +381,18 @@ class ForeignSessionWriteMiddleware:
             return
         if user_id is None or user_id == RESERVED_USER_LOCAL:
             return
-        if (session_id, user_id) in self._owners:
+        if (session_id, user_id) in self._owners or session_id in self._marked:
             return
         session = await asyncio.to_thread(
             self._conversations.get_conversation,
             session_id,
             label_keys=(FOREIGN_INPUT_LABEL_KEY,),
         )
+        if session is None:
+            return
         # Marking writes the root before the session, so nothing is left to mark.
-        if session is None or foreign_input_marked(session.labels):
+        if foreign_input_marked(session.labels):
+            self._marked[session_id] = True
             return
         # The caller's own grant on the root, by primary key: an owner's writes, the
         # runner's event posts among them, are theirs.
@@ -403,3 +414,4 @@ class ForeignSessionWriteMiddleware:
             session,
         ):
             await mark_foreign_input(self._conversations, session, reason=f"a write by {user_id}")
+            self._marked[session_id] = True
