@@ -1,7 +1,11 @@
-import { createRef } from "react";
+import { createRef, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { InfiniteScrollSentinel, useLoadMoreWhenVisible } from "./InfiniteScrollSentinel";
+import {
+  InfiniteScrollSentinel,
+  MAX_PAGES_PER_LOAD_MORE,
+  useLoadMoreWhenVisible,
+} from "./InfiniteScrollSentinel";
 
 afterEach(() => {
   cleanup();
@@ -136,3 +140,88 @@ it.each(["result", "rejection", "throw"])(
     await waitFor(() => expect(fetchMore).toHaveBeenCalledTimes(2));
   },
 );
+
+it.each(["result", "rejection", "throw"])(
+  "ends a click's loading after a %s failure while it shows nothing new",
+  async (failure) => {
+    const fetchMore = vi.fn(() => {
+      if (failure === "throw") throw new Error("page unavailable");
+      return failure === "rejection"
+        ? Promise.reject(new Error("page unavailable"))
+        : Promise.resolve({ isError: true });
+    });
+    render(
+      <InfiniteScrollSentinel
+        hasMore
+        isFetching={false}
+        fetchMore={fetchMore}
+        scrollRoot={createRef<HTMLElement>()}
+        shownCount={0}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByRole("button", { name: "Load more" })).toBeEnabled();
+    expect(fetchMore).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("keeps loading on a click until the list shows another row", async () => {
+  const fetchMore = vi.fn();
+  function List() {
+    const [pages, setPages] = useState(0);
+    fetchMore.mockImplementation(() =>
+      Promise.resolve().then(() => setPages((count) => count + 1)),
+    );
+    // Only the third page holds a row this list shows.
+    return (
+      <InfiniteScrollSentinel
+        hasMore
+        isFetching={false}
+        fetchMore={fetchMore}
+        scrollRoot={createRef<HTMLElement>()}
+        shownCount={pages >= 3 ? 1 : 0}
+      />
+    );
+  }
+  render(<List />);
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  expect(await screen.findByRole("button", { name: "Load more" })).toBeEnabled();
+  expect(fetchMore).toHaveBeenCalledTimes(3);
+});
+
+it(`stops a click after ${MAX_PAGES_PER_LOAD_MORE} pages that show nothing new`, async () => {
+  // Pages past three clicks' worth never settle, so a missing limit fails instead of spinning.
+  const fetchMore = vi.fn(() =>
+    fetchMore.mock.calls.length > 3 * MAX_PAGES_PER_LOAD_MORE
+      ? new Promise(() => {})
+      : Promise.resolve(undefined),
+  );
+  render(
+    <InfiniteScrollSentinel
+      hasMore
+      isFetching={false}
+      fetchMore={fetchMore}
+      scrollRoot={createRef<HTMLElement>()}
+      shownCount={0}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  expect(await screen.findByRole("button", { name: "Load more" })).toBeEnabled();
+  expect(fetchMore).toHaveBeenCalledTimes(MAX_PAGES_PER_LOAD_MORE);
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await waitFor(() => expect(fetchMore).toHaveBeenCalledTimes(2 * MAX_PAGES_PER_LOAD_MORE));
+});
+
+it("shows a click loading until its pages settle, before the list reports fetching", () => {
+  render(
+    <InfiniteScrollSentinel
+      hasMore
+      isFetching={false}
+      fetchMore={() => new Promise(() => {})}
+      scrollRoot={createRef<HTMLElement>()}
+      shownCount={0}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  expect(screen.getByRole("button", { name: "Loading…" })).toBeDisabled();
+});
