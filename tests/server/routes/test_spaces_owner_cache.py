@@ -4412,8 +4412,18 @@ def test_a_republish_without_read_ends_the_old_sockets(
             )
             assert committed.wait(10)  # the cancelled request's worker committed it anyway
             monkeypatch.setattr(os, "link", real_link)
-            # No retry: the sockets must go without one.
-            return client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).json()
+            # The link can precede cache invalidation. Wait for R2 without retrying the publish.
+            current: dict = {}
+
+            def new_revision_visible() -> bool:
+                nonlocal current
+                response = client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+                assert response.status_code == 200, response.text
+                current = response.json()
+                return current["published_revision"] == body["revision_id"]
+
+            poll_until(new_revision_visible, timeout_s=10, interval_s=0.01)
+            return current
         if republish == "is-held-after-its-commit":
             assert while_held is not None
             with _publish_held_after_its_commit(client, space, body, monkeypatch) as answers:
