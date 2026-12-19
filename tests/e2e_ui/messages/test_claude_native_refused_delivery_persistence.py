@@ -26,8 +26,11 @@ from tests.e2e.test_native_terminal_start_error_log_correlation_e2e import (
 )
 from tests.e2e_ui.messages.test_message_render_parity import _ensure_chat_view
 
-_PERMISSION_PROMPT_TUI = """\
-import os, sys, termios, tty
+# Booting until the sentinel file appears, then a permission prompt; no composer
+# is ever drawn, so the readiness gate waits and the prompt appears only once the
+# message has been admitted. Keys are swallowed.
+_PROMPT_AFTER_ADMISSION_TUI = """\
+import os, select, sys, termios, tty
 
 PROMPT = (
     "  Bash command\\n"
@@ -37,14 +40,24 @@ PROMPT = (
     "    2. Yes, and don't ask again for rm commands\\n"
     "    3. No, and tell Claude what to do differently (esc)\\n"
 )
-sys.stdout.write("\\x1b[2J\\x1b[H" + PROMPT)
+SENTINEL = sys.argv[1]
+sys.stdout.write("\\x1b[2J\\x1b[H" + "Loading Claude Code...\\r\\n")
 sys.stdout.flush()
 fd = sys.stdin.fileno()
 old = termios.tcgetattr(fd)
 tty.setraw(fd)
 try:
-    while os.read(fd, 1) not in (b"", b"\\x03"):
-        pass
+    shown = False
+    while True:
+        if not shown and os.path.exists(SENTINEL):
+            sys.stdout.write("\\x1b[2J\\x1b[H" + PROMPT.replace("\\n", "\\r\\n"))
+            sys.stdout.flush()
+            shown = True
+        ready, _, _ = select.select([fd], [], [], 0.05)
+        if ready:
+            data = os.read(fd, 1024)
+            if not data or b"\\x03" in data:
+                break
 finally:
     termios.tcsetattr(fd, termios.TCSADRAIN, old)
 """
@@ -88,8 +101,14 @@ def test_claude_refused_message_survives_reload(
 ) -> None:
     marker = f"refused-input-{uuid.uuid4().hex[:8]}"
     tui = tmp_path / "controlled-tui.py"
-    tui.write_text(_PERMISSION_PROMPT_TUI if refusal == "prompt_pending" else _FAKE_CLAUDE_TUI)
-    trigger = marker if refusal == "draft_not_accepted" else "unused-trigger"
+    tui.write_text(
+        _PROMPT_AFTER_ADMISSION_TUI if refusal == "prompt_pending" else _FAKE_CLAUDE_TUI
+    )
+    prompt_sentinel = tmp_path / "prompt-appears"
+    trigger = {
+        "draft_not_accepted": marker,
+        "prompt_pending": str(prompt_sentinel),
+    }.get(refusal, "unused-trigger")
     script = (
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "2.1.296 (Claude Code)"; exit 0; fi\n'
@@ -141,15 +160,6 @@ def test_claude_refused_message_survives_reload(
             startup_code += (
                 "from omnigent.inner import claude_native_executor\n"
                 "claude_native_executor._MESSAGE_HOLD_S = 3.0\n"
-                "prompt_visible = bridge.has_pending_user_prompt\n"
-                "checks = []\n"
-                "def prompt_appears_after_accept(bridge_dir):\n"
-                "    # The runner's pre-check runs first and sees no prompt yet, so the\n"
-                "    # message reaches the executor, which then meets the prompt.\n"
-                "    checks.append(bridge_dir)\n"
-                "    return len(checks) > 1 and prompt_visible(bridge_dir)\n"
-                "bridge.has_pending_user_prompt = prompt_appears_after_accept\n"
-                "claude_native_executor.has_pending_user_prompt = prompt_appears_after_accept\n"
             )
         (startup / "sitecustomize.py").write_text(startup_code)
         runner_env["PYTHONPATH"] = os.pathsep.join(
@@ -188,7 +198,14 @@ def test_claude_refused_message_survives_reload(
         _ensure_chat_view(page)
         composer = page.get_by_label("Message the agent")
         composer.fill(marker)
-        composer.press("Enter")
+        with page.expect_response(
+            lambda response: response.request.method == "POST" and "/events" in response.url
+        ) as posted:
+            composer.press("Enter")
+        if refusal == "prompt_pending":
+            # The send was admitted (not buffered), so the prompt now pops up before typing.
+            assert posted.value.json().get("status") != "buffered", posted.value.text()
+            prompt_sentinel.touch()
         deadline = time.monotonic() + 80
         items = []
         while time.monotonic() < deadline:
