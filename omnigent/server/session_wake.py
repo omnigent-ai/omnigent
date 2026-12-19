@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import time
 from typing import Any
@@ -63,13 +64,17 @@ def start_session_wake(
 
         started = False
         try:
-            # A delivery's conversation may be a projection without routing labels, so the
-            # stored row is re-read for only the wake's labels, never all of them.
+            # Wake labels come from the store; other caller labels, like MCP selections, stay.
             current = await asyncio.to_thread(
                 conversation_store.get_conversation, conv.id, label_keys=WAKE_LABEL_KEYS
             )
             if current is None or current.archived:
                 return  # Nothing to wake, and not a failed start.
+            labels = {
+                key: value for key, value in conv.labels.items() if key not in WAKE_LABEL_KEYS
+            }
+            labels.update(current.labels)
+            current = dataclasses.replace(current, labels=labels)
             host_registry = getattr(app_state, "host_registry", None)
             host_conn = (
                 host_registry.get(current.host_id)

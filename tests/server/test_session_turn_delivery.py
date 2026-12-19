@@ -25,12 +25,13 @@ from omnigent.db.account_authority import account_authority_scope, current_accou
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.mcp_selection import MCP_SELECTION_PREFIX
 from omnigent.server import session_wake
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
-from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY, REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.permissions import project_session_levels
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
@@ -698,8 +699,13 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
     conversations.set_labels(
         session.id, {REQUESTED_HOST_ID_LABEL_KEY: "e" * 32, "example.unrelated": "x"}
     )
-    # A projection without labels, as stuck-tool notices deliver it.
+    # A projection without labels, as stuck-tool notices deliver it. Its caller copy carries an
+    # MCP selection the wake must keep, and a repo label the store no longer has, which it drops.
     projected = conversations.get_conversation(session.id, label_keys=())
+    caller = replace(
+        projected,
+        labels={MCP_SELECTION_PREFIX + "example": "1", MANAGED_REPO_LABEL_KEY: "stale-repo"},
+    )
     inputs = ManagedStartupInputs(conversations, HostRegistry())
     sent: list[str] = []
 
@@ -730,13 +736,16 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
     turn = "a" * 32
     try:
         assert (
-            await deliver_turn(asleep, inputs, projected, "Asleep", user_id=None, stable_id=turn)
+            await deliver_turn(asleep, inputs, caller, "Asleep", user_id=None, stable_id=turn)
             is None
         )
         await poll_until_async(lambda: wakes == [session.id], timeout_s=DELIVERY_TIMEOUT_S)
         # The wake reads the stored row, so the requested-host label reaches recovery,
-        # while the re-read loads only the wake's labels.
+        # while the re-read loads only the wake's labels. The caller's MCP selection is kept,
+        # and a wake label only the caller had is not revived.
         assert wake_labels[0].get(REQUESTED_HOST_ID_LABEL_KEY) == "e" * 32
+        assert wake_labels[0].get(MCP_SELECTION_PREFIX + "example") == "1"
+        assert MANAGED_REPO_LABEL_KEY not in wake_labels[0]
         assert "example.unrelated" not in wake_labels[0]
         # A retry while the wake runs holds the turn again without a second wake or a second save.
         assert (
