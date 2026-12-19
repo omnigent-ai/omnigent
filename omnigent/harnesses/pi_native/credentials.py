@@ -255,8 +255,9 @@ class PiProviderConfig:
         Metadata for the picker only — never rendered into ``models.json`` — and
         ``None`` for the Databricks / cli-config / subscription paths, which
         resolve their models elsewhere.
-    :param auth_refresh_interval_ms: Recorded Codex auth cache lifetime; zero
-        retains request-time command execution.
+    :param auth_refresh_interval_ms: Auth cache lifetime, recorded by Codex or
+        Codex's gateway default for Databricks profiles; zero retains
+        request-time command execution.
     :param auth_timeout_ms: Recorded timeout for refreshing outside Pi's deadline.
     """
 
@@ -732,7 +733,10 @@ def _databricks_pi_provider(entry: ProviderEntry, *, model: str | None) -> PiPro
     """
     # Imported lazily: codex_executor pulls in heavy inner deps, and this
     # module is imported on the runner's session-create path.
-    from omnigent.inner.codex_executor import _databricks_codex_auth_command
+    from omnigent.inner.codex_executor import (
+        _GATEWAY_AUTH_REFRESH_MS,
+        _databricks_codex_auth_command,
+    )
     from omnigent.inner.databricks_executor import _read_databrickscfg_host
 
     host = _read_databrickscfg_host(entry.profile)
@@ -803,14 +807,14 @@ def _databricks_pi_provider(entry: ProviderEntry, *, model: str | None) -> PiPro
         # DATABRICKS-PATCH(pi-live-model-discovery): prefer what the workspace
         # actually serves (fetched above) over the bundled catalog.
         model=selected_model,
-        # Pi resolves a "!command" apiKey at request time, so the gateway
-        # bearer token is re-read per request (the auth command attempts a
-        # refresh), matching codex-native's refresh semantics.
+        # Pi runs a "!command" apiKey on every request under a ten-second
+        # deadline; cache the mint at Codex's cadence so the runner refreshes it.
         api_key=api_key,
         auth_header=True,
         extra_models=claude_models,
         additional_providers=additional,
         credential_warning=credential_warning,
+        auth_refresh_interval_ms=_GATEWAY_AUTH_REFRESH_MS,
         databricks_surfaces={
             DatabricksPiSurface.RESPONSES: f"{host}/ai-gateway/codex/v1",
             DatabricksPiSurface.COMPLETIONS: f"{host}/serving-endpoints",
