@@ -69,7 +69,9 @@ from omnigent.tools.builtins.scheduled_tasks import (
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
+    SysTriggerSubscriptionUpdateTool,
 )
+from omnigent.tools.builtins.session_compact import SysSessionCompactTool
 from omnigent.tools.builtins.session_projects import (
     SysProjectListTool,
     SysProjectUpdateTool,
@@ -77,6 +79,7 @@ from omnigent.tools.builtins.session_projects import (
     SysSessionUpdateTool,
 )
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
+from omnigent.tools.builtins.spaces import SPACE_TOOLS
 from omnigent.tools.builtins.spawn import (
     SysSessionCloseTool,
     SysSessionCreateTool,
@@ -92,12 +95,17 @@ from omnigent.tools.builtins.timer import (
 )
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.user_inbox import SysUserInboxListTool, SysUserInboxPostTool
+from omnigent.tools.builtins.watch import (
+    SysWatchCancelTool,
+    SysWatchSetTool,
+)
 from omnigent.tools.builtins.web_read import WebReadTool
 from omnigent.tools.builtins.web_search import WebSearchTool
 
 __all__ = [
     "BUILTIN_NAMES",
     "INSTANTIABLE_BUILTINS",
+    "SPACE_TOOLS",
     "ListCommentsTool",
     "LoadSkillTool",
     "MemoryDeleteTool",
@@ -128,6 +136,7 @@ __all__ = [
     "SysScheduledTaskListTool",
     "SysScheduledTaskUpdateTool",
     "SysSessionCloseTool",
+    "SysSessionCompactTool",
     "SysSessionCreateTool",
     "SysSessionGetHistoryTool",
     "SysSessionGetInfoTool",
@@ -139,8 +148,11 @@ __all__ = [
     "SysSessionUpdateTool",
     "SysTimerCancelTool",
     "SysTimerSetTool",
+    "SysTriggerSubscriptionUpdateTool",
     "SysUserInboxListTool",
     "SysUserInboxPostTool",
+    "SysWatchCancelTool",
+    "SysWatchSetTool",
     "UpdateCommentTool",
     "WebReadTool",
     "WebSearchTool",
@@ -269,11 +281,11 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "web_fetch": None,
     "list_comments": None,
     "update_comment": None,
-    # Session file tools: auto-registered by ``ToolManager._register_file_tools``
-    # unless the spec sets ``tool_groups.files: false``.
-    "sys_upload_file": None,
-    "sys_list_files": None,
-    "sys_download_file": None,
+    # Session file tools: registered by ``ToolManager._register_file_tools``
+    # only when the spec sets ``tool_groups.files: true``.
+    "sys_files_upload": None,
+    "sys_files_list": None,
+    "sys_files_download": None,
     # ``sys_list_models`` is auto-registered by
     # ``ToolManager._register_sub_agent_tools`` with the dispatch grant
     # and intercepted by name in the runner's tool dispatch — reserved

@@ -18,65 +18,367 @@
     <style>
       :root {
         color-scheme: light dark;
-        --fg: #1f2328;
-        --muted: #656d76;
-        --border: #d0d7de;
-        --accent: #0969da;
+        /* Match the bundled shell page to the app's Dialog and Button styles. */
+        --popover: #fff;
+        --background: #fff;
+        --card-solid: #fff;
+        --popover-foreground: #11171c;
+        --muted: #0000000f;
+        --muted-foreground: #71717a;
+        --foreground-tertiary: #a1a1aa;
+        --secondary: #eceef1;
+        --tertiary: color-mix(in srgb, var(--secondary) 25%, var(--popover));
+        --border: #e4e4e7;
+        --menu-surface-border: rgb(0 0 0 / 8%);
+        --primary-cta: #11171c;
+        --primary-cta-foreground: #fff;
+        --brand-accent: #df3c85;
+        --ring: #11171c;
+        --text-ui: 14px;
+        --text-base: var(--text-ui);
+        --text-sm: calc(var(--text-ui) - 1px);
+        --radius-lg: 8px;
+        --shadow-dialog: 0 14px 48px -19px rgb(0 0 0 / 20%);
+        --accent: #3b82f6;
         --danger: #cf222e;
+        --success: #2ea65c;
       }
       @media (prefers-color-scheme: dark) {
         :root {
-          --fg: #e6edf3;
-          --muted: #8d96a0;
-          --border: #30363d;
-          --accent: #4493f8;
+          --popover: color-mix(in srgb, #0e0b19 95%, white);
+          --background: #1a2129;
+          --card-solid: #181f25;
+          --popover-foreground: #f5f5f4;
+          --muted: rgb(248 248 248 / 12.7333%);
+          --muted-foreground: rgb(245 245 244 / 56%);
+          --foreground-tertiary: rgb(245 245 244 / 24%);
+          --secondary: #1f272d;
+          --border: oklch(0.28 0.005 240);
+          --menu-surface-border: rgb(255 255 255 / 8%);
+          --primary-cta: #e8ecf0;
+          --primary-cta-foreground: #11171c;
+          --ring: #e8ecf0;
           --danger: #f85149;
         }
       }
       * {
         box-sizing: border-box;
       }
+      [hidden] {
+        display: none !important;
+      }
       html,
       body {
-        height: 100%;
+        position: relative;
+        isolation: isolate;
         margin: 0;
+      }
+      html {
+        background: transparent;
+        overflow: hidden;
       }
       body {
         display: flex;
         flex-direction: column;
-        gap: 10px;
-        padding: 16px;
+        gap: 16px;
+        padding: 24px;
+        border: 1px solid var(--menu-surface-border);
+        border-radius: 30px;
+        box-shadow: var(--shadow-dialog);
         font:
-          13px/1.45 -apple-system,
-          BlinkMacSystemFont,
-          "Segoe UI",
-          sans-serif;
-        color: var(--fg);
-        background: Canvas;
+          450 var(--text-ui) / 1.6 var(--ui-font-family, ui-sans-serif),
+          system-ui,
+          sans-serif,
+          "Apple Color Emoji",
+          "Segoe UI Emoji",
+          "Segoe UI Symbol",
+          "Noto Color Emoji";
+        -webkit-font-smoothing: antialiased;
+        color: var(--popover-foreground);
+        background: transparent;
         user-select: none;
       }
-      /* The consent card grows with its copy, so the measured height keeps its bottom padding. */
-      body[data-phase="asking"] {
-        height: auto;
-        min-height: 100%;
+      body::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: -2;
+        border-radius: inherit;
+        background: var(--popover);
+        pointer-events: none;
+      }
+      .connection-band {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        flex: none;
+        min-height: 288px;
+        gap: 8px;
+        padding: 0 24px 24px;
+        margin: -24px -24px 0;
+        overflow: hidden;
+        border-radius: 29px 29px 0 0;
+      }
+      .connection-grid {
+        --grid-color: color-mix(in srgb, var(--border) 45%, transparent);
+        position: absolute;
+        inset: 0;
+        background-image:
+          linear-gradient(to right, var(--grid-color) 1px, transparent 1px),
+          linear-gradient(to bottom, var(--grid-color) 1px, transparent 1px);
+        background-size: 24px 24px;
+        mask-image: linear-gradient(transparent, black 32%, black 68%, transparent);
+        pointer-events: none;
+      }
+      .connection-description {
+        position: relative;
+        margin-inline: 12px;
+        font-size: var(--text-sm);
+        text-align: center;
+        overflow-wrap: anywhere;
+      }
+      .connection-route {
+        position: relative;
+        display: flex;
+        flex: 1;
+        min-height: 144px;
+        overflow: hidden;
+        align-items: center;
+        justify-content: center;
+        gap: 0;
+      }
+      .connection-route--transfer {
+        gap: 0;
+        padding-top: 56px;
+      }
+      body[data-phase="asking"] .connection-route--transfer {
+        gap: 12px;
+      }
+      .connection-route--transfer .connection-icon {
+        width: 64px;
+        height: 64px;
+        border-color: var(--border);
+        background: var(--card-solid);
+        color: var(--primary-cta);
+        box-shadow: none;
+        animation: none;
+      }
+      .connection-route--transfer .connection-icon--cloud {
+        background: var(--card-solid);
+      }
+      body[data-phase="asking"] .connection-route--transfer .connection-icon {
+        width: 80px;
+        height: 80px;
+      }
+      body[data-phase="asking"] .connection-route--transfer .connection-icon svg {
+        width: 28px;
+        height: 28px;
+      }
+      .connection-flow {
+        position: relative;
+        z-index: 0;
+        flex: none;
+        width: 32px;
+        height: 64px;
+        overflow: visible;
+        color: var(--accent);
+      }
+      .connection-dash {
+        stroke: var(--accent);
+        stroke-width: 1.5;
+        stroke-dasharray: 3 4;
+      }
+      .connection-dash--base {
+        opacity: 0.25;
+      }
+      .connection-shimmer {
+        animation: connection-shimmer-travel 1.4s ease-in-out infinite alternate;
+      }
+      body[data-phase="asking"] .connection-flow > path,
+      body[data-result] .connection-flow > path {
+        display: none;
+      }
+      .connection-error-indicator {
+        display: none;
+        color: var(--danger);
+      }
+      body[data-result="error"] .connection-error-indicator {
+        display: inline;
+      }
+      .connection-error-indicator .connection-dash {
+        stroke: currentColor;
+      }
+      .connection-error-cross {
+        stroke-width: 3;
+      }
+      .connection-confirmation-dots {
+        animation: confirmation-dots-travel 1.9s linear infinite;
+      }
+      .connection-confirmation-dots circle {
+        fill: var(--accent);
+        stroke: none;
+      }
+      body:not([data-phase="asking"]) .connection-confirmation-dots {
+        display: none;
+      }
+      @keyframes confirmation-dots-travel {
+        from {
+          transform: translateX(-52px);
+        }
+        to {
+          transform: translateX(52px);
+        }
+      }
+      .connection-route--success {
+        display: none;
+      }
+      body[data-result="success"] .connection-route--transfer {
+        display: none;
+      }
+      body[data-result="success"] .connection-route--success {
+        display: flex;
+      }
+      .connection-rings {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        width: 280px;
+        height: 280px;
+        color: var(--brand-accent);
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+      }
+      .connection-rings circle {
+        transform-origin: 88px 88px;
+        rotate: var(--ring-start);
+        animation:
+          connection-ring-enter 1.3s cubic-bezier(0.22, 1, 0.36, 1) var(--ring-delay) both,
+          connection-ring-orbit 12s ease-in-out 2.8s infinite;
+      }
+      .connection-ring--inner {
+        --ring-delay: 0.8s;
+        --ring-start: 0deg;
+        --ring-turn: 30deg;
+        --ring-opacity: 0.7;
+        stroke-width: 5;
+        stroke-dasharray: 0 30;
+      }
+      .connection-ring--middle {
+        --ring-delay: 1.05s;
+        --ring-start: 10deg;
+        --ring-turn: -30deg;
+        --ring-opacity: 0.45;
+        stroke-width: 3.5;
+        stroke-dasharray: 0 30;
+      }
+      .connection-ring--outer {
+        --ring-delay: 1.3s;
+        --ring-start: 20deg;
+        --ring-turn: 30deg;
+        --ring-opacity: 0.25;
+        stroke-width: 2.5;
+        stroke-dasharray: 0 30;
+      }
+      .connection-icon {
+        position: relative;
+        z-index: 1;
+        display: flex;
+        width: 48px;
+        height: 48px;
+        align-items: center;
+        justify-content: center;
+        border: 1px solid transparent;
+        border-radius: 50%;
+        background: color-mix(in srgb, var(--brand-accent) 70%, transparent);
+        color: #fff;
+        box-shadow: 0 2px 8px -3px rgb(0 0 0 / 8%);
+        animation: connection-avatar-enter 0.9s cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      .connection-route svg {
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.75;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      @keyframes connection-avatar-enter {
+        from {
+          opacity: 0;
+          transform: translateY(18px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+      @keyframes connection-shimmer-travel {
+        0% {
+          transform: translateX(0);
+        }
+        100% {
+          transform: translateX(48px);
+        }
+      }
+      @keyframes connection-ring-enter {
+        from {
+          opacity: 0;
+          transform: scale(0.25);
+        }
+        to {
+          opacity: var(--ring-opacity);
+          transform: scale(1);
+        }
+      }
+      @keyframes connection-ring-orbit {
+        0%,
+        10%,
+        75%,
+        100% {
+          rotate: var(--ring-start);
+        }
+        25%,
+        60% {
+          rotate: calc(var(--ring-start) + var(--ring-turn));
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .connection-icon,
+        .connection-rings circle,
+        .connection-confirmation-dots,
+        .connection-shimmer {
+          animation: none;
+        }
+        .connection-shimmer {
+          transform: translateX(24px);
+        }
+        .connection-rings circle {
+          opacity: var(--ring-opacity);
+        }
       }
       h1 {
+        position: relative;
+        flex: none;
         margin: 0;
-        font-size: 15px;
+        min-height: 32px;
+        font-size: 1.25em;
+        line-height: 32px;
         font-weight: 600;
+        text-align: center;
       }
       p {
         margin: 0;
-        color: var(--muted);
+        color: var(--muted-foreground);
       }
       #server {
         font-weight: 500;
-        color: var(--fg);
+        color: var(--popover-foreground);
       }
       /* One terminal box: the `$ command` line pinned up top, and — once the
          run starts — an xterm.js pane streaming the live output below it. In
          the asking phase it hugs the command; on confirm it expands. */
       #console {
+        position: relative;
+        z-index: 1;
         display: flex;
         flex-direction: column;
         gap: 8px;
@@ -86,26 +388,79 @@
           Menlo,
           monospace;
         border: 1px solid var(--border);
-        border-radius: 6px;
+        border-radius: 12px;
         padding: 10px;
+        overflow: hidden;
         background: #0d1117;
         color: #e6edf3;
         user-select: text;
+      }
+      body[data-phase="asking"] h1 {
+        margin-top: 12px;
+      }
+      body[data-phase="asking"] #console {
+        margin-top: 12px;
+        margin-inline: 12px;
       }
       body:not([data-phase="asking"]) #console {
         flex: 1;
         min-height: 0;
       }
+      #command-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      #command-row[data-expanded="true"] {
+        align-items: flex-start;
+      }
+      #command-row[data-expanded="true"] #command {
+        padding-top: 3px;
+      }
       #command {
         margin: 0;
-        flex: none;
+        flex: 1;
+        min-width: 0;
         font: inherit;
-        /* Wrap rather than scroll: the user is asked to READ this command,
-           and scrollbars in a small consent card hide the tail of the very
-           thing being consented to. break-all because a URL is one long
-           unbreakable token. */
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #command-row[data-expanded="true"] #command {
+        overflow: visible;
         white-space: pre-wrap;
-        word-break: break-all;
+        word-break: normal;
+        overflow-wrap: anywhere;
+      }
+      #command-row:not([data-expanded="true"]) .command-token {
+        display: inline;
+      }
+      #command-toggle {
+        width: 24px;
+        height: 24px;
+        padding: 2px;
+        color: #8d96a0;
+      }
+      #command-toggle[aria-expanded="true"] svg {
+        transform: rotate(90deg);
+      }
+      .command-token {
+        display: inline-block;
+        max-width: 100%;
+        vertical-align: top;
+      }
+      .command-name {
+        color: var(--brand-accent);
+      }
+      .command-flag {
+        color: #c4b5fd;
+      }
+      .command-url {
+        color: #7dd3fc;
+      }
+      .command-muted {
+        color: #8d96a0;
       }
       /* Shell prompt, as CSS generated content: visually a `$ ` prefix, but
          never part of a copy/paste selection. */
@@ -117,7 +472,7 @@
       /* The xterm.js mount point; the addon-fit sizes the grid to it. */
       #terminal {
         flex: 1;
-        min-height: 0;
+        min-height: 180px;
       }
       /* Output exists only once a run started. */
       body[data-phase="asking"] #terminal,
@@ -138,45 +493,358 @@
       }
       footer {
         display: flex;
+        flex-shrink: 0;
+        align-items: center;
         justify-content: flex-end;
         gap: 8px;
+        margin-top: auto;
+        padding-top: 16px;
+      }
+      .trust-note {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-right: auto;
+        font-size: calc(var(--text-ui) - 1px);
+      }
+      .trust-note svg {
+        flex: none;
       }
       button {
-        padding: 5px 14px;
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        background: Canvas;
-        color: var(--fg);
+        display: inline-flex;
+        flex-shrink: 0;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 32px;
+        padding: 0 10px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-lg);
+        background: transparent;
+        background-clip: padding-box;
+        color: var(--popover-foreground);
         font: inherit;
+        white-space: nowrap;
         cursor: pointer;
+        outline: none;
+        transition:
+          background-color 150ms,
+          border-color 150ms,
+          box-shadow 150ms,
+          transform 150ms;
+      }
+      button:not(.primary):hover {
+        background: var(--muted);
+      }
+      button:focus-visible {
+        border-color: var(--ring);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 50%, transparent);
+      }
+      button:active:not(:disabled) {
+        transform: translateY(1px);
       }
       button.primary {
-        background: var(--accent);
-        border-color: var(--accent);
-        color: #fff;
+        background-color: var(--primary-cta);
+        color: var(--primary-cta-foreground);
       }
       button:disabled {
+        pointer-events: none;
         opacity: 0.5;
         cursor: default;
       }
       /* Inline spinner for the (still disabled) Connect button while the
          command runs. Flex centering keeps the ring optically middle-aligned
          with the label at any font metrics. */
-      button.loading {
-        display: inline-flex;
-        align-items: center;
-        gap: 7px;
-        opacity: 0.85;
-      }
       button.loading::before {
         content: "";
         flex: none;
-        width: 10px;
-        height: 10px;
-        border: 2px solid rgb(255 255 255 / 40%);
-        border-top-color: #fff;
+        width: 16px;
+        height: 16px;
+        border: 2px solid color-mix(in srgb, currentColor 40%, transparent);
+        border-top-color: currentColor;
         border-radius: 50%;
         animation: spin 0.8s linear infinite;
+      }
+      body[data-phase="running"] {
+        position: relative;
+        isolation: isolate;
+        overflow: hidden;
+        margin: 16px;
+        height: var(--popup-height, 320px);
+        gap: 12px;
+        padding: 16px;
+        border-radius: 20px;
+        box-shadow:
+          0 8px 24px -6px rgb(0 0 0 / 24%),
+          0 0 16px rgb(0 0 0 / 12%);
+      }
+      #resize-handle {
+        display: none;
+        position: absolute;
+        top: 0;
+        left: 50%;
+        z-index: 2;
+        width: 64px;
+        height: 16px;
+        transform: translateX(-50%);
+        cursor: ns-resize;
+        touch-action: none;
+        -webkit-app-region: no-drag;
+      }
+      #resize-handle::after {
+        content: "";
+        width: 32px;
+        height: 3px;
+        border-radius: 999px;
+        background: var(--muted-foreground);
+        opacity: 0.5;
+      }
+      body[data-phase="running"]:not([data-result]) #resize-handle {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #resize-handle:hover::after,
+      #resize-handle:focus-visible::after {
+        opacity: 1;
+      }
+      body[data-phase="running"] .connection-band {
+        position: static;
+        flex-direction: column;
+        align-items: flex-start;
+        min-height: 32px;
+        gap: 10px;
+        padding: 0;
+        margin: 0;
+        overflow: visible;
+        border-radius: 0;
+        -webkit-app-region: no-drag;
+      }
+      body[data-phase="running"] .connection-route,
+      body[data-phase="running"] .connection-copy {
+        -webkit-app-region: drag;
+      }
+      body[data-phase="running"] .connection-grid {
+        z-index: -1;
+      }
+      body[data-phase="running"] .connection-route {
+        flex: none;
+        min-height: 32px;
+        padding-top: 0;
+        overflow: visible;
+        justify-content: flex-start;
+      }
+      body[data-phase="running"] .connection-icon {
+        width: 32px;
+        height: 32px;
+      }
+      body[data-phase="running"] .connection-icon svg {
+        width: 16px;
+        height: 16px;
+      }
+      body[data-phase="running"] .connection-flow {
+        width: 22px;
+        height: 32px;
+        margin-inline: 3px;
+      }
+      body[data-phase="running"]:not([data-result]) .connection-flow {
+        width: 18px;
+      }
+      body[data-phase="running"] .connection-dash {
+        stroke-width: 4;
+        stroke-dasharray: 4.7273 4.3636;
+      }
+      .connection-copy {
+        display: contents;
+      }
+      body[data-phase="running"] .connection-copy {
+        display: flex;
+        flex: none;
+        flex-direction: column;
+        justify-content: center;
+        min-width: 0;
+        min-height: 32px;
+        gap: 0;
+      }
+      .connection-progress-label {
+        display: none;
+      }
+      body[data-phase="running"]:not([data-result]) .connection-progress-label {
+        display: inline-block;
+        font-size: var(--text-base);
+        font-weight: 400;
+        line-height: 16px;
+        color: var(--popover-foreground);
+      }
+      .connection-progress-dots {
+        display: inline-flex;
+        margin-left: 2px;
+      }
+      .connection-progress-dots span {
+        animation: connecting-dot-pulse 1.2s ease-in-out infinite;
+      }
+      .connection-progress-dots span:nth-child(2) {
+        animation-delay: 0.2s;
+      }
+      .connection-progress-dots span:nth-child(3) {
+        animation-delay: 0.4s;
+      }
+      @keyframes connecting-dot-pulse {
+        0%,
+        60%,
+        100% {
+          opacity: 0.2;
+        }
+        30% {
+          opacity: 1;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .connection-progress-dots span {
+          animation: none;
+        }
+      }
+      body[data-phase="running"] h1 {
+        min-height: 24px;
+        font-size: 15px;
+        line-height: 24px;
+      }
+      body[data-result] h1 {
+        min-height: 16px;
+        font-size: var(--text-base);
+        line-height: 16px;
+        font-weight: 400;
+        text-align: left;
+      }
+      body[data-phase="running"]:not([data-result]) h1 {
+        display: none;
+      }
+      body[data-phase="running"] .connection-description,
+      body[data-phase="running"] #command-row,
+      body[data-phase="running"] .trust-note,
+      body[data-phase="running"] #confirm {
+        display: none;
+      }
+      body[data-phase="running"] #console {
+        flex: 1;
+        min-height: 0;
+        gap: 0;
+      }
+      body[data-phase="running"] #terminal {
+        min-height: 0;
+      }
+      body[data-phase="running"] #status {
+        min-height: 0;
+        max-height: none;
+        font-size: var(--text-sm);
+        line-height: 16px;
+        font-weight: 400;
+      }
+      body[data-phase="running"]:not([data-result]) #status,
+      body[data-result="success"] #status {
+        color: var(--muted-foreground);
+      }
+      body[data-phase="running"] footer {
+        position: relative;
+        z-index: 1;
+        margin-top: 0;
+        padding-top: 0;
+      }
+      footer,
+      button,
+      #console {
+        -webkit-app-region: no-drag;
+      }
+      body[data-phase="running"] #cancel {
+        width: 100%;
+        background: var(--secondary);
+      }
+      /* A failed run offers Cancel and Retry side by side, both secondary. */
+      body[data-result="error"] #cancel,
+      body[data-result="error"] #confirm {
+        display: inline-flex;
+        flex: 1;
+        width: auto;
+        background: var(--secondary);
+        color: var(--popover-foreground);
+      }
+      body[data-result="success"] {
+        height: 200px;
+      }
+      body[data-result="success"] #console {
+        display: none;
+      }
+      body[data-result="success"] .connection-band {
+        flex: 1;
+        min-height: 0;
+        align-items: center;
+      }
+      body[data-result="success"] .connection-route--success {
+        flex: 1;
+        width: 100%;
+        min-height: 0;
+        justify-content: center;
+      }
+      body[data-result="success"] .connection-rings {
+        display: none;
+      }
+      body[data-result="success"] .connection-icon {
+        width: 48px;
+        height: 48px;
+        background: color-mix(in srgb, var(--success) 16%, white);
+        color: color-mix(in srgb, var(--success) 60%, black);
+      }
+      body[data-result="success"] .connection-icon > svg {
+        width: 24px;
+        height: 24px;
+      }
+      .connection-success-badge {
+        position: absolute;
+        right: -4px;
+        bottom: -4px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 20px;
+        height: 20px;
+        border: 1px solid var(--success);
+        border-radius: 50%;
+        background: var(--success);
+        color: white;
+        box-shadow: 0 0 0 2px var(--popover);
+      }
+      body[data-result="success"] .connection-success-badge svg {
+        width: 12px;
+        height: 12px;
+        stroke-width: 2.5;
+      }
+      body[data-result="success"] .connection-copy {
+        width: 100%;
+        align-items: flex-start;
+        text-align: left;
+      }
+      #dismiss-countdown {
+        display: none;
+      }
+      body[data-result="success"] #cancel {
+        display: none;
+      }
+      body[data-result="success"] footer {
+        min-height: 32px;
+        justify-content: center;
+      }
+      body[data-result="success"] #dismiss-countdown {
+        position: relative;
+        display: inline-flex;
+        width: 100%;
+        border-color: var(--border);
+        background: transparent;
+        font-size: var(--text-sm);
+        color: var(--muted-foreground);
+      }
+      body[data-result="success"] #dismiss-countdown:hover,
+      body[data-result="success"] #dismiss-countdown:focus-visible {
+        color: var(--popover-foreground);
       }
       @keyframes spin {
         to {
@@ -186,22 +854,193 @@
     </style>
   </head>
   <body data-phase="asking">
-    <h1 id="title">Connect your Arca instance?</h1>
-    <p>
-      <span id="intro">This runs the command below over </span><span id="server">…</span>. While
-      connected as a runner, that server can execute agent code and commands on the Arca instance on
-      its behalf. If the instance isn't signed in to that server, sign-in opens in your browser
-      first. Only confirm for servers you trust.
-    </p>
+    <div
+      id="resize-handle"
+      role="separator"
+      tabindex="0"
+      aria-label="Resize connection terminal"
+      aria-orientation="horizontal"
+      aria-valuemin="320"
+      aria-valuenow="320"
+    ></div>
+    <div class="connection-band">
+      <div class="connection-grid" aria-hidden="true"></div>
+      <div class="connection-route connection-route--transfer" aria-hidden="true">
+        <span class="connection-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" focusable="false">
+            <rect width="20" height="14" x="2" y="3" rx="2" />
+            <path d="M8 21h8M12 17v4" />
+          </svg>
+        </span>
+        <svg
+          class="connection-flow"
+          viewBox="0 0 32 64"
+          preserveAspectRatio="none"
+          focusable="false"
+        >
+          <defs>
+            <linearGradient id="connection-shimmer-gradient">
+              <stop offset="0" stop-color="white" stop-opacity="0" />
+              <stop offset="0.5" stop-color="white" />
+              <stop offset="1" stop-color="white" stop-opacity="0" />
+            </linearGradient>
+            <mask
+              id="connection-shimmer-mask"
+              maskUnits="userSpaceOnUse"
+              x="-16"
+              y="0"
+              width="64"
+              height="64"
+            >
+              <rect
+                class="connection-shimmer"
+                x="-16"
+                y="26"
+                width="16"
+                height="12"
+                fill="url(#connection-shimmer-gradient)"
+                stroke="none"
+              />
+            </mask>
+          </defs>
+          <path class="connection-dash connection-dash--base" d="M0 32h32" />
+          <path class="connection-dash" d="M0 32h32" mask="url(#connection-shimmer-mask)" />
+          <g class="connection-error-indicator">
+            <path class="connection-dash" d="M0 32h7M25 32h7" />
+            <path class="connection-error-cross" d="M10 24l12 16M22 24 10 40" />
+          </g>
+          <g class="connection-confirmation-dots">
+            <circle cx="6" cy="25" r="1.3" opacity="0.25" />
+            <circle cx="14" cy="25" r="1.3" opacity="0.45" />
+            <circle cx="22" cy="25" r="1.3" opacity="0.65" />
+            <circle cx="30" cy="25" r="1.3" opacity="0.85" />
+            <circle cx="-2" cy="32" r="1.3" opacity="0.1" />
+            <circle cx="6" cy="32" r="1.3" opacity="0.25" />
+            <circle cx="14" cy="32" r="1.3" opacity="0.45" />
+            <circle cx="22" cy="32" r="1.3" opacity="0.65" />
+            <circle cx="30" cy="32" r="1.3" opacity="0.85" />
+            <circle cx="38" cy="32" r="1.3" />
+            <circle cx="6" cy="39" r="1.3" opacity="0.25" />
+            <circle cx="14" cy="39" r="1.3" opacity="0.45" />
+            <circle cx="22" cy="39" r="1.3" opacity="0.65" />
+            <circle cx="30" cy="39" r="1.3" opacity="0.85" />
+          </g>
+        </svg>
+        <span class="connection-icon connection-icon--cloud">
+          <svg width="24" height="24" viewBox="0 0 24 24" focusable="false">
+            <path d="M11 13a3 3 0 1 1 2.83-4H14a2 2 0 0 1 0 4z" />
+            <path d="M12 17v4M8 21h8" />
+            <rect width="20" height="14" x="2" y="3" rx="2" />
+          </svg>
+        </span>
+      </div>
+      <div class="connection-route connection-route--success" aria-hidden="true">
+        <svg class="connection-rings" viewBox="0 0 176 176" focusable="false">
+          <circle class="connection-ring--inner" cx="88" cy="88" r="36" pathLength="360" />
+          <circle class="connection-ring--middle" cx="88" cy="88" r="58" pathLength="360" />
+          <circle class="connection-ring--outer" cx="88" cy="88" r="80" pathLength="360" />
+        </svg>
+        <span class="connection-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" focusable="false">
+            <path d="M11 13a3 3 0 1 1 2.83-4H14a2 2 0 0 1 0 4z" />
+            <path d="M12 17v4M8 21h8" />
+            <rect width="20" height="14" x="2" y="3" rx="2" />
+          </svg>
+          <span class="connection-success-badge">
+            <svg width="10" height="10" viewBox="0 0 24 24" focusable="false">
+              <path d="m20 6-11 11-5-5" />
+            </svg>
+          </span>
+        </span>
+      </div>
+      <div class="connection-copy">
+        <h1 id="title">Connect your cloud instance?</h1>
+        <span class="connection-progress-label" role="status"
+          >Connecting<span class="connection-progress-dots" aria-hidden="true"
+            ><span>.</span><span>.</span><span>.</span></span
+          ></span
+        >
+        <div id="status"></div>
+      </div>
+      <p class="connection-description">
+        <span id="intro">Allow </span><span id="server">…</span> to run agents and commands on your
+        cloud instance. Your browser will open for sign-in if needed.
+      </p>
+    </div>
     <div id="console">
-      <div id="command">…</div>
+      <div id="command-row">
+        <div id="command">…</div>
+        <button
+          id="command-toggle"
+          type="button"
+          aria-label="Expand command"
+          aria-expanded="false"
+          aria-controls="command"
+          title="Expand command"
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m9 6 6 6-6 6" />
+          </svg>
+        </button>
+      </div>
       <div id="terminal"></div>
     </div>
-    <div id="status"></div>
     <footer>
+      <p class="trust-note">
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.75"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+          focusable="false"
+        >
+          <circle cx="12" cy="12" r="10" />
+          <path d="M12 16v-4M12 8h.01" />
+        </svg>
+        <span>Only confirm for servers you trust.</span>
+      </p>
       <button id="cancel" type="button">Cancel</button>
-      <button id="confirm" type="button" class="primary">Connect</button>
+      <button id="confirm" type="button" class="primary" autofocus>Connect</button>
+      <button
+        id="dismiss-countdown"
+        type="button"
+        aria-label="Dismiss now"
+        aria-live="off"
+      ></button>
     </footer>
+    <template id="retry-button-content">
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.75"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+        focusable="false"
+      >
+        <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+        <path d="M3 3v5h5" />
+      </svg>
+      <span>Retry</span>
+    </template>
     <script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
     <script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
     <script src="./console.js"></script>
