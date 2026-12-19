@@ -40,6 +40,23 @@ let package = Package(
       swiftSettings: mainActorSwiftSettings,
       linkerSettings: [.linkedLibrary("bsm")]
     ),
+    .target(name: "OmnigentViewTestingBootstrap", path: "Tests/OmnigentViewTestingBootstrap"),
+    .target(
+      name: "OmnigentViewTesting", dependencies: ["OmnigentViewTestingBootstrap"],
+      path: "Tests/OmnigentViewTesting", swiftSettings: strictSwiftSettings),
+    // C callers of the protocol's inline rules: Swift's own copy of an imported inline function
+    // carries no coverage counters, so the tests run those rules through compiled C.
+    .target(
+      name: "OWLProtocolCallers", dependencies: ["OWLProtocol"], path: "Tests/OWLProtocolCallers"),
+    .testTarget(
+      name: "OmnigentWebLayerTests",
+      dependencies: [
+        "OmnigentViewTesting", "OmnigentWebLayer",
+        "OWLProtocol", "OWLProtocolCallers",
+        .product(name: "OmnigentInput", package: "OmnigentInput"),
+      ],
+      swiftSettings: mainActorSwiftSettings
+    ),
   ],
   swiftLanguageModes: [.v6],
   cLanguageStandard: .c2x
