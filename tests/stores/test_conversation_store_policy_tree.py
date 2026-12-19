@@ -11,7 +11,10 @@ from sqlalchemy import event
 
 from omnigent.entities import Conversation
 from omnigent.stores.conversation_store import SpawnTreeUsage
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.conversation_store.sqlalchemy_store import (
+    _METADATA_ID_BATCH_SIZE,
+    SqlAlchemyConversationStore,
+)
 
 
 def _store(tmp_path: Path, split: bool) -> SqlAlchemyConversationStore:
@@ -244,3 +247,37 @@ def test_usage_page_holds_the_tree_listings_members_and_usage(tmp_path: Path, sp
         f"sqlite:///{tmp_path / 'conversations.db'}" if split else None,
     )
     assert inherits.list_spawn_tree_usage_page(root.id, limit=100) is None
+
+
+def test_usage_page_split_database_binds_at_most_one_batch_of_ids(tmp_path: Path) -> None:
+    """A split-database page past one batch reads every member's usage, in bounded ``IN`` lists."""
+    store = _store(tmp_path, split=True)
+    root = store.create_conversation()
+    store.set_session_usage(root.id, {"total_cost_usd": 0.25})
+    members = [
+        store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+        for _ in range(_METADATA_ID_BATCH_SIZE + 1)
+    ]
+    for i, conv in enumerate(members, start=1):
+        store.set_session_usage(conv.id, {"total_cost_usd": float(i)})
+
+    statements: list[str] = []
+
+    def capture(conn: Any, cursor: Any, statement: str, params: Any, *_: Any) -> None:
+        if "omnigent_conversation_metadata" in statement and " IN (" in statement:
+            statements.append(statement)
+
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        page = store.list_spawn_tree_usage_page(root.id, limit=1000)
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
+
+    assert page is not None and not page.has_more
+    # One statement per batch, each binding the workspace plus at most one batch of ids.
+    assert len(statements) == 2
+    assert all(s.count("?") <= _METADATA_ID_BATCH_SIZE + 1 for s in statements)
+    usage = {row.id: row.session_usage for row in page.data}
+    assert len(page.data) == len(members) + 1
+    assert usage[root.id] == {"total_cost_usd": 0.25}
+    assert all(usage[conv.id] == {"total_cost_usd": float(i)} for i, conv in enumerate(members, 1))
