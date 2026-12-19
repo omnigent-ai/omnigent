@@ -12571,39 +12571,19 @@ def _reject_server_reserved_label_seed(
             )
         # Clients copy a snapshot's labels on /clear; the server sets the window itself.
         del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
-    from omnigent.chrome_browser_desktop_binding import (
-        FOREIGN_INPUT_LABEL_KEY,
-        PROVENANCE_TRACKED_LABEL_KEY,
-        RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
-    )
+    from omnigent.chrome_browser_desktop_binding import server_owned_label
     from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 
-    if CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY in labels:
+    # The Chrome browser's labels (binding, provenance marks and stamps) are all server-owned.
+    for key in [key for key in labels if server_owned_label(key)]:
         if not at_creation:
             raise OmnigentError(
-                "The Chrome browser's desktop binding is set through its own route",
+                "The Chrome browser's desktop binding is set through its own route"
+                if key == CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+                else f"label {key!r} is server-internal and cannot be set by clients",
                 code=ErrorCode.INVALID_INPUT,
             )
-        # A /clear copies the source's labels; the new session is bound on its own.
-        del labels[CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY]
-    if FOREIGN_INPUT_LABEL_KEY in labels:
-        if not at_creation:
-            raise OmnigentError(
-                f"label {FOREIGN_INPUT_LABEL_KEY!r} is server-internal"
-                " and cannot be set by clients",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        # A /clear copies the source's labels; its new context starts without that input.
-        del labels[FOREIGN_INPUT_LABEL_KEY]
-    for key in (PROVENANCE_TRACKED_LABEL_KEY, RETIRED_PROVENANCE_TRACKED_LABEL_KEY):
-        if key not in labels:
-            continue
-        if not at_creation:
-            raise OmnigentError(
-                f"label {key!r} is server-internal and cannot be set by clients",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        # A /clear copies the source's labels; the server stamps a new session itself.
+        # A /clear copies the source's labels; the server sets these on a new session itself.
         del labels[key]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):

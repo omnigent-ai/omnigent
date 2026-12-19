@@ -23,12 +23,15 @@ PROVENANCE_TRACKED_LABEL_KEY = "omnigent.chrome_browser.provenance_tracked.v2"
 # The first tracked key. Servers from before it was reserved let clients write it, so it
 # proves nothing and nothing reads it; it stays reserved so clients can't set or clear it.
 RETIRED_PROVENANCE_TRACKED_LABEL_KEY = "omnigent.chrome_browser.provenance_tracked"
-# Every key the server reserves for provenance, retired ones included.
-RESERVED_PROVENANCE_LABEL_KEYS = (
-    FOREIGN_INPUT_LABEL_KEY,
-    PROVENANCE_TRACKED_LABEL_KEY,
-    RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
-)
+# Every label under this prefix is server-owned. Clients can't set or clear one on any
+# path, so a key added or renamed under it later can't be forged on a server that has this.
+SERVER_OWNED_LABEL_PREFIX = "omnigent.chrome_browser."
+
+
+def server_owned_label(key: str) -> bool:
+    """Whether *key* is under :data:`SERVER_OWNED_LABEL_PREFIX`, in any letter case, since
+    some databases compare label keys case-insensitively."""
+    return key.casefold().startswith(SERVER_OWNED_LABEL_PREFIX)
 
 
 def new_desktop_binding(device_id: str) -> str:

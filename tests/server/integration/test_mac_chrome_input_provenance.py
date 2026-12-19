@@ -1070,9 +1070,16 @@ async def test_the_owners_fork_of_a_stamped_root_keeps_the_current_key_only(
 
 
 @pytest.mark.parametrize(
-    "key", [PROVENANCE_TRACKED_LABEL_KEY, RETIRED_PROVENANCE_TRACKED_LABEL_KEY]
+    "key",
+    [
+        PROVENANCE_TRACKED_LABEL_KEY,
+        RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
+        # Anything under the prefix, e.g. a later key, in any letter case.
+        "omnigent.chrome_browser.provenance_tracked.v3",
+        "Omnigent.Chrome_Browser.Provenance_Tracked.V2",
+    ],
 )
-async def test_a_client_can_set_or_clear_neither_tracked_key(
+async def test_a_client_can_set_or_clear_no_chrome_browser_label(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
@@ -1090,13 +1097,14 @@ async def test_a_client_can_set_or_clear_neither_tracked_key(
     _seed_claude_agent(db_uri)
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(target["id"], {RETIRED_PROVENANCE_TRACKED_LABEL_KEY: "1"})
-    before = _labels(db_uri, target["id"])
+    keys = (PROVENANCE_TRACKED_LABEL_KEY, RETIRED_PROVENANCE_TRACKED_LABEL_KEY, key)
+    before = store.get_labels(target["id"], keys)
     for value in ("1", ""):
         patched = await auth_client.patch(
             f"/v1/sessions/{target['id']}", json={"labels": {key: value}}, headers=_ALICE
         )
         assert patched.status_code == 400, patched.text
-    assert _labels(db_uri, target["id"]) == before
+    assert store.get_labels(target["id"], keys) == before
 
     # Seeded at creation while the flag is off, through each create path and an import.
     flags = auth_app.state.feature_flags
@@ -1143,7 +1151,7 @@ async def test_a_client_can_set_or_clear_neither_tracked_key(
         created_bundle.json()["session_id"],
         imported.json()["session_id"],
     ):
-        assert _labels(db_uri, session) == {}
+        assert store.get_labels(session, keys) == {}
 
     with pytest.raises(OmnigentError):
         reject_policy_label_writes([key])
