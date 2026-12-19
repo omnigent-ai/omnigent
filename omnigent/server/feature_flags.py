@@ -28,7 +28,6 @@ _RETIRED_FEATURES = frozenset(
         "floating_panes",
         "gadgets",
         "sidebar_saved_views",
-        "sidebar_windowed_rows",
     }
 )
 
@@ -69,6 +68,7 @@ class Feature(StrEnum):
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
+    SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
@@ -486,6 +486,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         # On by default; remove the flag and its off path in 0.25.0.
         review_by_release="0.25.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDEBAR_WINDOWED_ROWS,
+        description="Mount only the sidebar session rows near the viewport",
+        owner="web",
+        # On by default; remove the flag and its off path in 0.29.0.
+        review_by_release="0.29.0",
         default_enabled=True,
     ),
     FeatureDefinition(
