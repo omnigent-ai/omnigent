@@ -19,8 +19,8 @@ selected by path triggers:
 
 A suite is a list of lanes, one test-runner invocation each. A lane that cannot
 prove it ran its tests makes its suite ``infra_failed`` instead of passing: a
-missing path, zero collected tests, skipped tests (unless ``--allow-skips``), a
-crash, or a timeout.
+missing path, zero collected tests, any outcome other than passed (skipped tests
+are accepted only with ``--allow-skips``), a crash, or a timeout.
 
 With ``--suite auto`` the changed paths (``git diff`` against ``--base`` plus
 untracked files, or ``--paths``) pick the primary suites.
@@ -70,6 +70,9 @@ EXIT_INFRA_FAILED = 2
 DEFAULT_BASE = "origin/main"
 DEFAULT_TIMEOUT_S = 60.0
 _ENV_PREFIX_TO_STRIP = "OMNIGENT_"
+_GITHUB_STEP_FILES = frozenset(
+    {"GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "GITHUB_PATH"}
+)
 _OUTPUT_TAIL_LINES = 40
 _KILL_GRACE_S = 5.0
 _WEB_PREFIX = "web/"
@@ -88,12 +91,16 @@ SHARED_TRIGGERS: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class Counts:
-    """Test counts parsed from one suite run."""
+    """Test counts parsed from one suite run; ``total`` counts every reported outcome."""
 
     passed: int = 0
     failed: int = 0
     skipped: int = 0
     errors: int = 0
+    xfailed: int = 0
+    xpassed: int = 0
+    deselected: int = 0
+    unrecognized: int = 0
     total: int = 0
 
     def as_dict(self) -> dict[str, int]:
@@ -103,6 +110,10 @@ class Counts:
             "failed": self.failed,
             "skipped": self.skipped,
             "errors": self.errors,
+            "xfailed": self.xfailed,
+            "xpassed": self.xpassed,
+            "deselected": self.deselected,
+            "unrecognized": self.unrecognized,
             "total": self.total,
         }
 
@@ -113,6 +124,10 @@ class Counts:
             failed=self.failed + other.failed,
             skipped=self.skipped + other.skipped,
             errors=self.errors + other.errors,
+            xfailed=self.xfailed + other.xfailed,
+            xpassed=self.xpassed + other.xpassed,
+            deselected=self.deselected + other.deselected,
+            unrecognized=self.unrecognized + other.unrecognized,
             total=self.total + other.total,
         )
 
@@ -353,9 +368,15 @@ def build_suite_commands(suite: Suite, repo_root: Path) -> list[list[str]]:
 
 
 def subprocess_env(base_env: Mapping[str, str], tmpdir: Path) -> dict[str, str]:
-    """Return ``base_env`` without ``OMNIGENT_*`` variables and with an isolated ``TMPDIR``."""
+    """Return ``base_env`` with an isolated ``TMPDIR`` and without ``OMNIGENT_*`` variables.
+
+    The workflow's step files are dropped too: a test that wrote to them could set
+    environment variables, outputs or ``PATH`` for the steps that run after it.
+    """
     env = {
-        key: value for key, value in base_env.items() if not key.startswith(_ENV_PREFIX_TO_STRIP)
+        key: value
+        for key, value in base_env.items()
+        if not key.startswith(_ENV_PREFIX_TO_STRIP) and key not in _GITHUB_STEP_FILES
     }
     env["TMPDIR"] = str(tmpdir)
     return env
@@ -381,14 +402,19 @@ _PYTEST_OUTCOMES = {
     "errors": "errors",
     "xfailed": "xfailed",
     "xpassed": "xpassed",
+    "deselected": "deselected",
 }
+_PYTEST_NON_OUTCOMES = frozenset({"warning", "warnings"})
+# Outcomes that are neither a pass nor a failure; any of them keeps a suite from passing.
+_NOT_PASSED_OUTCOMES = ("xfailed", "xpassed", "deselected", "unrecognized")
 
 
 def parse_pytest_summary(output: str) -> Counts | None:
     """Parse pytest's final summary line, or return ``None`` when there is none.
 
-    Expected failures count as passed and unexpected passes as failed, which is how
-    pytest reports them under strict mode.
+    Expected failures, unexpected passes and deselected tests are counted apart from
+    passed and failed, and any outcome word this parser does not know as
+    ``unrecognized``, so ``classify`` lets none of them pass. Warnings are not outcomes.
     """
     for raw_line in reversed(output.splitlines()):
         line = _ANSI_RE.sub("", raw_line).strip().strip("=").strip()
@@ -396,13 +422,14 @@ def parse_pytest_summary(output: str) -> Counts | None:
             continue
         tallies: dict[str, int] = {}
         for number, word in _PYTEST_COUNT_RE.findall(line):
-            outcome = _PYTEST_OUTCOMES.get(word)
-            if outcome is not None:
-                tallies[outcome] = tallies.get(outcome, 0) + int(number)
+            if word in _PYTEST_NON_OUTCOMES:
+                continue
+            outcome = _PYTEST_OUTCOMES.get(word, "unrecognized")
+            tallies[outcome] = tallies.get(outcome, 0) + int(number)
         if not tallies and "no tests ran" not in line:
             continue
-        passed = tallies.get("passed", 0) + tallies.get("xfailed", 0)
-        failed = tallies.get("failed", 0) + tallies.get("xpassed", 0)
+        passed = tallies.get("passed", 0)
+        failed = tallies.get("failed", 0)
         skipped = tallies.get("skipped", 0)
         errors = tallies.get("errors", 0)
         return Counts(
@@ -410,7 +437,11 @@ def parse_pytest_summary(output: str) -> Counts | None:
             failed=failed,
             skipped=skipped,
             errors=errors,
-            total=passed + failed + skipped + errors,
+            xfailed=tallies.get("xfailed", 0),
+            xpassed=tallies.get("xpassed", 0),
+            deselected=tallies.get("deselected", 0),
+            unrecognized=tallies.get("unrecognized", 0),
+            total=sum(tallies.values()),
         )
     return None
 
@@ -427,7 +458,8 @@ def parse_vitest_report(text: str) -> Counts:
     """Parse the Vitest JSON reporter's output; raise ``ValueError`` on an unexpected shape.
 
     A test file that fails to load has no failed test of its own, so it is counted
-    as an error.
+    as an error. A test the report counts without one of its outcomes is counted as
+    ``unrecognized``.
     """
     try:
         report = json.loads(text)
@@ -440,6 +472,9 @@ def parse_vitest_report(text: str) -> Counts:
     failed = _int_field(report, "numFailedTests")
     skipped = _int_field(report, "numPendingTests") + _int_field(report, "numTodoTests")
     failed_files = _int_field(report, "numFailedTestSuites")
+    unrecognized = total - passed - failed - skipped
+    if unrecognized < 0:
+        raise ValueError("Vitest report counts more outcomes than tests")
     file_results = report.get("testResults")
     if not isinstance(file_results, list):
         raise ValueError("Vitest report field 'testResults' is not a list")
@@ -449,23 +484,48 @@ def parse_vitest_report(text: str) -> Counts:
         errors = max(failed_files, 1)
     else:
         errors = 0
-    return Counts(passed=passed, failed=failed, skipped=skipped, errors=errors, total=total)
+    return Counts(
+        passed=passed,
+        failed=failed,
+        skipped=skipped,
+        errors=errors,
+        unrecognized=unrecognized,
+        total=total,
+    )
 
 
 def classify(counts: Counts, returncode: int, *, allow_skips: bool) -> tuple[str, str]:
-    """Map parsed counts and the process exit code to a ``(status, reason)`` pair."""
+    """Map parsed counts and the process exit code to a ``(status, reason)`` pair.
+
+    A suite passes only when every collected test passed; skipped tests are accepted
+    only with ``allow_skips``. A real failure outranks every other outcome.
+    """
     if counts.failed > 0:
         return STATUS_PRODUCT_FAILED, f"{counts.failed} test(s) failed"
     if counts.errors > 0:
         return STATUS_INFRA_FAILED, f"{counts.errors} error(s) outside test bodies"
     if counts.total == 0:
         return STATUS_INFRA_FAILED, "0 tests collected"
+    not_passed = [
+        f"{getattr(counts, outcome)} {outcome}"
+        for outcome in _NOT_PASSED_OUTCOMES
+        if getattr(counts, outcome)
+    ]
+    if not_passed:
+        return STATUS_INFRA_FAILED, (
+            f"{', '.join(not_passed)}: a standing suite passes only when every collected "
+            "test passes"
+        )
     if returncode != 0:
         return STATUS_INFRA_FAILED, f"exit code {returncode} without a failed test"
     if counts.skipped > 0 and not allow_skips:
         return STATUS_INFRA_FAILED, f"{counts.skipped} test(s) skipped (pass --allow-skips)"
     if counts.passed == 0:
         return STATUS_INFRA_FAILED, "no test passed"
+    if counts.passed + counts.skipped != counts.total:
+        return STATUS_INFRA_FAILED, (
+            f"{counts.passed} passed and {counts.skipped} skipped of {counts.total} tests"
+        )
     return STATUS_PASSED, f"{counts.passed} passed"
 
 
@@ -812,7 +872,9 @@ def format_text_report(report: Mapping[str, Any]) -> str:
         if counts:
             lines.append(
                 "    tests: {total} total, {passed} passed, {failed} failed, "
-                "{skipped} skipped, {errors} errors".format(**counts)
+                "{skipped} skipped, {errors} errors, {xfailed} xfailed, "
+                "{xpassed} xpassed, {deselected} deselected, "
+                "{unrecognized} unrecognized".format(**counts)
             )
         timing = f"    time: cold {timings['cold_s']}s"
         if timings["warm_p50_s"] is not None:

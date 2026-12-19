@@ -229,10 +229,11 @@ def test_changed_paths_from_git_includes_untracked_files(tmp_path: Path) -> None
         ),
         ("2 passed, 1 error in 0.50s\n", (2, 0, 0, 1, 3)),
         ("3 errors in 0.50s\n", (0, 0, 0, 3, 3)),
-        ("1 passed, 1 xfailed, 1 xpassed in 0.10s\n", (2, 1, 0, 0, 3)),
+        ("1 passed, 1 xfailed, 1 xpassed in 0.10s\n", (1, 0, 0, 0, 3)),
         ("\x1b[32m\x1b[1m5 passed\x1b[0m\x1b[32m in 0.40s\x1b[0m\n", (5, 0, 0, 0, 5)),
         ("no tests ran in 0.01s\n", (0, 0, 0, 0, 0)),
-        ("5 deselected in 0.02s\n", None),
+        ("5 deselected in 0.02s\n", (0, 0, 0, 0, 5)),
+        ("1 passed, 1 deselected in 0.00s\n", (1, 0, 0, 0, 2)),
         ("Traceback (most recent call last):\nImportError: boom\n", None),
         ("", None),
     ],
@@ -250,6 +251,38 @@ def test_parse_pytest_summary(output: str, expected: tuple[int, ...] | None) -> 
         counts.errors,
         counts.total,
     ) == expected
+
+
+def test_parse_pytest_summary_counts_xfail_outcomes_on_their_own() -> None:
+    counts = run_invariants.parse_pytest_summary("1 passed, 2 xfailed, 1 xpassed in 0.10s\n")
+    assert counts is not None and counts.as_dict() == {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0,
+        "xfailed": 2,
+        "xpassed": 1,
+        "deselected": 0,
+        "unrecognized": 0,
+        "total": 4,
+    }
+
+
+def test_parse_pytest_summary_counts_outcomes_it_does_not_recognize() -> None:
+    counts = run_invariants.parse_pytest_summary(
+        "1 passed, 1 deselected, 2 rerun, 3 warnings in 0.10s\n"
+    )
+    assert counts is not None and counts.as_dict() == {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0,
+        "xfailed": 0,
+        "xpassed": 0,
+        "deselected": 1,
+        "unrecognized": 2,
+        "total": 4,
+    }
 
 
 def test_parse_pytest_summary_uses_the_last_summary_line() -> None:
@@ -275,6 +308,10 @@ def test_parse_vitest_report_counts() -> None:
         "failed": 1,
         "skipped": 2,
         "errors": 0,
+        "xfailed": 0,
+        "xpassed": 0,
+        "deselected": 0,
+        "unrecognized": 0,
         "total": 7,
     }
 
@@ -285,6 +322,11 @@ def test_parse_vitest_report_counts_a_file_that_failed_to_load_as_an_error() -> 
     )
     assert counts.failed == 0
     assert counts.errors == 1
+
+
+def test_parse_vitest_report_counts_tests_without_a_known_outcome() -> None:
+    counts = run_invariants.parse_vitest_report(_vitest_report(numTotalTests=6))
+    assert (counts.passed, counts.unrecognized, counts.total) == (5, 1, 6)
 
 
 def test_parse_vitest_report_treats_unsuccessful_run_without_failures_as_error() -> None:
@@ -300,6 +342,7 @@ def test_parse_vitest_report_treats_unsuccessful_run_without_failures_as_error()
         json.dumps({"numTotalTests": 1}),
         _vitest_report(numPassedTests="5"),
         _vitest_report(numTotalTests=-1),
+        _vitest_report(numTotalTests=4),
         _vitest_report(numFailedTests=True),
         _vitest_report(testResults=None),
     ],
@@ -333,6 +376,18 @@ def test_parse_vitest_report_rejects_unexpected_shapes(text: str) -> None:
         ({"passed": 2, "skipped": 1, "total": 3}, 0, False, "infra_failed"),
         ({"passed": 2, "skipped": 1, "total": 3}, 0, True, "passed"),
         ({"skipped": 3, "total": 3}, 0, True, "infra_failed"),
+        # An xfail marker turns an invariant off, so neither outcome passes, even with skips.
+        ({"passed": 2, "xfailed": 1, "total": 3}, 0, False, "infra_failed"),
+        ({"passed": 2, "xfailed": 1, "total": 3}, 0, True, "infra_failed"),
+        ({"passed": 2, "xpassed": 1, "total": 3}, 0, True, "infra_failed"),
+        ({"passed": 2, "failed": 1, "xfailed": 1, "total": 4}, 1, False, "product_failed"),
+        # Only a passed outcome counts: deselected or unknown ones fail the suite, even with skips.
+        ({"passed": 1, "deselected": 1, "total": 2}, 0, False, "infra_failed"),
+        ({"passed": 1, "deselected": 1, "total": 2}, 0, True, "infra_failed"),
+        ({"passed": 1, "unrecognized": 1, "total": 2}, 0, True, "infra_failed"),
+        # So does a total that the outcomes do not add up to.
+        ({"passed": 2, "total": 3}, 0, True, "infra_failed"),
+        ({"passed": 2, "skipped": 1, "total": 2}, 0, True, "infra_failed"),
     ],
 )
 def test_classify(
@@ -362,6 +417,22 @@ def test_subprocess_env_strips_prefixed_variables_and_isolates_tmpdir(tmp_path: 
         tmp_path,
     )
     assert env == {"PATH": "/usr/bin", "HOME": "/home/example", "TMPDIR": str(tmp_path)}
+
+
+def test_subprocess_env_strips_the_files_later_workflow_steps_read(tmp_path: Path) -> None:
+    env = run_invariants.subprocess_env(
+        {
+            "PATH": "/usr/bin",
+            "GITHUB_ENV": "/runner/env",
+            "GITHUB_OUTPUT": "/runner/output",
+            "GITHUB_STATE": "/runner/state",
+            "GITHUB_STEP_SUMMARY": "/runner/summary",
+            "GITHUB_PATH": "/runner/path",
+            "GITHUB_SHA": "0123abcd",
+        },
+        tmp_path,
+    )
+    assert env == {"PATH": "/usr/bin", "GITHUB_SHA": "0123abcd", "TMPDIR": str(tmp_path)}
 
 
 def test_build_command_db_prefers_the_repo_virtualenv(tmp_path: Path) -> None:
@@ -461,6 +532,11 @@ def test_run_suite_once_db_reports_product_failure_with_output_tail(tmp_path: Pa
         (FakeExecutor(returncode=3, output="INTERNALERROR> boom\n"), "no pytest summary line"),
         (FakeExecutor(returncode=2, output="1 error in 0.30s\n"), "error(s) outside test bodies"),
         (FakeExecutor(output="3 passed, 1 skipped in 0.30s\n"), "skipped"),
+        (FakeExecutor(output="3 passed, 1 xfailed in 0.30s\n"), "1 xfailed"),
+        (FakeExecutor(output="3 passed, 1 xpassed in 0.30s\n"), "1 xpassed"),
+        (FakeExecutor(output="1 passed, 1 deselected in 0.00s\n"), "1 deselected"),
+        (FakeExecutor(returncode=5, output="5 deselected in 0.02s\n"), "5 deselected"),
+        (FakeExecutor(output="3 passed, 1 rerun in 0.30s\n"), "1 unrecognized"),
     ],
 )
 def test_run_suite_once_db_fails_closed(
@@ -484,6 +560,21 @@ def test_run_suite_once_allow_skips_accepts_skipped_tests(tmp_path: Path) -> Non
     assert result.counts is not None and result.counts.skipped == 1
 
 
+@pytest.mark.parametrize("outcome", ["xfailed", "xpassed", "deselected"])
+def test_run_suite_once_allow_skips_still_rejects_outcomes_other_than_passed(
+    tmp_path: Path, outcome: str
+) -> None:
+    result = run_invariants.run_suite_once(
+        DB,
+        repo_root=_repo_with_suites(tmp_path),
+        allow_skips=True,
+        executor=FakeExecutor(output=f"3 passed, 1 {outcome} in 0.30s\n"),
+    )
+    assert result.status == "infra_failed"
+    assert f"1 {outcome}" in result.reason
+    assert result.counts is not None and result.counts.passed == 3
+
+
 def test_run_suite_once_ui_reads_counts_from_the_json_report(tmp_path: Path) -> None:
     executor = FakeExecutor(vitest_report=_vitest_report())
     result = run_invariants.run_suite_once(
@@ -495,6 +586,10 @@ def test_run_suite_once_ui_reads_counts_from_the_json_report(tmp_path: Path) -> 
         "failed": 0,
         "skipped": 0,
         "errors": 0,
+        "xfailed": 0,
+        "xpassed": 0,
+        "deselected": 0,
+        "unrecognized": 0,
         "total": 5,
     }
     assert executor.command[:4] == ["pnpm", "--filter", "web", "exec"]
@@ -535,6 +630,11 @@ def test_run_suite_once_ui_reads_counts_from_the_json_report(tmp_path: Path) -> 
             FakeExecutor(vitest_report=_vitest_report(numPassedTests=4, numPendingTests=1)),
             "infra_failed",
             "skipped",
+        ),
+        (
+            FakeExecutor(vitest_report=_vitest_report(numTotalTests=6)),
+            "infra_failed",
+            "1 unrecognized",
         ),
         (FakeExecutor(returncode=1, vitest_report="{truncated"), "infra_failed", "not valid JSON"),
     ],
@@ -826,6 +926,10 @@ def test_run_suite_once_compat_runs_both_lanes_and_sums_counts(tmp_path: Path) -
         "failed": 0,
         "skipped": 0,
         "errors": 0,
+        "xfailed": 0,
+        "xpassed": 0,
+        "deselected": 0,
+        "unrecognized": 0,
         "total": 9,
     }
     # Lanes run concurrently, so match each command by its runner rather than by call order.

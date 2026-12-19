@@ -108,6 +108,9 @@ jobs:
                       if counts
                       else "not counted"
                   )
+                  for outcome in ("xfailed", "xpassed", "deselected", "unrecognized"):
+                      if counts and counts[outcome]:
+                          tests += f", {counts[outcome]} {outcome}"
                   seconds = suite["timings"]["max_s"]
                   lines.append(f"| {suite['name']} | {suite['status']} | {tests} | {seconds} |")
                   if suite["status"] != "passed":

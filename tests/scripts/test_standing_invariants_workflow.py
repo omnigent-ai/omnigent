@@ -84,6 +84,10 @@ def test_check_conclusion_follows_the_runner_exit_code() -> None:
     assert f"> {REPORT_PATH}" in RUN_STEP["run"]
 
 
+def test_ci_run_never_lets_skipped_tests_pass() -> None:
+    assert "--allow-skips" not in RUN_STEP["run"]
+
+
 def test_report_is_summarized_and_uploaded_even_when_a_suite_fails() -> None:
     assert SUMMARY_STEP["if"] == "always()"
     assert UPLOAD_STEP["if"] == "always()"
@@ -133,6 +137,29 @@ def test_summary_tables_each_suite_and_flags_failures(tmp_path: Path) -> None:
     assert "| db | infra_failed | not counted | 1.5 |" in summary
     assert "::error::db infra_failed: no pytest summary line" in log
     assert "ERROR: usage" in log
+
+
+def test_summary_shows_the_outcomes_that_failed_a_suite(tmp_path: Path) -> None:
+    counts = run_invariants.Counts(passed=1, xfailed=1, deselected=1, total=3)
+    status, reason = run_invariants.classify(counts, 0, allow_skips=False)
+    suite = run_invariants.SuiteReport(suite=run_invariants.SUITES["db"], commands=[])
+    suite.runs.append(
+        run_invariants.RunResult(
+            status=status, reason=reason, duration_s=1.0, returncode=0, counts=counts
+        )
+    )
+    report = run_invariants.build_report(
+        [suite], suite_arg="all", selection_source="explicit", changed_paths=None, wall_s=1.0
+    )
+
+    summary, log = _summarize(tmp_path, report)
+
+    row = (
+        "| db | infra_failed | 1/3 passed, 0 failed, 0 skipped, 0 errors, "
+        "1 xfailed, 1 deselected |"
+    )
+    assert row in summary
+    assert "::error::db infra_failed: 1 xfailed, 1 deselected: " in log
 
 
 def test_summary_reports_a_missing_report_without_failing(tmp_path: Path) -> None:
