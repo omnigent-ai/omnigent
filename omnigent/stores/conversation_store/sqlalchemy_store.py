@@ -117,6 +117,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -4745,24 +4746,40 @@ class SqlAlchemyConversationStore(ConversationStore):
         after: int | None = None,
         limit: int = MAX_PENDING_INPUTS,
     ) -> tuple[list[ConversationItem], int | None]:
-        # The cursor is the last returned position. The response-id index bounds
-        # the read to the conversation's pending rows (append caps them at
-        # MAX_PENDING_INPUTS), so ordering them by position stays small.
         query = select(SqlConversationItem).where(
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
         )
-        if after is not None:
-            query = query.where(SqlConversationItem.position > after)
-        with self._conv_session("list_pending_inputs") as session:
-            rows = list(
-                session.scalars(
-                    query.order_by(SqlConversationItem.position, SqlConversationItem.id).limit(
-                        limit + 1
+        if bounded_store_reads_enabled():
+            # ix_conversation_items_response_id ends in id, not position; append caps the
+            # queue at MAX_PENDING_INPUTS, so one index-ordered read avoids a filesort.
+            with self._conv_session("list_pending_inputs") as session:
+                rows = list(
+                    session.scalars(
+                        query.order_by(SqlConversationItem.id).limit(MAX_PENDING_INPUTS + 1)
                     )
                 )
+            if len(rows) > MAX_PENDING_INPUTS:
+                raise OmnigentError("Too many startup inputs to read", code=ErrorCode.CONFLICT)
+            rows = sorted(
+                (row for row in rows if after is None or row.position > after),
+                key=lambda row: (row.position, row.id),
             )
+        else:
+            # The cursor is the last returned position. The response-id index bounds
+            # the read to the conversation's pending rows (append caps them at
+            # MAX_PENDING_INPUTS), so ordering them by position stays small.
+            if after is not None:
+                query = query.where(SqlConversationItem.position > after)
+            with self._conv_session("list_pending_inputs") as session:
+                rows = list(
+                    session.scalars(
+                        query.order_by(SqlConversationItem.position, SqlConversationItem.id).limit(
+                            limit + 1
+                        )
+                    )
+                )
         more = len(rows) > limit
         rows = rows[:limit]
         decoded = self._decode_item_data_batch([row.data for row in rows])
