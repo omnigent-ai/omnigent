@@ -1569,10 +1569,12 @@ def test_picker_resolutions_keep_each_profiles_workspace_models_apart(
         assert _opus("profile-a") == "system.ai.claude-opus-c"
 
 
-def test_ucode_config_uses_cached_models_when_live_refresh_fails(
+@pytest.mark.parametrize("discovery_fails", [True, False])
+def test_ucode_config_marks_cached_models_stale_only_when_live_refresh_fails(
     monkeypatch: pytest.MonkeyPatch,
+    discovery_fails: bool,
 ) -> None:
-    """A network failure preserves the previously working ucode mapping."""
+    """Only a failed live refresh marks the workspace's model mapping stale."""
     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
 
     workspace_state = UcodeWorkspaceState(
@@ -1599,17 +1601,21 @@ def test_ucode_config_uses_cached_models_when_live_refresh_fails(
         lambda profile: SimpleNamespace(host="https://example.databricks.com", token="token"),
     )
 
-    def _fail(host: str, token: str) -> DatabricksClaudeCatalog:
-        raise httpx.ConnectError("offline")
+    def _send(_client: httpx.Client, request: httpx.Request, **_kwargs: Any) -> httpx.Response:
+        if discovery_fails:
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(
+            200,
+            request=request,
+            json={"model_services": [{"name": "system.ai.claude-opus-4-8"}]},
+        )
 
-    monkeypatch.setattr(
-        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
-        _fail,
-    )
+    monkeypatch.setattr(httpx.Client, "send", _send)
 
     config = claude_native._ucode_config_for_profile("test-profile")
 
     assert config is not None
+    assert config.catalog_stale is discovery_fails
     assert config.model == "system.ai.claude-opus-4-8"
     assert config.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-4-8"
 

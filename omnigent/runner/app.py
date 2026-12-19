@@ -1927,7 +1927,7 @@ def create_runner_app(
             async def _load() -> ClaudeNativeUcodeConfig | None:
                 spec = await _resolve_session_agent_spec(session_id)
                 config = await asyncio.to_thread(resolve_native_claude_config, spec=spec)
-                _session_claude_launch_configs[session_id] = config
+                _record_session_claude_launch_config(session_id, config)
                 return config
 
             task = asyncio.create_task(_load())
@@ -1954,9 +1954,12 @@ def create_runner_app(
         session_id: str, config: ClaudeNativeUcodeConfig | None
     ) -> None:
         """
-        Memoize the config a launch resolved; rows listed under the old one retire.
+        Memoize healthy launch configs; rows listed under the old one retire.
         """
-        _session_claude_launch_configs[session_id] = config
+        if config is not None and config.catalog_stale:
+            _session_claude_launch_configs.pop(session_id, None)
+        else:
+            _session_claude_launch_configs[session_id] = config
         _claude_model_options_rows.pop(session_id, None)
 
     _session_agent_ids = _session_agent_ids_ref  # shared with module-level get_session_agent_id

@@ -8755,10 +8755,19 @@ _GLM_1M_DEFAULT_CATALOG = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("catalog", "stale", "pick", "reported_model", "external_session_id", "expected_model"),
+    (
+        "catalog",
+        "stale",
+        "discovery_fails",
+        "pick",
+        "reported_model",
+        "external_session_id",
+        "expected_model",
+    ),
     [
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
+            False,
             False,
             None,
             "my_catalog.my_schema.claude-haiku-5-5",
@@ -8769,6 +8778,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             None,
             "my_catalog.my_schema.claude-sonnet-5-5",
             _RESUMED_CLAUDE_SESSION,
@@ -8778,6 +8788,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             None,
             _GLM_1M_ROW["model"],
             _RESUMED_CLAUDE_SESSION,
@@ -8786,6 +8797,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         ),
         pytest.param(
             _ONE_M_DEFAULT_CATALOG,
+            False,
             False,
             None,
             "claude-opus-5",
@@ -8797,6 +8809,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         pytest.param(
             _PLAIN_DEFAULT_CATALOG,
             False,
+            False,
             None,
             "claude-opus-5[1m]",
             _RESUMED_CLAUDE_SESSION,
@@ -8806,6 +8819,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         pytest.param(
             _GLM_PLAIN_DEFAULT_CATALOG,
             False,
+            False,
             None,
             f"{_GLM}[1m]",
             _RESUMED_CLAUDE_SESSION,
@@ -8814,6 +8828,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         ),
         pytest.param(
             _GLM_1M_DEFAULT_CATALOG,
+            False,
             False,
             None,
             _GLM,
@@ -8825,6 +8840,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             True,
+            False,
             None,
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
@@ -8832,17 +8848,69 @@ _GLM_1M_DEFAULT_CATALOG = [
             id="stale-listed",
         ),
         pytest.param(
-            "discovery-failure",
+            [{"id": "opus", "model": "system.ai.claude-opus-4-8", "isDefault": True}],
             False,
+            True,
             None,
             "system.ai.claude-opus-5-5",
             _RESUMED_CLAUDE_SESSION,
-            None,
+            "system.ai.claude-opus-5-5[1m]",
             id="discovery-failure",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-opus-5",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            id="discovery-failure-1m-default",
+        ),
+        pytest.param(
+            _PLAIN_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "system.ai.claude-opus-5[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            id="discovery-failure-folded",
+        ),
+        pytest.param(
+            [],
+            False,
+            True,
+            None,
+            "system.ai.claude-opus-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-5-5[1m]",
+            id="discovery-failure-no-catalog",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            None,
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            id="discovery-failure-no-report",
+        ),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            True,
+            "system.ai.claude-haiku-5-5",
+            "system.ai.claude-opus-5-5",
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            id="discovery-failure-explicit-namesake",
         ),
         # An unlisted model falls back, even when the catalog lists its family.
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
+            False,
             False,
             None,
             "claude-opus-4-8",
@@ -8854,6 +8922,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             "other_catalog.other_schema.claude-retired-1",
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
@@ -8864,6 +8933,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             None,
             "my_catalog.my_schema.claude-haiku-5-5",
             None,
@@ -8872,17 +8942,18 @@ _GLM_1M_DEFAULT_CATALOG = [
         ),
     ],
 )
-async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_model(
-    catalog: list[dict[str, object]] | str,
+async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_freshness(
+    catalog: list[dict[str, object]],
     stale: bool,
+    discovery_fails: bool,
     pick: str | None,
-    reported_model: str,
+    reported_model: str | None,
     external_session_id: str | None,
     expected_model: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A Default resume runs on the model the session last reported, not the catalog default."""
+    """Discovery failures preserve a resume report; TTL staleness defers to the CLI."""
     from omnigent.runner.session_init_protocol import (
         SESSION_INIT_PROTOCOL_VERSION,
         RunnerSessionInitSnapshot,
@@ -8903,7 +8974,7 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         (managed_settings,),
     )
     launch_config = None
-    if isinstance(catalog, str):
+    if discovery_fails:
         from omnigent.harnesses.claude_native.main import resolve_native_claude_config
 
         cached_model = "system.ai.claude-opus-4-8"
@@ -8959,7 +9030,6 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         launch_config = resolve_native_claude_config(spec=None)
         assert len(discovery_requests) == 2
         assert launch_config is not None and launch_config.model == cached_model
-        catalog = [{"id": "opus", "model": cached_model, "isDefault": True}]
     _seed_claude_catalog(catalog, launch_config, stale=stale)
     _use_real_claude_catalog(monkeypatch, outcome=None)
     transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
@@ -9012,6 +9082,9 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
     )
     args = captured["spec"].args
     assert (args[args.index("--model") + 1] if "--model" in args else None) == expected_model
+    if discovery_fails:
+        # A concrete --model takes precedence over the cached tier alias.
+        assert captured["spec"].env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == cached_model
     if pick is None:
         # The resume pins its launch only; the session stays on Default.
         assert [body for body in patches if "model_override" in body] == []
