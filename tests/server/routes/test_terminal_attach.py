@@ -455,6 +455,88 @@ async def test_attach_terminal_allows_owner_for_interactive_proxy(
     assert _connected_attach_user_ids(debug_log_rows) == ["alice@example.com"]
 
 
+class _CountingConversationStore(_StubConversationStore):
+    """Counts session reads and keeps label writes, for the attach's provenance check."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads: list[str] = []
+
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
+        self.reads.append(conversation_id)
+        return super().get_conversation(conversation_id, label_keys=label_keys)
+
+    def set_labels(self, conversation_id: str, labels: dict[str, str]) -> None:
+        conversation = self._conversations[conversation_id]
+        conversation.labels = {**conversation.labels, **labels}
+
+
+def _interactive_attach(conv_store: Any, perm_store: Any, user: str) -> None:
+    app = FastAPI()
+    app.include_router(
+        create_terminal_attach_router(
+            auth_provider=UnifiedAuthProvider(source="header"),
+            permission_store=perm_store,
+            conversation_store=conv_store,
+        ),
+        prefix="/v1",
+    )
+    set_runner_ws_factory(_FakeRunnerWSFactory(_FakeRunnerWSConn(wait_close_after=1)))
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach",
+        headers={"X-Forwarded-Email": user},
+    ) as ws:
+        ws.send_bytes(b"whoami\n")
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_bytes()
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+async def test_an_interactive_attach_reads_its_session_once(tracked: bool) -> None:
+    """The provenance check reuses the row the access check read."""
+    from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
+
+    conv_store = _CountingConversationStore()
+    conv_store.add("conv_alice", labels={PROVENANCE_TRACKED_LABEL_KEY: "1"} if tracked else {})
+    perm_store = _StubPermissionStore()
+    perm_store.add_grant("alice@example.com", "conv_alice", LEVEL_OWNER)
+
+    _interactive_attach(conv_store, perm_store, "alice@example.com")
+
+    assert conv_store.reads == ["conv_alice"]
+
+
+async def test_an_ownership_change_after_an_attach_is_authorized_still_marks_it() -> None:
+    """The reused row carries no ownership: the provenance check reads the grant itself."""
+    from omnigent.chrome_browser_desktop_binding import (
+        FOREIGN_INPUT_LABEL_KEY,
+        PROVENANCE_TRACKED_LABEL_KEY,
+    )
+    from omnigent.server.routes import terminal_attach
+
+    conv_store = _CountingConversationStore()
+    conv_store.add("conv_alice", labels={PROVENANCE_TRACKED_LABEL_KEY: "1"})
+    perm_store = _StubPermissionStore()
+    perm_store.add_grant("alice@example.com", "conv_alice", LEVEL_OWNER)
+    require_access = terminal_attach.require_access
+
+    async def then_moved(*args: Any, **kwargs: Any) -> Any:
+        authorized = await require_access(*args, **kwargs)
+        # The session changes hands between the access check and the provenance check.
+        perm_store.add_grant("alice@example.com", "conv_alice", LEVEL_EDIT)
+        return authorized
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(terminal_attach, "require_access", then_moved)
+        _interactive_attach(conv_store, perm_store, "alice@example.com")
+
+    conversation = conv_store.get_conversation("conv_alice")
+    assert conversation is not None
+    assert conversation.labels.get(FOREIGN_INPUT_LABEL_KEY) == "1"
+
+
 async def test_attach_terminal_attributes_logs_with_permissions_disabled(
     debug_log_rows: list[dict[str, Any]], runner_client_reset: None
 ) -> None:

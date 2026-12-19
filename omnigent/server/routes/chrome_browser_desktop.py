@@ -19,7 +19,11 @@ from omnigent.chrome_browser_desktop_binding import bound_device_id, new_desktop
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.routes._agent_origin import is_agent_connection
-from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
+from omnigent.server.routes._auth_helpers import (
+    is_session_owner,
+    require_access_and_level,
+    require_user,
+)
 from omnigent.server.routes.chrome_browser_setup import require_chrome_browser
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
@@ -60,10 +64,17 @@ def create_chrome_browser_desktop_router(
         request: Request, session_id: str, *, label_keys: tuple[str, ...]
     ) -> Conversation:
         user_id = require_user(request, auth_provider)
-        await require_access(
-            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        access = await require_access_and_level(
+            user_id,
+            session_id,
+            LEVEL_OWNER,
+            permission_store,
+            conversation_store,
+            label_keys=label_keys,
         )
-        conversation = await asyncio.to_thread(
+        # The row authorization read; an admin's check reads none, and without
+        # permissions there's no check.
+        conversation = access.conversation or await asyncio.to_thread(
             conversation_store.get_conversation, session_id, label_keys=label_keys
         )
         if conversation is None:

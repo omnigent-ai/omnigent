@@ -228,6 +228,65 @@ async def test_only_the_owner_reaches_the_binding(
     assert still.json() == {"device_id": "device-1"}
 
 
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+async def test_the_binding_route_reads_its_session_once(
+    auth_client: httpx.AsyncClient,
+    session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+) -> None:
+    """Its authorization's row serves the owner check and the binding itself."""
+    original_read = SqlAlchemyConversationStore.get_conversation
+    reads = 0
+
+    def counted_read(self: SqlAlchemyConversationStore, key: str, **kwargs: Any) -> Any:
+        nonlocal reads
+        if key == session_id:
+            reads += 1
+        return original_read(self, key, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", counted_read)
+    response = await auth_client.request(
+        method,
+        _binding_path(session_id),
+        headers=_OWNER,
+        json={"device_id": "device-1"} if method == "PUT" else None,
+    )
+
+    assert response.status_code == 200, response.text
+    assert reads == 1
+
+
+async def test_an_ownership_change_after_authorization_still_refuses_the_binding(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reused row carries no ownership: the owner check reads the grant itself."""
+    from omnigent.server.routes import chrome_browser_desktop
+
+    require_access_and_level = chrome_browser_desktop.require_access_and_level
+    permissions = SqlAlchemyPermissionStore(db_uri)
+
+    async def then_moved(*args: Any, **kwargs: Any) -> Any:
+        access = await require_access_and_level(*args, **kwargs)
+        # The session changes hands between authorization and the owner check.
+        permissions.grant(_OWNER["X-Forwarded-Email"], session_id, LEVEL_EDIT)
+        return access
+
+    monkeypatch.setattr(chrome_browser_desktop, "require_access_and_level", then_moved)
+    response = await auth_client.put(
+        _binding_path(session_id), json={"device_id": "device-1"}, headers=_OWNER
+    )
+
+    assert response.status_code == 403, response.text
+    labels = SqlAlchemyConversationStore(db_uri).get_labels(
+        session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)
+    )
+    assert labels == {}
+
+
 @pytest.mark.parametrize("features", [(), (Feature.CHROME_BROWSER_AGENT_TOOLS,)])
 async def test_the_binding_route_is_not_found_while_chrome_browser_is_off(
     auth_app: FastAPI,

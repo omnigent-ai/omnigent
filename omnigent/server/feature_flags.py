@@ -631,8 +631,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     # Sessions created while chrome_browser is on are stamped, and only they can use Mac
     # Chrome. Others' input to a stamped tree is marked whether or not the flag is on, so it
     # can be turned off and on again; sessions from before it was on use the embedded browser.
-    # Don't enable it until the server-only provenance table lands: the stamp is a label
-    # that older servers' label PATCH and agent bundles can forge, and a forgery outlasts them.
+    # Known gap, live wherever it's on until the server-only provenance table lands: the
+    # stamp is a label that older servers' label PATCH and agent bundles can forge.
     FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
         description="Show a Chrome running on the session's host live in the workspace",
