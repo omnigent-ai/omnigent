@@ -18,6 +18,7 @@ import pytest
 
 from omnigent.entities import Conversation
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
+from omnigent.runner.transports.ws_tunnel.frames import PASSIVE_REQUEST_HEADER
 from omnigent.scheduled_context import (
     SCHEDULED_RUN_HEADER,
     add_scheduled_run_header,
@@ -207,6 +208,7 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat(
     assert request.url.path == "/v1/sessions/a7f039e9f1311474878eb7d4699c1013/stream"
     assert request.url.params["accepts_inferred_status"] == "true"
     assert request.url.params["accepts_input_only_failures"] == "true"
+    assert request.headers[PASSIVE_REQUEST_HEADER] == "1"
     assert SCHEDULED_RUN_HEADER not in request.headers
 
 
@@ -300,6 +302,7 @@ class _ScriptedRunnerClient:
         method: str,
         path: str,
         *,
+        headers: object = None,
         timeout: Any,
     ) -> _ScriptedStreamResponse:
         """
@@ -311,7 +314,7 @@ class _ScriptedRunnerClient:
         :param timeout: Timeout object passed by the relay.
         :returns: Fake streaming response.
         """
-        del method, path, timeout
+        del method, path, timeout, headers
         return _ScriptedStreamResponse(self._release, self._events)
 
 
@@ -1009,9 +1012,10 @@ class _TunnelCloseRunnerClient:
         method: str,
         path: str,
         *,
+        headers: object = None,
         timeout: Any,
     ) -> _TunnelCloseStreamResponse:
-        del method, path, timeout
+        del method, path, timeout, headers
         return _TunnelCloseStreamResponse(self._gate)
 
 
@@ -1493,9 +1497,10 @@ class _ScriptedThenDropRunnerClient:
         method: str,
         path: str,
         *,
+        headers: object = None,
         timeout: Any,
     ) -> _ScriptedThenDropStreamResponse:
-        del method, path, timeout
+        del method, path, timeout, headers
         return _ScriptedThenDropStreamResponse(
             self._frames, self._gate, self.extensions["omnigent_runner_connection"]
         )
@@ -2292,8 +2297,8 @@ class _RegisteredRunnerHttpErrorClient:
         self._gate = gate
         self._transport = self._Transport()
 
-    def stream(self, method: str, path: str, *, timeout: Any) -> Any:
-        del method, path, timeout
+    def stream(self, method: str, path: str, *, headers: object = None, timeout: Any) -> Any:
+        del method, path, timeout, headers
         self.calls += 1
         if self.calls == 1:
             # First open: heartbeat so the relay reports ready, then drop.
@@ -3008,9 +3013,10 @@ class _FlakyThenHealthyRunnerClient:
         method: str,
         path: str,
         *,
+        headers: object = None,
         timeout: Any,
     ) -> _HeartbeatStreamResponse:
-        del method, path, timeout
+        del method, path, timeout, headers
         self.calls += 1
         if self.calls == 1:
             raise ConnectionError("tunnel closed before request completed")
@@ -3032,9 +3038,10 @@ class _RepeatedRecoveryRunnerClient:
         method: str,
         path: str,
         *,
+        headers: object = None,
         timeout: Any,
     ) -> _HeartbeatStreamResponse:
-        del method, path, timeout
+        del method, path, timeout, headers
         self.calls += 1
         if self.calls == 1:
             raise ConnectionError("tunnel closed before request completed")
@@ -3080,9 +3087,10 @@ class _DropThenNeverReadyRunnerClient:
         method: str,
         path: str,
         *,
+        headers: object = None,
         timeout: Any,
     ) -> _NeverReadyStreamResponse:
-        del method, path, timeout
+        del method, path, timeout, headers
         self.calls += 1
         if self.calls == 1:
             raise ConnectionError("tunnel closed before request completed")
@@ -3129,9 +3137,10 @@ class _LongNoReadyAttemptRunnerClient:
         method: str,
         path: str,
         *,
+        headers: object = None,
         timeout: Any,
     ) -> _HeartbeatStreamResponse | _DelayedNeverReadyStreamResponse:
-        del method, path, timeout
+        del method, path, timeout, headers
         self.calls += 1
         if self.calls == 1:
             raise ConnectionError("tunnel closed before request completed")
