@@ -395,10 +395,12 @@ class SysCancelAsyncTool(SysCancelTaskTool):
         """
         Return the OpenAI-format tool schema.
 
-        Differs from :meth:`SysCancelTaskTool.get_schema` only in
-        the parameter name (``handle_id`` vs ``task_id``) and
+        Differs from :meth:`SysCancelTaskTool.get_schema` in the
+        canonical parameter name (``handle_id`` vs ``task_id``) and
         ``additionalProperties: false`` to match the rest of the
-        async-namespace schemas.
+        async-namespace schemas. ``task_id`` stays listed as the legacy
+        alias the handler still accepts, so the runner's unknown-argument
+        check does not refuse it.
 
         :returns: Dict with ``"type": "function"`` and a
             ``"function"`` sub-dict.
@@ -419,6 +421,10 @@ class SysCancelAsyncTool(SysCancelTaskTool):
                                 "sys_call_async (canonical "
                                 "async-dispatch identifier)."
                             ),
+                        },
+                        "task_id": {
+                            "type": "string",
+                            "description": "Legacy alias for handle_id; prefer handle_id.",
                         },
                     },
                     "required": ["handle_id"],
