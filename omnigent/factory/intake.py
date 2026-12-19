@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -73,6 +73,19 @@ def authorize_person(
 def intake_requester(filed_for: str | None) -> str | None:
     """Keep the same requester and approval rules as a ticket filed by this person."""
     return filed_for
+
+
+def ticket_write_limit_error(
+    error: Exception,
+) -> tuple[Literal["rate_limited", "conflict"], str, int | None] | None:
+    """Describe write limits without exposing storage-specific exception types."""
+    from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
+
+    if isinstance(error, BetaRateLimitError):
+        return "rate_limited", str(error), error.retry_after_seconds
+    if isinstance(error, BetaCapError):
+        return "conflict", str(error), None
+    return None
 
 
 def reserve_admission(

@@ -23,7 +23,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeGuard, TypeVar
@@ -209,6 +209,18 @@ def collect_ticket_writes() -> Iterator[list[TicketActivityChange]]:
         yield changes
     finally:
         _TICKET_WRITE_CHANGES.reset(token)
+
+
+@dataclass
+class _SessionReads:
+    runtime: FactoryRuntime
+    label_keys: tuple[str, ...]
+    owners: dict[tuple[int, str], str | None] = field(default_factory=dict)
+
+
+_SESSION_READS: contextvars.ContextVar[_SessionReads | None] = contextvars.ContextVar(
+    "factory_session_reads", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -586,8 +598,44 @@ class FactoryRuntime:
             )
             return None
 
+    @contextmanager
+    def bounded_session_reads(self, label_keys: tuple[str, ...]) -> Iterator[None]:
+        """Project session reads and reuse bounded root ownership for one operation."""
+        token = _SESSION_READS.set(_SessionReads(self, label_keys))
+        try:
+            yield
+        finally:
+            _SESSION_READS.reset(token)
+
+    def session_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
+        """Read a session, honoring an operation's optional bounded projection."""
+        if self._sessions is None:
+            return None
+        reads = _SESSION_READS.get()
+        if label_keys is None and reads is not None and reads.runtime is self:
+            label_keys = reads.label_keys
+        if label_keys is None:
+            return self._sessions.get_conversation(session_id)
+        return self._sessions.get_conversation(session_id, label_keys=label_keys)
+
     def owner_of_session(self, conversation: Conversation) -> str | None:
-        """Resolve ownership with the server's existing session-owner policy."""
+        """Resolve ownership using the current operation's session-owner policy."""
+        reads = _SESSION_READS.get()
+        if reads is not None and reads.runtime is self:
+            if self._sessions is None or not self.authenticated:
+                return None
+            key = (current_workspace_id(), conversation.root_conversation_id)
+            if key not in reads.owners:
+                owner = self._sessions.get_session_owner_bounded(conversation.root_conversation_id)
+                if not owner.complete:
+                    raise OmnigentError(
+                        "The session owner cannot be resolved within the grant limit",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+                reads.owners[key] = owner.user_id
+            return reads.owners[key]
         return self._session_owner(conversation) if self._session_owner is not None else None
 
     @property
@@ -1292,14 +1340,14 @@ class FactoryRuntime:
         if session_id is None or self._sessions is None:
             return None
         if label_keys is None:
-            session = self._sessions.get_conversation(session_id)
+            session = self.session_conversation(session_id)
         else:
-            session = self._sessions.get_conversation(
+            session = self.session_conversation(
                 session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
             )
         if session is None or session.archived or is_session_closed(session.labels, session.title):
             return None
-        owner = self._session_owner(session) if self._session_owner is not None else None
+        owner = self.owner_of_session(session) if self._session_owner is not None else None
         if parse_id(session.project_id) != parse_id(project.id) or (
             self._session_owner is not None and owner != project.user_id
         ):
@@ -1398,9 +1446,9 @@ class FactoryRuntime:
                     raise unavailable()
                 assert self._sessions is not None
                 sessions[session_id] = (
-                    self._sessions.get_conversation(session_id)
+                    self.session_conversation(session_id)
                     if label_keys is None
-                    else self._sessions.get_conversation(
+                    else self.session_conversation(
                         session_id,
                         label_keys=tuple(sorted({*COORDINATION_LABEL_KEYS, *label_keys})),
                     )
@@ -1436,7 +1484,7 @@ class FactoryRuntime:
                 if (
                     creator is None
                     or self._session_owner is None
-                    or self._session_owner(creator) != self._session_owner(current)
+                    or self.owner_of_session(creator) != self.owner_of_session(current)
                 ):
                     raise unavailable()
                 # Provenance only restricts coordination; it never grants project access.
@@ -1828,7 +1876,7 @@ class FactoryRuntime:
         """
         if self._sessions is None:
             return None
-        conversation = self._sessions.get_conversation(session_id)
+        conversation = self.session_conversation(session_id)
         if conversation is None or parse_id(conversation.project_id) != parse_id(project_id):
             return None
         identity_id = identity_key(conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY))

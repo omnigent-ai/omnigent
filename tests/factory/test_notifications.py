@@ -33,7 +33,7 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.factory import background, notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, QUESTION, Ask, normalize_question
@@ -148,7 +148,13 @@ class _Sessions:
 
 
 class _Board:
-    def __init__(self, db_uri: str) -> None:
+    def __init__(
+        self,
+        db_uri: str,
+        *,
+        session_owner: Callable[[Conversation], str | None] | None = None,
+        ticket_numbers_ready: Callable[[], bool] | None = None,
+    ) -> None:
         self.db_uri = db_uri
         self.conversations = SqlAlchemyConversationStore(db_uri)
         self.owners: dict[str, str] = {}
@@ -161,7 +167,8 @@ class _Board:
             access_provider=SqlProjectShareProvider(db_uri),
             conversation_store=self.conversations,
             project_store=SqlAlchemyProjectStore(db_uri),
-            session_owner=lambda session: self.owners.get(session.id, OWNER),
+            session_owner=session_owner or (lambda session: self.owners.get(session.id, OWNER)),
+            ticket_numbers_ready=ticket_numbers_ready,
         )
         self.sent = _Sessions()
         self.worker = FactoryNotifications(
