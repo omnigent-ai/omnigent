@@ -34,6 +34,7 @@ import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -49,6 +50,34 @@ RESERVED_USER_LOCAL = "local"
 RESERVED_USER_PUBLIC = "__public__"
 _RESERVED_USERS = frozenset({RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC})
 _TRUTHY_STRINGS = ("1", "true", "yes")
+
+ADMIN_VIEW_COOKIE = "omnigent_admin_view"
+_admin_view_enabled: ContextVar[bool] = ContextVar("admin_view_enabled", default=True)
+
+
+def effective_admin(eligible: bool) -> bool:
+    """Apply the browser view without changing the account's admin role."""
+    return eligible and _admin_view_enabled.get()
+
+
+class AdminViewMiddleware:
+    """Apply the browser preference to HTTP requests and WebSocket connections."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self._app(scope, receive, send)
+            return
+        token = _admin_view_enabled.set(
+            HTTPConnection(scope).cookies.get(ADMIN_VIEW_COOKIE) != "off"
+        )
+        try:
+            await self._app(scope, receive, send)
+        finally:
+            _admin_view_enabled.reset(token)
+
 
 # Path prefixes a restricted (device-grant or machine client-credential)
 # access token may reach.
@@ -72,8 +101,11 @@ _DELEGATED_ALLOWED_PREFIXES = (
     "/v1/agents",
     "/v1/hosts",
     "/v1/sessions",
+    "/v1/mcp",
     "/v1/skills",
     "/v1/runners",
+    # Agents save and load their owner's workflows through these routes.
+    "/v1/workflows",
     "/oauth/token",
     "/oauth/revoke",
 )
@@ -228,6 +260,22 @@ def local_single_user_enabled() -> bool:
     :returns: ``True`` when the single-user marker is set and truthy.
     """
     return env_var_is_truthy(_LOCAL_SINGLE_USER_ENV)
+
+
+def canonical_owner(user_id: str | None) -> str | None:
+    """The owner a project's rows are kept under: its owner, or the local
+    user on a single-user server.
+
+    Creation and deletion both need the same person, and an owner-less
+    (local-server) project keeps its rows under the reserved local user,
+    never under nobody.
+
+    :param user_id: The project's owner, or ``None`` when it has none.
+    :returns: The owner to write and to look up rows by.
+    """
+    if user_id is None and local_single_user_enabled():
+        return RESERVED_USER_LOCAL
+    return user_id
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -772,6 +820,15 @@ class UnifiedAuthProvider(AuthProvider):
         return None
 
 
+def authentication_requires_identity(provider: AuthProvider | None) -> bool:
+    """Whether missing credentials are denied rather than mapped to the local user."""
+    return provider is not None and not (
+        isinstance(provider, UnifiedAuthProvider)
+        and provider._source == "header"
+        and provider._local_single_user
+    )
+
+
 def auth_mode(provider: AuthProvider | None) -> str:
     """Name the sign-in mode a client should expect from an app's provider.
 
@@ -789,6 +846,28 @@ def auth_mode(provider: AuthProvider | None) -> str:
     ):
         return provider._source
     return "custom"
+
+
+def canonical_grantee_id(provider: AuthProvider | None, user_id: str) -> str:
+    """Return the ID a typed grantee signs in as, so a share reaches them.
+
+    OIDC and accounts sign-in lowercase identities, so ``Alice@Example.com``
+    must be granted as ``alice@example.com``. The machine client authenticates
+    as its configured subject exactly, so that ID keeps its case, as IDs do in
+    other modes.
+
+    :param provider: The app's auth provider, or ``None`` when auth is off.
+    :param user_id: The grantee as typed, e.g. ``" Alice@Example.com"``.
+    :returns: The trimmed ID, lowercased in ``oidc`` and ``accounts`` modes
+        unless it is the machine client's subject.
+    """
+    # Imported here because client_credentials imports this module.
+    from omnigent.server.routes.client_credentials import configured_machine_sub
+
+    trimmed = user_id.strip()
+    if auth_mode(provider) in ("oidc", "accounts") and trimmed != configured_machine_sub():
+        return trimmed.lower()
+    return trimmed
 
 
 class AccountAuthorityMiddleware:

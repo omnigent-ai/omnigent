@@ -1,0 +1,68 @@
+// Recorded waits are display-only: ticket references navigate through the safe short-link route.
+import { render, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { expect, it } from "vitest";
+import { FactoryTicketWaitCard, recordedTicketWait } from "./FactoryTicketWaitCard";
+
+const PROJECT_ID = "project with spaces";
+
+function WaitCard({ waiting }: { waiting?: string }) {
+  return (
+    <MemoryRouter>
+      <FactoryTicketWaitCard
+        projectId={PROJECT_ID}
+        labels={waiting === undefined ? [] : [{ key: "waiting", value: waiting }]}
+      />
+    </MemoryRouter>
+  );
+}
+
+it("shows recorded wait text with every named ticket reference navigable", () => {
+  render(<WaitCard waiting="  until T-55 and T-46 / #17264 merge  " />);
+
+  const card = screen.getByRole("region", { name: "Recorded wait" });
+  expect(within(card).getByRole("link", { name: "T-55" }).parentElement?.textContent).toBe(
+    "  until T-55 and T-46 / #17264 merge  ",
+  );
+  expect(
+    within(card)
+      .getAllByRole("link")
+      .map((link) => [link.textContent, link.getAttribute("href")]),
+  ).toEqual([
+    ["T-55", "/projects/project%20with%20spaces/T-55"],
+    ["T-46", "/projects/project%20with%20spaces/T-46"],
+  ]);
+  expect(within(card).queryByRole("link", { name: "#17264" })).toBeNull();
+});
+
+it("updates and removes the card with the recorded wait", () => {
+  const view = render(<WaitCard waiting="Waiting for T-7" />);
+  expect(screen.getByRole("region", { name: "Recorded wait" })).toHaveTextContent("T-7");
+
+  view.rerender(<WaitCard waiting="Capacity queue" />);
+  expect(screen.getByRole("region", { name: "Recorded wait" })).toHaveTextContent("Capacity queue");
+  expect(screen.queryByRole("link")).toBeNull();
+
+  view.rerender(<WaitCard waiting="  " />);
+  expect(screen.queryByRole("region", { name: "Recorded wait" })).toBeNull();
+  view.rerender(<WaitCard />);
+  expect(screen.queryByRole("region", { name: "Recorded wait" })).toBeNull();
+});
+
+it("reads only the waiting label", () => {
+  expect(
+    recordedTicketWait([
+      { key: "kind", value: "blocked" },
+      { key: "needs-human", value: "Choose an owner" },
+    ]),
+  ).toBeNull();
+});
+
+it.each(["t-5", "T-0", "T-012", "T-1234567890123456", "ABT-5"])(
+  "leaves invalid ticket reference %s as recorded text",
+  (reference) => {
+    render(<WaitCard waiting={`Waiting for ${reference}`} />);
+    expect(screen.getByRole("region", { name: "Recorded wait" })).toHaveTextContent(reference);
+    expect(screen.queryByRole("link")).toBeNull();
+  },
+);

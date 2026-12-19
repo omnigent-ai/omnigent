@@ -402,6 +402,62 @@ class CredentialSourceSpec:
     refresh_interval_seconds: float | None = None
 
 
+@dataclass(frozen=True)
+class GitSshBinding:
+    """Parent-owned SSH identity bound to one Git repository and destination."""
+
+    host: str
+    port: int
+    username: str
+    repository: str
+    operations: frozenset[str]
+    identity_file: str
+    known_hosts_file: str
+    allowed_cidrs: tuple[str, ...] = ()
+    allow_loopback: bool = False
+
+
+@dataclass(frozen=True)
+class GrpcEgressRuleSpec:
+    """Target-grouped gRPC egress rule entry for ``os_env.sandbox.egress_rules``.
+
+    Matches ONLY HTTP/2 ``POST`` requests carrying ``content-type: application/grpc*``
+    to ``host[:port]`` (port defaults to ``443``) whose ``:path`` is
+    ``/<service>/<method>`` matching one of :attr:`methods`.
+
+    :param grpc: Target host with optional ``:port``, e.g.
+        ``"cache.internal.example.com:444"`` or ``"*.internal.example.com:444"``.
+    :param methods: Non-empty tuple of ``Service/Method`` patterns (supporting
+        ``*`` globs, or ``"*"`` for all gRPC methods on the target).
+    """
+
+    grpc: str
+    methods: tuple[str, ...]
+
+
+EgressRuleEntry: TypeAlias = str | GrpcEgressRuleSpec
+
+
+@dataclass(frozen=True)
+class TcpEgressRoute:
+    """One named, exact TCP destination with optional address restrictions."""
+
+    name: str
+    host: str
+    port: int
+    allowed_cidrs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TcpEgressLoopbackBinding:
+    """One Linux-only loopback listener mapped to a named TCP egress route."""
+
+    name: str
+    host: str
+    loopback_ip: str
+    port: int
+
+
 @dataclass
 class CredentialProxyEntry:
     """One normalized host binding for the secretless credential proxy.
@@ -465,7 +521,7 @@ class DatabricksProfileBinding:
     ``oa_cred_*`` placeholder written into a materialized ``.databrickscfg``.
 
     :param profile: The profile (section) name in ``~/.databrickscfg``,
-        e.g. ``"dbc-adb7b1a3-9097"``. Selected in the sandbox with
+        e.g. ``"dbc-87654321-dcba"``. Selected in the sandbox with
         ``databricks --profile <name>`` (or as the default profile).
     """
 
@@ -496,19 +552,58 @@ class DatabricksProxySpec:
     config_env: str = "DATABRICKS_CONFIG_FILE"
 
 
+@dataclass(frozen=True)
+class MtlsCredentialEntry:
+    """Parent-held mTLS client certificate bound to one exact ``(host, port)``.
+
+    The parent egress proxy loads :attr:`cert_file` / :attr:`key_file` into an
+    upstream :class:`ssl.SSLContext` and presents the client certificate only
+    on upstream TLS handshakes to ``(host, port)``. Private keys never enter
+    the sandbox.
+
+    :param host: Exact hostname this binding applies to (lower-cased).
+    :param port: Exact TLS port (defaults to ``443``).
+    :param cert_file: Path to the client certificate PEM (or combined cert+key
+        PEM when :attr:`key_file` is omitted). ``None`` until resolved when
+        referencing a host-configured :attr:`identity`.
+    :param key_file: Optional path to the client private key PEM.
+    :param ca_file: Optional path to a custom CA bundle used to verify the
+        upstream server certificate (defaults to the proxy's upstream CA store).
+    :param allowed_cidrs: Optional per-target private-CIDR allowlist validated
+        against blocked/IMDS ranges before upstream dialing.
+    :param identity: Optional named mTLS identity resolved from host config
+        (``runner.credential_sources.mtls.<identity>``), safe for uploaded
+        bundles that cannot declare host filesystem paths.
+    """
+
+    host: str
+    port: int = 443
+    cert_file: str | None = None
+    key_file: str | None = None
+    ca_file: str | None = None
+    allowed_cidrs: tuple[str, ...] = ()
+    identity: str | None = None
+    # When True (host-resolved identities), destination reachability (allowed_cidrs
+    # or public-only when empty) is enforced even if egress_allow_private_destinations=True.
+    enforce_destination_policy: bool = False
+
+
 @dataclass
 class CredentialProxySpec:
     """Secretless credential-proxy policy for a sandbox.
 
-    :param entries: Normalized per-host credential bindings. The real
+    :param entries: Normalized per-host HTTP credential bindings. The real
         secrets stay in the parent; the sandbox only ever sees synthetic
         placeholders that the egress proxy rewrites.
     :param databricks: Optional Databricks-CLI proxy policy (a list of
         profiles). Resolved to per-workspace-host bindings at runtime.
+    :param mtls: Parent-held mTLS client certificate bindings keyed by exact
+        ``(host, port)``.
     """
 
-    entries: list[CredentialProxyEntry]
+    entries: list[CredentialProxyEntry] = field(default_factory=list)
     databricks: DatabricksProxySpec | None = None
+    mtls: list[MtlsCredentialEntry] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -523,6 +618,15 @@ class WritePathSpec:
             raise ValueError("write_paths.path must be a non-empty string")
         if not isinstance(self.copy_on_write, bool):
             raise ValueError("write_paths.copy_on_write must be a boolean")
+
+
+@dataclass(frozen=True)
+class HostWritePathSpec(WritePathSpec):
+    """A persistent write grant added by the host's ``runner.sandbox_grants``.
+
+    YAML cannot produce it: :attr:`OSEnvSandboxSpec.write_path_specs` tags the entries
+    listed in :attr:`OSEnvSandboxSpec.host_write_paths`.
+    """
 
 
 def parse_write_paths(raw: object) -> list[str | WritePathSpec] | None:
@@ -551,6 +655,13 @@ def parse_write_paths(raw: object) -> list[str | WritePathSpec] | None:
     return result
 
 
+def parse_docker_build(value: object) -> bool:
+    """Keep build requests strictly boolean across YAML and JSON transports."""
+    if not isinstance(value, bool):
+        raise ValueError("os_env.sandbox.docker_build must be a boolean")
+    return value
+
+
 @dataclass
 class OSEnvSandboxSpec:
     """Sandbox configuration for an OS environment."""
@@ -566,6 +677,7 @@ class OSEnvSandboxSpec:
     # which picks ``linux_bwrap`` on Linux (with ``bwrap`` on PATH)
     # and ``darwin_seatbelt`` on macOS.
     type: str = "linux_bwrap"
+    docker_build: bool = field(default=False, kw_only=True)
     # Read-only filesystem grants. Each entry is a path string the
     # backend resolves (``~`` is expanded; ``$VAR`` is intentionally
     # NOT expanded — see ``_resolve_root`` for the rationale).
@@ -747,7 +859,7 @@ class OSEnvSandboxSpec:
     # ``(deny network*)`` with narrow allows for the loopback relay
     # and the parent's Unix socket) satisfy this. The parser rejects
     # ``egress_rules`` on every other backend type.
-    egress_rules: list[str] | None = None
+    egress_rules: list[EgressRuleEntry] | None = None
     # When ``False`` (the default), the egress proxy refuses to
     # open upstream connections to addresses that are not globally
     # routable — RFC1918 private ranges, loopback, link-local, IPv6
@@ -784,12 +896,26 @@ class OSEnvSandboxSpec:
     # credential and rejects placeholder leaks) and a backend that
     # hard-isolates the network (``linux_bwrap`` / ``darwin_seatbelt``).
     credential_proxy: CredentialProxySpec | None = None
+    # Git's SSH transport runs in the trusted parent. Only the private
+    # broker socket and a Git helper command are exposed to the sandbox.
+    git_ssh: list[GitSshBinding] | None = None
+    tcp_egress: list[TcpEgressRoute] | None = None
+    # ``write_paths`` strings the runner added from the host's ``runner.sandbox_grants``.
+    # A field rather than an entry type so the marker survives JSON transport to harnesses.
+    host_write_paths: list[str] | None = None
+
+    @property
+    def requires_network_enforcement(self) -> bool:
+        return bool(self.egress_rules or self.git_ssh or self.tcp_egress)
 
     @property
     def write_path_specs(self) -> list[WritePathSpec]:
         """Normalize shorthand and structured grants at the policy boundary."""
+        host_paths = set(self.host_write_paths or ())
         return [
-            WritePathSpec(entry) if isinstance(entry, str) else entry
+            (HostWritePathSpec(entry) if entry in host_paths else WritePathSpec(entry))
+            if isinstance(entry, str)
+            else entry
             for entry in parse_write_paths(self.write_paths) or []
         ]
 
@@ -922,7 +1048,7 @@ class AgentDef:
     async_enabled: bool = True
     cancellable: bool = True
     runtime: bool = False
-    timers: bool = False
+    timers: bool = True
     # Grant for spawning OUTSIDE any declared sub-agent list:
     # sys_session_create (existing agents by id, or custom bundles via
     # config_path) plus send/close to drive the children. Distinct

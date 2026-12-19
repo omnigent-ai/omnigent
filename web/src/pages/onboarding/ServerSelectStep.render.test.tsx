@@ -23,7 +23,7 @@ describe("ServerSelectStep", () => {
         onConnect={onConnect}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /install omnigent/i }));
+    fireEvent.click(screen.getByRole("button", { name: /open omnigent/i }));
     expect(onConnect).toHaveBeenCalledWith("https://team.example.com/");
   });
 
@@ -66,6 +66,21 @@ describe("ServerSelectStep", () => {
     expect(screen.queryByText(/Self-chosen/)).not.toBeInTheDocument();
   });
 
+  it("restoring a selection doesn't also pre-fill the failed URL into the input", () => {
+    render(
+      <ServerSelectStep
+        {...baseProps}
+        error="Could not load http://dead.example.com/"
+        initialUrl="http://dead.example.com/"
+        recentServers={["https://team.example.com/"]}
+        initialSelected="https://team.example.com/"
+        onConnect={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /add server/i }));
+    expect(screen.getByLabelText("Server URL")).toHaveValue("");
+  });
+
   it("with recents, starts on the list (no input) and 'Add server' opens the add view", () => {
     render(
       <ServerSelectStep
@@ -74,8 +89,8 @@ describe("ServerSelectStep", () => {
         onConnect={vi.fn()}
       />,
     );
-    // List mode: a recent is pre-selected → Install enabled, no URL input yet.
-    expect(screen.getByRole("button", { name: /install omnigent/i })).toBeEnabled();
+    // List mode: a recent is pre-selected → Open enabled, no URL input yet.
+    expect(screen.getByRole("button", { name: /open omnigent/i })).toBeEnabled();
     expect(screen.queryByLabelText("Server URL")).not.toBeInTheDocument();
     // "Add server" switches to the add view: input appears, action becomes Join.
     fireEvent.click(screen.getByRole("button", { name: /add server/i }));
@@ -93,9 +108,9 @@ describe("ServerSelectStep", () => {
     fireEvent.click(screen.getByRole("button", { name: "Join" }));
 
     // Added + selected → Join enabled, connects to the normalized URL.
-    const normalized = "http://my-server.example.com/";
+    const normalized = "https://my-server.example.com/";
     expect(onCheckServer).toHaveBeenCalledWith(normalized);
-    expect(screen.getByRole("button", { name: /install omnigent/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /open omnigent/i })).toBeEnabled();
     // The probe result surfaces on the card.
     await waitFor(() => expect(screen.getByText("Omnigent server")).toBeInTheDocument());
   });
@@ -120,7 +135,7 @@ describe("ServerSelectStep", () => {
         onConnect={onConnect}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /install omnigent/i }));
+    fireEvent.click(screen.getByRole("button", { name: /open omnigent/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "That server rejected the connection.",
     );

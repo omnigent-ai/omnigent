@@ -1,5 +1,5 @@
 import { renderSidebar } from "@/test/sidebarTestHelpers";
-import { conversationPage } from "@/test/sidebarMockHelpers";
+import { chooseSidebarOwners, conversationPage } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -90,6 +90,9 @@ describe("sidebar Stop session item", () => {
     openKebab();
     fireEvent.click(screen.getByTestId("stop-conversation"));
 
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      "stops its runner, including side chats running on it",
+    );
     // The confirm dialog gates the mutation — nothing fires on item click.
     expect(mocks.stop.mutate).not.toHaveBeenCalled();
 
@@ -132,6 +135,11 @@ describe("sidebar Stop session item", () => {
     renderSidebar();
     openKebab();
     expect(screen.getByTestId("stop-conversation")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("stop-conversation"));
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      "This terminates the running session for My Session. Conversation histories are kept.",
+    );
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("stops its runner");
   });
 
   it("is hidden for a local in-process runner (runner_id, no host_id)", () => {
@@ -163,7 +171,8 @@ describe("sidebar Stop session item", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    chooseSidebarOwners("shared");
     openKebab();
     const item = screen.getByTestId("stop-conversation");
     expect(item).toHaveAttribute("data-disabled");

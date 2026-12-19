@@ -30,8 +30,9 @@
 # arm64 hosts (Apple Silicon laptops, arm64 clusters) as well as amd64.
 # Nothing below is arch-specific: the python/node base images are
 # multi-arch and apt/pip/npm/COPY-from-node all resolve per-arch under
-# buildx. Amd64-only consumers (Modal, Daytona, CoreWeave) keep pulling
-# the amd64 variant from the manifest list, unchanged.
+# buildx. Only web-builder is pinned to $BUILDPLATFORM (see that stage).
+# Amd64-only consumers (Modal, Daytona, CoreWeave) keep pulling the
+# amd64 variant from the manifest list, unchanged.
 #
 # Build (from repo root):
 #
@@ -70,17 +71,24 @@ ARG NODE_VERSION=22
 # /web/omnigent/server/static/web-ui, which the server builder overlays.
 # Server-only: the host target never reaches this stage.
 #
+# Pinned to the build host's platform: the bundle is arch-independent
+# (plain JS/CSS/HTML), and vite's native bundler has stalled indefinitely
+# at "rendering chunks" under QEMU arm64 emulation, timing out releases.
+#
 # Behind a corporate npm proxy, pass it through:
 #   --build-arg NPM_CONFIG_REGISTRY=https://npm-proxy.example.com
-FROM node:${NODE_VERSION}-slim AS web-builder
+FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-slim AS web-builder
 ARG NPM_CONFIG_REGISTRY=
-ENV NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY}
+ENV NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}
+# pnpm 11 uses PNPM_CONFIG_ settings; npm uses NPM_CONFIG_.
+ENV PNPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY}
 WORKDIR /web
 
 # Workspace manifests + lockfile first so the install layer caches across pure
 # source edits. The electron package JSON is included so the root workspace is
 # structurally complete, but we --filter web to avoid downloading Electron.
 COPY pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY patches/ ./patches/
 COPY web/package.json ./web/
 COPY web/electron/package.json ./web/electron/
 
@@ -88,6 +96,7 @@ RUN npm install -g pnpm@11.15.1
 RUN pnpm install --frozen-lockfile --filter web
 
 COPY web/ ./web/
+ARG VITE_OMNIGENT_HOST_ROUTING=false
 RUN pnpm --filter web run build
 
 # ── Python builder (shared: server + host) ──────────────
@@ -125,6 +134,9 @@ COPY omnigent/ ./omnigent/
 # symlink resolves at boot; without it the new-session picker silently drops
 # polly (the seeder skips it when its bundle is absent). ~120K of YAML.
 COPY examples/ ./examples/
+# setup.py's _bundle_scripts copies this into omnigent/resources/scripts/
+# and aborts the build when it's absent (`omnigent uninstall` needs it).
+COPY scripts/uninstall_oss.sh ./scripts/uninstall_oss.sh
 
 # Standalone venv we can copy out as a single directory. VIRTUAL_ENV
 # tells uv to install into this venv (not the slim image's system
@@ -172,7 +184,7 @@ RUN if [ -n "${OMNIGENT_EXTRAS}" ]; then \
 # image; contributes no layers of its own.
 FROM node:${NODE_VERSION}-slim AS node-runtime
 
-# ── Host runtime (`--target host`) ──────────────────────
+# ── Host runtime base (shared by the host targets) ─────
 # Prebaked Omnigent host for remote sandboxes: full omnigent install,
 # git + tmux for harness runtime needs, procps + lsof so the antigravity-native
 # executor can discover agy's connect-RPC port (antigravity_native_rpc.py uses
@@ -198,7 +210,7 @@ FROM node:${NODE_VERSION}-slim AS node-runtime
 #     literally named `sandbox` before running the agent (defense in depth)
 #     and fails closed if it is absent. The other providers run as root and
 #     never reference it.
-FROM python:${PYTHON_VERSION}-slim AS host
+FROM python:${PYTHON_VERSION}-slim AS host-base
 ARG NPM_CONFIG_REGISTRY=
 ENV NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY}
 
@@ -356,9 +368,9 @@ RUN set -eu; \
 # state. Pinned + SHA256-verified per arch, like agy above; to bump, update
 # GH_VERSION and both SHA256s from the release's `gh_<ver>_checksums.txt` at
 # https://github.com/cli/cli/releases.
-ARG GH_VERSION=2.100.0
-ARG GH_SHA256_AMD64=e4d4bb4498e8d007abe545b6568926793ace1b6447da598294a610018cb164be
-ARG GH_SHA256_ARM64=ea4e7a581a32ccad6cc7923cb1576ac5859ba4b9a16ab22eb8f8a96e78e2e961
+ARG GH_VERSION=2.103.0
+ARG GH_SHA256_AMD64=fdd768eb70f6409f80fcfa9f3a1c0adf0fc98d827ab3ce0bed2ac22762c5d786
+ARG GH_SHA256_ARM64=7f322df34e624d14f5ec0c4acb121fd6dfa14392fdbbd1066aa8e0a05ac3721e
 RUN set -eu; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
@@ -381,22 +393,6 @@ RUN set -eu; \
     fi; \
     echo "gh ${GH_VERSION} pinned (sha256 verified)"
 
-# Copy the venv and source tree. The editable install's .pth files reference
-# /build/omnigent and /build/sdks/* -- both denied by the k8s Landlock LSM
-# policy. Re-install without -e so the package bytes land in the venv's
-# site-packages and imports no longer require /build at runtime.
-COPY --from=builder /opt/venv /opt/venv
-COPY --from=builder /build /build
-RUN pip install --no-cache-dir /build /build/sdks/python-client /build/sdks/ui \
- && ! grep -R --include='*.pth' --include='*.egg-link' -nE '/build(/|$)' /opt/venv/lib/python*/site-packages
-
-# Sandbox launchers exec commands through `bash -lc`, and Debian's
-# /etc/profile unconditionally resets PATH for login shells — the ENV
-# PATH above would silently drop off and `omnigent` / `pip` would
-# resolve to the system Python instead of the venv. profile.d snippets
-# are sourced after that reset, so this puts the venv back in front.
-RUN echo 'export PATH="/opt/venv/bin:${PATH}"' > /etc/profile.d/omnigent-venv.sh
-
 # Optional extra harness CLIs, off by default: space-separated harness names
 # with optional @version pins, or npm:<pkg-spec> — see install-harness-cli.sh
 # and deploy/docker/README.md. Kept at the end of the stage so script churn
@@ -417,6 +413,57 @@ WORKDIR /root
 # would hijack it. The hold-open default mirrors what `omnigent
 # sandbox create` runs so a bare `docker run` behaves the same way.
 CMD ["sleep", "infinity"]
+
+# ── Host runtime (`--target host`) ──────────────────────
+# The venv stays out of host-base, so host-openshell carries only its own.
+FROM host-base AS host
+# Re-install without -e: the editable .pth files point into /build, which the
+# k8s Landlock policy denies. OpenShell's sandbox user installs wheels into this
+# venv; chowning at COPY avoids a second venv layer, and the precompile step
+# below re-owns what pip and compileall add as root.
+COPY --from=builder --chown=sandbox:sandbox /opt/venv /opt/venv
+COPY --from=builder /build /build
+RUN pip install --no-cache-dir /build /build/sdks/python-client /build/sdks/ui \
+ && ! grep -R --include='*.pth' --include='*.egg-link' -nE '/build(/|$)' /opt/venv/lib/python*/site-packages
+
+# Sandbox launchers run `bash -lc`, whose /etc/profile resets PATH to the system
+# Python; profile.d snippets are sourced after that, so this restores the venv.
+RUN echo 'export PATH="/opt/venv/bin:${PATH}"' > /etc/profile.d/omnigent-venv.sh
+
+# Precompile the standard library and installed packages: neither the base image
+# nor the uv-built venv ships bytecode and PYTHONDONTWRITEBYTECODE stops caching,
+# so every Python start (host, runner, git helper) would recompile its imports.
+RUN python -c "import compileall, os, sys; [compileall.compile_dir(path, quiet=2, workers=0) for path in sys.path if os.path.isdir(path)]" \
+ && python -c "import importlib.util as u, os, sys; missing = [name for name in ('asyncio', 'httpx', 'omnigent.host.connect') if not os.path.exists(u.cache_from_source(u.find_spec(name).origin))]; sys.exit(f'no bytecode for {missing}' if missing else 0)" \
+ && chown -R --from=root:root sandbox:sandbox /opt/venv
+
+# ── OpenShell host venv builder ─────────────────────────
+# The host venv, built in place under /sandbox: console-script shebangs embed
+# the venv's absolute path, so /opt/venv cannot simply be copied there.
+FROM builder AS openshell-venv-builder
+ARG PYPI_INDEX_URL=https://pypi.org/simple
+RUN python -m venv /sandbox/.venv \
+ && uv pip install --python /sandbox/.venv/bin/python --no-cache-dir \
+      --index-url ${PYPI_INDEX_URL} -e . \
+ && /sandbox/.venv/bin/pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} \
+      /build /build/sdks/python-client /build/sdks/ui \
+ && ! grep -R --include='*.pth' --include='*.egg-link' -nE '/build(/|$)' /sandbox/.venv/lib/python*/site-packages
+
+# ── OpenShell host runtime (`--target host-openshell`) ──
+# The Kubernetes driver seeds /sandbox into a PVC as UID 10001 without group 0,
+# and Landlock leaves only /sandbox and /tmp writable; any UID must read /sandbox.
+FROM host-base AS host-openshell
+RUN chmod 755 /sandbox
+COPY --from=builder /build /build
+COPY --from=openshell-venv-builder --chown=sandbox:sandbox /sandbox/.venv /sandbox/.venv
+ENV VIRTUAL_ENV=/sandbox/.venv \
+    PATH="/sandbox/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+RUN echo 'export PATH="/sandbox/.venv/bin:${PATH}"' > /etc/profile.d/omnigent-venv.sh
+# Precompile, as in the host target: it needs the venv, so it cannot sit in host-base.
+RUN python -c "import compileall, os, sys; [compileall.compile_dir(path, quiet=2, workers=0) for path in sys.path if os.path.isdir(path)]" \
+ && python -c "import importlib.util as u, os, sys; missing = [name for name in ('asyncio', 'httpx', 'omnigent.host.connect') if not os.path.exists(u.cache_from_source(u.find_spec(name).origin))]; sys.exit(f'no bytecode for {missing}' if missing else 0)" \
+ && chown -R --from=root:root sandbox:sandbox /sandbox/.venv
+WORKDIR /sandbox
 
 # ── Server runtime (default target) ─────────────────────
 FROM python:${PYTHON_VERSION}-slim AS runtime

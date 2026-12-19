@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -23,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.models.model_fallbacks import (
     SMART_ROUTING_CLAUDE_LADDER,
+    SMART_ROUTING_CODEX_NATIVE_EXCLUDED,
     SMART_ROUTING_CURRENT_GENERATION_GPT,
     SMART_ROUTING_FAMILY_FALLBACKS,
     SMART_ROUTING_GPT_LADDER,
@@ -32,6 +34,12 @@ from omnigent.models.model_fallbacks import (
     SMART_ROUTING_TASK_V1_CODEX_ARMS,
 )
 from omnigent.models.model_metadata import ModelCostTier, ModelIntent, ModelWireAPI
+from omnigent.runtime.routing_settings import (
+    _MODEL_ROUTE_PREFIX,
+    DEFAULT_ROUTER_NAME,
+    MODEL_ID_PREFIXES,
+    RoutingSettings,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -540,6 +548,46 @@ def _build_rubric(available_models: dict[str, list[str]]) -> str:
     )
 
 
+_STATED_TIER = re.compile(r"This is an? (SIMPLE|MODERATE|COMPLEX) task\b")
+
+
+def _reconcile_with_stated_tier(model: str, rationale: str, models: list[str]) -> str:
+    """Apply the list position the judge's own classification names.
+
+    A small judge can classify a task COMPLEX ("most capable model") yet put
+    a cheaper id in its ``model`` field. The rubric defines each class by
+    position, so the class decides; a verdict with no class keeps its model.
+
+    :param model: The verdict's model, already known to be in *models*.
+    :param rationale: The verdict's rationale, e.g. ``"This is a COMPLEX task (...)"``.
+    :param models: The chosen harness's models, cheapest first.
+    :returns: *model*, or the model at the position its stated class names.
+    """
+    match = _STATED_TIER.match(rationale.lstrip())
+    if match is None or model not in models:
+        return model
+    tier = match.group(1)
+    position = models.index(model)
+    last = len(models) - 1
+    if tier == "SIMPLE":
+        expected = 0
+    elif tier == "COMPLEX":
+        expected = last
+    elif 0 < position < last or last < 2:
+        # Any interior model is "middle"; with fewer than three there is none.
+        return model
+    else:
+        expected = last // 2
+    if expected != position:
+        _logger.info(
+            "routing judge: %s verdict named %r; applying %r",
+            tier,
+            model,
+            models[expected],
+        )
+    return models[expected]
+
+
 _VERDICT_SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
@@ -613,9 +661,13 @@ class LLMRoutingClient:
             # INFO; the chosen model is logged by the caller either way.
             _logger.debug("LLMRoutingClient: raw response: %s", text[:500])
             verdict = json.loads(text)
-        except Exception as exc:  # noqa: BLE001  # fail-open
+        except Exception as exc:  # fail-open
             _logger.warning("LLMRoutingClient: judge call failed", exc_info=True)
             self.last_error = f"routing judge call failed: {failure_detail(exc)}"
+            return None
+
+        if not isinstance(verdict, dict):
+            self.last_error = "routing judge returned a non-object verdict"
             return None
 
         model = verdict.get("model")
@@ -625,7 +677,8 @@ class LLMRoutingClient:
             return None
 
         # Clamp hallucinated models to the cheapest available.
-        if model not in flat:
+        model_is_candidate = model in flat
+        if not model_is_candidate:
             if flat:
                 _logger.info(
                     "LLMRoutingClient: clamping unknown model %r to %s",
@@ -658,6 +711,10 @@ class LLMRoutingClient:
                 None,
             )
 
+        if model_is_candidate and chosen_harness is not None:
+            model = _reconcile_with_stated_tier(
+                model, str(rationale), available_models[chosen_harness]
+            )
         return RoutingResult(model=model, rationale=str(rationale), harness=chosen_harness)
 
 
@@ -693,7 +750,7 @@ def _config_bearer(
     """
     try:
         headers = config.authenticate()
-    except Exception:  # noqa: BLE001 — auth failure degrades to unauthenticated
+    except Exception:  # auth failure degrades to unauthenticated
         _logger.warning(
             "ExternalRoutingClient: could not resolve auth from %s", label, exc_info=True
         )
@@ -756,22 +813,82 @@ def _router_error_detail(body: str) -> str:
     return text[:300]
 
 
-def router_permanently_disabled(status_code: int, body: str) -> bool:
-    """Whether the router's answer reports a condition no retry can clear.
+# How the gateway relays its own extraction call's failure; only a relayed 404
+# is configuration rather than an outage, so only that status latches.
+_SELF_CALL_404 = "self-call returned status 404:"
 
-    A workspace without the routing API answers ``routes:select`` with a 404
-    saying it is not enabled for the account. That is configuration, not an
-    outage: every later call would 404 identically, so the client latches it
-    and the deployment's other backend answers instead.
+
+def _gateway_message(body: str) -> str:
+    """The gateway's own human message for *body*, unwrapping the same
+    ``message`` / nested ``error.message`` / doubly-encoded layers as
+    :func:`_router_error_detail`.
+
+    A non-JSON body is its own message; any other JSON shape (a list, or a
+    dict carrying no string message) has none, so a body merely quoting a
+    status in some other field does not read as the gateway's own report.
+    """
+    text = (body or "").strip()
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return text
+    for _ in range(4):  # unwrap the gateway's nested message/error layers
+        if not isinstance(parsed, dict):
+            return ""
+        message = parsed.get("message")
+        if message is None:
+            error = parsed.get("error")
+            message = error.get("message") if isinstance(error, dict) else None
+        if not isinstance(message, str):
+            return ""
+        try:
+            parsed = json.loads(message)
+        except (ValueError, TypeError):
+            return message
+    return ""
+
+
+def router_selection_model_unserved(status_code: int, body: str) -> bool:
+    """Whether the router's own extraction (self-)call 404d on configuration.
+
+    Happens when ``routing.selection_model`` names a model the workspace does
+    not serve — or is unset and the router's frozen default does. Every later
+    call fails identically until the deployment config changes, so the client
+    latches. Only a relayed 404 in the gateway's own message qualifies: other
+    relayed statuses may be transient, and the phrase quoted elsewhere in a
+    body is not the gateway reporting it.
 
     :param status_code: The response status.
     :param body: The raw response text.
-    :returns: ``True`` when the service is disabled for this account.
+    :returns: ``True`` when the selector's model cannot be served.
+    """
+    if status_code != 404:
+        return False
+    return _SELF_CALL_404 in _gateway_message(body).lower()
+
+
+def router_permanently_disabled(status_code: int, body: str) -> bool:
+    """Whether the router's answer reports a condition no retry can clear.
+
+    Two shapes qualify. A workspace without the routing API answers
+    ``routes:select`` with a 404 saying it is not enabled for the account. And
+    a router whose own extraction call cannot run — its selection model is not
+    served here — relays that inner 404 in a 404 body
+    (:func:`router_selection_model_unserved`). Both are configuration, not an
+    outage: every later call would 404 identically, so the client latches it
+    and the deployment's other backend answers instead. Any other 404 stays
+    retriable.
+
+    :param status_code: The response status.
+    :param body: The raw response text.
+    :returns: ``True`` when no retry can get this router to answer.
     """
     if status_code != 404:
         return False
     text = (body or "").lower()
-    return "routes:select" in text and "not enabled" in text
+    if "routes:select" in text and "not enabled" in text:
+        return True
+    return router_selection_model_unserved(status_code, body)
 
 
 # ── Route-options seam ──────────────────────────────────────────────────────
@@ -780,16 +897,11 @@ def router_permanently_disabled(status_code: int, body: str) -> bool:
 # expects to be offered, how a pick maps back to a servable catalog id, and
 # which harness can run it. Callers never see router vocabulary.
 
-DEFAULT_ROUTER_NAME = "task_v1"
-
-# Catalog ids carry these prefixes; the router keys ids bare. A deployment with
-# different ones sets ``routing.model_prefix``. Kept in sync with
-# ``claude_model_vocabulary._CATALOG_PREFIXES``, which the hook path uses
-# because it cannot read server config.
-# The prefix a gateway model ROUTE carries (as opposed to a serving endpoint's
-# ``databricks-`` prefix); also how a servable alias below is spelled.
-_MODEL_ROUTE_PREFIX = "system.ai."
-MODEL_ID_PREFIXES: tuple[str, ...] = ("databricks-", _MODEL_ROUTE_PREFIX)
+# DEFAULT_ROUTER_NAME / MODEL_ID_PREFIXES and the :class:`RoutingSettings`
+# value object they default are defined in :mod:`omnigent.runtime.routing_settings`
+# (import-light, no db) and re-exported by this module's top-level import, so
+# existing importers keep working while the runner's caps path reads them
+# without pulling this module's db imports.
 
 
 def strip_catalog_prefix(model: str, prefixes: Sequence[str]) -> str:
@@ -941,49 +1053,6 @@ def task_v1_claude_arms() -> tuple[str, ...]:
     return tuple(menus.get("cc", _TASK_V1_CLAUDE_ARMS))
 
 
-@dataclass(frozen=True)
-class RoutingSettings:
-    """Deployment routing knobs, parsed from the server ``routing:`` block.
-
-    Hung on :attr:`~omnigent.runtime.caps.RuntimeCaps.routing_settings` so
-    every consumer reads one value object instead of re-parsing config.
-
-    The four table fields carry facts probed against ONE gateway's catalog. They
-    are overridable so a managed deployment fronting a different menu configures
-    it instead of forking this module; ``None`` on any of them keeps the
-    module-level constant, which stays the single definition of the default.
-
-    :param router_name: Router strategy to invoke, e.g. ``"task_v1"``.
-    :param selection_model: Model the router should use for its own
-        extraction call, sent as ``route_selector.config.model``. ``None``
-        leaves the router's frozen default in place.
-    :param model_prefixes: Prefixes this deployment's catalog attaches to
-        model ids that the router keys bare; see :data:`MODEL_ID_PREFIXES`.
-    :param menus: Scenario key (``cc`` / ``codex`` / ``both``) → the full arm
-        menu the router requires when that scenario is inferred. ``None`` uses
-        :data:`TASK_V1_MENUS` for ``task_v1`` and no menu for any other router.
-    :param servable_aliases: Bare model id → the exact id this gateway serves
-        it as, for models whose catalog spelling is not the served one.
-        ``None`` uses :data:`_SERVABLE_ALIASES`.
-    :param current_generation_models: Harness family → the router's own current
-        arms, offered as candidates so a routed arm resolves to its own
-        endpoint. ``None`` uses :data:`_CURRENT_GENERATION_MODELS`.
-    :param model_effort_caps: Per-model reasoning-effort ceilings this
-        gateway imposes. ``None`` uses
-        :data:`~omnigent.util.reasoning_effort.DEFAULT_MODEL_EFFORT_CAPS`. The
-        provider ladders themselves are not configurable — they are the wire
-        APIs' own vocabularies, not a deployment fact.
-    """
-
-    router_name: str = DEFAULT_ROUTER_NAME
-    selection_model: str | None = None
-    model_prefixes: tuple[str, ...] = MODEL_ID_PREFIXES
-    menus: Mapping[str, Sequence[str]] | None = None
-    servable_aliases: Mapping[str, str] | None = None
-    current_generation_models: Mapping[str, Sequence[str]] | None = None
-    model_effort_caps: ModelEffortCaps | None = None
-
-
 def _string_list(raw: Any) -> tuple[str, ...] | None:  # type: ignore[explicit-any]  # parsed YAML
     """Read a YAML scalar-or-list of ids into a tuple, or ``None`` if malformed."""
     if isinstance(raw, str):
@@ -1115,11 +1184,12 @@ _MULTI_MODEL_FAMILY = "pi"
 # Canonical harness names required by routers such as task_v3.
 _ROUTER_HARNESS_BY_FAMILY: dict[str, str] = {"claude": "claude", "gpt": "codex"}
 
-# (harness, model) pairs the harness's own gateway 400s on: under pi, Claude
-# models on its ``eager_input_streaming`` field and gpt-5.5/5.6 reasoning models
-# on its openai-completions default ``reasoning_effort``. Probed against a
-# live gateway; tests/e2e/routing/ exercises the exclusions.
-_HARNESS_EXCLUDED_MODELS: dict[str, tuple[str, ...]] = {"pi": SMART_ROUTING_PI_EXCLUDED}
+# Availability catalogs omit harness request-shape limits. Correct known
+# incompatible pairs before applying an automatic routing decision.
+_HARNESS_EXCLUDED_MODELS: dict[str, tuple[str, ...]] = {
+    "pi": SMART_ROUTING_PI_EXCLUDED,
+    "codex-native": SMART_ROUTING_CODEX_NATIVE_EXCLUDED,
+}
 
 
 def _configured_prefixes(prefixes: Sequence[str] | None) -> Sequence[str]:
@@ -1749,7 +1819,7 @@ class ExternalRoutingClient:
         """Call the injected provider for this request's auth headers."""
         try:
             headers = self._auth_provider() if self._auth_provider is not None else None
-        except Exception:  # noqa: BLE001 — a caller with no credential still routes
+        except Exception:  # a caller with no credential still routes
             _logger.warning(
                 "ExternalRoutingClient: auth_provider raised; sending no credential",
                 exc_info=True,
@@ -1764,7 +1834,7 @@ class ExternalRoutingClient:
                 from databricks.sdk.config import Config
 
                 self._sdk_config = Config(profile=self._databricks_profile)
-            except Exception:  # noqa: BLE001 — auth failure degrades to unauthenticated
+            except Exception:  # auth failure degrades to unauthenticated
                 _logger.warning(
                     "ExternalRoutingClient: could not resolve auth for profile %r",
                     self._databricks_profile,
@@ -1798,7 +1868,7 @@ class ExternalRoutingClient:
                 from databricks.sdk.config import Config
 
                 config = Config()
-            except Exception:  # noqa: BLE001 — no ambient credential is the normal case
+            except Exception:  # no ambient credential is the normal case
                 _logger.debug(
                     "ExternalRoutingClient: no ambient Databricks credential", exc_info=True
                 )
@@ -1899,10 +1969,25 @@ class ExternalRoutingClient:
                 f"router returned HTTP {resp.status_code}: {_router_error_detail(resp.text)}"
             )
             if router_permanently_disabled(resp.status_code, resp.text):
+                if router_selection_model_unserved(resp.status_code, resp.text):
+                    # Name the config knob: the raw relay body says nothing
+                    # about WHICH model 404d or how to fix it.
+                    selector = (
+                        f"selection model {self._selection_model!r}"
+                        if self._selection_model
+                        else "the router's default selection model"
+                    )
+                    self.last_error = (
+                        f"{selector} is not served on this workspace "
+                        f"(set routing.selection_model to a served model and "
+                        f"restart the server): {self.last_error}"
+                    )
                 _logger.warning(
-                    "ExternalRoutingClient: %s is not enabled for this account; "
-                    "no further routes:select calls will be made in this process",
+                    "ExternalRoutingClient: %s reported a permanent configuration "
+                    "failure (%s); no further routes:select calls will be made in "
+                    "this process",
                     self._url,
+                    self.last_error,
                 )
                 self.permanently_unavailable = True
                 self._permanent_error = self.last_error
@@ -2284,9 +2369,9 @@ async def route_turn(
         AI-Gateway-backed inference on its host. ``False`` takes the external
         router out of play and the built-in judge answers instead.
     :param allow_static_fallback: Whether the static :func:`infer_models` table
-        may supply candidates. Callers pass ``gateway_backed``: that table is
-        all ``databricks-*`` ids, so off the gateway it would route the turn
-        onto a model the pane cannot switch to. ``False`` declines instead.
+        may supply candidates. Callers pass ``gateway_backed`` because those
+        Unity Catalog ids are unreachable off the gateway. ``False`` declines
+        instead.
     """
     try:
         from omnigent.runtime._globals import _caps
@@ -2332,9 +2417,9 @@ async def route_turn(
             if in_family:
                 available = {harness or "self": in_family}
     if not available:
-        # The static table is every ``databricks-*`` id, so off the gateway it
-        # names models this pane cannot be switched to. Decline the turn rather
-        # than route it onto an unreachable endpoint.
+        # The static table contains Unity Catalog model-service ids, so off the
+        # gateway it names models this pane cannot be switched to. Decline the
+        # turn rather than route it onto an unreachable endpoint.
         models = infer_models(harness) if allow_static_fallback else None
         if models is None:
             _logger.info(
@@ -2391,8 +2476,18 @@ async def route_turn(
     # accepts. Nothing servable means no routing: the turn keeps its model.
     model = result.model
     raw_model = result.raw_model
+    candidates = available.get(harness or "", [])
+    catalog_model = next(
+        (
+            candidate
+            for candidate in candidates
+            if _bare_id(candidate, prefixes) == _bare_id(model, prefixes)
+        ),
+        None,
+    )
+    if catalog_model is not None:
+        model = apply_servable_alias(catalog_model, prefixes)
     if harness_bars_model(harness, model, prefixes=prefixes):
-        candidates = available.get(harness or "", [])
         substitute = substitute_model(
             raw_model or model,
             candidates,

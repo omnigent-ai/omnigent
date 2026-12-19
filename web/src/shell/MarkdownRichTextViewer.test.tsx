@@ -13,13 +13,18 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
+import { FileViewerContext } from "./FileViewerContext";
+import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import type * as workspaceImage from "./TipTapWorkspaceImage";
 
 // ── Module mocks ──────────────────────────────────────────────────────────
 
 // Stub TipTap so jsdom doesn't need a real ProseMirror DOM environment.
 vi.mock("@tiptap/react", () => ({
   useEditor: vi.fn().mockReturnValue(null),
-  EditorContent: () => null,
+  EditorContent: (props: { className?: string }) => (
+    <div data-testid="editor-content" className={props.className} />
+  ),
 }));
 vi.mock("@tiptap/markdown", () => ({
   Markdown: { configure: vi.fn().mockReturnValue({}) },
@@ -36,16 +41,22 @@ vi.mock("@tiptap/extension-list", () => ({
   TaskList: {},
   TaskItem: { configure: vi.fn().mockReturnValue({}) },
 }));
+vi.mock("./tiptapBoundedTokenizers", () => ({
+  BoundedTaskList: {},
+  BoundedTable: { configure: vi.fn().mockReturnValue({}) },
+}));
 vi.mock("./TipTapGitHubAlert", () => ({ GitHubAlertBlockquote: {} }));
 vi.mock("./TipTapHtmlPassthrough", () => ({ HtmlPassthrough: {} }));
 vi.mock("./tiptapMarkdownPatches", () => ({
   installMarkdownSerializerPatch: vi.fn(),
   installMarkdownParserPatch: vi.fn(),
 }));
-vi.mock("./TipTapWorkspaceImage", () => ({
+vi.mock("./TipTapWorkspaceImage", async (importOriginal) => ({
+  ...(await importOriginal<typeof workspaceImage>()),
   createWorkspaceImageExtension: vi.fn().mockReturnValue({}),
   ImageAwareLink: { configure: vi.fn().mockReturnValue({}) },
 }));
+vi.mock("@/lib/openLinkInApp", () => ({ followLinkWithPopupFallback: vi.fn() }));
 vi.mock("./TipTapCommentExtension", () => ({
   createCommentDecorationExtension: vi.fn().mockReturnValue({}),
   commentDecorationKey: {},
@@ -86,7 +97,7 @@ function makeSyncResult(
     discardAndApplyExternal: vi.fn(),
     dismissExternalUpdate: vi.fn(),
     markSaved: vi.fn(),
-    reconcileServerContent: vi.fn().mockReturnValue(false),
+    beginServerCheck: vi.fn(() => () => "write"),
     ...overrides,
   };
 }
@@ -120,18 +131,30 @@ function setupEditHooks(
   vi.mocked(workspaceChangedFiles.useSessionActive).mockReturnValue(sessionActive);
 }
 
-function renderViewer(content: string, truncated = false) {
+const openFile = vi.fn();
+const fileViewerContext = {
+  openFile,
+  openGithubTab: () => {},
+  isChangedPath: () => false,
+  conversationId: "conv_1",
+  workspaceRoot: "/ws",
+  workspaceHome: null,
+};
+
+function renderViewer(content: string, truncated = false, path = "/test.md") {
   return render(
-    <MarkdownRichTextViewer
-      content={content}
-      conversationId="conv_1"
-      path="/test.md"
-      isSettled={true}
-      truncated={truncated}
-      comments={[]}
-      activeSelection={null}
-      onSetActiveSelection={() => {}}
-    />,
+    <FileViewerContext.Provider value={fileViewerContext}>
+      <MarkdownRichTextViewer
+        content={content}
+        conversationId="conv_1"
+        path={path}
+        isSettled={true}
+        truncated={truncated}
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+      />
+    </FileViewerContext.Provider>,
   );
 }
 
@@ -139,11 +162,27 @@ function renderViewer(content: string, truncated = false) {
 
 beforeEach(() => {
   setupReadOnlyHooks();
+  openFile.mockClear();
+  vi.mocked(followLinkWithPopupFallback).mockReset();
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  window.getSelection()?.removeAllRanges();
   cleanup();
+});
+
+describe("MarkdownRichTextViewer large documents", () => {
+  it("marks a long document so offscreen blocks skip layout", () => {
+    renderViewer("a".repeat(64 * 1024 + 1));
+    expect(screen.getByTestId("editor-content")).toHaveClass("tiptap-md-large");
+  });
+
+  it("leaves a short document on full layout", () => {
+    renderViewer("# Short");
+    expect(screen.getByTestId("editor-content")).not.toHaveClass("tiptap-md-large");
+  });
 });
 
 describe("MarkdownRichTextViewer read-only copy button", () => {
@@ -355,13 +394,19 @@ describe("MarkdownRichTextViewer link following", () => {
   function clickLink(
     container: HTMLElement,
     eventInit: Parameters<typeof fireEvent.click>[1] = {},
+    href = HREF,
+    mouseDownInit = eventInit,
   ) {
     const scroll = container.querySelector(".overflow-auto");
     if (!scroll) throw new Error("scroll container not found");
     const anchor = document.createElement("a");
-    anchor.setAttribute("href", HREF);
+    anchor.setAttribute("href", href);
+    const label = document.createElement("strong");
+    label.textContent = "harnesses";
+    anchor.appendChild(label);
     scroll.appendChild(anchor);
-    fireEvent.click(anchor, eventInit);
+    fireEvent.mouseDown(label, mouseDownInit);
+    return fireEvent.click(label, eventInit);
   }
 
   it("opens a link in a new tab on a plain click in read-only mode", () => {
@@ -376,7 +421,7 @@ describe("MarkdownRichTextViewer link following", () => {
     expect(open).toHaveBeenCalledWith(HREF, "_blank", "noopener,noreferrer");
   });
 
-  it("does NOT follow a link on a plain click in edit mode (click places the cursor)", () => {
+  it("opens a link with one plain click in edit mode, including a formatted label", () => {
     const open = vi.fn();
     vi.stubGlobal("open", open);
     setupEditHooks();
@@ -384,8 +429,8 @@ describe("MarkdownRichTextViewer link following", () => {
 
     clickLink(container);
 
-    // Edit mode: a bare click must position the cursor, not navigate away.
-    expect(open).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledExactlyOnceWith(HREF, "_blank", "noopener,noreferrer");
+    expect(followLinkWithPopupFallback).toHaveBeenCalledWith(expect.anything(), HREF, "conv_1");
   });
 
   it("follows a link on ⌘/Ctrl+click in edit mode (escape hatch)", () => {
@@ -400,6 +445,86 @@ describe("MarkdownRichTextViewer link following", () => {
     open.mockClear();
     clickLink(container, { ctrlKey: true });
     expect(open).toHaveBeenCalledWith(HREF, "_blank", "noopener,noreferrer");
+  });
+
+  it("does not open twice when the shared link handler consumes the click", () => {
+    const open = vi.fn();
+    vi.stubGlobal("open", open);
+    vi.mocked(followLinkWithPopupFallback).mockImplementation((event) => event.preventDefault());
+    setupEditHooks();
+    const { container } = renderViewer("content");
+
+    clickLink(container);
+
+    expect(followLinkWithPopupFallback).toHaveBeenCalledOnce();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each([{ altKey: true }, { shiftKey: true }])(
+    "keeps %j available for caret placement and selection in edit mode",
+    (eventInit) => {
+      const open = vi.fn();
+      vi.stubGlobal("open", open);
+      setupEditHooks();
+      const { container } = renderViewer("content");
+
+      expect(clickLink(container, eventInit)).toBe(false);
+
+      expect(open).not.toHaveBeenCalled();
+      expect(followLinkWithPopupFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not navigate when selecting link text", () => {
+    const open = vi.fn();
+    vi.stubGlobal("open", open);
+    setupEditHooks();
+    const { container } = renderViewer("content");
+    vi.spyOn(window, "getSelection").mockReturnValue({ isCollapsed: false } as Selection);
+
+    expect(
+      clickLink(container, { clientX: 40, clientY: 10 }, HREF, { clientX: 10, clientY: 10 }),
+    ).toBe(false);
+
+    expect(open).not.toHaveBeenCalled();
+    expect(followLinkWithPopupFallback).not.toHaveBeenCalled();
+  });
+
+  it("follows a fresh click even before the editor collapses a previous selection", () => {
+    const open = vi.fn();
+    vi.stubGlobal("open", open);
+    setupEditHooks();
+    const { container } = renderViewer("content");
+    vi.spyOn(window, "getSelection").mockReturnValue({ isCollapsed: false } as Selection);
+
+    clickLink(container, { clientX: 10, clientY: 10 });
+
+    expect(open).toHaveBeenCalledExactlyOnceWith(HREF, "_blank", "noopener,noreferrer");
+  });
+
+  it.each([true, false])("opens relative files in the viewer (canEdit=%s)", (canEdit) => {
+    const open = vi.fn();
+    vi.stubGlobal("open", open);
+    if (canEdit) setupEditHooks();
+    const { container } = renderViewer("content", false, "docs/guide.md");
+
+    expect(clickLink(container, {}, "../notes/plan%20draft.md#steps")).toBe(false);
+
+    expect(openFile).toHaveBeenCalledExactlyOnceWith("notes/plan draft.md");
+    expect(open).not.toHaveBeenCalled();
+    expect(followLinkWithPopupFallback).not.toHaveBeenCalled();
+  });
+
+  it.each(["", "#top", "?query=only"])("does not open an empty or in-page target (%j)", (href) => {
+    const open = vi.fn();
+    vi.stubGlobal("open", open);
+    setupEditHooks();
+    const { container } = renderViewer("content");
+
+    expect(clickLink(container, {}, href)).toBe(false);
+
+    expect(open).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
   });
 });
 
