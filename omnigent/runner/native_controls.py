@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from omnigent.harnesses.claude_native.effort_default import SavedDefaultGuard
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
@@ -114,13 +115,22 @@ class _ClaudeControlDeadline(threading.Event):
 
 
 async def _drive_claude_pane(
-    deadline: _ClaudeControlDeadline, function: Callable[..., Any], /, *args: Any, **kwargs: Any
+    deadline: _ClaudeControlDeadline,
+    function: Callable[..., Any],
+    /,
+    *args: Any,
+    submit_started: threading.Event | None = None,
+    **kwargs: Any,
 ) -> Any:
     """Run a pane-driving bridge call that stops sending keys at *deadline*."""
     from omnigent.harnesses.claude_native.bridge import cancellable_injection
 
-    with cancellable_injection(deadline):
-        return await asyncio.to_thread(function, *args, **kwargs)
+    with cancellable_injection(deadline, submit_started=submit_started):
+        try:
+            return await asyncio.to_thread(function, *args, **kwargs)
+        except asyncio.CancelledError:
+            deadline.set()
+            raise
 
 
 def _claude_waits_on_person(exc: BaseException) -> bool:
@@ -390,6 +400,10 @@ def build_native_controls(
     """
     # Weak values drop idle sessions, so a holder must keep its lock in a local.
     _codex_settings_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+        weakref.WeakValueDictionary()
+    )
+    _claude_default_watches: dict[Path, tuple[SavedDefaultGuard, asyncio.Task[None]]] = {}
+    _claude_default_locks: weakref.WeakValueDictionary[Path, asyncio.Lock] = (
         weakref.WeakValueDictionary()
     )
 
@@ -1371,6 +1385,8 @@ def build_native_controls(
         bridge_dir = bridge_dir_for_bridge_id(bridge_id)
         await _prepare_claude_native_pane_for_injection(conv_id, bridge_dir)
         command = f"/effort {effort}"
+        watch = await _keep_saved_default(conv_id, effort, "effort")
+        submit_started = threading.Event()
         try:
             # An effort switch invalidates the prompt cache on a session with
             # history, so Claude Code asks to confirm; the chat UI cannot render
@@ -1384,8 +1400,16 @@ def build_native_controls(
                 ready_timeout_s=min(_CLAUDE_CONTROL_PROMPT_WAIT_S, deadline.remaining_s()),
                 auto_confirm=True,
                 confirm_hint=EFFORT_DIALOG_HINT,
+                submit_started=submit_started,
             )
+        except asyncio.CancelledError:
+            if not submit_started.is_set():
+                await _stop_saved_default(watch)
+            raise
         except (RuntimeError, ValueError, OSError) as exc:
+            # Enter may already have applied the switch before confirmation failed.
+            if not submit_started.is_set():
+                await _stop_saved_default(watch)
             return JSONResponse(
                 status_code=503,
                 content={
@@ -1396,6 +1420,122 @@ def build_native_controls(
                 },
             )
         return Response(status_code=204)
+
+    async def _stop_saved_default(
+        watch: tuple[SavedDefaultGuard, asyncio.Task[None]] | None,
+    ) -> None:
+        if watch is not None:
+            guard, task = watch
+            try:
+                if await asyncio.to_thread(guard.end, only_self=True):
+                    return
+            except Exception:
+                _logger.warning("Couldn't retire the cancelled Claude switch", exc_info=True)
+                if guard._switch_ids - {guard._id}:
+                    return
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _keep_saved_default(
+        conv_id: str,
+        value: str,
+        kind: str,
+        *,
+        expected_models: set[str] | None = None,
+        unmarked_models: set[str] | None = None,
+        bound_model: bool = False,
+    ) -> tuple[SavedDefaultGuard, asyncio.Task[None]] | None:
+        # Finish startup before retiring only the cancelled request's switch.
+        start = asyncio.create_task(
+            _start_saved_default(
+                conv_id,
+                value,
+                kind,
+                expected_models=expected_models,
+                unmarked_models=unmarked_models,
+                bound_model=bound_model,
+            )
+        )
+        _background_tasks.add(start)
+        start.add_done_callback(_background_tasks.discard)
+        try:
+            return await asyncio.shield(start)
+        except asyncio.CancelledError:
+            await _stop_saved_default(await asyncio.shield(start))
+            raise
+
+    async def _start_saved_default(
+        conv_id: str,
+        value: str,
+        kind: str,
+        *,
+        expected_models: set[str] | None = None,
+        unmarked_models: set[str] | None = None,
+        bound_model: bool = False,
+    ) -> tuple[SavedDefaultGuard, asyncio.Task[None]] | None:
+        """Record the person's saved Claude default before a live switch, and watch it.
+
+        The watch starts before the command is typed, since Claude saves the choice as
+        soon as it runs. If the guard can't start, the switch goes ahead regardless.
+        """
+        from filelock import Timeout as FileLockTimeout
+
+        from omnigent.harnesses.claude_native.effort_default import SavedDefaultGuard
+
+        guard: SavedDefaultGuard
+        try:
+            registry = resource_registry.terminal_registry
+            instance = registry.get(conv_id, "claude", "main") if registry is not None else None
+            if instance is None or instance.claude_user_settings_path is None:
+                from omnigent.process_logging import log_once
+
+                log_once(
+                    _logger,
+                    logging.DEBUG,
+                    "Skipping Claude default guard: no terminal settings path",
+                )
+                return None
+            guard = SavedDefaultGuard(
+                value,
+                instance.claude_user_settings_path,
+                kind=kind,
+                expected_models=expected_models,
+                unmarked_models=unmarked_models,
+                bound_model=bound_model,
+            )
+            settings_path = guard.settings_path.resolve()
+            lock = _claude_default_locks.get(settings_path)
+            if lock is None:
+                lock = _claude_default_locks[settings_path] = asyncio.Lock()
+            async with lock:
+                await asyncio.to_thread(guard.begin)
+                previous = _claude_default_watches.get(settings_path)
+                if previous is not None:
+                    previous_guard, previous_task = previous
+                    guard.take_over(previous_guard)
+                    previous_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await previous_task
+                task = asyncio.create_task(guard.watch(), name=f"keep-{kind}-default-{conv_id}")
+                _claude_default_watches[settings_path] = guard, task
+                _background_tasks.add(task)
+
+                def finished(task: asyncio.Task[None]) -> None:
+                    _background_tasks.discard(task)
+                    if _claude_default_watches.get(settings_path) == (guard, task):
+                        _claude_default_watches.pop(settings_path)
+
+                task.add_done_callback(finished)
+                # Enter the watch's try/finally before a command can fail synchronously.
+                await asyncio.sleep(0)
+                return guard, task
+        except (OSError, RuntimeError, ValueError, FileLockTimeout):
+            # At worst Claude keeps the choice it saves as the default.
+            _logger.warning(
+                "A Claude %s switch couldn't keep the saved default", kind, exc_info=True
+            )
+            return None
 
     async def _watch_late_model_dialog(
         conv_id: str,
@@ -1473,7 +1613,9 @@ def build_native_controls(
         from omnigent.models.claude_model_vocabulary import (
             alias_pins,
             canonical_claude_id,
+            claude_model_alias,
             claude_model_command_arg,
+            matches_claude_model,
             normalized_model_id,
             picker_command_values,
         )
@@ -1606,6 +1748,7 @@ def build_native_controls(
         # Claude Code's statusLine names a 1M model without its ``[1m]`` marker,
         # so once the marker reached the pane, the unmarked name confirms it.
         unmarked_expected: set[str] = set()
+        long_context_requested = marker_sent = False
         if not bound_model:
             # A repeated alias pick keeps the same model; its launch pin proves
             # the exact generation even when the options cache is cold.
@@ -1635,26 +1778,34 @@ def build_native_controls(
             # names the model without it; the unmarked name confirms the pick.
             unmarked_expected = {normalized_model_id(value) for value in expected}
 
-        def _switched(current: str | None) -> bool:
-            comparable = current if bound_model or not current else canonical_claude_id(current)
-            return bool(
-                current
-                and (
-                    current in expected
-                    or comparable in expected
-                    or (
-                        not current.lower().endswith("[1m]")
-                        and normalized_model_id(current) in unmarked_expected
-                    )
-                    or (baseline and current != baseline)
-                )
-            )
+        if not bound_model:
+            aliases = {
+                alias
+                for alias, pinned in alias_pins(env or {}).items()
+                if matches_claude_model(pinned, expected, unmarked_expected)
+            }
+            if resolved_model and (alias := claude_model_alias(resolved_model, env or {})):
+                aliases.add(normalized_model_id(alias))
+            for alias in aliases:
+                expected.add(alias + ("[1m]" if long_context_requested else ""))
+                if marker_sent:
+                    unmarked_expected.add(alias)
 
+        def _switched(current: str | None) -> bool:
+            return matches_claude_model(
+                current, expected, unmarked_expected, bound_model=bound_model
+            ) or bool(current and baseline and current != baseline)
+
+        watch = await _keep_saved_default(
+            conv_id,
+            model_arg,
+            "model",
+            expected_models=expected,
+            unmarked_models=unmarked_expected,
+            bound_model=bound_model,
+        )
+        submit_started = threading.Event()
         try:
-            # Accepted trade-off: ``/model <id>`` also saves the pick as the
-            # person's global default in ``~/.claude/settings.json``. Driving
-            # the interactive picker instead avoided that write but needed
-            # ~35s of fragile tmux automation, so the write stands.
             await _drive_claude_pane(
                 deadline,
                 inject_slash_command,
@@ -1666,14 +1817,23 @@ def build_native_controls(
                 ready_timeout_s=min(deadline.remaining_s(), max(1.0, prompt_budget_s - waited_s)),
                 auto_confirm=True,
                 confirm_hint=SWITCH_MODEL_DIALOG_HINT,
+                submit_started=submit_started,
             )
+        except asyncio.CancelledError:
+            if not submit_started.is_set():
+                await _stop_saved_default(watch)
+            raise
         except ClaudeInjectionCancelled as exc:
             # The budget can lapse in the dialog watch after ``/model`` was submitted;
             # a pane that already switched must not be rolled back. Read only, no keys.
             if _switched(await asyncio.to_thread(read_claude_status_model, bridge_dir)):
                 return Response(status_code=204)
+            if not submit_started.is_set():
+                await _stop_saved_default(watch)
             return _model_failed(exc)
         except (RuntimeError, ValueError, OSError) as exc:
+            if not submit_started.is_set():
+                await _stop_saved_default(watch)
             return _model_failed(exc)
         # The prompt wait comes out of this window, keeping the whole request
         # inside the server's forward timeout.

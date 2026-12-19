@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
 #: Family aliases both surfaces accept, longest-lived family first.
@@ -488,6 +488,27 @@ def canonical_claude_id(model_id: str) -> str | None:
     comparable = model_id.strip().lower()
     index = comparable.rfind(_CANONICAL_ID_PREFIX)
     return comparable[index:] if index != -1 else None
+
+
+def matches_claude_model(
+    current: str | None,
+    expected: Collection[str],
+    unmarked_expected: Collection[str] = (),
+    *,
+    bound_model: bool = False,
+) -> bool:
+    """Match Claude's persisted or reported spelling of a requested model."""
+    return bool(
+        current
+        and (
+            current in expected
+            or (not bound_model and canonical_claude_id(current) in expected)
+            or (
+                not current.lower().endswith("[1m]")
+                and normalized_model_id(current) in unmarked_expected
+            )
+        )
+    )
 
 
 def served_canonical_overrides(model_ids: Iterable[str]) -> dict[str, str]:
