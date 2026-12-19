@@ -587,6 +587,10 @@
           });
         });
       }
+      if (settings.tickets) {
+        // Replaces the seeded tickets, so a test can change what later reads see.
+        state.seed.tickets = clone(settings.tickets);
+      }
       if (typeof settings.hidden === 'boolean') {
         state.hidden = settings.hidden;
         if (state.port) state.port.postMessage({ v: 1, kind: 'event', event: 'ui.visibility', hidden: settings.hidden });

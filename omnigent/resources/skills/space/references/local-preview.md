@@ -154,6 +154,7 @@ A JSON list, run in order in each rendering. Each step is one key:
   - `hidden`: `true` or `false` sends the SDK's visibility event, and ticket reads fail `UNAVAILABLE`
     while it is `true`, as in the app. `ticketConsent`: `"granted"` or `"denied"` for later ticket reads.
     A ticket read error is `failures` with method `tickets.v1.summary` or `tickets.v1.list`;
+  - `tickets`: a new `tickets` seed (`stages` and `items`) that later ticket reads answer from.
   - `height`: the frame's height in pixels. It stays until a step asks for `"auto"`, which goes back
     to sizing the frame to its content (the default).
 

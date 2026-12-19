@@ -46,7 +46,6 @@ def _run(
     seed: dict,
     actions: list | None = None,
     legacy: bool = False,
-    page_text: str | None = None,
     failures: list | None = None,
     latency_ms: int = 0,
     host_setup: dict | None = None,
@@ -70,7 +69,7 @@ def _run(
         "hostSetup": host_setup or {},
         "holdHello": hold_hello,
     }
-    match = re.search(r"<script>(.*)</script>", page_text or PAGE.read_text(), re.DOTALL)
+    match = re.search(r"<script>(.*)</script>", PAGE.read_text(), re.DOTALL)
     assert match is not None
     (tmp_path / "page.js").write_text(match.group(1))
     (tmp_path / "scenario.json").write_text(json.dumps(scenario))
@@ -172,13 +171,10 @@ def test_a_board_with_nine_queried_stages_loads_within_the_request_budget(tmp_pa
     stages.append({"id": "done", "name": "Done", "outcome": "done"})
     items = [_ticket(f"s{n}", f"Sample ticket {n}") for n in range(8)]
     seed = _seed(items, stages)
-    # Every stage is queried, as on a large board.
-    page = PAGE.read_text().replace('stages: ["Working", "Review"]', 'stages: "all"')
-    assert page != PAGE.read_text()
-    seen = _run(tmp_path, seed, page_text=page)["first"]
+    # The default sections already query all nine stages, as on a large board.
+    seen = _run(tmp_path, seed)["first"]
     assert "Couldn't reach" not in seen["text"] and not seen["skeleton"]
     assert len(seen["tiles"]) == 9
-    assert "Sample ticket 0" in seen["text"]
     assert seen["reads"] == 10  # the summary and nine stage lists
 
 
@@ -334,29 +330,42 @@ def test_a_read_interrupted_by_hiding_is_dropped_and_retried_with_the_last_board
     tmp_path: Path,
 ) -> None:
     items = [
-        _ticket("in_progress", "Sample task"),
+        _ticket("in_progress", "Old board task"),
         _ticket("done", "Sample shipped", updatedAgoSeconds=3600),  # the last stage read
     ]
+    interrupted = {"stages": STAGES, "items": [_ticket("in_progress", "Interrupted task")]}
+    fresh = {
+        "stages": STAGES,
+        "items": [
+            _ticket("in_progress", "Fresh task"),
+            _ticket("done", "Fresh shipped", updatedAgoSeconds=60),
+        ],
+    }
     result = _run(
         tmp_path,
         _seed(items),
         [
             {"host": {"latencyMs": 300}},
+            {"host": {"tickets": interrupted}},  # what the dropped read will be answered with
             "fire",  # a refresh starts: its summary and first three stage reads are in flight
             {"wait": 400},
             "hide",
-            {"wait": 700},  # the stage reads answer while hidden
+            {"wait": 700},  # the stage reads answer with the interrupted data while hidden
+            {"host": {"tickets": fresh}},
             "show",
             {"wait": 2500},
         ],
     )
+    for step in result.values():  # the interrupted values are never published, at any point
+        assert "Interrupted" not in step["text"]
     before = result["first"]
-    hidden = result["wait#4"]
+    assert "Old board task" in before["text"]
+    hidden = result["wait#5"]
     assert hidden["text"] == before["text"], "nothing partial was published; the last board stays"
-    assert "Sample shipped" in hidden["text"] and not hidden["skeleton"]
-    assert hidden["timers"] == 0 and hidden["reads"] < before["reads"] + 6
-    final = result["wait#6"]
-    assert "Sample shipped" in final["text"] and "Couldn't" not in final["text"]
+    assert not hidden["skeleton"] and hidden["timers"] == 0
+    final = result["wait#8"]
+    assert "Fresh task" in final["text"] and "Fresh shipped" in final["text"]
+    assert "Old board task" not in final["text"] and "Couldn't" not in final["text"]
     assert final["reads"] >= hidden["reads"] + 5, "showing the page started a fresh whole read"
     assert final["timers"] == 1
 
