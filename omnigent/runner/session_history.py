@@ -12,11 +12,14 @@ from typing import Any, Protocol, cast
 import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.entities.conversation import COMPACTION_SUMMARY_REPLAY_PROMPT
+from omnigent.inner.executor import INTERRUPTION_MARKER_TEXT
 from omnigent.runner.app_support import (
     _resolve_forwarded_message_content,
     _SpecEntry,
 )
 from omnigent.runner.native import _unwrap_resolved_spec
+from omnigent.runtime.prompt import agent_message_content
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -38,6 +41,23 @@ class SessionHistory:
     handle_harness_compaction: Callable[[str, _JsonObject], Coroutine[Any, Any, bool]]
     load_history_as_input: _LoadHistoryAsInputFn
     seed_last_server_item_id: Callable[[str], Coroutine[Any, Any, None]]
+
+
+# The user-role item Stop appends; it closes the turn rather than asking for one.
+CANCELLATION_MARKER_TEXT = INTERRUPTION_MARKER_TEXT
+
+
+def is_cancellation_marker(item: dict[str, object]) -> bool:
+    """Whether *item* is the marker Stop appends to a session's history."""
+    content = item.get("content")
+    return (
+        item.get("type") == "message"
+        and item.get("role") == "user"
+        and isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("text") == CANCELLATION_MARKER_TEXT
+    )
 
 
 def build_session_history(
@@ -132,6 +152,15 @@ def build_session_history(
             page_items = page.get("data", [])
             if not page_items:
                 break
+            compaction_idx: int | None = None
+            for index, item in enumerate(page_items):
+                if item.get("type") == "compaction" and (
+                    drop_item_id is None or item.get("id") != drop_item_id
+                ):
+                    compaction_idx = index
+            if compaction_idx is not None:
+                all_items.clear()
+                page_items = page_items[compaction_idx:]
             all_items.extend(page_items)
             last_id = page_items[-1].get("id")
             if last_id:
@@ -179,11 +208,7 @@ def build_session_history(
                         "content": [
                             {
                                 "type": "input_text",
-                                "text": (
-                                    "[Automatically generated summary of prior "
-                                    "conversation context.]\n\n"
-                                    "Please provide a summary of our conversation so far."
-                                ),
+                                "text": COMPACTION_SUMMARY_REPLAY_PROMPT,
                             }
                         ],
                     }
@@ -219,7 +244,8 @@ def build_session_history(
                     {
                         "type": "message",
                         "role": item.get("role", "user"),
-                        "content": item.get("content", []),
+                        "content": agent_message_content(item),
+                        "id": item.get("id"),
                     }
                 )
             elif item_type == "function_call":
@@ -345,11 +371,7 @@ def build_session_history(
                     "content": [
                         {
                             "type": "input_text",
-                            "text": (
-                                "[Automatically generated summary of prior "
-                                "conversation context.]\n\n"
-                                "Please provide a summary of our conversation so far."
-                            ),
+                            "text": COMPACTION_SUMMARY_REPLAY_PROMPT,
                         }
                     ],
                 },
@@ -367,14 +389,6 @@ def build_session_history(
         return True
 
     _CANCELLATION_TOOL_OUTPUT = "[Cancelled — tool execution was interrupted.]"
-    _CANCELLATION_MARKER_TEXT = (
-        "[System: interrupted]\n"
-        "The user interrupted and abandoned their previous request (the user "
-        "message immediately before this one). Do not resume or act on that "
-        "interrupted request unless the user asks for it again; treat the next "
-        "user message as the current instruction. The preceding assistant "
-        "message may be incomplete."
-    )
 
     def _append_cancellation_items(conv_id: str) -> None:
         history = _session_histories.get(conv_id, [])
@@ -417,7 +431,7 @@ def build_session_history(
             "content": [
                 {
                     "type": "input_text",
-                    "text": _CANCELLATION_MARKER_TEXT,
+                    "text": INTERRUPTION_MARKER_TEXT,
                 }
             ],
         }
