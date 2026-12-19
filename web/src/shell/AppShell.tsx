@@ -1,4 +1,5 @@
 import { onEmbeddedFallback, routedByRelay } from "@/lib/macChrome";
+import { useRevealChromeBrowserOnMacChrome } from "./useRevealChromeBrowserOnMacChrome";
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -2706,6 +2707,7 @@ function AppShellImpl() {
       unsubscribeFallback();
     };
   }, [conversationId, handleRightRailTabChange, setRightPanelOpenAnimated, revealTabsSidebar]);
+  useRevealChromeBrowserOnMacChrome(conversationId);
   // An agent opening or selecting a tab (browser_tabs) surfaces the pane.
   useRevealBrowserOnAgentTabs(conversationId, (request) => {
     if (tabsModeRef.current) {
