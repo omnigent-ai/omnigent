@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from tests._helpers.session import (
     post_session_bundle,
     send_user_text,
 )
-from tests.e2e.conftest import get_mock_requests, set_fallback_mock_llm
+from tests.e2e.conftest import configure_mock_llm, get_mock_requests, set_fallback_mock_llm
 
 _SERVER_BOOTSTRAP = """
 import json, os
@@ -33,8 +34,10 @@ from omnigent.server.smart_routing import RoutingResult
 class Router:
     async def route(self, message, available_models):
         Path(os.environ['KPI3_ROUTING_OFFER_FILE']).write_text(json.dumps(available_models))
-        model = os.environ.get('ROUTING_TEST_MODEL', 'databricks-gpt-5-4-nano')
-        return RoutingResult(model=model, rationale='short task')
+        return RoutingResult(
+            model=os.environ.get('ROUTING_TEST_MODEL', 'databricks-gpt-5-4-nano'),
+            rationale='short task',
+        )
 
 backend.backends_from_caps = lambda caps: backend.RoutingBackends(local=Router())
 from omnigent.cli import main
@@ -142,7 +145,7 @@ def test_native_turn_survives_an_unsupported_automatic_model_verdict(
 
 
 def _wait_for_answer(
-    client: httpx.Client, session: str, answer: str, log_tail: Any
+    client: httpx.Client, session: str, answer: str, log_tail: Callable[[], str]
 ) -> dict[str, Any]:
     deadline = time.monotonic() + 90
     while True:
@@ -162,25 +165,32 @@ def _wait_for_answer(
         time.sleep(0.1)
 
 
-def _codex_with_managed_model(root: Path, model: str) -> Path:
-    """Return a codex launcher that sees a system managed config pinning *model*."""
+def codex_with_managed_config(root: Path, managed_model: str | None) -> Path:
+    """Return a codex launcher whose ``/etc/codex`` holds only a managed pin of *managed_model*."""
     root.mkdir()
-    managed = root / "managed_config.toml"
-    # The acknowledged upgrade notice keeps the TUI from stopping on a migration prompt.
-    managed.write_text(f'model = "{model}"\n[notice.model_migrations]\n"{model}" = "gpt-6-sol"\n')
     mounts = ["--die-with-parent", "--dev-bind", "/", "/", "--tmpfs", "/etc"]
     for entry in sorted(os.listdir("/etc")):
         if entry != "codex":
             mounts += ["--ro-bind-try", f"/etc/{entry}", f"/etc/{entry}"]
-    mounts += ["--dir", "/etc/codex", "--ro-bind", str(managed), "/etc/codex/managed_config.toml"]
+    if managed_model is not None:
+        managed = root / "managed_config.toml"
+        # An acknowledged upgrade notice keeps the TUI from stopping on a migration prompt.
+        managed.write_text(
+            f'model = "{managed_model}"\n'
+            f'[notice.model_migrations]\n"{managed_model}" = "gpt-6-sol"\n'
+        )
+        mounts += [
+            "--dir",
+            "/etc/codex",
+            "--ro-bind",
+            str(managed),
+            "/etc/codex/managed_config.toml",
+        ]
     probe = subprocess.run(
-        ["bwrap", *mounts, "--", "cat", "/etc/codex/managed_config.toml"],
-        capture_output=True,
-        text=True,
-        timeout=10,
+        ["bwrap", *mounts, "--", "true"], capture_output=True, text=True, timeout=10
     )
     if probe.returncode != 0:
-        pytest.skip(f"bwrap cannot mount a stand-in /etc/codex: {probe.stderr.strip()}")
+        pytest.skip(f"bwrap cannot give Codex a stand-in /etc: {probe.stderr.strip()}")
     launcher = root / "codex"
     command = shlex.join(["bwrap", *mounts, "--", str(shutil.which("codex"))])
     launcher.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
@@ -188,7 +198,7 @@ def _codex_with_managed_model(root: Path, model: str) -> Path:
     return launcher
 
 
-def _seed_codex_model_catalog(home: Path, slugs: tuple[str, ...]) -> None:
+def seed_codex_model_catalog(home: Path, slugs: tuple[str, ...]) -> None:
     """List *slugs* in Codex's catalog; routing only applies picks the host can run."""
     bundled = json.loads(
         subprocess.run(
@@ -216,7 +226,17 @@ def _seed_codex_model_catalog(home: Path, slugs: tuple[str, ...]) -> None:
     (home / "config.toml").write_text(f"model_catalog_json = {json.dumps(str(catalog))}\n")
 
 
-def _last_user_text(request: dict[str, Any]) -> str:
+def mock_provider_config(config_home: Path, mock_url: str) -> None:
+    config_home.mkdir()
+    provider = {
+        "kind": "key",
+        "default": ["openai"],
+        "openai": {"base_url": f"{mock_url}/v1", "api_key": "mock-key", "wire_api": "responses"},
+    }
+    (config_home / "config.yaml").write_text(json.dumps({"providers": {"routing-test": provider}}))
+
+
+def last_user_text(request: dict[str, Any]) -> str:
     texts = [
         block.get("text", "")
         for item in request.get("input") or []
@@ -227,42 +247,35 @@ def _last_user_text(request: dict[str, Any]) -> str:
     return texts[-1].strip() if texts else ""
 
 
+ROUTED_MODEL, MANAGED_MODEL = "gpt-5.6-luna", "gpt-5.6-sol"
+TURNS = (
+    ("hi there", "Hi there! How can I help today?"),
+    ("what can you do?", "I can inspect code, run commands and write tests."),
+)
+
+
 @pytest.mark.skipif(
     shutil.which("codex") is None or shutil.which("tmux") is None or shutil.which("bwrap") is None,
     reason="requires native Codex, tmux and bwrap",
 )
-@pytest.mark.timeout(240)
-def test_routed_model_runs_the_turn_under_a_managed_codex_model(
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    "managed_model", [None, MANAGED_MODEL], ids=["no-managed-config", "managed-config-model"]
+)
+def test_routed_model_runs_every_turn_of_a_new_native_codex_session(
     tmp_path: Path,
     isolated_mock_llm_server_url: str,
+    managed_model: str | None,
 ) -> None:
-    routed, managed, prompt = "gpt-5.6-luna", "gpt-5.6-sol", "hi there"
-    answer = "MANAGED_PIN_ROUTED_TURN"
-    set_fallback_mock_llm(isolated_mock_llm_server_url, "default", answer)
-    codex = _codex_with_managed_model(tmp_path / "managed", managed)
+    set_fallback_mock_llm(isolated_mock_llm_server_url, "default", "UNSCRIPTED")
+    for prompt, answer in TURNS:
+        configure_mock_llm(isolated_mock_llm_server_url, [{"text": answer}], match=prompt)
+    codex = codex_with_managed_config(tmp_path / "codex", managed_model)
     config_home = tmp_path / "config"
-    config_home.mkdir()
-    (config_home / "config.yaml").write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "routing-test": {
-                        "kind": "key",
-                        "default": ["openai"],
-                        "openai": {
-                            "base_url": f"{isolated_mock_llm_server_url}/v1",
-                            "api_key": "mock-key",
-                            "wire_api": "responses",
-                        },
-                    }
-                }
-            }
-        )
-    )
+    mock_provider_config(config_home, isolated_mock_llm_server_url)
     source = tmp_path / "source-home"
     source.mkdir()
-    _seed_codex_model_catalog(source, (routed, managed))
-    offered = tmp_path / "offered.json"
+    seed_codex_model_catalog(source, (ROUTED_MODEL, MANAGED_MODEL))
     common = {
         "OMNIGENT_CONFIG_HOME": str(config_home),
         "OMNIGENT_HARNESS_TMP_PARENT": os.environ.get("OMNIGENT_HARNESS_TMP_PARENT"),
@@ -272,8 +285,8 @@ def test_routed_model_runs_the_turn_under_a_managed_codex_model(
         server_bootstrap=_SERVER_BOOTSTRAP,
         server_env={
             **common,
-            "KPI3_ROUTING_OFFER_FILE": str(offered),
-            "ROUTING_TEST_MODEL": routed,
+            "KPI3_ROUTING_OFFER_FILE": str(tmp_path / "offered.json"),
+            "ROUTING_TEST_MODEL": ROUTED_MODEL,
         },
     ) as stack:
         stack.start_host(
@@ -285,7 +298,12 @@ def test_routed_model_runs_the_turn_under_a_managed_codex_model(
             },
             cwd=stack.workspace,
         )
-        with httpx.Client(base_url=stack.base_url, trust_env=False, timeout=30) as client:
+        with httpx.Client(
+            base_url=stack.base_url,
+            trust_env=False,
+            timeout=30,
+            headers={"x-omnigent-background-session-titles": "off"},
+        ) as client:
             agents = client.get("/v1/agents")
             agents.raise_for_status()
             agent_id = next(
@@ -293,6 +311,7 @@ def test_routed_model_runs_the_turn_under_a_managed_codex_model(
                 for agent in agents.json()["data"]
                 if agent["name"] == "codex-native-ui"
             )
+            # The request the new-session screen sends when Smart Routing is the Codex model.
             created = client.post(
                 "/v1/sessions",
                 json={
@@ -300,22 +319,28 @@ def test_routed_model_runs_the_turn_under_a_managed_codex_model(
                     "host_id": stack.host_id,
                     "workspace": str(stack.workspace),
                     "cost_control_mode_override": "on",
-                    "smart_routing_message": prompt,
+                    "smart_routing_message": TURNS[0][0],
                 },
                 timeout=120,
             )
             created.raise_for_status()
             session = created.json()["id"]
-            send_user_text(client, session_id=session, text=prompt)
-            snapshot = _wait_for_answer(client, session, answer, stack.log_tail)
-            assert offered.exists(), stack.log_tail()
-            assert snapshot["model_override"] == routed, snapshot["model_override"]
+            for prompt, answer in TURNS:
+                send_user_text(client, session_id=session, text=prompt)
+                snapshot = _wait_for_answer(client, session, answer, stack.log_tail)
+            assert snapshot["model_override"] == ROUTED_MODEL, snapshot["model_override"]
             requests = get_mock_requests(isolated_mock_llm_server_url)
-            turn_models = [
-                request.get("model") for request in requests if _last_user_text(request) == prompt
-            ]
-            assert turn_models, [request.get("model") for request in requests]
-            assert set(turn_models) == {routed}, turn_models
+            turn_models = {
+                prompt: sorted(
+                    {
+                        request.get("model")
+                        for request in requests
+                        if last_user_text(request) == prompt
+                    }
+                )
+                for prompt, _ in TURNS
+            }
+            assert turn_models == {prompt: [ROUTED_MODEL] for prompt, _ in TURNS}, turn_models
 
 
 @pytest.mark.skipif(
