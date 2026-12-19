@@ -542,14 +542,14 @@ async def test_claude_native_title_uses_tool_free_print_mode(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-key")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
     for name in RUNNER_AUTH_SECRET_ENV_VARS:
         monkeypatch.setenv(name, "runner-secret")
     captured: dict[str, Any] = {}
-    claude_config = ClaudeNativeUcodeConfig(
+    claude_config = ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
         api_key_helper="printf token",
         model_overrides={
@@ -562,7 +562,7 @@ async def test_claude_native_title_uses_tool_free_print_mode(
     lookup_release = threading.Event()
     loop_progressed: list[bool] = []
 
-    def resolve_config(*, spec: object = None) -> ClaudeNativeUcodeConfig:
+    def resolve_config(*, spec: object = None) -> ClaudeNativeLaunchConfig:
         assert spec is None
         loop.call_soon_threadsafe(lookup_started.set)
         loop_progressed.append(lookup_release.wait(timeout=1.0))

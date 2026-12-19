@@ -2498,7 +2498,7 @@ def test_build_hook_settings_omits_apikeyhelper_when_none(
 ) -> None:
     """A ``None`` api_key_helper writes no ``apiKeyHelper`` (the Bedrock path).
 
-    ``ClaudeNativeUcodeConfig.api_key_helper`` is now Optional and the Bedrock
+    ``ClaudeNativeLaunchConfig.api_key_helper`` is now Optional and the Bedrock
     config returns ``None`` (Bedrock authenticates from AWS_BEARER_TOKEN_BEDROCK,
     not an apiKeyHelper). The settings writer must omit the key for ``None`` and
     never write the string ``"None"`` — a regression to an unconditional

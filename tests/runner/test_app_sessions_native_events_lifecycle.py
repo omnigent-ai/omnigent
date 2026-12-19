@@ -1915,7 +1915,7 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     marked, both reads agree (the second is the session cache), and the
     launch-time config resolution is shared — the spec resolves once.
     """
-    from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeLaunchConfig
     from tests.runner.conftest import REAL_CLAUDE_LAUNCH_CATALOG
 
     monkeypatch.setattr(
@@ -1924,7 +1924,7 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     conv_id = "6a416804870ed618cc8908f5cebab937"
     claude_spec = _harness_spec("claude-native")
 
-    config = ClaudeNativeUcodeConfig(
+    config = ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-4-10",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": "system.ai.claude-haiku-4-5",
@@ -1934,7 +1934,7 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     )
     resolved_specs: list[AgentSpec | None] = []
 
-    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
+    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeLaunchConfig:
         resolved_specs.append(spec)
         return config
 
@@ -2044,7 +2044,7 @@ async def test_claude_native_model_options_refresh_the_bridge_vocabulary(
     of leaving them to spell switches the pane cannot make.
     """
     from omnigent.harnesses.claude_native import bridge as claude_bridge
-    from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeLaunchConfig
     from tests.runner.conftest import REAL_CLAUDE_LAUNCH_CATALOG
 
     monkeypatch.setattr(
@@ -2055,7 +2055,9 @@ async def test_claude_native_model_options_refresh_the_bridge_vocabulary(
 
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.resolve_native_claude_config",
-        lambda *, spec: ClaudeNativeUcodeConfig(env={}, api_key_helper="printf token", model=None),
+        lambda *, spec: ClaudeNativeLaunchConfig(
+            env={}, api_key_helper="printf token", model=None
+        ),
     )
 
     async def _probe(claude_config: object) -> ClaudeModelProbe:
@@ -2133,7 +2135,7 @@ async def test_claude_native_model_options_serves_probe_rows_after_pending(
     lifetime. The store's single-flight probe survives the inline wait
     expiring — the second read joins it instead of restarting it.
     """
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
     from tests.runner.conftest import REAL_CLAUDE_LAUNCH_CATALOG
 
     monkeypatch.setattr(
@@ -2143,7 +2145,7 @@ async def test_claude_native_model_options_serves_probe_rows_after_pending(
     conv_id = "9c527915981fe729dd9a19a6dfcbca49"
     claude_spec = _harness_spec("claude-native")
 
-    config = ClaudeNativeUcodeConfig(
+    config = ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-4-10"},
         api_key_helper="printf token",
         model="system.ai.claude-opus-4-10",
@@ -2250,12 +2252,12 @@ async def test_claude_native_model_options_config_error_is_not_retryable(
     """
     import click
 
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
 
     conv_id = "7b527915981fe729dd9a19a6dfcbca48"
     claude_spec = _harness_spec("claude-native")
 
-    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
+    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeLaunchConfig:
         del spec
         raise click.ClickException("Databricks profile 'p' exposes no Claude model services.")
 
@@ -2311,7 +2313,7 @@ async def test_claude_native_model_options_expire_and_reread_the_store(
     """
     from omnigent.harnesses.claude_native.main import (
         ClaudeModelProbe,
-        ClaudeNativeUcodeConfig,
+        ClaudeNativeLaunchConfig,
         claude_catalog_fingerprint,
     )
     from omnigent.models import model_catalog_store
@@ -2326,13 +2328,13 @@ async def test_claude_native_model_options_expire_and_reread_the_store(
     conv_id = "8c1f2e3d4a5b46c7d8e9f0a1b2c3d4e5"
     claude_spec = _harness_spec("claude-native")
 
-    config = ClaudeNativeUcodeConfig(
+    config = ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-4-10"},
         api_key_helper="printf token",
         model="system.ai.claude-opus-4-10",
     )
 
-    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
+    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeLaunchConfig:
         del spec
         return config
 
@@ -2416,7 +2418,7 @@ async def test_claude_native_model_options_retire_when_a_launch_records_its_conf
     the config a launch resolved must retire rows listed under the previous
     one rather than serving them until the cache TTL passes.
     """
-    from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeLaunchConfig
     from tests.runner.conftest import REAL_CLAUDE_LAUNCH_CATALOG
 
     monkeypatch.setattr(
@@ -2425,14 +2427,14 @@ async def test_claude_native_model_options_retire_when_a_launch_records_its_conf
     conv_id = "9d2e3f4a5b6c47d8e9f0a1b2c3d4e5f6"
     claude_spec = _harness_spec("claude-native")
 
-    def _config(model: str) -> ClaudeNativeUcodeConfig:
-        return ClaudeNativeUcodeConfig(
+    def _config(model: str) -> ClaudeNativeLaunchConfig:
+        return ClaudeNativeLaunchConfig(
             env={"ANTHROPIC_DEFAULT_OPUS_MODEL": model},
             api_key_helper="printf token",
             model=model,
         )
 
-    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
+    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeLaunchConfig:
         del spec
         return _config("system.ai.claude-opus-4-10")
 
@@ -2440,7 +2442,7 @@ async def test_claude_native_model_options_retire_when_a_launch_records_its_conf
         "omnigent.harnesses.claude_native.main.resolve_native_claude_config", _resolve
     )
 
-    async def _probe(claude_config: ClaudeNativeUcodeConfig) -> ClaudeModelProbe:
+    async def _probe(claude_config: ClaudeNativeLaunchConfig) -> ClaudeModelProbe:
         return ClaudeModelProbe(
             alias_rows=[{"id": "opus", "model": claude_config.model, "displayName": "Opus"}],
             default_model=claude_config.model,

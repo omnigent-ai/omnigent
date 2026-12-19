@@ -386,6 +386,64 @@ def test_host_daemon_env_preserves_gcloud_adc_selectors(
     assert {name: env.get(name) for name in _GCLOUD_ADC_ENV} == _GCLOUD_ADC_ENV
 
 
+# Azure identity selectors for the Azure default credential chain (Microsoft
+# Foundry with Entra ID). Workload identity points at a projected token file;
+# Container Apps managed identity uses a container-local token endpoint.
+# AZURE_CLIENT_SECRET is a live credential and must stay stripped.
+_AZURE_IDENTITY_ENV: Final = {
+    "AZURE_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
+    "AZURE_TENANT_ID": "00000000-0000-0000-0000-000000000002",
+    "AZURE_FEDERATED_TOKEN_FILE": "/var/run/secrets/azure/tokens/azure-identity-token",
+    "AZURE_AUTHORITY_HOST": "https://login.microsoftonline.com/",
+    "AZURE_CONFIG_DIR": "/home/alice/.azure",
+    "IDENTITY_ENDPOINT": "http://localhost:42356/msi/token",
+    "IDENTITY_HEADER": "container-local-header",
+}
+
+
+@pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
+def test_host_daemon_env_preserves_azure_identity_selectors(
+    monkeypatch: pytest.MonkeyPatch,
+    server_url: str | None,
+) -> None:
+    """Azure identity selectors survive the CLI→daemon strip; client secrets do not."""
+    # Given
+    for name, value in _AZURE_IDENTITY_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("AZURE_CLIENT_SECRET", "must-not-forward")
+
+    # When
+    env = _build_host_daemon_env(server_url=server_url)
+
+    # Then
+    assert {name: env.get(name) for name in _AZURE_IDENTITY_ENV} == _AZURE_IDENTITY_ENV
+    assert "AZURE_CLIENT_SECRET" not in env
+
+
+def test_runner_env_preserves_azure_identity_selectors() -> None:
+    """Azure identity selectors survive the daemon→runner strip; client secrets do not."""
+    # Given
+    base_env = {
+        "PATH": "/usr/bin",
+        **_AZURE_IDENTITY_ENV,
+        "AZURE_CLIENT_SECRET": "must-not-forward",
+    }
+
+    # When
+    env = _build_runner_env(
+        base_env,
+        server_url=_REMOTE_SERVER_URL,
+        runner_id="runner_azure",
+        binding_token="binding-azure",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+
+    # Then
+    assert {name: env.get(name) for name in _AZURE_IDENTITY_ENV} == _AZURE_IDENTITY_ENV
+    assert "AZURE_CLIENT_SECRET" not in env
+
+
 def test_runner_env_preserves_gcloud_adc_selectors() -> None:
     """The gcloud ADC selectors survive the daemon→runner strip.
 
