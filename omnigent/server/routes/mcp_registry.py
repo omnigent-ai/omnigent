@@ -47,11 +47,11 @@ def create_mcp_registry_router(
         ids = sorted(entry.id for entry in registry.services.values() if entry.permits(user_id))
         start = bisect_right(ids, after)
         page = ids[start : start + limit]
-        for service_id in page:
-            entry = registry.services[service_id]
-            connected = await asyncio.to_thread(
-                registry.connected, entry, user_id, request.app.state
-            )
+        entries = [registry.services[service_id] for service_id in page]
+        states = await asyncio.gather(
+            *(registry.check_connection(entry, user_id, request.app.state) for entry in entries)
+        )
+        for entry, connected in zip(entries, states, strict=True):
             data.append(
                 {
                     "id": entry.id,
