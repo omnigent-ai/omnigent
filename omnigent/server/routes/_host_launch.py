@@ -24,10 +24,11 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.entities import Conversation
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
@@ -144,7 +145,11 @@ def resolve_host_owner(
     :raises HTTPException: 404 if the host is unknown; 403 if it is
         owned by a different user.
     """
-    host = host_store.get_host(host_id)
+    return require_host_owner(host_store.get_host(host_id), user_id=user_id)
+
+
+def require_host_owner(host: Host | None, *, user_id: str | None) -> Host:
+    """Apply the same ownership check to single and batch-loaded hosts."""
     if host is None:
         raise HTTPException(status_code=404, detail="host not found")
     if user_id is not None and host.user_id != user_id:
@@ -174,6 +179,22 @@ def _deployment_is_sharded() -> bool:
     return _host_sharded
 
 
+def routed_slice_key(request: Request) -> str | None:
+    """Return the slice key that routed *request*, or ``None`` when unkeyed.
+
+    Ingress reads the slice-key header and falls back to the ``omnigent_slice_key``
+    query parameter when the header is empty.
+
+    :param request: The inbound request.
+    :returns: The key, e.g. ``"a1b2c3d4..."``, or ``None``.
+    """
+    return (
+        request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+        or request.query_params.get("omnigent_slice_key")
+        or None
+    )
+
+
 def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentError:
     """Classify a "host not on this replica" miss for a host-scoped route.
 
@@ -184,8 +205,8 @@ def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentErr
     dispatch. Tell the two apart from the host record the caller already loaded:
 
     - **sharded** deployment and still **live** (online + fresh heartbeat) → up
-      on some replica, just not here → :data:`~ErrorCode.WRONG_REPLICA` (400) so
-      the client re-addresses WITHOUT the key.
+      on some replica, just not here → :class:`WrongReplicaError` (400) so the
+      client re-addresses with the slice key the response names.
     - otherwise → genuinely unreachable here → ``CONFLICT`` (409).
 
     On a single-replica deployment the local registry is authoritative: an
@@ -206,7 +227,7 @@ def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentErr
     if sharded is None:
         sharded = _deployment_is_sharded()
     if sharded and host_is_live(host):
-        return OmnigentError("host is on another replica", code=ErrorCode.WRONG_REPLICA)
+        return WrongReplicaError("host is on another replica", host_id=host.host_id)
     return OmnigentError("host is offline", code=ErrorCode.CONFLICT)
 
 
@@ -294,6 +315,7 @@ def resolve_host_launch(
             bind=False,
             sandbox_provider=host.sandbox_provider,
             user_id=host.user_id,
+            host=host,
         )
 
     return HostLaunchTarget(host=host, conn=conn, conv=conv)
