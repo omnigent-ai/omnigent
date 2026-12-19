@@ -888,6 +888,8 @@ class ExecutorAdapter(HarnessApp):
                 continue
             if ctx.cancelled.is_set():
                 return
+            # Set when the harness may hold the message without confirming it.
+            unconfirmed = False
             try:
                 with (
                     input_delivery_scope(
@@ -904,9 +906,15 @@ class ExecutorAdapter(HarnessApp):
                             self._session_key, content
                         )
                         outcome = "executor_accepted" if accepted else "executor_refused"
-                    except InjectionDeliveryAmbiguous:
+                    except InjectionDeliveryAmbiguous as exc:
                         # The harness may already hold the message; resending could duplicate it.
-                        accepted, outcome = True, "executor_ambiguous"
+                        # Its text can quote the harness's screen, so only its type is logged.
+                        _logger.warning(
+                            "Live message delivery is ambiguous (%s); not resending: %s",
+                            type(exc).__name__,
+                            "executor_ambiguous",
+                        )
+                        accepted, outcome, unconfirmed = True, "executor_ambiguous", True
                     except BaseException as exc:
                         log_input_event(
                             _logger,
@@ -943,6 +951,7 @@ class ExecutorAdapter(HarnessApp):
                     InjectionConsumedEvent(
                         type="injection.consumed",
                         injection_id=injection_id,
+                        delivery_unconfirmed=unconfirmed,
                     )
                 )
 
