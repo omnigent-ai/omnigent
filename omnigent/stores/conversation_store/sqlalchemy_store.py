@@ -8898,6 +8898,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         created_by: str | None = None,
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -9045,9 +9046,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param created_by: Identity of the forking user, recorded on the
             cloned session-scoped agent (when a clone is created) so its
             code can only be mutated by the owner. ``None`` in single-user
-            mode, or when the fork binds an existing agent (no clone). A fork
-            by someone other than the source tree's owner gets the
-            foreign-input mark, since its history is another person's input.
+            mode, or when the fork binds an existing agent (no clone).
         :param conversation_id: Id for the fork, chosen by a caller that must
             be able to remove it even if this call is interrupted; ``None``
             generates one.
@@ -9056,6 +9055,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             metadata. Its copied items get ids starting with the fork's first
             ``SIDE_CHAT_COPY_ID_PREFIX_LEN`` id characters, so the side chat can
             hide them.
+        :param forked_by_owner: Whether the forking user owns the source's tree,
+            decided by the caller while Mac Chrome provenance is tracked. ``False``
+            gives the fork the foreign-input mark, since its history is another
+            person's input; ``True`` marks it only when the source's root is
+            marked. ``None`` (tracking off) reads nothing beyond the source's own
+            labels.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
@@ -9094,6 +9099,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             file_id_map=file_id_map,
             created_by=created_by,
             side_chat_parent_id=side_chat_parent_id,
+            forked_by_owner=forked_by_owner,
         )
 
     def _fork_conversation_with_id(
@@ -9129,6 +9135,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         file_id_map: Mapping[str, str] | None = None,
         created_by: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
     ) -> Conversation:
         """Body of :meth:`fork_conversation` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -9579,33 +9586,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not (source_workspace_missing and key.startswith("omnigent.last_task_error_"))
             }
             # Someone other than the owner reached the source's tree (its root carries every
-            # mark), and the fork inherits that history: it keeps the embedded browser too.
-            if FOREIGN_INPUT_LABEL_KEY not in fork_labels and (
-                source.root_conversation_id != source_conversation_id
-                and _fetch_labels(
-                    session, source.root_conversation_id, keys=(FOREIGN_INPUT_LABEL_KEY,)
-                )
-            ):
-                fork_labels[FOREIGN_INPUT_LABEL_KEY] = "1"
-            # A fork by someone other than the source tree's owner (a reader, or anyone a
-            # public link lets in) holds another person's input from its first turn.
-            if FOREIGN_INPUT_LABEL_KEY not in fork_labels and created_by is not None:
-                from omnigent.server.auth import LEVEL_OWNER
-
-                # The root's owner grants, a handful at most; none on a server without
-                # permissions, where every caller is the owner.
-                source_owners = (
-                    session.execute(
-                        select(SqlSessionPermission.user_id)
-                        .where(SqlSessionPermission.workspace_id == current_workspace_id())
-                        .where(SqlSessionPermission.conversation_id == source.root_conversation_id)
-                        .where(SqlSessionPermission.level >= LEVEL_OWNER)
-                        .limit(8)
+            # mark), or forks it, and the fork inherits that history: it keeps the embedded
+            # browser too.
+            if forked_by_owner is not None and FOREIGN_INPUT_LABEL_KEY not in fork_labels:
+                if not forked_by_owner or (
+                    source.root_conversation_id != source_conversation_id
+                    and _fetch_labels(
+                        session, source.root_conversation_id, keys=(FOREIGN_INPUT_LABEL_KEY,)
                     )
-                    .scalars()
-                    .all()
-                )
-                if source_owners and created_by not in source_owners:
+                ):
                     fork_labels[FOREIGN_INPUT_LABEL_KEY] = "1"
             source_workspace = source_meta_ref.workspace if source_meta_ref else None
             source_ext_session = source_meta_ref.external_session_id if source_meta_ref else None

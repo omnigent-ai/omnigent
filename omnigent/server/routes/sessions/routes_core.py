@@ -175,6 +175,7 @@ from omnigent.server.routes._errors import (
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
+from omnigent.server.routes._mac_chrome_input import mac_chrome_on
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
@@ -6972,6 +6973,17 @@ def register_core_routes(
                     _delete_stored_session_bundle_after_failure, artifact_store, clone_location
                 )
 
+        # Mac Chrome provenance, read only while it's tracked: a fork by anyone but the
+        # source tree's owner holds another person's input.
+        forked_by_owner: bool | None = None
+        if mac_chrome_on(request):
+            forked_by_owner = await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
+                source,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
         try:
             new_conv = await asyncio.to_thread(
                 conversation_store.fork_conversation,
@@ -7013,6 +7025,7 @@ def register_core_routes(
                 file_id_map=fork_file_id_map,
                 created_by=user_id,
                 side_chat_parent_id=source.id if body.side_chat else None,
+                forked_by_owner=forked_by_owner,
             )
         except LookupError as exc:
             await drop_unused_copy()

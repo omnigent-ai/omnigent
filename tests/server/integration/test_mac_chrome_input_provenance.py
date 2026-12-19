@@ -15,7 +15,7 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY, new_desktop_binding
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.routes._sessions.common import _ALLOWED_EVENT_TYPES
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -569,6 +569,117 @@ async def test_the_write_middleware_reads_little_and_writes_a_mark_once(
     admin_again = await write(events, "admin")
     assert not any(is_write_statement(statement) for statement in admin_again)
     assert reached == ["/v1/sessions/orchestrated", events, events, events, events]
+
+
+def _session_write_scope(app: FastAPI, path: str, user: str) -> dict[str, Any]:
+    return {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "root_path": "",
+        "headers": [(b"x-forwarded-email", user.encode())],
+        "app": app,
+    }
+
+
+def _foreign_write_middleware(db_uri: str) -> Any:
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.routes._mac_chrome_input import ForeignSessionWriteMiddleware
+
+    async def route(_scope: Any, _receive: Any, _send: Any) -> None:
+        pass
+
+    return ForeignSessionWriteMiddleware(
+        route,
+        auth_provider=UnifiedAuthProvider(source="header"),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        permission_store=SqlAlchemyPermissionStore(db_uri),
+    )
+
+
+async def test_an_editors_write_reads_its_grant_once(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """The grant read that finds a non-owner isn't repeated to find they can edit."""
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("editor")
+    permissions.grant("editor", target["id"], LEVEL_EDIT)
+    middleware = _foreign_write_middleware(db_uri)
+    events = f"/v1/sessions/{target['id']}/events"
+
+    async def write() -> tuple[int, int]:
+        """The session-row reads and access reads one write makes."""
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            await middleware(_session_write_scope(auth_app, events, "editor"), None, None)
+        reads = [statement for statement in statements if not is_write_statement(statement)]
+        rows = sum(1 for statement in reads if statement.startswith("SELECT conversations."))
+        access = sum(
+            1 for statement in reads if "session_permissions" in statement or "users" in statement
+        )
+        return rows, access
+
+    # The session row, then the editor's own grant on the root.
+    assert await write() == (1, 1)
+    assert _marked(db_uri, target["id"])
+    # A marked session has nothing left to mark: its row says so.
+    assert await write() == (1, 0)
+
+
+async def test_the_owner_cache_is_kept_per_workspace(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """Session ids repeat across workspaces, e.g. two imports of one external session."""
+    from omnigent.db.db_models import workspace_scope
+
+    _source, target, _captured = peers
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    with workspace_scope(7):
+        conversations.create_conversation(conversation_id=target["id"])
+        for user in ("bob", "alice"):
+            permissions.ensure_user(user)
+        permissions.grant("bob", target["id"], LEVEL_OWNER)
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+    middleware = _foreign_write_middleware(db_uri)
+    events = f"/v1/sessions/{target['id']}/events"
+
+    # Alice owns the session in the default workspace, and her write there is cached.
+    await middleware(_session_write_scope(auth_app, events, "alice"), None, None)
+    with workspace_scope(7):
+        await middleware(_session_write_scope(auth_app, events, "alice"), None, None)
+        assert _marked(db_uri, target["id"])
+    assert not _marked(db_uri, target["id"])
+
+
+async def test_with_chrome_browser_off_a_fork_reads_and_marks_nothing_extra(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    from omnigent.server.feature_flags import FeatureFlags
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("reader")
+    permissions.grant("reader", target["id"], LEVEL_READ)
+    auth_app.state.feature_flags = FeatureFlags()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
+    ) as person:
+        forked = await person.post(
+            f"/v1/sessions/{target['id']}/fork", json={}, headers={"X-Forwarded-Email": "reader"}
+        )
+    assert forked.status_code == 201, forked.text
+
+    assert not _marked(db_uri, forked.json()["id"])
 
 
 async def test_a_client_cannot_clear_the_mark(

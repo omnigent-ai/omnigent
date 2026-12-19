@@ -33,6 +33,7 @@ from starlette.requests import Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags, deployment_gate_enabled
@@ -220,13 +221,15 @@ async def mark_foreign_input(
         when they were read with the mark.
     """
     targets: list[str] = []
-    if not foreign_input_marked(session.labels):
-        targets.append(session.id)
     root = session.root_conversation_id
     if root != session.id and not foreign_input_marked(
         await asyncio.to_thread(conversation_store.get_labels, root, (FOREIGN_INPUT_LABEL_KEY,))
     ):
         targets.append(root)
+    # The root first: a marked session then always has a marked root, so a later write
+    # that finds the session marked has nothing left to do.
+    if not foreign_input_marked(session.labels):
+        targets.append(session.id)
     for target in targets:
         await asyncio.to_thread(
             conversation_store.set_labels, target, {FOREIGN_INPUT_LABEL_KEY: "1"}
@@ -287,8 +290,9 @@ class ForeignSessionWriteMiddleware:
         self._conversations = conversation_store
         self._permissions = permission_store
         # (session id, user) pairs whose writes are the owner's own; ownership doesn't move.
-        self._owners: cachetools.LRUCache[tuple[str, str], bool] = cachetools.LRUCache(
-            maxsize=4096
+        # Session ids repeat across workspaces (imports), so entries are per workspace.
+        self._owners: WorkspaceScopedCache[tuple[str, str], bool] = WorkspaceScopedCache(
+            lambda: cachetools.LRUCache(maxsize=4096)
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -322,7 +326,8 @@ class ForeignSessionWriteMiddleware:
             session_id,
             label_keys=(FOREIGN_INPUT_LABEL_KEY,),
         )
-        if session is None:
+        # Marking writes the root before the session, so nothing is left to mark.
+        if session is None or foreign_input_marked(session.labels):
             return
         # The caller's own grant on the root, by primary key: an owner's writes, the
         # runner's event posts among them, are theirs.
@@ -332,7 +337,9 @@ class ForeignSessionWriteMiddleware:
         if grant is not None and grant.level >= LEVEL_OWNER:
             self._owners[(session_id, user_id)] = True
             return
-        if await asyncio.to_thread(
+        # An edit grant settles it; anything else (admin, public edit, a project share)
+        # takes the full check.
+        if (grant is not None and grant.level >= LEVEL_EDIT) or await asyncio.to_thread(
             check_session_access,
             user_id,
             session_id,

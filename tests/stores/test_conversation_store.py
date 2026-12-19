@@ -302,6 +302,25 @@ def test_fork_drops_the_chrome_browser_desktop_binding(
     assert CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY not in fork.labels
 
 
+@pytest.mark.parametrize("forked_by_owner", [None, True, False])
+def test_fork_reads_no_grants_to_decide_its_provenance(
+    conversation_store: SqlAlchemyConversationStore, forked_by_owner: bool | None
+) -> None:
+    """The caller decides ownership by key; the fork never scans the source's grants."""
+    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+    from tests._helpers.statements import recorded_statements
+
+    source = conversation_store.create_conversation()
+
+    with recorded_statements(engines=[conversation_store._engine]) as statements:
+        fork = conversation_store.fork_conversation(
+            source.id, created_by="reader", forked_by_owner=forked_by_owner
+        )
+
+    assert not [statement for statement in statements if "session_permissions" in statement]
+    assert (FOREIGN_INPUT_LABEL_KEY in fork.labels) is (forked_by_owner is False)
+
+
 def test_fork_drops_the_automation_run_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
