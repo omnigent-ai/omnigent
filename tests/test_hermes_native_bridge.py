@@ -536,19 +536,44 @@ def test_inject_relay_into_policy_hook_wrapper_execs_existing_hook(tmp_path: Pat
     assert hook.is_file(), f"relay-rewritten wrapper execs a non-existent hook: {hook}"
 
 
-def test_write_policy_hook_config_copies_user_files(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("reused_home", [False, True])
+def test_write_policy_hook_config_copies_user_files(tmp_path, monkeypatch, reused_home) -> None:
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
+    if reused_home:
+        (bridge_dir / "hermes_home" / "plugins").mkdir(parents=True)
     user_hermes = tmp_path / ".hermes"
     user_hermes.mkdir()
     (user_hermes / ".env").write_text("API_KEY=secret")
     (user_hermes / "auth.json").write_text('{"token": "abc"}')
+    plugin = user_hermes / "plugins" / "example-provider"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text("name: example-provider\nkind: model-provider\n")
 
     monkeypatch.setattr(b.Path, "home", staticmethod(lambda: tmp_path))
 
     hermes_home = b.write_policy_hook_config(bridge_dir, "http://localhost:6767", "s1")
     assert (hermes_home / ".env").read_text() == "API_KEY=secret"
     assert (hermes_home / "auth.json").read_text() == '{"token": "abc"}'
+    session_plugin = hermes_home / "plugins" / "example-provider" / "plugin.yaml"
+    assert session_plugin.read_text() == "name: example-provider\nkind: model-provider\n"
+    assert (hermes_home / "plugins").is_symlink()
+    assert (hermes_home / "plugins").resolve() == (user_hermes / "plugins").resolve()
+    assert b.write_policy_hook_config(bridge_dir, "http://localhost:6767", "s1") == hermes_home
+    assert session_plugin.read_text() == "name: example-provider\nkind: model-provider\n"
+
+
+def test_write_policy_hook_config_keeps_populated_session_plugins(tmp_path, monkeypatch) -> None:
+    bridge_dir = tmp_path / "bridge"
+    session_plugin = bridge_dir / "hermes_home" / "plugins" / "session-only" / "plugin.yaml"
+    session_plugin.parent.mkdir(parents=True)
+    session_plugin.write_text("kind: model-provider\n")
+    (tmp_path / ".hermes" / "plugins" / "example-provider").mkdir(parents=True)
+    monkeypatch.setattr(b.Path, "home", staticmethod(lambda: tmp_path))
+
+    hermes_home = b.write_policy_hook_config(bridge_dir, "http://localhost:6767", "s1")
+    assert not (hermes_home / "plugins").is_symlink()
+    assert session_plugin.read_text() == "kind: model-provider\n"
 
 
 def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> None:
@@ -560,7 +585,14 @@ def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> No
     import yaml
 
     (user_hermes / "config.yaml").write_text(
-        yaml.dump({"_config_version": 12, "model": "test-model", "providers": {"test": {}}})
+        yaml.dump(
+            {
+                "_config_version": 12,
+                "model": "test-model",
+                "providers": {"test": {}},
+                "plugins": {"enabled": ["example-provider"]},
+            }
+        )
     )
 
     monkeypatch.setattr(b.Path, "home", staticmethod(lambda: tmp_path))
@@ -570,6 +602,7 @@ def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> No
     assert config["_config_version"] == 12
     assert config["model"] == "test-model"
     assert config["providers"] == {"test": {}}
+    assert config["plugins"] == {"enabled": ["example-provider"]}
     assert config["hooks_auto_accept"] is True
 
 
