@@ -9425,6 +9425,23 @@ describe("a new automation's random minute", () => {
     expect(await submittedRule()).toBe(`FREQ=DAILY;BYHOUR=9;BYMINUTE=${minute}`);
   });
 
+  it("keeps the default minute when the deployment turns on automation_fixed_default_minute", async () => {
+    // A draw would show 9:30.
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: {
+        ...AUTOMATION_INFO,
+        features: { ...AUTOMATION_INFO.features, automation_fixed_default_minute: true },
+      },
+    });
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review pull requests" },
+    });
+    expect(timeField()).toHaveValue("09:00 AM");
+    expect(await submittedRule()).toBe("FREQ=DAILY;BYHOUR=9;BYMINUTE=0");
+  });
+
   it("keeps the draft's minute through re-renders and frequency changes", async () => {
     // A second draw would show :54.
     vi.spyOn(Math, "random").mockReturnValueOnce(0.5).mockReturnValue(0.9);

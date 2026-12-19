@@ -115,6 +115,7 @@ class Feature(StrEnum):
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
+    AUTOMATION_FIXED_DEFAULT_MINUTE = "automation_fixed_default_minute"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
 
 
@@ -824,6 +825,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_FIXED_DEFAULT_MINUTE,
+        description=(
+            "New automations keep the default schedule's minute instead of a random one, "
+            "for deployments that want their automations to start on the hour"
+        ),
+        owner="web",
+        review_by_release="0.30.0",
     ),
 )
 
