@@ -1056,6 +1056,7 @@ async def test_scaffold_response_completed_preserves_context_tokens(
         "context_tokens must survive scaffold serialization so clients can "
         "render context fill from the last sub-call instead of the billing sum."
     )
+    assert usage["context_window"] == 1_000_000
 
 
 async def test_scaffold_response_completed_preserves_cache_tokens(
