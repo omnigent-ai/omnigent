@@ -107,6 +107,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_observer import CreateEventActivity, stash_activity
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     require_session_events,
@@ -2288,6 +2289,61 @@ def register_events_routes(
         add_audit_attrs(event_type=body.type)
         if body.type in _TRANSIENT_AUDIT_EVENT_TYPES:
             mark_request_audit_suppressed()
+        # Activity log of a user-driven input. Gated to user actions (a user message,
+        # or the interrupt/stop/approval/slash controls), so the runner-relayed
+        # external_* events are excluded. Emitted at the accepted outcome, never
+        # up-front, so a request that raises cannot write a success row.
+        _msg_role = body.data.get("role") if isinstance(body.data, dict) else None
+        _log_create_event = body.type in (
+            "interrupt",
+            "stop_session",
+            "approval",
+            "slash_command",
+        ) or (body.type == "message" and _msg_role == "user")
+        _ce_size = 0
+        _ce_attachments = 0
+        _ce_has_image = False
+        _ce_is_sub_agent = conv.kind == "sub_agent"
+        # Policy verdict, when a success path records one. None for control kinds.
+        _ce_verdict: str | None = None
+        if _log_create_event:
+            _ce_content = body.data.get("content") if isinstance(body.data, dict) else None
+            _ce_blocks = _ce_content if isinstance(_ce_content, list) else []
+            _ce_size = len(json.dumps(body.data)) if isinstance(body.data, dict) else 0
+            _ce_attachments = sum(
+                1
+                for b in _ce_blocks
+                if isinstance(b, dict) and b.get("type") in ("input_image", "input_file")
+            )
+            _ce_has_image = any(
+                isinstance(b, dict) and b.get("type") == "input_image" for b in _ce_blocks
+            )
+
+        def _emit_create_event_activity(
+            http_status: int, policy_verdict: str | None = None
+        ) -> None:
+            """Emit the CreateEvent activity once the outcome is known. No-op for
+            ungated kinds. Called only on success or handled-return paths."""
+            if not _log_create_event:
+                return
+            try:
+                stash_activity(
+                    CreateEventActivity(
+                        session_id=session_id,
+                        event_kind=body.type,
+                        policy_verdict=policy_verdict,
+                        model_override_present=body.model_override is not None,
+                        client_tool_count=len(body.tools or []),
+                        input_byte_size=_ce_size,
+                        attachment_count=_ce_attachments,
+                        has_image=_ce_has_image,
+                        is_sub_agent=_ce_is_sub_agent,
+                        http_status=http_status,
+                    )
+                )
+            except Exception:
+                _logger.debug("activity: on_create_event emit failed", exc_info=True)
+
         # Refresh identity within the reporting window, including resumed sessions.
         if debug_sink_enabled() and body.type in _METADATA_OBSERVATION_EVENT_TYPES:
             await asyncio.to_thread(
@@ -2974,6 +3030,7 @@ def register_events_routes(
                     session_id,
                     {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
                 )
+            _emit_create_event_activity(202)
             return {"queued": False}
         if body.type == _STOP_SESSION_TYPE:
             control_runner = await _get_runner_client(
@@ -3175,6 +3232,7 @@ def register_events_routes(
                 )
             except Exception:
                 pass
+            _emit_create_event_activity(202)
             return {"queued": False}
         if body.type == _APPROVAL_TYPE:
             # Deliver the verdict through the shared resolver: it
@@ -4753,6 +4811,8 @@ def register_events_routes(
                     runner_router,
                     created_by=created_by,
                 )
+                # The message was consumed and persisted as a failed turn: an accepted submission.
+                _emit_create_event_activity(202, _ce_verdict)
                 return _rejected_reply(item_id, offline_error.message)
             # Raise so the Omnigent server doesn't persist an item the
             # harness will never see. Other event paths (interrupt,
@@ -5081,6 +5141,7 @@ def register_events_routes(
             )
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
+            _emit_create_event_activity(202, _ce_verdict)
             return {"queued": True, "item_id": item_id}
         if forwarding_cap is not None:
             if startup is None:
@@ -5145,6 +5206,7 @@ def register_events_routes(
         # stability) and relies on stableKey + FIFO instead.
         if dispatch.pending_id is not None:
             response["pending_id"] = dispatch.pending_id
+        _emit_create_event_activity(202, _ce_verdict)
         if dispatch.rejected is not None:
             assert dispatch.item_id is not None  # the consumed message
             return {**response, **_rejected_reply(dispatch.item_id, dispatch.rejected)}

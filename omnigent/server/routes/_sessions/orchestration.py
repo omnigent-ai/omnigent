@@ -143,6 +143,7 @@ from omnigent.runtime import (
     pending_inputs,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.conversation_events import ConversationEventAccumulator
 from omnigent.runtime.policies.approval import (
     build_elicitation_request_event,
     resolve_ask_timeout,
@@ -337,6 +338,7 @@ from omnigent.server.routes._sessions.helpers import (
     _delete_stored_session_bundle_after_failure,
     _devin_subagent_labels_from_body,
     _emit_server_routing_decision,
+    _emit_turn_completion,
     _error_item_from_sse,
     _extract_claude_native_runner_failure,
     _extract_persistent_item_from_sse,
@@ -11798,24 +11800,20 @@ async def _relay_runner_stream_once(
         ``session.heartbeat``. The supervisor uses it for one recovery row;
         it is synchronous and does not create a helper task.
     """
-    text_acc: list[str] = []
-    current_response_id: str | None = None
+    conversation_events = ConversationEventAccumulator()
     turn_last_item_id: str | None = None
     pending_subagent_return_id: str | None = None
     pending_subagent_return_status = "completed"
-    # Model/agent label from the turn header, stamped on text segments
-    # flushed at tool-call boundaries (the boundary event carries no model).
-    current_model: str | None = None
     failure_agent_name: str | None = None
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
-    # Map tool call_id → response_id so a function_call_output that
-    # arrives after a new response.in_progress (different response_id)
-    # still pairs with its matching function_call. Without this, the
-    # web UI's block stream clears its pending-tool state on the
-    # response_id transition and the tool card spinner never resolves.
-    tool_call_response_ids: dict[str, str] = {}
+    # Activity-observer turn timing. Armed once by the first response.in_progress
+    # after a terminal and reset only at the terminal emit, so a multi-response
+    # turn is measured across all its responses. Native turns never arm them.
+    _activity_turn_started_s: float | None = None
+    _activity_first_token_s: float | None = None
+    _activity_tool_call_count = 0
     _logger.info(
         "Relay: connecting to runner GET /stream for session=%s",
         session_id,
@@ -11972,14 +11970,14 @@ async def _relay_runner_stream_once(
 
                     if evt_type == "session.created":
                         child_id = event.get("child_session_id")
-                        if isinstance(child_id, str) and child_id:
+                        if "child" in conversation_events.text_boundaries(event):
                             turn_last_item_id = (
                                 await _flush_relay_text(
                                     conversation_store,
                                     session_id,
-                                    text_acc,
-                                    current_response_id,
-                                    current_model,
+                                    conversation_events.text,
+                                    conversation_events.response_id,
+                                    conversation_events.model_id,
                                 )
                             ) or turn_last_item_id
                             await record_subagent_activity(
@@ -11987,7 +11985,7 @@ async def _relay_runner_stream_once(
                             )
 
                     # Stopped turn: drop its trailing response.* output (no
-                    # forward, no persist) but keep text_acc — the pre-stop
+                    # forward, no persist) but keep the buffered text — the pre-stop
                     # narration the user watched persists at the terminal flush.
                     if session_id in _interrupt_fenced_sessions:
                         if evt_type == "session.status" and event.get("status") == "running":
@@ -12144,7 +12142,7 @@ async def _relay_runner_stream_once(
                                 ),
                             )
                         if status == "running":
-                            text_acc.clear()
+                            conversation_events.observe(event)
                             # A new turn invalidates any deny marker a prior
                             # turn left un-consumed (e.g. its terminal event
                             # never reached the relay across a reconnect).
@@ -12165,17 +12163,36 @@ async def _relay_runner_stream_once(
                         )
                         continue
 
+                    # A new response id starts a new turn's last-item tracking.
+                    _prior_response_id = conversation_events.response_id
+                    conversation_events.observe(event)
+
+                    # Turn timing and tool-call count for the activity observer.
+                    if _activity_turn_started_s is not None:
+                        if (
+                            evt_type == "response.output_text.delta"
+                            and _activity_first_token_s is None
+                        ):
+                            _activity_first_token_s = time.monotonic()
+                        elif (
+                            evt_type == "response.output_item.done"
+                            and isinstance(event.get("item"), dict)
+                            and event["item"].get("type") == "function_call"
+                        ):
+                            _activity_tool_call_count += 1
+
                     # Track the turn's response_id from lifecycle
                     # events so persisted items share one id.
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
+                        if _activity_turn_started_s is None:
+                            _activity_turn_started_s = time.monotonic()
                         pending_subagent_return_id = None
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
                         if isinstance(_rid, str) and _rid:
-                            if current_response_id != _rid:
+                            if _prior_response_id != _rid:
                                 turn_last_item_id = None
-                            current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
                             _session_active_response_cache[session_id] = _rid
                             opener = _session_response_opener_cache.get(session_id)
@@ -12196,62 +12213,16 @@ async def _relay_runner_stream_once(
                                 _session_response_opener_cache[session_id] = (_rid, opener_item_id)
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
-                        if isinstance(_model, str) and _model:
-                            current_model = _model
-
-                    # Accumulate response-scoped (scaffold) text deltas for
-                    # persistence. Native message-scoped deltas (with a
-                    # message_id) persist via their own output_item.done(message),
-                    # so buffering them here would double-persist. Guard on
-                    # non-empty str (like inflight_text.record_publish) so a
-                    # malformed delta can't break the later "".join(text_acc).
-                    if evt_type == "response.output_text.delta" and not event.get("message_id"):
-                        _delta = event.get("delta")
-                        if isinstance(_delta, str) and _delta:
-                            text_acc.append(_delta)
-
-                    # Track tool call_id → response_id so a
-                    # function_call_output that arrives under a later
-                    # response still pairs with its call.  Done
-                    # before _extract_persistent_item_from_sse because
-                    # the parse may fail (serialization alias mismatch)
-                    # while the mapping is still needed for the live
-                    # event patch below.
-                    _raw_item = event.get("item")
-                    _item = _raw_item if isinstance(_raw_item, dict) else {}
-                    _item_type = _item.get("type")
-                    _item_call_id = _item.get("call_id")
-                    _persist_rid: str | None
-                    if (
-                        _item_type == "function_call"
-                        and _item.get("status") == "completed"
-                        and isinstance(_item_call_id, str)
-                        and current_response_id is not None
-                    ):
-                        tool_call_response_ids[_item_call_id] = current_response_id
-
-                    # For function_call_output, use the response_id
-                    # of the matching function_call so the web UI
-                    # pairs them in the same bubble even when a new
-                    # response.in_progress has already overwritten
-                    # current_response_id.
-                    if (
-                        _item_type == "function_call_output"
-                        and isinstance(_item_call_id, str)
-                        and _item_call_id in tool_call_response_ids
-                    ):
-                        _persist_rid = tool_call_response_ids[_item_call_id]
-                    else:
-                        _persist_rid = current_response_id
+                    # A late tool output keeps the response id of its own call.
+                    _persist_rid = conversation_events.item_response_id(event)
 
                     # Flush buffered narration as its own message BEFORE the
                     # function_call it preceded, so the transcript interleaves
                     # [text, tool, text, tool] instead of pooling a turn's text
                     # after its tool calls (tools-above-text + run-on on reload).
                     if (
-                        _item_type == "function_call"
-                        and _item.get("status") == "completed"
-                        and text_acc
+                        "tool" in conversation_events.text_boundaries(event)
+                        and conversation_events.text
                     ):
                         # A deny recorded by a mid-turn LLM_RESPONSE evaluation
                         # (harnesses that gate per LLM call) marks this segment
@@ -12262,9 +12233,9 @@ async def _relay_runner_stream_once(
                             await _flush_relay_text(
                                 conversation_store,
                                 session_id,
-                                text_acc,
-                                current_response_id,
-                                current_model,
+                                conversation_events.text,
+                                conversation_events.response_id,
+                                conversation_events.model_id,
                                 deny_reason=_boundary_deny,
                                 # Gate each segment as it becomes durable: without
                                 # this a RESPONSE-phase policy is bypassed whenever
@@ -12276,9 +12247,9 @@ async def _relay_runner_stream_once(
                                 turn_final=False,
                             )
                         ) or turn_last_item_id
-                        # A failed append leaves text_acc for retry — re-arm
+                        # A failed append leaves the buffered text for retry — re-arm
                         # the marker so the retry persists the sentinel.
-                        if _boundary_deny is not None and text_acc:
+                        if _boundary_deny is not None and conversation_events.text:
                             _llm_response_denied_turns[session_id] = _boundary_deny
 
                     conv_item = _extract_persistent_item_from_sse(
@@ -12299,19 +12270,11 @@ async def _relay_runner_stream_once(
                     # cancel must survive reload too, ordered BEFORE the error
                     # item below and before the publish pops the in-flight
                     # replay entry (flush → publish keeps reload == live).
-                    # NB: fenced deltas never reached text_acc (the fence's
+                    # NB: fenced deltas never reached the buffered text (the fence's
                     # continue precedes accumulation), so a post-Stop flush
                     # carries pre-stop narration only.
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
-                        _resp_obj = event.get("response")
-                        _resp_model = (
-                            _resp_obj.get("model") if isinstance(_resp_obj, dict) else None
-                        )
-                        _final_model = (
-                            _resp_model
-                            if isinstance(_resp_model, str) and _resp_model
-                            else current_model
-                        )
+                        _final_model = conversation_events.final_model(event)
                         # An LLM_RESPONSE DENY recorded by the policy-evaluate
                         # route means this buffered text is the denied content;
                         # the flush persists the deny sentinel instead. Popped
@@ -12330,8 +12293,8 @@ async def _relay_runner_stream_once(
                             await _flush_relay_text(
                                 conversation_store,
                                 session_id,
-                                text_acc,
-                                current_response_id,
+                                conversation_events.text,
+                                conversation_events.response_id,
                                 _final_model,
                                 deny_reason=_deny_reason,
                                 # Gate any remaining text before persistence.
@@ -12340,12 +12303,12 @@ async def _relay_runner_stream_once(
                                 turn_final=evt_type == "response.completed",
                             )
                         ) or turn_last_item_id
-                        # A failed append leaves text_acc intact for a retry
+                        # A failed append leaves the buffered text intact for a retry
                         # at a later flush — re-arm the marker so the retry
                         # still persists the sentinel, not the denied text.
-                        if _deny_reason is not None and text_acc:
+                        if _deny_reason is not None and conversation_events.text:
                             _llm_response_denied_turns[session_id] = _deny_reason
-                        pending_subagent_return_id = current_response_id
+                        pending_subagent_return_id = conversation_events.response_id
                         pending_subagent_return_status = {
                             "response.failed": "failed",
                             "response.cancelled": "cancelled",
@@ -12358,7 +12321,7 @@ async def _relay_runner_stream_once(
                         await _settle_undelivered_native_input(
                             conversation_store,
                             session_id,
-                            current_response_id,
+                            conversation_events.response_id,
                             event.get("input_stable_id"),
                             reason_code=_native_input_reason_code(event),
                             pending_id=event.get("pending_id"),
@@ -12366,7 +12329,7 @@ async def _relay_runner_stream_once(
                         )
                     error_item = _error_item_from_sse(
                         event,
-                        response_id=current_response_id,
+                        response_id=conversation_events.response_id,
                     )
                     if error_item is not None:
                         await _relay_persist_error_once(
@@ -12503,7 +12466,9 @@ async def _relay_runner_stream_once(
                         _turn_in = _resp_usage.get("input_tokens")
                         _turn_out = _resp_usage.get("output_tokens")
                         _turn_cost = _resp_usage.get("cost_usd")
-                        _turn_model: str | None = _resp_usage.get("model") or current_model or None
+                        _turn_model: str | None = (
+                            _resp_usage.get("model") or conversation_events.model_id or None
+                        )
                         _tel_emit(
                             _TelTurnEndEvent(
                                 installation_id=_get_installation_id(),
@@ -12625,7 +12590,7 @@ async def _relay_runner_stream_once(
                     failed_response = event.get("response")
                     if (
                         evt_type == "response.failed"
-                        and current_response_id is None
+                        and conversation_events.response_id is None
                         and not (isinstance(failed_response, dict) and failed_response.get("id"))
                         and _failed_event_undelivered(event)
                     ):
@@ -12637,10 +12602,34 @@ async def _relay_runner_stream_once(
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         opener = _session_response_opener_cache.get(session_id)
                         if opener is not None and opener[0] == (
-                            turn_response_id or current_response_id
+                            turn_response_id or conversation_events.response_id
                         ):
                             _session_response_opener_cache.pop(session_id, None)
-                        current_response_id = None
+                        conversation_events.response_id = None
+                        _activity_duration_ms: int | None = None
+                        _activity_ttft_ms: int | None = None
+                        _activity_tool_count: int | None = None
+                        if _activity_turn_started_s is not None:
+                            _activity_duration_ms = int(
+                                (time.monotonic() - _activity_turn_started_s) * 1000
+                            )
+                            if _activity_first_token_s is not None:
+                                _activity_ttft_ms = int(
+                                    (_activity_first_token_s - _activity_turn_started_s) * 1000
+                                )
+                            _activity_tool_count = _activity_tool_call_count
+                        await _emit_turn_completion(
+                            session_id,
+                            evt_type,
+                            event,
+                            conversation_store,
+                            duration_ms=_activity_duration_ms,
+                            time_to_first_token_ms=_activity_ttft_ms,
+                            tool_call_count=_activity_tool_count,
+                        )
+                        _activity_turn_started_s = None
+                        _activity_first_token_s = None
+                        _activity_tool_call_count = 0
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps
@@ -12653,12 +12642,17 @@ async def _relay_runner_stream_once(
                         and event["item"].get("type") == "function_call_output"
                     ):
                         _live_cid = event["item"].get("call_id")
-                        if isinstance(_live_cid, str) and _live_cid in tool_call_response_ids:
+                        if (
+                            isinstance(_live_cid, str)
+                            and _live_cid in conversation_events.tool_response_ids
+                        ):
                             event = {
                                 **event,
                                 "item": {
                                     **event["item"],
-                                    "response_id": tool_call_response_ids[_live_cid],
+                                    "response_id": conversation_events.tool_response_ids[
+                                        _live_cid
+                                    ],
                                 },
                             }
                     if evt_type == "response.elicitation_request":

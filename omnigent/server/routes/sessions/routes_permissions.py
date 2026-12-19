@@ -29,7 +29,13 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_observer import (
+    SetSessionPermissionActivity,
+    get_activity_observer,
+    stash_activity,
+)
 from omnigent.server.auth import (
+    LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
@@ -188,6 +194,26 @@ def register_permissions_routes(
         # Push the now-shared session to the GRANTEE's open tabs so it
         # appears in their sidebar without a list poll.
         _announce_session_added(grantee, session_id)
+        try:
+            _grant_conv = (
+                conversation_store.get_conversation(session_id)
+                if get_activity_observer() is not None
+                else None
+            )
+            stash_activity(
+                SetSessionPermissionActivity(
+                    session_id=session_id,
+                    root_conversation_id=(
+                        _grant_conv.root_conversation_id if _grant_conv is not None else None
+                    ),
+                    level={LEVEL_READ: "read", LEVEL_EDIT: "edit", LEVEL_MANAGE: "manage"}.get(
+                        perm.level
+                    ),
+                    http_status=200,
+                )
+            )
+        except Exception:
+            _logger.debug("activity: on_set_session_permission emit failed", exc_info=True)
         add_audit_attrs(target_user_id=grantee, level=perm.level)
         return PermissionObject(
             user_id=perm.user_id,
@@ -277,6 +303,24 @@ def register_permissions_routes(
                 code=ErrorCode.FORBIDDEN,
             )
         await asyncio.to_thread(permission_store.revoke, target_user_id, session_id)
+        try:
+            _revoke_conv = (
+                conversation_store.get_conversation(session_id)
+                if get_activity_observer() is not None
+                else None
+            )
+            stash_activity(
+                SetSessionPermissionActivity(
+                    session_id=session_id,
+                    root_conversation_id=(
+                        _revoke_conv.root_conversation_id if _revoke_conv is not None else None
+                    ),
+                    level="none",
+                    http_status=204,
+                )
+            )
+        except Exception:
+            _logger.debug("activity: on_set_session_permission emit failed", exc_info=True)
         # The leaver's own tab drops the row via the client mutation's success
         # handler; their other tabs converge on the next watch-set diff, which
         # reports the now-inaccessible id as removed. No extra push needed.
