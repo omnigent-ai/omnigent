@@ -215,7 +215,8 @@ async def _drive_failed_create(
             temporary_path = page.url
 
             release.set()
-            await page.wait_for_url(base_url + "/")
+            # A dropped create first looks for its session for up to 30 seconds.
+            await page.wait_for_url(base_url + "/", timeout=45_000)
             await expect(page.get_by_test_id("new-chat-landing-input")).to_have_value(
                 "Initial request\n\nFollow-up typed during creation"
             )
