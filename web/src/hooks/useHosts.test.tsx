@@ -20,6 +20,7 @@ import {
   useInstallingHarnesses,
   useStoreCredential,
   withoutSandboxHosts,
+  type Host,
 } from "./useHosts";
 import * as host from "@/lib/host";
 import * as capabilities from "@/lib/capabilities";
@@ -818,6 +819,21 @@ describe("useInstallHarness + useInstallingHarnesses (concurrent installs)", () 
 });
 
 describe("useHostModelOptions", () => {
+  // The hook waits for the host list; host_1 is online unless a test says otherwise.
+  let hostStatus: Host["status"];
+  beforeEach(() => {
+    hostStatus = "online";
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input) === "/v1/hosts"
+        ? Promise.resolve(
+            mockResponse({
+              hosts: [{ host_id: "host_1", name: "Host 1", owner: "me", status: hostStatus }],
+            }),
+          )
+        : fetchMock(input, init),
+    );
+  });
+
   it("loads the selected host's pre-launch catalog", async () => {
     fetchMock.mockResolvedValueOnce(
       mockResponse({
@@ -860,6 +876,48 @@ describe("useHostModelOptions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("waits while the host is offline and loads once it reconnects", async () => {
+    hostStatus = "offline";
+    fetchMock.mockResolvedValue(mockResponse({ models: [{ id: "opus" }] }));
+    const client = new QueryClient();
+    const sharedWrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
+        wrapper: sharedWrapper,
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      hostStatus = "online";
+      await act(() => client.invalidateQueries({ queryKey: ["hosts"] }));
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.current.data).toEqual([{ id: "opus" }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not retry a refusal such as a 409 from a host that went offline", async () => {
+    fetchMock.mockResolvedValue(mockResponse({ detail: "host is offline" }, 409));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
+        wrapper,
+      });
+      await waitFor(() => expect(result.current.isError).toBe(true));
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.current.error).toBeInstanceOf(ApiError);
+      expect(result.current.error?.message).toBe("host is offline");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not fetch without a selected host", async () => {
     renderHook(() => useHostModelOptions(null, "claude-native"), { wrapper });
     await Promise.resolve();
@@ -870,12 +928,14 @@ describe("useHostModelOptions", () => {
     fetchMock.mockResolvedValue(
       mockResponse({ detail: "the codex model probe failed — see the host log" }, 502),
     );
+    // Retry waits at 75% of their backoff: the last retry ends 11.25 s in, before the next poll.
+    vi.spyOn(Math, "random").mockReturnValue(0.25);
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const { result } = renderHook(() => useHostModelOptions("host_1", "codex-native"), {
         wrapper,
       });
-      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(12_000);
       await waitFor(() => expect(result.current.isError).toBe(true));
       expect(result.current.error?.message).toBe("the codex model probe failed — see the host log");
     } finally {
@@ -1070,7 +1130,7 @@ describe("useHostModelOptions", () => {
           wrapper: sharedWrapper,
           initialProps: { hostId: "host_1" },
         });
-        expect(fetchMock).toHaveBeenCalledTimes(1);
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
         if (change === "unmounts") active.unmount();
         else active.rerender({ hostId: "host_2" });
         finishRequest(mockResponse({ detail: "CLI unavailable" }, 502));
@@ -1085,6 +1145,8 @@ describe("useHostModelOptions", () => {
 
   it("does not restart exhausted retries while the failed harness stays selected", async () => {
     fetchMock.mockResolvedValue(mockResponse({ detail: "catalog unavailable" }, 502));
+    // Retry waits at 75% of their backoff: 0.75 + 1.5 + 3 + 6 s, inside one 15 s poll.
+    vi.spyOn(Math, "random").mockReturnValue(0.25);
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const { result, rerender } = renderHook(
@@ -1094,20 +1156,20 @@ describe("useHostModelOptions", () => {
       await waitFor(() => expect(result.current.isError).toBe(true));
       rerender({ poll: true });
       await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-      await vi.advanceTimersByTimeAsync(23_000);
+      await vi.advanceTimersByTimeAsync(12_000);
       expect(result.current.isError).toBe(true);
       expect(result.current.isFetching).toBe(false);
-      expect(fetchMock).toHaveBeenCalledTimes(8);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
 
       rerender({ poll: true });
       await vi.advanceTimersByTimeAsync(1_000);
-      expect(fetchMock).toHaveBeenCalledTimes(8);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
       rerender({ poll: false });
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(fetchMock).toHaveBeenCalledTimes(8);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
 
       rerender({ poll: true });
-      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(9));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(7));
     } finally {
       vi.useRealTimers();
     }
