@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from omnigent import workspace_fs
+from omnigent.runtime.filesystem_registry import GitStatusReason
 from omnigent.workspace_fs import WorkspaceReader, WorkspaceReaderError, read_repository_branches
 
 
@@ -526,13 +527,14 @@ def test_diff_reports_unavailable_baseline(
     reader = WorkspaceReader(tmp_path)
 
     def unavailable(path: str) -> str | None:
-        raise workspace_fs.GitStatusUnavailable("baseline unavailable")
+        raise workspace_fs.GitStatusUnavailable("baseline unavailable", GitStatusReason.BAD_OBJECT)
 
     monkeypatch.setattr(reader._registry, "get_baseline", unavailable)
     with pytest.raises(WorkspaceReaderError) as excinfo:
         reader.diff("conv_x", "committed.txt")
     assert excinfo.value.status == 500
     assert excinfo.value.code == "git_status_failed"
+    assert excinfo.value.reason == "bad_object"
 
 
 def test_diff_unchanged_file_raises_not_found(tmp_path: Path) -> None:

@@ -41,6 +41,7 @@ from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
 )
+from omnigent.runtime.filesystem_registry import GitOutputTooLarge
 
 
 def _inactive_policy() -> SandboxPolicy:
@@ -817,7 +818,7 @@ def test_git_reads_preserve_filters_inside_the_session_sandbox(
         )
         assert os_env.run_git(["show", "HEAD:binary"], repo, 5).stdout == b"\x00\xff"
         assert os_env.run_git(["show", "HEAD:missing"], repo, 5).returncode != 0
-        with pytest.raises(OSError, match="10 MiB"):
+        with pytest.raises(GitOutputTooLarge, match="10 MiB"):
             os_env.run_git(["show", "HEAD:large"], repo, 5)
         with pytest.raises(OSError, match="outside"):
             os_env.run_git(["status"], tmp_path, 5)
