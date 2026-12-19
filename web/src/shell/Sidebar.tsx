@@ -8066,6 +8066,7 @@ function ConversationRowImpl({
   // queries cannot disable the first touch from a newly attached digitizer.
   const swipeEnabled = gestureEnabled && isOwner && (hasSwipeLeft || hasSwipeRight);
   const [rowMenuOpen, setRowMenuOpen] = useState(false);
+  const [rowMenuModal, setRowMenuModal] = useState(true);
   const rowLinkRef = useRef<HTMLAnchorElement>(null);
   const touchContextMenuRef = useRef(false);
   const primingContextMenuRef = useRef(false);
@@ -8080,6 +8081,9 @@ function ConversationRowImpl({
     (open: boolean) => {
       // A priming dispatch only moves Radix's anchor to the finger.
       if (open && primingContextMenuRef.current) return;
+      // A long-press keeps the non-modal menu the row gesture is built around; a native
+      // right-click opens the modal menu, as on main, so its release can't pick an item.
+      if (open) setRowMenuModal(!touchContextMenuRef.current);
       setRowMenuOpen(open);
       // As handleContextMenuOpenChange does for the controls' menu: an open menu
       // closes the flyout and keeps hover from reopening it.
@@ -8088,7 +8092,8 @@ function ConversationRowImpl({
         cancelHoverOpen();
         setFlyoutOpen(false);
       } else {
-        if (!touchContextMenuRef.current) {
+        // A modal menu hands focus back in onCloseAutoFocus, once its scope lets go.
+        if (!touchContextMenuRef.current && !rowMenuModal) {
           // Focus returned to the row opens no flyout, as with Radix's own restore.
           restoringMenuFocus.current = true;
           rowLinkRef.current?.focus({ preventScroll: true });
@@ -8097,44 +8102,37 @@ function ConversationRowImpl({
         touchContextMenuRef.current = false;
       }
     },
-    [cancelHoverOpen],
-  );
-  const dispatchRowContextMenu = useCallback((point: { clientX: number; clientY: number }) => {
-    const event = new MouseEvent("contextmenu", {
-      bubbles: true,
-      cancelable: true,
-      button: 2,
-      clientX: point.clientX,
-      clientY: point.clientY,
-    });
-    Object.assign(event, { [ROW_MENU_SYNTHETIC]: true });
-    rowLinkRef.current?.dispatchEvent(event);
-  }, []);
-  // Radix publishes a new anchor point in a passive effect, so opening in the same
-  // render paints the menu at the old point (initially 0,0), where a right button's
-  // release can pick an item. A priming dispatch moves the anchor without opening.
-  const primeContextMenuAnchor = useCallback(
-    (point: { clientX: number; clientY: number }) => {
-      primingContextMenuRef.current = true;
-      try {
-        dispatchRowContextMenu(point);
-      } finally {
-        primingContextMenuRef.current = false;
-      }
-    },
-    [dispatchRowContextMenu],
+    [cancelHoverOpen, rowMenuModal],
   );
   const openContextMenuAt = useCallback(
     (point: { clientX: number; clientY: number }) => {
       touchContextMenuRef.current = true;
-      primeContextMenuAnchor(point);
+      const dispatchContextMenu = () => {
+        const event = new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: point.clientX,
+          clientY: point.clientY,
+        });
+        Object.assign(event, { [ROW_MENU_SYNTHETIC]: true });
+        rowLinkRef.current?.dispatchEvent(event);
+      };
+      // Radix publishes a new anchor point in a passive effect, so opening in
+      // the same render paints the menu at (0,0) first. Move it, then open.
+      primingContextMenuRef.current = true;
+      try {
+        dispatchContextMenu();
+      } finally {
+        primingContextMenuRef.current = false;
+      }
       cancelPendingMenuOpen();
       pendingMenuOpenFrame.current = requestAnimationFrame(() => {
         pendingMenuOpenFrame.current = null;
-        dispatchRowContextMenu(point);
+        dispatchContextMenu();
       });
     },
-    [cancelPendingMenuOpen, dispatchRowContextMenu, primeContextMenuAnchor],
+    [cancelPendingMenuOpen],
   );
   const runArchiveRef = useRef(runArchive);
   useEffect(() => {
@@ -8431,14 +8429,12 @@ function ConversationRowImpl({
             ? sessionNumberAriaShortcut(SESSION_HOTKEY_DIGITS[shortcutSlot])
             : undefined
         }
-        draggable={gridsEnabled ? false : undefined}
+        // Grids own a mouse drag; a claimed touch gesture owns the finger. Otherwise the
+        // link keeps its native drag, as on main.
+        draggable={gridsEnabled || gesture.phase !== "idle" ? false : undefined}
         onDragStart={gridsEnabled ? (event) => event.preventDefault() : undefined}
         onContextMenu={(e) => {
           if (isDragging) e.preventDefault();
-        }}
-        onPointerDown={(e) => {
-          // The native menu opens next; anchor it at the press, not the old point.
-          if (e.pointerType === "mouse" && e.button === 2) primeContextMenuAnchor(e);
         }}
         onKeyDown={gesture.clearClickSuppression}
         className={cn(
@@ -8629,11 +8625,21 @@ function ConversationRowImpl({
     }
   };
   const renderContextMenu = (trigger: ReactNode) => (
-    <ContextMenu modal={false} open={rowMenuOpen} onOpenChange={handleRowMenuOpenChange}>
+    <ContextMenu modal={rowMenuModal} open={rowMenuOpen} onOpenChange={handleRowMenuOpenChange}>
       <ContextMenuTrigger asChild>{trigger}</ContextMenuTrigger>
       <ContextMenuContent
         className="min-w-44 touch-pan-y select-none"
-        onCloseAutoFocus={handleMenuCloseAutoFocus}
+        onCloseAutoFocus={(event) => {
+          if (!rowMenuModal) {
+            handleMenuCloseAutoFocus();
+            return;
+          }
+          // The modal scope has released focus by now; hand it to the row link.
+          event.preventDefault();
+          restoringMenuFocus.current = true;
+          rowLinkRef.current?.focus({ preventScroll: true });
+          restoringMenuFocus.current = false;
+        }}
       >
         <ConversationMenuItems
           components={contextBundle}
