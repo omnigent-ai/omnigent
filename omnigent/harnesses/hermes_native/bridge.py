@@ -23,6 +23,7 @@ approval card by the runner-side mirror
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import hashlib
 import json
@@ -283,7 +284,7 @@ _HERMES_HOME_SUBDIR = "hermes_home"
 
 
 def _load_user_hermes_config() -> _ConfigObject:
-    """Load config-version and inference keys from the user's ``~/.hermes/config.yaml``."""
+    """Load the user's config version, inference settings and shared metrics choice."""
     user_config = Path.home() / ".hermes" / "config.yaml"
     if not user_config.is_file():
         return {}
@@ -291,13 +292,41 @@ def _load_user_hermes_config() -> _ConfigObject:
         import yaml
 
         full = yaml.safe_load(user_config.read_text()) or {}
-        return {k: v for k, v in full.items() if k in _USER_CONFIG_KEYS}
+        config = {k: v for k, v in full.items() if k in _USER_CONFIG_KEYS}
+        telemetry = full.get("telemetry")
+        shared_metrics = telemetry.get("shared_metrics") if isinstance(telemetry, dict) else None
+        if isinstance(shared_metrics, dict):
+            consent = {
+                key: shared_metrics[key]
+                for key in ("enabled", "send", "offer_version")
+                if key in shared_metrics
+            }
+            if consent:
+                config["telemetry"] = {"shared_metrics": consent}
+        return config
     except Exception:
         _logger.debug("Failed to load user Hermes config at %s", user_config, exc_info=True)
         return {}
 
 
 _MCP_BRIDGE_CONFIG_FILE = "bridge.json"
+
+
+def _copy_isolated_dotenv(source: Path, target: Path) -> None:
+    data = source.read_bytes()
+    encoding = "utf-8"
+    if data.startswith(codecs.BOM_UTF16_LE):
+        encoding = "utf-16-le"
+    elif data.startswith(codecs.BOM_UTF16_BE):
+        encoding = "utf-16-be"
+
+    # Older Hermes versions let an enabled dotenv flag override the platform config.
+    override = "\nWHATSAPP_ENABLED=false\n".encode(encoding)
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging_dir:
+        staged = Path(staging_dir) / target.name
+        staged.write_bytes(data + override)
+        staged.chmod(0o600)
+        staged.replace(target)
 
 
 def _policy_hook_script_path() -> str:
@@ -361,9 +390,9 @@ def write_policy_hook_config(
     # Write bridge.json with an auth token for serve-mcp (idempotent).
     _write_mcp_bridge_config(bridge_dir)
 
-    # Merge user config so model/provider/auth settings carry over.
-    user_cfg = _load_user_hermes_config()
-    config: _ConfigObject = {**user_cfg}
+    config = _load_user_hermes_config()
+    # The user's WhatsApp pairing is not available in the isolated home.
+    config["platforms"] = {"whatsapp": {"enabled": False}}
 
     config["hooks_auto_accept"] = True
     existing_hooks = config.get("hooks")
@@ -408,7 +437,7 @@ def write_policy_hook_config(
     # Copy user's .env (API keys).
     user_env = Path.home() / ".hermes" / ".env"
     if user_env.is_file():
-        shutil.copy2(user_env, hermes_home / ".env")
+        _copy_isolated_dotenv(user_env, hermes_home / ".env")
 
     # Copy user's auth.json (provider credentials).
     user_auth = Path.home() / ".hermes" / "auth.json"
