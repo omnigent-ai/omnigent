@@ -6835,6 +6835,14 @@ def test_fork_conversation_remaps_file_references(
     assert source_blocks["input_image"]["file_id"] == "file_mapped"
 
 
+_ITEM_INSERT = re.compile(r"\s*INSERT\s+INTO\s+[`\"]?conversation_items[`\"]?\s*\(", re.IGNORECASE)
+
+
+def _is_item_insert(statement: str) -> bool:
+    """Whether *statement*, as sent to the driver, inserts conversation items."""
+    return _ITEM_INSERT.match(statement) is not None
+
+
 @pytest.mark.parametrize("item_count", [0, 1, 129])
 @pytest.mark.parametrize("workspace_id", [0, 42])
 def test_fork_batches_item_inserts(
@@ -6855,10 +6863,7 @@ def test_fork_batches_item_inserts(
         insert_calls: list[bool] = []
 
         def record_insert(conn, cursor, statement, parameters, hook_ctx, executemany):
-            if (
-                hook_ctx.isinsert
-                and hook_ctx.compiled.statement.table.name == "conversation_items"
-            ):
+            if _is_item_insert(statement):
                 insert_calls.append(executemany)
 
         event.listen(conversation_store._conv_engine, "before_cursor_execute", record_insert)
@@ -6915,6 +6920,64 @@ def test_fork_batches_item_inserts(
 
     with workspace_scope(workspace_id + 1):
         assert conversation_store.list_items(fork.id).data == []
+
+
+def test_fork_reuses_compiled_item_inserts(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Same-size item chunks reuse one compiled statement, within and across forks.
+
+    SQLAlchemy never caches ``insert().values([...])`` with several rows, so a
+    fork that builds one per chunk compiles about 1,000 bound parameters per
+    chunk on the thread it shares the GIL with the event loop on.
+    """
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem
+    from omnigent.db.utils import _fts_multi_row_insert
+
+    chunk_rows = store_mod._bulk_insert_max_rows(
+        conversation_store._conv_engine.dialect.name,
+        len(SqlConversationItem.__table__.columns),
+    )
+    source = conversation_store.create_conversation()
+    source_items = conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"response-{index}",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": f"{index}"}]
+                ),
+            )
+            for index in range(2 * chunk_rows + 1)
+        ],
+    )
+    compiled: list[tuple[int, object]] = []
+
+    def record_insert(conn, cursor, statement, parameters, hook_ctx, executemany):
+        if _is_item_insert(statement):
+            compiled.append((statement.count("),") + 1, hook_ctx.compiled))
+
+    item_hits_before = store_mod._multi_row_item_insert.cache_info().hits
+    fts_hits_before = _fts_multi_row_insert.cache_info().hits
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", record_insert)
+    try:
+        forks = [conversation_store.fork_conversation(source.id) for _ in range(2)]
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", record_insert)
+
+    assert [rows for rows, _ in compiled] == [chunk_rows, chunk_rows, 1] * 2
+    full_chunks = {id(statement) for rows, statement in compiled if rows == chunk_rows}
+    assert len(full_chunks) == 1
+    # Six item statements over two row counts: at most one construction each.
+    assert store_mod._multi_row_item_insert.cache_info().hits - item_hits_before >= 4
+    if conversation_store._conv_engine.dialect.name == "sqlite":
+        # The FTS dual-write is a no-op off SQLite; the second fork reuses the first's statement.
+        assert _fts_multi_row_insert.cache_info().hits - fts_hits_before >= 1
+    for fork in forks:
+        copied = conversation_store.list_items(fork.id, limit=1000).data
+        assert [item.data for item in copied] == [item.data for item in source_items]
 
 
 @pytest.mark.parametrize("driver", ["pymysql", "mysqldb", "pysqlite"])
@@ -7093,7 +7156,7 @@ def test_fork_item_chunks_respect_byte_budget(
     statements: list[list[object]] = []
 
     def record_insert(conn, cursor, statement, parameters, hook_ctx, executemany):
-        if hook_ctx.isinsert and hook_ctx.compiled.statement.table.name == "conversation_items":
+        if _is_item_insert(statement):
             # Dialects hand the binds over positionally (SQLite) or as one
             # named-parameter dict per execution (MySQL); either way the
             # values carry the wire bytes to re-estimate.
@@ -7186,7 +7249,7 @@ def test_fork_chunk_failure_rolls_back_partial_copy(
 
     def fail_second_chunk(conn, cursor, statement, parameters, hook_ctx, executemany):
         nonlocal item_inserts
-        if hook_ctx.isinsert and hook_ctx.compiled.statement.table.name == "conversation_items":
+        if _is_item_insert(statement):
             item_inserts += 1
             if item_inserts == 2:
                 raise RuntimeError("second chunk fails")
