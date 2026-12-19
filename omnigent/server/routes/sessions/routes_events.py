@@ -1555,9 +1555,14 @@ def register_events_routes(
         if reporting_runner is not None and reporting_runner != conv.runner_id:
             raise OmnigentError("session is not bound to this runner", code=ErrorCode.FORBIDDEN)
         recoverer = getattr(request.app.state, "host_session_recoverer", None)
-        admitted = recoverer is not None and await asyncio.to_thread(
-            recoverer.admit_turn, session_id, recovery_id
-        )
+        if recoverer is None:
+            return {"admitted": False}
+        # The recovery turn starts the harness, so the current allowlist must still admit it.
+        from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
+
+        if await _host_launch_harness_refusal(conv, request.app.state) is not None:
+            return {"admitted": False}
+        admitted = await asyncio.to_thread(recoverer.admit_turn, session_id, recovery_id)
         return {"admitted": admitted}
 
     @event_router.post(

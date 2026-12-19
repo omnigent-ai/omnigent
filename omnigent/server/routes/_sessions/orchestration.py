@@ -10219,6 +10219,8 @@ async def _forward_event_to_runner(
                 else conv,
             )
         require_harness_in_allowlist(allowed_harnesses, _final_harness)
+        # Caller data must not pick the runner's harness; only the validated choice may.
+        runner_body.pop("harness_override", None)
     if _effective_harness is not None and _effective_harness != "auto":
         runner_body["harness_override"] = _effective_harness
 

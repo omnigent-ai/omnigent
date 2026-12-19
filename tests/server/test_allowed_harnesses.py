@@ -820,6 +820,60 @@ async def test_admission_reads_a_deleted_agent_row_once(tmp_path: Path) -> None:
     assert len(agent_selects) == 1, agent_selects
 
 
+async def test_caller_event_data_cannot_select_a_forbidden_harness(tmp_path: Path) -> None:
+    """A message's own ``harness_override`` never reaches the runner under an allowlist."""
+    import json
+
+    from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
+    from omnigent.server.schemas import SessionEventInput
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    polly_agent = agent_store.get_by_name("polly")
+    assert polly_agent is not None
+    conv = conversation_store.create_conversation(title="smuggled", agent_id=polly_agent.id)
+
+    forwarded: list[dict[str, Any]] = []
+
+    def _runner_handler(req: httpx.Request) -> httpx.Response:
+        forwarded.append(json.loads(req.content))
+        return httpx.Response(200, json={"status": "accepted"})
+
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_handler), base_url="http://runner"
+    )
+    smuggled = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hello"}],
+            "harness_override": "codex",
+        },
+    )
+    # Only the declared claude-sdk harness is allowed, and the session has no override.
+    await _forward_event_to_runner(
+        conv.id,
+        conv,
+        smuggled,
+        conversation_store,
+        runner_client,
+        allowed_harnesses=frozenset({"claude-sdk"}),
+    )
+    assert len(forwarded) == 1
+    assert "harness_override" not in forwarded[0], forwarded[0]
+
+
 async def test_scheduled_continue_refuses_forbidden_wrapper_label_on_create_and_patch(
     tmp_path: Path,
 ) -> None:

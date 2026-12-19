@@ -535,6 +535,34 @@ async def test_server_restart_finishes_launch_after_runner_binding_rotation(
 
 
 @pytest.mark.asyncio
+async def test_tightened_policy_fails_an_online_launch_before_it_continues(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A launch that already reached an online runner is refused when the allowlist excludes it."""
+    from omnigent.server.routes._sessions import helpers
+
+    async def _agent_present(conv: Any) -> tuple[Any, bool]:
+        return SimpleNamespace(id=conv.agent_id), False
+
+    monkeypatch.setattr(helpers, "_read_session_agent", _agent_present)
+    monkeypatch.setattr(helpers, "_resolve_harness", lambda *_args, **_kwargs: "claude-sdk")
+    recovery.service.app = SimpleNamespace(
+        state=SimpleNamespace(allowed_harnesses=lambda: frozenset({"codex"}))
+    )
+    recovery.service.record_interruption(recovery.conv)
+    intent = recovery.store.get_session_recovery(recovery.conv.id)
+    launching = replace(
+        intent, phase="launching", attempts=1, attempt_id="durable", launch_runner_id="new"
+    )
+    assert recovery.store.replace_session_recovery(recovery.conv.id, intent, launching)
+    recovery.store.replace_runner_id(recovery.conv.id, "new")
+    recovery.online.add("new")
+    await recovery.service.recover(recovery.connection, ["new"])
+    recovery.initializer.initialize.assert_not_awaited()
+    assert recovery.store.get_session_recovery(recovery.conv.id).phase == "failed"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error_code", ["runner_disconnected", "runner_interrupted"])
 @pytest.mark.parametrize("age", [60, RECOVERY_MAX_AGE_S + 1])
 async def test_failed_session_keeps_its_original_interruption_time(

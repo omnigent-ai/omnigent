@@ -633,6 +633,17 @@ class HostSessionRecoverer:
             or fresh.live_status == "waiting"
         ):
             return
+        # Admit before claiming dispatch: an online launch continues without the
+        # request-time check that a fresh launch passes through.
+        from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
+
+        refusal = await _host_launch_harness_refusal(fresh, getattr(self.app, "state", None))
+        if refusal is not None:
+            if not refusal.unresolved:
+                await self._fail(
+                    conv, attempt, f"Automatic session recovery stopped: {refusal.message}"
+                )
+            return
         dispatch = replace(attempt, phase="dispatching", runner_id=conv.runner_id)
         if not await asyncio.to_thread(
             self.store.replace_session_recovery,
