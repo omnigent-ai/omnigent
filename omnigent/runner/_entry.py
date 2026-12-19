@@ -700,7 +700,6 @@ class _RunnerDatabricksAuth(ThreadedAuth):
         except RunnerAuthRateLimitedError:
             raise
         except Exception:
-            # A token that cannot be minted refuses the call as surely as a 401.
             credential_rejections.record(rejected=True)
             raise
         credential_rejections.record(rejected=refuses_credentials(response))

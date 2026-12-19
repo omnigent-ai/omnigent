@@ -12,8 +12,6 @@ from collections.abc import Callable
 
 import httpx
 
-# A runner whose every server call is refused on credentials for this long exits
-# with the sign-in code, so its session reports the cause instead of going silent.
 CREDENTIAL_REJECTION_WINDOW_S = 300.0
 CREDENTIAL_REJECTION_MIN_FAILURES = 3
 
@@ -28,8 +26,6 @@ def refuses_credentials(response: httpx.Response) -> bool:
         return True
     if not response.is_redirect:
         return False
-    # The Databricks Apps front door sends an expired bearer to its OAuth login
-    # flow: ``/oidc/`` is the provider mount, ``/.auth/`` its callback path.
     location = response.headers.get("location", "")
     return "/oidc/" in location or "/.auth/" in location
 
@@ -41,7 +37,6 @@ class CredentialRejections:
         self._lock = threading.Lock()
         self._first_rejected_at: float | None = None
         self._rejected_count = 0
-        # Called once, from any thread, when the rejection has persisted.
         self.on_rejected: Callable[[], None] | None = None
 
     def record(self, *, rejected: bool) -> None:
