@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+
 import pytest
 
+from omnigent.entities import session_journal
 from omnigent.entities.session_journal import (
     NOTE_BODY_MAX_BYTES,
     PLAN_DESCRIPTION_MAX_CHARS,
     PLAN_MAX_RAW_BYTES,
     PLAN_MAX_STEPS,
+    PLAN_MAX_STEPS_CEILING,
+    PLAN_MAX_STEPS_ENV,
     PLAN_NAME_MAX_CHARS,
     InvalidJournalEntryError,
     JournalEntryTooLargeError,
@@ -17,7 +23,17 @@ from omnigent.entities.session_journal import (
     normalize_plan,
     normalize_status,
     normalize_step_id,
+    plan_max_steps,
 )
+
+
+@pytest.fixture(autouse=True)
+def _default_step_limit(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Run each test with the server's step limit unset, whatever the shell exports."""
+    monkeypatch.delenv(PLAN_MAX_STEPS_ENV, raising=False)
+    session_journal._parse_plan_max_steps.cache_clear()
+    yield
+    session_journal._parse_plan_max_steps.cache_clear()
 
 
 def _step(step_id: str, *depends_on: str, **fields: object) -> dict[str, object]:
@@ -134,13 +150,62 @@ def test_plan_needs_a_one_line_name(name: object, message: str) -> None:
         ([_step("a"), _step("b", "a", "a")], "lists a dependency twice"),
         ([_step("a", execution={"agent_id": "x"})], "unknown fields: execution"),
         ([{"id": "a", "name": "  "}], r"steps\[0\].name must not be empty"),
-        ([_step(f"s{index}") for index in range(PLAN_MAX_STEPS + 1)], "at most 100 steps"),
+        (
+            [_step(f"s{index}") for index in range(PLAN_MAX_STEPS + 1)],
+            "at most 100 steps; the server's OMNIGENT_WORKFLOW_MAX_STEPS setting raises",
+        ),
         ("a", "steps must be a list"),
     ],
 )
 def test_plan_rejects_invalid_graphs(steps: object, message: str) -> None:
     with pytest.raises(InvalidJournalEntryError, match=message):
         normalize_plan(steps, name="The plan")
+
+
+def _steps(count: int) -> list[dict[str, object]]:
+    return [_step(f"s{index}") for index in range(count)]
+
+
+@pytest.mark.parametrize("limit", [1, PLAN_MAX_STEPS_CEILING])
+def test_the_server_setting_sets_the_step_limit(
+    monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, f" {limit} ")
+    assert plan_max_steps() == limit
+    content = normalize_content("plan", {"name": "Big", "steps": _steps(limit)})
+    assert len(content["steps"]) == limit
+    with pytest.raises(
+        InvalidJournalEntryError, match=f"^a plan has at most {limit} steps"
+    ) as exc:
+        normalize_content("plan", {"name": "Big", "steps": _steps(limit + 1)})
+    # At the ceiling, no setting raises the limit further.
+    assert (PLAN_MAX_STEPS_ENV in str(exc.value)) == (limit < PLAN_MAX_STEPS_CEILING)
+
+
+@pytest.mark.parametrize("raw", ["", "abc", "0", str(PLAN_MAX_STEPS_CEILING + 1)])
+def test_an_unset_or_invalid_setting_keeps_the_default_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, raw: str
+) -> None:
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, raw)
+    with caplog.at_level(logging.WARNING, logger="omnigent.entities.session_journal"):
+        assert plan_max_steps() == PLAN_MAX_STEPS
+    assert bool(caplog.records) == bool(raw)
+    with pytest.raises(InvalidJournalEntryError, match="at most 100 steps"):
+        normalize_plan(_steps(PLAN_MAX_STEPS + 1), name="Big")
+    assert len(normalize_plan(_steps(PLAN_MAX_STEPS), name="Big")["steps"]) == PLAN_MAX_STEPS
+
+
+def test_an_invalid_setting_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "many-steps")
+    with caplog.at_level(logging.WARNING, logger="omnigent.entities.session_journal"):
+        plan_max_steps()
+        plan_max_steps()
+    assert [record.getMessage() for record in caplog.records] == [
+        "OMNIGENT_WORKFLOW_MAX_STEPS='many-steps' must be a whole number from 1 to 500; "
+        "using the default of 100 steps"
+    ]
 
 
 def test_a_plan_carries_a_trimmed_proposed_description_only_when_given() -> None:

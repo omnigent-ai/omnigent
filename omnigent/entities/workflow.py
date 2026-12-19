@@ -60,7 +60,7 @@ class Workflow:
 
 
 def normalize_workflow(
-    *, name: object, description: object, steps: object
+    *, name: object, description: object, steps: object, max_steps: int | None = None
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """Check a workflow's fields and return them in their stored form.
 
@@ -70,17 +70,20 @@ def normalize_workflow(
         :data:`WORKFLOW_DESCRIPTION_MAX_CHARS` characters; it may span lines.
         The store also enforces its 2,000-byte encoded limit.
     :param steps: Empty for a draft; otherwise checked as the journal checks a plan's: unique
-        step IDs, dependencies inside the graph, no cycles, at most 100 steps.
+        step IDs, dependencies inside the graph, no cycles, at most *max_steps* steps.
+    :param max_steps: The step limit; ``None`` uses this server's
+        :func:`~omnigent.entities.session_journal.plan_max_steps`.
     :returns: ``(name, description, steps)``.
     :raises InvalidWorkflowError: If a field is invalid.
     """
     try:
         workflow_name = _line("name", name, WORKFLOW_NAME_MAX_CHARS)
-        workflow_steps = (
-            []
-            if steps == []
-            else normalize_plan(steps, name=workflow_name, source="workflow")["steps"]
-        )
+        workflow_steps = []
+        if steps != []:
+            plan = normalize_plan(
+                steps, name=workflow_name, source="workflow", max_steps=max_steps
+            )
+            workflow_steps = plan["steps"]
         text = normalize_description(description)
     except InvalidJournalEntryError as exc:
         raise InvalidWorkflowError(str(exc)) from exc

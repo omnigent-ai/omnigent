@@ -36,6 +36,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
+from omnigent.entities.session_journal import PLAN_MAX_STEPS_CEILING
 from omnigent.entities.workflow import (
     WORKFLOW_NAME_MAX_CHARS,
     InvalidWorkflowError,
@@ -453,6 +454,8 @@ class WorkflowStore:
                 name=row.name if name is None else name,
                 description=description if describes else current.description,
                 steps=current.steps if steps is None else steps,
+                # A metadata-only edit keeps steps over a since-lowered step limit.
+                max_steps=PLAN_MAX_STEPS_CEILING if steps is None else None,
             )
             # The plan keeps the description's source, so a new source rewrites it.
             rewrites_plan = steps is not None or source != current.description_source

@@ -25,6 +25,7 @@ from omnigent.entities.session_journal import (
     NOTE_BODY_MAX_BYTES,
     PLAN_DESCRIPTION_MAX_CHARS,
     PLAN_MAX_STEPS,
+    PLAN_MAX_STEPS_CEILING,
     PLAN_NAME_MAX_CHARS,
     STEP_ID_MAX_CHARS,
     STEP_STATUSES,
@@ -190,8 +191,12 @@ def _steps_schema(description: str) -> dict[str, Any]:
     return {
         "type": "array",
         "minItems": 1,
-        "maxItems": PLAN_MAX_STEPS,
-        "description": description,
+        # The server enforces its configured limit, which a runner can't read.
+        "maxItems": PLAN_MAX_STEPS_CEILING,
+        "description": (
+            f"{description} At most {PLAN_MAX_STEPS} steps by default; the server's "
+            f"limit can be set from 1 to {PLAN_MAX_STEPS_CEILING}."
+        ),
         "items": {
             "type": "object",
             "properties": {
