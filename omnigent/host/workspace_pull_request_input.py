@@ -223,7 +223,6 @@ _LIST_FIELDS = frozenset(
         pb.PULL_REQUEST_LIST_FIELD_AUTHOR,
         pb.PULL_REQUEST_LIST_FIELD_REVIEWERS,
         pb.PULL_REQUEST_LIST_FIELD_LABELS,
-        pb.PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS,
     }
 )
 
@@ -238,7 +237,7 @@ def _fields_refusal(request: Any) -> str | None:
     if getattr(request, "revalidate", False) is True:
         return "Ask for list fields or revalidate, not both"
     if any(field not in _LIST_FIELDS for field in fields):
-        return "Expected each list field to be title, author, reviewers, labels or required checks"
+        return "Expected each list field to be title, author, reviewers or labels"
     if len(set(fields)) != len(fields):
         return "Ask for each list field once"
     return None

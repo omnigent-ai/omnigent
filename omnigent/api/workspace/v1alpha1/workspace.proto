@@ -1476,8 +1476,6 @@ enum PullRequestListField {
   // Requested reviewers and teams, and each reviewer's latest review.
   PULL_REQUEST_LIST_FIELD_REVIEWERS = 3;
   PULL_REQUEST_LIST_FIELD_LABELS = 4;
-  // The base branch and its branch protection rule's required checks, for revalidation.
-  PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS = 5;
 }
 
 // What the web kept from a pull request's last answers, for one revalidation.

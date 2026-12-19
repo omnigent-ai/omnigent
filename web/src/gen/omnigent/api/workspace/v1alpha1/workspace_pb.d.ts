@@ -5096,13 +5096,6 @@ export enum PullRequestListField {
    * @generated from enum value: PULL_REQUEST_LIST_FIELD_LABELS = 4;
    */
   LABELS = 4,
-
-  /**
-   * The base branch and its branch protection rule's required checks, for revalidation.
-   *
-   * @generated from enum value: PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS = 5;
-   */
-  REQUIRED_CHECKS = 5,
 }
 
 /**

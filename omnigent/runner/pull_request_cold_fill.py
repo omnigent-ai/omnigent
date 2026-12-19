@@ -8,8 +8,7 @@ without ``revalidate``, is that cold fill:
 - each URL is read as the account its repository is read as elsewhere, and the URLs are
   grouped by that account: one query per group, in batches of at most 25;
 - each query also reads ``viewer { login }``, which names the login its rows were read as;
-- ``fields`` adds list fields to today's stats: title, author, reviewers, labels and the base
-  branch's required checks, which the revalidate probes take back.
+- ``fields`` adds list fields to today's stats: title, author, reviewers and labels.
 
 A row is ``missing`` only when GitHub says the pull request doesn't exist (``NOT_FOUND``) or
 SSO hides it (``FORBIDDEN`` naming SAML or SSO); anything else GitHub didn't answer is
@@ -48,23 +47,11 @@ FIELD_SELECTIONS: dict[int, str] = {
         " latestReviews(first: 20) { totalCount nodes { state author { login } } }"
     ),
     pb.PULL_REQUEST_LIST_FIELD_LABELS: "labels(first: 10) { totalCount nodes { name color } }",
-    pb.PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS: (
-        "baseRefName baseRef { branchProtectionRule { requiredStatusCheckContexts } }"
-    ),
 }
 
 _REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"})
 _RATE_LIMIT = re.compile(r"\brate limit", re.IGNORECASE)
 _SSO = re.compile(r"\b(?:SAML|SSO)\b", re.IGNORECASE)
-# The required status checks one pull request may name, and a check name's length.
-MAX_REQUIRED_CHECKS = 50
-MAX_CHECK_NAME_CHARACTERS = 255
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-
-
-def _valid_check_name(name: str) -> bool:
-    """Whether ``name`` can name a required check: 1 to 255 characters, none a control one."""
-    return 0 < len(name) <= MAX_CHECK_NAME_CHARACTERS and _CONTROL.search(name) is None
 
 
 def selection(fields: Iterable[int]) -> str:
@@ -147,28 +134,6 @@ def _labels(node: dict[str, Any]) -> dict[str, Any]:
     return {"labels": labels, "labels_truncated": _total(connection) > revalidate.MAX_LABELS}
 
 
-def _required_checks(node: dict[str, Any]) -> dict[str, Any]:
-    """The base branch and its rule's required checks, in the revalidate probes' shape.
-
-    A rule that can't be read (none, a repository on rulesets, or one this account can't
-    see) or that names more checks than a probe takes back is not known.
-    """
-    base_ref = _text(node.get("baseRefName"))
-    base = node.get("baseRef")
-    rule = base.get("branchProtectionRule") if isinstance(base, dict) else None
-    contexts = rule.get("requiredStatusCheckContexts") if isinstance(rule, dict) else None
-    known = (
-        isinstance(contexts, list)
-        and len(contexts) <= MAX_REQUIRED_CHECKS
-        and all(isinstance(name, str) and _valid_check_name(name) for name in contexts)
-    )
-    return {
-        "base_ref": base_ref,
-        "required_checks": list(contexts) if known and isinstance(contexts, list) else [],
-        "required_checks_known": known,
-    }
-
-
 def row_fields(
     reference: PullRequestRef, node: dict[str, Any], fields: Iterable[int]
 ) -> dict[str, Any]:
@@ -183,8 +148,6 @@ def row_fields(
         entry |= _reviewers(node)
     if pb.PULL_REQUEST_LIST_FIELD_LABELS in wanted:
         entry |= _labels(node)
-    if pb.PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS in wanted:
-        entry |= _required_checks(node)
     return entry
 
 

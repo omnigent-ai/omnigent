@@ -220,13 +220,20 @@ def test_a_revalidation_at_the_limits_is_allowed() -> None:
             [pb.PULL_REQUEST_LIST_FIELD_UNSPECIFIED],
             True,
             False,
-            "Expected each list field to be title, author, reviewers, labels or required checks",
+            "Expected each list field to be title, author, reviewers or labels",
+        ),
+        (
+            # The value a field reading required checks once had.
+            [5],
+            True,
+            False,
+            "Expected each list field to be title, author, reviewers or labels",
         ),
         (
             [99],
             True,
             False,
-            "Expected each list field to be title, author, reviewers, labels or required checks",
+            "Expected each list field to be title, author, reviewers or labels",
         ),
         (
             [pb.PULL_REQUEST_LIST_FIELD_TITLE, pb.PULL_REQUEST_LIST_FIELD_TITLE],
@@ -256,7 +263,6 @@ def test_every_list_field_once_is_allowed() -> None:
         pb.PULL_REQUEST_LIST_FIELD_AUTHOR,
         pb.PULL_REQUEST_LIST_FIELD_REVIEWERS,
         pb.PULL_REQUEST_LIST_FIELD_LABELS,
-        pb.PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS,
     ]
 
     refuse_unserved_request(

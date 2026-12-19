@@ -31,7 +31,6 @@ ALL_FIELDS = [
     pb.PULL_REQUEST_LIST_FIELD_AUTHOR,
     pb.PULL_REQUEST_LIST_FIELD_REVIEWERS,
     pb.PULL_REQUEST_LIST_FIELD_LABELS,
-    pb.PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS,
 ]
 
 
@@ -64,8 +63,6 @@ def node(**fields: Any) -> dict[str, Any]:
             "nodes": [{"state": "APPROVED", "author": {"login": "approver-user"}}],
         },
         "labels": {"totalCount": 1, "nodes": [{"name": "bug", "color": "d73a4a"}]},
-        "baseRefName": "main",
-        "baseRef": {"branchProtectionRule": {"requiredStatusCheckContexts": ["build", "test"]}},
     } | fields
 
 
@@ -217,10 +214,7 @@ def test_every_field_is_read_within_the_caps(tmp_path: Path, gh: FakeGitHub) -> 
     assert fields["reviews_truncated"] is False
     assert fields["labels"] == [{"name": "bug", "color": "d73a4a"}]
     assert fields["labels_truncated"] is False
-    # In the shape the revalidate probes take back.
-    assert fields["base_ref"] == "main"
-    assert fields["required_checks"] == ["build", "test"]
-    assert fields["required_checks_known"] is True
+    assert "required_checks" not in fields
 
 
 def test_long_values_and_lists_are_capped_and_bad_names_dropped(
@@ -261,29 +255,6 @@ def test_long_values_and_lists_are_capped_and_bad_names_dropped(
     ]
     assert {label["color"] for label in fields["labels"]} == {None}
     assert fields["labels_truncated"] is True
-
-
-@pytest.mark.parametrize(
-    ("rule", "known"),
-    [
-        ({"requiredStatusCheckContexts": ["build"]}, True),
-        ({"requiredStatusCheckContexts": []}, True),
-        (None, False),
-        ({"requiredStatusCheckContexts": [f"check-{index}" for index in range(51)]}, False),
-        ({"requiredStatusCheckContexts": ["build\n"]}, False),
-        ({"requiredStatusCheckContexts": ["x" * 256]}, False),
-    ],
-)
-def test_required_checks_are_known_only_when_a_probe_can_take_them_back(
-    tmp_path: Path, gh: FakeGitHub, rule: dict[str, Any] | None, known: bool
-) -> None:
-    gh.pulls[PR] = node(baseRef={"branchProtectionRule": rule})
-
-    fields = row(ask(tmp_path, fields=[pb.PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS]))["fields"]
-
-    assert fields["required_checks_known"] is known
-    if not known:
-        assert fields["required_checks"] == []
 
 
 def test_urls_are_grouped_by_account_with_one_query_each(

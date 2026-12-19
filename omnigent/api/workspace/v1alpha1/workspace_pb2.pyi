@@ -147,7 +147,6 @@ class PullRequestListField(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PULL_REQUEST_LIST_FIELD_AUTHOR: _ClassVar[PullRequestListField]
     PULL_REQUEST_LIST_FIELD_REVIEWERS: _ClassVar[PullRequestListField]
     PULL_REQUEST_LIST_FIELD_LABELS: _ClassVar[PullRequestListField]
-    PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS: _ClassVar[PullRequestListField]
 
 class CompletionKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -240,7 +239,6 @@ PULL_REQUEST_LIST_FIELD_TITLE: PullRequestListField
 PULL_REQUEST_LIST_FIELD_AUTHOR: PullRequestListField
 PULL_REQUEST_LIST_FIELD_REVIEWERS: PullRequestListField
 PULL_REQUEST_LIST_FIELD_LABELS: PullRequestListField
-PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS: PullRequestListField
 COMPLETION_KIND_UNSPECIFIED: CompletionKind
 COMPLETION_KIND_MENTION: CompletionKind
 COMPLETION_KIND_REFERENCE: CompletionKind
