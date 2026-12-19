@@ -30,13 +30,9 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-# The MCP SDK takes ~0.2s to import, so a runner loads it at its first MCP
-# connection (or inherits it from the zygote) instead of at every start.
 _MCP_CONNECTION_MODULE = "omnigent.tools.mcp"
 
 
-# Set once an import of that module has returned in this process. Its presence
-# in ``sys.modules`` is not enough: a module is listed there while it still runs.
 _mcp_connection_module_ready = False
 
 
@@ -44,7 +40,6 @@ async def _server_connection_class() -> type[McpServerConnection]:
     """Return :class:`McpServerConnection`, importing the MCP SDK off the loop if needed."""
     global _mcp_connection_module_ready
     if not _mcp_connection_module_ready:
-        # Overlapping first connections each wait here, on a worker thread.
         await asyncio.to_thread(importlib.import_module, _MCP_CONNECTION_MODULE)
         _mcp_connection_module_ready = True
     connection_class: type[McpServerConnection] = sys.modules[
@@ -315,7 +310,6 @@ class RunnerMcpManager:
         :returns: Async callback ``(session_id, params) →
             ElicitResult``.
         """
-        # Only called for a connection, whose class the SDK was imported for.
         from mcp.types import ElicitResult
 
         server_client = self._server_client

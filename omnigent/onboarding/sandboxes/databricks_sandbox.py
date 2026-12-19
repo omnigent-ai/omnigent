@@ -683,7 +683,6 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         if self._bootstrap_command:
             if on_stage is not None:
                 on_stage("starting")
-            # The operator's command gets the environment it had in its own exec.
             before.append(f"unset {_PROXY_BEARER_VALUE_ENV_VAR}; {self._bootstrap_command}")
         workspace_root, host_waits = self._resolve_workspace_root(
             sandbox_id,
@@ -701,7 +700,6 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         workspace = workspace_root
         dial_gate = new_host_dial_gate_path() if host_waits else None
         if dial_gate is not None:
-            # The host starts now and dials once the clones below have finished.
             launch_envs[HOST_DIAL_GATE_ENV_VAR] = dial_gate
         else:
             workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
