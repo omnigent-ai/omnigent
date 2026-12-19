@@ -16,7 +16,8 @@ Unset or empty uses the defaults below. A name enables a feature; `-name`
 disables it. Explicit disables win regardless of order, so appending
 `-claude_osc_status` is a kill switch even if `claude_osc_status` is also present.
 Unknown names, including unknown negative overrides, fail startup. Retired names
-(`custom_agents_settings_ui`, `sidebar_saved_views`) are ignored with a startup warning, with or without `-`.
+(`custom_agents_settings_ui`, `floating_panes`, `gadgets`, `sidebar_saved_views`,
+`sidebar_windowed_rows`) are ignored with a startup warning, with or without `-`.
 The former `OMNIGENT_HARNESS_INSTALL_ENABLED` switch is rejected with a
 migration hint; use `OMNIGENT_FEATURES=harness_install` instead. The built-in provider resolves
 the set once at startup. Each `GET /v1/info` returns frontend-visible values
@@ -59,11 +60,11 @@ when people should be able to try it before it ramps;
 | `usage_page` | Off | Web | 0.11.0 | Exposes the web Usage route, sidebar navigation, timeline, and cost breakdown details. The existing `GET /v1/usage` CLI API remains available while off. |
 | `harness_install` | Off | Onboarding | 0.11.0 | Allows the web UI to install or configure supported harnesses on a connected host. |
 | `canvas` | Off | Web | 0.15.0 | Exposes the web Canvas route (`/canvas`) and its sidebar navigation: top-level sessions as draggable cards, one canvas per project. |
+| `space_owner_cache` | Off | Server | 0.27.0 | Owner-side space cache: the owning process serves space data from memory and requests carry a routing key. Caching also needs an ownership provider that attests to the write fence (`writers_fenced()`); the OSS default attests only with `owner_cache_single_process`. Requires one owner per space; see Spaces rollout below. Off or unattested keeps every space request uncached. On a store that runs the write fence (the local store; not yet the Databricks volume store), every space write with the flag on, also unattested, runs under its admission deadline and the ownership fence, so a write past its deadline (20 s by default) is refused with a retryable 503 (`WRITE_DEADLINE`). With it on and explicit publication coverage (`writers_publish()`), `WS /v1/spaces/{id}/updates` pushes committed changes: each socket has a 30 s heartbeat (which also re-reads the flag, so sockets close within one heartbeat of it turning off) and a lifetime of ten minutes by default plus up to one minute of jitter (`OMNIGENT_SPACES_SOCKET_LIFETIME_SECONDS`, a finite positive number of seconds), waits for readiness on events rather than polling, and each grant revoke re-checks once each distinct viewer watching that space (their account registrations read at most 500 to a statement, then one access check per viewer through the permission provider). A process keeps at most 256 space logs and, separately, 256 viewer logs (one per distinct viewer of each watched space), together at most about 430 MiB of change entries (with the owner cache's 2 GiB, about 2.4 GiB per enabled process at worst); a socket that would need one past either is refused with 4429 and its page keeps polling. So at most 256 distinct (space, viewer) pairs are watched per process: the 257th is refused even while its space has room for more sockets, and raising the per-space socket bound does not raise that ceiling. Account and OIDC credentials are checked before each snapshot or change frame. Custom providers use polling. Keep publication coverage withdrawn during mixed-version deployment. Server-only; not exposed to the frontend. |
 | `sidebar_grouping_ui` | On | Web | 0.23.0 | Adds Grouping, Ordering and Show options to the sidebar filter menu, moves that menu to the Projects header, splits Shared sessions into their own section, lets a Status or Updated grouping replace the Projects, Shared and Sessions sections, and expands the session tooltip with Repo, PR and Created by. Append `-sidebar_grouping_ui` to restore the previous sidebar until the flag is removed in 0.23.0. |
 | `grid_sessions_display_ui` | On | Web | 0.25.0 | Lets desktop users drag sidebar sessions into a conversation to build a local grid of up to four live chats at `/grid/<id>`, saved only in this browser. Append `-grid_sessions_display_ui` to hide grids until the flag is removed in 0.25.0. |
 | `workspace_content_search` | On | Web | 0.25.0 | Adds the Workspace panel's Content search tab, the mobile Content search drawer, the Cmd/Ctrl+Shift+F shortcut and the session content-search route. Append `-workspace_content_search` to hide them until the flag is removed in 0.25.0. |
 | `sidebar_owner_filter_all_default` | Off | Web | 0.33.0 | Defaults Owner to All instead of Mine when no choice is saved. All loads shared projects without polling. With an older server the default stays Mine. |
-| `sidebar_windowed_rows` | Off | Web | 0.24.0 | Mounts only the sidebar session rows near the viewport, plus any row that is focused, has an open menu, or is being dragged, so long session lists stay responsive. Off keeps every loaded row mounted. |
 | `workflows` | On | Server | 0.25.0 | Gates saved workflows, session journals, workflow run steps, workflow UI and the `sys_workflow_*` / `sys_journal_*` tools. Append `-workflows` to disable them. Runners use the server's flag for tool discovery. The server refuses direct API and tool calls while off. |
 | `session_overview` | Off | Web | 0.25.0 | On desktop, moves the session cost and per-model token usage from Agent info into a sidebar beside chat, toggled by a header cost chip. Wide windows with the workspace collapsed dock it open; narrower windows open it over chat. Mobile, and the flag off, keep cost in Agent info. |
 | `project_kanban` | On | Web | 0.27.0 | Clicking a sidebar project row expands it and opens the project home (`/projects/<name>`); only its chevron collapses it. The page shows the project's sessions in status columns, and its header's New session button floats the composer over the bottom of the board; dragging a card between Unread and Done marks it read or unread. Off keeps the row a collapse toggle. |
@@ -93,6 +94,7 @@ when people should be able to try it before it ramps;
 | `import_progress` | Off | Server | 0.34.0 | Local session imports from a host ask it for progress: a heartbeat every 10 s and a progress frame before each session, which the server streams as `{"event": "progress", "done", "total"}` lines, so the import shows how far it got and a silent host is noticed sooner. Read on each import request and as the host's frames arrive; turning it off sends the host `host.import_local_progress_stop`, which ends that import's heartbeats and its progress lines. Off, a host sends neither, and the stream has no progress lines. Server-only; not exposed to the frontend. |
 | `import_concurrent_saves` | Off | Server | 0.34.0 | Lets a local session import save up to the deployment's `import_save_concurrency` sessions at once, within an estimated memory bound (`create_app(import_save_concurrency=...)`, clamped to 1..32). Off, sessions save one at a time whatever is configured. Turning it off admits no new overlapping save while saves already running finish. Server-only; not exposed to the frontend. |
 | `import_skip_known` | Off | Server | 0.34.0 | A re-run of an interrupted local import probes the sessions it remembers against the store, at most 200 `LIMIT 1` probes, and a host that advertises `import_skip_known` leaves the ones still recorded unread. Off, the re-run reads every session and the server dedupes them, and the store is not probed for remembered ids. Server-only; not exposed to the frontend. |
+| `kms_envelope_writes` | Off | Server | 0.32.0 | Allows one `kms:GenerateDataKey` request per credential write over 4096 serialized bytes. Off rejects those writes before calling KMS. Reads do not depend on the flag. Server-only; see [rollout and rollback](#kms-envelope-writes). |
 
 At the review release, each flag must be removed by making the feature
 unconditional, removing the feature, or moving a genuinely permanent operator
@@ -176,3 +178,37 @@ Before disabling `automations_v2`, stop new dispatch and let existing startups
 finish or complete recovery, including any required resource cleanup. Disabling
 the flag stops startup recovery and deleted-task sweeps; clearing scheduling
 cursors does not resolve unfinished runs or remove their retained task rows.
+
+
+## KMS envelope writes
+
+1. **Reader release:** leave `kms_envelope_writes` out of `OMNIGENT_FEATURES`.
+   Older servers reject unknown flag names, even with a minus sign. During this
+   upgrade and rollback, writers keep the direct format and the 4096-byte cap.
+2. **Separate write rollout:** defer until the oldest supported reader and
+   rollback build for this database both support `kms-envelope-v1`. Grant
+   `kms:GenerateDataKey` on the credential key and enable `kms_envelope_writes`.
+   The cipher checks the serving flag provider on each oversized write. Servers
+   with the flag off can read rows written by servers with it on.
+3. **Rollback:** disable writes or return to the reader release. This does not
+   convert stored envelopes. Pre-reader builds see those accounts as disconnected
+   and are not rollback targets once envelopes exist. Oversized OAuth refreshes
+   also need writes enabled; a provider that rotates tokens may require reconnect
+   if the new grant cannot be saved.
+
+## Spaces rollout
+
+Ship clients that send the routing key first. Deploy with `space_owner_cache` off.
+Route each space to one owner. Only set `owner_cache_single_process=True` when
+one server has exclusive access to storage. For multiple processes, enable the
+flag everywhere before attesting that every writer is fenced. Require propagation
+within the five-minute warm-up and drain windows. Use a positive cache epoch.
+Wait for legacy writes to finish and confirm all commits publish to the owning
+process before enabling `writers_publish()`. Otherwise clients keep polling.
+
+Before rollback withdraw publication coverage, allow at least one 30-second
+heartbeat and verify sockets closed. Withdraw fence attestation before any
+unfenced writes can start. Disable the flag and verify the cache epoch reaches
+zero after the drain. During the drain requests use storage and owner routing
+and fencing still apply. Advance the epoch before re-attesting so a process
+that missed the withdrawal cannot serve an earlier generation.

@@ -473,6 +473,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     NativeModelOption,
     NativeUsageBaseline,
+    SandboxStatus,
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
@@ -502,6 +503,7 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
     awaits_saved_echo,
+    failed_managed_launch_reason,
     restore_pending_inputs,
     session_inputs,
     wake_startup_worker,
@@ -1944,6 +1946,14 @@ def _build_session_response(
         _blocked_on_for(conv.id, conv.blocked_on),
     )
     waiting_pending_inputs, dropped_pending_inputs = pending_inputs.snapshot_and_dropped(conv.id)
+    sandbox_status = _session_sandbox_status_cache.get(conv.id)
+    if (failure_reason := failed_managed_launch_reason(conv)) is not None:
+        sandbox_status = SandboxStatus(
+            stage="failed",
+            error=failure_reason
+            or "The managed sandbox failed to launch; choose a sandbox to try again.",
+            provider=sandbox_status.provider if sandbox_status is not None else None,
+        )
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -2030,8 +2040,8 @@ def _build_session_response(
         # after the non-blocking managed create) sees the provisioning
         # indicator. None for sessions without a managed launch and
         # once the launch succeeds; a failed launch is retained with
-        # its reason. Populated by _publish_sandbox_status.
-        sandbox_status=_session_sandbox_status_cache.get(conv.id),
+        # its reason, including after a restart from the durable startup labels.
+        sandbox_status=sandbox_status,
         # Replay harness MCP-server startup state (codex-native) so a
         # client opening the session mid-startup sees the startup band.
         mcp_startup=_session_mcp_startup_cache.get(conv.id),
@@ -6737,7 +6747,9 @@ async def _maybe_relaunch_managed_sandbox(
             )
         launch = tracker.get(session_id)
     if launch is not None:
-        await _await_settled_managed_launch(launch, timeout_s=launch_wait_s)
+        await _await_settled_managed_launch(
+            launch, conv, conversation_store, timeout_s=launch_wait_s
+        )
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
     # to, so letting the caller fall through would spend its whole runner budget
@@ -8073,8 +8085,14 @@ async def _ensure_runner_session_initialized(
         from omnigent.server.runner_session_init import (
             is_session_agent_removed,
             runner_inference_verified,
+            runner_sub_agent_unresolved,
         )
 
+        if (unresolved := runner_sub_agent_unresolved(resp, conv.sub_agent_name)) is not None:
+            # The runner refuses to run this child; its next message says so too.
+            if require_success or raise_on_failure or conv.inference_snapshot is not None:
+                raise unresolved
+            return False
         if is_session_agent_removed(resp):
             # Forwarded anyway, the message gets the runner's own "this agent no
             # longer exists" reply; a caller that needs the runner ready gets it now.
@@ -16430,8 +16448,11 @@ async def _handle_mcp_tools_call(
     *,
     actor: dict[str, str] | None = None,
     request: Request | None = None,
-    execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    execute_tool: Callable[[dict[str, Any], dict[str, str] | None], Awaitable[dict[str, Any]]]
+    | None = None,
     credential_user: str | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
+    authorized_caller: str | None = None,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -16472,6 +16493,8 @@ async def _handle_mcp_tools_call(
         authenticated caller for direct calls, or ``None`` when unknown.
     :param credential_user: Authenticated caller whose registry grant is used;
         independent of the initiating policy actor.
+    :param ancestry: Conversation rows already loaded by this request's access checks.
+    :param authorized_caller: Caller whose Edit access was checked for this request.
     :returns: A JSON-RPC 2.0 response carrying the tool result as MCP
         ``content`` blocks, an ``InputRequiredResult`` on ASK, or an
         error response when the call is denied, the runner is
@@ -16553,8 +16576,12 @@ async def _handle_mcp_tools_call(
         pending = _pending_policy_ask_writes.get(elicitation_id_from_state)
         if pending is None:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
-        identity = (session_id, namespaced_name, (actor or {}).get("run_as"), credential_user)
-        if not pending.from_mcp or pending.mcp_call_identity != identity:
+        call_identity = pending.mcp_call_identity
+        if not pending.from_mcp or call_identity is None:
+            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
+        # Stored run_as always matches; session, tool and credentials must still match.
+        identity = (session_id, namespaced_name, call_identity[2], credential_user)
+        if call_identity != identity:
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
         if pending.reviewed_arguments is None or arguments != pending.reviewed_arguments:
             return _mcp_error_response(
@@ -16563,6 +16590,33 @@ async def _handle_mcp_tools_call(
         approval = input_responses.get(elicitation_id_from_state) or {}
         if approval.get("action") != "accept":
             return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
+
+        # Resume the reviewed actor while preserving the retry's current caps.
+        actor = dict(actor or {})
+        actor.pop("run_as", None)
+        if call_identity[2] is not None:
+            actor["run_as"] = call_identity[2]
+        actor = actor or None
+
+        permission_store = (
+            getattr(request.app.state, "permission_store", None) if request is not None else None
+        )
+        if (
+            call_identity[2] is not None
+            and call_identity[2] != authorized_caller
+            and permission_store is not None
+            and not await asyncio.to_thread(
+                check_session_access,
+                (actor or {}).get("run_as"),
+                session_id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+                conversation=conv,
+                ancestry=ancestry,
+            )
+        ):
+            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
 
         # Re-evaluate policy on every retry; approval cannot override a denial.
         retry_ctx = EvaluationContext(
@@ -16712,7 +16766,7 @@ async def _handle_mcp_tools_call(
             None,
         )
     if execute_tool is not None:
-        exec_data = await execute_tool(arguments)
+        exec_data = await execute_tool(arguments, actor)
     elif registry_config is not None:
         from omnigent.server.registry_gateway import execute_registry_tool
 
@@ -16739,10 +16793,13 @@ async def _handle_mcp_tools_call(
                 rpc_id, -32000, f"No runner bound for session {session_id!r}"
             )
         try:
+            exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
+            if namespaced_name == "sys_watch_set":
+                exec_params["watchApprovalChecked"] = True
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
                 json=_runner_execute_body(
-                    {"name": namespaced_name, "arguments": arguments},
+                    exec_params,
                     step="initial",
                 ),
                 # ``sys_session_send`` returns a launch handle immediately; this

@@ -182,7 +182,7 @@ async def check_private_manager_host(
             ) from error
         raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
     if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
-        return ManagerPlacement(host_id=host_id)
+        return ManagerPlacement(host_id=host_id, configured_harnesses=host.configured_harnesses)
     if _deployment_is_sharded() and host_is_live(host):
         raise WrongReplicaError("The Lead's host is connected to another replica", host_id=host_id)
     raise OmnigentError(

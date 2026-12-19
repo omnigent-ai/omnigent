@@ -12,8 +12,8 @@ repository with 9,900 untracked build outputs, just under the runner's
 10,000-entry listing cap. A few Changes panels list the changes at once while a probe GETs
 ``/health`` every 25 ms. Every probe call that overlaps the listings must answer
 within the limit, and each listing must carry every file. The probe runs outside
-pytest so its GC cannot inflate server latency. On failure, pytest GC pauses and
-listing milestones help locate the stall.
+pytest so its GC cannot inflate server latency. On failure, correlate probe
+stages with server loop lag, GC pauses and listing milestones.
 
 Run:
     uv run --no-sync pytest \\
@@ -31,6 +31,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -39,6 +40,8 @@ import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.loop_responsiveness import (
+    GC_BOOTSTRAP,
+    GCRecorder,
     ProbeWindow,
     assert_responsive,
     out_of_process_probe,
@@ -56,6 +59,46 @@ _LISTINGS = 3
 # 100 ms.
 _MAX_PROBE_LATENCY_S = 0.05
 _MIN_PROBE_CALLS = 5
+
+_SERVER_BOOTSTRAP = (
+    GC_BOOTSTRAP
+    + """
+import asyncio
+import json
+import os
+import uvicorn
+
+main_loop = uvicorn.Server.main_loop
+
+
+async def monitored_loop(server):
+    loop = asyncio.get_running_loop()
+    recorder = GCRecorder()
+    lag = []
+
+    def tick(due):
+        nonlocal timer
+        now = time.monotonic()
+        if now - due >= 0.001:
+            lag.append(("loop lag", due, now))
+        timer = loop.call_later(0.005, tick, now + 0.005)
+
+    timer = loop.call_soon(tick, time.monotonic())
+    gc.callbacks.append(recorder)
+    try:
+        await main_loop(server)
+    finally:
+        timer.cancel()
+        gc.callbacks.remove(recorder)
+        with open(os.environ["E2E_SERVER_TIMINGS"], "w") as output:
+            json.dump(lag + recorder.pauses, output)
+
+
+uvicorn.Server.main_loop = monitored_loop
+from omnigent.cli import main
+main()
+"""
+)
 
 
 def _create_runner_session(client: httpx.Client, runner_id: str) -> str:
@@ -122,9 +165,15 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
 ) -> None:
     # The runner's sockets live under TMPDIR; keep it short for the AF_UNIX path limit.
     runner_tmp = tempfile.mkdtemp(prefix="changes-loop-", dir="/tmp")
+    server_timings = tmp_path / "server-timings.json"
     try:
         with (
-            server_runner(tmp_path / "stack", server_cwd=_REPO) as stack,
+            server_runner(
+                tmp_path / "stack",
+                server_cwd=_REPO,
+                server_bootstrap=_SERVER_BOOTSTRAP,
+                server_env={"E2E_SERVER_TIMINGS": str(server_timings)},
+            ) as stack,
             httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as client,
         ):
             expected = _untracked_build_outputs(stack.workspace, _FILE_COUNT)
@@ -137,17 +186,7 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
             start_together = threading.Barrier(_LISTINGS)
 
             listing_events: list[tuple[float, str]] = []
-            gc_starts: dict[int, float] = {}
-            gc_pauses: list[tuple[int, float, float]] = []
-
-            def record_gc(phase: str, info: dict[str, int]) -> None:
-                generation = info["generation"]
-                now = time.monotonic()
-                if phase == "start":
-                    gc_starts[generation] = now
-                elif generation in gc_starts:
-                    start = gc_starts.pop(generation)
-                    gc_pauses.append((generation, start, now - start))
+            record_gc = GCRecorder()
 
             def list_changes(index: int) -> httpx.Response:
                 with httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as own:
@@ -219,34 +258,46 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
     except AssertionError as stalled:
         problems.append(str(stalled))
     if problems:
-        diagnostics = ["Stall diagnostics (monotonic offsets from listing window start):"]
-        for sample in window.samples:
-            if sample.latency_s <= _MAX_PROBE_LATENCY_S:
-                continue
-            collections = [
-                f"gen{generation} +{start - started:.3f}s {duration * 1000:.1f} ms"
-                for generation, start, duration in gc_pauses
-                if duration >= 0.005
-                and start <= sample.finished
-                and start + duration >= sample.started
-            ]
-            milestones = [
-                f"{event} +{at - started:.3f}s"
-                for at, event in sorted(listing_events)
-                if sample.started - 0.05 <= at <= sample.finished + 0.05
-            ]
-            diagnostics.append(
-                f"  subprocess +{sample.started - started:.3f}s {sample.latency_s * 1000:.1f} ms: "
-                f"GC: {', '.join(collections) or 'none >=5 ms'}; "
-                f"listings: {', '.join(milestones) or 'none nearby'}"
-            )
+        origin = datetime.fromtimestamp(started_wall, UTC).isoformat(timespec="microseconds")
+
+        def offset(at: float | None) -> str:
+            return "-" if at is None else f"{(at - started) * 1000:.3f}"
+
+        diagnostics = [f"Stall diagnostics (ms from {origin})"]
+        if window.samples:
+            slow = max(window.samples, key=lambda sample: sample.latency_s)
+            index = independent_samples.index(slow)
+            diagnostics.append("  probe start sent headers body total CPU GC-count (* slowest)")
+            for sample in independent_samples[max(0, index - 10) : index + 11]:
+                cpu = "-" if sample.cpu_s is None else f"{sample.cpu_s * 1000:.3f}"
+                diagnostics.append(
+                    f"  {'*' if sample is slow else ' '} {offset(sample.started)} "
+                    f"{offset(sample.sent)} {offset(sample.headers)} {offset(sample.body)} "
+                    f"{sample.latency_s * 1000:.3f} {cpu} {len(sample.gc_pauses)}"
+                )
+
+            def overlaps(source: str, events: list[tuple[str, float, float]]) -> None:
+                matches = [
+                    f"  {source} {name} {offset(start)}..{offset(end)} "
+                    f"({(end - start) * 1000:.3f} ms)"
+                    for name, start, end in sorted(events, key=lambda event: event[1])
+                    if start <= slow.finished and end >= slow.started
+                ]
+                diagnostics.extend(matches[:50] or [f"  {source} none overlapping slowest"])
+                if len(matches) > 50:
+                    diagnostics.append(f"  {source} {len(matches) - 50} more events")
+
+            overlaps("probe", list(slow.gc_pauses))
+            if server_timings.exists():
+                overlaps("server (loop lag >=1 ms or GC)", json.loads(server_timings.read_text()))
+            else:
+                diagnostics.append("  server timings unavailable")
+
         diagnostics.extend(
-            f"  pytest GC gen{generation} +{start - started:.3f}s {duration * 1000:.1f} ms"
-            for generation, start, duration in gc_pauses
-            if duration >= 0.005
+            f"  pytest {name} {offset(start)}..{offset(end)}"
+            for name, start, end in record_gc.pauses
+            if end - start >= 0.005
         )
-        diagnostics.extend(
-            f"  {event} +{at - started:.3f}s" for at, event in sorted(listing_events)
-        )
-        problems.append("\n".join(diagnostics))
+        diagnostics.extend(f"  {event} {offset(at)}" for at, event in sorted(listing_events))
+        problems.append("\n".join(diagnostics[:160]))
     assert not problems, "\n\n".join(problems)
