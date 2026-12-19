@@ -342,6 +342,10 @@ class _CannotLaunchScheduledFire(RuntimeError):
         self.status = status
 
 
+class _PromptRefused(RuntimeError):
+    """The session took the prompt into a failed turn; the message says why."""
+
+
 @dataclass
 class FireDeps:
     """The server dependencies the fire path needs, captured at wiring time.
@@ -3591,6 +3595,8 @@ def _launch_failure(exc: Exception) -> dict[str, str]:
         return {"error": str(exc), "error_code": exc.error_code}
     if isinstance(exc, RunnerConnectRateLimited):
         return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
+    if isinstance(exc, _PromptRefused):
+        return {"error": str(exc), "error_code": "launch_failed"}
     return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
 
 
@@ -3827,6 +3833,8 @@ async def _send_prompt(
             if task.kind == "timer":
                 # The timer's run must say its wake never went in; nothing resends it.
                 raise RuntimeError(f"session {conv.id} did not accept the timer's wake")
+    if result.rejected is not None:
+        raise _PromptRefused(result.rejected)
 
 
 def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
