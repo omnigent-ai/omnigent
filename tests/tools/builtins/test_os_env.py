@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-from omnigent.inner.os_env import OSEnvironment
+from omnigent.inner.os_env import _DEFAULT_READ_LIMIT, _DEFAULT_READ_MAX_TEXT_BYTES, OSEnvironment
 from omnigent.tools.base import ToolContext
 from omnigent.tools.builtins.os_env import SysOsReadTool
 
@@ -21,9 +21,10 @@ class _FakeOSEnvironment:
     ) -> None:
         self._result = result or {}
         self._error = error
+        self.read_kwargs: dict[str, object] = {}
 
     async def read(self, **kwargs: object) -> dict[str, object]:
-        del kwargs
+        self.read_kwargs = kwargs
         if self._error is not None:
             raise self._error
         return self._result
@@ -57,3 +58,21 @@ def test_invoke_error_keeps_unicode_readable_and_surrogates_transport_safe(
     assert "\\udcff" in serialized
     serialized.encode("utf-8")
     assert json.loads(serialized) == {"error": str(error)}
+
+
+def test_invoke_caps_text_bytes_and_forwards_byte_offset(tool_ctx: ToolContext) -> None:
+    environment = _FakeOSEnvironment(result={"content": "x"})
+    tool = SysOsReadTool(cast(OSEnvironment, environment))
+
+    tool.invoke(json.dumps({"path": "big.json", "byte_offset": 7}), tool_ctx)
+
+    assert environment.read_kwargs == {
+        "path": "big.json",
+        "offset": 1,
+        "limit": _DEFAULT_READ_LIMIT,
+        "byte_offset": 7,
+        "max_text_bytes": _DEFAULT_READ_MAX_TEXT_BYTES,
+    }
+    schema = SysOsReadTool.get_schema()["function"]
+    assert "byte_offset" in schema["parameters"]["properties"]
+    assert "next_byte_offset" in schema["description"]
