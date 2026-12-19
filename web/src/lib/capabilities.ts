@@ -100,6 +100,7 @@ export type FeatureKey =
   | "terminal_file_upload"
   | "comparison_patch_diffs"
   | "github_read_budget"
+  | "pull_requests_page"
   | "inbox_subagent_read_only";
 
 /** Deployment-wide release-feature values advertised by the server. */
