@@ -55,7 +55,7 @@
   "web/src/hooks/useSidebarSharedProjects.ts": 1,
   "web/src/hooks/useSkillContent.ts": 1,
   "web/src/hooks/useSkills.ts": 1,
-  "web/src/hooks/useTerminals.ts": 3,
+  "web/src/hooks/useTerminals.ts": 2,
   "web/src/hooks/useUnseenConversations.ts": 1,
   "web/src/hooks/useWorkflow.ts": 1,
   "web/src/hooks/useWorkspaceChangedFiles.ts": 8,
