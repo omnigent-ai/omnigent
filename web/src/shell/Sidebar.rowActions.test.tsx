@@ -1484,7 +1484,8 @@ describe("narrow session action panel", () => {
   it.each([
     ["detailed", false, true, 1000, "session-tooltip-content"],
     ["legacy", false, false, 1000, "session-tooltip-content"],
-    ["pinned project", true, true, 150, "pinned-project-flyout"],
+    // The pinned project flyout shows only with sidebar_grouping_ui off.
+    ["pinned project", true, false, 150, "pinned-project-flyout"],
   ] as const)(
     "opens at once and expands the same %s panel after its delay",
     (_name, pinned, grouping, delay, detailsId) => {
