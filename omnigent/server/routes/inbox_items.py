@@ -87,13 +87,29 @@ _RESOLUTION_STATUS: dict[str, str] = {
 
 
 class InboxItemLink(BaseModel):
-    """One evidence link on an item."""
+    """One evidence link on an item.
+
+    A ``terminal`` link names a session in ``ref`` and one of its named
+    terminals in ``terminal`` and ``terminal_session``; opening it shows that
+    terminal's tab.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["session", "pr", "url"]
+    type: Literal["session", "pr", "url", "terminal"]
     ref: str = Field(min_length=1, max_length=2048)
     label: str | None = Field(default=None, max_length=200)
+    terminal: str | None = Field(default=None, min_length=1, max_length=200)
+    terminal_session: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def _terminal_fields_match_type(self) -> InboxItemLink:
+        has_terminal = self.terminal is not None or self.terminal_session is not None
+        if self.type == "terminal" and (self.terminal is None or self.terminal_session is None):
+            raise ValueError("terminal links need terminal and terminal_session")
+        if self.type != "terminal" and has_terminal:
+            raise ValueError("only terminal links take terminal and terminal_session")
+        return self
 
 
 class InboxItemAction(BaseModel):
