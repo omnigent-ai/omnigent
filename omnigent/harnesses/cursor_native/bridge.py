@@ -27,6 +27,7 @@ import click
 
 from omnigent._platform import stable_user_id
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.util.tmux_input import leave_pane_mode_before_send_keys
 
 if TYPE_CHECKING:
     from omnigent.harnesses.cursor_native.main import CursorModelOption
@@ -603,7 +604,7 @@ def _run_tmux(socket_path: str, *args: str) -> None:
     """Invoke ``tmux -S <socket> <args...>`` and raise on failure."""
     try:
         proc = subprocess.run(
-            ["tmux", "-S", socket_path, *args],
+            ["tmux", "-S", socket_path, *leave_pane_mode_before_send_keys(args)],
             check=False,
             capture_output=True,
             text=True,

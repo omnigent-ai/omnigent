@@ -54,10 +54,12 @@ Runs with only ``tmux`` and ``pexpect``::
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -167,13 +169,46 @@ def _click(child: pexpect.spawn) -> None:
     child.send(_sgr_mouse(0, 2, 20) + _sgr_mouse(0, 2, 20, release=True))
 
 
-def _attach_tracking_client(socket_path: str) -> tuple[pexpect.spawn, io.BytesIO] | None:
+def _await_selection_export(child: pexpect.spawn, received: io.BytesIO) -> list[bytes]:
+    """Drain the client until tmux exports the released selection over OSC 52.
+
+    tmux copies on release, so the export also shows the release was handled.
+
+    :param child: The attached client PTY.
+    :param received: The buffer collecting everything the client receives.
+    :returns: The OSC 52 payloads received so far.
+    """
+    deadline = time.monotonic() + 5.0
+    exports = _clipboard_exports(received.getvalue())
+    while not any(b"OUTPUT LINE" in payload for payload in exports):
+        if time.monotonic() >= deadline:
+            break
+        _drain(child, 0.2)
+        exports = _clipboard_exports(received.getvalue())
+    return exports
+
+
+def _await_selection_change(socket_path: str, before: tuple[str, str]) -> tuple[str, str]:
+    """Return the selection state once it leaves *before*, or after five seconds.
+
+    :param socket_path: The managed terminal's private socket path.
+    :param before: The ``(pane_in_mode, selection_present)`` state to wait out.
+    :returns: The state then observed.
+    """
+    deadline = time.monotonic() + 5.0
+    state = _selection_state(socket_path)
+    while state == before and time.monotonic() < deadline:
+        time.sleep(0.1)
+        state = _selection_state(socket_path)
+    return state
+
+
+def _attach_tracking_client(socket_path: str) -> tuple[pexpect.spawn, io.BytesIO]:
     """Attach a native client and confirm tmux switched it into mouse tracking.
 
     :param socket_path: The managed terminal's private socket path.
     :returns: The attached client and the buffer collecting everything it
-        receives, or ``None`` when the attach requested no mouse tracking — the
-        terminal then owns selection and tmux never sees a drag.
+        receives.
     """
     child = _attach_native_client(socket_path)
     received = io.BytesIO()
@@ -182,7 +217,7 @@ def _attach_tracking_client(socket_path: str) -> tuple[pexpect.spawn, io.BytesIO
     _drain(child, 1.0)
     if not _requests_mouse_tracking(received.getvalue()):
         child.close(force=True)
-        return None
+        pytest.fail("the attach requested no mouse tracking, so tmux never sees a drag")
     return child, received
 
 
@@ -232,18 +267,22 @@ def _selection_state(socket_path: str) -> tuple[str, str]:
     return in_mode, present
 
 
-def _filler_pane_spec(cwd: Path) -> TerminalEnvSpec:
+def _filler_pane_spec(cwd: Path, input_log: Path | None = None) -> TerminalEnvSpec:
     """Build a pane spec that overflows the viewport, then idles like a TUI.
 
     :param cwd: Working directory for the pane process.
+    :param input_log: When set, the idle program records every byte it reads
+        to this file instead of ignoring its input.
     :returns: A managed-terminal spec emitting :data:`FILLER_LINES` lines.
     """
+    idle = "exec sleep 600"
+    if input_log is not None:
+        idle = f"stty raw -echo; exec cat > {shlex.quote(str(input_log))}"
     return TerminalEnvSpec(
         command="bash",
         args=[
             "-c",
-            f'for i in $(seq 1 {FILLER_LINES}); do echo "CODEX OUTPUT LINE $i"; done; '
-            "exec sleep 600",
+            f'for i in $(seq 1 {FILLER_LINES}); do echo "CODEX OUTPUT LINE $i"; done; {idle}',
         ],
         os_env=OSEnvSpec(
             type="caller_process",
@@ -482,13 +521,10 @@ async def test_native_attach_plain_drag_selection_survives_mouse_release(
         socket_path = str(instance.socket_path)
         _await_filled_history(socket_path)
 
-        attached = _attach_tracking_client(socket_path)
-        if attached is None:
-            return
-        child, received = attached
+        child, received = _attach_tracking_client(socket_path)
 
         _drag_select(child)
-        time.sleep(1.0)
+        exports = _await_selection_export(child, received)
         after = _selection_state(socket_path)
         assert after == ("1", "1"), (
             "the plain drag selection did not survive the mouse release "
@@ -496,21 +532,86 @@ async def test_native_attach_plain_drag_selection_survives_mouse_release(
             "the drag into copy mode and cancelled the selection on "
             "MouseDragEnd1Pane, so the user ends up with nothing selected."
         )
-
-        _drain(child, 1.0)
-        exports = _clipboard_exports(received.getvalue())
         assert any(b"OUTPUT LINE" in payload for payload in exports), (
             "releasing the drag did not export the selected text to the attached "
             f"terminal's clipboard via OSC 52 (payloads={exports!r})"
         )
 
         _click(child)
-        time.sleep(1.0)
-        dismissed = _selection_state(socket_path)
+        dismissed = _await_selection_change(socket_path, after)
         assert dismissed == ("0", ""), (
             "a click did not dismiss the selection and leave copy mode "
             f"(pane_in_mode/selection_present after click {dismissed}), so "
             "keystrokes would keep going to copy mode instead of the program."
+        )
+    finally:
+        if child is not None:
+            child.close(force=True)
+        await reg.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("action", "selection_after", "program_input"),
+    [
+        pytest.param("the fix\r", ("0", ""), b"the fix\r", id="typing"),
+        pytest.param("\x1b", ("0", ""), b"", id="escape"),
+        pytest.param(WHEEL_UP, ("1", "1"), b"", id="wheel"),
+        pytest.param("\x1b[O", ("1", "1"), b"", id="focus-out"),
+        pytest.param(None, ("0", ""), b"injected", id="terminal-send"),
+    ],
+)
+async def test_native_attach_kept_selection_hands_input_back_to_the_program(
+    tmp_path: Path,
+    action: str | None,
+    selection_after: tuple[str, str],
+    program_input: bytes,
+) -> None:
+    """The user's next action after a kept drag selection reaches the right place.
+
+    Typed keys and Omnigent's own ``send-keys`` must leave copy mode and reach
+    the program instead of copy-mode commands; ``Escape`` only dismisses the
+    selection, while scrolling or the terminal losing focus keeps it.
+
+    :param tmp_path: Working directory for the managed terminal.
+    :param action: Bytes the attached client sends, or ``None`` to deliver
+        ``injected`` through :meth:`TerminalInstance.send` instead.
+    :param selection_after: Expected ``(pane_in_mode, selection_present)``.
+    :param program_input: Bytes the pane program must have read.
+    """
+    input_log = tmp_path / "program-input.log"
+    reg = TerminalRegistry()
+    child: pexpect.spawn | None = None
+    try:
+        instance = await reg.launch(
+            "conv_kept", "codex", "s1", _filler_pane_spec(tmp_path, input_log)
+        )
+        socket_path = str(instance.socket_path)
+        _await_filled_history(socket_path)
+        child, received = _attach_tracking_client(socket_path)
+
+        _drag_select(child)
+        _await_selection_export(child, received)
+        assert _selection_state(socket_path) == ("1", "1")
+
+        if action is None:
+            result = await asyncio.wait_for(instance.send("injected", keys=""), timeout=10.0)
+            assert result == {"status": "sent"}
+        else:
+            child.send(action)
+        if selection_after != ("1", "1"):
+            _await_selection_change(socket_path, ("1", "1"))
+        if program_input:
+            deadline = time.monotonic() + 5.0
+            while len(input_log.read_bytes()) < len(program_input):
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+        else:
+            time.sleep(0.5)  # custom-lint: disable=sleep-then-assert -- expects no input
+
+        assert (_selection_state(socket_path), input_log.read_bytes()) == (
+            selection_after,
+            program_input,
         )
     finally:
         if child is not None:
@@ -537,29 +638,24 @@ async def test_native_attach_click_dismisses_selection_without_leaving_history(
         socket_path = str(instance.socket_path)
         _await_filled_history(socket_path)
 
-        attached = _attach_tracking_client(socket_path)
-        if attached is None:
-            return
-        child, _received = attached
+        child, received = _attach_tracking_client(socket_path)
 
+        # tmux handles client input in order, so the drag's export follows the scrolling.
         child.send(WHEEL_UP * 4)
-        time.sleep(1.0)
+        _drag_select(child)
+        _await_selection_export(child, received)
         scrolled, detail = _scrolled_state(socket_path)
         assert scrolled, f"wheel-up did not scroll into history ({detail})"
         scroll_before = _tmux_out(
             socket_path, "display-message", "-p", "-t", "main", "#{scroll_position}"
         )
-
-        _drag_select(child)
-        time.sleep(1.0)
         selected = _selection_state(socket_path)
         assert selected == ("1", "1"), (
             f"the drag in scrolled history left no selection ({selected})"
         )
 
         _click(child)
-        time.sleep(1.0)
-        in_mode, present = _selection_state(socket_path)
+        in_mode, present = _await_selection_change(socket_path, selected)
         scroll_after = _tmux_out(
             socket_path, "display-message", "-p", "-t", "main", "#{scroll_position}"
         )

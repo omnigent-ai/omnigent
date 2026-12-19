@@ -19,6 +19,7 @@ from omnigent._platform import stable_user_id
 from omnigent.harnesses.claude_native import bridge as claude_bridge
 from omnigent.inner.agent_env import forwarded_session_env_names
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.util.tmux_input import leave_pane_mode_before_send_keys
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -346,7 +347,7 @@ def _wait_for_tmux_info(bridge_dir: Path, *, timeout_s: float) -> dict[str, str]
 def _run_tmux(socket_path: str, *args: str) -> None:
     try:
         proc = subprocess.run(
-            ["tmux", "-S", socket_path, *args],
+            ["tmux", "-S", socket_path, *leave_pane_mode_before_send_keys(args)],
             check=False,
             capture_output=True,
             text=True,

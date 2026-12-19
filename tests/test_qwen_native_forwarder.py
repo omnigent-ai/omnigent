@@ -667,7 +667,16 @@ def test_inject_interrupt_sends_escape(tmp_path: Path, monkeypatch: pytest.Monke
     )
     qnb.inject_interrupt(tmp_path, timeout_s=1.0)
     # No ``-l`` flag: tmux interprets ``Escape`` as a key name, not literal text.
-    assert captured[0] == ["tmux", "-S", "/tmp/q.sock", "send-keys", "-t", "sess:0.0", "Escape"]
+    assert captured[0] == [
+        "tmux",
+        "-S",
+        "/tmp/q.sock",
+        *("copy-mode", "-q", "-t", "sess:0.0", ";"),
+        "send-keys",
+        "-t",
+        "sess:0.0",
+        "Escape",
+    ]
 
 
 def test_kill_session_kills_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

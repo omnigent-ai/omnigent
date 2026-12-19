@@ -38,6 +38,7 @@ from omnigent.native import owner_claim
 from omnigent.process_logging import redact_log_text
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.util.tmux_compat import tmux_unavailable_reason
+from omnigent.util.tmux_input import leave_pane_mode_before_send_keys
 
 if TYPE_CHECKING:
     from omnigent.terminals.file_staging import StagingArea
@@ -118,6 +119,8 @@ _REAP_KILL_TIMEOUT_S = 10.0
 _TMUX_EMPTY_OPTION_VALUE = ""
 # tmux selects one of these copy-mode key tables from ``mode-keys``.
 _TMUX_COPY_MODE_KEY_TABLES = ("copy-mode", "copy-mode-vi")
+# Client key table that holds a released mouse selection until the next action.
+_TMUX_KEPT_SELECTION_KEY_TABLE = "omnigent-selection"
 
 
 def _tmux_command_sequence(commands: list[list[str]]) -> list[str]:
@@ -281,39 +284,75 @@ def _tmux_scrollback_key_commands() -> list[list[str]]:
 
 def _tmux_mouse_selection_commands() -> list[list[str]]:
     """
-    Build copy-mode bindings that keep a mouse selection until the user dismisses it.
+    Build bindings that keep a mouse selection shown until the user moves on.
 
     With ``mouse on`` a plain click-drag on a pane that ignores the mouse is a
     tmux copy-mode selection, and tmux's default ``MouseDragEnd1Pane`` binding
     (``copy-pipe-and-cancel``) leaves copy mode on release, so the highlight
-    vanishes and nothing stays selected. ``copy-pipe-no-clear`` still copies on
-    release (exported through ``set-clipboard``) but keeps the selection shown.
-    A click dismisses it: at the live bottom it leaves copy mode so keys reach
-    the program again; while scrolled into history it only clears the selection
-    so the user keeps their place. Until then keys follow tmux copy mode
-    (``Escape``, ``q`` and ``Enter`` leave it), as they already do after a wheel
-    scroll. Double and triple clicks keep tmux's brief copy-and-cancel so an
-    accidental click cannot strand the pane in copy mode. Both key tables are
-    bound because ``mode-keys`` follows the server's ``EDITOR``/``VISUAL``.
+    vanishes. ``copy-pipe-no-clear`` still copies on release (exported through
+    ``set-clipboard``) but keeps the selection, and switches the client to a key
+    table that ends it at the user's next action. A typed key leaves copy mode
+    and reaches the program. ``Escape`` or a click only dismisses the selection,
+    keeping the place while scrolled into history. The wheel, other mouse
+    events and losing focus keep it. A bracketed paste bypasses key tables and
+    is dropped while the selection is shown. Double and triple clicks keep
+    tmux's brief copy-and-cancel. Both copy-mode tables are bound because
+    ``mode-keys`` follows the server's ``EDITOR``/``VISUAL``.
 
-    :returns: Tmux commands binding mouse selection keys in both copy-mode tables.
+    :returns: Tmux commands binding mouse selection keys.
     """
+    kept = _TMUX_KEPT_SELECTION_KEY_TABLE
+    keep_selection = ["switch-client", "-T", kept]
+    dismiss = [
+        "if-shell",
+        "-F",
+        "#{scroll_position}",
+        "send-keys -X clear-selection",
+        "copy-mode -q",
+    ]
     commands: list[list[str]] = []
     for table in _TMUX_COPY_MODE_KEY_TABLES:
-        commands.append(
-            ["bind-key", "-T", table, "MouseDragEnd1Pane", "send-keys", "-X", "copy-pipe-no-clear"]
-        )
         commands.append(
             [
                 "bind-key",
                 "-T",
                 table,
-                "MouseDown1Pane",
+                "MouseDragEnd1Pane",
+                "send-keys",
+                "-X",
+                "copy-pipe-no-clear",
+                "\\;",
+                *keep_selection,
+            ]
+        )
+        commands.append(["bind-key", "-T", table, "MouseDown1Pane", *dismiss])
+    # Key events carry no mouse position; a focus-out arrives already unfocused.
+    commands.append(
+        [
+            "bind-key",
+            "-T",
+            kept,
+            "Any",
+            "if-shell",
+            "-F",
+            "#{||:#{!=:#{mouse_x},},#{?#{m:*focused*,#{client_flags}},0,1}}",
+            " ".join(keep_selection),
+            "copy-mode -q ; send-keys",
+        ]
+    )
+    commands.append(["bind-key", "-T", kept, "Escape", *dismiss])
+    commands.append(["bind-key", "-T", kept, "MouseDown1Pane", *dismiss])
+    for wheel, scroll in (("WheelUpPane", "scroll-up"), ("WheelDownPane", "scroll-down")):
+        commands.append(
+            [
+                "bind-key",
+                "-T",
+                kept,
+                wheel,
                 "if-shell",
                 "-F",
-                "#{scroll_position}",
-                "send-keys -X clear-selection",
-                "send-keys -X cancel",
+                "#{pane_in_mode}",
+                f"send-keys -X -N 5 {scroll} ; {' '.join(keep_selection)}",
             ]
         )
     return commands
@@ -3350,7 +3389,7 @@ class TerminalInstance:
 
     async def _tmux(self, *args: str) -> None:
         """Run a tmux command against this instance's server."""
-        cmd = [*self._tmux_base_cmd(), *args]
+        cmd = [*self._tmux_base_cmd(), *leave_pane_mode_before_send_keys(args)]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,

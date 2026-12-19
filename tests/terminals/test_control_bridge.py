@@ -159,7 +159,7 @@ async def test_tmux_buffer_read_cancellation_reaps_subprocess(
 def test_hex_send_keys_commands_encodes_and_chunks() -> None:
     """Input bytes become space-separated hex, split under the per-call cap."""
     cmds = _hex_send_keys_commands("main", b"\x1b[A")
-    assert cmds == [b"send-keys -t main -H 1b 5b 41\n"]
+    assert cmds == [b"copy-mode -q -t main ; send-keys -t main -H 1b 5b 41\n"]
 
     big = b"\x00" * (_SEND_KEYS_HEX_BYTES_PER_CALL + 5)
     cmds = _hex_send_keys_commands("main", big)
@@ -676,6 +676,26 @@ async def test_control_bridge_seeds_streams_and_detaches() -> None:
     )
 
     # Kill the server → the control client's stdout closes → bridge exits.
+    await _kill_and_join(sock, task)
+
+
+@pytest.mark.skipif(not _HAS_TMUX, reason="tmux not installed")
+@pytest.mark.asyncio
+async def test_control_bridge_input_reaches_a_pane_left_in_copy_mode() -> None:
+    """Browser input leaves the copy mode another attached client left the pane in."""
+    sock, target = await _new_private_tmux("read -r line; printf 'got:%s\\n' \"$line\"; cat")
+    tmux = shutil.which("tmux")
+    assert tmux
+    subprocess.run([tmux, "-S", str(sock), "copy-mode", "-t", target], check=True, timeout=5)
+
+    ws = _FakeWebSocket(inbound=[{"type": "websocket.receive", "bytes": b"typed-input\r"}])
+    task = asyncio.create_task(
+        bridge_tmux_control_to_websocket(
+            ws, socket_path=str(sock), tmux_target=target, read_only=False
+        )
+    )
+    await poll_until_async(lambda: b"got:typed-input" in b"".join(ws.sent), timeout_s=10)
+
     await _kill_and_join(sock, task)
 
 

@@ -349,6 +349,10 @@ def _clipboard_buffer_name(line: bytes) -> str | None:
 def _hex_send_keys_commands(target: str, data: bytes) -> list[bytes]:
     """Build ``send-keys -H`` control-mode command line(s) for raw input bytes.
 
+    Each line first leaves any pane mode, so a pane an attached client left in
+    copy mode (scrolled back or holding a selection) passes the bytes to the
+    program instead of the copy-mode key table.
+
     :param target: The tmux target the keys are sent to, e.g. ``"main"``.
     :param data: Raw input bytes from the browser (keystrokes, paste, mouse
         reports, ESC sequences).
@@ -359,7 +363,7 @@ def _hex_send_keys_commands(target: str, data: bytes) -> list[bytes]:
     for start in range(0, len(data), _SEND_KEYS_HEX_BYTES_PER_CALL):
         chunk = data[start : start + _SEND_KEYS_HEX_BYTES_PER_CALL]
         hexs = " ".join(f"{b:02x}" for b in chunk)
-        commands.append(f"send-keys -t {target} -H {hexs}\n".encode())
+        commands.append(f"copy-mode -q -t {target} ; send-keys -t {target} -H {hexs}\n".encode())
     return commands
 
 
