@@ -177,9 +177,10 @@ async def test_hook_waits_for_interactive_approval(
         return next(decisions)
 
     executor._policy_evaluator = allow
-    executor._elicitation_handler = approve
     gate = await executor._start_policy_gate(str(workspace))
     try:
+        assert (await _ask_hook(gate.home))["permission"] == "deny"
+        executor._elicitation_handler = approve
         assert (await _ask_hook(gate.home))["permission"] == "deny"
         assert await _ask_hook(gate.home) == {"permission": "allow"}
     finally:

@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppPaneHost } from "./AppPaneHost";
-import { resetAppPanes, useAppPaneHosts } from "./appPanes";
+import { resetAppPanes, useAppPaneHosts, useHiddenAppPanes } from "./appPanes";
 
 const CONVERSATION = "conv_app_pane_host";
 const TAB = "tab_files";
@@ -14,6 +14,7 @@ function Hosts({ onHosts }: { onHosts: (hosts: ReadonlyMap<string, HTMLElement>)
 }
 
 interface HostProps {
+  shown?: boolean;
   active?: boolean;
   focusOnActivate?: () => boolean;
   focusRequest?: number;
@@ -29,6 +30,7 @@ function renderHost(props: HostProps = {}) {
       conversationId={CONVERSATION}
       tabId={TAB}
       onFocusIn={next.onFocusIn ?? (() => {})}
+      shown={next.shown ?? true}
       active={next.active ?? false}
       focusOnActivate={next.focusOnActivate ?? (() => true)}
       focusRequest={next.focusRequest}
@@ -57,6 +59,28 @@ afterEach(() => {
 });
 
 describe("AppPaneHost", () => {
+  it("publishes its tab as hidden while its pane is off screen, and clears it when it goes", () => {
+    let hidden: ReadonlyMap<string, true> = new Map();
+    function Hidden() {
+      hidden = useHiddenAppPanes(CONVERSATION);
+      return null;
+    }
+    render(<Hidden />);
+    const host = renderHost({ shown: true });
+    expect(hidden.has(TAB)).toBe(false);
+
+    // Behind a maximized pane.
+    host.update({ shown: false });
+    expect(hidden.has(TAB)).toBe(true);
+
+    host.update({ shown: true });
+    expect(hidden.has(TAB)).toBe(false);
+
+    host.update({ shown: false });
+    host.unmount();
+    expect(hidden.has(TAB)).toBe(false);
+  });
+
   it("publishes itself as the tab's host and withdraws when it unmounts", () => {
     let hosts: ReadonlyMap<string, HTMLElement> | undefined;
     render(<Hosts onHosts={(next) => (hosts = next)} />);
@@ -133,6 +157,7 @@ describe("AppPaneHost", () => {
           conversationId={CONVERSATION}
           tabId={TAB}
           onFocusIn={() => {}}
+          shown
           active
           focusOnActivate={() => true}
           focusRequest={1}
