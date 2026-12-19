@@ -20,6 +20,10 @@ _COPY_FROM = re.compile(
     r"^COPY\s+(?:--[\w-]+=\S+\s+)*?--from=(?P<stage>\S+)", re.IGNORECASE | re.MULTILINE
 )
 _WEB_BUILD = re.compile(r"^RUN\b.*\bpnpm\b.*\brun build\b", re.MULTILINE)
+_WEB_BUILD_NO_VERIFY_DEPS = re.compile(
+    r"^RUN\b.*\bpnpm\b.*--config\.verify-deps-before-run=false\b.*\brun build\b",
+    re.MULTILINE,
+)
 _BUILD_PLATFORM = re.compile(r"--platform=\$\{?BUILDPLATFORM\}?")
 
 
@@ -36,6 +40,7 @@ def _stages(dockerfile: str) -> list[dict]:
                 "name": match.group("name") or match.group("base"),
                 "deps": {match.group("base"), *_COPY_FROM.findall(body)},
                 "builds_web": bool(_WEB_BUILD.search(body)),
+                "disables_verify_deps": bool(_WEB_BUILD_NO_VERIFY_DEPS.search(body)),
                 "on_build_platform": bool(_BUILD_PLATFORM.search(match.group("flags"))),
             }
         )
@@ -112,6 +117,18 @@ def test_web_builder_stage_is_pinned_to_the_build_platform(dockerfile: Path) -> 
     assert stages["web-builder"]["on_build_platform"], (
         f"{dockerfile.name}: web-builder runs the SPA build on the target platform; pin it "
         "to --platform=$BUILDPLATFORM so a cross-build never emulates it"
+    )
+
+
+@pytest.mark.parametrize(
+    "dockerfile", [_DOCKERFILE, _ROOT / "deploy/docker/Dockerfile.ubi"], ids=["slim", "ubi"]
+)
+def test_web_builder_disables_verify_deps_before_run(dockerfile: Path) -> None:
+    stages = {stage["name"]: stage for stage in _stages(dockerfile.read_text())}
+    assert stages["web-builder"]["disables_verify_deps"], (
+        f"{dockerfile.name}: web-builder runs `pnpm --filter web run build` without "
+        "`--config.verify-deps-before-run=false`; pnpm 11 re-checks after COPY web/ and "
+        "triggers an unfiltered workspace install that downloads Electron"
     )
 
 
