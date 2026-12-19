@@ -1021,6 +1021,62 @@ describe("the host's clock", () => {
   });
 });
 
+describe("an entry loaded from IndexedDB", () => {
+  const READER = { sessionId: SESSION, hostId: "host-1", githubHost: GITHUB, login: "active-user" };
+
+  /** An open pull request kept by an earlier page load, read at `readAt` on the host's clock. */
+  async function kept(readAt: number, change?: { readAt: number }): Promise<void> {
+    const earlier = new PullRequestMetadataClient({
+      namespace: NAMESPACE,
+      enabled: () => true,
+      flushDelayMs: 0,
+    });
+    await earlier.ready;
+    earlier.recordRead(READER, URL, {
+      readAt,
+      sentAt: Date.now(),
+      data: { title: "Kept", state: "OPEN", isDraft: false, updatedAt: Date.now() },
+      fields: ["title", "state", "updatedAt"],
+    });
+    if (change)
+      earlier.recordMutationAnswer(READER, URL, { title: "Renamed" }, change.readAt, Date.now());
+    await earlier.flush();
+    earlier.close();
+  }
+
+  /** A tab that keeps the catalog, whose host never answers: only its calls count. */
+  async function reloaded() {
+    const transport = new FakeTransport();
+    transport.answer = () => new Promise(() => {});
+    const { scheduler } = await tab({ transport, persistent: true });
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    return transport;
+  }
+
+  it("waits at most one interval when the host's clock is ahead of the browser's", async () => {
+    // The host read it an hour ahead of this browser's clock.
+    await kept(Date.now() + 60 * 60_000);
+    const transport = await reloaded();
+    expect(transport.calls).toEqual([]);
+
+    // Recently updated, so it's confirmed a minute after load, not after the host's hour.
+    await advance(60_000 + DUE_STEP_MS);
+    expect(transport.calls).toHaveLength(1);
+    expect(transport.calls[0].call.revalidate).toBe(true);
+  });
+
+  it("is due from its last read, not from a later change's answer", async () => {
+    // Read 50 s ago; a title change answered just now.
+    await kept(Date.now() - 50_000, { readAt: Date.now() });
+    const transport = await reloaded();
+    expect(transport.calls).toEqual([]);
+
+    await advance(10_000 + DUE_STEP_MS);
+    expect(transport.calls).toHaveLength(1);
+  });
+});
+
 describe("refresh", () => {
   it("replaces a merged pull request's values, and resolves once answered", async () => {
     const transport = new FakeTransport();

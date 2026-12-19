@@ -119,6 +119,8 @@ interface TargetState {
   prefetch?: Need;
   refresh: boolean;
   refreshWaiters: (() => void)[];
+  /** When this tab started tracking the key, on the browser's clock. */
+  trackedAt: number;
   askedAt?: number;
   /** When this tab last asked the host to read CI, on the browser's clock. */
   ciAskedAt?: number;
@@ -198,11 +200,16 @@ function rateLimitBudgets(
   return budgets;
 }
 
-/** When anything in `entry` was last read or confirmed, on the host's clock; 0 for never. */
-function newestStamp(entry: CatalogEntry): number {
+/**
+ * When anything in `entry` was last read or confirmed, on the host's clock; 0 for never. A
+ * mutation's answer isn't a read of the whole entry, so it doesn't count.
+ */
+function newestReadStamp(entry: CatalogEntry): number {
   return Math.max(
     0,
-    ...Object.values(entry.setAt).map((stamp) => stamp.readAt),
+    ...Object.values(entry.setAt)
+      .filter((stamp) => stamp.source === "read")
+      .map((stamp) => stamp.readAt),
     ...Object.values(entry.confirmedAt),
   );
 }
@@ -426,6 +433,7 @@ export class PullRequestMetadataScheduler {
         needs: new Map(),
         refresh: false,
         refreshWaiters: [],
+        trackedAt: this.now(),
         inFlight: false,
       };
       this.targets.set(key, state);
@@ -643,8 +651,10 @@ export class PullRequestMetadataScheduler {
     const reviewsAt = this.reviewsDueAt(state, entry, need, now);
     const interval = confirmationInterval(entry, this.activity.current());
     // An entry this tab hasn't asked about, as one loaded from IndexedDB, waits its interval
-    // from its newest read: a warm load paints with no host call.
-    const last = state.askedAt ?? newestStamp(entry);
+    // from its newest read: a warm load paints with no host call. That read is on the host's
+    // clock, so it's capped at when this tab started tracking the key: a host clock ahead of
+    // this browser's never delays it past one interval.
+    const last = state.askedAt ?? Math.min(newestReadStamp(entry), state.trackedAt);
     const at = interval === null ? null : last === 0 ? now : roundDue(last + interval);
     if (reviewsAt !== null && (at === null || reviewsAt <= at))
       return { at: reviewsAt, mode: "cold_fill", priority: 2 };
