@@ -363,6 +363,31 @@ def test_nested_subagent_uses_directory_name_and_own_filter(tmp_path: Path) -> N
     ]
 
 
+def test_claude_sdk_session_lists_its_cli_commands_only_when_asked(tmp_path: Path) -> None:
+    """``.claude/commands`` entries come back as commands; a same-named skill wins."""
+    home = tmp_path / "home"
+    (home / ".claude" / "commands").mkdir(parents=True)
+    (home / ".claude" / "commands" / "team.md").write_text("Orchestrate a team.\n")
+    project = tmp_path / ".claude" / "commands"
+    project.mkdir(parents=True)
+    (project / "deploy.md").write_text("---\ndescription: Deploy it\n---\nbody\n")
+    (project / "review.md").write_text("Shadowed by the skill.\n")
+    bundle = _bundle({"skills/review/SKILL.md": _skill("review")})
+    frame = HostSkillsFrame("request", "session", str(tmp_path), "session", "agent", "1")
+    discovery = HostSkillDiscovery(lambda _: _response(bundle))
+
+    asked = discovery.discover(replace(frame, passthrough_commands=True), tmp_path)
+    assert asked == [
+        {"name": "review", "description": "review description"},
+        {"name": "team", "description": "Orchestrate a team.", "kind": "command"},
+        {"name": "deploy", "description": "Deploy it", "kind": "command"},
+    ]
+    # An older server drops the kind, so it never gets the commands.
+    assert discovery.discover(frame, tmp_path) == asked[:1]
+    native = HostSkillsFrame("request", "claude-native", str(tmp_path), passthrough_commands=True)
+    assert all("kind" not in entry for entry in discovery.discover(native, tmp_path))
+
+
 @pytest.mark.parametrize(
     "harness,variable,subdir",
     [

@@ -68,6 +68,7 @@ import {
   matchSlashCommandInvocation,
   skillDisplayNames,
   skillMenuDescription,
+  splitHarnessCommands,
 } from "@/components/SlashCommandMenu";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { ComposerLocalReviewChips } from "@/components/composer/ComposerLocalReviewChips";
@@ -895,8 +896,12 @@ function useSideChatCommandCatalog({
   }, [nativeSession]);
   // A skill whose command exactly matches a built-in can never run (the built-in
   // wins), so drop it to keep the menu's labels aligned with what submitting runs.
+  // The harness CLI's own commands are no skill events; typed, they reach the agent as text.
   const routableSkills = useMemo(
-    () => skills.filter((skill) => !Object.hasOwn(sideChatBuiltins, `${skillPrefix}${skill.name}`)),
+    () =>
+      splitHarnessCommands(skills).skills.filter(
+        (skill) => !Object.hasOwn(sideChatBuiltins, `${skillPrefix}${skill.name}`),
+      ),
     [skills, skillPrefix, sideChatBuiltins],
   );
   const skillCommands = useMemo(

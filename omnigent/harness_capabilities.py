@@ -104,6 +104,18 @@ class InstructionDelivery(str, Enum):
 
 
 @dataclass(frozen=True)
+class VendorSlashCommand:
+    """A vendor CLI slash command the harness passes through to its agent.
+
+    :param name: Command name without the leading slash, e.g. ``"init"``.
+    :param description: One-line menu description.
+    """
+
+    name: str
+    description: str
+
+
+@dataclass(frozen=True)
 class HarnessCapabilities:
     """The declared feature set one harness supports.
 
@@ -145,6 +157,8 @@ class HarnessCapabilities:
         ``[Attached: <path>]`` marker in a user message with its own file tools.
         Enables the web composer's ``@``-file mentions and the file viewer's
         "Attach to agent" action. ``None`` makes no claim.
+    :param vendor_slash_commands: Vendor CLI commands the web composer offers in
+        its slash menu and sends as typed, for the harness to pass through.
     """
 
     integration_mode: IntegrationMode
@@ -165,8 +179,9 @@ class HarnessCapabilities:
     shell_tool_prompt: str | None = None
     instruction_delivery: InstructionDelivery = InstructionDelivery.UNKNOWN
     workspace_file_mentions: bool | None = None
+    vendor_slash_commands: tuple[VendorSlashCommand, ...] = ()
 
-    def as_dict(self) -> dict[str, str | bool | None]:
+    def as_dict(self) -> dict[str, str | bool | list[dict[str, str]] | None]:
         """Return a JSON-serializable view for the ``/v1/harnesses`` catalog."""
         return {
             "integration_mode": self.integration_mode.value,
@@ -187,4 +202,8 @@ class HarnessCapabilities:
             "shell_tool_prompt": self.shell_tool_prompt,
             "instruction_delivery": self.instruction_delivery.value,
             "workspace_file_mentions": self.workspace_file_mentions,
+            "vendor_slash_commands": [
+                {"name": command.name, "description": command.description}
+                for command in self.vendor_slash_commands
+            ],
         }

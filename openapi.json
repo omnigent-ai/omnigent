@@ -1109,6 +1109,46 @@
         "title": "CancelledEvent",
         "type": "object"
       },
+      "CatalogSkillSummary": {
+        "description": "A `/v1/skills` entry: a skill, or a command the harness CLI runs as typed.",
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "kind": {
+            "default": "skill",
+            "description": "`\"command\"` for a claude-sdk `.claude/commands` entry, which the composer sends as typed text; `\"skill\"` otherwise.",
+            "enum": [
+              "skill",
+              "command"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description"
+        ],
+        "title": "CatalogSkillSummary",
+        "type": "object"
+      },
       "ChartBlock": {
         "additionalProperties": false,
         "description": "A chart drawn on the card; see `InboxChartV1`.",
@@ -16429,7 +16469,7 @@
         "properties": {
           "skills": {
             "items": {
-              "$ref": "#/components/schemas/SkillSummary"
+              "$ref": "#/components/schemas/CatalogSkillSummary"
             },
             "title": "Skills",
             "type": "array"

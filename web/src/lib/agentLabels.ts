@@ -42,12 +42,14 @@ interface HarnessCatalogRow {
   label?: string;
   // Declared capability profile: ``integration_mode`` recognizes the
   // generic-ACP family, ``effort`` names the reasoning-effort ladder, and
-  // ``workspace_file_mentions`` marks agents that open "@"-mentioned paths, so
-  // none of them needs vendor ids hardcoded here.
+  // ``workspace_file_mentions`` marks agents that open "@"-mentioned paths, and
+  // ``vendor_slash_commands`` lists vendor CLI commands the agent passes through,
+  // so none of them needs vendor ids hardcoded here.
   capabilities?: {
     integration_mode?: string | null;
     effort?: string | null;
     workspace_file_mentions?: boolean | null;
+    vendor_slash_commands?: readonly { name?: unknown; description?: unknown }[] | null;
   } | null;
 }
 
@@ -72,6 +74,28 @@ export interface HarnessCatalog {
   effortFamilies: Record<string, string>;
   /** ids the server declares ``workspace_file_mentions`` for. */
   fileMentionHarnesses: ReadonlySet<string>;
+  /** harness id → ``{"/name": description}`` of its passthrough vendor commands. */
+  vendorSlashCommands: Record<string, Record<string, string>>;
+}
+
+/** Each row's declared vendor commands, keyed ``"/name"``; malformed entries are skipped. */
+export function vendorSlashCommandsFromCatalog(
+  rows: readonly HarnessCatalogRow[],
+): Record<string, Record<string, string>> {
+  const byHarness: Record<string, Record<string, string>> = {};
+  for (const row of rows) {
+    const declared = row.capabilities?.vendor_slash_commands;
+    if (typeof row.id !== "string" || !Array.isArray(declared)) continue;
+    const commands: Record<string, string> = {};
+    for (const command of declared) {
+      const { name, description } = command ?? {};
+      if (typeof name === "string" && name && typeof description === "string") {
+        commands[`/${name}`] = description;
+      }
+    }
+    if (Object.keys(commands).length > 0) byHarness[row.id] = commands;
+  }
+  return byHarness;
 }
 
 /** Pull each row's declared effort family; rows without one are skipped. */
@@ -109,6 +133,7 @@ export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
     acpHarnesses,
     effortFamilies: effortFamiliesFromCatalog(body.data ?? []),
     fileMentionHarnesses,
+    vendorSlashCommands: vendorSlashCommandsFromCatalog(body.data ?? []),
   };
 }
 
@@ -212,6 +237,18 @@ const NO_FILE_MENTION_HARNESSES: ReadonlySet<string> = new Set<string>();
  */
 export function useFileMentionHarnesses(enabled = true): ReadonlySet<string> {
   return useHarnessCatalog((c) => c.fileMentionHarnesses, NO_FILE_MENTION_HARNESSES, enabled);
+}
+
+const NO_VENDOR_SLASH_COMMANDS: Record<string, Record<string, string>> = {};
+
+/**
+ * harness id → vendor CLI commands its agent runs from a typed message, from
+ * ``/v1/harnesses`` ``capabilities.vendor_slash_commands``. Empty on older servers.
+ */
+export function useHarnessVendorSlashCommands(
+  enabled = true,
+): Record<string, Record<string, string>> {
+  return useHarnessCatalog((c) => c.vendorSlashCommands, NO_VENDOR_SLASH_COMMANDS, enabled);
 }
 
 const NO_EFFORT_FAMILIES: Record<string, string> = {};

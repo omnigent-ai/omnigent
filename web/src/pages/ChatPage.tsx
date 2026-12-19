@@ -269,6 +269,7 @@ import {
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
+import { useHarnessVendorSlashCommands } from "@/lib/agentLabels";
 import {
   INVENTORY_HARNESS_IDS,
   isBrandHarness,
@@ -309,6 +310,7 @@ import {
   skillDisplayNames,
   skillMenuDescription,
   SlashCommandMenu,
+  splitHarnessCommands,
 } from "@/components/SlashCommandMenu";
 import { SlashModelMenu, slashModelOptionId } from "@/components/SlashModelMenu";
 import { useSlashModelArgument } from "@/hooks/useSlashModelArgument";
@@ -2460,6 +2462,29 @@ export function composerOffersClear(harness: string | null, info: ServerInfo | "
   );
 }
 
+/**
+ * The vendor commands a session's composer menu offers: the harness's declared
+ * built-ins, then the commands discovered for its CLI (``kind: "command"``),
+ * minus any name an offered built-in already answers.
+ *
+ * :param declared: ``{"/name": description}`` from the harness catalog, if any.
+ * :param builtins: The built-ins this session offers.
+ * :param discovered: The session's ``.claude/commands`` entries, e.g. ``{name: "deploy"}``.
+ * :returns: The vendor rows, keyed by prefixed name.
+ */
+export function vendorCommandsForSession(
+  declared: Readonly<Record<string, string>> | undefined,
+  builtins: Readonly<Record<string, string>>,
+  discovered: readonly SkillSummary[] = [],
+): Record<string, string> {
+  const commands: Record<string, string> = { ...declared };
+  for (const command of discovered) {
+    const name = `/${command.name}`;
+    if (!(name in commands)) commands[name] = skillMenuDescription(command);
+  }
+  return Object.fromEntries(Object.entries(commands).filter(([name]) => !(name in builtins)));
+}
+
 /** Leave /rewind as text or a project skill on older servers. */
 export function composerOffersRewind(
   harness: string | null,
@@ -3397,8 +3422,9 @@ function ComposerImpl(
   const showCompact = isNativeWrapper || sessionHarness === "claude-sdk";
   const composerServerInfo = useServerInfo();
   const workflowsEnabled = isFeatureEnabled(composerServerInfo, "workflows");
-  const skills = useMemo(
-    () => filterWorkflowSkills(discoveredSkills, workflowsEnabled),
+  // The harness CLI's own commands are listed beside the built-ins and sent as typed text.
+  const { skills, commands: harnessCommands } = useMemo(
+    () => splitHarnessCommands(filterWorkflowSkills(discoveredSkills, workflowsEnabled)),
     [discoveredSkills, workflowsEnabled],
   );
   const showClear = composerOffersClear(sessionHarness, composerServerInfo);
@@ -3564,6 +3590,25 @@ function ComposerImpl(
     [offeredBuiltinCommands, commandSkills, skillPrefix],
   );
   const slashCommandNames = useMemo(() => Object.keys(slashCommands), [slashCommands]);
+  // Vendor CLI commands the harness passes through: listed in the menu, sent as typed text.
+  const harnessVendorCommands = useHarnessVendorSlashCommands();
+  const vendorCommands = useMemo(
+    () =>
+      vendorCommandsForSession(
+        sessionHarness === null ? undefined : harnessVendorCommands[sessionHarness],
+        offeredBuiltinCommands,
+        harnessCommands,
+      ),
+    [harnessVendorCommands, sessionHarness, offeredBuiltinCommands, harnessCommands],
+  );
+  const menuSlashCommands = useMemo(
+    () => ({
+      ...offeredBuiltinCommands,
+      ...vendorCommands,
+      ...buildSkillCommandMap(commandSkills, skillPrefix),
+    }),
+    [offeredBuiltinCommands, vendorCommands, commandSkills, skillPrefix],
+  );
   // Submission lowercases the first word before matching a built-in, so `/Goal` runs too. Not
   // `/btw` or Codex's `/side`: they go out as typed to case-sensitive handlers.
   const anyCaseBuiltinNames = useMemo(
@@ -3573,31 +3618,32 @@ function ComposerImpl(
       ),
     [offeredBuiltinCommands, sessionHarness],
   );
-  // Skills always need an optional argument fill-in so the user can
-  // type extra context after the name; built-in commands keep their
+  // Skills and vendor commands always need an optional argument fill-in so the
+  // user can type extra context after the name; built-in commands keep their
   // existing fill/execute split.
-  const slashCommandsWithArgs = useMemo(
-    () =>
-      buildSlashCommandWithArgsSet(
-        commandSkills,
-        showEffort,
-        showModel,
-        showBtw,
-        showSide,
-        skillPrefix,
-        showLoop && loopCreationEnabled,
-      ),
-    [
+  const slashCommandsWithArgs = useMemo(() => {
+    const withArgs = buildSlashCommandWithArgsSet(
       commandSkills,
       showEffort,
       showModel,
       showBtw,
       showSide,
       skillPrefix,
-      showLoop,
-      loopCreationEnabled,
-    ],
-  );
+      showLoop && loopCreationEnabled,
+    );
+    for (const name of Object.keys(vendorCommands)) withArgs.add(name);
+    return withArgs;
+  }, [
+    commandSkills,
+    showEffort,
+    showModel,
+    showBtw,
+    showSide,
+    skillPrefix,
+    showLoop,
+    loopCreationEnabled,
+    vendorCommands,
+  ]);
 
   const nativeShell = permissionPending
     ? null
@@ -4158,7 +4204,7 @@ function ComposerImpl(
         return true;
       }
       case "/help": {
-        const lines = Object.entries(slashCommands).map(([name, desc]) => `${name} — ${desc}`);
+        const lines = Object.entries(menuSlashCommands).map(([name, desc]) => `${name} — ${desc}`);
         setCommandError(lines.join("\n"));
         return true;
       }
@@ -4337,7 +4383,7 @@ function ComposerImpl(
 
   const slashCompletionCommands = mcpPanelRequested
     ? { "/mcp": BUILTIN_SLASH_COMMANDS["/mcp"]! }
-    : slashCommands;
+    : menuSlashCommands;
 
   // Complete the token at the caret; inline suggestions only insert skills.
   const slashCompletion = useSlashCompletion({

@@ -20,6 +20,7 @@ import {
   buildPendingBubbles,
   buildSlashCommandMap,
   composerOffersClear,
+  vendorCommandsForSession,
   composerOffersLoop,
   composerOffersRewind,
   buildSlashCommandWithArgsSet,
@@ -1472,6 +1473,35 @@ describe("collectBubbleMarkdown", () => {
 });
 
 // ── Slash command map (skills + built-ins) ────────────────────────────
+
+describe("vendorCommandsForSession", () => {
+  it("offers the harness's declared commands except names an offered built-in answers", () => {
+    const declared = { "/init": "Initialize CLAUDE.md", "/compact": "Vendor compact" };
+    expect(vendorCommandsForSession(declared, { "/compact": "Compact" })).toEqual({
+      "/init": "Initialize CLAUDE.md",
+    });
+    expect(vendorCommandsForSession(declared, {})).toEqual(declared);
+  });
+
+  it("offers nothing for a harness that declares no commands", () => {
+    expect(vendorCommandsForSession(undefined, {})).toEqual({});
+  });
+
+  it("adds the discovered CLI commands after the declared ones", () => {
+    const discovered = [
+      { name: "deploy", description: "Deploy it", kind: "command" as const },
+      { name: "init", description: "Project init", kind: "command" as const },
+      { name: "compact", description: "Shadowed", kind: "command" as const },
+    ];
+    expect(
+      vendorCommandsForSession(
+        { "/init": "Initialize CLAUDE.md" },
+        { "/compact": "Compact" },
+        discovered,
+      ),
+    ).toEqual({ "/init": "Initialize CLAUDE.md", "/deploy": "Deploy it" });
+  });
+});
 
 describe("composer /clear and /rewind gating", () => {
   const info = (overrides: Partial<ServerInfo>) => ({ ...FALLBACK_SERVER_INFO, ...overrides });

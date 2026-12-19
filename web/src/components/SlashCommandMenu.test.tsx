@@ -18,9 +18,22 @@ import {
   skillMenuDescription,
   SlashCommandMenu,
   slashCommandStaysInBrowser,
+  splitHarnessCommands,
 } from "./SlashCommandMenu";
 
 afterEach(cleanup);
+
+describe("splitHarnessCommands", () => {
+  it("separates the harness CLI's commands from skills, keeping order", () => {
+    const review = { name: "review", description: "Review" };
+    const deploy = { name: "deploy", description: "Deploy", kind: "command" as const };
+    const lint = { name: "lint", description: "Lint", kind: "skill" as const };
+    expect(splitHarnessCommands([review, deploy, lint])).toEqual({
+      skills: [review, lint],
+      commands: [deploy],
+    });
+  });
+});
 
 describe("exact command match ranking", () => {
   const skills = { "/team-1on1s": "Plan 1:1s", "/team": "Orchestrate a team" };

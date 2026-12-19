@@ -283,6 +283,7 @@ async def test_list_filesystem_survives_idle_mock_host(
                         "name": "toolkit:review",
                         "description": "Review changes",
                         "display_name": None,
+                        "kind": "skill",
                     }
                 ],
                 "warnings": [],
@@ -293,7 +294,12 @@ async def test_list_filesystem_survives_idle_mock_host(
             200,
             {
                 "skills": [
-                    {"name": "ste", "description": "STE", "display_name": "Simplified STE"}
+                    {
+                        "name": "ste",
+                        "description": "STE",
+                        "display_name": "Simplified STE",
+                        "kind": "skill",
+                    }
                 ],
                 "warnings": [],
             },
