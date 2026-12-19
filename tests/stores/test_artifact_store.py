@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import pytest
 
+from omnigent.stores.artifact_store import local as local_module
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 
 
@@ -146,3 +151,74 @@ def test_rejects_symlink_escape(tmp_path):
 
     with pytest.raises(ValueError, match=r"escapes root directory"):
         store.get("evil-link")
+
+
+def test_allows_symlink_that_stays_inside_root(tmp_path):
+    root = tmp_path / "artifacts"
+    store = LocalArtifactStore(str(root))
+    (root / "real").mkdir()
+    (root / "alias").symlink_to(root / "real")
+
+    store.put("alias/blob.bin", b"data")
+
+    assert (root / "real" / "blob.bin").read_bytes() == b"data"
+
+
+# ── concurrent writers ─────────────────────────────────────
+
+
+def test_concurrent_puts_of_one_key_leave_one_complete_blob(tmp_path):
+    root = tmp_path / "artifacts"
+    store = LocalArtifactStore(str(root))
+    payloads = [bytes([writer]) * 4096 for writer in range(6)]
+
+    def write_repeatedly(payload: bytes) -> None:
+        for _ in range(40):
+            store.put("agents/shared/bundle.tar.gz", payload)
+            assert store.get("agents/shared/bundle.tar.gz") in payloads
+
+    with ThreadPoolExecutor(max_workers=len(payloads)) as pool:
+        for future in [pool.submit(write_repeatedly, payload) for payload in payloads]:
+            future.result()
+
+    assert [path.name for path in (root / "agents" / "shared").iterdir()] == ["bundle.tar.gz"]
+
+
+def test_plain_keys_do_not_depend_on_path_resolution(tmp_path, monkeypatch):
+    """A file mid-replace can resolve to an unexpanded spelling on Windows; keys skip resolve()."""
+    store = LocalArtifactStore(str(tmp_path / "artifacts"))
+
+    def resolve_elsewhere(self: Path, strict: bool = False) -> Path:
+        return tmp_path / "unexpanded" / self.name
+
+    monkeypatch.setattr(Path, "resolve", resolve_elsewhere)
+
+    store.put("agents/agent_a/bundle.tar.gz", b"bundle")
+
+    assert store.get("agents/agent_a/bundle.tar.gz") == b"bundle"
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_replace_waits_out_a_windows_sharing_violation(store, monkeypatch, windows):
+    real_replace = os.replace
+    attempts: list[str] = []
+
+    def busy_then_replace(source, target):
+        attempts.append(str(target))
+        if len(attempts) < 3:
+            raise PermissionError(13, "The process cannot access the file")
+        real_replace(source, target)
+
+    monkeypatch.setattr(local_module, "IS_WINDOWS", windows)
+    monkeypatch.setattr(local_module.os, "replace", busy_then_replace)
+    monkeypatch.setattr(local_module, "_SHARING_RETRY_SECONDS", 0)
+
+    if windows:
+        store.put("key.bin", b"data")
+        assert store.get("key.bin") == b"data"
+        assert len(attempts) == 3
+    else:
+        with pytest.raises(PermissionError):
+            store.put("key.bin", b"data")
+        assert len(attempts) == 1
+        assert not store.exists("key.bin")

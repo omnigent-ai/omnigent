@@ -3,10 +3,37 @@
 from __future__ import annotations
 
 import os
+import stat
+import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import TypeVar
 
+from omnigent._platform import IS_WINDOWS
 from omnigent.stores.artifact_store import ArtifactStore
+
+_SHARING_RETRY_ATTEMPTS = 20
+_SHARING_RETRY_SECONDS = 0.01
+_SHARING_RETRY_MAX_SLEEP_SECONDS = 0.25
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_Result = TypeVar("_Result")
+
+
+def _retry_sharing_violation(call: Callable[[], _Result]) -> _Result:
+    """Run *call*, waiting out a Windows sharing violation from a concurrent replace.
+
+    Windows refuses to replace or open a file another writer is replacing at that
+    moment (``PermissionError``); POSIX allows both, so other platforms never retry.
+    """
+    for attempt in range(_SHARING_RETRY_ATTEMPTS):
+        try:
+            return call()
+        except PermissionError:
+            if not IS_WINDOWS or attempt == _SHARING_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(min(_SHARING_RETRY_SECONDS * 2**attempt, _SHARING_RETRY_MAX_SLEEP_SECONDS))
+    raise AssertionError("unreachable")
 
 
 class LocalArtifactStore(ArtifactStore):
@@ -23,9 +50,9 @@ class LocalArtifactStore(ArtifactStore):
 
     Keys use forward slashes as separators and are mapped to the
     native OS path on disk.  Traversal sequences (``..``) and
-    backslashes are rejected; a post-resolution containment check
-    ensures the resolved path stays within the root even if symlinks
-    are involved.
+    backslashes are rejected; when a key passes through a symlink or
+    junction, a post-resolution containment check ensures the resolved
+    path stays within the root.
     """
 
     def __init__(self, storage_location: str) -> None:
@@ -40,6 +67,7 @@ class LocalArtifactStore(ArtifactStore):
         super().__init__(storage_location)
         self._root = Path(storage_location)
         self._root.mkdir(parents=True, exist_ok=True)
+        self._resolved_root = self._root.resolve()
 
     def _resolve(self, key: str) -> Path:
         """
@@ -48,7 +76,7 @@ class LocalArtifactStore(ArtifactStore):
 
         :param key: Forward-slash-separated artifact key,
             e.g. ``"agents/agent_abc123/bundle.tar.gz"``.
-        :returns: The resolved absolute :class:`Path`.
+        :returns: The absolute :class:`Path` under the root.
         :raises ValueError: If the key is empty, contains
             traversal sequences (``..``), backslashes, or
             resolves outside the root directory.
@@ -63,11 +91,29 @@ class LocalArtifactStore(ArtifactStore):
         ):
             raise ValueError(f"invalid artifact key: {key!r}")
 
-        # Join validated parts with OS-native separator
-        resolved = (self._root / Path(*parts)).resolve()
-        if not resolved.is_relative_to(self._root.resolve()):
+        # Check containment lexically and resolve only through a link: on Windows,
+        # resolving a file another writer is replacing can return a spelling outside the root.
+        path = Path(os.path.normpath(self._resolved_root / Path(*parts)))
+        contained = path.is_relative_to(self._resolved_root)
+        if contained and self._has_link(parts):
+            contained = path.resolve().is_relative_to(self._resolved_root)
+        if not contained:
             raise ValueError(f"artifact key escapes root directory: {key!r}")
-        return resolved
+        return path
+
+    def _has_link(self, parts: tuple[str, ...]) -> bool:
+        """Whether an existing component of the key is a symlink or a Windows junction."""
+        current = self._resolved_root
+        for part in parts:
+            current = current / part
+            try:
+                info = os.lstat(current)
+            except OSError:
+                return False  # a missing component cannot redirect the rest
+            reparse_point = getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+            if stat.S_ISLNK(info.st_mode) or reparse_point:
+                return True
+        return False
 
     # ── ArtifactStore interface ──────────────────────────────
 
@@ -92,7 +138,7 @@ class LocalArtifactStore(ArtifactStore):
         tmp_path = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
         try:
             tmp_path.write_bytes(data)
-            os.replace(tmp_path, path)
+            _retry_sharing_violation(lambda: os.replace(tmp_path, path))
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -110,7 +156,7 @@ class LocalArtifactStore(ArtifactStore):
         if not path.exists():
             raise KeyError(key)
         try:
-            return path.read_bytes()
+            return _retry_sharing_violation(path.read_bytes)
         except FileNotFoundError as exc:
             raise KeyError(key) from exc
 
