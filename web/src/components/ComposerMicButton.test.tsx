@@ -277,7 +277,6 @@ describe("ComposerMicButton", () => {
     render(<ComposerMicButton onTranscript={onTranscript} onInterim={onInterim} />);
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => handlers.start?.({}));
-    // A browser sends partial hypotheses only when the recognizer asks for them.
     expect(interimResults).toBe(true);
 
     act(() => handlers.result?.(resultEvent("hello wor", false)));
