@@ -351,11 +351,18 @@ function launchPipeChrome({ executablePath, args, env, logPath, spawnProcess = s
   } finally {
     fs.closeSync(logFd);
   }
+  let spawned = false;
+  child.once("spawn", () => {
+    spawned = true;
+  });
   const exited = new Promise((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
     // Kept for the child's life: a later failed kill (EPERM) emits `error` again, and an
-    // `error` with no listener would throw in Electron main.
-    child.on("error", (error) => resolve({ code: null, signal: null, error }));
+    // `error` with no listener would throw in Electron main. Only a failed spawn is an exit:
+    // a running Chrome stays owned until it really exits.
+    child.on("error", (error) => {
+      if (!spawned) resolve({ code: null, signal: null, error });
+    });
   });
   const transport = createPipeTransport({ writable: child.stdio[3], readable: child.stdio[4] });
   return {
@@ -594,7 +601,16 @@ class MacChrome {
     connection.once("close", () => {
       if (pending) clearTimeout(pending);
     });
-    await connection.send("Target.setDiscoverTargets", { discover: true });
+    try {
+      await connection.send("Target.setDiscoverTargets", { discover: true });
+    } catch (error) {
+      // Without discovery its close would go unseen and the sign-in would never end: stop
+      // the headed Chrome, which ends the sign-in and releases its hold.
+      await this.stop("sign_in_failed").catch(() => {});
+      throw error;
+    }
+    // A window that closed before discovery started has no destruction event to come.
+    checkAfterGrace();
     return connection;
   }
 

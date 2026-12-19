@@ -402,6 +402,31 @@ describe("macChrome — the pipe launcher", () => {
     handle.transport.close();
   });
 
+  it("keeps a running Chrome owned through a later error, until it really exits", async () => {
+    const { EventEmitter } = require("node:events");
+    const { PassThrough } = require("node:stream");
+    const child = new EventEmitter();
+    child.pid = 1234;
+    child.stdio = [null, null, null, new PassThrough(), new PassThrough()];
+    child.kill = () => true;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-launcher-"));
+    const handle = launchPipeChrome({
+      executablePath: "/nonexistent",
+      args: [],
+      env: {},
+      logPath: path.join(dir, "chrome.log"),
+      spawnProcess: () => child,
+    });
+    child.emit("spawn");
+    // A failed kill (EPERM) on a running Chrome isn't its exit.
+    child.emit("error", Object.assign(new Error("kill failed"), { code: "EPERM" }));
+    const early = await Promise.race([handle.exited, sleep(50).then(() => "still running")]);
+    assert.equal(early, "still running");
+    child.emit("exit", 0, null);
+    assert.deepEqual(await handle.exited, { code: 0, signal: null });
+    handle.transport.close();
+  });
+
   it("keeps the previous run's log, so a crash's stderr survives the relaunch", async () => {
     const owner = makeOwner(fakeChrome());
     await owner.ensure();
@@ -772,6 +797,26 @@ describe("macChrome — sign-in window", () => {
     assert.equal(owner.signingIn, true);
     await connection.send("Fake.closeAllPages");
     assert.ok(await closed(owner));
+  });
+
+  it("ends the sign-in and stops its Chrome when discovery fails", async () => {
+    const fake = fakeChrome({ perLaunch: { 0: { failDiscover: true } } });
+    const owner = makeOwner(fake);
+    await assert.rejects(owner.signInHeaded("https://accounts.google.com/"), /discovery refused/);
+    assert.equal(owner.signingIn, false);
+    assert.equal(owner.state, MAC_CHROME_STATES.stopped);
+    assert.equal(owner.holds, 0, "its hold released");
+    await owner.ensure();
+    assert.ok(fake.launches()[1].argv.includes("--headless=new"), "a fresh headless launch");
+  });
+
+  it("sees a window that closed before discovery, with no event to say so", async () => {
+    const fake = fakeChrome({ perLaunch: { 0: { closedUnreported: true } } });
+    const owner = makeOwner(fake, { signInGraceMs: 50 });
+    await owner.signInHeaded("https://accounts.google.com/");
+    assert.ok(await closed(owner));
+    await owner.ensure();
+    assert.ok(fake.launches()[1].argv.includes("--headless=new"));
   });
 
   it("sees a window closed before discovery answered", async () => {

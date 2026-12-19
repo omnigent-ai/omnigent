@@ -104,11 +104,17 @@ function reply(message) {
         params: { sessionId: params.sessionId },
       });
     case "Target.setDiscoverTargets":
+      // Chrome refusing discovery, as it might one that's shutting down.
+      if (behaviour.failDiscover) {
+        return write({ id, error: { code: -32000, message: "discovery refused" } });
+      }
       // The user closes the sign-in window before discovery has answered.
       if (behaviour.closeBeforeDiscover) {
         pagesOpen = false;
         write({ method: "Target.targetDestroyed", params: { targetId } });
       }
+      // ...or before discovery started, so Chrome has no destruction left to report.
+      if (behaviour.closedUnreported) pagesOpen = false;
       return write({ id, result: {} });
     case "Fake.closeAllPages":
       // The user closed the sign-in window; Chrome on macOS keeps running. A managed
