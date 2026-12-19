@@ -12980,6 +12980,9 @@ def _protobuf_bytes_field(message: bytes, field_number: int) -> bytes | None:
     """
     Return the last length-delimited value of one protobuf field.
 
+    Like Claude Code's own reader, this skips fields it is not reading, field
+    number 0 included, and fails only on an unknown wire type or truncation.
+
     :param message: Serialized protobuf message.
     :param field_number: Field to read, e.g. ``2``.
     :returns: The field's bytes, or ``None`` when the field is absent or
