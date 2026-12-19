@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import collections
 import contextlib
 import itertools
 import json
@@ -405,6 +406,61 @@ from omnigent.util.session_lifecycle import (
 _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
 )
+
+
+class _DispatchOrder:
+    """Tickets that dispatch one session's inputs in the order the server accepted them.
+
+    Inputs still wait for the runner (and share its relaunch) concurrently; only
+    the step that stores and dispatches an input waits for every earlier ticket
+    to finish, so a later input can't be stored first. Inputs that a refused or
+    failed launch consumes are recorded before that step, in the order they fail.
+    """
+
+    def __init__(self) -> None:
+        self._next = 0
+        # Unfinished tickets in arrival order; the oldest one has the turn.
+        self._live: collections.OrderedDict[int, asyncio.Event] = collections.OrderedDict()
+
+    def take(self) -> int:
+        """Take the next ticket; its turn comes once every earlier one has finished."""
+        ticket = self._next
+        self._next += 1
+        turn = asyncio.Event()
+        if not self._live:
+            turn.set()
+        self._live[ticket] = turn
+        return ticket
+
+    async def wait_for_turn(self, ticket: int) -> None:
+        """Wait until every earlier ticket has finished."""
+        turn = self._live.get(ticket)
+        if turn is not None:
+            await turn.wait()
+
+    def finish(self, ticket: int) -> None:
+        """Release *ticket*, whether its input was dispatched, refused or abandoned."""
+        self._live.pop(ticket, None)
+        # O(1): the next turn is the oldest ticket still live.
+        if self._live:
+            next(iter(self._live.values())).set()
+
+
+# Held only by requests with a ticket, so a session's entry goes away once idle.
+_dispatch_orders: WorkspaceScopedCache[str, _DispatchOrder] = WorkspaceScopedCache(
+    weakref.WeakValueDictionary
+)
+
+
+def _dispatch_order(session_id: str) -> _DispatchOrder:
+    """Return the process-local ticket order for one session's inputs."""
+    order = _dispatch_orders.get(session_id)
+    if order is None:
+        order = _DispatchOrder()
+        _dispatch_orders[session_id] = order
+    return order
+
+
 # One shared Resume attempt per session, split by caller for side chats; see
 # _retry_session_single_flight.
 _RetryFlight = tuple[str, str | None]
@@ -1629,6 +1685,7 @@ def register_events_routes(
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
                 scope_checked=True,
                 manager_alias=manager_alias,
+                dispatch_in_arrival_order=True,
             )
 
     router.include_router(event_router)
@@ -1820,6 +1877,7 @@ def register_events_routes(
         delta_authorization: tuple[str | None, Any] | None = None,
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
+        dispatch_in_arrival_order: bool = False,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1909,6 +1967,12 @@ def register_events_routes(
         :param in_flight: When given, the session is marked as having a
             dispatch in flight once the caller is authorized, for the rest
             of the request.
+        :param dispatch_in_arrival_order: With ``in_flight``, a turn-starting
+            input takes a ticket once accepted and is stored and dispatched
+            only after the session's earlier tickets finish, so inputs that
+            wait for the same runner are dispatched in the order they arrived.
+            Only a single-event request sets it: a batch would wait on its own
+            entries.
         :returns: ``{"queued": True, "item_id": "..."}`` for
             item-typed events, where ``item_id`` is the persisted
             conversation item id also emitted by
@@ -2148,10 +2212,16 @@ def register_events_routes(
                 ),
                 code=ErrorCode.CONFLICT,
             )
+        dispatch_order: _DispatchOrder | None = None
+        dispatch_ticket = 0
         if in_flight is not None and starts_turn:
             # Marked only after authorization, so an unauthorized caller
             # cannot flip a session to "running" even transiently.
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))
+            if dispatch_in_arrival_order:
+                dispatch_order = _dispatch_order(session_id)
+                dispatch_ticket = dispatch_order.take()
+                in_flight.callback(dispatch_order.finish, dispatch_ticket)
         created_by = factory_message_actor or _attribution_user(user_id)
         body_created_by = _attribution_user(body.created_by)
         if body_created_by is not None:
@@ -4785,6 +4855,9 @@ def register_events_routes(
                 "No runner bound for session",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        if dispatch_order is not None:
+            # Inputs that waited for the runner together are dispatched in arrival order.
+            await dispatch_order.wait_for_turn(dispatch_ticket)
         if dispatch_conv is None:
             dispatch_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
