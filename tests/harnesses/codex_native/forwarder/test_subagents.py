@@ -375,7 +375,6 @@ _CHILD_TURN = _message_turn("turn_child", task="child task", reply="child reply"
     [
         ("forkedFromId", frozenset()),
         ("parentThreadId", frozenset()),
-        # Codex without thread/turns/list: read the source thread instead.
         ("forkedFromId", frozenset({"thread/turns/list"})),
     ],
 )

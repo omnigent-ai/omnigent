@@ -643,8 +643,6 @@ class _ForkingCodexClient(_StreamingCodexClient):
             data = [{"id": turn["id"], "items": []} for turn in turns]
             return {"result": {"data": data, "nextCursor": None, "backwardsCursor": None}}
         if method in {"thread/resume", "thread/read"}:
-            # The forwarder never sees the parent's history (as after an idle
-            # reconnect), so skipping a fork's copy cannot rely on having seen it.
             listed = thread_id != _PARENT_THREAD and not params.get("excludeTurns")
             thread = {
                 "id": thread_id,
@@ -714,5 +712,4 @@ async def test_parent_turn_completion_is_not_delayed_by_forked_subagent_backfill
         f"the server received the parent's idle status {lag:.2f}s after Codex emitted "
         "turn/completed"
     )
-    # Each sub-agent session holds only its own reply, not the forked parent history.
     assert child_texts == {child: [f"{child} 0"] for child in children}

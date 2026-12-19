@@ -117,7 +117,6 @@ _EMPTY_ROLLOUT_FRAGMENT = "is empty"
 # been loaded through its parent. Codex's own hint is ``thread/read`` with
 # ``includeTurns: true``, which returns the same ``{"thread": Thread}`` shape.
 _UNLOADED_SUBAGENT_FRAGMENT = "cannot resume an unloaded multi-agent v2 sub-agent"
-# Page size for listing a fork source's turn ids (items are not loaded).
 _TURN_ID_PAGE_SIZE = 200
 _POST_MAX_ATTEMPTS = 3
 _POST_RETRY_DELAY_SECONDS = 0.1
