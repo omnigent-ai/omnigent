@@ -95,6 +95,7 @@ import {
   isTempConvId,
   onPendingInitialPrompt,
   pumpStreamEvents,
+  reconcileCommittedItems,
   releaseConversation,
   restoredSendDraftUnchanged,
   returnPendingInitialPrompt,
@@ -9603,6 +9604,135 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await pump.stop();
     },
   );
+
+  it("backfills a terminal turn a heartbeat-only stream missed while the tab was idle", async () => {
+    const id = "conv_missed_terminal_turn";
+    const pump = await startMissedEventPump(id, "idle", {
+      snapshotFields: { active_response_id: null, updated_at: 1_000_105 },
+    });
+    pump.bound.set({
+      pendingUserMessages: [],
+      sessionStatus: "idle",
+      status: "idle",
+      activeResponse: { responseId: "resp_live", state: "completed", error: null },
+    });
+    const prompt = { ...userMessage("resp_tui", "typed in the terminal"), created_at: 1_000_100 };
+    const reply = {
+      ...assistantMessage("resp_tui", "Answered in the terminal"),
+      created_at: 1_000_103,
+    };
+    seedSessionItems(id, [pump.before, prompt, reply]);
+
+    await advanceWithHeartbeats(
+      () => pump.sinks.at(-1)!,
+      2 * ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+    );
+    await drainAsync();
+
+    expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([
+      pump.before.id,
+      prompt.id,
+      reply.id,
+    ]);
+    expect(pump.bound.get().status).toBe("idle");
+
+    await pump.stop();
+  });
+
+  /** Pump an idle native chat whose one rendered item committed at epoch second 1_000_100. */
+  async function startIdleCommittedPump(id: string, snapshotFields: Record<string, unknown>) {
+    const pump = await startMissedEventPump(id, "idle", { snapshotFields });
+    pump.bound.set({
+      blocks: itemsToBlocks([{ ...pump.before, created_at: 1_000_100 }]),
+      pendingUserMessages: [],
+      sessionStatus: "idle",
+      status: "idle",
+      activeResponse: { responseId: "resp_live", state: "completed", error: null },
+    });
+    return pump;
+  }
+
+  it("recycles the stream once for a committed write it missed", async () => {
+    const snapshotFields: Record<string, unknown> = {
+      active_response_id: null,
+      updated_at: 1_000_100,
+    };
+    const pump = await startIdleCommittedPump("conv_missed_write_once", snapshotFields);
+    await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    expect(pump.sinks).toHaveLength(1);
+
+    snapshotFields.updated_at = 1_000_110;
+    await advanceWithHeartbeats(
+      () => pump.sinks.at(-1)!,
+      3 * ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+    );
+    await drainAsync();
+
+    expect(pump.sinks).toHaveLength(2);
+    expect(pump.itemFetches()).toBe(1);
+    await pump.stop();
+  });
+
+  it.each([
+    ["the stream delivered events since the last read", { updated_at: 1_000_100 }, true],
+    ["the server omits updated_at", {}, false],
+  ])("keeps an idle chat's stream without a backfill when %s", async (_case, initial, delivers) => {
+    const id = "conv_no_missed_write";
+    const snapshotFields: Record<string, unknown> = { active_response_id: null, ...initial };
+    const pump = await startIdleCommittedPump(id, snapshotFields);
+    await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+
+    if (delivers) {
+      snapshotFields.updated_at = 1_000_110;
+      pump.sinks[0]!.push(sse("session.status", { conversation_id: id, status: "idle" }));
+      await drainAsync();
+    }
+    await advanceWithHeartbeats(pump.sinks[0]!, 2 * ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+
+    expect(pump.snapshotFetches()).toBe(3);
+    expect(pump.itemFetches()).toBe(0);
+    expect(pump.sinks).toHaveLength(1);
+    await pump.stop();
+  });
+
+  it("backfills terminal items on the switch to Chat, then recycles for a reply the stream misses", async () => {
+    const id = "conv_switch_to_chat";
+    const snapshotFields: Record<string, unknown> = {
+      active_response_id: null,
+      updated_at: 1_000_100,
+    };
+    const pump = await startIdleCommittedPump(id, snapshotFields);
+    pump.sinks[0]!.push(sse("session.status", { conversation_id: id, status: "idle" }));
+    await drainAsync();
+    const prompt = { ...userMessage("resp_tui", "typed in the terminal"), created_at: 1_000_105 };
+    snapshotFields.updated_at = 1_000_105;
+    seedSessionItems(id, [pump.before, prompt]);
+
+    reconcileCommittedItems(id);
+    await drainAsync();
+    expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([pump.before.id, prompt.id]);
+
+    const reply = {
+      ...assistantMessage("resp_tui", "Answered in the terminal"),
+      created_at: 1_000_110,
+    };
+    snapshotFields.updated_at = 1_000_110;
+    seedSessionItems(id, [pump.before, prompt, reply]);
+    await advanceWithHeartbeats(
+      () => pump.sinks.at(-1)!,
+      2 * ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+    );
+    await drainAsync();
+
+    expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([
+      pump.before.id,
+      prompt.id,
+      reply.id,
+    ]);
+    expect(pump.sinks).toHaveLength(2);
+    await pump.stop();
+  });
 
   it("keeps a turn that starts while a missed turn end's reconnect reads history", async () => {
     const id = "conv_recycle_next_turn";

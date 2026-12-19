@@ -1741,6 +1741,17 @@ const sessionUsageRevisions = new WeakMap<ConversationEntry, { cost: number; mod
 // native preview messages have finalized, including warm session revisits.
 const nativePreviewTombstonesByController = new WeakMap<AbortController, Set<string>>();
 
+// Each running stream pump's reconnect backfill, keyed by conversation id.
+const committedItemBackfills = new Map<string, () => Promise<void>>();
+
+/**
+ * Backfill committed items the live stream missed; Chat calls this on replacing
+ * the terminal, whose turns reach the transcript only through the stream.
+ */
+export function reconcileCommittedItems(conversationId: string): void {
+  void committedItemBackfills.get(conversationId)?.();
+}
+
 /**
  * Evict a conversation from the live registry.
  *
@@ -7668,6 +7679,8 @@ interface MissedEventRecovery {
   backfillOwed: boolean;
   /** Run the reconnect backfill, with or without its status patch, recording `backfillOwed`. */
   backfill: (settleStatus: boolean) => Promise<void>;
+  /** The last snapshot's `updated_at` and the stream event revision it was read at. */
+  committedActivity: { updatedAt: number | null; revision: number };
 }
 
 /**
@@ -7678,7 +7691,9 @@ interface MissedEventRecovery {
  * stream event arrives during the fetch. A snapshot that shows the visible turn
  * idle or failed, or no longer queues a posted send still pending here, proves
  * the stream also missed that turn's items, so the stream is recycled once for
- * the reconnect backfill instead. A failed backfill is retried on this cadence until one lands.
+ * the reconnect backfill instead. So does a snapshot whose `updated_at` advanced
+ * while the stream delivered no events, such as after a turn typed in the terminal;
+ * with no connected stream it backfills directly. A failed backfill is retried on this cadence until one lands.
  */
 async function reconcileActiveSessionStatus(
   id: string,
@@ -7757,8 +7772,22 @@ async function reconcileActiveSessionStatus(
       ? current.activeResponse.responseId
       : `latch:${current.sendLatchedAt}`;
   const recycleForTurn = turnEnded && !recovery.recycledTurnKeys.has(turnKey);
+  const seen = recovery.committedActivity;
+  const missedCommittedActivity =
+    session.updatedAt != null &&
+    revisionBeforeFetch === seen.revision &&
+    session.updatedAt >
+      (seen.updatedAt ??
+        current.blocks.reduce((newest, block) => Math.max(newest, block.ctx.createdAtS ?? 0), 0));
+  recovery.committedActivity = {
+    updatedAt: session.updatedAt ?? seen.updatedAt,
+    revision: revisionBeforeFetch,
+  };
   // Skip the patch: the reconnect drops in-flight blocks, then its backfill settles status.
-  if ((recycleForTurn || consumedPendingIds.length > 0) && recovery.recycleStream()) {
+  if (
+    (recycleForTurn || consumedPendingIds.length > 0 || missedCommittedActivity) &&
+    recovery.recycleStream()
+  ) {
     if (recycleForTurn) recovery.recycledTurnKeys.add(turnKey);
     for (const pendingId of consumedPendingIds) recovery.revealedPendingIds.add(pendingId);
     return;
@@ -7776,13 +7805,14 @@ async function reconcileActiveSessionStatus(
   if (session.usageIncluded === false) void hydrateSessionUsage(id);
   if (
     recovery.backfillOwed ||
+    missedCommittedActivity ||
     get().blocks.some(
       (block) =>
         isLiveProvisionalBlock(block) && block.type === "text_done" && block.previewInterrupted,
     )
   ) {
-    // Retry a failed or missed final-item backfill on the existing status-reconcile
-    // cadence. This guarded snapshot settled status; the retry's later read must not.
+    // Backfill owed, missed, or interrupted final items on the existing status-reconcile
+    // cadence. This guarded snapshot settled status; the backfill's later read must not.
     await recovery.backfill(false);
   }
 }
@@ -8172,6 +8202,7 @@ async function reconcileOnReconnect(
   get: Getter,
   ignoredNativeMessageIds: Set<string> = new Set<string>(),
   settleStatus = true,
+  onSnapshot?: (session: Session) => void,
 ): Promise<ReconnectBackfill> {
   if (queryClient === null) return "skipped";
   const stateBeforeFetch = get();
@@ -8211,6 +8242,7 @@ async function reconcileOnReconnect(
     return "failed";
   }
   if (stale()) return "skipped";
+  onSnapshot?.(session);
   // A live turn edge or send latch change during these reads owns the turn lifecycle.
   const statusPatchFor = (s: ChatState): Partial<ChatState> =>
     settleStatus
@@ -8501,20 +8533,32 @@ export async function startStreamPump(
     revealedPendingIds: new Set<string>(),
     recycledTurnKeys: new Set<string>(),
     backfillOwed: false,
+    committedActivity: { updatedAt: null, revision: streamEventRevisions.get(id) ?? 0 },
     backfill: async (settleStatus) => {
       backfillRuns += 1;
       const run = backfillRuns;
+      const revision = streamEventRevisions.get(id) ?? 0;
+      const snapshot: { updatedAt?: number | null } = {};
       const outcome = await reconcileOnReconnect(
         id,
         set,
         get,
         ignoredNativeMessageIds,
         settleStatus,
+        (session) => {
+          snapshot.updatedAt = session.updatedAt;
+        },
       );
       // A slower earlier run must not overwrite the latest run's outcome.
-      if (run === backfillRuns) missedEventRecovery.backfillOwed = outcome === "failed";
+      if (run !== backfillRuns) return;
+      missedEventRecovery.backfillOwed = outcome === "failed";
+      // The transcript now holds everything committed by this snapshot.
+      if (outcome === "applied" && snapshot.updatedAt != null) {
+        missedEventRecovery.committedActivity = { updatedAt: snapshot.updatedAt, revision };
+      }
     },
   };
+  const backfillCommittedItems = (): Promise<void> => missedEventRecovery.backfill(true);
   // Shared by the periodic reconcile and the post-reconnect catch-up burst so
   // reconciliations stay serialized: a catch-up tick that straddles a slow
   // snapshot fetch (or the periodic tick) is skipped rather than issuing a
@@ -8583,6 +8627,7 @@ export async function startStreamPump(
   // so its awaits cannot be parallelized; no-await-in-loop doesn't apply.
   /* eslint-disable no-await-in-loop */
   try {
+    committedItemBackfills.set(id, backfillCommittedItems);
     while (!controller.signal.aborted && !isConversationDisposed(id)) {
       // Once the stream drops, a stop still waiting can't tell if its turn ended meanwhile.
       if (hasConnected) dropUnconfirmedStop(id, set, controller);
@@ -8817,6 +8862,8 @@ export async function startStreamPump(
       }
     }
   } finally {
+    if (committedItemBackfills.get(id) === backfillCommittedItems)
+      committedItemBackfills.delete(id);
     unsubscribeHost?.();
     stopStatusReconcile();
     clearCatchupTimers();
