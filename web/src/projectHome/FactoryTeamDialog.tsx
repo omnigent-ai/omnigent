@@ -1114,7 +1114,7 @@ function IdentityPane({
           <IdentitySessionSettings
             projectId={projectId}
             overrides={overrides}
-            agentId={agentId}
+            agentId={fromProjectDefault ? null : agentId}
             agentChanged={agentId !== identityAgentId(identity)}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
