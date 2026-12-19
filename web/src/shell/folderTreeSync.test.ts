@@ -1,5 +1,5 @@
 import { FileTreeModel } from "@/components/file-tree/vendored";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { WorkspaceFile } from "@/hooks/useWorkspaceChangedFiles";
 import { type FolderListing, syncFolderListings, visibleTreeRow } from "./folderTreeSync";
 
@@ -105,6 +105,37 @@ describe("syncFolderListings against a real tree", () => {
     expect(tree.holds("pkg/inner/a.ts")).toBe(false);
     expect(deleted.present).toEqual(new Set(["README.md"]));
     expect(deleted.loadedFolders).toEqual(new Set([""]));
+  });
+
+  it.each([32, 128])("bounds path checks when half of %i loaded folders disappear", (count) => {
+    const names = Array.from({ length: count }, (_, index) => `pkg-${index}`);
+    const root = (paths: string[]) => ({ folder: "", entries: paths.map((path) => folder(path)) });
+    const listings = names.map((path) => ({ folder: path, entries: [file(`${path}/index.ts`)] }));
+    const tree = liveTree([root(names), ...listings]);
+    const kept = names.slice(count / 2);
+    // The root refreshes while all the child listings are still cached.
+    const refresh = [root(kept), ...listings];
+
+    // Count parent lookups and descendant checks, independent of machine speed.
+    const parents = vi.spyOn(String.prototype, "lastIndexOf");
+    const prefixes = vi.spyOn(String.prototype, "startsWith");
+    let sync: ReturnType<typeof syncFolderListings>;
+    let checks: number;
+    try {
+      sync = syncFolderListings(tree.first.present, refresh);
+      checks = parents.mock.calls.length + prefixes.mock.calls.length;
+    } finally {
+      prefixes.mockRestore();
+      parents.mockRestore();
+    }
+
+    tree.model.batch(sync.operations);
+    expect(sync.removedFolders).toEqual(names.slice(0, count / 2));
+    expect(sync.loadedFolders).toEqual(new Set(["", ...kept]));
+    expect(sync.present).toEqual(new Set(kept.flatMap((path) => [`${path}/`, `${path}/index.ts`])));
+    expect(tree.holds("pkg-1/index.ts")).toBe(false);
+    expect(tree.holds(`${kept[0]}/index.ts`)).toBe(true);
+    expect(checks).toBeLessThanOrEqual(tree.first.present.size * 8);
   });
 
   it("adds a folder named by both a chain hint and its parent's listing once", () => {

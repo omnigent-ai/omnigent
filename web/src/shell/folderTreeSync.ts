@@ -52,18 +52,6 @@ function depth(folder: string): number {
   return folder === "" ? 0 : folder.split("/").length;
 }
 
-function isInside(path: string, folder: string): boolean {
-  return path.startsWith(`${folder}/`);
-}
-
-/** Adds a path and the folders above it, which the tree creates along with it. */
-function addPresent(present: Set<string>, treePath: string) {
-  present.add(treePath);
-  for (let folder = parentOf(treePath); folder !== ""; folder = parentOf(`${folder}/`)) {
-    present.add(`${folder}/`);
-  }
-}
-
 /** Whether the tree may show a path, by its path below the tree's root and its kind. */
 export type TreePathShows = (path: string, type: "file" | "directory") => boolean;
 
@@ -78,12 +66,42 @@ export function syncFolderListings(
   listings: readonly FolderListing[],
   shows?: TreePathShows,
 ): FolderTreeSync {
-  const next = new Set(present);
   const operations: FileTreeBatchOperation[] = [];
   const loadedFolders = new Set<string>();
   const removedFolders: string[] = [];
-  const isRemoved = (path: string) =>
-    removedFolders.some((gone) => path === gone || isInside(path, gone));
+  const removedRoots = new Set<string>();
+  const isRemoved = (path: string) => {
+    if (removedRoots.size === 0) return false;
+    for (let folder = path; folder !== ""; folder = parentOf(folder)) {
+      if (removedRoots.has(folder)) return true;
+    }
+    return false;
+  };
+
+  // Keep siblings in tree order so each listing visits only its own children.
+  const next = new Set(present);
+  const childrenByFolder = new Map<string, string[]>();
+  const indexChild = (path: string) => {
+    const folder = parentOf(path);
+    const children = childrenByFolder.get(folder);
+    if (children) children.push(path);
+    else childrenByFolder.set(folder, [path]);
+    return folder;
+  };
+  for (const path of present) indexChild(path);
+
+  const add = (path: string) => {
+    if (next.has(path)) return;
+    operations.push({ type: "add", path });
+    // A chain hint creates the folders above its leaf in the same operation.
+    let current = path;
+    do {
+      next.add(current);
+      const folder = indexChild(current);
+      if (folder === "") break;
+      current = folderTreePath(folder);
+    } while (!next.has(current));
+  };
   const remove = (path: string) => {
     const isFolder = path.endsWith("/");
     operations.push({ type: "remove", path, recursive: isFolder });
@@ -91,7 +109,17 @@ export function syncFolderListings(
     if (!isFolder) return;
     const gone = path.slice(0, -1);
     removedFolders.push(gone);
-    for (const inside of [...next]) if (isInside(inside, gone)) next.delete(inside);
+    removedRoots.add(gone);
+    // Only the root needs a tree operation; drop its descendants from both indexes.
+    const pending = [gone];
+    while (pending.length > 0) {
+      const folder = pending.pop()!;
+      for (const child of childrenByFolder.get(folder) ?? []) {
+        next.delete(child);
+        if (child.endsWith("/")) pending.push(child.slice(0, -1));
+      }
+      childrenByFolder.delete(folder);
+    }
   };
 
   if (shows) {
@@ -120,25 +148,26 @@ export function syncFolderListings(
     // A listing still cached for a folder that is gone says nothing about the tree.
     if (isRemoved(folder) || (folder !== "" && !next.has(`${folder}/`))) continue;
     const listed = listingTreePaths(entries);
-    const children = new Set(listed.entries);
-
-    for (const path of [...next]) {
-      if (next.has(path) && parentOf(path) === folder && !children.has(path)) remove(path);
+    const held = childrenByFolder.get(folder);
+    if (held) {
+      const children = new Set(listed.entries);
+      // Compact the index in place instead of copying every unchanged sibling.
+      let kept = 0;
+      for (const path of held) {
+        if (shows && !next.has(path)) continue;
+        if (children.has(path)) held[kept++] = path;
+        else remove(path);
+      }
+      held.length = kept;
     }
-    for (const path of listed.entries) {
-      if (next.has(path)) continue;
-      operations.push({ type: "add", path });
-      addPresent(next, path);
-    }
+    for (const path of listed.entries) add(path);
     loadedFolders.add(folder);
     // Chain hints only add: a folder the hint no longer names may still be there.
     for (const chain of listed.chains) {
       if (chain.folders.some((chainFolder) => listedFolders.has(chainFolder))) continue;
       if (crossesFile(chain.path)) continue;
       chain.folders.forEach((chainFolder) => loadedFolders.add(chainFolder));
-      if (next.has(chain.path)) continue;
-      operations.push({ type: "add", path: chain.path });
-      addPresent(next, chain.path);
+      add(chain.path);
     }
   }
   for (const folder of [...loadedFolders]) if (isRemoved(folder)) loadedFolders.delete(folder);
