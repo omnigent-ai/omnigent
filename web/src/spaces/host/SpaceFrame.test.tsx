@@ -144,6 +144,10 @@ const CONTENT: SpaceContent = {
   capabilities: ["data.read", "unknown.capability"],
 };
 
+function queriedProject(path: string): string | null {
+  return new URL(path, "https://omnigent.example.com").searchParams.get("project_id");
+}
+
 function renderFrame(info: ServerInfo | "loading" = "loading") {
   const view = render(
     <CapabilitiesProvider info={info}>
@@ -674,25 +678,41 @@ describe("SpaceFrame", () => {
       expect(await requestAction("r1")).toContain("only right after a click in the space");
     });
 
-    it("looks up a Home space's router session only when the Home tab names its project", async () => {
+    it("delivers a Home tab action to the router session, and other actions to the viewer's own", async () => {
+      const posted: string[] = [];
       const json = (body: unknown) =>
         new Response(JSON.stringify(body), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
-      const fetchMock = vi.fn((url: RequestInfo | URL, init?: RequestInit) => {
-        const path = String(url);
-        if (path.endsWith("/actions") && init?.method === "POST") {
-          return Promise.resolve(
-            json({ id: "a1", version: "v1", value: { action: "run_card", params: {} } }),
-          );
-        }
-        if (path.includes("/session")) {
-          return Promise.resolve(json({ session_id: "s_1", version: "v", home_session_id: null }));
-        }
-        return Promise.resolve(json({}));
-      });
-      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: RequestInfo | URL, init?: RequestInit) => {
+          const path = String(url);
+          if (path.endsWith("/actions") && init?.method === "POST") {
+            return Promise.resolve(
+              json({ id: "a1", version: "v1", value: { action: "run_card", params: {} } }),
+            );
+          }
+          if (path.startsWith("/v1/spaces/app-1/session") && init?.method === "PUT") {
+            return Promise.resolve(json({ session_id: "s_router", version: "v2" }));
+          }
+          if (path.startsWith("/v1/spaces/app-1/session")) {
+            const routed = queriedProject(path) === "project-1";
+            return Promise.resolve(
+              json({
+                session_id: "s_1",
+                version: "v",
+                ...(routed ? { home_session_id: "s_router" } : {}),
+              }),
+            );
+          }
+          if (path.endsWith("/events") && init?.method === "POST") {
+            posted.push(path);
+          }
+          return Promise.resolve(json({ items: [] }));
+        }),
+      );
       const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
       const sendAction = async (ticketsProject?: { id: string; name: string }) => {
         const view = render(
@@ -726,26 +746,15 @@ describe("SpaceFrame", () => {
             }),
           );
         });
-        await waitFor(() =>
-          expect(
-            fetchMock.mock.calls.some(([url]) =>
-              String(url).startsWith("/v1/spaces/app-1/session"),
-            ),
-          ).toBe(true),
-        );
+        await waitFor(() => expect(posted.length).toBeGreaterThan(0));
         view.unmount();
-        return fetchMock.mock.calls
-          .map(([url]) => String(url))
-          .filter((u) => u.startsWith("/v1/spaces/app-1/session"));
       };
       try {
-        // The Home tab names its project, so its actions look up the project's router session.
-        const home = await sendAction({ id: "project-1", name: "Payments" });
-        expect(home).toContain("/v1/spaces/app-1/session?project_id=project-1");
-        fetchMock.mockClear();
-        // Anywhere else, the lookup is the viewer's own space session, as before.
-        const elsewhere = await sendAction();
-        expect(elsewhere).toEqual(["/v1/spaces/app-1/session"]);
+        await sendAction({ id: "project-1", name: "Payments" });
+        expect(posted).toEqual(["/v1/sessions/s_router/events"]);
+        posted.length = 0;
+        await sendAction();
+        expect(posted).toEqual(["/v1/sessions/s_1/events"]);
       } finally {
         vi.unstubAllGlobals();
       }

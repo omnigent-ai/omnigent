@@ -2872,17 +2872,23 @@ class SpaceService:
         that session with :meth:`set_space_session`, which is the fenced write.
         """
         space, permissions = self._resolve(app_id)
-        result = self._registered_space_session(space)
+        home = None if project_id is None else self._home_session(space, permissions, project_id)
+        # A session the Home check just validated needs no second check for the registration.
+        result = self._registered_space_session(space, validated=home)
         if project_id is not None:
-            result["home_session_id"] = self._home_session(space, permissions, project_id)
+            result["home_session_id"] = home
         return result
 
-    def _registered_space_session(self, space: Space) -> dict:
+    def _registered_space_session(self, space: Space, *, validated: str | None = None) -> dict:
         record = self._viewer_record(space)
         if record is None:
             return {"session_id": None, "version": None}
         session_id = record.value.get("session_id")
-        if isinstance(session_id, str) and not self._takes_actions(session_id):
+        if (
+            isinstance(session_id, str)
+            and session_id != validated
+            and not self._takes_actions(session_id)
+        ):
             # A deleted or archived session, or one since shared with edit access, no longer
             # takes the space's work; the next one started from the space replaces it.
             return {"session_id": None, "version": record.version}

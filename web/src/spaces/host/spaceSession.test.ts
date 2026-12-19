@@ -940,29 +940,38 @@ describe("space session", () => {
     expect(await (await delivered).json()).toEqual({ session_id: "s_1" });
   });
 
-  it("sends a Home space's action to the project's router session and registers it first", async () => {
+  it("delivers a Home space's action to the router session only once it is registered, and keeps later actions there", async () => {
+    let registered = "s_1";
+    let releaseRegistration: () => void = () => {};
+    const registrationHeld = new Promise<void>((resolve) => {
+      releaseRegistration = resolve;
+    });
+    let action = 0;
     server.use(
-      rest.post(`${API}/app-1/actions`, (_req, res, ctx) => res(ctx.status(201), ctx.json(ENTRY))),
+      rest.post(`${API}/app-1/actions`, (_req, res, ctx) => {
+        action += 1;
+        return res(ctx.status(201), ctx.json({ ...ENTRY, id: `act${action}` }));
+      }),
       rest.get(`${API}/app-1/session`, (req, res, ctx) =>
         res(
           ctx.json(
             queriedProject(req) === "proj-1"
-              ? { session_id: "s_1", version: "v", home_session_id: "s_router" }
-              : { session_id: "s_1", version: "v" },
+              ? { session_id: registered, version: "v", home_session_id: "s_router" }
+              : { session_id: registered, version: "v" },
           ),
         ),
       ),
-      rest.put(`${API}/app-1/session`, (_req, res, ctx) =>
-        res(ctx.json({ session_id: "s_router", version: "v2" })),
-      ),
-      rest.post(`${API}/app-1/actions/act1/delivery`, (_req, res, ctx) =>
+      rest.put(`${API}/app-1/session`, async (_req, res, ctx) => {
+        await registrationHeld;
+        registered = "s_router";
+        return res(ctx.json({ session_id: "s_router", version: "v2" }));
+      }),
+      rest.post(`${API}/app-1/actions/:id/delivery`, (_req, res, ctx) =>
         res(ctx.json({ items: [] })),
       ),
     );
-    const registered = waitForRequest("put", `${API}/app-1/session`);
-    const delivered = waitForRequest("post", `${API}/app-1/actions/act1/delivery`);
 
-    const receipt = await requestSpaceAction(
+    const sent = requestSpaceAction(
       EDITOR,
       { action: "run_card", params: { cardId: "c1" } },
       navigate,
@@ -970,44 +979,29 @@ describe("space session", () => {
       undefined,
       "proj-1",
     );
+    await waitForRequest("put", `${API}/app-1/session`);
+    // The message waits for the registration: nothing reaches the viewer's own session first.
+    expect(sendUserMessage).not.toHaveBeenCalled();
+    releaseRegistration();
+    expect(await sent).toEqual({ actionId: "act1", delivery: "sent" });
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(sendUserMessage).toHaveBeenCalledWith("s_router", expect.stringContaining("act1"));
 
-    expect(receipt).toEqual({ actionId: "act1", delivery: "sent" });
-    expect(await (await registered).json()).toEqual({ session_id: "s_router" });
-    expect(sendUserMessage).toHaveBeenCalledWith(
-      "s_router",
-      expect.stringContaining("Space action"),
-    );
-    expect(sendUserMessage).not.toHaveBeenCalledWith("s_1", expect.anything());
-    expect(await (await delivered).json()).toEqual({ session_id: "s_router" });
-    expect(fakeServer.requests("get", `${API}/app-1/session?project_id=proj-1`)).toHaveLength(1);
-    expect(navigate).not.toHaveBeenCalled();
-  });
-
-  it("keeps the viewer's own space session for a Home action the project doesn't route", async () => {
-    server.use(
-      rest.post(`${API}/app-1/actions`, (_req, res, ctx) => res(ctx.status(201), ctx.json(ENTRY))),
-      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
-        res(ctx.json({ session_id: "s_1", version: "v", home_session_id: null })),
-      ),
-      rest.post(`${API}/app-1/actions/act1/delivery`, (_req, res, ctx) =>
-        res(ctx.json({ items: [] })),
-      ),
-    );
-    const delivered = waitForRequest("post", `${API}/app-1/actions/act1/delivery`);
-
-    const receipt = await requestSpaceAction(
+    // The registration stays: an action from another surface goes to the router session too.
+    await requestSpaceAction(EDITOR, { action: "run_card", params: { cardId: "c2" } }, navigate);
+    expect(sendUserMessage).toHaveBeenLastCalledWith("s_router", expect.stringContaining("act2"));
+    // Once registered, a later Home action looks the router up and registers nothing again.
+    await requestSpaceAction(
       EDITOR,
-      { action: "run_card", params: { cardId: "c1" } },
+      { action: "run_card", params: { cardId: "c3" } },
       navigate,
       undefined,
       undefined,
       "proj-1",
     );
-
-    expect(receipt).toEqual({ actionId: "act1", delivery: "sent" });
-    expect(sendUserMessage).toHaveBeenCalledWith("s_1", expect.stringContaining("Space action"));
-    expect(fakeServer.requests("put", `${API}/app-1/session`)).toHaveLength(0);
-    expect(await (await delivered).json()).toEqual({ session_id: "s_1" });
+    expect(sendUserMessage).toHaveBeenLastCalledWith("s_router", expect.stringContaining("act3"));
+    expect(fakeServer.requests("get", `${API}/app-1/session?project_id=proj-1`)).toHaveLength(2);
+    expect(fakeServer.requests("put", `${API}/app-1/session`)).toHaveLength(1);
   });
 
   it("falls back to the viewer's space session when the router session can't be registered", async () => {
@@ -1042,24 +1036,6 @@ describe("space session", () => {
     expect(receipt).toEqual({ actionId: "act1", delivery: "sent" });
     expect(sendUserMessage).toHaveBeenCalledWith("s_1", expect.stringContaining("Space action"));
     expect(sendUserMessage).not.toHaveBeenCalledWith("s_router", expect.anything());
-  });
-
-  it("looks up no Home session for an action from a space shown without a project", async () => {
-    server.use(
-      rest.post(`${API}/app-1/actions`, (_req, res, ctx) => res(ctx.status(201), ctx.json(ENTRY))),
-      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
-        res(ctx.json({ session_id: "s_1", version: "v", home_session_id: "s_router" })),
-      ),
-      rest.post(`${API}/app-1/actions/act1/delivery`, (_req, res, ctx) =>
-        res(ctx.json({ items: [] })),
-      ),
-    );
-
-    await requestSpaceAction(EDITOR, { action: "run_card", params: { cardId: "c1" } }, navigate);
-
-    expect(fakeServer.requests("get", `${API}/app-1/session?project_id=proj-1`)).toHaveLength(0);
-    expect(fakeServer.requests("put", `${API}/app-1/session`)).toHaveLength(0);
-    expect(sendUserMessage).toHaveBeenCalledWith("s_1", expect.stringContaining("Space action"));
   });
 
   it("joins a request that is still open in a session instead of sending it again", async () => {

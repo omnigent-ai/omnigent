@@ -685,21 +685,25 @@ async function homeRouterSession(
   projectId: string,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  let routed: string | null;
+  let found: { home: string | null; registered: string | null };
   try {
-    routed = await getHomeSpaceSession(appId, projectId, signal);
+    found = await getHomeSpaceSession(appId, projectId, signal);
   } catch {
     return undefined;
   }
-  if (routed === null) {
+  if (found.home === null) {
     return undefined;
   }
+  if (found.registered === found.home) {
+    // Already registered: the lookup checked it, so nothing is written.
+    return found.home;
+  }
   try {
-    await setSpaceSession(appId, routed);
+    await setSpaceSession(appId, found.home);
   } catch {
     return undefined;
   }
-  return routed;
+  return found.home;
 }
 
 /** Queues an action requested by the space and hands it to the viewer's space session. */
