@@ -6871,7 +6871,8 @@ function registerIpc() {
           windowAllowsLocalhost(BrowserWindow.fromWebContents(event.sender), context),
       },
       log: macChromeLog,
-    });    registerMacChromeViewerIpc(macChromeHost, {
+    });
+    registerMacChromeViewerIpc(macChromeHost, {
       ipcMain,
       MessageChannelMain,
       dialog,

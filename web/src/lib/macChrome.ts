@@ -202,7 +202,6 @@ export async function bindSession(sessionId: string, deviceId: string | null): P
   }
 }
 
-
 /** A route-shaped reply from Electron main: the server setup and copy routes' JSON. */
 export type MacChromeRouteReply = Record<string, unknown>;
 
