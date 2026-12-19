@@ -901,10 +901,15 @@ export async function getHomeSpaceSession(
 }
 
 export async function setSpaceSession(appId: string, sessionId: string): Promise<void> {
-  await spaceRequest(appPath(appId, "/session"), {
-    method: "PUT",
-    body: JSON.stringify({ session_id: sessionId }),
-  });
+  const answered = [...actionsMovingListeners].map((listener) => listener(appId, sessionId));
+  try {
+    await spaceRequest(appPath(appId, "/session"), {
+      method: "PUT",
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+  } finally {
+    answered.forEach((done) => done?.());
+  }
 }
 
 export async function getSpaceContent(appId: string, signal?: AbortSignal): Promise<SpaceContent> {

@@ -618,9 +618,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         after: Cursor = None,
         newest_first: bool = False,
         since_position: int | None = Query(default=None, ge=0, le=2**31 - 1),
+        before_position: int | None = Query(default=None, ge=1, le=2**31 - 1),
         limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
     ) -> dict[str, Any]:
-        """Activity in position order; *newest_first* pages backwards through older events."""
+        """Activity between exclusive position bounds; *newest_first* pages backwards."""
         page = await run(
             request,
             caller,
@@ -628,6 +629,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             ticket_id,
             after=after,
             since_position=since_position,
+            before_position=before_position,
             limit=limit,
             newest_first=newest_first,
         )

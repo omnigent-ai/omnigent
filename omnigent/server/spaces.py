@@ -796,8 +796,8 @@ HOME_SESSION_LABEL_KEYS = (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     CLOSED_LABEL_KEY,
 )
-# Grant pages (100 grants each) a Home router check may read before it refuses the session.
-HOME_SESSION_GRANT_PAGES = 10
+# A session with more grants counts as shared, bounding each router grant check to one page.
+HOME_SESSION_GRANT_LIMIT = 1000
 
 
 def viewer_can_read_session(
@@ -1759,7 +1759,7 @@ def create_spaces_router(
                     owner_private=True,
                     label_keys=HOME_SESSION_LABEL_KEYS,
                     conversation_cache={conversation.id: conversation},
-                    max_grant_pages=HOME_SESSION_GRANT_PAGES,
+                    grant_page_limit=HOME_SESSION_GRANT_LIMIT,
                     project_checked_session_id=conversation.id if project_input_checked else None,
                 )
             except (OmnigentError, ValueError):

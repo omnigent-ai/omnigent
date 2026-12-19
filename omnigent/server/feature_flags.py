@@ -628,6 +628,11 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.26.0",
     ),
+    # Sessions created while chrome_browser is on are stamped, and only they can use Mac
+    # Chrome. Others' input to a stamped tree is marked whether or not the flag is on, so it
+    # can be turned off and on again; sessions from before it was on use the embedded browser.
+    # Known gap, live wherever it's on until the server-only provenance table lands: the
+    # stamp is a label that older servers' label PATCH and agent bundles can forge.
     FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
         description="Show a Chrome running on the session's host live in the workspace",
@@ -913,6 +918,24 @@ def host_chrome_agent_tools_stamp() -> bool | None:
         )
     except Exception:  # a live provider fails closed
         _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
+        return False
+
+
+def chrome_browser_stamp() -> bool | None:
+    """
+    Whether ``chrome_browser`` is on right now, stamped beside the host-Chrome answer.
+
+    A runner marks desktop browser actions for the owner's Mac Chrome only while it is,
+    so a connected runner hears a live flip at its next message, with no polling.
+    ``None`` outside a server; a failing provider stamps off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.CHROME_BROWSER)
+    except Exception:  # off is the safe side: it only withholds a stamp
+        _logger.warning("Couldn't read chrome_browser; stamping off", exc_info=True)
         return False
 
 
