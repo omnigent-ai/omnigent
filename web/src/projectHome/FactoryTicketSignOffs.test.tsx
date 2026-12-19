@@ -28,6 +28,7 @@ const initial: TicketSignOffs = {
   pending: [requirement],
   stored_commits: [],
 };
+const stored = { key: "approved", sha: "c".repeat(40), freshness: "unverified" as const };
 
 function Panel({ position = 1 }: { position?: number }) {
   const client = useQueryClient();
@@ -84,18 +85,51 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("records the explicit requirement snapshot and refreshes it after success", async () => {
+const unsignable = [
+  { ...requirement, eligible: false, action: null, unavailable_reason: "Needs Editor access" },
+  { ...requirement, key: "owner-ok", scope: "commit" as const, action: null },
+];
+it.each([
+  ["an eligible viewer without an ask", [requirement], [], "Your sign-off is needed", 1],
+  ["viewers without an approve action", unsignable, [], "Sign-offs are needed", 0],
+  ["only a stored commit", [], [stored], "Formal sign-offs", 0],
+])("titles %s from pending requirements alone", async (_case, pending, commits, title, buttons) => {
+  setup(() => [200, { ...initial, pending, stored_commits: commits }]);
+  const region = await screen.findByRole("region", { name: title });
+  expect(screen.getAllByRole("region")).toHaveLength(1);
+  expect(screen.queryAllByRole("button")).toHaveLength(buttons);
+  for (const row of pending) {
+    expect(region).toHaveTextContent(`${row.key} · pending`);
+    expect(region).toHaveTextContent(row.scope === "ticket" ? "Applies to this ticket" : "commit");
+    if (row.unavailable_reason) expect(region).toHaveTextContent(row.unavailable_reason);
+  }
+});
+
+it.each([
+  ["keeps the card while a requirement remains", [{ ...requirement, key: "product-ok" }]],
+  ["drops the emphasis once none remain", []],
+])("records the snapshot, refreshes and %s", async (_case, remaining) => {
   let signed = false;
   const { requests } = setup((method, body) => {
     if (method === "POST") {
       expect(body).toEqual({ key: "risk-ok", snapshot: initial.snapshot });
       signed = true;
     }
-    return [200, signed ? { ...initial, snapshot: "b".repeat(64), pending: [] } : initial];
+    return [
+      200,
+      signed
+        ? { ...initial, snapshot: "b".repeat(64), pending: remaining, stored_commits: [stored] }
+        : { ...initial, pending: [requirement, ...remaining] },
+    ];
   });
   fireEvent.click(await screen.findByRole("button", { name: "Give risk-ok" }));
-  expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
   await waitFor(() => expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull());
+  const region = screen.getByRole("region", {
+    name: remaining.length ? "Your sign-off is needed" : "Formal sign-offs",
+  });
+  expect(region).toHaveTextContent("Sign-off recorded.");
+  expect(region).toHaveTextContent("Current pull request head not verified");
+  expect(screen.queryAllByRole("button")).toHaveLength(remaining.length);
   expect(requests).toEqual(["GET", "POST", "GET"]);
 });
 
@@ -147,20 +181,20 @@ it("hides cached action controls after a failed read and never equates a stored 
   const { client } = setup(() =>
     unavailable
       ? [503, { detail: "Unavailable" }]
-      : [
-          200,
-          {
-            ...initial,
-            stored_commits: [{ key: "approved", sha: "c".repeat(40), freshness: "unverified" }],
-          },
-        ],
+      : [200, { ...initial, stored_commits: [stored] }],
   );
+  expect(screen.getByRole("status")).toHaveTextContent("Loading sign-offs");
+  expect(screen.queryByRole("region")).toBeNull();
   expect(await screen.findByRole("button", { name: "Give risk-ok" })).toBeEnabled();
   expect(screen.getByText(/Current pull request head not verified/)).toBeVisible();
   unavailable = true;
   await client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") });
   expect(await screen.findByRole("alert")).toHaveTextContent("Sign-offs unavailable");
+  expect(screen.getByRole("region", { name: "Formal sign-offs" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull();
+  unavailable = false;
+  fireEvent.click(screen.getByRole("button", { name: "Reload sign-offs" }));
+  expect(await screen.findByRole("region", { name: "Your sign-off is needed" })).toBeVisible();
 });
 
 it("shows each approval once and withdraws the owner's decision with the current snapshot", async () => {
