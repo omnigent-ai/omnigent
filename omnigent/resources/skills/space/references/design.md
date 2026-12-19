@@ -84,10 +84,10 @@ it. Adapt the wording to the page. This small Home example uses the kit's theme-
     <circle cx="70" cy="53" r="10" fill="var(--omni-surface)" stroke="currentColor" stroke-width="2" />
     <path d="M70 48v10M65 53h10" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
   </svg>
-  <h2 id="empty-title" class="omni-title" style="color: var(--omni-text)">Your project's Home</h2>
-  <p style="max-width: 42rem; margin: 1em auto 0">This is your project's Home. Your Lead builds this page
-    for this project and keeps it up to date.
-    Results will appear here as the project runs. Ask the Lead in chat to change what it shows.</p>
+  <h2 id="empty-title" class="omni-title" style="color: var(--omni-text)">This is your project's Home</h2>
+  <p style="max-width: 42rem; margin: 1em auto 0">Your Lead builds this page for this project
+    and keeps it up to date. Results will appear here as the project runs.
+    Ask the Lead in chat to change what it shows.</p>
 </section>
 ```
 
