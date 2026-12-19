@@ -753,18 +753,28 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
         The idle-delete length was derived from the stop length at creation, so
         a stop length from a since-changed config could outlast it and let Daytona
-        delete a running sandbox before it stops.
+        delete a running sandbox before it stops. The one exception is a timer
+        shorter than twice the current keepalive interval, which would fire
+        between keepalives: it is raised to that, and an armed idle timer moves
+        by the same amount so it still follows the stop.
 
         :param handle: A freshly read sandbox handle.
         :returns: The stop timer's length in seconds.
         """
         policy = handle.lifecycle_policy
-        stop_after_s = (
+        own_stop_s = (
             policy.timeout_seconds
             if policy is not None and policy.timeout_seconds
             else self._stop_after_s()
         )
-        handle.update_lifecycle_policy(timeout_seconds=stop_after_s)
+        stop_after_s = max(own_stop_s, minimum_auto_stop_minutes() * 60)
+        if stop_after_s > own_stop_s and policy is not None and policy.idle_expiry_seconds:
+            handle.update_lifecycle_policy(
+                timeout_seconds=stop_after_s,
+                idle_expiry_seconds=policy.idle_expiry_seconds + stop_after_s - own_stop_s,
+            )
+        else:
+            handle.update_lifecycle_policy(timeout_seconds=stop_after_s)
         handle.reset_idle_timer()
         return stop_after_s
 
@@ -859,7 +869,8 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
         Restarts the sandbox's stop timer with the length it was created with
         (``auto_stop_minutes``, 24 hours when unset) and its idle-delete clock,
-        so a later config change applies only to new sandboxes. Soft-fail per
+        so a later config change applies only to new sandboxes. A timer shorter
+        than twice the keepalive interval is raised to that. Soft-fail per
         the launcher contract: a rejected call warns rather than aborting.
 
         :param sandbox_id: The sandbox to extend.
