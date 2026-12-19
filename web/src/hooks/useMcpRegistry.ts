@@ -14,7 +14,10 @@ export function useMcpRegistryCatalog(enabled = true) {
     if (enabled) setLoading(true);
   }
   const request = useRef(0);
+  const lifecycle = useRef<AbortController | null>(null);
   const refresh = useCallback(async () => {
+    const signal = lifecycle.current?.signal;
+    if (!signal || signal.aborted) return undefined;
     // A focus refresh and a post-sign-in refresh can overlap; the newest read wins.
     const id = ++request.current;
     try {
@@ -23,7 +26,8 @@ export function useMcpRegistryCatalog(enabled = true) {
       do {
         const result: { data: RegistryService[]; next_cursor?: string | null } =
           // eslint-disable-next-line no-await-in-loop -- Each page needs the previous cursor.
-          await registryRequest(cursor ? `?after=${encodeURIComponent(cursor)}` : "");
+          await registryRequest(cursor ? `?after=${encodeURIComponent(cursor)}` : "", { signal });
+        signal.throwIfAborted();
         entries.push(...result.data);
         cursor = result.next_cursor ?? null;
       } while (cursor);
@@ -33,20 +37,26 @@ export function useMcpRegistryCatalog(enabled = true) {
       }
       return entries;
     } catch (e) {
-      if (id === request.current) {
+      if (!signal.aborted && id === request.current) {
         setError(e instanceof Error ? e.message : "Could not load MCP services");
       }
       return undefined;
     } finally {
-      if (id === request.current) setLoading(false);
+      if (!signal.aborted && id === request.current) setLoading(false);
     }
   }, []);
   useEffect(() => {
     if (!enabled) return;
+    const controller = new AbortController();
+    lifecycle.current = controller;
     void refresh();
     const onFocus = () => void refresh();
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    return () => {
+      lifecycle.current = null;
+      controller.abort();
+      window.removeEventListener("focus", onFocus);
+    };
   }, [enabled, refresh]);
   return { services, error, loading, refresh };
 }

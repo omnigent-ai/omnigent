@@ -259,6 +259,8 @@ it("follows catalog cursors before showing the complete selection", async () => 
   render(<McpRegistryPicker attached={[]} onToggle={toggle} busy={false} />);
   fireEvent.click(await screen.findByRole("switch", { name: "Wiki" }));
   expect(toggle).toHaveBeenCalledWith("wiki", true);
-  expect(registryRequest).toHaveBeenNthCalledWith(2, "?after=tracker");
+  expect(registryRequest).toHaveBeenNthCalledWith(2, "?after=tracker", {
+    signal: expect.any(AbortSignal),
+  });
   expect(screen.getByRole("switch", { name: "Work tracker" })).toBeInTheDocument();
 });

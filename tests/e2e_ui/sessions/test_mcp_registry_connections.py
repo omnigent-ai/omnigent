@@ -65,6 +65,75 @@ def test_managed_mcp_account_controls(page: Page, live_server: str) -> None:
         page.screenshot(path=Path(directory) / "mcp-settings.png", animations="disabled")
 
 
+def test_mcp_catalog_navigation_cancels_page_walk(page: Page, live_server: str) -> None:
+    def info(route: Route) -> None:
+        response = route.fetch()
+        body = response.json()
+        body["enabled_connections"] = ["mcp"]
+        route.fulfill(response=response, json=body)
+
+    held: list[Route] = []
+    queries: list[str] = []
+
+    def catalog(route: Route) -> None:
+        queries.append(urlsplit(route.request.url).query)
+        if len(queries) == 1:
+            held.append(route)
+            return
+        route.fulfill(
+            json={
+                "data": [
+                    {
+                        "id": "tracker",
+                        "title": "Refreshed work tracker",
+                        "description": "",
+                        "auth": "oauth",
+                        "connected": False,
+                        "tools": [],
+                        "connect_provider": "mcp-tracker",
+                    }
+                ]
+            }
+        )
+
+    page.add_init_script("""(() => {
+        const originalFetch = window.fetch.bind(window);
+        window.__mcpCatalogAborted = false;
+        window.fetch = (input, init) => {
+            const url = new URL(
+                input instanceof Request ? input.url : String(input), location.href,
+            );
+            if (url.pathname === "/v1/mcp-registry/services") {
+                const signal = init?.signal ??
+                    (input instanceof Request ? input.signal : undefined);
+                signal?.addEventListener("abort", () => {
+                    window.__mcpCatalogAborted = true;
+                }, { once: true });
+            }
+            return originalFetch(input, init);
+        };
+    })()""")
+    page.route("**/v1/info", info)
+    page.route("**/v1/mcp-registry/services*", catalog)
+    with page.expect_request("**/v1/mcp-registry/services"):
+        page.goto(f"{live_server}/settings/mcp")
+    expect(page.get_by_text("Loading MCP services\u2026", exact=True)).to_be_visible()
+    assert len(held) == 1
+    assert page.evaluate("window.__mcpCatalogAborted") is False
+
+    page.get_by_test_id("settings-nav-general").click()
+    expect(page).to_have_url(f"{live_server}/settings/general")
+    # A document reload resets the probe, so only an in-place owner cleanup can pass.
+    page.wait_for_function("window.__mcpCatalogAborted === true")
+    held[0].fulfill(json={"data": [], "next_cursor": "abandoned"})
+    assert queries == [""]
+
+    page.get_by_test_id("settings-nav-mcp").click()
+    expect(page.get_by_text("Refreshed work tracker", exact=True)).to_be_visible()
+    expect(page.get_by_text("Loading MCP services\u2026", exact=True)).to_have_count(0)
+    assert queries == ["", ""]
+
+
 @pytest.mark.parametrize(
     ("width", "managed"),
     [(1280, True), (390, False)],
