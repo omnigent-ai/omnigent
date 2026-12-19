@@ -10616,15 +10616,12 @@ def host(
         )
         return
 
-    # First, so the zygote imports the runner graph while this process imports
-    # and starts the host.
     from omnigent.host.runner_zygote import (
         discard_prestarted_runner_zygote,
         prestart_runner_zygote,
     )
 
     prestart_runner_zygote()
-    # Stops it if this command ends before a host adopts it.
     ctx.call_on_close(discard_prestarted_runner_zygote)
 
     from omnigent.host.connect import run_host_process
@@ -10667,8 +10664,6 @@ def host(
             from omnigent.host.daemon_lifecycle import resolve_daemon_workspace_id
             from omnigent.host.identity_env import HOST_TOKEN_ENV_VAR
 
-            # A host the server launched signs in with its launch token and has
-            # no terminal to sign in from, so the probe could only delay its dial.
             if not os.environ.get(HOST_TOKEN_ENV_VAR):
                 _ensure_databricks_server_auth(server, non_interactive=non_interactive)
             from omnigent.cli_auth import pin_databricks_org_id

@@ -74,9 +74,6 @@ _SDK_TOO_OLD = (
 #: server again, to limit store reads while polling state.
 _OWNER_TOKEN_CACHE_S: float = 60.0
 
-# Stops a previous host supervisor; the pause, for it to exit, only follows a kill.
-# The exec's own script can mention a host too (e.g. in the operator's bootstrap),
-# so its shells are spared: its ancestors, and forks sharing its command line.
 _STOP_PREVIOUS_HOST_COMMAND = """\
 own=" $$ "; pid=$$
 while [ "${pid:-0}" -gt 1 ]; do
@@ -91,7 +88,6 @@ done
 [ -z "$stopped" ] || sleep 1; true"""
 _PROXY_BEARER_VALUE_ENV_VAR = "OMNIGENT_PROXY_BEARER_VALUE"
 _PROXY_BEARER_HOME_PATH = ".omnigent/proxy-bearer"
-# Atomically (re)writes the bearer the exec carries in its environment.
 _PROXY_BEARER_WRITE_COMMAND = (
     'umask 077; mkdir -p "$HOME/.omnigent" && '
     f'printf %s "${_PROXY_BEARER_VALUE_ENV_VAR}" > "$HOME/{_PROXY_BEARER_HOME_PATH}.tmp" && '
@@ -683,7 +679,6 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         if self._bootstrap_command:
             if on_stage is not None:
                 on_stage("starting")
-            # The operator's command gets the environment it had in its own exec.
             before.append(f"unset {_PROXY_BEARER_VALUE_ENV_VAR}; {self._bootstrap_command}")
         workspace_root, host_waits = self._resolve_workspace_root(
             sandbox_id,
@@ -701,7 +696,6 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         workspace = workspace_root
         dial_gate = new_host_dial_gate_path() if host_waits else None
         if dial_gate is not None:
-            # The host starts now and dials once the clones below have finished.
             launch_envs[HOST_DIAL_GATE_ENV_VAR] = dial_gate
         else:
             workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)

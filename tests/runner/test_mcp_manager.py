@@ -942,7 +942,6 @@ async def test_server_connection_class_imports_the_mcp_sdk_off_the_loop(
 
     def _slow_import(name: str) -> object:
         import_threads.append(threading.current_thread() is threading.main_thread())
-        # Like the module lock: a second importer waits for the first to finish.
         with import_lock:
             time.sleep(0.2)
         return connection_module
@@ -969,6 +968,5 @@ async def test_server_connection_class_imports_the_mcp_sdk_off_the_loop(
     assert classes == [McpServerConnection, McpServerConnection]
     assert import_threads == [False, False]
     assert longest_gap < 0.15
-    # Once an import has returned, later lookups import nothing.
     assert await mcp_manager._server_connection_class() is McpServerConnection
     assert len(import_threads) == 2

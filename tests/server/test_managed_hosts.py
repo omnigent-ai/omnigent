@@ -2868,7 +2868,6 @@ async def test_launch_success_registers_host_and_returns_workspace(
     assert state.host_online_failure_hint is None
     assert fake.prepared is True
     # Only a requested id needs the host to key off its default here.
-    # The write leads the exec that also resolves the workspace.
     config_writes = [
         cmd.split(" >/dev/null && ")[0] for cmd in fake.commands if cmd.startswith("python3 -c")
     ]
