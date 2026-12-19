@@ -24,9 +24,19 @@ from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.session_overlay import identity_launch_label_updates
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import (
+    CommentReceipt,
+    IntakeReceipt,
     RoleSessionReply,
     RoleSessionRequest,
     SessionEventsRequest,
+    TicketCommentRequest,
+    TicketCreateRequest,
+    TicketIntakeRequest,
+    TicketReceipt,
+    TicketUpdateRequest,
+    TicketWriteError,
+    TicketWriteErrorCode,
+    TicketWriteRequest,
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import _record_kept_role_session
@@ -62,6 +72,165 @@ _ROLE_CREATE_FIELDS = frozenset(
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
+
+
+class InProcessTicketWrites:
+    """Reload caller provenance and dispatch a ticket write once through existing actions."""
+
+    def __init__(self, runtime: "FactoryRuntime") -> None:
+        self._runtime = runtime
+
+    async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError:
+        return await self._run(request, TicketReceipt)
+
+    async def update(self, request: TicketUpdateRequest) -> TicketReceipt | TicketWriteError:
+        return await self._run(request, TicketReceipt)
+
+    async def comment(self, request: TicketCommentRequest) -> CommentReceipt | TicketWriteError:
+        return await self._run(request, CommentReceipt)
+
+    async def intake(self, request: TicketIntakeRequest) -> IntakeReceipt | TicketWriteError:
+        return await self._run(request, IntakeReceipt)
+
+    @staticmethod
+    def _unknown() -> TicketWriteError:
+        return TicketWriteError(
+            code="outcome_unknown",
+            message="The write outcome is unknown; check the board before submitting again.",
+        )
+
+    async def _run[Receipt: (TicketReceipt, CommentReceipt, IntakeReceipt)](
+        self, request: TicketWriteRequest, receipt: type[Receipt]
+    ) -> Receipt | TicketWriteError:
+        def perform() -> Receipt | TicketWriteError:
+            return self._perform(request, receipt)
+
+        try:
+            return await to_thread_joined(perform)
+        except Exception:
+            # Dispatch may have committed even when its reply never reached this task.
+            _logger.exception("Ticket write dispatch failed")
+            return self._unknown()
+
+    def _source(self, request: TicketWriteRequest) -> tuple[Conversation, int | None]:
+        from omnigent.factory.access import not_found
+        from omnigent.server.factory_turn_cap import effective_level_cap
+
+        store = self._runtime.conversation_store
+        if store is None:
+            raise OmnigentError("Session caps are unavailable", code=ErrorCode.FORBIDDEN)
+        try:
+            source = store.get_conversation(request.actor.session_id)
+        except Exception as exc:
+            raise OmnigentError(
+                "The session's effective cap cannot be read", code=ErrorCode.FORBIDDEN
+            ) from exc
+        if source is None or source.archived:
+            raise not_found()
+        try:
+            # Always include outstanding inputs: the receiver cannot trust a sender's gate.
+            cap = effective_level_cap(source.labels, forwarded=True)
+        except Exception as exc:
+            raise OmnigentError(
+                "The session's effective cap cannot be read", code=ErrorCode.FORBIDDEN
+            ) from exc
+        identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        if request.actor.agent_identity_id != identity_id:
+            raise OmnigentError("The session identity has changed", code=ErrorCode.FORBIDDEN)
+        source_project_id = (
+            request.source_project_id
+            if isinstance(request, TicketIntakeRequest)
+            else request.project_id
+        )
+        if source.project_id != source_project_id:
+            raise not_found()
+        return source, cap
+
+    def _perform[Receipt: (TicketReceipt, CommentReceipt, IntakeReceipt)](
+        self, request: TicketWriteRequest, receipt: type[Receipt]
+    ) -> Receipt | TicketWriteError:
+        from omnigent.factory import intake, tickets
+        from omnigent.factory.access import agent_caller, not_found
+        from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
+        from omnigent.factory.runtime import _TICKET_WRITE_CHANGES, collect_ticket_writes
+        from omnigent.factory.tools import _write_receipt
+
+        factory = self._runtime
+        with workspace_scope(request.workspace_id), ExitStack() as scope:
+            changes = _TICKET_WRITE_CHANGES.get()
+            if changes is None:
+                changes = scope.enter_context(collect_ticket_writes())
+            previous_changes = len(changes)
+            try:
+                source, cap = self._source(request)
+                values = request.model_dump(exclude={"workspace_id", "project_id", "actor"})
+                if isinstance(request, TicketIntakeRequest):
+                    if cap is not None:
+                        raise OmnigentError(
+                            "Capped turns cannot file cross-project requests",
+                            code=ErrorCode.FORBIDDEN,
+                        )
+                    values.pop("source_project_id")
+                    actor = {"run_as": request.actor.user_id} if request.actor.user_id else None
+                    result = intake.file_ticket(
+                        factory,
+                        source,
+                        actor,
+                        intake.FileTicket(project_id=request.project_id, **values),
+                    )
+                else:
+                    project = factory.project(request.project_id)
+                    if project is None or not factory.project_active(project):
+                        raise not_found()
+                    caller = agent_caller(
+                        factory,
+                        project,
+                        source.id,
+                        request.actor.user_id,
+                        cap,
+                        conversation=source,
+                    )
+                    if isinstance(request, TicketCreateRequest):
+                        result = tickets.create_ticket(factory, caller, **values)
+                    else:
+                        ticket_id = values.pop("ticket_id")
+                        result = (
+                            tickets.update_ticket(factory, caller, ticket_id, **values)
+                            if isinstance(request, TicketUpdateRequest)
+                            else tickets.comment_on_ticket(factory, caller, ticket_id, **values)
+                        )
+                    result = _write_receipt(result)
+                return receipt.model_validate(result)
+            except Exception as exc:
+                # Enrichment can fail with an ordinary refusal after publication.
+                if len(changes) > previous_changes or isinstance(exc, TimeoutError):
+                    return self._unknown()
+                if isinstance(exc, BetaRateLimitError):
+                    return TicketWriteError(
+                        code="rate_limited", message=str(exc), retry_after=exc.retry_after_seconds
+                    )
+                if isinstance(exc, BetaCapError):
+                    return TicketWriteError(code="conflict", message=str(exc))
+                if isinstance(exc, ValidationError):
+                    return TicketWriteError(code="invalid", message="Invalid ticket write")
+                if isinstance(exc, OmnigentError):
+                    codes: dict[str, TicketWriteErrorCode] = {
+                        ErrorCode.NOT_FOUND: "resource_not_found",
+                        ErrorCode.FORBIDDEN: "refused",
+                        ErrorCode.INVALID_INPUT: "invalid",
+                        ErrorCode.CONFLICT: "conflict",
+                        ErrorCode.STORAGE_UNAVAILABLE: "storage_unavailable",
+                    }
+                    code = codes.get(exc.code)
+                    if code is not None:
+                        return TicketWriteError(
+                            code=code,
+                            message="Project or ticket not found"
+                            if code == "resource_not_found"
+                            else exc.message,
+                        )
+                _logger.exception("Ticket write outcome could not be established")
+                return self._unknown()
 
 
 def _dropped_note(count: int) -> str:

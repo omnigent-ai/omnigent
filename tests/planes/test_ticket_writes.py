@@ -1,0 +1,234 @@
+"""Ticket writes preserve JSON receipts, stored authority and single-dispatch outcomes."""
+
+import asyncio
+import json
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from pydantic import BaseModel, ValidationError
+
+from omnigent.db.db_models import current_workspace_id
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.access import agent_caller
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.runtime import TicketActivityChange, collect_ticket_writes
+from omnigent.factory.ticket_store import EventActor
+from omnigent.factory.tickets import get_ticket
+from omnigent.factory.tools import _write_receipt
+from omnigent.planes.api import (
+    CommentReceipt,
+    IntakeReceipt,
+    TicketCommentRequest,
+    TicketCreateRequest,
+    TicketIntakeRequest,
+    TicketReceipt,
+    TicketUpdateRequest,
+    TicketWriteActor,
+    TicketWriteError,
+    TicketWriteErrorCode,
+    TicketWrites,
+)
+from omnigent.planes.inprocess import InProcessTicketWrites
+from omnigent.server.auth import LEVEL_READ
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
+from tests.factory.test_notifications import OWNER, _Board
+
+
+def _json[Model: BaseModel](value: Model) -> Model:
+    model: type[Model] = type(value)
+    return model.model_validate_json(json.dumps(value.model_dump(mode="json")))
+
+
+@pytest.mark.asyncio
+async def test_ticket_write_contract(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    board = _Board(db_uri)
+    factory = board.factory
+    receiver: TicketWrites = InProcessTicketWrites(factory)
+    try:
+        own = board.project()
+        target = board.project()
+        factory.settings.update(
+            target.id, actor_user_id=OWNER, changes={"board_readers": [own.id]}
+        )
+        session_id = board.lead(own)
+        actor = TicketWriteActor(
+            session_id=session_id,
+            user_id="asker@example.com",
+            agent_identity_id=LEAD_IDENTITY_UUID,
+        )
+        scope = {"workspace_id": current_workspace_id(), "project_id": own.id, "actor": actor}
+        receipt_keys = {"id", "number", "title", "stage_id", "labels", "last_position"}
+
+        for missing in ("session_id", "user_id", "agent_identity_id"):
+            values = actor.model_dump()
+            del values[missing]
+            with pytest.raises(ValidationError):
+                TicketWriteActor.model_validate(values)
+        with pytest.raises(ValidationError):
+            TicketWriteActor.model_validate({**actor.model_dump(), "level_cap": "100"})
+        error_statuses: dict[TicketWriteErrorCode, int] = {
+            "resource_not_found": 404,
+            "refused": 403,
+            "invalid": 422,
+            "conflict": 409,
+            "outcome_unknown": 504,
+            "rate_limited": 429,
+            "storage_unavailable": 503,
+        }
+        for code, status in error_statuses.items():
+            error = _json(TicketWriteError(code=code, message="Write failed", retry_after=30))
+            assert error.code == code and error.status_code == status and error.retry_after == 30
+            assert error.model_dump() == {
+                "code": code,
+                "message": "Write failed",
+                "retry_after": 30,
+            }
+
+        with collect_ticket_writes() as published:
+            created = _json(
+                await receiver.create(
+                    _json(
+                        TicketCreateRequest(
+                            **scope,
+                            title="Investigate",
+                            description="Initial details",
+                            labels=[{"key": "priority", "value": "low"}],
+                        )
+                    )
+                )
+            )
+        assert isinstance(created, TicketReceipt), created
+        assert len(published) == 1 and published[0].ticket_id == created.id
+        assert set(created.model_dump()) == receipt_keys
+        assert created.title == "Investigate" and created.last_position == 0
+        assert created.labels == [{"key": "priority", "value": "low"}]
+        update = _json(TicketUpdateRequest(**scope, ticket_id=created.id, title="Investigated"))
+        assert update.related_ids is None
+        assert _json(update.model_copy(update={"related_ids": []})).related_ids == []
+        updated = _json(await receiver.update(update))
+        assert isinstance(updated, TicketReceipt), updated
+        assert set(updated.model_dump()) == receipt_keys
+        assert updated.id == created.id and updated.title == "Investigated"
+        assert updated.last_position == 1
+
+        commented = _json(
+            await receiver.comment(
+                _json(TicketCommentRequest(**scope, ticket_id=created.id, text="Findings"))
+            )
+        )
+        assert isinstance(commented, CommentReceipt), commented
+        assert set(commented.model_dump()) == {"ticket", "comment"}
+        assert set(commented.ticket.model_dump()) == receipt_keys
+        assert set(commented.comment.model_dump()) == {"id", "position", "kind"}
+        assert commented.ticket.last_position == commented.comment.position == 2
+        events = factory.tickets.list_events(own.id, created.id).items
+        assert [event.position for event in events] == [0, 1, 2]
+        assert [event.kind for event in events] == ["created", "updated", "comment"]
+        assert all(
+            event.actor == EventActor(user_id=actor.user_id, session_id=session_id)
+            for event in events
+        )
+        assert events[-1].id == commented.comment.id
+        caller = agent_caller(factory, own, session_id, actor.user_id)
+        assert commented.ticket.model_dump() == _write_receipt(
+            get_ticket(factory, caller, created.id)
+        )
+
+        filed = _json(
+            await receiver.intake(
+                _json(
+                    TicketIntakeRequest(
+                        workspace_id=current_workspace_id(),
+                        project_id=target.id,
+                        actor=actor,
+                        source_project_id=own.id,
+                        title="Follow up",
+                        description="Please triage",
+                    )
+                )
+            )
+        )
+        assert isinstance(filed, IntakeReceipt), filed
+        assert filed.model_dump() == {
+            "object": "project.intake_ticket",
+            "project_id": target.id,
+            "id": filed.id,
+        }
+        intake_events = factory.tickets.list_events(target.id, filed.id).items
+        assert intake_events[0].position == 0
+        assert intake_events[0].actor == EventActor(user_id=actor.user_id)
+
+        missing = _json(
+            await receiver.update(
+                _json(TicketUpdateRequest(**scope, ticket_id="f" * 32, title="Missing"))
+            )
+        )
+        assert isinstance(missing, TicketWriteError)
+        assert missing.code == "resource_not_found" and missing.status_code == 404
+
+        # A stored reservation without a readable cap must never become uncapped access.
+        board.conversations.set_labels(
+            session_id, {FORWARDED_INPUT_CAP_LABEL: json.dumps({"a" * 32: None})}
+        )
+        refused = _json(await receiver.update(update))
+        assert isinstance(refused, TicketWriteError)
+        assert refused.code == "refused" and refused.status_code == 403
+        board.conversations.set_labels(
+            session_id,
+            {FORWARDED_INPUT_CAP_LABEL: "{}", TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)},
+        )
+        refused = _json(await receiver.update(update))
+        assert isinstance(refused, TicketWriteError) and refused.code == "refused"
+        board.conversations.delete_label(session_id, TURN_LEVEL_CAP_LABEL)
+
+        invalid = _json(await receiver.create(_json(TicketCreateRequest(**scope, title=" "))))
+        assert isinstance(invalid, TicketWriteError)
+        assert invalid.code == "invalid" and invalid.status_code == 422
+
+        original_to_thread = asyncio.to_thread
+        calls = 0
+
+        async def lose_reply(function: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            await original_to_thread(function, *args, **kwargs)
+            raise TimeoutError("Reply lost after dispatch")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(asyncio, "to_thread", lose_reply)
+            unknown = _json(
+                await receiver.create(_json(TicketCreateRequest(**scope, title="Lost reply")))
+            )
+        assert isinstance(unknown, TicketWriteError)
+        assert unknown.code == "outcome_unknown" and unknown.status_code == 504
+        assert calls == 1
+        assert [ticket.title for ticket in factory.tickets.list_tickets(own.id).items].count(
+            "Lost reply"
+        ) == 1
+
+        # A typed error during receipt enrichment still follows a committed write.
+        written: list[TicketActivityChange] = []
+        remove_listener = factory.on_ticket_events(written.append)
+
+        def fail_enrichment(*_args: Any) -> None:
+            if written:
+                raise OmnigentError("Receipt read failed", code=ErrorCode.FORBIDDEN)
+
+        engine = factory.tickets._engine
+        sa.event.listen(engine, "before_cursor_execute", fail_enrichment)
+        try:
+            enriched = _json(
+                await receiver.update(
+                    _json(TicketUpdateRequest(**scope, ticket_id=created.id, stage_id="done"))
+                )
+            )
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", fail_enrichment)
+            remove_listener()
+        assert isinstance(enriched, TicketWriteError)
+        assert enriched.code == "outcome_unknown"
+        stored = factory.tickets.get_ticket(own.id, created.id)
+        assert stored is not None and stored.stage_id == "done"
+    finally:
+        factory.close()
