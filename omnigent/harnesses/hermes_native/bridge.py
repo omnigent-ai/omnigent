@@ -53,6 +53,10 @@ BRIDGE_DIR_ENV_VAR = "HARNESS_HERMES_NATIVE_BRIDGE_DIR"
 _BRIDGE_ROOT = Path(tempfile.gettempdir()) / f"omnigent-{stable_user_id()}" / "hermes-native"
 _TMUX_FILE = "tmux.json"
 _TMUX_READY_TIMEOUT_S = 30.0
+# A fresh per-session HERMES_HOME cold-starts Hermes (runtime preparation and
+# home maintenance), which can take over 30 s before state.db exists. Only the
+# delivery readiness gates use this; interrupt and kill keep the short timeout.
+_FIRST_INPUT_READY_TIMEOUT_S = 90.0
 _TMUX_SEND_TIMEOUT_S = 10.0
 _POLL_INTERVAL_S = 0.2
 _PASTE_SETTLE_S = 0.3
@@ -276,8 +280,18 @@ _USER_CONFIG_KEYS = frozenset(
         "custom_providers",
         "fallback_providers",
         "credential_pool_strategies",
+        # Provider plugins (e.g. subscription DirectSDK) are enabled here; without it
+        # the per-session home reports "Unknown provider".
+        "plugins",
+        # Carries the user's shared-metrics answer so Hermes does not block the TUI on
+        # its first-run consent prompt in the throw-away home.
+        "telemetry",
     }
 )
+
+# ``.env`` keys never copied into a per-session home. A messaging-platform token
+# would make the session's own gateway fight the user's default gateway for it.
+_SESSION_ENV_EXCLUDED_PREFIXES = ("TELEGRAM_",)
 
 _HERMES_HOME_SUBDIR = "hermes_home"
 
@@ -399,6 +413,11 @@ def write_policy_hook_config(
                 "--bridge-dir",
                 str(bridge_dir),
             ],
+            # Hermes points TMPDIR of its child processes at a scratch dir inside the
+            # session home, but the bridge validates bridge_dir against roots derived
+            # from $TMPDIR. Pin the runner's temp dir so serve-mcp accepts bridge_dir
+            # (the claude-native MCP config does the same).
+            "env": {"TMPDIR": tempfile.gettempdir()},
         },
     }
 
@@ -408,7 +427,21 @@ def write_policy_hook_config(
     # Copy user's .env (API keys).
     user_env = Path.home() / ".hermes" / ".env"
     if user_env.is_file():
-        shutil.copy2(user_env, hermes_home / ".env")
+        kept = [
+            line
+            for line in user_env.read_text().splitlines(keepends=True)
+            if not line.lstrip().startswith(_SESSION_ENV_EXCLUDED_PREFIXES)
+        ]
+        session_env = hermes_home / ".env"
+        session_env.write_text("".join(kept))
+        session_env.chmod(0o600)
+
+    # Share installed plugins (provider plugins live under ~/.hermes/plugins).
+    user_plugins = Path.home() / ".hermes" / "plugins"
+    session_plugins = hermes_home / "plugins"
+    if user_plugins.is_dir() and not session_plugins.exists():
+        with contextlib.suppress(OSError):
+            session_plugins.symlink_to(user_plugins, target_is_directory=True)
 
     # Copy user's auth.json (provider credentials).
     user_auth = Path.home() / ".hermes" / "auth.json"
@@ -904,7 +937,7 @@ def inject_user_message(
     bridge_dir: Path,
     *,
     content: str,
-    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+    timeout_s: float = _FIRST_INPUT_READY_TIMEOUT_S,
 ) -> None:
     """Deliver a web-UI user message into the Hermes TUI via a tmux bracketed paste.
 
