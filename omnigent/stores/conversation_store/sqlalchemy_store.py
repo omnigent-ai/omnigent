@@ -1125,9 +1125,11 @@ def _fetch_labels_bulk(
     if keys is not None:
         statement = _SELECT_BULK_LABELS_WITH_KEYS
         params["keys"] = list(keys)
-    rows = session.execute(statement, params).all()
     by_raw_id: dict[bytes, dict[str, str]] = {}
-    for raw_id, key, value in rows:
+    # Iterate rather than materialize: a 1,000-session page reads several
+    # labels per session, and holding every row at once only gives the
+    # garbage collector more objects to promote.
+    for raw_id, key, value in session.execute(statement, params):
         # Recovery pages opt into the expiry count; ordinary reads keep it private.
         if not key.startswith(RECOVERY_LABEL_PREFIX) or (
             key == EXPIRED_AUTOMATIC_LABEL and keys is not None and key in keys

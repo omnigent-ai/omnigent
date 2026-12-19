@@ -920,6 +920,22 @@ class _SessionBatchReads:
 
 
 @dataclasses.dataclass(frozen=True)
+class _SessionBatchExtras:
+    """Loop-side lookups for one ``GET /sessions`` batch, taken before its rows are built."""
+
+    pending_counts: dict[str, int]
+    pending_revisions: dict[str, int]
+    pull_requests: dict[str, tuple[SessionPullRequestSummary | None, bool]]
+
+
+def _json_bytes(content: Any) -> bytes:
+    """Encode *content* exactly as :class:`JSONResponse` renders a body."""
+    return json.dumps(
+        content, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")
+    ).encode("utf-8")
+
+
+@dataclasses.dataclass(frozen=True)
 class _SessionPageReads:
     """Store reads behind one ``GET /sessions`` page, taken in a single read burst."""
 
@@ -3972,20 +3988,23 @@ def register_core_routes(
         page = reads.page
         family_info = reads.family_info
         user_is_admin = reads.user_is_admin
-        items: list[SessionListItem] = []
+        batch_extras: list[_SessionBatchExtras] = []
         for batch in reads.batches:
             list_batch = batch.conversations
-            conv_ids = batch.conv_ids
             perms_by_conv = batch.perms_by_conv
-            child_ids_by_parent = batch.child_ids_by_parent
-            comments_fingerprints = batch.comments_fingerprints
             # In-memory lookup — no I/O, so batching avoids re-acquiring
             # the index's lock per row but otherwise has no DB cost.
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
-                conv_ids
+                batch.conv_ids
             )
-            pull_requests = _pull_requests_from_summaries(
-                batch.pull_request_summaries, batch.conversations
+            batch_extras.append(
+                _SessionBatchExtras(
+                    pending_counts=pending_counts,
+                    pending_revisions=pending_revisions,
+                    pull_requests=_pull_requests_from_summaries(
+                        batch.pull_request_summaries, batch.conversations
+                    ),
+                )
             )
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
@@ -4005,34 +4024,6 @@ def register_core_routes(
                     == LEVEL_OWNER
                 ),
             )
-            # Build items after reconciliation so each settled row reads its new
-            # status straight from the (now-updated) cache.
-            items.extend(
-                [
-                    _build_session_list_item(
-                        conv,
-                        agent_names_by_id=batch.agent_names_by_id,
-                        harness=batch.harnesses_by_id.get(conv.id),
-                        grants=perms_by_conv.get(conv.id, []),
-                        user_id=user_id,
-                        user_is_admin=user_is_admin,
-                        permissions_enabled=permission_store is not None,
-                        pending_count=pending_counts.get(conv.id, 0),
-                        pending_revision=pending_revisions.get(conv.id, 0),
-                        child_session_ids=child_ids_by_parent[conv.id],
-                        comments_fingerprint=comments_fingerprints.get(conv.id),
-                        pull_request=pull_requests.get(conv.id, (None, None))[0],
-                        pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
-                        project_level=batch.project_levels.get(conv.id),
-                    )
-                    for conv in list_batch
-                    if conv.agent_id is not None
-                ]
-            )
-        for item in items:
-            item.family = family_info.get(item.id)
-            if item.family and item.family.pinned and item.family.representative_id == item.id:
-                item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
         # Apart from the bounded orphan-suspect probe above, the list does not
         # compute per-item liveness
         # (runner_online / host_online). No list consumer reads it: the
@@ -4041,29 +4032,77 @@ def register_core_routes(
         # single-session snapshot, the WS stream, and the /health poll, not
         # from list rows. Skipping it here removes the session-connectivity
         # and hosts-table queries from every GET /v1/sessions.
+        hidden: set[str] = set()
         if agent_scope_enabled(request):
             # An agent lists only its own project's sessions, ones it started, and unfiled ones.
             listed = [conv for batch in reads.batches for conv in batch.conversations]
             hidden = await asyncio.to_thread(
                 request.app.state.agent_session_scope.hidden_ids, request, listed
             )
-            items = [item for item in items if item.id not in hidden]
-        result = PaginatedList(
-            # Preserve FastAPI's SQLAlchemy-prefix label filtering without
-            # recursively re-encoding every field of these JSON-ready rows.
-            data=[
-                item.model_dump(
-                    exclude_none=True,
-                    exclude={"labels": {key for key in item.labels if key.startswith("_sa")}},
-                )
-                for item in items
-            ],
-            first_id=page.first_id,
-            last_id=page.last_id,
-            has_more=page.has_more,
-        ).model_dump()
-        result["page_boundary"] = reads.page_boundary
-        return JSONResponse(content=result)
+
+        def _render_page() -> bytes:
+            # Build and encode each row in this worker hop, after reconciliation
+            # so each settled row reads its new status straight from the
+            # (now-updated) cache. Each row's item and dict die as soon as it is
+            # encoded, so a 1,000-row page never holds 1,000 models and dicts
+            # at once for the garbage collector to scan, and none of it runs
+            # on the event loop.
+            rows: list[bytes] = []
+            for batch, extras in zip(reads.batches, batch_extras, strict=True):
+                for conv in batch.conversations:
+                    if conv.agent_id is None or conv.id in hidden:
+                        continue
+                    pull_request, pull_requests_synced = extras.pull_requests.get(
+                        conv.id, (None, None)
+                    )
+                    item = _build_session_list_item(
+                        conv,
+                        agent_names_by_id=batch.agent_names_by_id,
+                        harness=batch.harnesses_by_id.get(conv.id),
+                        grants=batch.perms_by_conv.get(conv.id, []),
+                        user_id=user_id,
+                        user_is_admin=user_is_admin,
+                        permissions_enabled=permission_store is not None,
+                        pending_count=extras.pending_counts.get(conv.id, 0),
+                        pending_revision=extras.pending_revisions.get(conv.id, 0),
+                        child_session_ids=batch.child_ids_by_parent[conv.id],
+                        comments_fingerprint=batch.comments_fingerprints.get(conv.id),
+                        pull_request=pull_request,
+                        pull_requests_synced=pull_requests_synced,
+                        project_level=batch.project_levels.get(conv.id),
+                    )
+                    item.family = family_info.get(item.id)
+                    if (
+                        item.family
+                        and item.family.pinned
+                        and item.family.representative_id == item.id
+                    ):
+                        item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
+                    rows.append(
+                        _json_bytes(
+                            # Preserve FastAPI's SQLAlchemy-prefix label filtering.
+                            item.model_dump(
+                                exclude_none=True,
+                                exclude={
+                                    "labels": {key for key in item.labels if key.startswith("_sa")}
+                                },
+                            )
+                        )
+                    )
+            envelope = PaginatedList(
+                first_id=page.first_id,
+                last_id=page.last_id,
+                has_more=page.has_more,
+            ).model_dump()
+            envelope["page_boundary"] = reads.page_boundary
+            head, marker, tail = _json_bytes(envelope).partition(b'"data":[]')
+            if not marker:
+                raise RuntimeError("session list envelope has no data array")
+            return b"".join((head, b'"data":[', b",".join(rows), b"]", tail))
+
+        return Response(
+            content=await asyncio.to_thread(_render_page), media_type="application/json"
+        )
 
     def _comments_fingerprints_sync(
         conv_ids: list[str],

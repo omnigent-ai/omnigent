@@ -285,7 +285,10 @@ async def test_session_sidebar_search_costs_one_checkout(
 async def test_session_sidebar_list_costs_one_checkout_across_batches(
     auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every per-batch read shares the request's one checkout and one worker hop."""
+    """Every per-batch read shares the request's one checkout and one read hop.
+
+    The rows are then built and encoded in one more hop, however many batches there are.
+    """
     from omnigent.server.routes.sessions import routes_core
 
     first_id = await _create_session(auth_client)
@@ -305,4 +308,6 @@ async def test_session_sidebar_list_costs_one_checkout_across_batches(
     assert set(rows) == {first_id, second_id}
     assert {row["agent_name"] for row in rows.values()} == {"hello_world"}
     _assert_one_checkout(meter, f"GET {request} in one-row batches")
-    assert len(hops) == 1, f"GET {request} hopped to a worker thread for each of {hops}"
+    assert [hop.rsplit(".", 1)[-1] for hop in hops] == ["_read_page", "_render_page"], (
+        f"GET {request} hopped to a worker thread for each of {hops}"
+    )
