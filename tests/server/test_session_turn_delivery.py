@@ -739,6 +739,7 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
 
     monkeypatch.setattr("omnigent.server.routes.sessions.ensure_runner_connected", wake)
     turn = "a" * 32
+    factory_options = {"factory_delivery": True} if Feature.FACTORY in flags else {}
     try:
         assert (
             await deliver_turn(
@@ -748,7 +749,7 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
                 "Asleep",
                 user_id=None,
                 stable_id=turn,
-                factory_delivery=True,
+                **factory_options,
             )
             is None
         )
@@ -768,7 +769,7 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
                     "Changed",
                     user_id=None,
                     stable_id=turn,
-                    factory_delivery=True,
+                    **factory_options,
                 )
         # The wake reads the stored row, so the requested-host label reaches recovery,
         # while the re-read loads only the wake's labels. The caller's MCP selection is kept,
@@ -786,7 +787,7 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
                 "Asleep",
                 user_id=None,
                 stable_id=turn,
-                factory_delivery=True,
+                **factory_options,
             )
             is None
         )
@@ -803,7 +804,7 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
         asleep.state.tunnel_registry[RUNNER] = object()
         inputs.runner_changed(asleep, RUNNER)
         await deliver_turn(
-            asleep, inputs, session, "Asleep", user_id=None, stable_id=turn, factory_delivery=True
+            asleep, inputs, session, "Asleep", user_id=None, stable_id=turn, **factory_options
         )
         await poll_until_async(lambda: sent == ["Asleep"], timeout_s=DELIVERY_TIMEOUT_S)
         await _settled(inputs, session.id, sent)
