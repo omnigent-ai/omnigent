@@ -1,6 +1,5 @@
-// Preloaded before main.js: resolves OMNIGENT_E2E_STAND_IN_HOSTS to a local
-// HTTPS stand-in, trusts its certificate for those hosts only, and records
-// permission decisions, OS hand-offs and dialogs without changing them.
+// Preloaded before main.js: maps OMNIGENT_E2E_STAND_IN_HOSTS to a local HTTPS stand-in
+// trusted for those hosts only and records permission decisions and dialogs unchanged.
 // shell.openExternal is recorded instead of launching an OS handler.
 "use strict";
 

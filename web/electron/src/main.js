@@ -979,16 +979,8 @@ function lnaPermissionGranted(requestingUrl, webContents) {
   return top === null || top === origin;
 }
 
-/**
- * Answer Chromium's request to hand a navigation's non-web URL to the OS,
- * e.g. an IdP page launching ``com-okta-authenticator:`` in the app window.
- * Only a shell window's own top-level page gets the consent prompt; any
- * other requester is denied.
- *
- * @param {Electron.WebContents | null} webContents
- * @param {{requestingUrl?: string, externalURL?: string}} details
- * @returns {Promise<boolean>} True when the URL may be opened.
- */
+// A navigation to a non-web URL (e.g. Okta's com-okta-authenticator:) prompts only
+// for a shell window's own top-level page; any other requester is denied.
 async function openExternalPermissionGranted(webContents, details) {
   const win = webContents ? BrowserWindow.fromWebContents(webContents) : null;
   if (!win || !windows.has(win) || win.webContents !== webContents) return false;

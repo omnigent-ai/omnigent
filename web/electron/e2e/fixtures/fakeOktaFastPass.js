@@ -48,10 +48,8 @@ function listen(server, host) {
   });
 }
 
-/**
- * Okta Verify's loopback endpoint. The port is fixed on first start so the
- * page's probe URL stays valid; `start()` stands in for the app launching.
- */
+// Okta Verify's loopback endpoint; `start()` stands in for the app launching and
+// reuses the first port so the page's probe URL stays valid.
 function createOktaVerifyStub() {
   const requests = [];
   let server = null;
@@ -164,10 +162,7 @@ openButton.addEventListener("click", () => { void launchOktaVerify(); });
 </script></body></html>`;
 }
 
-/**
- * Serve `appHost` (redirects to the IdP until signed in) and `idpHost` (the
- * FastPass page) over one HTTPS listener. Callers map both hosts to `port`.
- */
+// `appHost` redirects to `idpHost` until signed in; callers map both hosts to `port`.
 async function startFakeOktaFastPass({ appHost, idpHost, oktaVerify }) {
   const requests = [];
   const server = https.createServer(selfSignedCertificate([appHost, idpHost]), (req, res) => {
