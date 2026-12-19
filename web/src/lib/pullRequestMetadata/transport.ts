@@ -32,7 +32,8 @@ export interface MetadataTransport {
 }
 
 export const hostMetadataTransport: MetadataTransport = {
-  serves: pullRequestHostServes,
+  // Looked up per call, so importing the transport reads nothing from the route module.
+  serves: (sessionId, capability) => pullRequestHostServes(sessionId, capability),
   listStats: (sessionId, call) =>
     readPullRequestRpc(sessionId, "getPullRequestListStats", (client) =>
       client.getPullRequestListStats({ ...call, pullRequestMetadataSdk: true }),
