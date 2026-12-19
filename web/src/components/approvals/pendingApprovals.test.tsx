@@ -17,8 +17,20 @@ import {
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   approve: vi.fn(),
-  getSession: vi.fn(),
 }));
+
+function mockSnapshot(pending: Record<string, unknown>[] = []) {
+  const fetch = vi.fn(async (_url: string) =>
+    Response.json({
+      id: "sess_1",
+      items: [],
+      pending_elicitations: pending,
+      usage_included: false,
+    }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
 
 function conversation(): Conversation {
   return {
@@ -58,11 +70,31 @@ function deferred() {
 afterEach(() => {
   resetLocalElicitationResolutionsForTests();
   vi.mocked(sessionsApi.approve).mockReset();
-  vi.mocked(sessionsApi.getSession).mockReset();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
 describe("usePendingApprovalItems — unsettled snapshot re-reads", () => {
+  it("reads a mirrored prompt without requesting the transcript, liveness or usage", async () => {
+    const fetch = mockSnapshot([
+      {
+        elicitation_id: "eli_1",
+        params: {
+          message: "Continue?",
+          mode: "form",
+          requested_schema: {},
+          target_session_id: "child",
+        },
+      },
+    ]);
+    const { result } = renderHook(() => usePendingApprovalItems([conversation()]), { wrapper });
+    await waitFor(() => expect(result.current.items[0]?.resolveSessionId).toBe("child"));
+    const params = new URL(fetch.mock.calls[0][0], location.origin).searchParams;
+    expect(params.get("include_items")).toBe("false");
+    expect(params.get("include_liveness")).toBe("false");
+    expect(params.get("include_usage")).toBe("false");
+  });
+
   it("doubles the delay from 1 s and caps it at 15 s", () => {
     const delays = [1, 2, 3, 4, 5, 6, 10].map(pendingSnapshotRefetchDelayMs);
     expect(delays).toEqual([1000, 2000, 4000, 8000, 15_000, 15_000, 15_000]);
@@ -70,11 +102,9 @@ describe("usePendingApprovalItems — unsettled snapshot re-reads", () => {
 
   it("backs off re-reading a snapshot that still lists no prompts", async () => {
     vi.useFakeTimers();
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
-      pendingElicitations: [],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const fetch = mockSnapshot();
     renderHook(() => usePendingApprovalItems([conversation()]), { wrapper });
-    const reads = () => vi.mocked(sessionsApi.getSession).mock.calls.length;
+    const reads = () => fetch.mock.calls.length;
 
     await vi.advanceTimersByTimeAsync(0);
     expect(reads()).toBe(1);
@@ -95,9 +125,7 @@ describe("usePendingApprovalItems — unsettled snapshot re-reads", () => {
 
   it("restarts at 1 s when the session row changes", async () => {
     vi.useFakeTimers();
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
-      pendingElicitations: [],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const fetch = mockSnapshot();
     // One client across rerenders, so only the row change can reset the schedule.
     const queryClient = new QueryClient();
     const { rerender } = renderHook(({ rows }) => usePendingApprovalItems(rows), {
@@ -106,7 +134,7 @@ describe("usePendingApprovalItems — unsettled snapshot re-reads", () => {
       ),
       initialProps: { rows: [conversation()] },
     });
-    const reads = () => vi.mocked(sessionsApi.getSession).mock.calls.length;
+    const reads = () => fetch.mock.calls.length;
     // Reads at 0, 1 s and 3 s; the next is 4 s away.
     await vi.advanceTimersByTimeAsync(3000);
     expect(reads()).toBe(3);
