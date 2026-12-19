@@ -77,6 +77,7 @@ from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.background import OwnedProjects
 from omnigent.factory.board_scan import BoardScanDelivery
+from omnigent.factory.home_router import home_space_router_session
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -5912,6 +5913,14 @@ def create_app(
                 space_store, resolved_space_access, enabled=app.state.spaces_available
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
+
+        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+            # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
+            factory_runtime = getattr(app.state, "factory", None)
+            if factory_runtime is None or not app.state.spaces_available():
+                return None
+            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+
         app.include_router(
             spaces.create_spaces_router(
                 space_store,
@@ -5922,6 +5931,7 @@ def create_app(
                 space_ownership=space_ownership,
                 user_invalidations=app.state.space_socket_invalidations,
                 owner_cache_single_process=owner_cache_single_process,
+                home_router=_home_router,
             ),
             prefix="/v1",
             tags=["spaces"],

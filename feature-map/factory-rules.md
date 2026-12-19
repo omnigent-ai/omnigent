@@ -95,6 +95,7 @@ Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while B
 the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
 `/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
 Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role) when the project has no other editors and that session is the viewer's own and not shared. Delivery registers that session as the viewer's space session, replacing its earlier registration, so later actions from the Space's other surfaces also go to it, including after the Home link is removed or Factory is turned off.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
 closes it. That draft is the one the session's chat panel on the board keeps, not the session
