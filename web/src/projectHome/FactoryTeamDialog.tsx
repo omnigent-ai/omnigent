@@ -1,3 +1,4 @@
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // A Factory project's Team: its Lead and its roles with their instructions for this
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
@@ -32,7 +33,6 @@ import {
   createIdentity,
   deleteIdentity,
   factoryKeys,
-  listIdentities,
   restoreIdentity,
   retireIdentity,
   startIdentitySession,
@@ -228,8 +228,7 @@ export function FactoryTeamEditor({
   const activeRef = useRef(active);
   const queryClient = useQueryClient();
   const identities = useQuery({
-    queryKey: factoryKeys.identities(projectId),
-    queryFn: () => listIdentities(projectId),
+    ...factoryIdentitiesOptions(projectId),
     enabled: active,
   });
   const accessDenied =

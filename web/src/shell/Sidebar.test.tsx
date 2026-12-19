@@ -570,7 +570,8 @@ describe("Sidebar session list", () => {
       });
       const ordinary = conv("ordinary", "Codex", { project_id: projectId });
       const idle = conv("idle", "Codex", { project_id: projectId, family });
-      mockConversations([lead, waiting, ordinary, idle]);
+      mockConversations(folder ? [lead, ordinary, idle] : [lead, waiting, ordinary, idle]);
+      if (folder) projectSessionsMock.current.Example = [lead, waiting, ordinary, idle];
       const originalFetch = globalThis.fetch;
       vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
         const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
@@ -586,6 +587,7 @@ describe("Sidebar session list", () => {
                 active_session_id: row.id,
                 active_session: {
                   ...row,
+                  title: row.id === "waiting" ? "Summary waiting" : row.title,
                   state: row.blocked_on ? "waiting for approval" : (row.status ?? "idle"),
                 },
               })),

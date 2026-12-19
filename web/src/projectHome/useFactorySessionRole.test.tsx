@@ -6,12 +6,70 @@ import type { Conversation } from "@/hooks/useConversations";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
-import { useFactorySessionTeam, useSidebarTeamSessions } from "./useFactorySessionRole";
+import {
+  useFactorySessionTeam,
+  useSidebarSharedTeamSessions,
+  useSidebarTeamSessions,
+} from "./useFactorySessionRole";
+import { useFactoryLead } from "./useFactoryLead";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("shares one summary-enabled roster request between the reader and board", async () => {
+  const projectId = "shared-project";
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+    requests.push(url.pathname + url.search);
+    return Promise.resolve(
+      Response.json({
+        data: [
+          {
+            id: "orchestrator",
+            is_lead: true,
+            active_session_id: "lead",
+            active_session: {
+              id: "lead",
+              title: "Lead",
+              state: "idle",
+              pending_elicitations_count: 0,
+              blocked_on: null,
+              updated_at: 1,
+            },
+          },
+        ],
+        next_cursor: null,
+      }),
+    );
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        {children}
+      </CapabilitiesProvider>
+    </QueryClientProvider>
+  );
+  const { result, unmount } = renderHook(
+    () => ({
+      reader: useSidebarSharedTeamSessions(projectId, true, "owner@example.com"),
+      board: useFactoryLead(projectId),
+    }),
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.reader.sessions[0]?.id).toBe("lead"));
+  expect(result.current.board.lead?.active_session_id).toBe("lead");
+  const request = `/v1/projects/${projectId}/identities?limit=100&include_sessions=true`;
+  expect(requests).toEqual([request]);
+  await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(projectId) }));
+  expect(requests).toEqual([request, request]);
+  expect(result.current.reader.sessions[0]?.id).toBe("lead");
+  unmount();
+  client.clear();
 });
 
 it.each([true, false])(

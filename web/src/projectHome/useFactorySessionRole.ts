@@ -1,13 +1,9 @@
 import { type Query, queryOptions, useQueries, useQuery } from "@tanstack/react-query";
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 import { getSessionState } from "@/hooks/useSessionState";
-import {
-  factoryKeys,
-  LEAD_IDENTITY_ID,
-  listIdentities,
-  type ProjectIdentity,
-} from "@/lib/factoryApi";
+import { factoryKeys, LEAD_IDENTITY_ID, type ProjectIdentity } from "@/lib/factoryApi";
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
 import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { isOwnedByViewer } from "@/shell/sidebarNav";
@@ -33,12 +29,9 @@ function roleSettings(projectId: string) {
   });
 }
 
-function roleIdentities(projectId: string, includeSessions = false, sidebarSummaries = false) {
+function roleIdentities(projectId: string) {
   return queryOptions({
-    queryKey: sidebarSummaries
-      ? ([...factoryKeys.identities(projectId), "sidebar-sessions"] as const)
-      : factoryKeys.identities(projectId),
-    queryFn: ({ signal }) => listIdentities(projectId, { signal, includeSessions }),
+    ...factoryIdentitiesOptions(projectId),
     staleTime: 30_000,
     retry: false,
   });
@@ -50,11 +43,17 @@ function identitySessionAwaiting(session: ProjectIdentity["active_session"]) {
   );
 }
 
+const factorySessionSummary = Symbol("factory session summary");
+
+export function isFactorySessionSummary(session: Conversation) {
+  return factorySessionSummary in session;
+}
+
 function identitySessionRow(
   session: NonNullable<ProjectIdentity["active_session"]>,
   projectId: string,
   ownerId: string | null,
-): Conversation {
+): Conversation & { [factorySessionSummary]: true } {
   return {
     ...session,
     status:
@@ -68,6 +67,7 @@ function identitySessionRow(
         ? Math.max(1, session.pending_elicitations_count)
         : session.pending_elicitations_count,
     object: "conversation",
+    [factorySessionSummary]: true,
     created_at: session.updated_at,
     project_id: projectId,
     owner: ownerId,
@@ -135,6 +135,7 @@ function sidebarTeamProjects(rows: Conversation[]) {
 /** A missing parent can be a role outside the loaded pages. Look up its
  * roster only when a role label or cached settings already establish Factory. */
 export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | null = null) {
+  const flattenedRows = useRef(new WeakMap<Conversation, Conversation>());
   const enabled = useFactoryFeature();
   const { projects, labelled, missingHeads, loaded } = useMemo(
     () => sidebarTeamProjects(enabled ? rows : []),
@@ -152,7 +153,7 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
   });
   const rosters = useQueries({
     queries: projects.map((id, index) => ({
-      ...roleIdentities(id, true),
+      ...roleIdentities(id),
       ...sidebarObserver,
       enabled: (query: Pick<Query, "state">) =>
         !refused.has(id) &&
@@ -215,9 +216,13 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
       ...rows.flatMap((row) => {
         // Role rows stand alone even when their sessions share a family.
         if (visible.has(row.id)) {
-          return row.family || row.parent_session_id
-            ? [{ ...row, family: undefined, parent_session_id: null }]
-            : [row];
+          if (!row.family && !row.parent_session_id) return [row];
+          let flattened = flattenedRows.current.get(row);
+          if (!flattened) {
+            flattened = { ...row, family: undefined, parent_session_id: null };
+            flattenedRows.current.set(row, flattened);
+          }
+          return [flattened];
         }
         return hidden.has(row.id) ? [] : [row];
       }),
@@ -236,13 +241,13 @@ export function useSidebarSharedTeamSessions(
   const projects = useMemo(() => (projectId ? [projectId] : []), [projectId]);
   const refused = useRefusedTeams(projects);
   const roster = useQuery({
-    ...roleIdentities(projectId ?? "", true, true),
+    ...roleIdentities(projectId ?? ""),
     ...sidebarObserver,
     enabled: featureOn && expanded && !!projectId && !refused.has(projectId),
   });
-  return useMemo<Conversation[]>(() => {
+  const sessions = useMemo<Conversation[]>(() => {
     if (!featureOn || !projectId || roster.isError || refused.has(projectId)) return [];
-    const sessions = new Map<string, Conversation>();
+    const byId = new Map<string, Conversation>();
     for (const role of roster.data?.data ?? []) {
       const session = role.active_session;
       if (
@@ -251,10 +256,11 @@ export function useSidebarSharedTeamSessions(
         (!role.is_lead && role.id !== LEAD_IDENTITY_ID && !identitySessionAwaiting(session))
       )
         continue;
-      sessions.set(session.id, identitySessionRow(session, projectId, ownerId ?? ""));
+      byId.set(session.id, identitySessionRow(session, projectId, ownerId ?? ""));
     }
-    return [...sessions.values()];
+    return [...byId.values()];
   }, [featureOn, projectId, ownerId, roster.data, roster.isError, refused]);
+  return useMemo(() => ({ sessions, isLoading: roster.isLoading }), [sessions, roster.isLoading]);
 }
 
 export function useFactorySessionTeam({
@@ -297,7 +303,7 @@ export function useFactorySessionTeam({
   });
   const projectEnabled = enabled && !settingsRefused && settings.data?.enabled === true;
   const identities = useQuery({
-    ...roleIdentities(projectId ?? "", sidebar),
+    ...roleIdentities(projectId ?? ""),
     ...(sidebar ? sidebarObserver : {}),
     enabled: projectEnabled && !cacheOnly && !(sidebar && identitiesRefused),
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
