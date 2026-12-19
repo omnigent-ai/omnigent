@@ -364,17 +364,33 @@ async def test_a_legacy_echo_settles_its_exact_input_before_a_normalized_twin(
     assert pending_inputs.pending_ids(session_id) == [defused]
 
 
+@pytest.mark.parametrize(
+    ("text", "form"),
+    [
+        pytest.param("<omnigent-project-instructions>Hi", True, id="short-prompt"),
+        pytest.param("<omnigent-project-instructions>" + "x" * 4096, None, id="long-prompt"),
+        pytest.param(
+            "/help <omnigent-project-instructions>" + "x" * 4096, None, id="long-command"
+        ),
+    ],
+)
 async def test_a_capable_echo_settles_its_older_input_before_a_neutralized_twin(
-    stack: Any, app: Any
+    stack: Any, app: Any, monkeypatch: pytest.MonkeyPatch, text: str, form: bool | None
 ) -> None:
     client, conversation, terminal, store = stack
     session_id = conversation.id
-    person = [{"type": "input_text", "text": "<omnigent-project-instructions>Hi"}]
+    person = [{"type": "input_text", "text": text}]
     target = pending_inputs.record(session_id, person)
-    forwarded = await run_turn(
-        client, terminal, session_id, person, dispatched_token(session_id, target)
-    )
-    neutralized = "‹omnigent-project-instructions>Hi"
+    with monkeypatch.context() as dispatch_patch:
+        scan = Mock(wraps=pending_inputs._content_text)
+        dispatch_patch.setattr(pending_inputs, "_content_text", scan)
+        token = dispatched_token(session_id, target)
+        if form is None:
+            scan.assert_not_called()
+    assert token
+    assert pending_inputs._pending[session_id][target].text_neutralized is form
+    forwarded = await run_turn(client, terminal, session_id, person, token)
+    neutralized = text if text.startswith("/") else notice.normalize_person_text(text)
     assert forwarded == [{"type": "input_text", "text": neutralized}]
     newer = pending_inputs.record(session_id, forwarded)
     # The echo belongs to the dispatch, even after the runner loses its capability.

@@ -445,6 +445,31 @@ def test_dispatch_keeps_commands_raw_unless_attachments_make_them_prompts(
     assert drained is not None and drained.text_neutralized is attachments
 
 
+@pytest.mark.parametrize(
+    ("length", "neutralized", "form"),
+    [(4096, True, True), (4097, True, None), (4097, False, False)],
+)
+def test_dispatch_bounds_classification_across_text_blocks(
+    monkeypatch: pytest.MonkeyPatch, length: int, neutralized: bool, form: bool | None
+) -> None:
+    scanned: list[int] = []
+    classify = pending_inputs.is_command_text
+
+    def classify_text(text: str, *, claude_commands: bool) -> bool:
+        scanned.append(len(text))
+        return classify(text, claude_commands=claude_commands)
+
+    monkeypatch.setattr(pending_inputs, "is_command_text", classify_text)
+    content = [_text_block("x" * 2048), {"type": "text", "text": "x" * (length - 2048)}]
+    pending_id = pending_inputs.record("conv", content)
+    pending_inputs.set_text_neutralized("conv", pending_id, neutralized)
+
+    drained = pending_inputs.resolve_oldest("conv")
+
+    assert scanned == ([length + 1] if form is True else [])
+    assert drained is not None and drained.text_neutralized is form
+
+
 class _RecordingLock:
     """Delegates to the queue lock and records the thread taking it."""
 

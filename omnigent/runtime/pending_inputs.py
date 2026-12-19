@@ -135,6 +135,7 @@ _TTL_S: float = 600.0
 # real queue: nobody sends this many messages within the TTL with none echoed
 # back.
 _MAX_ENTRIES_PER_CONVERSATION = 64
+_MAX_DISPATCH_COMMAND_TEXT_LENGTH = 4096
 
 # One attachment reference line a native executor prepends to a pasted message
 # ("[Attached: /tmp/x.png]", "[Attached file: …]", "[Attachment x could not be
@@ -629,8 +630,24 @@ def set_text_neutralized(conversation_id: str, pending_id: str, neutralized: boo
     """Remember the text form selected for this input's dispatch."""
     with _lock:
         entry = _pending.get(conversation_id, {}).get(pending_id)
-        if entry is not None:
-            entry.text_neutralized = neutralized and not (
+        if entry is None:
+            return
+        if not neutralized:
+            entry.text_neutralized = False
+            return
+        text_length = 0
+        for block in entry.content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in {"input_text", "text", "output_text"}:
+                text = block.get("text")
+                if isinstance(text, str):
+                    text_length += len(text)
+        if text_length > _MAX_DISPATCH_COMMAND_TEXT_LENGTH:
+            # Long inputs stay unknown to avoid scanning their text on the server loop.
+            entry.text_neutralized = None
+        else:
+            entry.text_neutralized = not (
                 _attachment_count(entry.content) == 0
                 and _is_command_entry(entry, claude_commands=True)
             )
