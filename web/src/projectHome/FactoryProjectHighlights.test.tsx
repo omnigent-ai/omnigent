@@ -306,7 +306,7 @@ it("keeps paged role and ticket allocations within their generation and shared w
   expect(within(panel).getByText("$20.00")).toBeVisible();
   expect(within(panel).getByText(/Partial snapshot/)).toBeVisible();
   expect(within(panel).getByText(/unreadable costs \(1\)/)).toBeVisible();
-  expect(within(panel).queryByRole("button", { name: "Build" })).toBeNull();
+  expect(within(panel).queryByRole("button", { name: "Build spend breakdown" })).toBeNull();
   expect(builds).toBe(0);
   fireEvent.click(within(panel).getByRole("button", { name: "Load more" }));
   await waitFor(() =>
@@ -348,16 +348,16 @@ it("keeps paged role and ticket allocations within their generation and shared w
   expect(requests).toHaveLength(reads);
   rendered.rerender(summaryView(client, LEVEL_EDIT));
   expect(builds).toBe(0);
-  fireEvent.click(within(panel).getByRole("button", { name: "Build" }));
-  expect(await within(panel).findByRole("button", { name: "Continue" })).toBeVisible();
+  fireEvent.click(within(panel).getByRole("button", { name: "Build spend breakdown" }));
+  expect(await within(panel).findByRole("button", { name: "Continue building" })).toBeVisible();
   expect(builds).toBe(1);
-  fireEvent.click(within(panel).getByRole("button", { name: "Continue" }));
-  expect(await within(panel).findByRole("button", { name: "Build" })).toBeVisible();
+  fireEvent.click(within(panel).getByRole("button", { name: "Continue building" }));
+  expect(await within(panel).findByRole("button", { name: "Build spend breakdown" })).toBeVisible();
   expect(builds).toBe(2);
   expect(await within(panel).findByRole("rowheader", { name: roleId(13) })).toBeVisible();
   expect(within(panel).queryByRole("rowheader", { name: roleId(12) })).toBeNull();
   denyBuild = true;
-  fireEvent.click(within(panel).getByRole("button", { name: "Build" }));
+  fireEvent.click(within(panel).getByRole("button", { name: "Build spend breakdown" }));
   expect(await within(panel).findByText(/Build is not allowed/)).toBeVisible();
   expect(within(panel).getByRole("rowheader", { name: roleId(13) })).toBeVisible();
   chooseSummaryWindow(screen.getByLabelText("Window"), 7);
@@ -387,7 +387,19 @@ it.each([
   if (status === 409) {
     expect(await screen.findByText(/Snapshot unavailable. An Editor can build it/)).toBeVisible();
     expect(screen.queryByText("$0.00")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Build" }) !== null).toBe(level === LEVEL_EDIT);
+    expect(screen.queryByRole("button", { name: "Build spend breakdown" }) !== null).toBe(
+      level === LEVEL_EDIT,
+    );
+    const buildDescription =
+      "Works out the selected window's spend by role and by ticket. Each click runs one step, so keep clicking Continue building until it finishes. Larger projects take more steps.";
+    if (level === LEVEL_EDIT) {
+      expect(screen.getByText(buildDescription)).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Build spend breakdown" }),
+      ).toHaveAccessibleDescription(buildDescription);
+    } else {
+      expect(screen.queryByText(buildDescription)).toBeNull();
+    }
   } else {
     const money = section === "spend" ? "$90.00" : "$12.34";
     expect((await screen.findAllByText(money))[0]).toBeVisible();
