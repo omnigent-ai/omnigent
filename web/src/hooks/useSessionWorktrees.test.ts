@@ -1,9 +1,10 @@
 import { createElement, type ReactNode } from "react";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useSessionWorktrees } from "./useSessionWorktrees";
+import * as workspace from "./useWorkspaceChangedFiles";
 
 const authenticatedFetchMock = vi.fn();
 vi.mock("@/lib/identity", () => ({
@@ -25,7 +26,10 @@ function wrapper() {
     createElement(QueryClientProvider, { client }, children);
 }
 
-afterEach(() => authenticatedFetchMock.mockReset());
+afterEach(() => {
+  authenticatedFetchMock.mockReset();
+  vi.restoreAllMocks();
+});
 
 describe("useSessionWorktrees", () => {
   it("returns the parsed worktrees on 200", async () => {
@@ -43,6 +47,58 @@ describe("useSessionWorktrees", () => {
       status: "ok",
       worktrees: [{ path: "/w", branch: "main", is_main: true, detached: false }],
     });
+  });
+
+  it("shares the turn-end refresh across readers without joining a pre-turn refetch", async () => {
+    // The composer and both Diffs readers observe the same turn ending.
+    const active = vi.spyOn(workspace, "useSessionActive").mockReturnValue(true);
+    const listing = (branch: string) =>
+      res(200, {
+        object: "list",
+        data: [{ path: "/w", branch, is_main: true, detached: false }],
+      });
+    authenticatedFetchMock.mockResolvedValueOnce(listing("main"));
+    const { result, rerender } = renderHook(
+      () => [
+        useSessionWorktrees("c", "h", "/w"),
+        useSessionWorktrees("c", "h", "/w"),
+        useSessionWorktrees("c", "h", "/w"),
+      ],
+      { wrapper: wrapper() },
+    );
+    const setActive = (value: boolean) => {
+      active.mockReturnValue(value);
+      rerender();
+    };
+    const expectBranch = (branch: string) => {
+      for (const reader of result.current) {
+        expect(reader.data).toMatchObject({ worktrees: [{ branch }] });
+      }
+    };
+
+    // With no cached data, TanStack keeps the initial request.
+    setActive(false);
+    await waitFor(() => expectBranch("main"));
+    expect(authenticatedFetchMock).toHaveBeenCalledOnce();
+
+    let finishOld!: () => void;
+    const old = new Promise((resolve) => {
+      finishOld = () => resolve(listing("old"));
+    });
+    authenticatedFetchMock.mockReturnValueOnce(old).mockResolvedValue(listing("new"));
+    setActive(true);
+    setActive(false);
+    expect(authenticatedFetchMock).toHaveBeenCalledTimes(2);
+    // A distinct turn can finish in the same tick, before the previous read settles.
+    setActive(true);
+    setActive(false);
+    expect(authenticatedFetchMock).toHaveBeenCalledTimes(3);
+    await waitFor(() => expectBranch("new"));
+    await act(async () => {
+      finishOld();
+      await old;
+    });
+    expectBranch("new");
   });
 
   it("classifies a not-a-git-repo 400 as not_git", async () => {

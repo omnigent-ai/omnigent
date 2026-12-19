@@ -1,4 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useEffect } from "react";
 
 import { authenticatedFetch } from "@/lib/identity";
 import type { HostWorktree } from "@/hooks/useHostWorktrees";
@@ -49,6 +50,23 @@ async function fetchSessionWorktrees(
   return { status: "unknown" };
 }
 
+const SESSION_WORKTREES_KEY = "session-git-worktrees";
+const refreshedSessions = new WeakMap<QueryClient, Set<string>>();
+
+// The first reader can supersede a pre-turn refetch. Other readers in the same
+// effect batch must not restart the fresh request it just sent.
+function refreshSessionWorktrees(client: QueryClient, sessionId: string): void {
+  let refreshed = refreshedSessions.get(client);
+  if (!refreshed) {
+    refreshed = new Set();
+    refreshedSessions.set(client, refreshed);
+    queueMicrotask(() => refreshedSessions.delete(client));
+  }
+  if (refreshed.has(sessionId)) return;
+  refreshed.add(sessionId);
+  void client.invalidateQueries({ queryKey: [SESSION_WORKTREES_KEY, sessionId] });
+}
+
 /**
  * Live git worktrees for a session's workspace, preserving the not-a-repo
  * reason and refreshing at turn boundaries.
@@ -68,15 +86,17 @@ export function useSessionWorktrees(
   hostId: string | null | undefined,
   workspace: string | null | undefined,
 ) {
-  useTrailingInvalidate(
-    sessionId ?? undefined,
-    useSessionActive(sessionId ?? undefined),
-    "session-git-worktrees",
-  );
+  const client = useQueryClient();
+  const active = useSessionActive(sessionId ?? undefined);
+  useEffect(() => {
+    // A new turn can start before the previous effect batch's microtask runs.
+    if (active && sessionId) refreshedSessions.get(client)?.delete(sessionId);
+  }, [active, client, sessionId]);
+  useTrailingInvalidate(sessionId ?? undefined, active, refreshSessionWorktrees);
   return useQuery({
     // sessionId leads the key so the trailing invalidate (prefix match) hits it;
     // hostId + workspace are part of the key so a switch is a fresh entry.
-    queryKey: ["session-git-worktrees", sessionId ?? null, hostId ?? null, workspace ?? null],
+    queryKey: [SESSION_WORKTREES_KEY, sessionId ?? null, hostId ?? null, workspace ?? null],
     queryFn: () => fetchSessionWorktrees(hostId as string, workspace as string),
     enabled: !!hostId && !!workspace,
     staleTime: 5_000,
