@@ -40,18 +40,15 @@ _failed_providers_lock = threading.Lock()
 _lookup_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pr-observer")
 _pending_lookups: set[tuple[str, str]] = set()
 _pending_lookups_lock = threading.Lock()
-# Shell calls Claude moved to the background, by (session, tool use id), until their task ends.
 _background_calls: OrderedDict[tuple[str, str], tuple[str, str, dict[str, object], str | None]] = (
     OrderedDict()
 )
 _background_calls_lock = threading.Lock()
 _MAX_BACKGROUND_CALLS = 256
-# PR commands print their URLs last, so only a long output's tail is read.
 _BACKGROUND_OUTPUT_TAIL_BYTES = 1 << 20
 _NOTIFICATION_FIELD = re.compile(r"<(task-id|tool-use-id|output-file|status)>([^<\n]*)</\1>")
-# ``NAME=value`` or ``export NAME=value`` as a whole statement, with a value needing no expansion.
 _LITERAL_ASSIGNMENT = re.compile(
-    r"(?:^|[;&|\n(])\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)="
+    r"(?:^|[;&|\n(])[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)="
     r"(\"[^\"$`\\]*\"|'[^']*'|[^\s;&|<>$`'\"()\\]+)(?=\s*(?:[;&|\n)]|$))"
 )
 
