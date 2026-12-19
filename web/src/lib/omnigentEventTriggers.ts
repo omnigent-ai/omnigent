@@ -95,8 +95,8 @@ export function keptOmnigentEvents(config: OmnigentEventTriggerConfig): string[]
 }
 
 /**
- * The config to save: offered events in list order, then any others, and no blank title
- * filter. A title is kept as typed, since the server matches its spaces too.
+ * The config to save: offered events in list order, then any others, and no empty title
+ * filter. A title is kept as typed, even all spaces, since the server matches it literally.
  */
 export function normalizeOmnigentEventTrigger(
   config: OmnigentEventTriggerConfig,
@@ -109,7 +109,7 @@ export function normalizeOmnigentEventTrigger(
       ...EVENT_ORDER.filter((event) => config.events.includes(event)),
       ...[...new Set(keptOmnigentEvents(config))].sort(),
     ],
-    ...(title !== undefined && title.trim() !== "" ? { title_contains: title } : {}),
+    ...(title ? { title_contains: title } : {}),
     ...(includeOwn ? { include_own_sessions: true } : {}),
   };
 }

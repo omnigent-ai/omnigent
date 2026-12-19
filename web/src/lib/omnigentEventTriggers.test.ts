@@ -78,12 +78,19 @@ describe("omnigent event triggers", () => {
         ),
       ).toBe(false);
     }
-    expect(
-      normalizeOmnigentEventTrigger({
-        provider: "omnigent",
+    // Saved as typed, even all spaces, so an untouched filter is no change.
+    for (const title of [" deploy ", " "]) {
+      const saved = {
+        provider: "omnigent" as const,
         events: ["turn.failed"],
-        title_contains: " deploy ",
-      }).title_contains,
-    ).toBe(" deploy ");
+        title_contains: title,
+      };
+      expect(normalizeOmnigentEventTrigger(saved).title_contains).toBe(title);
+      expect(sameOmnigentEventTrigger(normalizeOmnigentEventTrigger(saved), saved)).toBe(true);
+      expect(
+        normalizeOmnigentEventTrigger({ ...saved, events: [...saved.events, "turn.completed"] })
+          .title_contains,
+      ).toBe(title);
+    }
   });
 });

@@ -88,7 +88,7 @@ export function OmnigentEventTriggerFields({
       {unavailable && (
         <p className="text-ui text-warning" role="status" data-testid="task-event-unavailable">
           Event triggers are off on this server, so these events can&apos;t be changed. Other
-          settings still save.
+          settings still save, except session continuity and where it runs.
         </p>
       )}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
