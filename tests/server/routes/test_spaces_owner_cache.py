@@ -4414,8 +4414,16 @@ def test_a_republish_without_read_ends_the_old_sockets(
             )
             assert committed.wait(10)  # the cancelled request's worker committed it anyway
             monkeypatch.setattr(os, "link", real_link)
-            # No retry: the sockets must go without one.
-            return client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).json()
+            # No retry: the sockets must go without one. The commit event fires when the link
+            # lands, before the publisher's worker finishes making it visible, so wait for the
+            # space to show it rather than read once.
+            deadline = time.monotonic() + 10
+            while True:
+                answer = client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).json()
+                if answer["published_revision"] != space["published_revision"]:
+                    return answer
+                assert time.monotonic() < deadline, "the cancelled publish never became visible"
+                time.sleep(0.02)
         if republish == "is-held-after-its-commit":
             assert while_held is not None
             with _publish_held_after_its_commit(client, space, body, monkeypatch) as answers:
