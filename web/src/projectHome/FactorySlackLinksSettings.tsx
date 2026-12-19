@@ -1,4 +1,5 @@
 import { useId, useState, type KeyboardEvent } from "react";
+import { InfoIcon } from "lucide-react";
 import {
   useInfiniteQuery,
   useMutation,
@@ -6,6 +7,7 @@ import {
   useQueryClient,
   type InfiniteData,
 } from "@tanstack/react-query";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -472,17 +474,27 @@ function EnabledSlackLinksSettings({
         </p>
       )}
       {canManage && (
-        <div>
-          <Button
-            type="button"
-            size="sm"
-            disabled={!channelId}
-            loading={link.isPending}
-            onClick={submit}
-          >
-            Link channel
-          </Button>
-        </div>
+        <>
+          <Alert role="note" className="bg-muted/50">
+            <InfoIcon />
+            <AlertDescription>
+              Anyone who can see this project’s board can open its Lead session and read the Slack
+              messages it receives from this channel, including who sent them. The watcher forwards
+              messages that @mention the bot and the replies in those threads.
+            </AlertDescription>
+          </Alert>
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!channelId}
+              loading={link.isPending}
+              onClick={submit}
+            >
+              Link channel
+            </Button>
+          </div>
+        </>
       )}
     </section>
   );

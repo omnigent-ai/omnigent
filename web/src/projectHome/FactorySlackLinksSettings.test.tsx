@@ -59,7 +59,8 @@ function renderSettings() {
 }
 
 describe("FactorySlackLinksSettings", () => {
-  // Guards the conflict's project link; missed because the server message alone reads fine.
+  // Guards the privacy notice above Link and the conflict's project link; the link is
+  // missed because the server message alone reads fine.
   it("links the holding project's name in a link conflict", async () => {
     const message =
       "That Slack channel is linked to Launch plan, owned by Alice. Ask Alice to unlink it first.";
@@ -72,6 +73,12 @@ describe("FactorySlackLinksSettings", () => {
     fireEvent.change(await screen.findByLabelText("Channel link or ID"), {
       target: { value: "C0EXAMPLE" },
     });
+    const notice = screen.getByText(
+      "Anyone who can see this project’s board can open its Lead session and read the Slack messages it receives from this channel, including who sent them. The watcher forwards messages that @mention the bot and the replies in those threads.",
+    );
+    expect(notice.closest("[role=note]")?.nextElementSibling).toContainElement(
+      screen.getByRole("button", { name: "Link channel" }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(`Not saved: ${message}`);
