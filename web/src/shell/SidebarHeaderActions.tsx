@@ -43,8 +43,8 @@ import { MobileHeaderButton, MobileHeaderButtonGroup } from "./MobileHeaderButto
  * `inert`, so a cluster living inside it would be clipped and unclickable, and
  * while peeking the card floats at `inset-2` and drags the cluster off the
  * traffic lights' centre line. Hoisting it out of the sidebar is what keeps the
- * available header actions in one fixed place across open, collapsed, and
- * peeking. Current native shells move Settings to the profile footer.
+ * available header actions on that line and clickable across open, collapsed,
+ * and peeking. Current native shells move Settings to the profile footer.
  *
  * Only the toggle's meaning changes with state: it collapses an open sidebar and
  * opens a closed or peeking one, so the caller passes `expanded` and the icon
