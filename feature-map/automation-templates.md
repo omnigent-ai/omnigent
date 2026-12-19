@@ -275,6 +275,14 @@ to customize.
   removed. With `automations_v2` on a server
   supporting sub-hour schedules, use Repeat → Interval
   for a connected host or a continued sandbox session.
+- **Omnigent events:** with `automations_v2` and `session_triggers` on (both in
+  `OMNIGENT_FEATURES`; `/v1/info` `features.session_triggers` is then true), click
+  New automation and pick **Omnigent events** under Trigger type. Tick at least one
+  event, add instructions, and save; the list row reads "Runs on <events>" with no
+  next run, as do the detail page and a workflow page's automations list. Edit it
+  from the row menu or detail page to change the events; filters set through the API,
+  such as `agent_ids`, are named under the form and saved unchanged. Without the
+  feature the option is absent.
 - **Retries:** when `/v1/info` reports `scheduled_task_retries`, which needs
   `automations_v2` and the `automation_retries` release feature, Advanced has a
   Retries row for a schedule: Off, or 1 to 5 retries, starting at 2 for a new
@@ -370,6 +378,14 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
   until the interval reaches sixty.
   Repeat through the row menu and detail page. Without sub-hour support, the
   editor keeps the hourly minimum and displays saved minute rules without rewriting them.
+- Omnigent events: start the server with
+  `OMNIGENT_FEATURES=automations_v2,session_triggers`, create an event automation
+  through `POST /v1/scheduled-tasks` with a `trigger_config` that includes
+  `agent_ids`, and open it: the row and detail page name its events, and its edit
+  form lists `agent_ids` as kept. To see a run, connect a host, create one from the
+  form with **Turn completed**, and finish a turn in another session; a run follows
+  within seconds. `CreateScheduledTaskDialog.test.tsx` (`Omnigent events`) and
+  `web/src/lib/omnigentEventTriggers.test.ts` cover the form and the saved config.
 - `web/src/components/scheduled/triggerTemplates.test.ts` (`Slack thread replies`)
   pins the thread-following prompt rules. To check them live, run a Slack channel
   trigger on a host whose agent has a Slack MCP, post a top-level message, and

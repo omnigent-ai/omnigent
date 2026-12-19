@@ -4747,15 +4747,22 @@ describe("automation trigger type", () => {
       expect(input.rrule).toBeUndefined();
     });
 
-    it("saves changed events with the filters the form doesn't show", async () => {
-      render(dialog({ editingTask: eventTask }, events));
+    it("saves changed events with the filters and events the form doesn't show", async () => {
+      const task = {
+        ...eventTask,
+        triggerConfig: { ...eventTask.triggerConfig!, events: ["turn.failed", "turn.someday"] },
+      };
+      render(dialog({ editingTask: task }, events));
+      expect(screen.getByTestId("task-event-kept-events")).toHaveTextContent("turn.someday");
+      type("task-name-input", "Unblock my sessions");
       fireEvent.click(screen.getByTestId("task-event-input-requested"));
       fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
       await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
       const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.name).toBe("Unblock my sessions");
       expect(input.triggerConfig).toEqual({
         provider: "omnigent",
-        events: ["turn.failed", "input.requested"],
+        events: ["turn.failed", "input.requested", "turn.someday"],
         agent_ids: ["ag_2"],
       });
       expect(input.rrule).toBeUndefined();
