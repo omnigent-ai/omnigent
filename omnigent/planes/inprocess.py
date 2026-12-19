@@ -36,7 +36,7 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
-from omnigent.stores.factory_delivery import FactoryDeliveryDeferred, FactoryDeliveryRefused
+from omnigent.stores.factory_delivery import FactoryDeliveryCollision, FactoryDeliveryDeferred
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 _logger = logging.getLogger(__name__)
@@ -139,9 +139,7 @@ class InProcessTurnDelivery:
                 delivery_claim=request.delivery_claim,
                 factory_delivery=True,
             )
-        except FactoryDeliveryRefused:
-            return False
-        except FactoryDeliveryDeferred:
+        except (FactoryDeliveryCollision, FactoryDeliveryDeferred):
             return None
 
     async def withdraw_forwards(

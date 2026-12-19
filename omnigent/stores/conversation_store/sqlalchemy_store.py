@@ -200,7 +200,7 @@ from omnigent.stores.conversation_store.overrides import (
     encode_session_overrides as _encode_session_overrides,
 )
 from omnigent.stores.factory_delivery import (
-    FactoryDeliveryRefused,
+    FactoryDeliveryCollision,
     delivery_fingerprint,
     delivery_matches,
     receipt_bucket,
@@ -5018,14 +5018,20 @@ class SqlAlchemyConversationStore(ConversationStore):
         return _to_item(row, data)
 
     def factory_delivery_saved(
-        self, conversation_id: str, item_id: str, *, fingerprint: bytes | None = None
+        self, conversation_id: str, item_id: str, *, candidate: NewConversationItem | None = None
     ) -> bool:
         with self._conv_session("check_factory_delivery_receipt") as session:
             row = session.get(
                 SqlConversationLabel,
                 (current_workspace_id(), conversation_id, receipt_bucket(item_id)),
             )
-            return receipt_exists(row.value if row else None, item_id, fingerprint)
+            if row is None:
+                return False
+            return receipt_exists(
+                row.value,
+                item_id,
+                delivery_fingerprint(candidate) if candidate is not None else None,
+            )
 
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         with self._conv_session("capture_transcript_boundary") as session:
@@ -5471,7 +5477,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         and existing is not None
                         and not delivery_matches(existing, item)
                     ):
-                        raise FactoryDeliveryRefused()
+                        raise FactoryDeliveryCollision()
                     if saved_at is not None and item.stable_id not in reserved_here:
                         deduped_by_id[item.stable_id] = existing or ConversationItem(
                             id=item.stable_id,

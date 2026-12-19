@@ -71,8 +71,8 @@ FIXTURE_HASHES = {
     [
         ("local", True, 200, 1),
         ("remote", True, 200, 0),
-        ("collision-text", True, 422, 1),
-        ("collision-author", True, 422, 0),
+        ("collision-text", True, 409, 1),
+        ("collision-author", True, 409, 0),
         ("claim", True, 200, 1),
         ("lost-claim", None, 503, 0),
         ("offline", None, 503, 0),
@@ -132,8 +132,8 @@ async def test_delivery_acceptance_grid(
             workspace_id=WORKSPACE if target != "other-workspace" else WORKSPACE + 1,
             project_id=PROJECT if target != "other-project" else "b" * 32,
             stable_id="c" * 32,
-            text="A saved turn",
-            user_id=None,
+            text="x" * 65_537 if target == "local" else "A saved turn",
+            user_id="u" * 257 if target == "local" else None,
             automatic="ticket_update",
             label_keys=() if target == "closed" else None,
         )
@@ -208,6 +208,7 @@ async def test_delivery_acceptance_grid(
                         )
                         assert await delivery.deliver(session_id, request) is True
                         large_id = "e" * 32
+                        large_text = "x" * 1_000_000
                         store.append(
                             conv.id,
                             [
@@ -217,9 +218,7 @@ async def test_delivery_acceptance_grid(
                                     stable_id=large_id,
                                     data=saved.data.model_copy(
                                         update={
-                                            "content": [
-                                                {"type": "input_text", "text": "x" * 1_000_000}
-                                            ]
+                                            "content": [{"type": "input_text", "text": large_text}]
                                         }
                                     ),
                                     created_by=saved.created_by,
@@ -248,7 +247,16 @@ async def test_delivery_acceptance_grid(
                                 await delivery.deliver(
                                     session_id, request.model_copy(update={"stable_id": large_id})
                                 )
-                                is False
+                                is None
+                            )
+                            assert (
+                                await delivery.deliver(
+                                    session_id,
+                                    request.model_copy(
+                                        update={"stable_id": large_id, "text": large_text}
+                                    ),
+                                )
+                                is True
                             )
                         assert serialized_on_loop == []
                     request = request.model_copy(
@@ -261,19 +269,21 @@ async def test_delivery_acceptance_grid(
                             else None,
                         }
                     )
-                    expected = False
+                    expected = None
                 if attempt == 0 and target == "remote":
                     assert store.transition_pending_input(
                         conv.id, request.stable_id, expected="in_progress", status=None
                     )
                     store.clear_runner_liveness("plane-runner")
             if target == "remote":
-                assert (
-                    await delivery.deliver(
-                        session_id, request.model_copy(update={"text": "An incompatible retry"})
+                for changed in (
+                    {"text": "An incompatible retry"},
+                    {"user_id": "another@example.com"},
+                ):
+                    assert (
+                        await delivery.deliver(session_id, request.model_copy(update=changed))
+                        is None
                     )
-                    is False
-                )
             if source is not None:
                 assert store.get_conversation(source.id).labels[STUCK_NOTIFIED_LABEL_KEY] == (
                     request.stable_id if target == "claim" else "another-pin"
@@ -293,10 +303,12 @@ async def test_delivery_acceptance_grid(
                 if status != 200:
                     assert (
                         response.json()["code"]
-                        == {404: "gone", 422: "invalid", 503: "retry"}[status]
+                        == {404: "gone", 409: "conflict", 503: "retry"}[status]
                     )
-                    if status in {404, 422}:
+                    if status == 404:
                         assert response.json()["delivery_refused"] is True
+                    if status == 409:
+                        assert "delivery_refused" not in response.json()
             pending = store.list_pending_inputs(conv.id)
             assert len(pending) == pending_count
             if pending:

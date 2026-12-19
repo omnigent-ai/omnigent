@@ -2509,16 +2509,21 @@ class SqlAlchemyProjectTicketStore:
         pending: bool,
     ) -> TicketEvent | None:
         """Remember definitive outcomes so refused ids are never attempted again."""
+        # Tier completion follows durable results, including other owners' acknowledgements.
+        del pending
 
         def record(route: dict[str, Any]) -> dict[str, Any]:
             if route.get("current") != current:
                 return route
-            done = {**route.get("done", {}), **outcomes}
+            done = dict(route.get("done", {}))
+            for session_id, outcome in outcomes.items():
+                done[session_id] = done.get(session_id) is True or outcome
             accepted = any(done.get(item["session"]) is True for item in current["deliveries"])
+            unresolved = any(item["session"] not in done for item in current["deliveries"])
             return {
                 **route,
                 "done": done,
-                "current": current if pending or (accepted and not current["hold"]) else None,
+                "current": current if unresolved or (accepted and not current["hold"]) else None,
             }
 
         return self._change_notification_route(event, record)

@@ -1514,6 +1514,7 @@ class FactoryNotifications:
                 if stable_id in self._held_deliveries:
                     # Accepted on an earlier pass while the event was held.
                     taken.add(delivery.session.id)
+                    outcomes[delivery.session.id] = True
                     continue
                 attempt = asyncio.create_task(
                     self._deliver(
@@ -1575,6 +1576,13 @@ class FactoryNotifications:
                 if recorded is None:
                     return None
                 event = recorded
+                done = event.payload[BATCH_PAYLOAD_KEY]["immediate_route"].get("done", {})
+                taken = {
+                    item["session"]
+                    for item in current["deliveries"]
+                    if done.get(item["session"]) is True
+                }
+                pending = any(item["session"] not in done for item in current["deliveries"])
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
             if pending or current["hold"]:

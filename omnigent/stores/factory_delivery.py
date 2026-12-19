@@ -13,19 +13,16 @@ RECEIPT_LABEL_PREFIX = RECOVERY_LABEL_PREFIX + "factory_receipts."
 # Five receipts fit one label; the fixed mapping caps a busy session at 5,120 entries.
 RECEIPT_BUCKETS = 1024
 RECEIPT_MAX_AGE = 24 * 60 * 60
-# Allow immediate turns and 8 KiB digests while bounding duplicate comparisons.
-DELIVERY_TEXT_MAX_CHARS = 64 * 1024
-DELIVERY_AUTHOR_MAX_CHARS = 256
 _ENTRY = struct.Struct(">16s16sI")
 
 
-class FactoryDeliveryRefused(OmnigentError):
-    """A verified pre-save refusal, distinct from an ambiguous conflict."""
+class FactoryDeliveryCollision(OmnigentError):
+    """An existing id proves a save, but its identity differs from this attempt."""
 
     def __init__(self) -> None:
         super().__init__(
             "This delivery id already belongs to a different message",
-            code=ErrorCode.INVALID_INPUT,
+            code=ErrorCode.CONFLICT,
         )
 
 
@@ -51,7 +48,7 @@ def delivery_fingerprint(item: NewConversationItem | ConversationItem) -> bytes:
 
 
 def delivery_matches(saved: ConversationItem, candidate: NewConversationItem) -> bool:
-    """Compare only a bounded plain-text turn, without serializing stored content."""
+    """Bound stored-content comparison by the incoming turn's lengths and shape."""
     if saved.type != candidate.type or not isinstance(saved.data, MessageData):
         return False
     expected = candidate.data
@@ -61,12 +58,7 @@ def delivery_matches(saved: ConversationItem, candidate: NewConversationItem) ->
     if expected_author is None:
         if author is not None:
             return False
-    elif (
-        len(expected_author) > DELIVERY_AUTHOR_MAX_CHARS
-        or author is None
-        or len(author) != len(expected_author)
-        or author != expected_author
-    ):
+    elif author is None or len(author) != len(expected_author) or author != expected_author:
         return False
     if len(saved.data.content) != 1 or len(expected.content) != 1:
         return False
@@ -79,7 +71,6 @@ def delivery_matches(saved: ConversationItem, candidate: NewConversationItem) ->
         and block.get("type") == "input_text"
         and isinstance(text, str)
         and isinstance(expected_text, str)
-        and len(expected_text) <= DELIVERY_TEXT_MAX_CHARS
         and len(text) == len(expected_text)
         and text == expected_text
     )
@@ -100,7 +91,7 @@ def receipt_exists(value: str | None, delivery_id: str, fingerprint: bytes | Non
     for saved_id, saved_fingerprint, _ in entries:
         if saved_id == token:
             if fingerprint is not None and fingerprint != saved_fingerprint:
-                raise FactoryDeliveryRefused()
+                raise FactoryDeliveryCollision()
             return True
     return False
 
@@ -119,7 +110,7 @@ def reserve_receipt(
     for saved_id, saved_fingerprint, saved_at in entries:
         if saved_id == token:
             if saved_fingerprint != fingerprint:
-                raise FactoryDeliveryRefused()
+                raise FactoryDeliveryCollision()
             return value or "", saved_at
     retained = b"".join(
         _ENTRY.pack(*entry) for entry in entries if entry[2] > now - RECEIPT_MAX_AGE

@@ -3381,7 +3381,8 @@ async def test_outbox_lease_race_and_live_off_handover(board: _Board, db_uri: st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "interruption", ["none", "route-move", "native-skip", "closed-recipient", "done-recipient"]
+    "interruption",
+    ["none", "route-move", "native-skip", "closed-recipient", "done-recipient", "title-edit"],
 )
 async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
     board: _Board, interruption: str
@@ -3394,14 +3395,26 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
     board.conversations.set_labels(lead, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
     board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, lead)
     board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
-    ticket = board.ticket(project)
-    board.comment(project, ticket, "@Lead please investigate")
+    recipient = (
+        board.conversations.create_conversation(
+            project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="outbox-runner"
+        ).id
+        if interruption == "title-edit"
+        else lead
+    )
+    board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
+    ticket = board.ticket(project, *([recipient] if interruption == "title-edit" else []))
+    board.comment(
+        project,
+        ticket,
+        "Please investigate" if interruption == "title-edit" else "@Lead please investigate",
+    )
     inputs = ManagedStartupInputs(board.conversations, HostRegistry())
     app = SimpleNamespace(
         state=SimpleNamespace(host_sharded=True, feature_flags=board.flags, tunnel_registry={})
     )
     delivery = InProcessTurnDelivery(app, inputs)
-    lost_ack = interruption in {"route-move", "native-skip"}
+    lost_ack = interruption in {"route-move", "native-skip", "title-edit"}
     acknowledgements = 0
     first_saved, release_ack = asyncio.Event(), asyncio.Event()
 
@@ -3426,9 +3439,14 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
         return True if result else result
 
     current = FactoryNotifications(
-        board.factory, deliver, elect_scanner=lambda: True, batch_writes_enabled=lambda: True
+        board.factory,
+        deliver,
+        elect_scanner=lambda: True,
+        batch_writes_enabled=lambda: interruption != "title-edit",
     )
-    legacy = FactoryNotifications(board.factory, deliver, batch_writes_enabled=lambda: True)
+    legacy = FactoryNotifications(
+        board.factory, deliver, batch_writes_enabled=lambda: interruption != "title-edit"
+    )
     try:
         live = None
         if interruption in {"closed-recipient", "done-recipient"}:
@@ -3479,6 +3497,10 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
                         project.id, LEAD_IDENTITY_UUID, replacement
                     )
                     board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
+                elif interruption == "title-edit":
+                    tickets.update_ticket(
+                        board.factory, board.person(project), ticket, title="A revised title"
+                    )
                 else:
                     from omnigent.runtime.pending_inputs import DrainedInput
                     from omnigent.server.routes._sessions.orchestration import (
@@ -3510,10 +3532,14 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
         else:
             await asyncio.gather(current._run_owned_pass(), legacy.run_pass())
         await legacy.run_pass()
-        if lost_ack:
+        if lost_ack and interruption != "title-edit":
             assert acknowledgements == 2
-        pending = board.conversations.list_pending_inputs(lead)
-        if live is not None:
+        pending = board.conversations.list_pending_inputs(recipient)
+        if interruption == "title-edit":
+            assert len(pending) == 1
+            assert board.conversations.list_pending_inputs(lead) == []
+            assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+        elif live is not None:
             assert len(board.conversations.list_pending_inputs(live)) == 1
             assert len(pending) == (1 if interruption == "done-recipient" else 0)
             assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
@@ -3528,6 +3554,43 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
             assert "please investigate" in str(pending[0].data)
     finally:
         await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_stale_refusal_preserves_the_other_owners_accepted_route(board: _Board) -> None:
+    project = board.project()
+    board.lead(project)
+    recipient = board.session(project)
+    ticket = board.ticket(project, recipient)
+    board.comment(project, ticket, "Please investigate")
+    event = next(
+        event
+        for event in board.factory.tickets.list_events(project.id, ticket).items
+        if event.kind == "comment"
+    )
+    route = {
+        "deliveries": [{"session": recipient, "text": "Frozen turn", "worker": True}],
+        "automatic": None,
+        "relay": False,
+        "hold": False,
+    }
+    first_owner = board.factory.tickets.reserve_notification_route(event, route)
+    assert first_owner is not None
+    second_owner = board.factory.tickets.notification_event(first_owner)
+    assert second_owner is not None
+    assert board.factory.tickets.record_notification_route_outcomes(
+        first_owner, route, {recipient: True}, pending=False
+    )
+    board.conversations.set_labels(recipient, {"omnigent.closed": "true"})
+    reconciled = board.factory.tickets.record_notification_route_outcomes(
+        second_owner, route, {recipient: False}, pending=False
+    )
+    assert reconciled is not None
+    durable = reconciled.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
+    assert durable["done"][recipient] is True and durable["current"] == route
+    await board.worker.run_pass()
+    assert board.sent.to() == []
+    assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
 
 
 @pytest.mark.asyncio

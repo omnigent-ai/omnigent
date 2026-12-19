@@ -64,11 +64,8 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.factory_delivery import (
-    DELIVERY_AUTHOR_MAX_CHARS,
-    DELIVERY_TEXT_MAX_CHARS,
+    FactoryDeliveryCollision,
     FactoryDeliveryDeferred,
-    FactoryDeliveryRefused,
-    delivery_fingerprint,
     delivery_matches,
 )
 from omnigent.stores.host_store import host_is_live
@@ -550,11 +547,6 @@ async def deliver_turn_result(
 
     :returns: The accepted state, False to drop, or None to retry later.
     """
-    if factory_delivery and (
-        len(text) > DELIVERY_TEXT_MAX_CHARS
-        or (user_id is not None and len(user_id) > DELIVERY_AUTHOR_MAX_CHARS)
-    ):
-        return False
     candidate = NewConversationItem(
         type="message",
         response_id=PENDING_INPUT_RESPONSE_ID,
@@ -568,7 +560,7 @@ async def deliver_turn_result(
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
             if factory_delivery and not delivery_matches(saved, candidate):
-                raise FactoryDeliveryRefused()
+                raise FactoryDeliveryCollision()
             return "saved"
         flags = getattr(app.state, "feature_flags", None)
         if not (
@@ -593,7 +585,7 @@ async def deliver_turn_result(
                 inputs.conversations.factory_delivery_saved,
                 conv.id,
                 stable_id,
-                fingerprint=delivery_fingerprint(candidate),
+                candidate=candidate,
             ):
                 return "saved"
             return None
@@ -616,7 +608,7 @@ async def deliver_turn_result(
             delivery_claim=delivery_claim,
             factory_delivery=factory_delivery,
         )
-    except FactoryDeliveryRefused:
+    except FactoryDeliveryCollision:
         raise
     except FactoryDeliveryDeferred as exc:
         _logger.warning("Factory delivery deferred: %s", exc)

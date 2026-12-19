@@ -6,7 +6,6 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.stores.conversation_store import DeliveryClaim
-from omnigent.stores.factory_delivery import DELIVERY_AUTHOR_MAX_CHARS, DELIVERY_TEXT_MAX_CHARS
 
 PLANE_API_VERSION = "1.2"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
@@ -33,8 +32,8 @@ class TurnDeliveryRequest(BaseModel):
     workspace_id: int
     project_id: str
     stable_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    text: str = Field(max_length=DELIVERY_TEXT_MAX_CHARS)
-    user_id: str | None = Field(max_length=DELIVERY_AUTHOR_MAX_CHARS)
+    text: str
+    user_id: str | None
     automatic: str | None = None
     label_keys: tuple[str, ...] | None = None
     delivery_claim: DeliveryClaim | None = None

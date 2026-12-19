@@ -31,7 +31,7 @@ from omnigent.planes.api import (
 )
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
-from omnigent.stores.factory_delivery import FactoryDeliveryDeferred, FactoryDeliveryRefused
+from omnigent.stores.factory_delivery import FactoryDeliveryCollision, FactoryDeliveryDeferred
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 _logger = logging.getLogger(__name__)
@@ -164,10 +164,8 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 )
             except FactoryDeliveryDeferred:
                 return _error(429, "retry", "Receipt capacity unavailable; retry on the next pass")
-            except FactoryDeliveryRefused:
-                return _error(
-                    422, "invalid", "Delivery id belongs to another message", delivery_refused=True
-                )
+            except FactoryDeliveryCollision:
+                return _error(409, "conflict", "Delivery id belongs to another message")
             except OmnigentError as exc:
                 if exc.code == ErrorCode.CONFLICT:
                     return _error(409, "conflict", "Input already exists")
