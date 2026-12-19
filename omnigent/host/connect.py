@@ -527,8 +527,18 @@ def _read_log_tail(path: Path, max_bytes: int = _LOG_TAIL_MAX_BYTES) -> str:
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            fh.seek(max(0, size - max_bytes))
-            return fh.read().decode("utf-8", errors="replace")
+            offset = max(0, size - max_bytes)
+            starts_mid_line = False
+            if offset > 0:
+                fh.seek(offset - 1)
+                starts_mid_line = fh.read(1) != b"\n"
+            else:
+                fh.seek(0)
+            raw = fh.read().decode("utf-8", errors="replace")
+            if starts_mid_line:
+                # Discard partial first line up to the first LF (splitlines also splits on \r).
+                return raw.partition("\n")[2]
+            return raw
     except OSError:
         return ""
 
