@@ -41,8 +41,10 @@ from omnigent.planes.api import (
 )
 from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.server.mcp_identity import session_turn_user
+from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -113,7 +115,9 @@ class InProcessTicketWrites:
             _logger.exception("Ticket write dispatch failed")
             return self._unknown()
 
-    def _source(self, request: TicketWriteRequest) -> tuple[Conversation, int | None]:
+    def _source(
+        self, request: TicketWriteRequest, label_keys: tuple[str, ...]
+    ) -> tuple[Conversation, int | None]:
         from omnigent.factory.access import not_found
         from omnigent.server.factory_turn_cap import effective_level_cap
 
@@ -121,7 +125,7 @@ class InProcessTicketWrites:
         if store is None:
             raise OmnigentError("Session caps are unavailable", code=ErrorCode.FORBIDDEN)
         try:
-            source = store.get_conversation(request.actor.session_id)
+            source = store.get_conversation(request.actor.session_id, label_keys=label_keys)
         except Exception as exc:
             raise OmnigentError(
                 "The session's effective cap cannot be read", code=ErrorCode.FORBIDDEN
@@ -154,7 +158,12 @@ class InProcessTicketWrites:
         from omnigent.factory import intake, tickets
         from omnigent.factory.access import agent_caller, not_found
         from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
-        from omnigent.factory.runtime import _TICKET_WRITE_CHANGES, collect_ticket_writes
+        from omnigent.factory.runtime import (
+            _TICKET_WRITE_CHANGES,
+            COORDINATION_LABEL_KEYS,
+            LIVE_IDENTITY_LABEL_KEYS,
+            collect_ticket_writes,
+        )
         from omnigent.factory.tools import _write_receipt
 
         if request.workspace_id != current_workspace_id():
@@ -162,14 +171,30 @@ class InProcessTicketWrites:
                 code="resource_not_found", message="Project or ticket not found"
             )
         factory = self._runtime
-        with workspace_scope(request.workspace_id), ExitStack() as scope:
+        label_keys = tuple(
+            sorted(
+                {
+                    *COORDINATION_LABEL_KEYS,
+                    *LIVE_IDENTITY_LABEL_KEYS,
+                    TURN_LEVEL_CAP_LABEL,
+                    FORWARDED_INPUT_CAP_LABEL,
+                    _TURN_ACTOR_LABEL,
+                }
+            )
+        )
+        with (
+            workspace_scope(request.workspace_id),
+            factory.bounded_session_reads(label_keys),
+            ExitStack() as scope,
+        ):
             changes = _TICKET_WRITE_CHANGES.get()
             if changes is None:
                 changes = scope.enter_context(collect_ticket_writes())
             previous_changes = len(changes)
             try:
-                source, cap = self._source(request)
-                user_id = session_turn_user(source, None) or factory.owner_of_session(source)
+                source, cap = self._source(request, label_keys)
+                owner = factory.owner_of_session(source)
+                user_id = session_turn_user(source, owner)
                 if request.actor.user_id is not None and request.actor.user_id != user_id:
                     raise OmnigentError("The session user has changed", code=ErrorCode.FORBIDDEN)
                 values = request.model_dump(exclude={"workspace_id", "project_id", "actor"})
@@ -198,6 +223,7 @@ class InProcessTicketWrites:
                         user_id,
                         cap,
                         conversation=source,
+                        credential_owner=owner,
                     )
                     if isinstance(request, TicketCreateRequest):
                         result = tickets.create_ticket(factory, caller, **values)

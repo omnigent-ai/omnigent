@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from functools import partial
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ from pydantic import BaseModel, ValidationError
 from omnigent.db.db_models import (
     SqlProjectTicket,
     SqlProjectTicketEvent,
+    SqlSessionPermission,
     current_workspace_id,
 )
 from omnigent.errors import ErrorCode, OmnigentError
@@ -35,9 +37,12 @@ from omnigent.planes.api import (
     TicketWrites,
 )
 from omnigent.planes.inprocess import InProcessTicketWrites
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.permissions import session_owner_id
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import recorded_statements
 from tests.factory.test_notifications import OWNER, _Board
 
@@ -49,17 +54,28 @@ def _json[Model: BaseModel](value: Model) -> Model:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("turn_user", "claimed_user"),
-    [(None, None), ("asker@example.com", None), ("asker@example.com", "asker@example.com")],
-    ids=["owner-fallback", "stored-actor", "matching-claim"],
+    ("turn_user", "claimed_user", "numbers_ready"),
+    [
+        (None, None, True),
+        ("asker@example.com", None, True),
+        ("asker@example.com", "asker@example.com", True),
+        (None, None, False),
+    ],
+    ids=["owner-fallback", "stored-actor", "matching-claim", "numbers-unavailable"],
 )
 async def test_ticket_write_contract(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     turn_user: str | None,
     claimed_user: str | None,
+    numbers_ready: bool,
 ) -> None:
-    board = _Board(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    board = _Board(
+        db_uri,
+        session_owner=partial(session_owner_id, SqlAlchemyConversationStore(db_uri), permissions),
+        ticket_numbers_ready=lambda: numbers_ready,
+    )
     factory = board.factory
     receiver: TicketWrites = InProcessTicketWrites(factory)
     try:
@@ -69,6 +85,8 @@ async def test_ticket_write_contract(
             target.id, actor_user_id=OWNER, changes={"board_readers": [own.id]}
         )
         session_id = board.lead(own)
+        permissions.grant(OWNER, session_id, LEVEL_OWNER)
+        board.conversations.set_labels(session_id, {"unrelated": "not needed by writes"})
         if turn_user is not None:
             board.conversations.set_labels(session_id, {_TURN_ACTOR_LABEL: turn_user})
         derived_user = turn_user or OWNER
@@ -80,32 +98,35 @@ async def test_ticket_write_contract(
         scope = {"workspace_id": current_workspace_id(), "project_id": own.id, "actor": actor}
         receipt_keys = {"id", "number", "title", "stage_id", "labels", "last_position"}
 
-        for missing in ("session_id", "user_id", "agent_identity_id"):
-            values = actor.model_dump()
-            del values[missing]
+        if turn_user is None and numbers_ready:
+            for missing in ("session_id", "user_id", "agent_identity_id"):
+                values = actor.model_dump()
+                del values[missing]
+                with pytest.raises(ValidationError):
+                    TicketWriteActor.model_validate(values)
             with pytest.raises(ValidationError):
-                TicketWriteActor.model_validate(values)
-        with pytest.raises(ValidationError):
-            TicketWriteActor.model_validate({**actor.model_dump(), "level_cap": "100"})
-        error_statuses: dict[TicketWriteErrorCode, int] = {
-            "resource_not_found": 404,
-            "refused": 403,
-            "invalid": 422,
-            "conflict": 409,
-            "outcome_unknown": 504,
-            "rate_limited": 429,
-            "storage_unavailable": 503,
-        }
-        for code, status in error_statuses.items():
-            error = _json(TicketWriteError(code=code, message="Write failed", retry_after=30))
-            assert error.code == code and error.status_code == status and error.retry_after == 30
-            assert error.model_dump() == {
-                "code": code,
-                "message": "Write failed",
-                "retry_after": 30,
+                TicketWriteActor.model_validate({**actor.model_dump(), "level_cap": "100"})
+            error_statuses: dict[TicketWriteErrorCode, int] = {
+                "resource_not_found": 404,
+                "refused": 403,
+                "invalid": 422,
+                "conflict": 409,
+                "outcome_unknown": 504,
+                "rate_limited": 429,
+                "storage_unavailable": 503,
             }
+            for code, status in error_statuses.items():
+                error = _json(TicketWriteError(code=code, message="Write failed", retry_after=30))
+                assert (
+                    error.code == code and error.status_code == status and error.retry_after == 30
+                )
+                assert error.model_dump() == {
+                    "code": code,
+                    "message": "Write failed",
+                    "retry_after": 30,
+                }
 
-        with collect_ticket_writes() as published:
+        with collect_ticket_writes() as published, recorded_statements(db_uri) as statements:
             created = _json(
                 await receiver.create(
                     _json(
@@ -118,7 +139,19 @@ async def test_ticket_write_contract(
                     )
                 )
             )
+        print(f"Create statements: {len(statements)}")
         assert isinstance(created, TicketReceipt), created
+        label_reads = [query for query in statements if "FROM conversation_labels" in query]
+        assert label_reads and all(
+            "conversation_labels.key IN" in query.replace('"', "").replace("`", "")
+            for query in label_reads
+        )
+        owner_reads = [
+            query
+            for query in statements
+            if "FROM session_permissions" in query and "JOIN users" in query
+        ]
+        assert len(owner_reads) == 1 and "ORDER BY session_permissions.user_id" in owner_reads[0]
         assert len(published) == 1 and published[0].ticket_id == created.id
         assert set(created.model_dump()) == receipt_keys
         assert created.title == "Investigate" and created.last_position == 0
@@ -133,6 +166,8 @@ async def test_ticket_write_contract(
         assert set(updated.model_dump()) == receipt_keys
         assert updated.id == created.id and updated.title == "Investigated"
         assert updated.last_position == 1
+        persisted = factory.tickets.get_ticket(own.id, created.id)
+        assert persisted is not None and persisted.title == "Investigated"
 
         commented = _json(
             await receiver.comment(
@@ -144,6 +179,9 @@ async def test_ticket_write_contract(
         assert set(commented.ticket.model_dump()) == receipt_keys
         assert set(commented.comment.model_dump()) == {"id", "position", "kind"}
         assert commented.ticket.last_position == commented.comment.position == 2
+        if not numbers_ready:
+            for receipt in (created, updated, commented.ticket):
+                assert "number" in receipt.model_dump() and receipt.number is None
         events = factory.tickets.list_events(own.id, created.id).items
         assert [event.position for event in events] == [0, 1, 2]
         assert [event.kind for event in events] == ["created", "updated", "comment"]
@@ -157,21 +195,29 @@ async def test_ticket_write_contract(
             get_ticket(factory, caller, created.id)
         )
 
-        filed = _json(
-            await receiver.intake(
-                _json(
-                    TicketIntakeRequest(
-                        workspace_id=current_workspace_id(),
-                        project_id=target.id,
-                        actor=actor,
-                        source_project_id=own.id,
-                        title="Follow up",
-                        description="Please triage",
+        with recorded_statements(db_uri) as statements:
+            filed = _json(
+                await receiver.intake(
+                    _json(
+                        TicketIntakeRequest(
+                            workspace_id=current_workspace_id(),
+                            project_id=target.id,
+                            actor=actor,
+                            source_project_id=own.id,
+                            title="Follow up",
+                            description="Please triage",
+                        )
                     )
                 )
             )
-        )
         assert isinstance(filed, IntakeReceipt), filed
+        label_reads = [query for query in statements if "FROM conversation_labels" in query]
+        assert label_reads and all(
+            "conversation_labels.key IN" in query.replace('"', "").replace("`", "")
+            for query in label_reads
+        )
+        unprojected = factory.session_conversation(session_id)
+        assert unprojected is not None and "unrelated" in unprojected.labels
         assert filed.model_dump() == {
             "object": "project.intake_ticket",
             "project_id": target.id,
@@ -184,6 +230,9 @@ async def test_ticket_write_contract(
         assert intake_ticket is not None and intake_ticket.requested_by == derived_user
         audit = read_audit(factory, target, after=None, limit=10)
         assert [event["filed_for"] for event in audit["data"]] == [derived_user]
+
+        if turn_user is not None or not numbers_ready:
+            return
 
         missing = _json(
             await receiver.update(
@@ -270,6 +319,7 @@ async def test_ticket_write_contract(
         "agent-identity",
         "project",
         "workspace",
+        "owner-truncated",
     ],
 )
 async def test_ticket_write_refuses_changed_authority(db_uri: str, authority: str) -> None:
@@ -279,6 +329,7 @@ async def test_ticket_write_refuses_changed_authority(db_uri: str, authority: st
         own = board.project()
         destination = own
         session_id = board.lead(own)
+        SqlAlchemyPermissionStore(db_uri).grant(OWNER, session_id, LEVEL_OWNER)
         user_id = OWNER
         identity_id = LEAD_IDENTITY_UUID
         workspace_id = current_workspace_id()
@@ -295,6 +346,20 @@ async def test_ticket_write_refuses_changed_authority(db_uri: str, authority: st
             destination = board.project()
         elif authority == "workspace":
             workspace_id += 1
+        elif authority == "owner-truncated":
+            with factory.tickets._engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlSessionPermission),
+                    [
+                        {
+                            "workspace_id": workspace_id,
+                            "conversation_id": session_id,
+                            "user_id": f"member{index}@example.com",
+                            "level": LEVEL_READ,
+                        }
+                        for index in range(100)
+                    ],
+                )
 
         with recorded_statements(db_uri) as statements:
             refused = _json(

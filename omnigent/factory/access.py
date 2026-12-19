@@ -108,7 +108,7 @@ def agent_caller(
     if conversation is not None and conversation.id != source_session_id:
         raise not_found()
     source = conversation or (
-        store.get_conversation(source_session_id) if store is not None else None
+        factory.session_conversation(source_session_id) if store is not None else None
     )
     if source is None or source.archived:
         raise not_found()

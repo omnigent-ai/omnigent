@@ -273,7 +273,7 @@ class TicketReceipt(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     id: str
-    number: int
+    number: int | None
     title: str
     stage_id: str
     labels: list[dict[str, JsonValue]]

@@ -132,7 +132,7 @@ def authorize_lead(
     own, target = preflight(factory, source, target_id)
     # Re-read the session: a cached tool conversation may predate a role rollover.
     store = factory.conversation_store
-    current = store.get_conversation(source.id) if store is not None else None
+    current = factory.session_conversation(source.id) if store is not None else None
     if current is None or current.project_id != own.id or current.archived:
         raise _refused()
     user_id = (actor or {}).get("run_as") or None
