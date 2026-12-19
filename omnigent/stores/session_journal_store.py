@@ -724,43 +724,64 @@ class SessionJournalStore:
     def run_latest_plans(self, plans: Sequence[JournalEntry]) -> list[JournalEntry]:
         """Each run's latest plan before the next invocation, in input order.
 
-        One indexed lookup per run keeps replans while isolating later runs.
+        Batches indexed single-row lookups while isolating later runs.
         The starting entries still identify the runs and guard their actions.
         """
+        if not plans:
+            return []
         entries = SqlSessionJournalEntry
-        rows: list[SqlSessionJournalEntry | None] = []
+        rows: list[SqlSessionJournalEntry | Row[Any] | None] = [None] * len(plans)
+        # Each probe uses 12 SQLite/D1 binds, including both boundaries and its input index.
+        batch_size = min(
+            self._run_boundary_batch_size, 7 if self._dialect == "cloudflare_d1" else 50
+        )
         with self._session("read_run_latest_plans") as session:
-            for plan in plans:
-                next_boundary = (
-                    _using(
-                        select(func.min(entries.position)).where(
-                            entries.workspace_id == current_workspace_id(),
-                            entries.conversation_id == plan.conversation_id,
-                            entries.kind == _PLAN_STATUS_KIND,
-                            entries.position > plan.position,
-                        ),
-                        "ix_session_journal_entries_kind",
-                    )
-                    .correlate(None)
-                    .scalar_subquery()
-                )
-                row = session.execute(
-                    _using(
-                        select(entries)
-                        .prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
-                        .where(
-                            entries.workspace_id == current_workspace_id(),
-                            entries.conversation_id == plan.conversation_id,
-                            entries.kind == _PLAN_KIND,
-                            entries.position >= plan.position,
-                            entries.position < func.coalesce(next_boundary, JOURNAL_MAX_ENTRIES),
+            for batch in batched(enumerate(plans), batch_size):
+                probes = []
+                for _, plan in batch:
+                    next_boundary = (
+                        _using(
+                            select(func.min(entries.position)).where(
+                                entries.workspace_id == current_workspace_id(),
+                                entries.conversation_id == plan.conversation_id,
+                                entries.kind == _PLAN_STATUS_KIND,
+                                entries.position > plan.position,
+                            ),
+                            "ix_session_journal_entries_kind",
                         )
-                        .order_by(entries.position.desc())
-                        .limit(1),
-                        "ix_session_journal_entries_kind",
+                        .correlate(None)
+                        .scalar_subquery()
                     )
-                ).scalar_one_or_none()
-                rows.append(row)
+                    probes.append(
+                        _using(
+                            select(entries)
+                            .prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
+                            .where(
+                                entries.workspace_id == current_workspace_id(),
+                                entries.conversation_id == plan.conversation_id,
+                                entries.kind == _PLAN_KIND,
+                                entries.position >= plan.position,
+                                entries.position
+                                < func.coalesce(next_boundary, JOURNAL_MAX_ENTRIES),
+                            )
+                            .order_by(entries.position.desc())
+                            .limit(1),
+                            "ix_session_journal_entries_kind",
+                        )
+                    )
+                if len(batch) == 1:
+                    rows[batch[0][0]] = session.execute(probes[0]).scalar_one_or_none()
+                    continue
+                # SQLite requires each compound member's LIMIT inside a subquery.
+                members = [
+                    select(probe.add_columns(literal(index).label("input_index")).subquery())
+                    for (index, _), probe in zip(batch, probes, strict=True)
+                ]
+                members[0] = members[0].prefix_with(
+                    "/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql"
+                )
+                for row in session.execute(union_all(*members)):
+                    rows[row.input_index] = row
             found = iter(self._entries([row for row in rows if row is not None]))
         return [
             plan if row is None else next(found) for plan, row in zip(plans, rows, strict=True)
