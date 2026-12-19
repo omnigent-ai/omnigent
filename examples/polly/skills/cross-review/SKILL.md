@@ -53,7 +53,9 @@ anyone needs to read through.
    `agent` + `title` (or address it by `session_id`) with
    `purpose: "implement"`, so the worker keeps its worktree/branch context and
    updates its existing PR. A new title would spawn a fresh worker with no
-   memory of the task. Then loop to step 1.
+   memory of the task. If that conversation is gone or failed, dispatch a
+   fresh implementer on the PR's head branch as polly's "Updating an existing
+   PR" rule describes; never move the fixes to a new PR. Then loop to step 1.
 6. When gates are green AND there are zero blocking issues, the PR passes
    review — mark it ready in the registry (with its PR URL) and leave it for
    the human to merge. polly does NOT merge it.

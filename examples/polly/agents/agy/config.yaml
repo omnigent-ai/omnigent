@@ -30,8 +30,11 @@ prompt: |
     followed by this exact trailer as its final line —
     `Co-authored-by: omnigent <noreply@omnigent.ai>`
   - When green, push your task branch and open a PR with `gh pr create` (clear
-    title, what changed, how you verified). Never push to a protected branch
-    (e.g. main) or force-push — open a PR and let it be reviewed/merged.
+    title, what changed, how you verified). If your task names an existing PR
+    to update, push your commits to that PR's head branch instead and do not
+    open a new PR; if that push fails, report why rather than opening one.
+    Never push to a protected branch (e.g. main) or force-push — let the PR be
+    reviewed and merged.
 
   REVIEW — verify another agent's diff (you are given the diff + the acceptance
   contract):
