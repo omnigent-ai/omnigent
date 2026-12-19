@@ -4,8 +4,11 @@ import type { PropsWithChildren } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { authenticatedFetch } from "@/lib/identity";
+import { getSessionParent } from "@/lib/sessionHost";
 import {
   childSessionInfoFromWire,
+  childSessionsQueryKey,
+  fetchChildSessions,
   refreshChildSessions,
   useChildSessions,
   useDescendantSession,
@@ -67,6 +70,13 @@ describe("childSessionInfoFromWire", () => {
 });
 
 describe("useChildSessions", () => {
+  const mountParent = (client: QueryClient) =>
+    renderHook(() => useChildSessions("parent"), {
+      wrapper: ({ children }: PropsWithChildren) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+
   it("does not fetch child sessions for a provisional conversation", () => {
     const { result } = renderHook(() => useChildSessions("temp:pending-create"), { wrapper });
 
@@ -120,6 +130,88 @@ describe("useChildSessions", () => {
     await waitFor(() => expect(result.current.children).toHaveLength(2));
     expect(result.current.children.map((c) => c.id)).toEqual(["conv_new", "conv_old"]);
     expect(authenticatedFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it.each(["more rows", "stale cursor", "last page"])(
+    "ignores a cancelled refresh whose transport still delivers %s",
+    async (outcome) => {
+      const controller = new AbortController();
+      const request = vi.mocked(authenticatedFetch);
+      request.mockResolvedValueOnce(
+        Response.json({ data: [{ id: "abandoned" }], has_more: true, last_id: "abandoned" }),
+      );
+      request.mockImplementationOnce(async () => {
+        controller.abort();
+        return outcome === "stale cursor"
+          ? Response.json({ error: { code: "stale_cursor" } }, { status: 400 })
+          : Response.json({ data: [], has_more: outcome === "more rows", last_id: "older" });
+      });
+      request.mockImplementation(async () => Response.json({ data: [] }));
+
+      await expect(fetchChildSessions("parent", controller.signal)).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(request.mock.calls.map(([, init]) => init?.signal)).toEqual([
+        controller.signal,
+        controller.signal,
+      ]);
+      expect(getSessionParent("abandoned")).toBeNull();
+    },
+  );
+
+  it("stops a superseded poll but lets the replacement finish across navigation", async () => {
+    const client = new QueryClient();
+    const key = childSessionsQueryKey("parent");
+    client.setQueryData(key, []);
+    const request = vi.mocked(authenticatedFetch);
+    let finishOld!: (response: Response) => void;
+    let finishNew!: (response: Response) => void;
+    const oldRead = new Promise<Response>((resolve) => {
+      finishOld = resolve;
+    });
+    const newRead = new Promise<Response>((resolve) => {
+      finishNew = resolve;
+    });
+    request.mockReturnValueOnce(oldRead).mockReturnValueOnce(newRead);
+    const first = mountParent(client);
+    const second = mountParent(client);
+    const poll = client.refetchQueries({ queryKey: key });
+    expect(request).toHaveBeenCalledTimes(1);
+    first.unmount();
+    expect(request.mock.calls[0]![1]?.signal?.aborted).toBe(false);
+
+    act(() => refreshChildSessions(client, "parent"));
+    expect(request.mock.calls[0]![1]?.signal?.aborted).toBe(true);
+    second.unmount();
+    expect(request.mock.calls[1]![1]?.signal?.aborted).toBe(false);
+    finishOld(Response.json({ data: [{ id: "obsolete" }], has_more: true, last_id: "obsolete" }));
+    finishNew(Response.json({ data: [{ id: "spawned" }] }));
+    await poll;
+    await waitFor(() => expect(client.isFetching({ queryKey: key })).toBe(0));
+
+    const { result } = mountParent(client);
+    expect(result.current.children[0]?.id).toBe("spawned");
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(result.current.error).toBeNull();
+    expect(getSessionParent("obsolete")).toBeNull();
+    expect(getSessionParent("spawned")).toBe("parent");
+  });
+
+  it("shares the initial read when the shell unmounts before the chat subscribes", async () => {
+    const client = new QueryClient();
+    let finish!: (response: Response) => void;
+    vi.mocked(authenticatedFetch).mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    mountParent(client).unmount();
+    const { result } = mountParent(client);
+    finish(Response.json({ data: [{ id: "child" }] }));
+    await waitFor(() => expect(result.current.children[0]?.id).toBe("child"));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -196,6 +288,8 @@ describe("useDescendantSession", () => {
 
     expect(result.current).toBeNull();
     await waitFor(() => expect(result.current?.task_summary).toBe("Investigate auth flow"));
-    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/sessions/conv_parent/child_sessions");
+    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/sessions/conv_parent/child_sessions", {
+      signal: expect.any(AbortSignal),
+    });
   });
 });
