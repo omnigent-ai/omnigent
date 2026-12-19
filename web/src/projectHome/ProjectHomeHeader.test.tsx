@@ -1,7 +1,7 @@
 // Project headers preserve permission, navigation and search behavior across Factory states.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -125,6 +125,16 @@ afterEach(() => {
 });
 
 describe("ProjectHomeTitle", () => {
+  function TitleSubject({ showActions }: { showActions: boolean }) {
+    const location = useLocation();
+    if (!location.pathname.startsWith("/projects/")) return null;
+    return (
+      <>
+        <ProjectHomeTitle projectName={decodeURIComponent(location.pathname.split("/").at(-1)!)} />
+        {showActions && <ProjectHomeHeaderActions projectName="Payments" />}
+      </>
+    );
+  }
   function ProjectIdentity() {
     const { projectId } = useFactoryProject("Payments");
     return <output data-testid="resolved-project">{projectId}</output>;
@@ -135,11 +145,13 @@ describe("ProjectHomeTitle", () => {
     factoryAvailable = false,
     loading = false,
     showActions = false,
+    destination,
   }: {
     sharedLevel?: number;
     factoryAvailable?: boolean;
     loading?: boolean;
     showActions?: boolean;
+    destination?: string;
   } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(["projects"], mocks.projects);
@@ -165,8 +177,8 @@ describe("ProjectHomeTitle", () => {
         >
           <MemoryRouter initialEntries={["/projects/Payments"]}>
             <TooltipProvider>
-              <ProjectHomeTitle projectName="Payments" />
-              {showActions && <ProjectHomeHeaderActions projectName="Payments" />}
+              <TitleSubject showActions={showActions} />
+              {destination && <Link to={destination}>Navigate elsewhere</Link>}
             </TooltipProvider>
             <LocationProbe />
             <ProjectIdentity />
@@ -180,11 +192,13 @@ describe("ProjectHomeTitle", () => {
   function serveProject({
     renameError = false,
     leadSession = null,
-  }: { renameError?: boolean; leadSession?: string | null } = {}) {
-    const state = { name: "Payments" };
+    level = 4,
+  }: { renameError?: boolean; leadSession?: string | null; level?: number } = {}) {
+    const state = { name: "Payments", renameGate: null as Promise<void> | null };
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/v1/projects/project-1" && init?.method === "PATCH") {
+        if (state.renameGate) await state.renameGate;
         if (renameError)
           return Response.json({ error: { message: "Name is already in use" } }, { status: 409 });
         state.name = (JSON.parse(String(init.body)) as { name: string }).name;
@@ -192,7 +206,7 @@ describe("ProjectHomeTitle", () => {
       }
       if (url.pathname === "/v1/sessions") return Response.json({ data: [], has_more: false });
       if (url.pathname === "/v1/projects/project-1/factory")
-        return Response.json({ permission_level: 4, stages: { stages: [] } });
+        return Response.json({ permission_level: level, stages: { stages: [] } });
       if (url.pathname === "/v1/projects/project-1/identities")
         return Response.json({
           data: [
@@ -225,7 +239,39 @@ describe("ProjectHomeTitle", () => {
         "/projects/Billing%20%26%20Payments",
       ),
     );
+    if (via === "enter") {
+      const savedTitle = screen.getByRole("button", { name: "Billing & Payments" });
+      expect(savedTitle).toBeEnabled();
+      expect(savedTitle).toHaveFocus();
+    }
   });
+
+  it.each([
+    ["/projects/Reports?tab=summary", "/projects/Reports?tab=summary"],
+    ["/c/another-session", "/c/another-session"],
+    ["/projects/Payments?tab=summary", "/projects/Billing?tab=summary"],
+    ["/projects/Payments?projectId=other-project", "/projects/Payments?projectId=other-project"],
+  ])(
+    "keeps the current destination when a pending rename settles (%s)",
+    async (destination, expected) => {
+      const state = serveProject();
+      let finishRename!: () => void;
+      state.renameGate = new Promise<void>((resolve) => {
+        finishRename = resolve;
+      });
+      renderTitle({ destination });
+      fireEvent.click(screen.getByRole("button", { name: "Payments" }));
+      const input = screen.getByRole("textbox", { name: "Project name" });
+      fireEvent.change(input, { target: { value: "Billing" } });
+      fireEvent.blur(input);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Payments" })).toBeDisabled());
+      fireEvent.click(screen.getByRole("link", { name: "Navigate elsewhere" }));
+      await waitFor(() => expect(screen.getByTestId("location").textContent).toBe(destination));
+      await act(async () => finishRename());
+      await waitFor(() => expect(state.name).toBe("Billing"));
+      await waitFor(() => expect(screen.getByTestId("location").textContent).toBe(expected));
+    },
+  );
 
   it("cancels a title edit with Escape and ignores an empty name", async () => {
     const state = serveProject();
@@ -236,6 +282,7 @@ describe("ProjectHomeTitle", () => {
     await act(async () => fireEvent.keyDown(input, { key: "Escape" }));
     expect(screen.queryByRole("textbox", { name: "Project name" })).toBeNull();
     expect(screen.getByRole("heading", { name: "Payments" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Payments" })).toHaveFocus();
     fireEvent.click(screen.getByRole("button", { name: "Payments" }));
     input = screen.getByRole("textbox", { name: "Project name" });
     fireEvent.change(input, { target: { value: "   " } });
@@ -253,9 +300,34 @@ describe("ProjectHomeTitle", () => {
     fireEvent.change(input, { target: { value: "Billing" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(await screen.findByRole("alert")).toHaveTextContent("Name is already in use");
+    expect(screen.getByRole("button", { name: "Payments" })).toHaveFocus();
     expect(screen.getByRole("heading", { name: "Payments" })).toBeInTheDocument();
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
   });
+
+  it.each([false, true])(
+    "keeps a Viewer’s desktop actions without a primary Lead chat (owned: %s)",
+    async (owned) => {
+      serveProject({ leadSession: "session-lead", level: 1 });
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      if (!owned) mocks.projects = [];
+      renderTitle({
+        factoryAvailable: true,
+        showActions: true,
+        sharedLevel: owned ? undefined : 1,
+      });
+      if (owned) {
+        const newSession = await screen.findByRole("button", { name: "New session" });
+        fireEvent.click(newSession);
+        expect(useProjectComposerStore.getState().open).toBe(true);
+      } else {
+        expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+      }
+      expect(screen.queryByRole("button", { name: "Chat with Coordinator" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+    },
+  );
 
   it.each(["session-lead", null])(
     "prioritizes the desktop Lead action only with a session (%s)",

@@ -40,7 +40,8 @@ import { isSupersededWrite } from "@/lib/supersededWrite";
 import { showToast } from "@/components/ui/toast";
 import { InlineRenameInput } from "@/shell/InlineRenameInput";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import { useStableCallback } from "@/hooks/useStableCallback";
+import { useLocation, useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { canManageShares, type FactoryStage } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
@@ -52,8 +53,8 @@ import {
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_ID_PARAM,
   PROJECT_PANEL_SESSION_PARAM,
-  PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   projectHomePath,
+  projectNameFromHomePath,
   projectToolSearch,
 } from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
@@ -133,6 +134,31 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
   const serverInfo = useServerInfo();
   const { owner, projectId: factoryProjectId, betaAvailable } = useFactoryProject(projectName);
   const [searchParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const mounted = useRef(false);
+  const restoreTitleFocus = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const onRenamed = useStableCallback(
+    (oldName: string, newName: string, renamedId: string | null) => {
+      const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+      if (
+        !mounted.current ||
+        projectNameFromHomePath(location.pathname) !== oldName ||
+        (currentId !== null && currentId !== renamedId)
+      )
+        return;
+      void navigate(
+        { pathname: projectHomePath(newName), search: location.search },
+        { replace: true },
+      );
+    },
+  );
   const canEditIcon =
     (serverInfo !== "loading" && !factoryFeature && !searchParams.has(PROJECT_ID_PARAM)) || owner;
   if (isMobile) return <h1 className="sr-only">{projectName}</h1>;
@@ -157,6 +183,8 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
         projectId={projectId}
         projectName={projectName}
         canRename={canEditIcon}
+        onRenamed={onRenamed}
+        restoreFocus={restoreTitleFocus}
       />
       <div
         className={cn(
@@ -177,23 +205,27 @@ function ProjectHomeName({
   projectId,
   projectName,
   canRename,
+  onRenamed,
+  restoreFocus,
 }: {
   projectId: string | null;
   projectName: string;
   canRename: boolean;
+  onRenamed: (oldName: string, newName: string, projectId: string | null) => void;
+  restoreFocus: { current: boolean };
 }) {
   const rename = useRenameProject();
-  const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
   const [editing, setEditing] = useState(false);
   const [savedName, setSavedName] = useState(projectName);
   const titleButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!restoreFocus.current || editing || rename.isPending || !titleButton.current) return;
+    restoreFocus.current = false;
+    if (document.activeElement === document.body) titleButton.current.focus();
+  });
   const renamed = (newName: string) => {
     setSavedName(newName);
-    void navigate(
-      { pathname: projectHomePath(newName), search: `?${searchParams}` },
-      { replace: true },
-    );
+    onRenamed(savedName, newName, projectId);
   };
   const commit = async (value: string) => {
     setEditing(false);
@@ -217,18 +249,22 @@ function ProjectHomeName({
             initialValue={savedName}
             ariaLabel="Project name"
             onCommit={(value, via) => {
+              restoreFocus.current = via === "enter";
               void commit(value);
-              if (via === "enter") requestAnimationFrame(() => titleButton.current?.focus());
             }}
             onCancel={() => {
+              restoreFocus.current = true;
               setEditing(false);
-              requestAnimationFrame(() => titleButton.current?.focus());
             }}
             className="w-full min-w-0 rounded-sm bg-transparent outline-none focus-visible:ring-1 focus-visible:ring-ring/60"
           />
         ) : canRename ? (
           <button
-            ref={titleButton}
+            ref={(button) => {
+              if (button === null && document.activeElement === titleButton.current)
+                restoreFocus.current = true;
+              titleButton.current = button;
+            }}
             type="button"
             disabled={rename.isPending}
             onClick={() => {
@@ -272,7 +308,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
-  if (projectId !== null && !isMobile) {
+  if (projectId !== null && !isMobile && canEdit) {
     createAction = (
       <FactoryHeaderBoardActions
         key={projectId}
@@ -338,7 +374,7 @@ function FactoryHeaderBoardActions({
     enabled: boardOpen,
     onOpen: closeComposer,
   });
-  const hasLead = boardOpen && lead !== null && Boolean(sessionId);
+  const hasLead = canEdit && boardOpen && lead !== null && Boolean(sessionId);
   return (
     <>
       {hasLead && (
@@ -347,7 +383,8 @@ function FactoryHeaderBoardActions({
           size="sm"
           aria-expanded={open}
           aria-controls={open ? "project-session-panel" : undefined}
-          {...{ [PROJECT_LEAD_TRIGGER_ATTRIBUTE]: "" }}
+          className="min-w-0 max-w-56"
+          title={`Chat with ${lead.name}`}
           onClick={() => {
             if (open) {
               closeComposer();
@@ -359,7 +396,7 @@ function FactoryHeaderBoardActions({
             } else void toggle();
           }}
         >
-          <MessageCircleIcon /> Chat with {lead.name}
+          <MessageCircleIcon /> <span className="truncate">Chat with {lead.name}</span>
         </Button>
       )}
       {canEdit && (
