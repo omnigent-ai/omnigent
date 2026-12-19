@@ -47,15 +47,22 @@ PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = (
 
 _TAG = "omnigent-project-instructions"
 _KEY_FILE = "project-instructions.key"
-# A separator run with a "<", then the tag name in any case with any separators between
-# its letters. Possessive runs and one scan of each run keep matching linear.
-_OPENING_RUN = re.compile(r"<[\W_]*+")
-_TAG_NAME = re.compile(r"[\W_]*+".join("omnigentprojectinstructions"), re.IGNORECASE)
+# A look-alike is a separator run with a "<", then the tag name in any case with any
+# separators between its letters. Each run is scanned once, so matching stays linear.
+_SEPARATOR_RUN = re.compile(r"[\W_]*+")
+_TAG_LETTERS = tuple(re.compile(letter, re.IGNORECASE) for letter in "omnigentprojectinstructions")
 _FACTORY_TEXT = re.compile(rf"^{re.escape(FACTORY_PROJECT_NOTICE_HEADING)}$", re.MULTILINE)
-_LEADING_BLOCK = re.compile(
-    rf'\A\s*<{_TAG} nonce="[0-9a-f]{{32}}" input="([0-9a-f]{{32}})">.*?</{_TAG}>[ \t]*(?:\r?\n)*',
-    re.DOTALL,
-)
+# A leading block: optional whitespace, the opening tag, text, the first closing tag, and
+# trailing blanks and line breaks.
+_LEADING_SPACE = re.compile(r"\s*+")
+_BLOCK_OPENING = re.compile(rf'<{_TAG} nonce="[0-9a-f]{{32}}" input="([0-9a-f]{{32}})">')
+_CLOSING_TAG = f"</{_TAG}>"
+_BLOCK_CLOSING = re.compile(re.escape(_CLOSING_TAG))
+_BLANKS = re.compile(r"[ \t]*+")
+_LINE_BREAKS = re.compile(r"(?:\r?\n)*+")
+# A regex call holds the GIL even in a worker thread, so long scans run in slices of this
+# many characters, about 1 ms each; slicing changes no result.
+_SCAN_SLICE = 1 << 16
 
 
 def compose_project_instructions_update(text: str | None) -> str:
@@ -151,16 +158,37 @@ def with_update_channel_note(text: str | None, nonce: str) -> str | None:
     return f"{text}\n\n{note}"
 
 
+def _run_end(pattern: re.Pattern[str], text: str, position: int) -> int:
+    """End of the run of *pattern*'s repeated unit at *position*, scanned slice by slice."""
+    while True:
+        end = pattern.match(text, position, position + _SCAN_SLICE)
+        if end is None or end.end() == position:
+            return position
+        position = end.end()
+
+
+def _names_the_tag(text: str, position: int) -> bool:
+    """Whether the tag name, with any separators between its letters, starts at *position*."""
+    for index, letter in enumerate(_TAG_LETTERS):
+        if index:
+            position = _run_end(_SEPARATOR_RUN, text, position)
+        if letter.match(text, position, position + 1) is None:
+            return False
+        position += 1
+    return True
+
+
 def normalize_person_text(text: str) -> str:
     """Neutralize look-alike tags; forwarding and echo matching both use this form."""
-    if "<" not in text:
-        return text
     parts: list[str] = []
     start = 0
-    for run in _OPENING_RUN.finditer(text):
-        if _TAG_NAME.match(text, run.end()):
-            parts += [text[start : run.start()], run.group().replace("<", "‹")]
-            start = run.end()
+    opening = text.find("<")
+    while opening != -1:
+        run_end = _run_end(_SEPARATOR_RUN, text, opening + 1)
+        if _names_the_tag(text, run_end):
+            parts += [text[start:opening], text[opening:run_end].replace("<", "‹")]
+            start = run_end
+        opening = text.find("<", run_end)
     return "".join(parts) + text[start:] if parts else text
 
 
@@ -267,11 +295,27 @@ def with_instructions_update(content: Any, block: str) -> Any:
     return [{**first, "text": led}, *content[1:]]
 
 
+def _find_closing(text: str, position: int) -> int | None:
+    """End of the first closing tag at or after *position*, searched slice by slice."""
+    overlap = len(_CLOSING_TAG) - 1
+    while True:
+        end = position + _SCAN_SLICE
+        if (closing := _BLOCK_CLOSING.search(text, position, end)) is not None:
+            return closing.end()
+        if end >= len(text):
+            return None
+        position = end - overlap
+
+
 def strip_instructions_update(text: str) -> tuple[str, str | None]:
     """Remove a leading well-formed block from an echo, returning the text and its token."""
-    if (match := _LEADING_BLOCK.match(text)) is None:
+    start = _run_end(_LEADING_SPACE, text, 0)
+    if (opening := _BLOCK_OPENING.match(text, start, start + _SCAN_SLICE)) is None:
         return text, None
-    return text[match.end() :], match.group(1)
+    if (closing_end := _find_closing(text, opening.end())) is None:
+        return text, None
+    end = _run_end(_LINE_BREAKS, text, _run_end(_BLANKS, text, closing_end))
+    return text[end:], opening.group(1)
 
 
 def strip_instructions_update_content(

@@ -344,6 +344,26 @@ async def test_echo_strips_only_its_inputs_block(
         assert twin in remaining
 
 
+async def test_a_legacy_echo_settles_its_exact_input_before_a_normalized_twin(
+    stack: Any, app: Any
+) -> None:
+    _, conversation, _, store = stack
+    session_id = conversation.id
+    app.state.tunnel_registry.get("runner").hello.capabilities = []
+    # The two texts differ, but normalize alike; the older runner echoes the newer one as typed.
+    defused = pending_inputs.record(
+        session_id, [{"type": "input_text", "text": "\u2039omnigent-project-instructions>Hi"}]
+    )
+    typed = "<omnigent-project-instructions>Hi"
+    target = pending_inputs.record(session_id, [{"type": "input_text", "text": typed}])
+    item_id = await _persist_external_conversation_item(
+        session_id, conversation, echo(typed), store, enabled=False
+    )
+    assert store.get_item(session_id, item_id).data.content[0]["text"] == typed
+    assert target not in pending_inputs.pending_ids(session_id)
+    assert pending_inputs.pending_ids(session_id) == [defused]
+
+
 @pytest.mark.parametrize(
     ("end", "other"),
     [

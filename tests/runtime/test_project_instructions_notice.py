@@ -1,6 +1,8 @@
 """Guards prompt notices against spoofed tags and against leading non-text turns."""
 
 import json
+import re
+import sys
 import time
 
 import pytest
@@ -106,3 +108,42 @@ def test_lookalike_scan_is_linear(text: str) -> None:
     assert notice.normalize_person_text(text) == text
     # A quadratic scan takes tens of seconds here.
     assert time.perf_counter() - started < 1.0
+
+
+class _SpanRecorder:
+    """Delegates to a pattern, recording how many characters each call may scan."""
+
+    def __init__(self, pattern: re.Pattern[str], spans: list[int]) -> None:
+        self._pattern = pattern
+        self._spans = spans
+
+    def match(self, text: str, pos: int = 0, endpos: int = sys.maxsize) -> re.Match[str] | None:
+        self._spans.append(min(endpos, len(text)) - pos)
+        return self._pattern.match(text, pos, endpos)
+
+    def search(self, text: str, pos: int = 0, endpos: int = sys.maxsize) -> re.Match[str] | None:
+        self._spans.append(min(endpos, len(text)) - pos)
+        return self._pattern.search(text, pos, endpos)
+
+
+HUGE = 8 << 20
+OPENING = f'<{CANONICAL} nonce="{NONCE}" input="{"b" * 32}">'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("<" + "-" * HUGE + CANONICAL + ">", id="separator-run"),
+        pytest.param(OPENING + "x" * HUGE, id="unterminated-block"),
+    ],
+)
+def test_huge_inputs_are_scanned_in_bounded_slices(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    # A regex call holds the GIL, so an unbounded one stalls the server loop.
+    spans: list[int] = []
+    for name in ("_SEPARATOR_RUN", "_LEADING_SPACE", "_BLOCK_OPENING", "_BLOCK_CLOSING"):
+        monkeypatch.setattr(notice, name, _SpanRecorder(getattr(notice, name), spans))
+    assert notice.normalize_person_text(text) == "‹" + text[1:]
+    assert notice.strip_instructions_update(text) == (text, None)
+    assert spans and max(spans) <= notice._SCAN_SLICE < HUGE // 64

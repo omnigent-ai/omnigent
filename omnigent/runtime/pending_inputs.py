@@ -1088,8 +1088,8 @@ class EchoSnapshot:
     """A conversation's queued inputs and their cached forms, listed on the loop."""
 
     text_normalizer: Callable[[str], str]
-    # (pending id, content, cached comparable form or None) per queued input.
-    entries: tuple[tuple[str, list[dict[str, Any]], str | None], ...]
+    # (pending id, content, cached normalized form, cached raw form) per queued input.
+    entries: tuple[tuple[str, list[dict[str, Any]], str | None, str | None], ...]
 
 
 @dataclass(frozen=True)
@@ -1102,6 +1102,9 @@ class EchoForms:
     text_normalizer: Callable[[str], str]
     # Forms computed for snapshot entries that had none; stored by resolve_matching_text.
     entry_forms: dict[str, str]
+    # The un-normalized forms, compared first so a lossy normalization can't pick a twin.
+    raw_needle: str
+    raw_entry_forms: dict[str, str]
 
 
 def echo_snapshot(conversation_id: str, text_normalizer: Callable[[str], str]) -> EchoSnapshot:
@@ -1111,7 +1114,12 @@ def echo_snapshot(conversation_id: str, text_normalizer: Callable[[str], str]) -
         return EchoSnapshot(
             text_normalizer,
             tuple(
-                (pid, entry.content, entry.comparable_texts.get(text_normalizer))
+                (
+                    pid,
+                    entry.content,
+                    entry.comparable_texts.get(text_normalizer),
+                    entry.comparable_texts.get(None),
+                )
                 for pid, entry in entries.items()
             ),
         )
@@ -1126,19 +1134,26 @@ def prepare_echo(snapshot: EchoSnapshot, text: str) -> EchoForms:
     def comparable(value: str) -> str:
         return _collapse_whitespace(snapshot.text_normalizer(value))
 
-    counts = {_attachment_count(content) for _pid, content, _form in snapshot.entries} - {0}
+    counts = {_attachment_count(content) for _pid, content, _form, _raw in snapshot.entries} - {0}
     entry_forms = {
         pid: comparable(_content_text(content))
-        for pid, content, form in snapshot.entries
+        for pid, content, form, _raw in snapshot.entries
         if form is None
+    }
+    raw_entry_forms = {
+        pid: _collapse_whitespace(_content_text(content))
+        for pid, content, _form, raw in snapshot.entries
+        if raw is None
     }
     markers = {count: comparable(_strip_generated_markers(text, count)) for count in counts}
     return EchoForms(
         needle=comparable(text),
         marker_needles=markers,
-        prepared=frozenset(pid for pid, _content, _form in snapshot.entries),
+        prepared=frozenset(pid for pid, _content, _form, _raw in snapshot.entries),
         text_normalizer=snapshot.text_normalizer,
         entry_forms=entry_forms,
+        raw_needle=_collapse_whitespace(text),
+        raw_entry_forms=raw_entry_forms,
     )
 
 
@@ -1202,11 +1217,12 @@ def resolve_matching_text(
     def comparable_text(value: str) -> str:
         return _collapse_whitespace(text_normalizer(value) if text_normalizer else value)
 
-    def entry_text(entry: _Entry) -> str:
+    def entry_text(entry: _Entry, normalizer: Callable[[str], str] | None) -> str:
         # With echo_forms, every candidate's form was computed off the loop by prepare_echo.
-        if (cached := entry.comparable_texts.get(text_normalizer)) is None:
-            cached = comparable_text(_content_text(entry.content))
-            entry.comparable_texts[text_normalizer] = cached
+        if (cached := entry.comparable_texts.get(normalizer)) is None:
+            value = _content_text(entry.content)
+            cached = _collapse_whitespace(normalizer(value) if normalizer else value)
+            entry.comparable_texts[normalizer] = cached
         return cached
 
     marker_needles: dict[int, str] = dict(echo_forms.marker_needles) if echo_forms else {}
@@ -1218,6 +1234,10 @@ def resolve_matching_text(
         return needle
 
     exact_needle = echo_forms.needle if echo_forms else comparable_text(text)
+    if text_normalizer is None:
+        raw_needle = exact_needle
+    else:
+        raw_needle = echo_forms.raw_needle if echo_forms else _collapse_whitespace(text)
     if not exact_needle:
         return MatchedDrain(matched=None, skipped=[])
     with _lock:
@@ -1230,6 +1250,9 @@ def resolve_matching_text(
             for pid, form in echo_forms.entry_forms.items():
                 if (entry := entries.get(pid)) is not None:
                     entry.comparable_texts.setdefault(echo_forms.text_normalizer, form)
+            for pid, form in echo_forms.raw_entry_forms.items():
+                if (entry := entries.get(pid)) is not None:
+                    entry.comparable_texts.setdefault(None, form)
         candidates = list(entries.items() if shell_command else _active_entries(entries, now))
         if echo_forms is not None:
             # An input is queued before its dispatch, so one queued after its echo arrived
@@ -1247,7 +1270,9 @@ def resolve_matching_text(
             candidates = [(pid, entry) for pid, entry in candidates if not entry.retired]
         ordered = [(pid, entry) for pid, entry in candidates if not entry.held]
         texts = [
-            _shell_command_text(entry.content) if shell_command else entry_text(entry)
+            _shell_command_text(entry.content)
+            if shell_command
+            else entry_text(entry, text_normalizer)
             for _pid, entry in ordered
         ]
         # Two passes. An exact (whitespace-collapsed) match first, so two
@@ -1257,7 +1282,15 @@ def resolve_matching_text(
         # of the text, so drop exactly that many from the mirror and compare
         # with the entry's own text — typed marker-like text still counts.
         interrupted = [entry.interrupted for _pid, entry in ordered]
-        match_index = _first_match(texts, exact_needle, interrupted)
+        match_index = None
+        # The raw text owns its echo first: normalizing can make distinct inputs equal.
+        raw_first = text_normalizer is not None and not shell_command
+        if raw_first:
+            raw_texts = [entry_text(entry, None) for _pid, entry in ordered]
+            match_index = _first_match(raw_texts, raw_needle, interrupted)
+            raw_first = match_index is not None
+        if match_index is None:
+            match_index = _first_match(texts, exact_needle, interrupted)
         match_method = "normalized_text"
         if match_index is None:
             match_method = "attachment_normalized_text"
@@ -1274,7 +1307,10 @@ def resolve_matching_text(
         if report_ambiguity:
             matches = 0
             for _pid, entry in candidates:
-                plain = entry_text(entry)
+                if raw_first:
+                    matches += entry_text(entry, None) == raw_needle
+                    continue
+                plain = entry_text(entry, text_normalizer)
                 attachments = _attachment_count(entry.content)
                 if plain == exact_needle or (
                     attachments and plain and marker_needle(attachments) == plain
