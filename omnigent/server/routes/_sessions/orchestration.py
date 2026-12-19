@@ -15615,6 +15615,11 @@ async def _create_session_from_existing_agent(
             child_host_id=body.host_id,
             shares_parent_runner=parent_runner_id is not None,
             conversation_store=conversation_store,
+            factory_active=lambda: (
+                factory_active
+                if factory_active is not None
+                else _worker_factory_active(request, launch_project, _parent_for_routing)
+            ),
         )
     if acp_permission_mode is not None and selected_harness in ACP_PERMISSION_MODES:
         initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
@@ -16215,6 +16220,9 @@ def _create_session_from_bundle(
                 child_host_id=metadata.host_id,
                 shares_parent_runner=runner_id is not None,
                 conversation_store=conversation_store,
+                factory_active=lambda: (
+                    request is not None and _worker_factory_active(request, project, parent)
+                ),
             )
             if _spec_leaves_permission_mode_open(spec)
             else None

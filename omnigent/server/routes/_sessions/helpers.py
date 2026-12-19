@@ -12355,18 +12355,22 @@ def _inherited_parent_acp_permission_mode(
     child_host_id: str | None,
     shares_parent_runner: bool,
     conversation_store: ConversationStore,
+    factory_active: Callable[[], bool],
 ) -> str | None:
     """
     The ACP mode a sub-agent starts in: its Claude Code or ACP parent's exact mode.
 
     A mode that skips approval passes only to a child on the parent's host, as a native
-    creator's does. The caller keeps a child spec's own mode.
+    creator's does, and never in a Factory-active project. The caller keeps a child spec's
+    own mode.
 
     :param parent: The child's parent session, or ``None``.
     :param harness: The child's canonical harness, e.g. ``"antigravity-acp"``.
     :param child_host_id: The host the create names, or ``None`` to follow the runner.
     :param shares_parent_runner: Whether the child runs on the parent's runner.
     :param conversation_store: Store used to find the parent's host.
+    :param factory_active: Whether the child's project has Factory active; called only
+        for a mode that skips approval.
     :returns: The mode, e.g. ``"acceptEdits"``, or ``None`` to keep the agent default.
     """
     from omnigent.native.permission_modes import (
@@ -12392,7 +12396,7 @@ def _inherited_parent_acp_permission_mode(
             if child_host_id is None
             else child_host_id == routing_host_id(parent, conversation_store)
         )
-        if not on_parent_host:
+        if not on_parent_host or factory_active():
             return None
     return mode
 
