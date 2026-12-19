@@ -9705,11 +9705,15 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     const pump = await startIdleCommittedPump(id, snapshotFields);
     pump.sinks[0]!.push(sse("session.status", { conversation_id: id, status: "idle" }));
     await drainAsync();
+    const releaseSnapshot = holdNextSessionSnapshot(id, { servedOnRelease: true });
+
+    reconcileCommittedItems(id);
+    await drainAsync();
+    // The prompt commits after the switch, before the server answers its snapshot read.
     const prompt = { ...userMessage("resp_tui", "typed in the terminal"), created_at: 1_000_105 };
     snapshotFields.updated_at = 1_000_105;
     seedSessionItems(id, [pump.before, prompt]);
-
-    reconcileCommittedItems(id);
+    releaseSnapshot();
     await drainAsync();
     expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([pump.before.id, prompt.id]);
 
@@ -9731,6 +9735,55 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       reply.id,
     ]);
     expect(pump.sinks).toHaveLength(2);
+    await pump.stop();
+  });
+
+  it("runs the switch-to-Chat backfill after the status reconcile already reading", async () => {
+    const id = "conv_switch_mid_reconcile";
+    const snapshotFields: Record<string, unknown> = {
+      active_response_id: null,
+      updated_at: 1_000_100,
+    };
+    const pump = await startIdleCommittedPump(id, snapshotFields);
+    pump.sinks[0]!.push(sse("session.status", { conversation_id: id, status: "idle" }));
+    await drainAsync();
+    const releaseSnapshot = holdNextSessionSnapshot(id);
+    await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    expect(pump.snapshotFetches()).toBe(1);
+    const prompt = { ...userMessage("resp_tui", "typed in the terminal"), created_at: 1_000_105 };
+    snapshotFields.updated_at = 1_000_105;
+    seedSessionItems(id, [pump.before, prompt]);
+
+    reconcileCommittedItems(id);
+    await drainAsync();
+    expect(pump.snapshotFetches()).toBe(1);
+    expect(pump.itemFetches()).toBe(0);
+
+    releaseSnapshot();
+    await drainAsync();
+    expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([pump.before.id, prompt.id]);
+    expect(pump.itemFetches()).toBe(1);
+    expect(pump.sinks).toHaveLength(1);
+    await pump.stop();
+  });
+
+  it("keeps a running turn's stream when a write without an event advances updated_at", async () => {
+    const snapshotFields: Record<string, unknown> = { updated_at: 1_000_100 };
+    const pump = await startMissedEventPump("conv_mid_turn_write", "running", { snapshotFields });
+    pump.bound.set({ pendingUserMessages: [] });
+    await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+
+    snapshotFields.updated_at = 1_000_110;
+    await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+
+    expect(pump.snapshotFetches()).toBe(2);
+    expect(pump.itemFetches()).toBe(0);
+    expect(pump.sinks).toHaveLength(1);
+    expect(pump.bound.get().activeResponse).toMatchObject({
+      responseId: "resp_live",
+      state: "streaming",
+    });
     await pump.stop();
   });
 

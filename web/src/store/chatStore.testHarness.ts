@@ -197,8 +197,8 @@ let sessionTerminalPending: Map<string, boolean>;
 
 /** Hold the next GET of `id`'s session snapshot until the returned release
  *  runs. The response is built when the request is made, so it reflects the
- *  server state at that moment. */
-function holdNextSessionSnapshot(id: string): () => void {
+ *  server state at that moment, unless `servedOnRelease` builds it on release. */
+function holdNextSessionSnapshot(id: string, { servedOnRelease = false } = {}): () => void {
   const route = fetchMock.getMockImplementation()!;
   let release!: () => void;
   const held = new Promise<void>((resolve) => {
@@ -210,9 +210,9 @@ function holdNextSessionSnapshot(id: string): () => void {
     const url = typeof input === "string" ? input : input.toString();
     if (holdNext && snapshotUrl.test(url) && (init?.method ?? "GET") === "GET") {
       holdNext = false;
-      const response = route(input, init);
+      const response = servedOnRelease ? null : route(input, init);
       await held;
-      return response;
+      return response ?? route(input, init);
     }
     return route(input, init);
   });
