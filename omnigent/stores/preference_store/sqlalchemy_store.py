@@ -271,12 +271,25 @@ class SqlAlchemyPreferenceStore:
                 raise OmnigentError(
                     "Preference version is ahead of the server", code=ErrorCode.CONFLICT
                 )
-            for conflict_id in operation.resolves:
-                conflict = read_record(_CONFLICT + conflict_id.hex, PreferenceMutation)
-                if conflict is None or conflict.key != operation.key:
-                    raise OmnigentError(
-                        "Conflict no longer exists for this key", code=ErrorCode.CONFLICT
+            if operation.resolves:
+                conflict_keys = [_CONFLICT + conflict_id.hex for conflict_id in operation.resolves]
+                # The namespace lock serializes writers; each key is a bounded PK lookup.
+                conflicts = dict(
+                    session.execute(
+                        select(SqlPreference.key, type_coerce(SqlPreference.value, LargeBinary))
+                        .where(*scope, SqlPreference.key.in_(conflict_keys))
+                        .with_for_update()
                     )
+                    .tuples()
+                    .all()
+                )
+                for conflict_key in conflict_keys:
+                    raw = conflicts.get(conflict_key)
+                    conflict = None if raw is None else _decode(raw, PreferenceMutation)
+                    if conflict is None or conflict.key != operation.key:
+                        raise OmnigentError(
+                            "Conflict no longer exists for this key", code=ErrorCode.CONFLICT
+                        )
             stale = operation.expected_version != current.version
             if stale and (operation.value != current.value or operation.resolves):
                 if metadata.conflicts >= MAX_CONFLICTS:

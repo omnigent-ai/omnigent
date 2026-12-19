@@ -46,4 +46,29 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason:
       "Credential card's button; its control is passed in as a prop, which the guard can't read.",
   },
+  "src/shell/CliCommandBlock.tsx › CliCommandBlock › Button": {
+    count: 1,
+    reason:
+      "Copy button of the CLI command block the session import panel shows; not in the upstream Settings catalog.",
+  },
+  "src/shell/CliCommandBlock.tsx › InlineCliCode › button": {
+    count: 1,
+    reason:
+      "Copy button of an inline CLI command in the session import panel's error text; not in the upstream Settings catalog.",
+  },
+  "src/shell/ImportSessionsPanel.tsx › ImportErrorDetails › summary": {
+    count: 1,
+    reason:
+      "Session import panel's error details disclosure; not in the upstream Settings catalog.",
+  },
+  "src/shell/ImportSessionsPanel.tsx › ImportSessionsPanel › Link": {
+    count: 1,
+    reason:
+      "Session import panel's link to each newly imported session; not in the upstream Settings catalog.",
+  },
+  "src/shell/ImportSessionsPanel.tsx › ImportSkippedNotice › summary": {
+    count: 1,
+    reason:
+      "Session import panel's skipped-sessions disclosure; not in the upstream Settings catalog.",
+  },
 };

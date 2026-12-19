@@ -93,3 +93,28 @@ agent's device/inode identity and differs from the runner's before allowing the
 fixed relative `host` network provider. That provider is not permission to use
 the host machine's network or grant the `network.host` entitlement. These
 requirements and real CLI CI acceptance remain separate, inactive work.
+
+## Inactive trusted bootstrap
+
+Only pinned tools, protected runner source and an isolated interpreter run during
+setup. RootlessKit uses the existing mapping helpers with `net=none`. The builder
+gets a child user namespace whose UID 0 maps to outer UID 1; no inside ID maps
+to the agent's outer UID 0. Verified builder-owned tool copies are mounted
+read-only. The bootstrap and guard still require a protected, readable runner
+interpreter and its import locations, outside all agent write grants.
+
+The retained outer mapping reads Bubblewrap's own `--info-fd` namespace record
+and opens the recorded child's network namespace. The runner validates that FD
+and admits the supervisor with that independent identity. The supervisor and
+builder must match it before the daemon starts. This proves the common sandbox
+view's network; activation must admit the agent to that same view and start its
+egress relay with the existing CA and credential proxy.
+
+State, policy and socket stay builder-owned and private. A trusted supervisor
+passes a connected socket FD; the agent needs no socket ownership or public
+path. The outer mapping removes state on ordinary exit and startup failure.
+Nothing activates this launcher yet. CI must prove real UID/signal/ptrace/write
+isolation, mapped-owner cleanup, RUN restrictions and uncached allowed/blocked
+HTTPS CLI builds before activation. Agent admission must drop all capabilities
+and install the agent's seccomp; successful lifecycle and SIGKILL recovery also
+belong to activation. The fresh kernel 5.4 run precedes real use.

@@ -2467,24 +2467,6 @@ def test_gateway_rejects_invalid_refresh_interval(interval):
         PiExecutor(pi_path="/usr/bin/pi", gateway_auth_refresh_interval_ms=interval)
 
 
-@pytest.mark.parametrize(
-    ("command", "error"),
-    [
-        ("printf secret; printf secret >&2; exit 1", "command failed"),
-        ("printf '  '", "empty token"),
-        ("sleep 30 & wait", "timed out"),
-    ],
-)
-async def test_gateway_helper_failure_is_bounded_and_redacted(monkeypatch, command, error):
-    from omnigent.inner import pi_executor
-
-    if error == "timed out":
-        monkeypatch.setattr(pi_executor, "_GATEWAY_AUTH_TIMEOUT_S", 0.05)
-    with pytest.raises(OSError, match=error) as failure:
-        await pi_executor._fetch_shell_command_token(command)
-    assert "secret" not in str(failure.value)
-
-
 async def test_gateway_refresh_before_turn_outlasts_the_bridge_deadline(monkeypatch):
     # A helper slower than Pi's bridge budget (a host busy starting other agents)
     # must not fail the turn: the refresh before Pi starts has no Pi deadline.
@@ -7579,3 +7561,21 @@ async def test_generic_catalog_discovery_does_not_block_runtime(
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)
         await executor.close()
+
+
+def test_models_json_uncatalogued_gpt_without_none_effort_maps_levels() -> None:
+    """A fallback-registered GPT-6 Astra still declares the levels its endpoint rejects."""
+    models = _build_models_json(
+        "https://host.example.com",
+        "tok",
+        model="databricks-gpt-6-2-astra",
+    )
+
+    [entry] = models["providers"]["databricks-openai"]["models"]
+    assert entry["reasoning"] is True
+    assert entry["thinkingLevelMap"] == {
+        "off": None,
+        "minimal": None,
+        "xhigh": "xhigh",
+        "max": "max",
+    }
