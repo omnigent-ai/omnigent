@@ -175,7 +175,11 @@ from omnigent.server.routes._errors import (
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
-from omnigent.server.routes._mac_chrome_input import stamp_provenance_tracking, tree_tracked
+from omnigent.server.routes._mac_chrome_input import (
+    foreign_child_labels,
+    stamp_provenance_tracking,
+    tree_tracked,
+)
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
@@ -3143,6 +3147,20 @@ def register_core_routes(
                 validate_branch_name(git_options.branch_name)
             except WorktreeError as exc:
                 raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
+        if parent_conv is not None and await asyncio.to_thread(
+            tree_tracked, parent_conv, conversation_store
+        ):
+            # As on the JSON path: a child by anyone but the tree's owner (a reader may
+            # upload one) reaches the tree through its title and results, so it marks it.
+            if foreign := await foreign_child_labels(
+                parent_conv,
+                user_id,
+                {},
+                multi_user=permission_store is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            ):
+                parsed_metadata.labels = {**(parsed_metadata.labels or {}), **foreign}
 
         async def create(parsed_metadata: SessionCreateMetadata) -> CreatedSessionResponse:
             git_branch: str | None = None

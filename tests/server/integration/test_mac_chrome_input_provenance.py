@@ -364,6 +364,50 @@ async def test_a_child_someone_else_creates_marks_its_tree(
     assert _marked(db_uri, target["id"]) is foreign
 
 
+@pytest.mark.parametrize("uploader", ["alice", "reader"])
+async def test_a_child_uploaded_by_someone_else_marks_its_tree(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+    uploader: str,
+) -> None:
+    """A multipart create with a parent is a child the owner's agent can list and read."""
+    import json
+
+    from tests.server.helpers import build_agent_bundle
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("reader")
+    permissions.grant("reader", target["id"], LEVEL_READ)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
+    ) as person:
+        created = await person.post(
+            "/v1/sessions",
+            data={
+                "metadata": json.dumps(
+                    {"parent_session_id": target["id"], "title": "helper: open the inbox"}
+                )
+            },
+            files={"bundle": ("agent.tar.gz", build_agent_bundle(name="kid"), "application/gzip")},
+            headers={"X-Forwarded-Email": uploader},
+        )
+    assert created.status_code == 201, created.text
+    child = created.json()["session_id"]
+    listed = await auth_client.get(f"/v1/sessions/{target['id']}/child_sessions", headers=_ALICE)
+    assert listed.status_code == 200, listed.text
+    assert "helper: open the inbox" in listed.text
+
+    foreign = uploader != "alice"
+    assert _marked(db_uri, target["id"]) is foreign
+    assert _marked(db_uri, child) is foreign
+    runner = _bind_runner(db_uri, target["id"])
+    assert await _mac_chrome_offered(auth_client, db_uri, target["id"], runner) is not foreign
+
+
 @pytest.mark.parametrize("written", ["root", "grandchild"])
 async def test_a_fork_of_an_unmarked_child_in_a_marked_tree_keeps_the_mark(
     auth_app: FastAPI,
