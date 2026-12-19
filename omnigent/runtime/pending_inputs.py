@@ -805,7 +805,9 @@ def resolve(
         return _drained_input(entry) if entry is not None else None
 
 
-def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput | None:
+def resolve_oldest(
+    conversation_id: str, *, hold: bool = False, only_if_alone: bool = False
+) -> DrainedInput | None:
     """
     Drain the oldest pending entry (FIFO) and return it.
 
@@ -833,6 +835,9 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
     :param hold: Keep the entry in place, marked held, instead of removing it;
         the caller settles it with :func:`release` once the persist landed or
         :func:`restore` if it did not. Entries already held are skipped.
+    :param only_if_alone: Guess only when exactly one live entry is queued. With
+        several saved inputs awaiting their echoes, an echo matching none of them
+        can't be placed by position, since echoes may come late, early or never.
     :returns: The drained :class:`DrainedInput`, or ``None`` when no
         entry was pending, or only held or interrupted ones remain.
     """
@@ -843,16 +848,14 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         if entries is None:
             return None
         # Insertion order = FIFO; the first live, unheld key is the oldest entry.
-        oldest_id = next(
-            (
-                pid
-                for pid, entry in _active_entries(entries, now)
-                if not entry.held and not entry.interrupted
-            ),
-            None,
-        )
-        if oldest_id is None:
+        live = [
+            pid
+            for pid, entry in _active_entries(entries, now)
+            if not entry.held and not entry.interrupted
+        ]
+        if not live or (only_if_alone and len(live) > 1):
             return None
+        oldest_id = live[0]
         entry = entries[oldest_id]
         if hold:
             entry.held = True
@@ -863,22 +866,30 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         return _drained_input(entry)
 
 
-def mark_uncertain(conversation_id: str) -> None:
+def mark_uncertain(conversation_id: str, *, exclude: Iterable[str] = ()) -> int:
     """
     Flag every queued, unheld entry as possibly already mirrored.
 
     Called right after a mirror that matched no entry drained the oldest one
-    by position. The mirror's true owner may be any entry still queued (its
-    text was reformatted beyond what matching normalizes), so those entries
-    can no longer be declared undelivered with confidence: a later match that
-    jumps over them drains them as ``uncertain`` instead of ``skipped``.
+    by position, or was refused that guess. The mirror's true owner may be any
+    entry still queued (its text was reformatted beyond what matching
+    normalizes), so those entries can no longer be declared undelivered with
+    confidence: a later match that jumps over them drains them as ``uncertain``
+    instead of ``skipped``.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :param exclude: Stable ids of entries to leave alone, e.g. saved inputs whose
+        stored rows must settle through their own echo, not an uncertain release.
+    :returns: How many entries were flagged.
     """
+    excluded = frozenset(exclude)
     with _lock:
+        flagged = 0
         for entry in _pending.get(conversation_id, {}).values():
-            if not entry.held:
+            if not entry.held and entry.stable_id not in excluded:
                 entry.uncertain = True
+                flagged += 1
+        return flagged
 
 
 def pending_ids(conversation_id: str) -> list[str]:
