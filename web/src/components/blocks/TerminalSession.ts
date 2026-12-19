@@ -1115,8 +1115,12 @@ export class TerminalSession implements DraftTerminal {
     return () => subscription.dispose();
   }
 
-  /** Paste without Enter, waiting briefly for safe multiline input support. */
-  pasteCommand(text: string, onResult: (error: string | null) => void): () => void {
+  /** Paste, then press Enter when *submit* is set, waiting briefly for safe multiline input support. */
+  pasteCommand(
+    text: string,
+    onResult: (error: string | null) => void,
+    { submit = false }: { submit?: boolean } = {},
+  ): () => void {
     const command = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
     const hasControlCharacters = Array.from(command).some((char) => {
       const code = char.charCodeAt(0);
@@ -1147,6 +1151,7 @@ export class TerminalSession implements DraftTerminal {
         return;
       }
       this.term.paste(command);
+      if (submit) this.term.input("\r", true);
       onResult(null);
     };
     listener = this.term.onWriteParsed(tryPaste);

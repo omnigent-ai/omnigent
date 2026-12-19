@@ -49,12 +49,15 @@ from ._subprocess_lifecycle import await_cleanup_task
 from .agent_env import strip_desktop_session_env
 from .claude_gateway_shim import gateway_body_transform
 from .claude_model_access import ClaudeModelAccess
-from .datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
+from .credential_proxy import prepare_credential_proxy_runtime
+from .datamodel import EgressRuleEntry, OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from .egress import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .os_env import (
     OSEnvironment,
+    _build_credential_proxy_parent_env,
     _copy_tree,
+    _write_credential_proxy_files,
     build_helper_env,
     create_os_environment,
 )
@@ -68,7 +71,12 @@ from .sandbox import (
     with_additional_write_roots,
     with_denied_unix_sockets,
 )
-from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
+from .tcp_egress import (
+    TcpEgressBroker,
+    apply_tcp_egress_env,
+    attach_tcp_egress_to_policy,
+    start_tcp_egress_broker,
+)
 from .terminal_clipboard import TerminalClipboardBridge
 from .terminal_lifecycle import (
     TERMINAL_INSTANCE_ID_ENV,
@@ -90,6 +98,10 @@ logger = logging.getLogger(__name__)
 
 _TMUX_CONFIG_PATH = os.devnull
 _TMUX_CONVERSATION_LINK_OPTION = "@omnigent-conversation-link"
+# Holds the launch directory: ``new-session -c`` would expand a format in the
+# path (e.g. ``#(cmd)``) as a tmux job outside the sandbox, while an option's
+# value is substituted without a second expansion.
+_TMUX_START_DIR_OPTION = "@omnigent-start-dir"
 
 _TMUX_START_ON_ATTACH_CHANNEL = "omnigent-start-on-attach"
 # Each terminal instance lives in a private tmpdir with this prefix
@@ -394,9 +406,35 @@ async def _communicate_or_kill(proc: asyncio.subprocess.Process) -> tuple[bytes,
             await proc.wait()
 
 
+# When this process was last refused a new process for lack of process or thread
+# slots (EAGAIN), on the monotonic clock. Host-wide evidence: the limit is shared
+# by everything the user runs, so a terminal that dies soon after likely hit it too.
+_process_start_refused_at: float | None = None
+
+
+def note_process_start_refusal(exc: OSError) -> None:
+    """Remember an ``EAGAIN`` refusal to start a process, the host's process limit.
+
+    :param exc: The error a process launch raised.
+    """
+    global _process_start_refused_at
+    if exc.errno == errno.EAGAIN:
+        _process_start_refused_at = time.monotonic()
+
+
+def process_start_refused_recently(within_s: float = 300.0) -> bool:
+    """Whether a process launch here was refused with ``EAGAIN`` in the last *within_s* seconds.
+
+    :param within_s: How far back a refusal still counts, e.g. ``300.0``.
+    """
+    refused_at = _process_start_refused_at
+    return refused_at is not None and time.monotonic() - refused_at <= within_s
+
+
 def _tmux_process_start_error(cmd: list[str], exc: OSError) -> RuntimeError:
     """Classify a tmux launch failure without masking permanent errors."""
     detail = f"tmux command could not start: {' '.join(cmd)}: {exc}"
+    note_process_start_refusal(exc)
     if _is_transient_tmux_process_start_error(exc):
         return _TmuxProcessStartError(detail)
     return RuntimeError(detail)
@@ -505,6 +543,21 @@ _SEND_KEYS_LITERAL_CHARS_PER_CALL = 1024
 # The same cap covers the whole launch invocation, setup options included, so a
 # shell-quoted pane command above this size runs from a private script instead.
 _TMUX_INLINE_COMMAND_BYTES = 8192
+
+
+def _tmux_literal_arg(value: str) -> str:
+    """Return *value* so tmux passes it to ``send-keys`` as one operand, unchanged.
+
+    When tmux parses its own argv into commands, an argument that ends in ``;``
+    ends the command and starts another one; tmux strips one backslash from a
+    trailing ``\\;`` instead. So a trailing ``;`` gets a backslash in front.
+    Callers also pass ``--`` before the operands, so a value starting with ``-``
+    is not read as an option.
+    """
+    if value.endswith(";"):
+        return value[:-1] + "\\;"
+    return value
+
 
 # Idle poll backoff: after _IDLE_POLL_BACKOFF_AFTER_SECONDS of quiet the watcher
 # grows its poll interval toward a ceiling (any pane change, wake, or kill switch
@@ -1232,7 +1285,7 @@ class TerminalInstance:
     # ``SandboxPolicy.egress_relay_port`` / ``egress_socket_path``
     # fields are populated from the proxy handle before encoding
     # the policy into the launcher script.
-    egress_rules: list[str] | None = None
+    egress_rules: list[EgressRuleEntry] | None = None
     egress_allow_private_destinations: bool = False
     model_access: ClaudeModelAccess | None = field(default=None, repr=False)
     scrollback: int = 10000
@@ -1975,6 +2028,13 @@ class TerminalInstance:
                 _TMUX_CONVERSATION_LINK_OPTION,
                 self.conversation_link or _TMUX_EMPTY_OPTION_VALUE,
             ],
+            # A trailing ``;`` would end the tmux command, so it is escaped.
+            [
+                "set-option",
+                "-g",
+                _TMUX_START_DIR_OPTION,
+                f"{host_cwd[:-1]}\\;" if host_cwd.endswith(";") else host_cwd,
+            ],
         ]
         if self.tmux_start_on_attach:
             option_commands.append(
@@ -2013,7 +2073,7 @@ class TerminalInstance:
                         "-y",
                         "24",
                         "-c",
-                        host_cwd,
+                        f"#{{{_TMUX_START_DIR_OPTION}}}",
                         inner_str,
                     ],
                     *pane_died_hook,
@@ -2023,7 +2083,26 @@ class TerminalInstance:
 
         try:
             if self._clipboard_bridge is not None:
-                self._clipboard_bridge.start()
+                try:
+                    self._clipboard_bridge.start()
+                except RuntimeError as exc:
+                    if str(exc) != "can't start new thread":
+                        raise
+                    logger.warning(
+                        "Continuing terminal launch without clipboard copying: "
+                        "worker thread creation was refused.",
+                        extra=debug_event(
+                            "terminal_clipboard_unavailable",
+                            session_id=self.lifecycle_trace.session_id,
+                            terminal_instance_id=self.diagnostic_id,
+                            terminal_launch_id=self.lifecycle_trace.launch_id,
+                            terminal_name=self.name,
+                            terminal_key=self.session_key,
+                            clipboard_available=False,
+                            reason="thread_start_refused",
+                            exception_type=type(exc).__name__,
+                        ),
+                    )
             tmux_started_at = time.monotonic()
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -2089,14 +2168,17 @@ class TerminalInstance:
                         "-l",
                         "-t",
                         self.tmux_target,
-                        text[start : start + _SEND_KEYS_LITERAL_CHARS_PER_CALL],
+                        "--",
+                        _tmux_literal_arg(text[start : start + _SEND_KEYS_LITERAL_CHARS_PER_CALL]),
                     )
 
             if keys:
                 if text:
                     await asyncio.sleep(0.05)
                 for key in keys.split():
-                    await self._tmux("send-keys", "-t", self.tmux_target, key)
+                    await self._tmux(
+                        "send-keys", "-t", self.tmux_target, "--", _tmux_literal_arg(key)
+                    )
         except (_TmuxProcessStartError, _TmuxCommandFailedError) as exc:
             return {"error": str(exc)}
         except RuntimeError:
@@ -2178,33 +2260,57 @@ class TerminalInstance:
         """
         assert self.egress_rules or self.model_access is not None
         self._egress_tmpdir = create_private_tmpdir()
+        launch_cwd = Path(self.launch_cwd or os.getcwd())
         if self.model_access is not None:
-            sandbox = self.model_access.protect_sources(
-                sandbox, Path(self.launch_cwd or os.getcwd())
-            )
+            sandbox = self.model_access.protect_sources(sandbox, launch_cwd)
             home = self._egress_tmpdir / "home"
             (home / ".claude").mkdir(parents=True)
             self.model_access.worker_environment(env, home)
+        credential_runtime = None
+        if sandbox.credential_proxy is not None:
+            credential_parent_env = _build_credential_proxy_parent_env(
+                helper_env=env,
+                parent_env=os.environ,
+                spec=sandbox.credential_proxy,
+            )
+            credential_runtime = prepare_credential_proxy_runtime(
+                sandbox.credential_proxy,
+                parent_env=credential_parent_env,
+                sandbox=sandbox,
+                cwd=launch_cwd,
+            )
+            env.update(credential_runtime.helper_env_updates)
+            source_env_names = {
+                entry.source.env
+                for entry in sandbox.credential_proxy.entries
+                if entry.source.kind == "env" and entry.source.env
+            } - credential_runtime.helper_env_updates.keys()
+            for name in source_env_names:
+                env.pop(name, None)
+            _write_credential_proxy_files(
+                env, credential_runtime.sandbox_files, self._egress_tmpdir
+            )
         # Add the scratch tmpdir to write_roots BEFORE encoding the
         # policy into the launcher. Without this, bwrap won't bind
         # the tmpdir into the namespace and the CA bundle /
         # egress socket the launcher needs at activate time would
         # be invisible.
         sandbox = with_additional_write_roots(sandbox, [self._egress_tmpdir])
+        rewrites = credential_runtime.rewrites if credential_runtime is not None else None
+        mtls_identities = (
+            credential_runtime.mtls_identities if credential_runtime is not None else None
+        )
+        require_auth = bool(rewrites or mtls_identities)
         self._egress_handle = start_egress_proxy(
             rules=self.egress_rules or [],
             tmpdir=self._egress_tmpdir,
             allow_private_destinations=self.egress_allow_private_destinations,
-            # Terminal path uses ``require_auth=False``: tmux closes
-            # inherited FDs before exec, so we have no out-of-band
-            # channel for a Proxy-Authorization token. Embedding the
-            # token in HTTP_PROXY (the alternative) would leak it via
-            # ``ps -E`` on every shell child anyway. The relay's
-            # other defenses (random ephemeral port, default-deny on
-            # private destinations, allow-list per :attr:`egress_rules`)
-            # still apply; see the controller's docstring for the
-            # full trade-off discussion.
-            require_auth=False,
+            # Credential rewrites and mTLS identities require proxy auth. Because tmux
+            # closes inherited FDs before exec, the token is placed in the pane spawn
+            # env (visible to same-UID ps -E); credential-free terminals stay tokenless.
+            require_auth=require_auth,
+            credential_rewrites=rewrites,
+            mtls_identities=mtls_identities,
             model_access=self.model_access,
             request_body_transform=gateway_body_transform(self.model_access.base_url)
             if self.model_access is not None
@@ -2214,7 +2320,7 @@ class TerminalInstance:
             env,
             relay_port=self._egress_handle.relay_port,
             ca_bundle_path=self._egress_handle.ca_bundle_path,
-            auth_token=None,
+            auth_token=self._egress_handle.auth_token if require_auth else None,
         )
         return replace(
             sandbox,
@@ -2257,7 +2363,7 @@ class TerminalInstance:
         sandbox = with_additional_write_roots(sandbox, [self._tcp_egress_tmpdir])
         self._tcp_egress_broker = start_tcp_egress_broker(routes, self._tcp_egress_tmpdir)
         apply_tcp_egress_env(env, self._tcp_egress_broker)
-        return replace(sandbox, tcp_egress_socket_path=str(self._tcp_egress_broker.socket_path))
+        return attach_tcp_egress_to_policy(sandbox, self._tcp_egress_broker)
 
     def _stop_tcp_egress(self) -> None:
         if self._tcp_egress_broker is not None:
@@ -3089,6 +3195,7 @@ class TerminalInstance:
                 stderr=asyncio.subprocess.PIPE,
             )
         except OSError as exc:
+            note_process_start_refusal(exc)
             if _is_transient_tmux_process_start_error(exc):
                 logger.warning(
                     "tmux liveness probe could not start for terminal %s:%s; "
@@ -3391,7 +3498,7 @@ def create_terminal_instance(
 
         # Resolve sandbox policy for the terminal process.
         sandbox: SandboxPolicy | None = None
-        egress_rules: list[str] | None = None
+        egress_rules: list[EgressRuleEntry] | None = None
         egress_allow_private: bool = False
         if effective_os_env_spec.sandbox is not None:
             sandbox_spec = effective_os_env_spec.sandbox

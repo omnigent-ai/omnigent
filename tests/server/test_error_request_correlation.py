@@ -3,6 +3,8 @@
 import asyncio
 import json
 import logging
+import os
+import uuid
 
 import httpx
 import pytest
@@ -65,3 +67,31 @@ async def test_concurrent_api_errors_keep_request_identity(
         assert "private-query-value" not in json.dumps(attrs)
         assert "private-header-value" not in json.dumps(attrs)
     assert len(request_ids) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_request_id_is_made_without_os_randomness(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``os.urandom`` gives up the interpreter lock, which stalls a busy server's event loop."""
+
+    @app.get("/_diagnostic_ok")
+    async def diagnostic_ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    # The fixture may mount the SPA at /; keep the route before it.
+    app.router.routes.insert(0, app.router.routes.pop())
+
+    def refuse(size: int) -> bytes:
+        raise AssertionError(f"a request read {size} bytes of os randomness")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        monkeypatch.setattr(os, "urandom", refuse)
+        responses = [await client.get("/_diagnostic_ok") for _ in range(2)]
+
+    assert [response.status_code for response in responses] == [200, 200]
+    first, second = (response.headers["X-Request-Id"] for response in responses)
+    assert first != second
+    assert uuid.UUID(first).version == 4 and uuid.UUID(first).hex == first

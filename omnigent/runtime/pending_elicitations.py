@@ -39,6 +39,7 @@ Limitations:
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import threading
 import time
@@ -105,6 +106,9 @@ def set_elicitation_observer(
 # conversation row so replicas that don't hold this session's runner
 # tunnel still show parked approvals. Must be cheap + non-blocking.
 _count_persist_hook: Callable[[str, int], None] | None = None
+_count_notification_revision: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "pending_count_notification_revision", default=0
+)
 
 
 def set_count_persist_hook(hook: Callable[[str, int], None] | None) -> None:
@@ -112,18 +116,27 @@ def set_count_persist_hook(hook: Callable[[str, int], None] | None) -> None:
     Register (or clear) the pending-count persist hook.
 
     :param hook: Callback invoked as ``hook(conversation_id, count)``
-        after every index mutation (publish adds, resolve drops), with
-        the session's new outstanding count. Pass ``None`` to clear.
+        after an index mutation, with the session's outstanding count.
+        Pass ``None`` to clear.
     """
     global _count_persist_hook
     _count_persist_hook = hook
 
 
-def _notify_count_hook(conversation_id: str, count: int) -> None:
-    """Fire the count persist hook, if any (read-once, like the observer)."""
+def count_notification_revision() -> int:
+    """Return the index revision of the current count callback, or 0 outside one."""
+    return _count_notification_revision.get()
+
+
+def _notify_count_hook(conversation_id: str, count: int, revision: int) -> None:
+    """Fire the count callback outside the index lock with its captured revision."""
     hook = _count_persist_hook
     if hook is not None:
-        hook(conversation_id, count)
+        token = _count_notification_revision.set(revision)
+        try:
+            hook(conversation_id, count)
+        finally:
+            _count_notification_revision.reset(token)
 
 
 def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
@@ -171,9 +184,9 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
-            _bump_revision_locked(conversation_id)
+            revision = _bump_revision_locked(conversation_id)
             count = len(ids)
-        _notify_count_hook(conversation_id, count)
+        _notify_count_hook(conversation_id, count, revision)
         _notify_observer(conversation_id, event)
         return
     if event_type == "response.elicitation_resolved":
@@ -236,6 +249,7 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
     :param elicitation_id: The elicitation correlation id from the
         approval payload, e.g. ``"elicit_abc123"``.
     """
+    revision = 0
     with _lock:
         ids = _pending.get(conversation_id)
         if ids is None:
@@ -246,9 +260,9 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
             _pending.pop(conversation_id, None)
             _roots.pop(conversation_id, None)
         if removed:
-            _bump_revision_locked(conversation_id)
+            revision = _bump_revision_locked(conversation_id)
     if removed:
-        _notify_count_hook(conversation_id, count)
+        _notify_count_hook(conversation_id, count, revision)
 
 
 def count_for(conversation_id: str) -> int:
@@ -265,15 +279,17 @@ def count_for(conversation_id: str) -> int:
         return len(ids) if ids is not None else 0
 
 
-def _bump_revision_locked(conversation_id: str) -> None:
+def _bump_revision_locked(conversation_id: str) -> int:
     """
     Give a session a new pending revision. Call with ``_lock`` held.
 
     :param conversation_id: Session whose outstanding prompts just changed.
+    :returns: The new revision.
     """
     global _last_revision
     _last_revision = max(_last_revision + 1, time.time_ns() // 1000)
     _revisions[conversation_id] = _last_revision
+    return _last_revision
 
 
 def revision_for(conversation_id: str) -> int:

@@ -4,12 +4,13 @@ import asyncio
 import logging
 import threading
 import time
+from collections.abc import Coroutine
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -17,9 +18,11 @@ from omnigent.db.account_authority import (
     target_account_scope,
 )
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
+from omnigent.factory.session_overlay import identity_launch_label_updates
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
@@ -51,6 +54,9 @@ _ROLE_CREATE_FIELDS = frozenset(
         "cost_control_mode_override",
         "subagent_routing_override",
         "mcp_registry_services",
+        "host_type",
+        "sandbox_provider",
+        "workspaces",
     }
 )
 
@@ -207,12 +213,37 @@ _ROLE_START_TTL = 600.0
 _ROLE_START_LIMIT = 1024
 
 
+class LocalManagedRoleSessionRequest(RoleSessionRequest):
+    """Only a local project start can delegate its bind to the session creator."""
+
+    expected_session_id: str | None = Field(exclude=True)
+
+
+class LocalRoleSessionReply(RoleSessionReply):
+    """The bind outcome shared by everyone joining this local create."""
+
+    bound: bool = Field(exclude=True)
+
+
 @dataclass
 class _RoleStart:
     request: RoleSessionRequest
     task: asyncio.Task[RoleSessionReply] = field(init=False)
     completed_at: float | None = None
     shared: bool = False
+
+
+async def finish_role_restart(
+    source: Conversation, work: Coroutine[Any, Any, tuple[str, bool]]
+) -> tuple[str, bool]:
+    """Keep an unbound role's archive and start together if the caller disconnects."""
+    if source.host_id is not None:
+        # The session route already protects the bound role's stop and fork.
+        return await work
+
+    from omnigent.server.routes.sessions.routes_core import _finish_despite_cancellation
+
+    return await _finish_despite_cancellation(work, name=f"replace-role-{source.id}")
 
 
 async def ensure_role_session_runner(
@@ -321,6 +352,9 @@ class InProcessRoleSessions:
             _record_kept_role_session()
             _logger.warning("Failed to archive losing role session %s", session_id, exc_info=True)
 
+    def _request(self, headers: list[tuple[bytes, bytes]]) -> Request:
+        return Request({"type": "http", "app": self._app, "headers": headers, "query_string": b""})
+
     async def _discard(self, session_id: str) -> None:
         with self._starts_lock:
             found = next(
@@ -362,7 +396,7 @@ class InProcessRoleSessions:
             )
             if owner != request.user_id:
                 return
-        context = Request({"type": "http", "app": self._app, "headers": []})
+        context = self._request([])
         await self._app.state.session_archive(context, request.user_id, session_id)
 
     async def _join(self, request: RoleSessionRequest) -> RoleSessionReply:
@@ -379,7 +413,7 @@ class InProcessRoleSessions:
             if projects is not None
             else None
         )
-        if project is None or factory_settings(project.config).get("enabled") is not True:
+        if project is None or not factory_enabled(project.config):
             raise OmnigentError(
                 "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
             )
@@ -392,6 +426,7 @@ class InProcessRoleSessions:
             authority.user_id if authority else None,
             authority.generation if authority else None,
             request.start_key,
+            isinstance(request, LocalManagedRoleSessionRequest),
         )
         while True:
             with self._starts_lock:
@@ -427,7 +462,7 @@ class InProcessRoleSessions:
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
                     entry = _RoleStart(request)
-                    entry.task = asyncio.create_task(self._create(request))
+                    entry.task = asyncio.create_task(self._create(request, project))
                     self._starts[key] = entry
                     entry.task.add_done_callback(
                         lambda done, slot=entry: self._finished(key, slot, done)
@@ -441,8 +476,13 @@ class InProcessRoleSessions:
                 and entry.task.exception() is None
             ):
                 previous = entry.task.result()
-                existing = await asyncio.to_thread(
-                    self._conversations.get_conversation, previous.session_id
+                # Keep a lost bind available for discard, but never replay it to a later Start.
+                existing = (
+                    None
+                    if isinstance(previous, LocalRoleSessionReply)
+                    else await asyncio.to_thread(
+                        self._conversations.get_conversation, previous.session_id
+                    )
                 )
                 reusable = (
                     existing is not None
@@ -462,16 +502,10 @@ class InProcessRoleSessions:
                             del self._starts[key]
                     continue
             result = await asyncio.shield(entry.task)
-            if current_account_user() is not None:
-                permissions = self._app.state.permission_store
-                if permissions is None:
-                    raise OmnigentError(
-                        "Account authority is unavailable", code=ErrorCode.UNAUTHORIZED
-                    )
+            # bind() checks authority itself; check here whenever it did not run.
+            if joined or not isinstance(result, LocalRoleSessionReply):
                 try:
-                    await asyncio.to_thread(
-                        permissions.validate_account_authority, request.user_id
-                    )
+                    await self._validate_authority(request)
                 except Exception:
                     # Revoked creates must not leave live candidates without a role binding.
                     if not entry.shared:
@@ -479,18 +513,28 @@ class InProcessRoleSessions:
                     raise
             return result.model_copy(update={"joined": joined})
 
+    async def _validate_authority(self, request: RoleSessionRequest) -> None:
+        if current_account_user() is not None:
+            permissions = self._app.state.permission_store
+            if permissions is None:
+                raise OmnigentError(
+                    "Account authority is unavailable", code=ErrorCode.UNAUTHORIZED
+                )
+            await asyncio.to_thread(permissions.validate_account_authority, request.user_id)
+
     def _finished(
         self, key: tuple[Any, ...], entry: _RoleStart, task: asyncio.Task[RoleSessionReply]
     ) -> None:
-        failed = task.cancelled() or task.exception() is not None
+        reply = None if task.cancelled() or task.exception() is not None else task.result()
         with self._starts_lock:
             if self._starts.get(key) is entry:
-                if failed:
+                # A later start must not replay a successful bind after it was released.
+                if reply is None or (isinstance(reply, LocalRoleSessionReply) and reply.bound):
                     del self._starts[key]
                 else:
                     entry.completed_at = time.monotonic()
 
-    async def _create(self, request: RoleSessionRequest) -> RoleSessionReply:
+    async def _create(self, request: RoleSessionRequest, project: Project) -> RoleSessionReply:
         if not request.fields.get("agent_id"):
             raise OmnigentError(
                 "agent_id is required to start this role", code=ErrorCode.INVALID_INPUT
@@ -519,12 +563,47 @@ class InProcessRoleSessions:
             headers.append(
                 (b"x-omnigent-browser-agent-tools", request.browser_agent_tools.encode("ascii"))
             )
-        context = Request({"type": "http", "app": self._app, "headers": headers})
-        session = await self._app.state.session_create(
-            context,
-            request.user_id,
-            body,
-            identity_source=request.identity_source,
-            role_session=request,
+        context = self._request(headers)
+        context.state.role_project = project
+        # Set after the create's reserved-label check, as the identity's own labels are.
+        context.state.role_launch_labels = identity_launch_label_updates(
+            request.fields.get("labels")
         )
-        return RoleSessionReply(session_id=session.id, joined=False)
+        outcome: LocalRoleSessionReply | None = None
+        if isinstance(request, LocalManagedRoleSessionRequest):
+            from omnigent.factory.identity_sessions import bind_role_session
+
+            factory = self._app.state.factory
+            expected = request.expected_session_id
+
+            async def bind(session_id: str) -> bool:
+                nonlocal outcome
+                # After the create's own checks, so their errors come first, and before the bind.
+                await self._validate_authority(request)
+                bound = await bind_role_session(
+                    factory, request.project_id, request.identity_id, expected, session_id
+                )
+                outcome = LocalRoleSessionReply(session_id=session_id, joined=False, bound=bound)
+                return bound
+
+            context.state.bind_role_session = bind
+
+        try:
+            session = await self._app.state.session_create(
+                context,
+                request.user_id,
+                body,
+                identity_source=request.identity_source,
+                role_session=request,
+            )
+        except (Exception, asyncio.CancelledError):
+            # Internal create rollback deletes the session without running delete hooks.
+            if outcome is not None and outcome.bound:
+                await to_thread_joined(
+                    self._app.state.factory.identities.release_active_session,
+                    request.project_id,
+                    request.identity_id,
+                    outcome.session_id,
+                )
+            raise
+        return outcome or RoleSessionReply(session_id=session.id, joined=False)
