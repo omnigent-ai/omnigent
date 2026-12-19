@@ -49,7 +49,7 @@ from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
-from omnigent.server.routes.host_tunnel import PING_INTERVAL_S, LazyImportSessionPayload
+from omnigent.server.routes.host_tunnel import LazyImportSessionPayload, host_ping_interval_s
 from omnigent.server.schemas import SessionCreateRequest
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
@@ -1418,8 +1418,7 @@ def create_imports_router(
 
     def _ping_interval_s(request: Request) -> float:
         """The host tunnel's ping cadence as this deployment configured it."""
-        interval_fn = getattr(request.app.state, "host_ping_interval_s", None)
-        return float(interval_fn()) if interval_fn is not None else PING_INTERVAL_S
+        return host_ping_interval_s(request.app.state)
 
     def _local_import_concurrency(request: Request) -> int:
         """Saves one local import may run at once, as the deployment configured them.
