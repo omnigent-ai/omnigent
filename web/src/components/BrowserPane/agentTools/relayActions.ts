@@ -320,6 +320,23 @@ async function changeTabs(
 }
 
 /**
+ * Why `action` may not run on the desktop's Mac Chrome under this window's
+ * advanced-tools switch and the session's own tools, or null when it may: the
+ * same gates the embedded browser's actions pass.
+ */
+export async function macChromeToolsError(
+  sessionId: string,
+  action: string,
+  args: Record<string, unknown>,
+  deadlineAt: number,
+): Promise<string | null> {
+  return (
+    browserAgentToolsOffError(action, args) ??
+    (await advancedToolsNotInSessionError(sessionId, action, args, deadlineAt))
+  );
+}
+
+/**
  * Run one claimed action for a session, on its current agent tab.
  *
  * Takes the relay's arguments plus its `dispatch`, which runs

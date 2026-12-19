@@ -96,6 +96,12 @@ const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
 const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
+const { createMacChromeHost } = require("./macChromeHost");
+const { macChromeConsentDialog } = require("./macChromeConsent");
+const { registerMacChromeAgentIpc } = require("./macChromeAgentIpc");
+
+// The desktop's own Chrome on the Mac, for agents of the user's sessions (macChromeHost.js).
+let macChromeHost = null;
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
   addTrustedRemoteHost,
@@ -4798,6 +4804,34 @@ function hardenAgentPartition(partition, win, canPrompt, getAnchorBounds) {
 // the registry attribute each request to its view.
 const guardedAgentSessions = new WeakSet();
 
+/**
+ * Whether an agent's page in `win` may open localhost: the session's host is this Mac, an
+ * Arca host, a trusted remote host or an allowed SSH preview host. The in-app browser's rule,
+ * which Mac Chrome follows too. Any forward to a remote host's port is already in place.
+ */
+function windowAllowsLocalhost(win, context) {
+  if (context?.revoked || !win || win.isDestroyed() || !pinnedOrigin(win)) return false;
+  const target = windowArcaServerUrl(win);
+  return (
+    isArcaAgentContext(arcaIdentities.get(target), context, {
+      enabled: databricksInternalFeaturesEnabled(),
+      managed:
+        isDatabricksManagedServerUrl(windows.get(win)?.serverUrl) &&
+        isDatabricksManagedServerUrl(target),
+      serverTarget: target,
+    }) ||
+    (context?.hostIsTrustedRemotePreview === true &&
+      isTrustedRemoteContext(
+        readTrustedRemoteHosts(loadSettings().trusted_remote_hosts),
+        context,
+        windows.get(win)?.serverUrl,
+      )) ||
+    context?.hostIsThisMachine === true ||
+    (context?.hostIsSshPreview === true &&
+      sshPreviewHosts.allows(windows.get(win)?.serverUrl, context?.sourceHostId))
+  );
+}
+
 /** Enforce the agent network policy on documents, subresources, and workers. */
 function guardAgentPartitionRequests(partition, registry) {
   const ses = session.fromPartition(partition);
@@ -4947,28 +4981,7 @@ function createBrowserRegistryForWindow(win) {
       if (suppressed) browserPermissionPrompt.dismiss(win);
       sharedDesignTools().visibilityChanged(win);
     },
-    allowsLocalhost: (context) => {
-      if (context?.revoked || win.isDestroyed() || !pinnedOrigin(win)) return false;
-      const target = windowArcaServerUrl(win);
-      return (
-        isArcaAgentContext(arcaIdentities.get(target), context, {
-          enabled: databricksInternalFeaturesEnabled(),
-          managed:
-            isDatabricksManagedServerUrl(windows.get(win)?.serverUrl) &&
-            isDatabricksManagedServerUrl(target),
-          serverTarget: target,
-        }) ||
-        (context?.hostIsTrustedRemotePreview === true &&
-          isTrustedRemoteContext(
-            readTrustedRemoteHosts(loadSettings().trusted_remote_hosts),
-            context,
-            windows.get(win)?.serverUrl,
-          )) ||
-        context?.hostIsThisMachine === true ||
-        (context?.hostIsSshPreview === true &&
-          sshPreviewHosts.allows(windows.get(win)?.serverUrl, context?.sourceHostId))
-      );
-    },
+    allowsLocalhost: (context) => windowAllowsLocalhost(win, context),
     createBoundsController: createBrowserViewBoundsController,
     attachToHost: (view) => {
       win.contentView.addChildView(view);
@@ -6665,18 +6678,9 @@ function registerIpc() {
       (state.serverUrl && normalizeSavedServerUrl(state.serverUrl).replace(/\/+$/, "")) ||
       state.origin,
   });
-  registerBrowserIpc({
-    ipcMain,
-    isPinnedOriginSender,
-    getRegistryForEvent: browserRegistryForSender,
-    getWindowForEvent: (event) => BrowserWindow.fromWebContents(event.sender),
-    showsServerForEvent: (event) => {
-      const win = BrowserWindow.fromWebContents(event.sender);
-      return !!win && windowShowsServer(win);
-    },
-    routeViewForEvent: browserTabs.route, // a tab's one page, in its window
-    whileOpeningView: browserTabs.whileOpening,
-    refuseCloseForEvent: browserTabs.refuseClose,
+  // Who an agent's page may reach, and how a refused localhost preview recovers: the in-app
+  // browser's rules, which Mac Chrome follows too.
+  const browserAgentHooks = {
     getAgentContextForEvent: (event, opts) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       const sourceHostId = typeof opts?.sourceHostId === "string" ? opts.sourceHostId : null;
@@ -6840,6 +6844,48 @@ function registerIpc() {
       }
       return "Omnigent couldn't restore the Arca connection details. Retry the preview to reconnect.";
     },
+  };
+  if (process.platform === "darwin") {
+    const macChromeLog = (message) => console.log(`[omnigent] ${message}`);
+    macChromeHost = createMacChromeHost({
+      userDataPath: app.getPath("userData"),
+      showConsentDialog: macChromeConsentDialog(dialog),
+      isServerSender: isPinnedOriginSender,
+      log: macChromeLog,
+    });
+    registerMacChromeAgentIpc(macChromeHost, {
+      ipcMain,
+      BrowserWindow,
+      // Electron's own Chromium resolver and proxy settings: the same Mac network and system
+      // proxy as Mac Chrome uses, though not Chrome's own resolver or its cache.
+      resolveHost: async (hostname) => {
+        const { endpoints } = await session.defaultSession.resolveHost(hostname);
+        return endpoints.map((endpoint) => endpoint.address);
+      },
+      resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+      // The in-app browser's localhost rule and recovery, from the sender's window.
+      localhost: {
+        ...browserAgentHooks,
+        allowsLocalhost: (event, context) =>
+          windowAllowsLocalhost(BrowserWindow.fromWebContents(event.sender), context),
+      },
+      log: macChromeLog,
+    });
+  }
+  registerBrowserIpc({
+    ipcMain,
+    isPinnedOriginSender,
+    getRegistryForEvent: browserRegistryForSender,
+    getWindowForEvent: (event) => BrowserWindow.fromWebContents(event.sender),
+    showsServerForEvent: (event) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      return !!win && windowShowsServer(win);
+    },
+    routeViewForEvent: browserTabs.route, // a tab's one page, in its window
+    whileOpeningView: browserTabs.whileOpening,
+    refuseCloseForEvent: browserTabs.refuseClose,
+    // The in-app browser's agent context and localhost recovery, shared with Mac Chrome.
+    ...browserAgentHooks,
   });
 }
 
@@ -7582,7 +7628,8 @@ if (!gotLock) {
     // SIGKILL'd within 4s and `omnigent server stop` has its own exec timeout.
     (async () => {
       const cliPath = resolvedCliPath();
-      await serverManager.shutdown(cliPath);
+      // Mac Chrome exits with its pipe anyway; Browser.close first lets it flush the profile.
+      await Promise.all([serverManager.shutdown(cliPath), macChromeHost?.quitAll()]);
     })()
       .catch(() => {})
       .finally(() => {
