@@ -28,6 +28,22 @@ import {
 } from "@/lib/mentionPills";
 import { userColor } from "@/lib/userBadge";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { ToolCard } from "./ToolCard";
+import type * as EditorLinksModule from "@/lib/editorLinks";
+import { TooltipProvider } from "@/components/ui/tooltip";
+
+const { launchEditorLinkMock, editorHost } = vi.hoisted(() => ({
+  launchEditorLinkMock: vi.fn(),
+  editorHost: { local: null as string | null, ssh: null as string | null },
+}));
+vi.mock("@/lib/editorLinks", async (importOriginal) => ({
+  ...(await importOriginal<typeof EditorLinksModule>()),
+  launchEditorLink: launchEditorLinkMock,
+}));
+vi.mock("@/lib/desktopHostId", () => ({ useDesktopHostId: () => editorHost.local }));
+vi.mock("@/hooks/useHostSshTarget", () => ({
+  useHostSshTarget: (hostId: string | null) => (hostId ? editorHost.ssh : null),
+}));
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 import { showToast } from "@/components/ui/toast";
@@ -59,6 +75,9 @@ const toastMock = vi.mocked(showToast);
 const fetchMock = vi.fn();
 
 beforeEach(() => {
+  launchEditorLinkMock.mockReset();
+  editorHost.local = null;
+  editorHost.ssh = null;
   fetchMock.mockReset();
   toastMock.mockReset();
   copyTextMock.mockReset().mockResolvedValue(undefined);
@@ -119,6 +138,7 @@ const FILE_VIEWER = {
   workspaceRoot: WORKSPACE as string | null,
   workspaceHome: "/home/u" as string | null,
   sandboxResumable: false,
+  sessionHostId: null as string | null,
 };
 
 // Same shape, but with a live conversation id so the existence check can run
@@ -143,11 +163,13 @@ function renderMarkdown(
     personMentions = [],
     roleMentions = [],
     folded = false,
+    content,
   }: {
     host?: boolean;
     personMentions?: readonly PersonMentionForm[];
     roleMentions?: readonly RoleMentionForm[];
     folded?: boolean;
+    content?: React.ReactNode;
   } = {},
 ): void {
   changedPaths = changed;
@@ -160,20 +182,21 @@ function renderMarkdown(
       <CapabilitiesContext.Provider value={serverInfo}>
         <FileViewerContext.Provider value={viewer}>
           {host && <FileActionHost />}
-          {folded ? (
-            <MemoryRouter>
-              <FoldedTicketMarkdown personMentions={personMentions} roleMentions={roleMentions}>
+          {content ??
+            (folded ? (
+              <MemoryRouter>
+                <FoldedTicketMarkdown personMentions={personMentions} roleMentions={roleMentions}>
+                  {markdown}
+                </FoldedTicketMarkdown>
+              </MemoryRouter>
+            ) : (
+              <FilePathAwareMessageResponse
+                personMentions={personMentions}
+                roleMentions={roleMentions}
+              >
                 {markdown}
-              </FoldedTicketMarkdown>
-            </MemoryRouter>
-          ) : (
-            <FilePathAwareMessageResponse
-              personMentions={personMentions}
-              roleMentions={roleMentions}
-            >
-              {markdown}
-            </FilePathAwareMessageResponse>
-          )}
+              </FilePathAwareMessageResponse>
+            ))}
         </FileViewerContext.Provider>
       </CapabilitiesContext.Provider>
     </QueryClientProvider>,
@@ -1233,4 +1256,293 @@ describe("a file link's menu with the tabs sidebar", () => {
     await screen.findByRole("menuitem", { name: "Copy path" });
     expect(menuItems()).toEqual(["Copy path"]);
   });
+
+  it.each(["local", "ssh"] as const)(
+    "offers the shared link and editor actions for a workspace markdown link on a %s host",
+    async (hostKind) => {
+      editorHost[hostKind] = hostKind === "local" ? "local-host" : "dev-host.ssh";
+      renderMarkdown(
+        "[notes](docs/notes.md:12)",
+        ["docs/notes.md"],
+        {
+          ...FILE_VIEWER_WITH_SESSION,
+          sessionHostId: hostKind === "local" ? "local-host" : "remote-host",
+        },
+        TABS_SIDEBAR_SERVER,
+      );
+      const link = screen.getByRole("button", { name: "notes" });
+      fireEvent.contextMenu(link);
+      await screen.findByRole("menuitem", { name: "Copy link to file" });
+      expect(menuItems()).toEqual([
+        "Open file",
+        "Copy path",
+        "Copy relative path",
+        "Copy link to file",
+        "Open in VS Code",
+        "Open in Cursor",
+      ]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy link to file" }));
+      await waitFor(() =>
+        expect(copyTextMock).toHaveBeenCalledWith(
+          `${window.location.origin}/c/conv_1?file=docs%2Fnotes.md`,
+        ),
+      );
+      fireEvent.contextMenu(link);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Open in VS Code" }));
+      expect(launchEditorLinkMock).toHaveBeenCalledWith(
+        hostKind === "local"
+          ? `vscode://file${WORKSPACE}/docs/notes.md`
+          : `vscode://vscode-remote/ssh-remote+dev-host.ssh${WORKSPACE}/docs/notes.md:1:1`,
+      );
+    },
+  );
+});
+
+describe("file path menus across chat output", () => {
+  beforeEach(() => {
+    // jsdom has no layout; the simulated text hit occupies these pointer coordinates.
+    vi.spyOn(Range.prototype, "getClientRects").mockReturnValue([
+      new DOMRect(20, 30, 20, 20),
+    ] as unknown as DOMRectList);
+  });
+
+  it.each([
+    ["markdown", false],
+    ["markdown", true],
+    ["inline", false],
+    ["inline", true],
+  ] as const)(
+    "offers only Copy path for an outside-workspace %s path (verified: %s)",
+    async (surface, verified) => {
+      const path = "/home/u/reviews/change-1/staging.toml";
+      const citation = `${path}:12:4`;
+      fetchMock.mockResolvedValue(verified ? dirListing([path]) : jsonResponse({ error: {} }, 500));
+      editorHost.ssh = "dev-host.ssh";
+      renderMarkdown(
+        surface === "markdown" ? `[staging](${citation})` : `\`${citation}\``,
+        [],
+        { ...FILE_VIEWER_WITH_SESSION, sessionHostId: "remote-host" },
+        TABS_SIDEBAR_SERVER,
+      );
+      await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      const reference = verified
+        ? await screen.findByRole("button", { name: surface === "markdown" ? "staging" : citation })
+        : screen.getByText(surface === "markdown" ? "staging" : citation);
+      expect(openFile).not.toHaveBeenCalled();
+      fireEvent.contextMenu(reference);
+      await screen.findByRole("menuitem", { name: "Copy path" });
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+        "Copy path",
+      ]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(path));
+      expect(openFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["src/first.ts", "src/second.ts"])(
+    "targets only %s in multiline rendered tool output",
+    async (path) => {
+      renderMarkdown("", [], FILE_VIEWER_WITH_SESSION, "loading", {
+        content: (
+          <TooltipProvider>
+            <ToolCard
+              name="lookup"
+              arguments={{}}
+              output={"src/first.ts\nsrc/second.ts"}
+              state="output-available"
+            />
+          </TooltipProvider>
+        ),
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Lookup" }));
+      await screen.findByText(path);
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: screen.getByText(path).firstChild!, offset: 5 }),
+      });
+      try {
+        fireEvent.contextMenu(screen.getByText(path), { clientX: 30, clientY: 40 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/${path}`));
+        expect(openFile).not.toHaveBeenCalled();
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
+
+  it.each(["markdown", "inline"])(
+    "offers only Copy path on a %s reference without the sidebar",
+    async (surface) => {
+      renderMarkdown(
+        surface === "markdown" ? "[notes](docs/notes.md:12)" : "`docs/notes.md:12`",
+        ["docs/notes.md"],
+        FILE_VIEWER_WITH_SESSION,
+      );
+      const reference = screen.getByRole("button", {
+        name: surface === "markdown" ? "notes" : "docs/notes.md:12",
+      });
+      fireEvent.contextMenu(reference);
+      await screen.findByRole("menuitem", { name: "Copy path" });
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+        "Copy path",
+      ]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+      expect(openFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it("resolves a path across rendered text nodes with the range-based caret API", async () => {
+    renderMarkdown("Created docs/**notes.md** successfully");
+    const output = screen.getByText("notes.md");
+    const caret = document.createRange();
+    caret.setStart(output.firstChild!, 3);
+    Object.defineProperty(document, "caretRangeFromPoint", {
+      configurable: true,
+      value: () => caret,
+    });
+    try {
+      expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(false);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+    } finally {
+      Reflect.deleteProperty(document, "caretRangeFromPoint");
+    }
+  });
+
+  it("keeps the native menu when the pointer is outside the text", () => {
+    renderMarkdown("Created docs/notes.md");
+    const output = screen.getByText("Created docs/notes.md");
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: output.firstChild!, offset: 15 }),
+    });
+    try {
+      expect(fireEvent.contextMenu(output, { clientX: 500, clientY: 40 })).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it.each(["local", "ssh"] as const)(
+    "offers only Copy path with a configured %s editor host",
+    async (hostKind) => {
+      editorHost[hostKind] = hostKind === "local" ? "local-host" : "dev-host.ssh";
+      renderMarkdown("`docs/notes.md:12`", ["docs/notes.md"], {
+        ...FILE_VIEWER,
+        sessionHostId: hostKind === "local" ? "local-host" : "remote-host",
+      });
+      fireEvent.contextMenu(screen.getByRole("button", { name: "docs/notes.md:12" }));
+      await screen.findByRole("menuitem", { name: "Copy path" });
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+        "Copy path",
+      ]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+      expect(launchEditorLinkMock).not.toHaveBeenCalled();
+      expect(openFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it("copies an unverified inline path while leaving non-path code alone", async () => {
+    renderMarkdown("`docs/missing.md` and `git status` and `https://example.test/docs`");
+    expect(fireEvent.contextMenu(screen.getByText("git status"))).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(fireEvent.contextMenu(screen.getByText("https://example.test/docs"))).toBe(true);
+    fireEvent.contextMenu(screen.getByText("docs/missing.md"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/missing.md`));
+  });
+
+  it("keeps the native menu for inline code containing a URL", () => {
+    const command = "/review:post https://example.test/project/pull/123";
+    renderMarkdown(`\`${command}\``);
+    const code = screen.getByText(command);
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: code.firstChild!, offset: 3 }),
+    });
+    try {
+      expect(fireEvent.contextMenu(code, { clientX: 30, clientY: 40 })).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(openFile).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it("offers only Copy path on a file-tool heading without expanding or opening it", async () => {
+    editorHost.local = "local-host";
+    renderMarkdown("", [], { ...FILE_VIEWER, sessionHostId: "local-host" }, "loading", {
+      content: (
+        <ToolCard
+          name="Read"
+          arguments={{ file_path: `${WORKSPACE}/docs/notes.md` }}
+          output="file contents"
+          state="output-available"
+        />
+      ),
+    });
+    const heading = screen.getByRole("link", { name: "docs/notes.md" });
+    const trigger = screen.getByRole("button", { name: /Read/ });
+    fireEvent.contextMenu(heading);
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Copy path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+    expect(launchEditorLinkMock).not.toHaveBeenCalled();
+    expect(trigger).toHaveAttribute("data-state", "closed");
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it.each(["chat", "tool result", "raw tool result", "diagnostic output"])(
+    "copies the path under the pointer in %s",
+    async (surface) => {
+      const text =
+        surface === "diagnostic output"
+          ? "docs/notes.md:12:4:error"
+          : "Created docs/notes.md:12 successfully";
+      renderMarkdown(
+        surface === "chat" ? text : "",
+        ["docs/notes.md"],
+        FILE_VIEWER_WITH_SESSION,
+        "loading",
+        {
+          content:
+            surface === "chat" ? undefined : (
+              <ToolCard
+                name="lookup"
+                arguments={{}}
+                output={surface === "tool result" ? JSON.stringify({ summary: text }) : text}
+                state="output-available"
+              />
+            ),
+        },
+      );
+      if (surface !== "chat") fireEvent.click(screen.getByRole("button", { name: "Lookup" }));
+      const output = await screen.findByText(text);
+      const node = output.firstChild!;
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: node, offset: text.indexOf("notes") }),
+      });
+      try {
+        expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(false);
+        await screen.findByRole("menuitem", { name: "Copy path" });
+        expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+          "Copy path",
+        ]);
+        fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() =>
+          expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`),
+        );
+        expect(openFile).not.toHaveBeenCalled();
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
 });

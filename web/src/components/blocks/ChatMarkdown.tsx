@@ -17,7 +17,6 @@ import { cloneElement, createContext, useContext, useMemo, useState } from "reac
 import { createPortal } from "react-dom";
 import {
   BotIcon,
-  CopyIcon,
   FileTextIcon,
   FolderIcon,
   GitPullRequestIcon,
@@ -51,17 +50,10 @@ import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
 import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
-import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
@@ -119,10 +111,12 @@ import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope"
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { showToast } from "@/components/ui/toast";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
-import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
-import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
-import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
-import { useFileActionHostMounted } from "@/shell/fileCommands/fileActionStore";
+import {
+  FilePathContextMenu,
+  useOutputFilePathMenu,
+  WorkspaceFileLinkContextMenu,
+} from "@/shell/fileCommands/FilePathContextMenu";
+import { isOutputFilePath } from "@/shell/fileCommands/outputFilePath";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -153,8 +147,6 @@ interface WorkspaceFileOpener {
   copyPath: string;
   /** True when `open` shows a folder in the Files tree rather than a file. */
   isFolder: boolean;
-  /** What its file actions act on: the resolved path; null when the cited path doesn't resolve. */
-  targetPath: string | null;
 }
 
 /**
@@ -187,8 +179,6 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const resolution = cited ? resolveChatFilePath(cited, root, home) : null;
   const linkPath = resolution?.path ?? null;
   const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
-  // Only paths accepted by the resolver get shared file actions.
-  const targetPath = linkPath;
 
   // Only relative paths can be in the changed-files list (it speaks
   // workspace-relative); an outside-workspace absolute is never a change.
@@ -217,7 +207,6 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       resolvedPath: linkPath,
       copyPath,
       isFolder: true,
-      targetPath,
     };
   }
 
@@ -237,7 +226,6 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       resolvedPath: linkPath ?? "",
       copyPath,
       isFolder: false,
-      targetPath,
     };
   }
   return {
@@ -259,7 +247,6 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     resolvedPath: linkPath,
     copyPath,
     isFolder: false,
-    targetPath,
   };
 }
 
@@ -296,45 +283,40 @@ function WorkspacePathInlineCode({
   // A backtick span is prose by default (`git status`, `useState`), so a
   // non-openable one just stays styled inline code — only an explicit
   // markdown link (WorkspaceFileLink) earns dead-path feedback.
-  const { open: openWorkspaceFile } = useWorkspaceFileOpener(text);
+  const { open: openWorkspaceFile, copyPath } = useWorkspaceFileOpener(text);
 
-  if (openWorkspaceFile) {
-    const shortLabel = shortFileCitationLabel(text);
+  const shortLabel = openWorkspaceFile ? shortFileCitationLabel(text) : null;
+  const code = openWorkspaceFile ? (
     // Rendered as an inline <code> (not a <button>): a button is laid out as
     // an atomic inline-block, so a long path can't break across lines and
     // drops below the list marker as a whole unit. An inline <code> flows and
     // wraps like the surrounding text; role/tabIndex/keydown restore the
     // button semantics.
-    return (
-      <code
-        role="button"
-        tabIndex={0}
-        data-streamdown="inline-code"
-        // Keep the base inline-code class/props (merge, don't replace) so the
-        // link only adds the underline affordance on top of Streamdown's
-        // styling and any caller-provided attributes survive.
-        className={cn(
-          "font-mono text-ui text-link underline decoration-dotted underline-offset-2 transition-colors cursor-pointer",
-          className,
-        )}
-        aria-label={shortLabel ? text : undefined}
-        title={shortLabel ? text : undefined}
-        onClick={openWorkspaceFile}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            openWorkspaceFile();
-          }
-        }}
-        {...codeProps}
-      >
-        {shortLabel ?? codeChildren}
-      </code>
-    );
-  }
-  // Match Streamdown's default inline-code styling so non-path inline code
-  // looks unchanged.
-  return (
+    <code
+      role="button"
+      tabIndex={0}
+      data-streamdown="inline-code"
+      // Keep the base inline-code class/props (merge, don't replace) so the
+      // link only adds the underline affordance on top of Streamdown's
+      // styling and any caller-provided attributes survive.
+      className={cn(
+        "font-mono text-ui text-link underline decoration-dotted underline-offset-2 transition-colors cursor-pointer",
+        className,
+      )}
+      aria-label={shortLabel ? text : undefined}
+      title={shortLabel ? text : undefined}
+      onClick={openWorkspaceFile}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openWorkspaceFile();
+        }
+      }}
+      {...codeProps}
+    >
+      {shortLabel ?? codeChildren}
+    </code>
+  ) : (
     <code
       className={cn("rounded bg-muted px-1.5 py-0.5 font-mono text-ui", className)}
       data-streamdown="inline-code"
@@ -343,6 +325,14 @@ function WorkspacePathInlineCode({
       {codeChildren}
     </code>
   );
+  const citedPath = splitWorkspaceFileCitation(text).path;
+  const pathShaped =
+    openWorkspaceFile ||
+    (isOutputFilePath(text) &&
+      (looksLikeWorkspaceFilePath(citedPath) ||
+        citedPath.startsWith("/") ||
+        citedPath.startsWith("~/")));
+  return pathShaped ? <FilePathContextMenu copyPath={copyPath}>{code}</FilePathContextMenu> : code;
 }
 
 // Streamdown's own anchor styling and marker attribute. Overriding the `a`
@@ -492,7 +482,6 @@ export function WorkspaceFileLink({
     resolvedPath,
     copyPath,
     isFolder,
-    targetPath,
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
@@ -608,9 +597,9 @@ export function WorkspaceFileLink({
             : `Can't open ${path}: it doesn't resolve to an openable file path.`,
         );
       return (
-        <FileLinkContextMenu
+        <WorkspaceFileLinkContextMenu
           copyPath={copyPath}
-          targetPath={targetPath}
+          path={resolvedPath || null}
           directory={isFolder}
           onOpen={null}
         >
@@ -632,22 +621,22 @@ export function WorkspaceFileLink({
           >
             {children}
           </span>
-        </FileLinkContextMenu>
+        </WorkspaceFileLinkContextMenu>
       );
     }
     // Not verified yet (existence check still in flight, or it can't run), or
     // a folder with no Files tree to show it: plain text, with the path on hover.
     return (
-      <FileLinkContextMenu
+      <WorkspaceFileLinkContextMenu
         copyPath={copyPath}
-        targetPath={targetPath}
+        path={resolvedPath || null}
         directory={isFolder}
         onOpen={null}
       >
         <span className={className} title={title ?? path}>
           {children}
         </span>
-      </FileLinkContextMenu>
+      </WorkspaceFileLinkContextMenu>
     );
   }
 
@@ -662,9 +651,9 @@ export function WorkspaceFileLink({
   // No href: the parked fragment would still navigate on cmd/middle-click, and
   // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
   const link = (
-    <FileLinkContextMenu
+    <WorkspaceFileLinkContextMenu
       copyPath={copyPath}
-      targetPath={targetPath}
+      path={resolvedPath || null}
       directory={isFolder}
       onOpen={openWorkspaceFile}
     >
@@ -689,7 +678,7 @@ export function WorkspaceFileLink({
       >
         {shortLabel ?? children}
       </a>
-    </FileLinkContextMenu>
+    </WorkspaceFileLinkContextMenu>
   );
   if (!conversationId || isFolder || !isVideoFile(resolvedPath)) return link;
   return (
@@ -928,35 +917,6 @@ function shortPullRequestLabel(pullRequest: CodeHostPullRequest): string {
 }
 
 /**
- * A file link's right-click menu: the shared file actions for a resolved path where a host runs
- * them, as with the tabs sidebar; otherwise it copies the path as cited.
- */
-function FileLinkContextMenu({
-  copyPath,
-  targetPath,
-  directory,
-  onOpen,
-  children,
-}: {
-  copyPath: string;
-  targetPath: string | null;
-  directory: boolean;
-  /** Opens the file at the cited position; `null` while the link can't open it. */
-  onOpen: (() => void) | null;
-  children: React.ReactElement;
-}) {
-  const hostMounted = useFileActionHostMounted();
-  if (!hostMounted || targetPath === null) {
-    return <CopyPathMenu path={copyPath}>{children}</CopyPathMenu>;
-  }
-  return (
-    <FileCommandsMenu path={targetPath} directory={directory} onOpen={onOpen}>
-      {children}
-    </FileCommandsMenu>
-  );
-}
-
-/**
  * The GitHub hosts the session's PRs are on, from its PR info already cached: an Enterprise PR's
  * link reads as GitHub's only where the session has one there. Reads nothing new.
  */
@@ -968,65 +928,6 @@ function useSessionGithubHosts(sessionId: string | undefined): readonly string[]
   const prs = data?.prs;
   const joined = useMemo(() => sessionGithubHosts(prs ?? []).join("\n"), [prs]);
   return useMemo(() => (joined ? joined.split("\n") : []), [joined]);
-}
-
-/** Right-click menu that copies the path a file link names. */
-function CopyPathMenu({ path, children }: { path: string; children: React.ReactElement }) {
-  const copyPath = () =>
-    void copyText(path).then(
-      () => toast.success("Copied path"),
-      () => toast.error("Couldn't copy the path"),
-    );
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent>
-        <ContextMenuItem onSelect={copyPath}>
-          <CopyIcon />
-          Copy path
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-/** The shared file actions for the file a link names. */
-function FileCommandsMenu({
-  path,
-  directory,
-  onOpen,
-  children,
-}: {
-  path: string;
-  directory: boolean;
-  onOpen: (() => void) | null;
-  children: React.ReactElement;
-}) {
-  const target = useFileCommandTarget(path, { directory });
-  if (!target) return children;
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent>
-        <FileLinkMenuItems target={target} onOpen={onOpen} />
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-/** Mounted only while the menu is open, so links at rest don't derive their actions. */
-function FileLinkMenuItems({
-  target,
-  onOpen,
-}: {
-  target: FileCommandTarget;
-  onOpen: (() => void) | null;
-}) {
-  // Opening from the menu keeps the link's cited line.
-  const { commands, run } = useFileCommandsForTarget(target, { onOpen });
-  return commands.map((command) => (
-    <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={ContextMenuItem} />
-  ));
 }
 
 function citesSamePlace(
@@ -1556,6 +1457,7 @@ export function FilePathAwareMessageResponse({
   roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
 }) {
+  const outputPathMenu = useOutputFilePathMenu();
   const mentionForms = useMemo(
     () => [...roleMentions, ...personMentions.map(({ form, label }) => ({ form, label }))],
     [roleMentions, personMentions],
@@ -1653,20 +1555,23 @@ export function FilePathAwareMessageResponse({
 
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
-      <MessageResponse
-        // Streamdown's memo ignores plugin changes, so a command published after
-        // the first render needs a fresh tree.
-        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
-        {...props}
-        components={components}
-        remarkPlugins={remarkPlugins}
-        rehypePluginsAfterSanitizing={finalRehypePlugins}
-        markFileLinks
-        // The shown text can trail the latest by one interval after the stream ends.
-        isStreaming={isStreaming || throttledText !== normalizedText}
-      >
-        {isString ? throttledText : children}
-      </MessageResponse>
+      <div className="contents" onContextMenu={outputPathMenu.onContextMenu}>
+        <MessageResponse
+          // Streamdown's memo ignores plugin changes, so a command published after
+          // the first render needs a fresh tree.
+          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
+          {...props}
+          components={components}
+          remarkPlugins={remarkPlugins}
+          rehypePluginsAfterSanitizing={finalRehypePlugins}
+          markFileLinks
+          // The shown text can trail the latest by one interval after the stream ends.
+          isStreaming={isStreaming || throttledText !== normalizedText}
+        >
+          {isString ? throttledText : children}
+        </MessageResponse>
+        {outputPathMenu.menu}
+      </div>
       {/* Several videos scroll sideways instead of stacking. */}
       <div
         ref={setVideoRow}
