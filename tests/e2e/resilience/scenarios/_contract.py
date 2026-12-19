@@ -13,7 +13,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import pytest
@@ -40,6 +40,7 @@ IDLE = "idle"
 TOOL_RUNNING = "tool_running"
 TOOL_ENDS_DURING_OUTAGE = "tool_ends_during_outage"
 APPROVAL_PENDING = "approval_pending"
+MODEL_CALL_UNANSWERED = "model_call_unanswered"
 #: Native harnesses every scenario runs against.
 HARNESSES: tuple[Harness, ...] = ("claude", "codex")
 
@@ -124,8 +125,16 @@ def enter(driver: SessionDriver, phase: str, *, outage_s: float) -> Phase:
     if phase == APPROVAL_PENDING:
         turn, approval_id = driver.start_approval_turn()
         return Phase(phase, turn, approval_id)
+    if phase == MODEL_CALL_UNANSWERED:
+        return Phase(phase, driver.start_unanswered_turn())
     if phase != IDLE:
         raise ValueError(f"unknown phase {phase!r}")
+    # The final reply can be committed before the native turn's idle edge.
+    wait_for(
+        lambda: driver.lab.snapshot(driver.session_id).get("status") == "idle" or None,
+        timeout=SETTLE_S,
+        what="idle before injecting the fault",
+    )
     return Phase(phase)
 
 
@@ -172,12 +181,7 @@ def finish(
         )
     if turn is not None:
         check_turn_completes(report, driver, turn)
-    next_turn = eventually_round_trip(driver)
-    report.check(
-        "next_turn_round_trips",
-        next_turn is not None,
-        "" if next_turn else "a new message after recovery got no reply",
-    )
+    eventually_round_trip(driver, report)
     check_settled_idle(
         report, lab, driver.session_id, gap=(racy_gaps or {}).get("status_settles_idle")
     )
@@ -253,12 +257,20 @@ def eventually(predicate: Callable[[], object | None], *, timeout: float) -> obj
         return None
 
 
-def eventually_round_trip(driver: SessionDriver) -> Turn | None:
-    """Run a fresh turn; ``None`` when it does not complete in time."""
+def eventually_round_trip(driver: SessionDriver, report: ScenarioReport) -> None:
+    """Wait for the host and runner, then check that a fresh turn completes."""
+
+    def _online() -> bool | None:
+        snapshot = driver.lab.snapshot(driver.session_id)
+        return True if snapshot.get("host_online") and snapshot.get("runner_online") else None
+
     try:
-        return driver.round_trip(timeout=RECOVERY_S)
-    except (AssertionError, TimeoutError):
-        return None
+        wait_for(_online, timeout=SETTLE_S, what="the host and runner to reconnect")
+        driver.round_trip(timeout=RECOVERY_S)
+    except (AssertionError, TimeoutError) as exc:
+        report.check("next_turn_round_trips", False, str(exc))
+    else:
+        report.check("next_turn_round_trips", True)
 
 
 @contextlib.contextmanager
@@ -280,7 +292,15 @@ def observe(lab: Lab, driver: SessionDriver, report: ScenarioReport) -> Iterator
     finally:
         try:
             watcher.stop()
-            report.attach(watcher, lab.root)
+            publications = report.attach(watcher, lab)
+            with contextlib.suppress(OSError):
+                lab.events.emit(
+                    "observer",
+                    "timeline",
+                    session_id=driver.session_id,
+                    observations=[asdict(obs) for obs in watcher.between(0.0, float("inf"))],
+                    **({"status_publications": publications} if publications else {}),
+                )
         finally:
             if recorder is not None:
                 verdict = report.verdict_lines()

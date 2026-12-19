@@ -11,6 +11,8 @@ Pinning:
 from __future__ import annotations
 
 import asyncio
+import gc
+import logging
 import math
 import threading
 import time
@@ -18,13 +20,20 @@ from collections.abc import Callable
 
 import pytest
 
+from omnigent.db.db_models import workspace_scope
+from omnigent.debug_logging import current_user_id_scope
+from omnigent.runner.transports.ws_tunnel import registry as registry_module
 from omnigent.runner.transports.ws_tunnel.frames import (
     HelloFrame,
     ResponseBodyFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
 )
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import (
+    FOREIGN_WORKSPACE_OWNER,
+    TunnelRegistry,
+    warn_unenforced_workspace_mismatch,
+)
 from tests.budgets import budget
 
 
@@ -324,17 +333,32 @@ async def test_register_replacing_session_still_closes_old_socket_with_4000() ->
 
 
 @pytest.mark.asyncio
-async def test_stale_deregister_does_not_remove_newest_session() -> None:
+@pytest.mark.parametrize("deregister_before_reconnect", [False, True])
+async def test_stale_deregister_does_not_remove_newest_session(
+    deregister_before_reconnect: bool,
+) -> None:
     """Cleanup from an old route handler must not remove a newer tunnel."""
     reg = TunnelRegistry()
     old_session = reg.register("r1", _NoopWS(), _hello())
+    if deregister_before_reconnect:
+        assert reg.deregister("r1", old_session) is old_session
     new_session = reg.register("r1", _NoopWS(), _hello())
+
+    assert old_session.superseded
+    assert not new_session.superseded
 
     assert reg.deregister("r1", old_session) is None
     assert reg.get("r1") is new_session
 
     assert reg.deregister("r1", new_session) is new_session
     assert reg.get("r1") is None
+    assert old_session.superseded
+    assert not new_session.superseded
+
+    del old_session, new_session
+    await asyncio.sleep(0)
+    gc.collect()
+    assert not reg._latest_sessions
 
 
 @pytest.mark.asyncio
@@ -475,3 +499,187 @@ async def test_online_runner_ids_returns_insertion_order() -> None:
     assert reg.online_runner_ids() == ["r1", "r2", "r3"]
     reg.deregister("r2")
     assert reg.online_runner_ids() == ["r1", "r3"]
+
+
+# ── send_text same-loop fast path ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_send_text_same_loop_enqueues_without_loop_wakeup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same-loop callers enqueue inline: no call_soon_threadsafe wakeup."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    wakeups: list[object] = []
+    monkeypatch.setattr(session.loop, "call_soon_threadsafe", lambda *a, **k: wakeups.append(a))
+    reg.open_request("r1", "req1")
+
+    # Driving the coroutine by hand: the fast path finishes without suspending on a Future.
+    with pytest.raises(StopIteration):
+        reg.send_text(session, "payload", request_id="req1").send(None)
+
+    assert wakeups == []
+    frame = session.outbound_queue.get_nowait()
+    assert frame is not None
+    assert frame.data == "payload"
+    request = session.in_flight["req1"]
+    assert request.request_frame is frame
+
+
+@pytest.mark.asyncio
+async def test_send_text_same_loop_raises_on_replaced_session() -> None:
+    reg = TunnelRegistry()
+    old_session = reg.register("r1", _NoopWS(), _hello())
+    reg.register("r1", _NoopWS(), _hello())
+
+    with pytest.raises(ConnectionError, match="replaced"):
+        await reg.send_text(old_session, "data")
+    # Only the replacement's shutdown sentinel may remain; no data frame was queued.
+    leftovers = [
+        old_session.outbound_queue.get_nowait() for _ in range(old_session.outbound_queue.qsize())
+    ]
+    assert all(item is None for item in leftovers)
+
+
+@pytest.mark.asyncio
+async def test_send_text_same_loop_raises_on_closed_request() -> None:
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    reg.open_request("r1", "req1")
+    reg.close_request("r1", "req1")
+
+    with pytest.raises(ConnectionError, match="already closed"):
+        await reg.send_text(session, "data", request_id="req1")
+    assert session.outbound_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_send_text_cross_loop_uses_threadsafe_handoff_and_forwards_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Callers on another loop still hand off via call_soon_threadsafe."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    original = session.loop.call_soon_threadsafe
+    handoffs: list[object] = []
+
+    def spy(callback: Callable[..., object], *args: object) -> object:
+        if getattr(callback, "__name__", "") == "_enqueue":
+            handoffs.append(callback)
+        return original(callback, *args)
+
+    monkeypatch.setattr(session.loop, "call_soon_threadsafe", spy)
+
+    await asyncio.to_thread(lambda: asyncio.run(reg.send_text(session, "payload")))
+    assert len(handoffs) == 1
+    frame = session.outbound_queue.get_nowait()
+    assert frame is not None
+    assert frame.data == "payload"
+
+    replacement = reg.register("r1", _NoopWS(), _hello())
+    with pytest.raises(ConnectionError, match="replaced"):
+        await asyncio.to_thread(lambda: asyncio.run(reg.send_text(session, "stale")))
+    assert replacement.outbound_queue.empty()
+
+
+# ── Runner ownership within the caller's workspace ──
+
+_VICTIM_OWNER = "alice@example.com"
+
+
+def _workspace_registry(workspace_id: int | None) -> TunnelRegistry:
+    registry = TunnelRegistry()
+    hello = HelloFrame(runner_version="0.1.0", frame_protocol_version=1)
+
+    async def register() -> None:
+        registry.register(
+            "runner_victim", _NoopWS(), hello, owner=_VICTIM_OWNER, workspace_id=workspace_id
+        )
+
+    asyncio.run(register())
+    return registry
+
+
+@pytest.fixture
+def workspace_scope_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_SCOPE", "1")
+
+
+@pytest.fixture
+def workspace_scope_not_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OMNIGENT_RUNNER_WORKSPACE_SCOPE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_workspace_mismatch_reports() -> None:
+    registry_module._reported_workspace_mismatches.clear()
+
+
+def test_same_workspace_sees_the_owner(workspace_scope_enforced: None) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    with workspace_scope(7):
+        assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+
+
+def test_other_workspace_sees_a_foreign_owner_when_enforced(
+    workspace_scope_enforced: None,
+) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    with workspace_scope(8):
+        owner = registry.runner_owner("runner_victim")
+    assert owner == FOREIGN_WORKSPACE_OWNER
+    assert owner != _VICTIM_OWNER
+
+
+def test_other_workspace_is_logged_but_allowed_when_not_enforced(
+    caplog: pytest.LogCaptureFixture, workspace_scope_not_enforced: None
+) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    with (
+        caplog.at_level(logging.WARNING),
+        workspace_scope(8),
+        current_user_id_scope(_VICTIM_OWNER),
+    ):
+        assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+        assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+    assert caplog.text.count("is visible to workspace 8") == 1
+
+
+def test_other_users_runner_is_not_logged_when_not_enforced(
+    caplog: pytest.LogCaptureFixture, workspace_scope_not_enforced: None
+) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    session = registry.get("runner_victim")
+    assert session is not None
+    with caplog.at_level(logging.WARNING), workspace_scope(8):
+        assert registry.visible_owner(session, "bob@example.com") == _VICTIM_OWNER
+        with current_user_id_scope("bob@example.com"):
+            assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+    assert "is visible to workspace" not in caplog.text
+
+
+def test_workspace_mismatch_reports_are_deduplicated_per_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    replaced = "Runner %s registered in workspace %s is being replaced from workspace %s"
+    visible = "Runner %s registered in workspace %s is visible to workspace %s"
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            warn_unenforced_workspace_mismatch(replaced, "runner_victim", 7, 8)
+            warn_unenforced_workspace_mismatch(visible, "runner_victim", 7, 8)
+    assert caplog.text.count("is being replaced from workspace 8") == 1
+    assert caplog.text.count("is visible to workspace 8") == 1
+
+
+def test_unscoped_caller_keeps_the_bare_owner(workspace_scope_enforced: None) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+
+
+def test_runner_registered_without_a_workspace_keeps_the_bare_owner(
+    workspace_scope_enforced: None,
+) -> None:
+    registry = _workspace_registry(workspace_id=None)
+    with workspace_scope(8):
+        assert registry.runner_owner("runner_victim") == _VICTIM_OWNER

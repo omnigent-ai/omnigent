@@ -10,9 +10,9 @@ Design notes:
 
 * **Source of truth is the DB.** :meth:`ScheduledTaskScheduler.start` loads every
   active task via ``store.list_active_all_workspaces()`` and arms a timer for
-  each. There is no in-memory schedule state beyond the live timers. Missed
-  fires (server was down) are **not** replayed — only the next future occurrence
-  is armed.
+  each, preserving route updates made during the load. Missed fires are reported
+  through ``on_missed`` when supplied, without replaying them. Only the next
+  future occurrence is armed.
 * **Timer overlap policy is SKIP.** If an ``on_fire`` callback for the same job
   is still running when the next tick arrives, the tick is dropped. The fire
   path also tracks its own longer-running session creation work.
@@ -27,6 +27,7 @@ tests can drive the scheduler with a fake clock and manual timer firing.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -78,6 +79,7 @@ class _Job:
     workspace_id: int
     trigger: RRuleTrigger
     tz: ZoneInfo
+    snapshot: ScheduledTask
     next_run: datetime | None = None
     next_run_epoch: float | None = None
     timer: Any = None
@@ -106,6 +108,8 @@ class ScheduledTaskScheduler:
         scheduled_task_id)`` when a task is due. Exceptions are caught and
         logged so a failing fire never stops the timer from re-arming.
         Returning False unregisters the job; True or None keeps it armed.
+    :param on_missed: Optional callback receiving the task snapshot and observed
+        epoch, at startup or after a late timer. Never launches work.
     :param now: Returns the current epoch seconds. Injectable for tests;
         defaults to :func:`time.time`.
     :param schedule_call: Arms a timer: ``(delay_s, factory) -> handle`` where
@@ -120,17 +124,20 @@ class ScheduledTaskScheduler:
         store: _ActiveTaskSource,
         on_fire: OnFire,
         *,
+        on_missed: Callable[[ScheduledTask, int], Awaitable[None]] | None = None,
         now: Callable[[], float] = time.time,
         schedule_call: Callable[[float, Callable[[], Any]], Any] | None = None,
         cancel_call: Callable[[Any], None] | None = None,
     ) -> None:
         self._store = store
         self._on_fire = on_fire
+        self._on_missed = on_missed
         self._now = now
         self._schedule_call = schedule_call or _default_schedule_call
         self._cancel_call = cancel_call or _default_cancel_call
         self._jobs: dict[_JobKey, _Job] = {}
         self._started = False
+        self._startup_changes: set[str] | None = None
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -145,21 +152,46 @@ class ScheduledTaskScheduler:
         if self._started:
             _logger.debug("scheduler: start() called but already started; ignoring")
             return
-        for task in self._store.list_active_all_workspaces():
-            try:
-                self._register(task)
-            except RRuleValidationError as exc:
-                _logger.warning(
-                    "scheduler: skipping task %s with invalid rrule %r: %s",
-                    task.id,
-                    task.rrule,
-                    exc,
-                )
-        self._started = True
-        _logger.info("ScheduledTaskScheduler started with %d job(s)", len(self._jobs))
+        changed: set[str] = set()
+        self._startup_changes = changed
+        try:
+            tasks = await asyncio.to_thread(self._store.list_active_all_workspaces)
+            if self._startup_changes is not changed:
+                return  # stop() invalidated this load.
+            observed_at = int(self._now())
+            registered: list[_Job] = []
+            for task in tasks:
+                # Route mutations already updated the timers while the read was pending.
+                if task.id in changed:
+                    continue
+                try:
+                    self._register(task)
+                    job = self._jobs.get((task.workspace_id, task.id))
+                    if job is not None:
+                        registered.append(job)
+                except RRuleValidationError as exc:
+                    _logger.warning(
+                        "scheduler: skipping task %s with invalid rrule %r: %s",
+                        task.id,
+                        task.rrule,
+                        exc,
+                    )
+            self._started = True
+            _logger.info("ScheduledTaskScheduler started with %d job(s)", len(self._jobs))
+            # Advisory history must not delay this or any other task's first timer.
+            if self._on_missed is not None:
+                for job in registered:
+                    if self._startup_changes is not changed:
+                        return
+                    if self._jobs.get((job.workspace_id, job.task_id)) is job:
+                        await self._report_missed(job, observed_at)
+        finally:
+            if self._startup_changes is changed:
+                self._startup_changes = None
 
     def stop(self) -> None:
         """Cancel every armed timer and drop all jobs."""
+        self._startup_changes = None
         for job in self._jobs.values():
             if job.timer is not None:
                 self._cancel_call(job.timer)
@@ -189,6 +221,9 @@ class ScheduledTaskScheduler:
 
     def remove(self, task_id: str) -> None:
         """Cancel and forget a task's timer. Idempotent."""
+        # A removal must also suppress a snapshot timer that has not been armed yet.
+        if self._startup_changes is not None:
+            self._startup_changes.add(task_id)
         for key, job in list(self._jobs.items()):
             if job.task_id == task_id:
                 self._jobs.pop(key, None)
@@ -233,7 +268,13 @@ class ScheduledTaskScheduler:
     # ── internals ────────────────────────────────────────────────────────────
 
     def _register(self, task: ScheduledTask) -> None:
-        """Validate the task's rrule and arm its timer, replacing any existing."""
+        """Validate the task's rrule and arm its timer, replacing any existing.
+
+        Event-triggered tasks and agent timers need the database scheduler and are skipped.
+        """
+        if task.kind == "timer" or task.trigger_config is not None:
+            self.remove(task.id)
+            return
         trigger = validate_rrule(task.rrule)
         self.remove(task.id)  # replace_existing semantics
         job = _Job(
@@ -241,6 +282,7 @@ class ScheduledTaskScheduler:
             workspace_id=task.workspace_id,
             trigger=trigger,
             tz=_resolve_tz(task.timezone),
+            snapshot=task,
         )
         self._jobs[(task.workspace_id, task.id)] = job
         self._arm(job)
@@ -290,6 +332,17 @@ class ScheduledTaskScheduler:
             if self._jobs.get((job.workspace_id, job.task_id)) is job:
                 self._arm(job)
 
+    async def _report_missed(self, job: _Job, observed_at: int) -> None:
+        """Keep advisory history failures from interrupting task scheduling."""
+        if self._on_missed is None:
+            return
+        try:
+            await self._on_missed(job.snapshot, observed_at)
+        except Exception:
+            _logger.warning(
+                "scheduler: could not report missed runs for task %s", job.task_id, exc_info=True
+            )
+
     async def _fire_job(self, job: _Job, *, scheduled_epoch: float) -> bool:
         """Invoke ``on_fire`` for a job, applying overlap + misfire policy.
 
@@ -305,6 +358,8 @@ class ScheduledTaskScheduler:
                 job.task_id,
                 now_epoch - scheduled_epoch,
             )
+            if self._on_missed is not None:
+                await self._report_missed(job, int(now_epoch))
             return False
         job.running = True
         try:

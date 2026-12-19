@@ -75,6 +75,9 @@ _MODEL_EXPIRED_LINE = (
     "line",
     [
         _MCP_EXPIRED_LINE,
+        "2026-12-04T21:04:55.123456Z  INFO codex_rmcp_client::stdio_server_launcher: "
+        "MCP server stderr (python): certificate verify failed: unable to get local "
+        "issuer certificate",
         "2026-10-16T12:00:00.000000Z ERROR session_init{thread_id=thread_1 cwd=/w}: "
         "rmcp::transport::streamable_http_client: the server certificate has expired",
         "\x1b[33m WARN\x1b[0m \x1b[2mcodex_mcp_client::client\x1b[0m\x1b[2m:\x1b[0m "

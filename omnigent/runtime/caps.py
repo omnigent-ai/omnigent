@@ -5,18 +5,23 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from omnigent.runtime.routing_settings import RoutingSettings
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from omnigent.server.routing_backend import RoutingBackends
-    from omnigent.server.smart_routing import RoutingClient, RoutingSettings
+    from omnigent.server.smart_routing import RoutingClient
     from omnigent.spec.types import LLMConfig, PolicySpec
 
 
 def _default_routing_settings() -> RoutingSettings:
-    """Build the default :class:`RoutingSettings` (imported lazily)."""
-    from omnigent.server.smart_routing import RoutingSettings
+    """Build the default :class:`RoutingSettings`.
 
+    Read from the import-light routing_settings module, not
+    omnigent.server.smart_routing: importing the server module here would
+    pull ``omnigent.db`` (SQLAlchemy) into runner processes at session init.
+    """
     return RoutingSettings()
 
 
@@ -79,6 +84,14 @@ class RuntimeCaps:
         costs only a badge on the decision chip, whereas claiming a
         custom client is gateway-backed would promise reachability
         nobody verified.
+    :param native_hook_allow_cache_seconds: Optional callable invoked per
+        ``POST /policies/evaluate`` that returns how long, in seconds, a
+        native harness's policy hooks may reuse the server's answer that no
+        policies apply to the session, e.g. ``lambda: 60.0``. The window is
+        counted from the server's read of the policy lists and capped at
+        300 s, so a policy added mid-session reaches native hooks within it.
+        ``None`` or a non-positive or non-finite result keeps every hook a
+        server round trip (the default).
     """
 
     execution_timeout: int = 7200
@@ -111,3 +124,7 @@ class RuntimeCaps:
     # Always present so consumers read one value object instead of re-parsing
     # config; the defaults describe an unconfigured deployment.
     routing_settings: RoutingSettings = field(default_factory=_default_routing_settings)
+    # Per-request so a managed deployment can resolve it per workspace.
+    native_hook_allow_cache_seconds: Callable[[], float] | None = None
+    # The attached server's routing availability as of the last session init.
+    remote_routing_available: bool = False

@@ -78,6 +78,7 @@ from omnigent.harnesses.pi_native.credentials import (
     resolve_pi_native_provider,
 )
 from omnigent.harnesses.pi_native.main import pi_bridge_dir_for_session
+from omnigent.process_logging import data_dir
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
 from tests.e2e._harness_probes import cli_unavailable_reason
 from tests.e2e.helpers import POLL_INTERVAL_S
@@ -402,12 +403,14 @@ def _is_credential_warning(item: dict) -> bool:
     ),
 )
 @pytest.mark.timeout(_JOURNEY_TIMEOUT_S + 120)
-def test_facet_a_live_pi_cli_gateway_claude_404_journey(fake_gateway: str, tmp_path: Path) -> None:
+def test_facet_a_live_pi_cli_gateway_claude_404_journey(
+    fake_gateway: str, tmp_path: Path, pi_cli_server: Callable[[dict[str, str]], str]
+) -> None:
     """Drive the real ``omnigent pi`` CLI journey and observe the silent 404.
 
     Journey: configure an openai-only ``kind: gateway`` provider whose default
-    model is ``claude-fable-5-1`` -> ``omnigent pi`` (auto-spawns a local server
-    + runner + the real Pi TUI) -> send a turn -> the runner-rendered
+    model is ``claude-fable-5-1`` -> ``omnigent pi`` (uses an isolated server and spawns a runner
+    + the real Pi TUI) -> send a turn -> the runner-rendered
     ``models.json`` wires ``api: openai-completions`` and the turn is POSTed to
     the gateway's ``/chat/completions`` surface, which 404s.
 
@@ -440,10 +443,11 @@ def test_facet_a_live_pi_cli_gateway_claude_404_journey(fake_gateway: str, tmp_p
     omnigent = Path(sys.executable).parent / "omnigent"
     assert omnigent.is_file(), f"omnigent console script not found at {omnigent}"
 
+    server_url = pi_cli_server(env)
     pid, fd = pty.fork()
     if pid == 0:
         try:
-            os.execve(str(omnigent), [str(omnigent), "pi", "--server", ""], env)
+            os.execve(str(omnigent), [str(omnigent), "pi", "--server", server_url], env)
         except OSError:
             os._exit(127)
 
@@ -481,7 +485,7 @@ def test_facet_a_live_pi_cli_gateway_claude_404_journey(fake_gateway: str, tmp_p
                 lambda: _match_conv(_output()), timeout=160, what="conversation id", tail=_output
             )
         )
-        bridge = home / pi_bridge_dir_for_session(conv).relative_to(Path.home())
+        bridge = config_home / pi_bridge_dir_for_session(conv).relative_to(data_dir())
         models_path = bridge / "pi-agent" / "models.json"
 
         # 2. Wait for the runner to render the managed per-session models.json.

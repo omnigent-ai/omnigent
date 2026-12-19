@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import OmnigentError
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -101,6 +102,16 @@ def test_file_and_unfile_session_single_user(db_uri: str) -> None:
     listed = client.get("/v1/sessions?project=Work")
     assert [s["id"] for s in listed.json()["data"]] == [conv.id]
 
+    # Archived folders resolve first-class membership and exclude live sessions.
+    archived = client.patch(f"/v1/sessions/{conv.id}", json={"archived": True})
+    assert archived.status_code == 200
+    archived_list = client.get("/v1/sessions?project=Work&visibility=archived")
+    assert archived_list.status_code == 200
+    assert [row["id"] for row in archived_list.json()["data"]] == [conv.id]
+    assert archived_list.json()["data"][0]["project_id"] == project["id"]
+    assert client.get("/v1/sessions?project=Work&visibility=mine").json()["data"] == []
+    assert client.patch(f"/v1/sessions/{conv.id}", json={"archived": False}).status_code == 200
+
     # Unfile it.
     resp = client.patch(f"/v1/sessions/{conv.id}", json={"project_id": ""})
     assert resp.status_code == 200
@@ -110,6 +121,26 @@ def test_file_and_unfile_session_single_user(db_uri: str) -> None:
     assert client.get("/v1/sessions?project=Work").json()["data"] == []
     unfiled = client.get("/v1/sessions?project=")
     assert conv.id in [s["id"] for s in unfiled.json()["data"]]
+
+
+def test_standalone_projects_router_defaults_factory_rollout_off(db_uri: str) -> None:
+    """A router-only app can repair saved Factory placement without a feature gate."""
+    client = TestClient(_single_user_app(db_uri))
+    project = client.post(
+        "/v1/projects",
+        json={"name": "Work", "config": {"host_id": "host_abc"}},
+    ).json()
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project["id"], actor_user_id=None, changes={"enabled": True}
+    )
+
+    repaired = client.patch(
+        f"/v1/projects/{project['id']}",
+        json={"config": {"host_id": "host_other"}},
+    )
+
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["config"]["host_id"] == "host_other"
 
 
 def test_omitting_project_id_leaves_membership_unchanged(db_uri: str) -> None:
