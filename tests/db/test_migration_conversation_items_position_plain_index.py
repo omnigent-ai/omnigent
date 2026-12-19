@@ -5,7 +5,7 @@
 uniqueness is owned by the app-level ``next_position`` allocator (the DB key only
 enforced it per epoch-second), migration ``c7d2e9f4a1b8`` drops the UNIQUE flag
 and the ``created_at`` tail, leaving a plain ``(workspace_id, conversation_id,
-position)`` index. These tests assert the post-migration shape and the downgrade.
+position)`` index. These tests guard ordered item index shapes and reversibility.
 """
 
 from __future__ import annotations
@@ -18,11 +18,13 @@ import sqlalchemy as sa
 from alembic import command
 from sqlalchemy.engine import Engine
 
+from omnigent.db.db_models import SqlConversationItem
 from omnigent.db.utils import (
     _build_alembic_config,
     clear_engine_cache,
     get_or_create_engine,
 )
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _NEW_REVISION = "c7d2e9f4a1b8"
 # Revision just before this one (its down_revision).
@@ -97,3 +99,55 @@ def test_downgrade_restores_unique_created_at_index(tmp_path: Path) -> None:
     finally:
         engine.dispose()
         clear_engine_cache()
+
+
+def test_pending_status_index_roundtrip_matches_model_and_preserves_rows(db_uri: str) -> None:
+    # Migration/model drift and dialect DDL can otherwise leave saved-input reads unsupported.
+    engine = get_or_create_engine(db_uri)
+    table = SqlConversationItem.__table__
+    index_name = "ix_conversation_items_pending_status_position"
+    columns = [
+        "workspace_id",
+        "conversation_id",
+        "response_id",
+        "status",
+        "position",
+        "id",
+        "created_at",
+    ]
+    model_index = next(index for index in table.indexes if index.name == index_name)
+    assert [column.name for column in model_index.columns] == columns
+    assert not model_index.unique
+    assert set(table.primary_key.columns.keys()) <= set(columns)
+    with engine.begin() as connection:
+        connection.execute(
+            table.insert(),
+            {
+                "workspace_id": 0,
+                "conversation_id": "a" * 32,
+                "id": "b" * 32,
+                "response_id": "pending_input",
+                "created_at": 42,
+                "status": 4,
+                "position": 0,
+                "type": 1,
+                "data": "{}",
+                "search_text": "",
+            },
+        )
+        before = connection.execute(sa.select(table)).all()
+    try:
+        for target, downgrade in (("oe1a2b3c4d5f", True), ("head", False)):
+            _migrate_on_one_connection(engine, target, downgrade=downgrade)
+            indexes = {
+                index["name"]: index for index in sa.inspect(engine).get_indexes(table.name)
+            }
+            assert (index_name in indexes) is not downgrade
+            assert "ix_conversation_items_response_id" in indexes
+            if not downgrade:
+                assert indexes[index_name]["column_names"] == columns
+                assert not indexes[index_name]["unique"]
+            with engine.connect() as connection:
+                assert connection.execute(sa.select(table)).all() == before
+    finally:
+        _migrate_on_one_connection(engine, "head")
