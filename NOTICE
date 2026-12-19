@@ -109,6 +109,11 @@ Copyright (c) 2022 OpenAI, Shantanu Jain.
 claude-agent-sdk - https://pypi.org/project/claude-agent-sdk/
 Copyright (c) 2025 Anthropic, PBC.
 
+oh-my-pi - https://github.com/can1357/oh-my-pi (logo mark adapted in web/src/assets/omp-logo.svg and web/src/components/icons/OmpIcon.tsx)
+Copyright (c) 2025 Mario Zechner
+Copyright (c) 2025-2026 Can Bölük
+Copyright (c) 2026 Stencil Labs, Inc.
+
 openai-agents - https://pypi.org/project/openai-agents/
 Copyright (c) 2025 OpenAI.
 

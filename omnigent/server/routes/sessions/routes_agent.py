@@ -287,23 +287,23 @@ def register_agent_routes(
             conversation=conv,
         )
         terminals_override = None
-        # Resolve the session's canonical harness (spec executor.config.harness,
-        # else the per-session override) so a user-installed native agent (e.g.
-        # ``my-omp`` on the ``omp-native`` harness) is recognized even though
-        # its name is not the built-in ``*-native-ui`` row. The name lookup alone
-        # misses it; the harness lookup still identifies it and lets the host's
-        # shell inventory drive the session's terminals.
-        session_harness = await asyncio.to_thread(
-            _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
-        )
-        if (
-            conv.host_id is not None
-            and host_registry is not None
-            and (
-                native_coding_agent_for_agent_name(agent.name) is not None
-                or native_coding_agent_for_harness(session_harness) is not None
+        # The name lookup identifies the built-in ``*-native-ui`` rows for free.
+        # Only when it misses — a user-installed native agent (e.g. ``my-omp`` on
+        # the ``omp-native`` harness) whose name is not a built-in row — do we pay
+        # for the canonical-harness resolution (a spec load) to recognize it, so
+        # the host's shell inventory can still drive the session's terminals. The
+        # built-in path stays a pure name check with no extra read.
+        is_native = native_coding_agent_for_agent_name(agent.name) is not None
+        if not is_native and conv.host_id is not None and host_registry is not None:
+            session_harness = await asyncio.to_thread(
+                _resolve_harness,
+                conv,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                agent=agent,
             )
-        ):
+            is_native = native_coding_agent_for_harness(session_harness) is not None
+        if is_native and conv.host_id is not None and host_registry is not None:
             # A host on another replica is detected from the host store, a DB read.
             normalized = await asyncio.to_thread(
                 host_interactive_shells_for_request,

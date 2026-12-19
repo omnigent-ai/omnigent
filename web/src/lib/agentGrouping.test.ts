@@ -135,23 +135,14 @@ describe("partitionPickerEntries", () => {
   });
 
   it("keeps the user's own agents under Agents even on a native harness", () => {
-    // One of these would otherwise pass for a harness row.
+    // One of these would otherwise pass for a harness row. This covers the
+    // omp-native harness too: a user-installed my-omp stays under Agents,
+    // matching my-claude — the table lookup does not override ownership.
     const { harnesses, agents } = partitionPickerEntries([
       agent({ name: "my-claude", harness: "claude-native", mine: true }),
+      agent({ name: "my-omp", harness: "omp-native", mine: true }),
     ]);
     expect(harnesses).toEqual([]);
-    expect(agents.map((a) => a.name)).toEqual(["my-claude"]);
-  });
-
-  it("groups an omp-native user agent with the Harnesses, not under Agents", () => {
-    // my-omp is user-installed (mine) on the omp-native harness; omp is not
-    // seeded as a built-in catalog row, so this carve-out is the only way it
-    // reaches the Harnesses group.
-    const { harnesses, agents } = partitionPickerEntries([
-      agent({ name: "my-omp", harness: "omp-native", mine: true }),
-      agent({ name: "my-claude", harness: "claude-native", mine: true }),
-    ]);
-    expect(harnesses.map((a) => a.name)).toEqual(["my-omp"]);
-    expect(agents.map((a) => a.name)).toEqual(["my-claude"]);
+    expect(agents.map((a) => a.name)).toEqual(["my-claude", "my-omp"]);
   });
 });

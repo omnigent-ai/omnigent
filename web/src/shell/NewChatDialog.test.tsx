@@ -5137,13 +5137,14 @@ describe("NewChatLandingScreen", () => {
         fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
       }
 
-      if (["claude", "codex", "pi", "devin", "cursor"].includes(native.key)) {
+      if (["omp", "claude", "codex", "pi", "devin", "cursor"].includes(native.key)) {
         fireEvent.click(screen.getByTestId(`new-chat-landing-agent-config-${agentId}`));
         expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
-        // Cursor's efforts are model variants, not a separate axis.
+        // Cursor's efforts are model variants, not a separate axis; omp exposes
+        // a model picker but no effort rows (its CLI has no --thinking mapping).
         if (native.key === "cursor") {
           expect(screen.queryByTestId("new-chat-landing-agent-efforts")).toBeNull();
-        } else {
+        } else if (native.key !== "omp") {
           expect(screen.getByTestId("new-chat-landing-agent-efforts")).toBeVisible();
         }
         expect(screen.queryByText("Advanced settings")).toBeNull();
