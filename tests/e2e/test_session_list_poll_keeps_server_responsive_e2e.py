@@ -60,8 +60,9 @@ LABELS = {
 }
 CREATE_IN_FLIGHT = 8
 # Calibration before the proof runs: the median over polls of (slowest overlapping /health) /
-# (poll latency) was 0.33-0.34 on main and 0.14-0.15 with the list built off the event loop
-# (32-core host); pinned to 2 cores, 0.27-0.35 and 0.13-0.21.
+# (poll latency) was 0.32-0.34 on main and 0.14-0.15 with the list built off the event loop on a
+# 32-core host, 0.27-0.35 and 0.13-0.21 pinned to 2 cores, and 0.29-0.33 and 0.07-0.14 on CI
+# runners (6 runs each).
 MAX_HOLD_RATIO = 0.24
 _AGENT_YAML = b"""name: list_poll_agent
 prompt: You are a helpful assistant.
