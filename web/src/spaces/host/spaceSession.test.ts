@@ -416,6 +416,74 @@ describe("space session", () => {
     expect(knownSpaceSession("app-1")).toBeNull();
   });
 
+  it.each([
+    ["names another session", "s_2"],
+    ["names the same session", "s_1"],
+  ])(
+    "changes nothing once the open is no longer wanted, when the server %s",
+    async (_, sessionNow) => {
+      server.use(
+        rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+          res(ctx.json({ session_id: "s_1", version: "v" })),
+        ),
+        rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+      );
+      await openSpaceFullScreen(EDITOR, navigateInBrowser);
+      fakeServer.reset();
+      let answerSession: () => void = () => {};
+      server.use(
+        rest.get(
+          `${API}/app-1/session`,
+          (_req, res, ctx) =>
+            new Promise<MockResult>((resolve) => {
+              answerSession = () =>
+                resolve(res(ctx.json({ session_id: sessionNow, version: "v" })));
+            }),
+        ),
+        rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+          res(ctx.json({ items: [] })),
+        ),
+      );
+      navigateInBrowser.mockClear();
+      requestSpaceRailTab.mockClear();
+
+      let wanted = true;
+      const checked = openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser, {
+        wanted: () => wanted,
+      });
+      await waitForRequest("get", `${API}/app-1/session`);
+      // A newer open takes over before the server answers.
+      wanted = false;
+      answerSession();
+      await checked;
+
+      // Only the move it made at once: no link, no tab and no move after the answer.
+      expect(navigateInBrowser).toHaveBeenCalledTimes(1);
+      expect(requestSpaceRailTab).toHaveBeenCalledTimes(1);
+      expect(fakeServer.requests("put", `${API}/app-1/sessions/${sessionNow}`)).toHaveLength(0);
+    },
+  );
+
+  it("does nothing at all for an open that is already unwanted when it starts", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    await openSpaceFullScreen(EDITOR, navigateInBrowser);
+    fakeServer.reset();
+    navigateInBrowser.mockClear();
+    requestSpaceRailTab.mockClear();
+
+    await openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser, { wanted: () => false });
+
+    // No tab is picked that a later visit to the session could take up, and nothing is sent.
+    expect(requestSpaceRailTab).not.toHaveBeenCalled();
+    expect(navigateInBrowser).not.toHaveBeenCalled();
+    expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(0);
+  });
+
   // Opens the space beside s_1 so the next open knows it, then serves `session` for the space's
   // session now and `link` for links to any session.
   async function knowS1Then(
