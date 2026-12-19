@@ -100,6 +100,14 @@ function listIds(data: ConversationsInfiniteData | undefined): Set<string> {
   return new Set(collectConversationIds([data]));
 }
 
+/** Without a sidebar, include project folders as well as the global list. */
+function cachedWatchIds(queryClient: QueryClient): string[] {
+  const lists = LIST_ROW_QUERY_ROOTS.flatMap((root) =>
+    queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [root] }),
+  );
+  return collectConversationIds(lists.map(([, data]) => data));
+}
+
 /**
  * Overlay wire items onto every cached `["conversations", ...]` variant.
  *
@@ -438,18 +446,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   // patches (and navigation between already-watched sessions) don't bounce
   // a new watch-set back to the server.
   const pushWatched = useCallback(() => {
-    const entries = queryClient.getQueriesData<ConversationsInfiniteData>({
-      queryKey: ["conversations"],
-    });
-    // Project folders fetch their members into their own caches; include those
-    // ids so the server streams liveness (e.g. pending-elicitation "Needs
-    // response") for filed sessions that aren't in the global loaded window.
-    const projectEntries = queryClient.getQueriesData<ConversationsInfiniteData>({
-      queryKey: ["project-sessions"],
-    });
-    const ids = sidebarIdsRef.current
-      ? [...sidebarIdsRef.current]
-      : collectConversationIds([...entries, ...projectEntries].map(([, data]) => data));
+    const ids = new Set(sidebarIdsRef.current ?? cachedWatchIds(queryClient));
     // Union in the open session. A directly-opened child / sub-agent
     // session is filtered out of the sidebar list, so it's absent from
     // every cached conversations page and wouldn't otherwise be watched —
@@ -457,42 +454,38 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     // Adding it here makes the stream push runner_online / host_online for
     // the open session even when it's off-sidebar.
     const active = activeIdRef.current;
-    if (active && !ids.includes(active)) ids.push(active);
+    if (active) ids.add(active);
     for (const id of ids) ticketOnlyIdsRef.current.delete(id);
-    // Mounted ticket cards and readable checks share fetched session rows.
-    // Ignore inactive queries so leaving the board also releases its watches.
-    for (const query of queryClient
-      .getQueryCache()
-      .findAll({ queryKey: ["conversation-backfill"] })) {
-      const id = query.queryKey[1];
-      if (
-        reducedPollingRef.current &&
-        query.meta?.sessionUpdates &&
-        query.isActive() &&
-        typeof id === "string" &&
-        !ids.includes(id)
-      ) {
-        ids.push(id);
-        ticketOnlyIdsRef.current.add(id);
+    // Read the cache once, keeping ticket watches ahead of children at the server's cap.
+    const queries = queryClient.getQueryCache().getAll();
+    if (reducedPollingRef.current) {
+      for (const query of queries) {
+        const [root, id] = query.queryKey;
+        if (
+          root === "conversation-backfill" &&
+          query.meta?.sessionUpdates &&
+          query.isActive() &&
+          typeof id === "string" &&
+          !ids.has(id)
+        ) {
+          ids.add(id);
+          ticketOnlyIdsRef.current.add(id);
+        }
       }
     }
     // Include all child session ids from the sub-agent tree caches so the
     // server streams status changes for them. When a child's changed frame
     // arrives below, we invalidate its parent's child_sessions query key,
     // giving the tree views push-style freshness without polling.
-    const childEntries = queryClient.getQueriesData<ChildSessionInfo[]>({
-      queryKey: ["conversation"],
-    });
-    for (const [key, childSessions] of childEntries) {
-      // Only ["conversation", <id>, "child_sessions"] entries carry child lists.
-      if (Array.isArray(key) && key[2] === "child_sessions" && Array.isArray(childSessions)) {
-        for (const child of childSessions) {
+    for (const { queryKey: key, state } of queries) {
+      if (key[0] === "conversation" && key[2] === "child_sessions" && Array.isArray(state.data)) {
+        for (const child of state.data as ChildSessionInfo[]) {
           ticketOnlyIdsRef.current.delete(child.id);
-          if (!ids.includes(child.id)) ids.push(child.id);
+          ids.add(child.id);
         }
       }
     }
-    sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
+    sessionUpdatesSocket.setWatched([...ids].filter((id) => !isTempConvId(id)));
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
