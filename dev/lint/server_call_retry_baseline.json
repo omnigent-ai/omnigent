@@ -36,7 +36,7 @@
   "omnigent/runner/journal_tools.py": 1,
   "omnigent/runner/memory_guidance.py": 1,
   "omnigent/runner/native/interrupt.py": 1,
-  "omnigent/runner/native/orchestration.py": 17,
+  "omnigent/runner/native/orchestration.py": 16,
   "omnigent/runner/native_controls.py": 3,
   "omnigent/runner/session_history.py": 3,
   "omnigent/runner/session_link_pr.py": 1,
