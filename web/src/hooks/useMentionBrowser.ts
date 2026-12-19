@@ -120,8 +120,7 @@ export interface MentionBrowserParams {
     updateMentions: (update: (current: TaggedMentions) => TaggedMentions) => void;
   };
   /**
-   * The tray holding pasted chips' files. A chip whose token leaves the draft takes its file out,
-   * and an undo or redo that restores the chip puts the file back.
+   * The tray of pasted chips' files: a deleted chip takes its file out, and undo or redo puts it back.
    */
   chipFiles?: {
     release: (files: readonly File[]) => void;
