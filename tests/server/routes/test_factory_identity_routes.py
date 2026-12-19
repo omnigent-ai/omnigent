@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import threading
 import uuid
 from collections.abc import AsyncIterator
@@ -133,7 +134,7 @@ async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body:
 
 
 async def test_roster_sessions_are_opt_in_readable_and_batched(board: Any, db_uri: str) -> None:
-    # Project readers see prompt waits without per-session grants or roster-sized queries.
+    # Project readers see prompt waits without per-session grants, batched reads, or extra labels.
     client, app, project_id = board
     url = _url(project_id)
     assert (await client.get(url, headers=AS_ALICE)).status_code == 200
@@ -175,6 +176,9 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(board: Any, db_ur
             with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as rich_sql:
                 rich = await client.get(url, params={"include_sessions": True}, headers=headers)
             assert rich.status_code == 200, rich.text
+            label_reads = [sql for sql in rich_sql if "conversation_labels" in sql]
+            key_filter = re.compile(r"conversation_labels\.[\"`]?key[\"`]? IN \(")
+            assert label_reads and all(key_filter.search(sql) for sql in label_reads)
             rows = {row["id"]: row for row in rich.json()["data"]}
             session = conversations.get_conversation(role_session)
             assert session is not None

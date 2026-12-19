@@ -35,6 +35,7 @@ from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
+    LATEST_ACTIVITY_ERROR_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     ConversationStore,
 )
@@ -163,7 +164,7 @@ def _include_active_sessions(
     """Attach readable, current project sessions with one bounded bulk read."""
     active_ids = [row["active_session_id"] for row in rows if row["active_session_id"]]
     sessions = (
-        conversations.get_conversations(active_ids)
+        conversations.get_conversations(active_ids, label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY,))
         if conversations is not None and active_ids
         else {}
     )
