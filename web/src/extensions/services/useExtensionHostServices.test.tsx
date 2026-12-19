@@ -4,9 +4,11 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { RunnerOfflineError } from "@/hooks/useWorkspaceChangedFiles";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ExtensionCatalogItem } from "../types";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { isExtensionPayloadWithinBudget } from "../rpc/validation";
 import { HOST_METHOD_PERMISSIONS } from "./registry";
 import { resetExtensionStorageForTests } from "./storage";
 
@@ -26,6 +28,14 @@ vi.mock("next-themes", () => ({ useTheme: () => ({ resolvedTheme: "dark" }) }));
 
 import { useExtensionHostServices } from "./useExtensionHostServices";
 
+// The sidebar's Mine list, as New Chat discovers session agents from it.
+const mine = { current: { data: undefined as object | undefined, isError: false } };
+const sidebarData = {
+  get mine() {
+    return mine.current;
+  },
+} as unknown as Parameters<typeof SidebarDataContext.Provider>[0]["value"];
+
 const extension: ExtensionCatalogItem = {
   object: "extension",
   id: "acme.review",
@@ -34,7 +44,15 @@ const extension: ExtensionCatalogItem = {
   version: "1.0.0",
   extension_api: 1,
   status: "enabled",
-  permissions: ["navigation", "projects.read", "projects.write", "sessions.read", "storage.user"],
+  permissions: [
+    "agents.read",
+    "navigation",
+    "projects.read",
+    "projects.write",
+    "sandboxes.read",
+    "sessions.read",
+    "storage.user",
+  ],
   pages: [
     {
       id: "acme.review.dashboard",
@@ -259,7 +277,7 @@ describe("useExtensionHostServices", () => {
     expect(authenticatedFetchMock).not.toHaveBeenCalled();
   });
 
-  it("opens a project-scoped new session by resolving the project name", async () => {
+  it("opens a prefilled new session, resolving the project name", async () => {
     const projects = new Response(
       JSON.stringify({ object: "list", data: [{ id: "p1", name: "Alpha & co" }] }),
       { status: 200 },
@@ -267,11 +285,224 @@ describe("useExtensionHostServices", () => {
     authenticatedFetchMock.mockResolvedValueOnce(projects).mockResolvedValueOnce(projects.clone());
     const { result } = renderHook(() => useExtensionHostServices(extension), { wrapper });
 
-    await result.current.methods["navigation.openNewSession"]?.({ projectId: "p1" }, signal());
-    expect(navigate).toHaveBeenCalledWith({ pathname: "/", search: "?project=Alpha%20%26%20co" });
+    await result.current.methods["navigation.openNewSession"]?.(
+      {
+        projectId: "p1",
+        prompt: "Triage\nbug 7",
+        agent: "triager",
+        harness: "claude-sdk",
+        sandboxProvider: "modal",
+      },
+      signal(),
+    );
+    expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ pathname: "/" }));
+    const search = new URLSearchParams(navigate.mock.calls[0][0].search);
+    expect(Object.fromEntries(search)).toEqual({
+      project: "Alpha & co",
+      prompt: "Triage\nbug 7",
+      agent: "triager",
+      harness: "claude-sdk",
+      sandbox_provider: "modal",
+    });
     await expect(
       result.current.methods["navigation.openNewSession"]?.({ projectId: "missing" }, signal()),
     ).rejects.toMatchObject({ code: "InvalidParams", message: "Project not found" });
+  });
+
+  it.each([
+    [{ prompt: "   " }, "prompt is invalid"],
+    [{ prompt: "x".repeat(16_001) }, "prompt is invalid"],
+    [{ projectId: null }, "projectId is invalid"],
+    [{ agent: 7 }, "agent is invalid"],
+    [{ sandboxProvider: "x".repeat(257) }, "sandboxProvider is invalid"],
+  ])("rejects invalid new-session params %j", async (params, message) => {
+    const { result } = renderHook(() => useExtensionHostServices(extension), { wrapper });
+
+    await expect(
+      result.current.methods["navigation.openNewSession"]?.(params, signal()),
+    ).rejects.toMatchObject({ code: "InvalidParams", message });
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  describe("new-session discovery", () => {
+    const agentsPage = {
+      data: [
+        { id: "ag_claude", name: "claude-native-ui", harness: "claude-native", builtin: true },
+        { id: "ag_polly", name: "polly", harness: "claude-sdk", builtin: true },
+        { id: "ag_triager", name: "triager", harness: "pi", builtin: false, created_at: 100 },
+        { id: "ag_nessie", name: "nessie", harness: "claude-sdk", builtin: true },
+      ],
+    };
+    const harnessCatalog = {
+      data: [
+        { id: "claude-sdk", label: "Claude Agent SDK" },
+        { id: "pi", label: "Pi" },
+        { id: "openai-agents", label: "OpenAI Agents" },
+      ],
+    };
+    const respond = (url: string, agents = agentsPage) =>
+      new Response(JSON.stringify(url.startsWith("/v1/harnesses") ? harnessCatalog : agents), {
+        status: 200,
+      });
+    const renderDiscovery = (
+      info: ServerInfo | "loading" = FALLBACK_SERVER_INFO,
+      rows?: object[],
+    ) => {
+      mine.current = { data: rows && { pages: [{ data: rows }] }, isError: false };
+      return renderHook(() => useExtensionHostServices(extension), {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={queryClient}>
+            <CapabilitiesProvider info={info}>
+              <SidebarDataContext.Provider value={sidebarData}>
+                {children}
+              </SidebarDataContext.Provider>
+            </CapabilitiesProvider>
+          </QueryClientProvider>
+        ),
+      });
+    };
+
+    it("lists agents with a shared harness catalog that stays within the RPC budget for large catalogs", async () => {
+      authenticatedFetchMock.mockImplementation(async (url: string) => respond(url));
+      const { result } = renderDiscovery(FALLBACK_SERVER_INFO, []);
+
+      const payload = (await result.current.methods["agents.list"]?.({}, signal())) as {
+        agents: { name: string; kind: string; supportsHarnessChoice: boolean }[];
+        harnesses: { id: string; label: string }[];
+      };
+
+      expect(payload.agents).toEqual([
+        {
+          name: "claude-native-ui",
+          label: "Claude Code",
+          kind: "harness",
+          harness: "claude-native",
+          supportsHarnessChoice: false,
+        },
+        {
+          name: "polly",
+          label: "Polly",
+          kind: "agent",
+          harness: "claude-sdk",
+          supportsHarnessChoice: true,
+        },
+        {
+          name: "triager",
+          label: "Triager",
+          kind: "agent",
+          harness: "pi",
+          supportsHarnessChoice: true,
+        },
+      ]);
+      expect(payload.harnesses).toEqual(
+        expect.arrayContaining([
+          { id: "claude-sdk", label: "Claude Agent SDK" },
+          { id: "openai-agents", label: "OpenAI Agents" },
+        ]),
+      );
+
+      queryClient.clear();
+      const largeCatalog = {
+        data: Array.from({ length: 120 }, (_, index) => ({
+          id: `ag_${index}`,
+          name: `agent-${index}`,
+          harness: "claude-sdk",
+          builtin: false,
+        })),
+      };
+      authenticatedFetchMock.mockImplementation(async (url: string) => respond(url, largeCatalog));
+      const largePayload = await result.current.methods["agents.list"]?.({}, signal());
+      expect(isExtensionPayloadWithinBudget(largePayload)).toBe(true);
+    });
+
+    it("waits for recent sessions and merges custom agents without leaking session ids", async () => {
+      authenticatedFetchMock.mockImplementation(async (url: string) => respond(url));
+      const { result, rerender } = renderDiscovery(FALLBACK_SERVER_INFO);
+      let settled = false;
+      const promise = result.current.methods["agents.list"]?.({}, signal()).then((payload) => {
+        settled = true;
+        return payload;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+
+      mine.current = {
+        data: {
+          pages: [
+            {
+              data: [
+                { id: "conv_1", agent_id: "ag_reviewer", agent_name: "reviewer", created_at: 50 },
+                { id: "conv_2", agent_id: "ag_triager_2", agent_name: "triager", created_at: 200 },
+              ],
+            },
+          ],
+        },
+        isError: false,
+      };
+      rerender();
+
+      const payload = (await promise) as { agents: unknown[] };
+      expect(payload.agents).toEqual(
+        expect.arrayContaining([
+          {
+            name: "reviewer",
+            label: "Reviewer",
+            kind: "agent",
+            harness: null,
+            supportsHarnessChoice: false,
+          },
+          {
+            name: "triager",
+            label: "Triager",
+            kind: "agent",
+            harness: null,
+            supportsHarnessChoice: false,
+          },
+        ]),
+      );
+      expect(payload.agents).toHaveLength(4);
+      expect(JSON.stringify(payload)).not.toContain("conv_");
+    });
+
+    it("lists only the agents a curated deployment offers", async () => {
+      authenticatedFetchMock.mockImplementation(async (url: string) => respond(url));
+      const { result } = renderDiscovery(
+        {
+          ...FALLBACK_SERVER_INFO,
+          picker: { restrictToAgentNames: new Set(["triager"]), defaultAgentName: null },
+        },
+        [],
+      );
+
+      const payload = (await result.current.methods["agents.list"]?.({}, signal())) as {
+        agents: unknown[];
+      };
+
+      expect(payload.agents).toMatchObject([{ name: "triager" }]);
+    });
+
+    it.each([
+      [
+        true,
+        [
+          { id: "modal", label: "Modal Sandbox" },
+          { id: "daytona", label: "Daytona Sandbox" },
+        ],
+      ],
+      [false, []],
+    ])("lists sandbox providers when managed_sandboxes_enabled=%s", (enabled, expected) => {
+      const { result } = renderDiscovery(
+        {
+          ...FALLBACK_SERVER_INFO,
+          managed_sandboxes_enabled: enabled,
+          sandbox_provider: "modal",
+          sandbox_providers: ["modal", "daytona"],
+        },
+        [],
+      );
+
+      expect(result.current.methods["sandboxes.listProviders"]?.({}, signal())).toEqual(expected);
+    });
   });
 
   it("returns a session's pull request and only opens URLs it handed out", async () => {
@@ -519,6 +750,8 @@ describe("useExtensionHostServices", () => {
     expect(result.current.methods["sessions.listPage"]).toBeUndefined();
     expect(result.current.methods["projects.list"]).toBeUndefined();
     expect(result.current.methods["projects.create"]).toBeUndefined();
+    expect(result.current.methods["agents.list"]).toBeUndefined();
+    expect(result.current.methods["sandboxes.listProviders"]).toBeUndefined();
     expect(result.current.methods["navigation.openSession"]).toBeDefined();
     expect(result.current.methods["storage.user.get"]).toBeDefined();
   });

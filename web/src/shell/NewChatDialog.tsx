@@ -329,6 +329,7 @@ import {
   type SmartRoutingUnavailableCause,
 } from "@/lib/smartRoutingAvailability";
 import {
+  agentHasAdvancedSettings,
   isBuiltInGenie,
   partitionAgentsByKind,
   partitionPickerEntries,
@@ -1305,21 +1306,6 @@ function harnessOrderKey(agent: AvailableAgent): string {
   return isBuiltInGenie(agent)
     ? "genie"
     : (nativeCodingAgentForAvailableAgent(agent)?.iconKind ?? "");
-}
-
-function agentHasAdvancedSettings(
-  agent: AvailableAgent | undefined,
-  brainHarnessLabels: Readonly<Record<string, string>>,
-): boolean {
-  return (
-    agent?.harness != null &&
-    agent.harness in brainHarnessLabels &&
-    !nativeAgentHasCapability(agent, "permissionMode") &&
-    !nativeAgentHasCapability(agent, "approvalMode") &&
-    !nativeAgentHasCapability(agent, "cursorMode") &&
-    !nativeAgentHasCapability(agent, "skipPermissions") &&
-    !nativeAgentHasCapability(agent, "devinPermission")
-  );
 }
 
 function NewChatPickerLoading({
@@ -2963,12 +2949,31 @@ function NewChatLandingContent({
   // removed, must not add its text a second time. Another navigation, even with the same text,
   // is a new link.
   const consumedLinkRef = useRef<URLSearchParams | null>(null);
+  // Agent, harness and sandbox provider the link asks for, held until the pickers load.
+  const [linkedPicks, setLinkedPicks] = useState<{
+    project: string;
+    agent: string | null;
+    harness: string | null;
+    sandboxProvider: string | null;
+  } | null>(null);
   // The space whose start message is in the draft; see `LandingDraft.spaceId`.
   const linkSpaceRef = useRef<string | undefined>(restoredDraft?.spaceId);
   useEffect(() => {
-    if (!searchParams.has("prompt") && handoffToken === null) return;
+    const hasLinkedPicks =
+      searchParams.has("agent") ||
+      searchParams.has("harness") ||
+      searchParams.has("sandbox_provider");
+    if (!searchParams.has("prompt") && !hasLinkedPicks && handoffToken === null) return;
     if (consumedLinkRef.current === searchParams) return;
     consumedLinkRef.current = searchParams;
+    if (hasLinkedPicks) {
+      setLinkedPicks({
+        project: searchParams.get("project") ?? "",
+        agent: searchParams.get("agent"),
+        harness: searchParams.get("harness"),
+        sandboxProvider: searchParams.get("sandbox_provider"),
+      });
+    }
     if (linkedPrompt?.trim()) {
       const current = messageBeforeLinkRef.current ?? draftRef.current.message;
       messageBeforeLinkRef.current = null;
@@ -3002,6 +3007,9 @@ function NewChatLandingContent({
     remaining.delete("prompt");
     remaining.delete(PROMPT_APPEND_PARAM);
     remaining.delete(NEW_SESSION_HANDOFF_PARAM);
+    remaining.delete("agent");
+    remaining.delete("harness");
+    remaining.delete("sandbox_provider");
     forgetNewSessionHandoff(handoffToken);
     replaceSearchParams(remaining);
   }, [
@@ -3755,6 +3763,9 @@ function NewChatLandingContent({
       seededConfigSigRef.current !== null &&
       prefillConfigSig !== seededConfigSigRef.current;
     if (!projectChanged && !configChanged) return;
+    setLinkedPicks((pending) =>
+      !configChanged && pending?.project === projectParam ? pending : null,
+    );
     setSandboxSelected(false);
     setSandboxProfile(null);
     setSelectedHostId(null);
@@ -6859,6 +6870,7 @@ function NewChatLandingContent({
   // so a return visit starts on Smart Routing again. A restored sentinel with no
   // row behind it degrades to the default pick (see the guard above).
   const handleSelectSmartRoutingHarness = () => {
+    setLinkedPicks(null);
     agentExplicitlySelectedRef.current = true;
     setSmartRoutingDropped(null);
     const placeholder = smartRoutingWrappers.claude;
@@ -6877,6 +6889,7 @@ function NewChatLandingContent({
   // returning user lands on the harness they used last); explicit picks
   // persist via localStorage.
   const handleSelectAgent = (agent: AvailableAgent) => {
+    setLinkedPicks(null);
     agentExplicitlySelectedRef.current = true;
     setSmartRoutingDropped(null);
     if (agent.id !== effectiveAgentId) {
@@ -6909,6 +6922,7 @@ function NewChatLandingContent({
     }
   };
   const handleSelectPending = () => {
+    setLinkedPicks(null);
     agentExplicitlySelectedRef.current = true;
     setPickerEdits(null);
     agentFromConfigRef.current = false;
@@ -6917,6 +6931,7 @@ function NewChatLandingContent({
   };
 
   function selectHost(hostId: string) {
+    setLinkedPicks(null);
     // Persist the explicit pick even when it matches the current selection, so
     // clicking the auto-selected host still records it as the sticky default
     // for the next visit.
@@ -6939,13 +6954,16 @@ function NewChatLandingContent({
     seededHostRef.current = null;
   }
 
-  function selectSandbox(provider: string | null = null) {
+  const selectSandbox = useStableCallback((provider: string | null = null, remember = true) => {
+    if (remember) setLinkedPicks(null);
     if (provider !== sandboxProvider) setSandboxProfile(null);
     // Persist the explicit sandbox pick (as the reserved sentinel) even when
     // it's already selected, mirroring selectHost — so the sandbox becomes the
     // sticky default for the next visit, on the provider just picked.
-    writeLastHostChoice(SANDBOX_HOST_CHOICE);
-    writeLastSandboxProvider(provider);
+    if (remember) {
+      writeLastHostChoice(SANDBOX_HOST_CHOICE);
+      writeLastSandboxProvider(provider);
+    }
     // Recorded even when already selected, so re-picking a different
     // provider still switches which one launches.
     setSandboxProvider(provider);
@@ -6957,7 +6975,57 @@ function NewChatLandingContent({
     setWorkspace("");
     workspaceFromConfigRef.current = false;
     seededHostRef.current = null;
-  }
+  });
+
+  // Apply a link's agent, harness and sandbox once the pickers and any project prefill
+  // have loaded, so they win over remembered defaults. Unknown values keep the default,
+  // and none becomes the user's remembered pick.
+  useEffect(() => {
+    if (linkedPicks === null || !prefillDone(prefill) || info === "loading") return;
+    if (agents === undefined || agentsArePlaceholder) return;
+    // A linked agent may be a session upload, which only the merged list holds.
+    if (linkedPicks.agent !== null && agentsAreCatalogOnly) return;
+    setLinkedPicks(null);
+    const agent = agentList.find((item) => item.name === linkedPicks.agent);
+    if (agent) {
+      agentExplicitlySelectedRef.current = true;
+      agentFromConfigRef.current = false;
+      setSmartRoutingDropped(null);
+      setPickedAgentId(agent.id);
+      const linkedHarness = linkedPicks.harness;
+      if (
+        linkedHarness !== null &&
+        !isAutoHarness(linkedHarness) &&
+        agentHasAdvancedSettings(agent, brainHarnessLabelsAll) &&
+        Object.hasOwn(brainHarnessLabelsAll, linkedHarness)
+      ) {
+        // As an Agent Harness pick does, minus remembering it.
+        setPickerEdits(null);
+        setPickedHarness(linkedHarness);
+        _setCostControlMode(null);
+      } else {
+        const remembered = readLastHarness(agent.id);
+        // Smart Routing is remembered under the wrapper it binds; linking that wrapper picks the wrapper.
+        setPickedHarness(remembered === AUTO_NATIVE_HARNESS_ID ? null : remembered);
+      }
+    }
+    const provider = linkedPicks.sandboxProvider;
+    if (managedSandboxesEnabled && provider !== null && sandboxProviderRows.includes(provider)) {
+      selectSandbox(provider, false);
+    }
+  }, [
+    linkedPicks,
+    prefill,
+    info,
+    agents,
+    agentsArePlaceholder,
+    agentsAreCatalogOnly,
+    agentList,
+    brainHarnessLabelsAll,
+    managedSandboxesEnabled,
+    sandboxProviderRows,
+    selectSandbox,
+  ]);
 
   // Connect THIS desktop machine as a host for the current server, then select
   // it — so the user doesn't have to run `omni host` in a terminal first. The

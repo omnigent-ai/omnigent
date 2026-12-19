@@ -4,7 +4,12 @@ import { useOptionalMineSessions, useSidebarData } from "./useSidebarData";
 import { authenticatedFetch } from "@/lib/identity";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { agentRootName } from "@/lib/forkHarness";
-import { capitalizeAgentName, useAcpHarnessIds, useHarnessLabels } from "@/lib/agentLabels";
+import {
+  capitalizeAgentName,
+  useAcpHarnessIds,
+  useHarnessLabels,
+  type HarnessCatalog,
+} from "@/lib/agentLabels";
 import {
   NATIVE_CODING_AGENTS,
   nativeCodingAgentForAvailableAgent,
@@ -469,7 +474,7 @@ async function fetchAvailableAgents(
           })
           .then((list) => list.agents)
           .catch(() => [] as AvailableAgent[])
-      : ([] as AvailableAgent[]),
+      : Promise.resolve([] as AvailableAgent[]),
   ]);
   const discovered = sessionAgents.map((agent) => ({
     agentId: agent.id,
@@ -751,6 +756,45 @@ function applyAcpHarnessCatalog(
         : (harnessLabels[harness] ?? agent.display_name),
     };
   });
+}
+
+/**
+ * New Chat's session-discovered agents from the sidebar's Mine list.
+ *
+ * @returns ``undefined`` while that list loads, and ``[]`` when it failed or no
+ *   sidebar is mounted.
+ */
+export function useOptionalSessionAgents(): AvailableAgent[] | undefined {
+  const mine = useOptionalMineSessions();
+  const mounted = mine !== undefined;
+  const data = mine?.data;
+  const failed = mine?.isError === true;
+  return useMemo(() => {
+    if (data) return discoverSessionAgents(data);
+    return !mounted || failed ? [] : undefined;
+  }, [mounted, data, failed]);
+}
+
+/**
+ * The agents New Chat offers, merged from the same sources as {@link useAvailableAgents}.
+ *
+ * @param queryClient - The app's query client.
+ * @param includeUserAgents - Whether the server offers the caller's own agents.
+ * @param harnessCatalog - The loaded harness catalog, for ACP flags and labels.
+ * @param sessionAgents - The agents discovered from recent sessions.
+ * @returns The merged agents, labelled as the picker shows them.
+ */
+export async function fetchPickerAgents(
+  queryClient: QueryClient,
+  includeUserAgents: boolean,
+  harnessCatalog: HarnessCatalog,
+  sessionAgents: AvailableAgent[],
+): Promise<AvailableAgent[]> {
+  return applyAcpHarnessCatalog(
+    await fetchAvailableAgents([], queryClient, sessionAgents, includeUserAgents),
+    harnessCatalog.acpHarnesses,
+    harnessCatalog.labels,
+  );
 }
 
 export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {

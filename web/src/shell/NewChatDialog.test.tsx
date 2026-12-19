@@ -13644,6 +13644,33 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
     );
   });
 
+  it("treats a linked wrapper as a direct pick without forgetting Smart Routing or applying a harness", async () => {
+    seedStoredSmartRouting();
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_linked_wrapper" }),
+    } as unknown as Response);
+    renderLanding(
+      { smart_routing_enabled: true },
+      "/?agent=claude-native-ui&harness=codex&prompt=Review",
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+      "Claude Code, Model Default",
+    );
+    expect(JSON.parse(localStorage.getItem(LAST_HARNESS_KEY) ?? "{}")).toEqual({
+      a1: "auto-native",
+    });
+
+    const { body } = await submitAndReadBody("Review");
+    expect(body.agent_id).toBe("a1");
+    expect(body.harness_override).toBeUndefined();
+    expect(body.smart_routing_message).toBeUndefined();
+    expect(body.cost_control_mode_override).toBeUndefined();
+  });
+
   describe("approval choice", () => {
     const APPROVAL_INFO: Partial<ServerInfo> = {
       smart_routing_enabled: true,
@@ -13892,6 +13919,40 @@ describe("NewChatLandingScreen bundle-agent Smart Routing", () => {
       expect(auto.compareDocumentPosition(sdk) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     },
   );
+
+  it("applies a linked agent and harness without remembering either", async () => {
+    localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ ag_polly: "cursor" }));
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_linked_harness" }),
+    } as unknown as Response);
+    renderLanding({}, "/?agent=polly&harness=pi");
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("PollyPi"),
+    );
+    expect(localStorage.getItem(LAST_AGENT_KEY)).toBeNull();
+    expect(JSON.parse(localStorage.getItem(LAST_HARNESS_KEY) ?? "{}")).toEqual({
+      ag_polly: "cursor",
+    });
+
+    const { body } = await submitAndReadBody("Review");
+    expect(body.agent_id).toBe("ag_polly");
+    expect(body.harness_override).toBe("pi");
+  });
+
+  it.each([
+    ["an unknown harness", "/?agent=polly&harness=missing"],
+    ["an inherited property name", "/?agent=polly&harness=constructor"],
+    ["the Smart Routing sentinel", "/?agent=polly&harness=auto"],
+    ["a harness without an agent", "/?harness=pi"],
+  ])("keeps the remembered harness for %s", async (_case, route) => {
+    localStorage.setItem(LAST_AGENT_KEY, "ag_polly");
+    localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ ag_polly: "cursor" }));
+    renderLanding({ smart_routing_enabled: true }, route);
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("PollyCursor"),
+    );
+  });
 
   it("offers no Smart Routing row when the server flag is off", () => {
     renderLanding({ smart_routing_enabled: false });
