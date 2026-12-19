@@ -2396,8 +2396,12 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
     monkeypatch.setattr("subprocess.run", _fake_run)
     stopped = _mod.AgyDeliveryStoppedAfterSubmitError if submits else _mod.AgyDeliveryStoppedError
     began = time.monotonic()
-    with pytest.raises(stopped):
+    with pytest.raises(stopped) as raised:
         inject_user_message_via_tui(bridge_dir, content=content, timeout_s=10.0, stop=stop)
+
+    # Only a stop after the bridge saw the draft leaves it unsent in agy's input box.
+    left_in_box = stop_at == "during-liveness-probe-before-enter"
+    assert isinstance(raised.value, _mod.AgyDeliveryStoppedWithDraftError) is left_in_box
 
     # A stop while agy's input box is not up yet ends the wait for it at once.
     assert time.monotonic() - began < 5.0

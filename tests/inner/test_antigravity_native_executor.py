@@ -1092,16 +1092,20 @@ def test_cancelled_turn_stops_typing_its_message_before_it_unwinds(
     assert agy_status.reads == 0
 
 
+@pytest.mark.parametrize("draft_shown", [False, True], ids=["before-draft", "draft-in-box"])
 def test_interrupt_stops_a_steer_still_being_typed(
     tmp_path: Path,
     agy_status: _AgyStatusScript,
     cancel_key: list[Path],
     monkeypatch: pytest.MonkeyPatch,
+    draft_shown: bool,
 ) -> None:
     """
     A Stop keeps a steer still being typed into the running turn from being sent.
 
-    The cancel key waits for the steer to stop typing, then stops agy's turn.
+    The cancel key waits for the steer to stop typing, then stops agy's turn. A steer
+    stopped before its draft showed is refused, so the runner runs it next; one left in
+    agy's input box is unconfirmed, so it is not run or typed again.
     """
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
@@ -1115,13 +1119,15 @@ def test_interrupt_stops_a_steer_still_being_typed(
         steering.set()
         if isinstance(stop, threading.Event) and stop.wait(timeout=2):
             steered.append("stopped")
+            if draft_shown:
+                raise executor_mod.AgyDeliveryStoppedWithDraftError("left in the input box")
             raise executor_mod.AgyDeliveryStoppedError("stopped before the submit")
         steered.append("submitted")
 
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
     executor = _executor(tmp_path)
 
-    async def _drive() -> tuple[bool, bool, list[ExecutorEvent]]:
+    async def _drive() -> tuple[object, bool, list[ExecutorEvent]]:
         turn = asyncio.create_task(_run(executor, "refactor the module"))
         await poll_until_async(lambda: agy_status.reads > 0, timeout_s=5)
         steer = asyncio.create_task(
@@ -1129,11 +1135,15 @@ def test_interrupt_stops_a_steer_still_being_typed(
         )
         assert await asyncio.to_thread(steering.wait, 10)
         stopped = await executor.interrupt_session("main")
-        return await steer, stopped, await asyncio.wait_for(turn, timeout=5)
+        (outcome,) = await asyncio.gather(steer, return_exceptions=True)
+        return outcome, stopped, await asyncio.wait_for(turn, timeout=5)
 
-    accepted, stopped, events = asyncio.run(_drive())
+    outcome, stopped, events = asyncio.run(_drive())
     assert steered == ["stopped"]
-    assert accepted is False
+    if draft_shown:
+        assert isinstance(outcome, InjectionDeliveryAmbiguous)
+    else:
+        assert outcome is False
     assert stopped is True
     assert len(cancel_key) == 1
     assert len(events) == 1
