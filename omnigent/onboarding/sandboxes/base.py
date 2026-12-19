@@ -1154,8 +1154,6 @@ class SandboxHostLauncher(SandboxLifecycle):
 _PREPARE_WORKSPACE_COMMAND: str = (
     '[ -z "$HOME" ] || mkdir -p "$HOME/workspace" && printf %s "$HOME"'
 )
-# Appended when repos will be cloned: a second output line says the installed
-# host can be started first and told when the workspace is ready.
 _DIAL_GATE_MARK: str = "host-waits-for-workspace"
 _DIAL_GATE_PROBE_COMMAND: str = (
     "; prepared=$?; "
@@ -1244,8 +1242,6 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
             if host_config is not None or self.capabilities.resume_stopped
             else None
         )
-        # Opening the gate costs an exec, so the host is only started ahead of
-        # the clones when the config write can share the workspace exec instead.
         early_config_write = config_write if repos else None
         workspace_root, host_waits = self._resolve_workspace_root(
             sandbox_id, repos, config_write=early_config_write
@@ -1279,7 +1275,6 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
             exc.args = (exc.message,)
             raise exc from None
         if dial_gate is not None:
-            # The host is importing and warming up while the repos clone.
             workspace = self._clone_then_open_dial_gate(
                 sandbox_id, workspace_root, repos, on_stage, dial_gate
             )
@@ -1302,7 +1297,6 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         try:
             workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
         except BaseException:
-            # Nobody will open the gate now; tell the waiting host to exit.
             with contextlib.suppress(Exception):
                 self.run(
                     sandbox_id,
@@ -1359,7 +1353,6 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         command = _PREPARE_WORKSPACE_COMMAND
         if config_write is not None:
             command = f"{config_write} >/dev/null && {{ {command}; }}{_DIAL_GATE_PROBE_COMMAND}"
-        # Split before stripping: an empty $HOME leaves the first line empty.
         home, _, mark = self.run(sandbox_id, command).stdout.partition("\n")
         home = home.strip()
         if not home:

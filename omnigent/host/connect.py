@@ -603,9 +603,7 @@ _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
 _FIRST_LAUNCH_ARRIVAL_WAIT_S = 2.0
 _FIRST_RUNNER_HEAD_START_MAX_S = 10.0
 _FIRST_RUNNER_HEAD_START_POLL_S = 0.05
-# How often a host started ahead of its workspace looks for the launcher's go-ahead.
 _DIAL_GATE_POLL_S = 0.05
-# A launcher silent for this long is not coming back; the host then exits.
 _DIAL_GATE_MAX_WAIT_S = 1800.0
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
@@ -4665,7 +4663,6 @@ class HostProcess:
         """
         if self._dial_gate_passed:
             return
-        # A stat of a local path; cheap enough to make on the loop.
         if not _dial_gate_open():
             _print_host_status("Waiting for the workspace to be ready before connecting.")
             deadline = time.monotonic() + _DIAL_GATE_MAX_WAIT_S
@@ -4677,7 +4674,6 @@ class HostProcess:
                 await asyncio.sleep(_DIAL_GATE_POLL_S)
         if _dial_gate_abandoned():
             raise HostConnectError("The launcher could not prepare the workspace.")
-        # Later reconnects must not depend on a file in a temporary directory.
         self._dial_gate_passed = True
 
     async def _give_first_runner_a_head_start(self) -> None:
@@ -7732,8 +7728,6 @@ def _set_up_owner_credentials(server_url: str, host_id: str) -> None:
     # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
     # model serving and MCP route through their Databricks Unity Gateway.
     configure_host_databricks(server_url, host_id)
-    # The launcher may still be cloning with the git configuration it found;
-    # both brokers have been asked by now, so only the writes wait for it.
     _block_until_dial_gate_opens()
     # GitHub: make the broker git's credential helper, attribute commits to the
     # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
