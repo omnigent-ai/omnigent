@@ -48,6 +48,29 @@ export interface ExtensionProjectSummary {
   icon: string | null;
 }
 
+export interface ExtensionHarnessOption {
+  id: string;
+  label: string;
+}
+
+export interface ExtensionAgentListItem {
+  name: string;
+  label: string;
+  kind: "harness" | "agent";
+  harness: string | null;
+  supportsHarnessChoice: boolean;
+}
+
+export interface ExtensionAgentsResponse {
+  agents: ExtensionAgentListItem[];
+  harnesses: ExtensionHarnessOption[];
+}
+
+export interface ExtensionSandboxProvider {
+  id: string;
+  label: string;
+}
+
 export interface ExtensionBrowserBundle {
   declared: boolean;
   has_styles: boolean;
