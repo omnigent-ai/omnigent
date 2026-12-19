@@ -32,6 +32,7 @@ Wire flow per browser attach:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import logging
@@ -51,6 +52,11 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     WSFrame,
     WSOpenFrame,
     encode_frame,
+)
+from omnigent.runner.transports.ws_tunnel.registry import (
+    WS_BACKLOG_OVERFLOW_CODE,
+    WS_BACKLOG_OVERFLOW_REASON,
+    ws_item_size,
 )
 from omnigent.server.runtime_compatibility import RuntimeSupportError
 
@@ -101,8 +107,12 @@ class RunnerRuntimeSupportWSError(RuntimeError):
 # session id, which picks the runner via ``client_for_existing_conversation()``.
 _RUNNER_PATH_RE = re.compile(
     r"^/v1/sessions/(?P<conv>[^/?]+)/resources/"
-    r"(?:terminals/[^/?]+|chrome_browser)/attach"
+    r"(?:(?P<terminal>terminals/[^/?]+)|chrome_browser)/attach"
 )
+
+# Most pane output held for a terminal viewer whose connection stops being read; past
+# it the viewer is cut off and re-dials, and the fresh attach repaints the current screen.
+TERMINAL_VIEWER_MAX_BACKLOG_BYTES = 8 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -206,6 +216,9 @@ def make_tunnel_ws_factory(
             registry=registry,
             session=session,
             runner_path=runner_path,
+            max_buffered_bytes=(
+                TERMINAL_VIEWER_MAX_BACKLOG_BYTES if match.group("terminal") else None
+            ),
         )
 
     return factory
@@ -228,13 +241,16 @@ class _TunneledWSConn:
         registry: TunnelRegistry,
         session: RunnerSession,
         runner_path: str,
+        max_buffered_bytes: int | None = None,
     ) -> None:
         self._registry = registry
         self._session = session
         self._runner_path = runner_path
+        self._max_buffered_bytes = max_buffered_bytes
         self._ch_id: str = ""
         self._state: WSChannelState | None = None
         self._closed_locally = False
+        self._overflow_task: asyncio.Task[None] | None = None
 
     async def __aenter__(self) -> _TunneledWSConn:
         # 4 random bytes → 8 hex chars; plenty of entropy for a
@@ -248,6 +264,7 @@ class _TunneledWSConn:
                 self._session.runner_id,
                 self._ch_id,
                 session=self._session,
+                max_buffered_bytes=self._max_buffered_bytes,
             )
         except KeyError as exc:
             raise ConnectionError(
@@ -259,7 +276,56 @@ class _TunneledWSConn:
             self._session,
             encode_frame(WSOpenFrame(ch_id=self._ch_id, path=path, query_string=qs)),
         )
+        if self._max_buffered_bytes is not None:
+            self._overflow_task = asyncio.create_task(
+                self._end_overflowed_channel(self._state), name=f"ws-channel-{self._ch_id}-backlog"
+            )
         return self
+
+    @property
+    def backlog_bounded(self) -> bool:
+        """Whether this channel bounds the viewer's backlog (terminal attaches only)."""
+        return self._max_buffered_bytes is not None
+
+    async def wait_backlog_overflow(self) -> None:
+        """Return once the viewer has fallen too far behind and its backlog was dropped.
+
+        Only a bounded channel overflows, so an unbounded one never returns. The relay
+        uses it to end an attach whose send to a frozen viewer is still blocked.
+        """
+        assert self._state is not None, "wait_backlog_overflow() called before __aenter__"
+        await self._state.overflowed.wait()
+
+    async def _end_overflowed_channel(self, state: WSChannelState) -> None:
+        """Once the viewer falls too far behind, stop the runner's side of the channel.
+
+        The registry has already dropped the backlog and queued the close the
+        consumer raises on its next :meth:`recv`. Closing the channel here, while
+        that consumer may still be blocked sending to a frozen viewer, also stops
+        the runner streaming output nobody will read and frees the channel.
+        """
+        await state.overflowed.wait()
+        _logger.info(
+            "ws-channel %s: terminal viewer fell %d bytes behind; closing for reattach",
+            self._ch_id,
+            state.max_buffered_bytes or 0,
+        )
+        if not self._closed_locally:
+            self._closed_locally = True
+            with contextlib.suppress(Exception):
+                await self._registry.send_text(
+                    self._session,
+                    encode_frame(
+                        WSCloseFrame(
+                            ch_id=self._ch_id,
+                            code=WS_BACKLOG_OVERFLOW_CODE,
+                            reason=WS_BACKLOG_OVERFLOW_REASON,
+                        )
+                    ),
+                )
+        self._registry.close_ws_channel(
+            self._session.runner_id, self._ch_id, session=self._session
+        )
 
     async def __aexit__(
         self,
@@ -271,6 +337,10 @@ class _TunneledWSConn:
         # attach cleanly. Swallow errors — the tunnel may already
         # be gone, in which case the runner-side dispatch task
         # already saw the cancel.
+        if self._overflow_task is not None and not self._overflow_task.done():
+            self._overflow_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._overflow_task
         if not self._closed_locally:
             self._closed_locally = True
             with contextlib.suppress(Exception):
@@ -312,6 +382,8 @@ class _TunneledWSConn:
         """
         assert self._state is not None, "recv() called before __aenter__"
         item = await self._state.inbound_queue.get()
+        if self._state.max_buffered_bytes is not None:
+            self._state.buffered_bytes -= ws_item_size(item)
         if item is None:
             raise _connection_closed(1006, "tunnel aborted")
         tag, payload = item
