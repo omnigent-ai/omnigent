@@ -2912,8 +2912,9 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
   pullRequestMetadataSdk: boolean;
 
   /**
-   * Revalidate instead of reading: probe each pull request's REST endpoints with the
-   * validators the web kept for it. Needs pull_request_metadata_sdk.
+   * Revalidate instead of reading: probe each pull request's pulls/<n> with the validators
+   * the web kept for it, and read CI with GraphQL where it may have changed. Needs
+   * pull_request_metadata_sdk.
    *
    * @generated from field: bool revalidate = 3;
    */
@@ -2947,72 +2948,26 @@ export declare type PullRequestValidators = Message<"omnigent.api.workspace.v1al
   pull: string;
 
   /**
-   * ETag of pulls/<n>/reviews?per_page=100.
+   * The head commit the web last recorded: 40 or 64 lowercase hex characters.
    *
-   * @generated from field: string reviews = 2;
-   */
-  reviews: string;
-
-  /**
-   * The head commit the check ETags belong to: 40 or 64 lowercase hex characters.
-   *
-   * @generated from field: string head_sha = 3;
+   * @generated from field: string head_sha = 2;
    */
   headSha: string;
 
   /**
-   * ETags of the head's check-runs pages, in page order; at most 5.
+   * The base branch the web last recorded.
    *
-   * @generated from field: repeated string check_runs = 4;
-   */
-  checkRuns: string[];
-
-  /**
-   * ETag of commits/<head>/status.
-   *
-   * @generated from field: string status = 5;
-   */
-  status: string;
-
-  /**
-   * Confirm the checks or the reviews in this pass, even when pulls/<n> is unchanged.
-   *
-   * @generated from field: bool probe_checks = 6;
-   */
-  probeChecks: boolean;
-
-  /**
-   * @generated from field: bool probe_reviews = 7;
-   */
-  probeReviews: boolean;
-
-  /**
-   * The base branch's required status checks from its branch protection rule; at most 50.
-   *
-   * @generated from field: repeated string required_checks = 8;
-   */
-  requiredChecks: string[];
-
-  /**
-   * False when the branch protection rule couldn't be read, or never was.
-   *
-   * @generated from field: bool required_checks_known = 9;
-   */
-  requiredChecksKnown: boolean;
-
-  /**
-   * The web saw REST and GraphQL disagree on this repository's CI.
-   *
-   * @generated from field: bool ci_graphql_only = 10;
-   */
-  ciGraphqlOnly: boolean;
-
-  /**
-   * The base branch, for its rulesets' required checks when pulls/<n> is unchanged.
-   *
-   * @generated from field: string base_ref = 11;
+   * @generated from field: string base_ref = 3;
    */
   baseRef: string;
+
+  /**
+   * Read CI with GraphQL in this pass even when pulls/<n> is unchanged, as when the web's
+   * CI for the head is unknown, pending or due.
+   *
+   * @generated from field: bool read_ci = 4;
+   */
+  readCi: boolean;
 };
 
 /**

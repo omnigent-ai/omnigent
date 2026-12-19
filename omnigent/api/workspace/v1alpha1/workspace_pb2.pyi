@@ -1178,30 +1178,16 @@ class GetPullRequestListStatsRequest(_message.Message):
     def __init__(self, pr_urls: _Optional[_Iterable[str]] = ..., pull_request_metadata_sdk: _Optional[bool] = ..., revalidate: _Optional[bool] = ..., validators: _Optional[_Mapping[str, PullRequestValidators]] = ...) -> None: ...
 
 class PullRequestValidators(_message.Message):
-    __slots__ = ("pull", "reviews", "head_sha", "check_runs", "status", "probe_checks", "probe_reviews", "required_checks", "required_checks_known", "ci_graphql_only", "base_ref")
+    __slots__ = ("pull", "head_sha", "base_ref", "read_ci")
     PULL_FIELD_NUMBER: _ClassVar[int]
-    REVIEWS_FIELD_NUMBER: _ClassVar[int]
     HEAD_SHA_FIELD_NUMBER: _ClassVar[int]
-    CHECK_RUNS_FIELD_NUMBER: _ClassVar[int]
-    STATUS_FIELD_NUMBER: _ClassVar[int]
-    PROBE_CHECKS_FIELD_NUMBER: _ClassVar[int]
-    PROBE_REVIEWS_FIELD_NUMBER: _ClassVar[int]
-    REQUIRED_CHECKS_FIELD_NUMBER: _ClassVar[int]
-    REQUIRED_CHECKS_KNOWN_FIELD_NUMBER: _ClassVar[int]
-    CI_GRAPHQL_ONLY_FIELD_NUMBER: _ClassVar[int]
     BASE_REF_FIELD_NUMBER: _ClassVar[int]
+    READ_CI_FIELD_NUMBER: _ClassVar[int]
     pull: str
-    reviews: str
     head_sha: str
-    check_runs: _containers.RepeatedScalarFieldContainer[str]
-    status: str
-    probe_checks: bool
-    probe_reviews: bool
-    required_checks: _containers.RepeatedScalarFieldContainer[str]
-    required_checks_known: bool
-    ci_graphql_only: bool
     base_ref: str
-    def __init__(self, pull: _Optional[str] = ..., reviews: _Optional[str] = ..., head_sha: _Optional[str] = ..., check_runs: _Optional[_Iterable[str]] = ..., status: _Optional[str] = ..., probe_checks: _Optional[bool] = ..., probe_reviews: _Optional[bool] = ..., required_checks: _Optional[_Iterable[str]] = ..., required_checks_known: _Optional[bool] = ..., ci_graphql_only: _Optional[bool] = ..., base_ref: _Optional[str] = ...) -> None: ...
+    read_ci: bool
+    def __init__(self, pull: _Optional[str] = ..., head_sha: _Optional[str] = ..., base_ref: _Optional[str] = ..., read_ci: _Optional[bool] = ...) -> None: ...
 
 class GetPullRequestListStatsResponse(_message.Message):
     __slots__ = ("payload",)

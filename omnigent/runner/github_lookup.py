@@ -21,11 +21,17 @@ import time
 from typing import Any
 
 from omnigent.runner import github_resource as github
-from omnigent.runner.pull_request_ci import GRAPHQL_STATES
 from omnigent.runner.pull_request_errors import InvalidPullRequestInput, PullRequestError
 from omnigent.runner.session_prs import PullRequestRef
 
 MAX_PULL_REQUEST_URLS = 50
+_CI_ROLLUPS = {
+    "SUCCESS": "passing",
+    "FAILURE": "failing",
+    "ERROR": "failing",
+    "PENDING": "pending",
+    "EXPECTED": "pending",
+}
 _NOT_A_PULL_REQUEST = "Expected a GitHub pull request URL"
 _UNREADABLE = "GitHub couldn't read these pull requests. Try again."
 _NOT_FOUND = "GitHub has no such pull request, or this account can't see it."
@@ -118,7 +124,7 @@ def _stats_entry(reference: PullRequestRef, node: dict[str, Any]) -> dict[str, A
         "base_sha": node.get("baseRefOid"),
         "state": node.get("state"),
         "is_draft": node.get("isDraft") is True,
-        "ci": GRAPHQL_STATES.get(str(rollup.get("state"))) if isinstance(rollup, dict) else None,
+        "ci": _CI_ROLLUPS.get(str(rollup.get("state"))) if isinstance(rollup, dict) else None,
         "ci_head_sha": commit.get("oid"),
     }
 

@@ -148,12 +148,24 @@ def _revalidation(validators: pb.PullRequestValidators | None = None, **fields: 
             "Each validator must name a pull request the call asks about",
         ),
         (
-            _revalidation(pb.PullRequestValidators(pull="abc")),
-            "Expected each ETag to be an entity tag of at most 512 characters",
+            pb.GetPullRequestListStatsRequest(
+                pr_urls=[_PR],
+                pull_request_metadata_sdk=True,
+                revalidate=True,
+                validators={
+                    _PR.replace("/pull/7", f"/pull/{number}"): pb.PullRequestValidators()
+                    for number in range(1, 52)
+                },
+            ),
+            "Expected at most 50 validators",
         ),
         (
-            _revalidation(pb.PullRequestValidators(status=f'"{"a" * 511}"')),
-            "Expected each ETag to be an entity tag of at most 512 characters",
+            _revalidation(pb.PullRequestValidators(pull="abc")),
+            "Expected the pull ETag to be an entity tag of at most 512 characters",
+        ),
+        (
+            _revalidation(pb.PullRequestValidators(pull=f'"{"a" * 511}"')),
+            "Expected the pull ETag to be an entity tag of at most 512 characters",
         ),
         (
             _revalidation(pb.PullRequestValidators(head_sha="a" * 39)),
@@ -162,26 +174,6 @@ def _revalidation(validators: pb.PullRequestValidators | None = None, **fields: 
         (
             _revalidation(pb.PullRequestValidators(head_sha="A" * 40)),
             "Expected head_sha to be a full commit SHA",
-        ),
-        (
-            _revalidation(pb.PullRequestValidators(head_sha="a" * 40, check_runs=[_ETAG] * 6)),
-            "Expected at most 5 check-run ETags",
-        ),
-        (
-            _revalidation(pb.PullRequestValidators(check_runs=[_ETAG])),
-            "Check-run ETags need the head they belong to",
-        ),
-        (
-            _revalidation(pb.PullRequestValidators(required_checks=["build"] * 51)),
-            "Expected at most 50 required checks",
-        ),
-        (
-            _revalidation(pb.PullRequestValidators(required_checks=["x" * 256])),
-            "Expected each required check to be 1 to 255 characters, with no control characters",
-        ),
-        (
-            _revalidation(pb.PullRequestValidators(required_checks=["build\n"])),
-            "Expected each required check to be 1 to 255 characters, with no control characters",
         ),
         (
             _revalidation(pb.PullRequestValidators(base_ref="a..b")),
@@ -199,14 +191,7 @@ def test_a_malformed_revalidation_is_refused(request_message: object, refusal: s
 
 def test_a_revalidation_at_the_limits_is_allowed() -> None:
     validators = pb.PullRequestValidators(
-        pull=f'"{"a" * 510}"',
-        reviews=_ETAG,
-        head_sha="a" * 64,
-        check_runs=[_ETAG] * 5,
-        status=_ETAG,
-        required_checks=["x" * 255] * 50,
-        required_checks_known=True,
-        base_ref="release/1.0",
+        pull=f'"{"a" * 510}"', head_sha="a" * 64, base_ref="release/1.0", read_ci=True
     )
 
     refuse_unserved_request("GetPullRequestListStats", _revalidation(validators))

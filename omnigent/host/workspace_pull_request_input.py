@@ -6,7 +6,6 @@ refuses it again, so a frame from any server is held to the same rules.
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from connectrpc.code import Code
@@ -54,10 +53,6 @@ _BODY_METHODS = frozenset(
         "UpdatePendingReviewComment",
     }
 )
-# The required status checks one revalidation may name, and a check name's length.
-MAX_REQUIRED_CHECKS = 50
-MAX_CHECK_NAME_CHARACTERS = 255
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _LONG_PULL_REQUEST_URL = (
     f"The pull request URL is longer than {MAX_PULL_REQUEST_URL_CHARACTERS} characters"
 )
@@ -204,6 +199,9 @@ def _revalidate_refusal(request: Any) -> str | None:
         return "Revalidation is only for the pull request metadata client"
     if validators and not revalidate:
         return "Validators need revalidate"
+    # Sized before anything walks it: at most one entry per pull request asked about.
+    if len(validators) > MAX_PULL_REQUEST_URLS:
+        return f"Expected at most {MAX_PULL_REQUEST_URLS} validators"
     urls = set(request.pr_urls)
     for url, entry in validators.items():
         if url not in urls:
@@ -215,23 +213,10 @@ def _revalidate_refusal(request: Any) -> str | None:
 
 
 def _validators_refusal(entry: Any) -> str | None:
-    etags = [entry.pull, entry.reviews, entry.status, *entry.check_runs]
-    if any(etag and not github_etag_reads.valid_entity_tag(etag) for etag in etags):
-        return "Expected each ETag to be an entity tag of at most 512 characters"
+    if entry.pull and not github_etag_reads.valid_entity_tag(entry.pull):
+        return "Expected the pull ETag to be an entity tag of at most 512 characters"
     if entry.head_sha and not github_etag_reads.COMMIT_SHA.fullmatch(entry.head_sha):
         return "Expected head_sha to be a full commit SHA"
-    if len(entry.check_runs) > github_etag_reads.MAX_CHECK_RUN_PAGES:
-        return f"Expected at most {github_etag_reads.MAX_CHECK_RUN_PAGES} check-run ETags"
-    if entry.check_runs and not entry.head_sha:
-        return "Check-run ETags need the head they belong to"
-    if len(entry.required_checks) > MAX_REQUIRED_CHECKS:
-        return f"Expected at most {MAX_REQUIRED_CHECKS} required checks"
-    for name in entry.required_checks:
-        if not name or len(name) > MAX_CHECK_NAME_CHARACTERS or _CONTROL.search(name):
-            return (
-                f"Expected each required check to be 1 to {MAX_CHECK_NAME_CHARACTERS} "
-                "characters, with no control characters"
-            )
     if entry.base_ref:
         return _branch_refusal(entry.base_ref)
     return None

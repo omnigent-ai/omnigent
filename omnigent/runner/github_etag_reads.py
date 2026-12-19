@@ -26,7 +26,7 @@ from typing import Any, Literal
 REUSE_SECONDS = 120.0
 _KEPT_LIMIT = 256
 # More check runs than this many pages aren't probed; such a PR always reads.
-MAX_CHECK_RUN_PAGES = 5
+_MAX_CHECK_RUN_PAGES = 5
 _CHECK_RUNS_PER_PAGE = 100
 
 ProbeStatus = Literal["unchanged", "changed", "failed"]
@@ -289,7 +289,7 @@ def keep(
                 endpoint: etag for endpoint, etag in etags.items() if "/commits/" not in endpoint
             }
             pages = None
-        if pages is not None and pages > MAX_CHECK_RUN_PAGES:
+        if pages is not None and pages > _MAX_CHECK_RUN_PAGES:
             _kept[read.key] = _Kept({}, _clock(), sha, pages, checks, too_many_check_runs=True)
         else:
             _kept[read.key] = _Kept(copy.deepcopy(data), _clock(), sha, pages, checks, etags)
