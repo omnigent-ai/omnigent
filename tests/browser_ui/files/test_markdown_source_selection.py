@@ -12,6 +12,7 @@ from playwright.sync_api import Locator, Page, Route, expect
 
 from tests.browser_ui.files.test_file_line_navigation import (
     BrowserSession,
+    _choose_markdown_source,
     _mock_markdown_files,
     _open_viewer,
 )
@@ -56,9 +57,8 @@ def test_source_selection_wash_covers_heading_markers(
 
         seeded_session.contract.route(_BUNDLED_MONO_FONT, serve_ligature_font)
     _mock_markdown_files(page, seeded_session, {_PATH: _CONTENT})
-    viewer = _open_viewer(
-        page, seeded_session, _PATH, {"diffActive": False, "previewableViewMode": "source"}
-    )
+    viewer = _open_viewer(page, seeded_session, _PATH, {"diffActive": False})
+    _choose_markdown_source(page, viewer)
     heading = viewer.locator('[data-line="3"]')
     paragraph = viewer.locator('[data-line="5"]')
     expect(heading).to_have_text(_HEADING, timeout=30_000)
