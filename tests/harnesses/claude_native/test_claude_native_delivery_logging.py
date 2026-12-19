@@ -601,3 +601,112 @@ def test_an_uncleared_composer_logs_its_shape_without_text(
         if "composer_previous_rule_row" not in frame_geometry:
             assert "composer_previous_rule_row" not in attrs
     assert "private" not in json.dumps(row)
+
+
+@pytest.mark.parametrize("stage", ["waiting_for_prompt", "waiting_for_composer"])
+@pytest.mark.parametrize("capture_state", ["nonempty", "last-empty", "empty"])
+def test_readiness_timeout_records_content_free_geometry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stage: str,
+    capture_state: str,
+) -> None:
+    private = "private readiness input and path"
+    pane = (
+        f"{_RULE}\n! {private}\n"
+        + "\n".join(f"  output row {number}" for number in range(24))
+        + f"\n{_RULE}\n  footer\n"
+    )
+    observed = "" if capture_state == "empty" else pane
+    captures = iter([observed, observed if capture_state == "nonempty" else ""])
+    elapsed = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep, time=lambda: elapsed)
+    monkeypatch.setattr(bridge, "time", clock)
+    monkeypatch.setattr(delivery_diagnostics, "time", clock)
+    monkeypatch.setattr(bridge, "_CLAUDE_READY_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *_: next(captures))
+    monkeypatch.setattr(bridge, "_claude_pane_state", lambda *_: bridge._ClaudePaneState(True))
+
+    @delivery_diagnostics.trace_delivery(
+        session_id_reader=lambda _: None,
+        cancelled_error=bridge.ClaudeInjectionCancelled,
+    )
+    def deliver(bridge_dir: Path, *, content: str) -> None:
+        delivery_diagnostics.set_stage(stage)
+        if stage == "waiting_for_composer":
+            delivery_diagnostics.start_attempt()
+        bridge._wait_for_claude_prompt_ready(
+            str(bridge_dir), "main", timeout_s=0.01, extend_for_slow_boot=False
+        )
+
+    with caplog.at_level("INFO", logger=delivery_diagnostics.__name__):
+        with pytest.raises(bridge.ClaudePromptTimeout) as failure:
+            deliver(tmp_path / private, content=private)
+    empty_captures = {"nonempty": 0, "last-empty": 1, "empty": 2}[capture_state]
+    assert str(failure.value) == (
+        "Claude Code terminal did not become ready within 0.0s "
+        f"(input prompt never rendered in 2 polls, {empty_captures} empty captures, "
+        "0 repaint requests). The message was not delivered."
+        + bridge._format_terminal_failure_tail(observed)
+    )
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "claude_native_delivery_finished"
+    ]
+    row = record_to_row(record, "harness")
+    attributes = row["attributes"]
+    assert attributes["stage"] == stage
+    assert attributes["outcome"] == "error"
+    assert attributes["error_type"] == "ClaudePromptTimeout"
+    assert attributes["prompt_readiness_pane_rows"] == str(len(observed.splitlines()))
+    assert attributes["prompt_readiness_pane_max_columns"] == ("0" if not observed else "40")
+    assert attributes["prompt_readiness_capture_empty"] == str(not observed)
+    assert attributes["prompt_readiness_last_capture_empty"] == str(capture_state != "nonempty")
+    assert attributes["prompt_readiness_snapshot_source"] == "last_nonempty"
+    assert attributes["prompt_readiness_box_found"] == str(bool(observed))
+    assert attributes["prompt_readiness_box_framed"] == str(bool(observed))
+    assert attributes["prompt_readiness_box_rows"] == ("25" if observed else "0")
+    assert attributes["prompt_readiness_prompt_glyph_visible"] == "False"
+    assert attributes["prompt_readiness_prompt_row_framed"] == "False"
+    assert private not in json.dumps(row) + record.getMessage()
+    assert "output row" not in json.dumps(row)
+    assert {"pane", "box_reader", "prompt_glyph"}.isdisjoint(attributes)
+    assert delivery_diagnostics._prompt_delivery_trace.get() is None
+    assert elapsed == pytest.approx(0.01)
+
+
+def test_readiness_geometry_failure_does_not_replace_delivery_failure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken_reader(pane: str) -> tuple[list[str], bool] | None:
+        raise ValueError("private diagnostic error")
+
+    @delivery_diagnostics.trace_delivery(
+        session_id_reader=lambda _: None,
+        cancelled_error=bridge.ClaudeInjectionCancelled,
+    )
+    def deliver(bridge_dir: Path, *, content: str) -> None:
+        delivery_diagnostics.record_readiness(
+            pane="private pane", prompt_glyph="❯", box_reader=broken_reader
+        )
+        raise bridge.ClaudePromptTimeout("original timeout")
+
+    with caplog.at_level("INFO", logger=delivery_diagnostics.__name__):
+        with pytest.raises(bridge.ClaudePromptTimeout, match="original timeout"):
+            deliver(tmp_path, content="test prompt")
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "claude_native_delivery_finished"
+    ]
+    attributes = record_to_row(record, "harness")["attributes"]
+    assert attributes["error_type"] == "ClaudePromptTimeout"
+    assert "prompt_readiness_box_found" not in attributes
+    assert "private" not in caplog.text
