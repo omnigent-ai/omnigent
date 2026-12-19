@@ -254,6 +254,10 @@ async def test_signer_backed_home_excludes_host_credential_files(
     signer = _Signer([])
     process = _Process()
     populate = Mock()
+    config_probe = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.prepare_codex_provider_config", config_probe
+    )
     monkeypatch.setattr("omnigent.inner.codex_executor._populate_codex_home_config", populate)
     monkeypatch.setattr(
         "omnigent.inner.codex_executor.prepare_codex_worker",
@@ -269,6 +273,7 @@ async def test_signer_backed_home_excludes_host_credential_files(
     await session.start()
 
     assert populate.call_args.kwargs["include_credentials"] is False
+    config_probe.assert_not_awaited()
     assert populate.call_args.kwargs["minimal_config"] is True
     probe_path, probe_cwd, probe_os_env = populate.call_args.kwargs["required_brokered_probe"]
     assert probe_path == "/bin/echo"
@@ -323,6 +328,35 @@ async def test_signer_backed_home_rejects_symlink_temp_root(
 
     assert signer.closed
     assert not list(real_root.iterdir())
+
+
+# Simulates Windows chmod on POSIX; native Windows fails the temp-root check first.
+@pytest.mark.posix_only
+async def test_signer_backed_home_rejects_mode_windows_chmod_cannot_set(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Without POSIX modes a signer home cannot be proven private, so start fails closed."""
+    real_chmod = os.chmod
+
+    def _windows_chmod(path: Path | str, mode: int, *args: object, **kwargs: object) -> None:
+        if os.path.isdir(path):
+            mode = 0o777 if mode & stat.S_IWRITE else 0o555
+        real_chmod(path, mode, *args, **kwargs)
+
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir(mode=0o700)
+    monkeypatch.setattr(os, "chmod", _windows_chmod)
+    monkeypatch.delattr(os, "getuid", raising=False)
+    monkeypatch.setattr("tempfile.tempdir", os.fspath(temp_root))
+    signer = _Signer([])
+    session = _session(tmp_path, signer)
+
+    with pytest.raises(OSError, match="unsafe signer CODEX_HOME"):
+        await session.start()
+
+    assert signer.closed
+    assert not list(temp_root.rglob("omnigent-codex-home-*"))
 
 
 def test_credential_exclusion_keeps_config_but_not_host_auth(tmp_path: Path) -> None:

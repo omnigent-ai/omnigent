@@ -410,6 +410,21 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
             "content": [{"type": "output_text", "text": "TODO.md says contents"}],
         },
         {
+            "id": "fc_turn_diff_1",
+            "response_id": "codex_turn_1",
+            "type": "function_call",
+            "name": "turn_diff",
+            "arguments": "{}",
+            "call_id": "codex_turn_diff_turn_1",
+        },
+        {
+            "id": "fco_turn_diff_1",
+            "response_id": "codex_turn_1",
+            "type": "function_call_output",
+            "call_id": "codex_turn_diff_turn_1",
+            "output": "diff --git a/TODO.md b/TODO.md\n" + "+summary line\n" * 5_000,
+        },
+        {
             "id": "msg_user_interrupted",
             "response_id": "codex_turn_interrupted",
             "type": "message",
@@ -473,6 +488,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "response_item",
         "response_item",
         "event_msg",
+        "event_msg",
     ]
     assert records[0]["payload"]["id"] == thread_id
     assert records[0]["payload"]["cwd"] == str(workspace.resolve())
@@ -524,9 +540,34 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "phase": "final_answer",
         "memory_citation": None,
     }
+    # Codex compacts before the first turn only when this restored usage
+    # reaches its limit; the end-of-turn diff summary is not replayed.
+    context_tokens = codex_native._codex_rollout_context_tokens(records[:8])
+    assert 0 < context_tokens < 1_000
+    zero_usage = {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 0,
+    }
+    assert records[8]["payload"] == {
+        "type": "token_count",
+        "info": {
+            "total_token_usage": zero_usage,
+            "last_token_usage": {
+                **zero_usage,
+                "input_tokens": context_tokens,
+                "total_tokens": context_tokens,
+            },
+            "model_context_window": None,
+        },
+        "rate_limits": None,
+    }
     restored_payloads = [
         record["payload"] for record in records if record["type"] == "response_item"
     ]
+    assert "codex_turn_diff_turn_1" not in json.dumps(restored_payloads)
     assert all(payload.get("id") != "msg_user_interrupted" for payload in restored_payloads)
     assert all(payload.get("id") != "msg_assistant_interrupted" for payload in restored_payloads)
     restored_text = json.dumps(restored_payloads)
@@ -537,32 +578,40 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
     )
 
 
-def _replayed_function_calls(arguments: str) -> list[dict[str, Any]]:
+def _replayed_function_calls(arguments: str, *, compacted: bool = False) -> list[dict[str, Any]]:
     """Rebuild a rollout holding one call with ``arguments`` and its output."""
+    call = {
+        "id": "fc_patch",
+        "response_id": "codex_turn_1",
+        "type": "function_call",
+        "name": "apply_patch",
+        "namespace": "functions",
+        "arguments": arguments,
+        "call_id": "call_patch",
+    }
+    items = [
+        call,
+        {
+            "id": "fco_patch",
+            "response_id": "codex_turn_1",
+            "type": "function_call_output",
+            "call_id": "call_patch",
+            "output": "delete /workspace/fixtures/big.json",
+        },
+    ]
+    if compacted:
+        items = [{"type": "compaction", "compacted_messages": items}]
     records = codex_native._codex_rollout_records_from_session_items(
-        [
-            {
-                "id": "fc_patch",
-                "response_id": "codex_turn_1",
-                "type": "function_call",
-                "name": "apply_patch",
-                "arguments": arguments,
-                "call_id": "call_patch",
-            },
-            {
-                "id": "fco_patch",
-                "response_id": "codex_turn_1",
-                "type": "function_call_output",
-                "call_id": "call_patch",
-                "output": "delete /workspace/fixtures/big.json",
-            },
-        ],
+        items,
         session_id="conv_codex",
         external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
         cwd=Path("/workspace"),
         model_provider="omnigent_databricks",
         cli_version="0.154.0",
     )
+    assert call["arguments"] == arguments
+    if compacted:
+        return records[1]["payload"]["replacement_history"]
     return [
         record["payload"]
         for record in records
@@ -571,11 +620,14 @@ def _replayed_function_calls(arguments: str) -> list[dict[str, Any]]:
     ]
 
 
-def test_rollout_records_replay_oversized_function_call_arguments_as_a_stub() -> None:
+@pytest.mark.parametrize("compacted", [False, True])
+def test_rollout_records_replay_oversized_function_call_arguments_as_a_stub(
+    compacted: bool,
+) -> None:
     """
     A call too large for the Responses API replays as a stub, paired with its output.
 
-    The apply_patch mirror carries a deleted file's whole content, so a rebuilt
+    The apply_patch mirror carries an added file's whole content, so a rebuilt
     thread would resend arguments over the API's 1,048,576-character limit and
     every later request in the session would fail.
     """
@@ -584,17 +636,19 @@ def test_rollout_records_replay_oversized_function_call_arguments_as_a_stub() ->
             "changes": [
                 {
                     "path": "/workspace/fixtures/big.json",
-                    "kind": {"type": "delete"},
+                    "kind": {"type": "add"},
                     "diff": "x" * 1_200_000,
                 }
             ]
         }
     )
 
-    call, output = _replayed_function_calls(arguments)
+    call, output = _replayed_function_calls(arguments, compacted=compacted)
 
     assert call["name"] == "apply_patch"
     assert call["call_id"] == "call_patch"
+    assert call["namespace"] == "functions"
+    assert call["id"] == "fc_patch"
     assert json.loads(call["arguments"]) == {
         "omitted": f"{len(arguments)} characters of arguments, too large to replay"
     }
@@ -602,7 +656,8 @@ def test_rollout_records_replay_oversized_function_call_arguments_as_a_stub() ->
     assert output["call_id"] == "call_patch"
 
 
-def test_rollout_records_replay_arguments_at_the_limit_verbatim() -> None:
+@pytest.mark.parametrize("compacted", [False, True])
+def test_rollout_records_replay_arguments_at_the_limit_verbatim(compacted: bool) -> None:
     """Arguments exactly at the replay cap are kept as written."""
     prefix = '{"command":"'
     suffix = '"}'
@@ -610,9 +665,100 @@ def test_rollout_records_replay_arguments_at_the_limit_verbatim() -> None:
     arguments = prefix + filler + suffix
     assert len(arguments) == codex_native._MAX_REPLAYED_ARGUMENTS_CHARS
 
-    call, _output = _replayed_function_calls(arguments)
+    call, _output = _replayed_function_calls(arguments, compacted=compacted)
 
     assert call["arguments"] == arguments
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_rollout_records_replay_deleted_files_without_their_contents(compacted: bool) -> None:
+    """A mirrored edit replays a deleted file by path, as the model's patch named it."""
+    changes = [
+        {
+            "path": "/workspace/notes.txt",
+            "kind": {"type": "update", "move_path": None},
+            "diff": "@@ -1 +1 @@\n-古い\n+新しい\n",
+        },
+        {
+            "path": "/workspace/fixtures/big.json",
+            "kind": {"type": "delete"},
+            # Past the replay limit, so stubbing before blanking would lose the update.
+            "diff": "-deleted line\n" * 70_000,
+        },
+    ]
+
+    arguments = json.dumps({"changes": changes}, ensure_ascii=False)
+    assert len(arguments) > codex_native._MAX_REPLAYED_ARGUMENTS_CHARS
+
+    call, _output = _replayed_function_calls(arguments, compacted=compacted)
+
+    assert json.loads(call["arguments"]) == {"changes": [changes[0], {**changes[1], "diff": ""}]}
+    assert "+新しい" in call["arguments"]
+
+
+def test_rollout_context_tokens_count_what_codex_replays() -> None:
+    """Codex truncates a replayed tool output but resends arguments and compactions whole."""
+
+    def context_tokens(items: list[dict[str, Any]]) -> int:
+        records = codex_native._codex_rollout_records_from_session_items(
+            items,
+            session_id="conv_codex",
+            external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+            cwd=Path("/workspace"),
+            model_provider="omnigent_databricks",
+            cli_version="0.158.0",
+        )
+        return codex_native._codex_rollout_context_tokens(records)
+
+    def shell_call(command: str, output: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "fc_shell",
+                "response_id": "codex_turn_1",
+                "type": "function_call",
+                "name": "shell",
+                "arguments": json.dumps({"command": command}),
+                "call_id": "call_shell",
+            },
+            {
+                "id": "fco_shell",
+                "response_id": "codex_turn_1",
+                "type": "function_call_output",
+                "call_id": "call_shell",
+                "output": output,
+            },
+        ]
+
+    replay_limit = codex_native._CODEX_REPLAYED_OUTPUT_CHARS
+    baseline = context_tokens(shell_call("git show", "x" * replay_limit))
+
+    assert baseline >= replay_limit // 4
+    assert context_tokens(shell_call("git show", "x" * 1_000_000)) == baseline
+    assert context_tokens(shell_call("a" * 600_000, "x" * replay_limit)) >= baseline + 600_000 // 4
+    summary = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "s" * 80_000}],
+    }
+    assert context_tokens([{"type": "compaction", "compacted_messages": [summary]}]) >= 80_000 // 4
+
+    def replayed_tokens(*records: dict[str, Any]) -> int:
+        return codex_native._codex_rollout_context_tokens(records)
+
+    def user_record(text: str) -> dict[str, Any]:
+        return {
+            "type": "response_item",
+            "payload": {**summary, "content": [{"type": "input_text", "text": text}]},
+        }
+
+    # Each "é" is two UTF-8 bytes, so 3,000 of them add 1,000 tokens over ASCII.
+    ascii_tokens = replayed_tokens(user_record("e" * 3_000))
+    assert replayed_tokens(user_record("é" * 3_000)) == ascii_tokens + 1_000
+    compaction = {
+        "type": "compacted",
+        "payload": {"message": "", "replacement_history": [summary]},
+    }
+    assert replayed_tokens(user_record("p" * 90_000), compaction) == replayed_tokens(compaction)
 
 
 def test_rollout_records_keep_function_call_namespace() -> None:
@@ -1240,7 +1386,6 @@ def test_rollout_records_replay_parallel_tool_outputs_in_call_order(
         ("function_call", "call_b"),
         ("function_call_output", "call_a"),
         ("function_call_output", "call_b"),
-        ("function_call_output", "call_orphan"),
         ("message", None),
     ]
 
@@ -1268,3 +1413,277 @@ def test_replay_output_order_preserves_content_boundaries(boundary: dict[str, An
     ]
 
     assert codex_native._codex_items_with_outputs_in_call_order(items) == items
+
+
+def _assert_tool_outputs_follow_their_calls(records: list[dict[str, Any]]) -> None:
+    """Assert every replayed function output is preceded by its call in the rollout."""
+    seen_call_ids: set[str] = set()
+    for record in records:
+        if record["type"] == "compacted":
+            seen_call_ids = set()
+            history = record["payload"]["replacement_history"]
+        elif record["type"] == "response_item":
+            history = [record["payload"]]
+        else:
+            continue
+        for payload in history:
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("type") == "function_call":
+                seen_call_ids.add(payload["call_id"])
+            elif payload.get("type") == "function_call_output":
+                assert payload["call_id"] in seen_call_ids, payload
+
+
+def _tool_call(call_id: str, response_id: str = "codex_turn_1") -> dict[str, Any]:
+    return {
+        "type": "function_call",
+        "name": "exec_command",
+        "arguments": f'{{"cmd":"run {call_id}"}}',
+        "call_id": call_id,
+        "response_id": response_id,
+    }
+
+
+def _tool_output(call_id: str, response_id: str = "codex_turn_1") -> dict[str, Any]:
+    return {
+        "type": "function_call_output",
+        "call_id": call_id,
+        "output": f"{call_id} done",
+        "response_id": response_id,
+    }
+
+
+def _user_message(text: str, response_id: str = "codex_turn_1") -> dict[str, Any]:
+    return {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+        "response_id": response_id,
+    }
+
+
+def _assistant_message(text: str, response_id: str = "codex_turn_1") -> dict[str, Any]:
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+        "response_id": response_id,
+    }
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param(
+            [
+                _user_message("first"),
+                _tool_call("call_cancelled", "codex_cancelled"),
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "response_id": "codex_cancelled",
+                    "interrupted": True,
+                    "content": [{"type": "output_text", "text": "cancelled"}],
+                },
+                _tool_output("call_cancelled", "codex_turn_2"),
+                _user_message("next", "codex_turn_2"),
+            ],
+            id="output-of-call-dropped-as-interrupted",
+        ),
+        pytest.param(
+            [
+                _user_message("first"),
+                _tool_output("call_late"),
+                _tool_call("call_late"),
+                _user_message("next", "codex_turn_2"),
+            ],
+            id="output-replayed-before-its-call",
+        ),
+        pytest.param(
+            [
+                _user_message("first"),
+                {
+                    "type": "compaction",
+                    "summary": "compacted",
+                    "compacted_messages": [
+                        _user_message("summary"),
+                        _tool_output("call_summarized_away"),
+                    ],
+                    "response_id": "codex_turn_2",
+                },
+                _user_message("next", "codex_turn_2"),
+            ],
+            id="compaction-snapshot-output-without-call",
+        ),
+        pytest.param(
+            [
+                _user_message("first"),
+                _tool_call("call_open"),
+                {
+                    "type": "compaction",
+                    "summary": "compacted",
+                    "compacted_messages": [_user_message("summary")],
+                    "response_id": "codex_turn_2",
+                },
+                _tool_output("call_open", "codex_turn_2"),
+            ],
+            id="output-after-compaction-of-open-call",
+        ),
+    ],
+)
+def test_rollout_records_never_replay_tool_output_without_preceding_call(
+    history: list[dict[str, Any]],
+) -> None:
+    """A replayed tool output always follows its call, or is dropped."""
+    records = codex_native._codex_rollout_records_from_session_items(
+        history,
+        session_id="conv_codex",
+        external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+        cwd=Path("/workspace"),
+        model_provider="omnigent_databricks",
+        cli_version="0.154.0",
+    )
+
+    _assert_tool_outputs_follow_their_calls(records)
+
+
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [
+        pytest.param(
+            [
+                _tool_call("call_long"),
+                _assistant_message("still running"),
+                _tool_call("call_poll"),
+                _tool_output("call_poll"),
+                _tool_output("call_long"),
+                _assistant_message("finished"),
+            ],
+            [
+                ("function_call", "call_long"),
+                ("function_call_output", "call_long"),
+                ("message", None),
+                ("function_call", "call_poll"),
+                ("function_call_output", "call_poll"),
+                ("message", None),
+            ],
+            id="output-stored-after-later-tool-exchange",
+        ),
+        pytest.param(
+            [
+                _tool_call("call_long"),
+                _tool_call("call_poll"),
+                _tool_output("call_poll"),
+                _tool_call("call_check"),
+                _tool_output("call_long"),
+                _tool_output("call_check"),
+            ],
+            [
+                ("function_call", "call_long"),
+                ("function_call", "call_poll"),
+                ("function_call_output", "call_long"),
+                ("function_call_output", "call_poll"),
+                ("function_call", "call_check"),
+                ("function_call_output", "call_check"),
+            ],
+            id="output-stored-after-next-tool-call",
+        ),
+        pytest.param(
+            [
+                _tool_call("call_a"),
+                _tool_call("call_b"),
+                _tool_output("call_b"),
+                {"type": "resource_event"},
+                _assistant_message("b finished"),
+                _tool_output("call_a"),
+            ],
+            [
+                ("function_call", "call_a"),
+                ("function_call", "call_b"),
+                ("function_call_output", "call_a"),
+                ("function_call_output", "call_b"),
+                ("message", None),
+            ],
+            id="parallel-output-stored-after-message",
+        ),
+        pytest.param(
+            [
+                _tool_call("call_long"),
+                _user_message("next", "codex_turn_2"),
+                _tool_output("call_long", "codex_turn_2"),
+            ],
+            [
+                ("function_call", "call_long"),
+                ("function_call_output", "call_long"),
+                ("message", None),
+            ],
+            id="output-stored-in-later-turn",
+        ),
+    ],
+)
+def test_rollout_records_replay_displaced_tool_output_next_to_its_call(
+    history: list[dict[str, Any]],
+    expected: list[tuple[str, str | None]],
+) -> None:
+    """A tool output stored after later content replays right after its call."""
+    records = codex_native._codex_rollout_records_from_session_items(
+        history,
+        session_id="conv_codex",
+        external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+        cwd=Path("/workspace"),
+        model_provider="omnigent_databricks",
+        cli_version="0.154.0",
+    )
+
+    replayed = [
+        (record["payload"]["type"], record["payload"].get("call_id"))
+        for record in records
+        if record["type"] == "response_item"
+    ]
+    assert replayed == expected
+
+
+@pytest.mark.parametrize("compactions", [1, 2])
+def test_rollout_records_replay_open_call_output_before_post_compaction_messages(
+    compactions: int,
+) -> None:
+    """A call carried into a snapshot keeps its late output ahead of later messages."""
+    history: list[dict[str, Any]] = [
+        _tool_call("call_long"),
+        _assistant_message("still running"),
+    ]
+    for turn in range(2, compactions + 2):
+        response_id = f"codex_turn_{turn}"
+        history.extend(
+            [
+                {
+                    "type": "compaction",
+                    "summary": "compacted",
+                    "compacted_messages": [_user_message("summary", response_id)],
+                    "response_id": response_id,
+                },
+                _user_message("update?", response_id),
+            ]
+        )
+    history.append(_tool_output("call_long", f"codex_turn_{compactions + 1}"))
+    records = codex_native._codex_rollout_records_from_session_items(
+        history,
+        session_id="conv_codex",
+        external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+        cwd=Path("/workspace"),
+        model_provider="test_provider",
+        cli_version="0.158.0",
+    )
+
+    compacted = next(record for record in records if record["type"] == "compacted")
+    replayed = [
+        *compacted["payload"]["replacement_history"],
+        *(record["payload"] for record in records if record["type"] == "response_item"),
+    ]
+    assert [(payload["type"], payload.get("call_id")) for payload in replayed] == [
+        ("message", None),
+        ("function_call", "call_long"),
+        ("function_call_output", "call_long"),
+        ("message", None),
+    ]

@@ -13,6 +13,7 @@
 import { useEffect, useState } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { onHostStatusChanged } from "@/lib/nativeBridge";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
 
 // Minimal shape the poller needs from each session: just its id. Both
 // the sidebar `Conversation` list and a single-session snapshot satisfy
@@ -44,6 +45,37 @@ const POLL_INTERVAL_MS = 10_000;
 // Exponential-backoff ceiling on consecutive /health failures.
 const POLL_MAX_INTERVAL_MS = 60_000;
 
+const refreshListeners = new Set<() => void>();
+type PollListener = (liveness: Map<string, SessionLiveness>, scheduled: boolean) => void;
+const pollListeners = new Set<PollListener>();
+
+/** Poll `/health` now instead of at the next tick, e.g. right after a host wakes. */
+export function refreshRunnerHealth(): void {
+  for (const listener of refreshListeners) listener();
+}
+
+/**
+ * Hear each successful `/health` poll's liveness, and whether the poll interval ran it
+ * rather than a refresh or a change in the polled sessions; returns the unsubscribe.
+ */
+export function onRunnerHealthPolled(listener: PollListener): () => void {
+  pollListeners.add(listener);
+  return () => {
+    pollListeners.delete(listener);
+  };
+}
+
+/** A throwing listener mustn't hide the poll from the others or read as a failed poll. */
+function notifyPollListeners(liveness: Map<string, SessionLiveness>, scheduled: boolean): void {
+  for (const listener of pollListeners) {
+    try {
+      listener(liveness, scheduled);
+    } catch (err) {
+      console.warn("[runner-health] poll listener failed", err);
+    }
+  }
+}
+
 interface BatchHealthResponse {
   sessions?: Record<
     string,
@@ -73,27 +105,41 @@ export function useRunnerHealth(
 ): Map<string, SessionLiveness> {
   const [statusMap, setStatusMap] = useState<Map<string, SessionLiveness>>(new Map());
   const [hostStatusRevision, setHostStatusRevision] = useState(0);
+  // Rebuilt rows, ordering and runner metadata must not restart the same health poll.
+  const sessionIdsKey = JSON.stringify([...new Set(sessions?.map(({ id }) => id) ?? [])].sort());
 
-  // Desktop reconnects should update the badge without waiting for the next poll.
-  useEffect(() => onHostStatusChanged(() => setHostStatusRevision((revision) => revision + 1)), []);
+  // Desktop reconnects and sandbox wakes update the badge without waiting for the next poll.
+  useEffect(() => {
+    const bump = () => setHostStatusRevision((revision) => revision + 1);
+    const unsubscribeNative = onHostStatusChanged(bump);
+    refreshListeners.add(bump);
+    return () => {
+      unsubscribeNative();
+      refreshListeners.delete(bump);
+    };
+  }, []);
 
   useEffect(() => {
-    if (!sessions || sessions.length === 0) {
+    const ids = JSON.parse(sessionIdsKey) as string[];
+    if (ids.length === 0) {
       // Nothing to poll: clear any stale fallback state so a session that
       // dropped out of the poll set doesn't keep a stuck liveness value.
       setStatusMap((prev) => (prev.size === 0 ? prev : new Map()));
       return;
     }
 
-    const ids = sessions.map((c) => c.id);
-
+    let pauseWhileHidden = reducedUiPollingEnabled();
+    const isVisible = () => !pauseWhileHidden || document.visibilityState !== "hidden";
     let cancelled = false;
+    let inFlight = false;
     // Self-rescheduling poll: backs off on error so we don't hammer
     // /health when it's already returning 5xx.
     let nextDelayMs = POLL_INTERVAL_MS;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    async function poll() {
+    async function poll(scheduled: boolean) {
+      if (cancelled || inFlight || !isVisible()) return;
+      inFlight = true;
       let success = false;
       try {
         const param = ids.join(",");
@@ -116,26 +162,46 @@ export function useRunnerHealth(
             }
             setStatusMap(next);
             success = true;
+            notifyPollListeners(next, scheduled);
           }
         }
       } catch {
         // Network error — leave current state unchanged.
       }
+      inFlight = false;
       if (cancelled) return;
       if (success) {
         nextDelayMs = POLL_INTERVAL_MS;
       } else {
         nextDelayMs = Math.min(nextDelayMs * 2, POLL_MAX_INTERVAL_MS);
       }
-      timer = setTimeout(() => void poll(), nextDelayMs);
+      if (isVisible()) {
+        timer = setTimeout(() => void poll(true), nextDelayMs);
+      }
     }
 
-    void poll();
+    const onVisibilityChange = () => {
+      if (!pauseWhileHidden) return;
+      if (timer !== null) clearTimeout(timer);
+      if (isVisible()) void poll(false);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const unsubscribe = subscribeServerInfo(() => {
+      const next = reducedUiPollingEnabled();
+      if (pauseWhileHidden === next) return;
+      pauseWhileHidden = next;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      if (isVisible() && !inFlight) timer = setTimeout(() => void poll(true), nextDelayMs);
+    });
+    void poll(false);
     return () => {
       cancelled = true;
+      unsubscribe();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (timer !== null) clearTimeout(timer);
     };
-  }, [sessions, hostStatusRevision]);
+  }, [sessionIdsKey, hostStatusRevision]);
 
   return statusMap;
 }

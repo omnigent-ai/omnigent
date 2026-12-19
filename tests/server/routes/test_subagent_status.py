@@ -23,8 +23,10 @@ from omnigent.server import session_live_state, session_metadata_logging
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import common
 from omnigent.server.routes.sessions import routes_events
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import BackgroundTaskInfo, ErrorDetail
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.debug_log_helpers import capture_debug_rows
@@ -51,6 +53,15 @@ class _StatusRoute:
     published: Mock
     telemetry: Mock
     forwarded: list[tuple[str, dict[str, Any]]]
+    # (event type, session, occurrence) for each session-trigger notification.
+    triggered: list[tuple[str, str, str | None]]
+
+    def completed_turns(self, session_id: str) -> list[str | None]:
+        return [
+            occurrence
+            for event_type, sid, occurrence in self.triggered
+            if event_type == "turn.completed" and sid == session_id
+        ]
 
 
 @pytest.fixture
@@ -77,8 +88,10 @@ async def status_route(
         common._session_active_response_cache[conv.id] = "resp_active"
         common._session_background_task_count_cache[conv.id] = 2
         common._session_background_tasks_cache[conv.id] = [_BACKGROUND_TASK]
+        run_id = uuid4().hex
+        store.set_labels(conv.id, {SCHEDULED_TASK_RUN_LABEL_KEY: run_id})
         scheduled.create_run(
-            run_id=uuid4().hex,
+            run_id=run_id,
             scheduled_task_id=task_id,
             status="running",
             scheduled_at=1000,
@@ -121,6 +134,15 @@ async def status_route(
         monkeypatch.setattr(sessions, "_get_runner_client", get_runner_client)
         monkeypatch.setattr(session_stream, "publish", published)
         monkeypatch.setattr(routes_events, "_tel_emit", telemetry)
+        triggered: list[tuple[str, str, str | None]] = []
+        monkeypatch.setattr(session_triggers, "enabled", lambda: True)
+        monkeypatch.setattr(
+            session_triggers,
+            "notify",
+            lambda event_type, sid, occurrence=None, **_: triggered.append(
+                (event_type, sid, occurrence)
+            ),
+        )
         session_live_state.configure(store, scheduled)
         try:
             yield _StatusRoute(
@@ -133,6 +155,7 @@ async def status_route(
                 published,
                 telemetry,
                 forwarded,
+                triggered,
             )
         finally:
             await _flush_live_state()
@@ -195,6 +218,21 @@ async def test_subagent_idle_publishes_status_without_completion(
 ) -> None:
     route = status_route
     sid = route.child_id if is_child else route.parent_id
+    # The run's agent has replied, so going idle ends its run.
+    reply = route.store.append(
+        sid,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_active",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-native",
+                    content=[{"type": "output_text", "text": "Done."}],
+                ),
+            )
+        ],
+    )
     response = await route.client.post(
         f"/v1/sessions/{sid}/events",
         json={"type": "subagent.status", "data": {"idle": True, **optional}},
@@ -209,7 +247,8 @@ async def test_subagent_idle_publishes_status_without_completion(
     assert common._session_background_tasks_cache.get(sid) == tasks
     conv = route.store.get_conversation(sid)
     assert conv is not None and conv.live_status == "idle"
-    assert route.store.list_items(sid).data == []
+    # The idle status writes no completion item of its own.
+    assert [item.id for item in route.store.list_items(sid).data] == [reply[0].id]
     runs, _ = route.scheduled.list_runs(route.task_id)
     run = next(run for run in runs if run.conversation_id == sid)
     assert run.status == "succeeded"
@@ -241,6 +280,8 @@ async def test_subagent_idle_publishes_status_without_completion(
         assert len(events) == 1
     assert route.forwarded == []
     route.telemetry.assert_not_called()
+    # A transcript lull is not the end of a turn, so no automation hears of one.
+    assert route.completed_turns(sid) == []
 
 
 @pytest.mark.parametrize("fail_idle_top_level", [False, True])
@@ -363,16 +404,28 @@ async def test_subagent_idle_validates_optional_response_id(
 
 
 @pytest.mark.parametrize(
-    ("status", "turn_outcome"),
-    [("idle", None), ("running", None), ("failed", None), ("idle", "cancelled")],
+    ("status", "turn_outcome", "output_kind"),
+    [
+        ("idle", None, "plain"),
+        ("idle", None, "structured"),
+        ("running", None, "plain"),
+        ("running", None, "structured"),
+        ("failed", None, "plain"),
+        ("failed", None, "structured"),
+        ("idle", "cancelled", "plain"),
+        ("idle", "cancelled", "structured"),
+        ("failed", None, "output-limit"),
+    ],
 )
-@pytest.mark.parametrize("structured", [False, True])
 async def test_external_session_status_still_forwards_to_runner(
-    status_route: _StatusRoute, status: str, turn_outcome: str | None, structured: bool
+    status_route: _StatusRoute, status: str, turn_outcome: str | None, output_kind: str
 ) -> None:
     route = status_route
     sid = route.child_id
+    structured = output_kind == "structured"
     data = {"status": status, "output": "authoritative result"}
+    if output_kind == "output-limit":
+        data["output"] = "Claude Code ended the turn with an API error (max_output_tokens)."
     if structured:
         data["output"] = json.dumps(
             {
@@ -414,6 +467,8 @@ async def test_external_session_status_still_forwards_to_runner(
         [failure] = [r for r in rows if r["event_name"] == "session_turn_failed"]
         assert failure["session_id"] == sid
         assert failure["attributes"]["origin"] == "external_session_status"
+        if output_kind == "output-limit":
+            assert failure["attributes"]["code"] == "output_limit_exceeded"
         if structured:
             assert failure["attributes"]["provider_error_param"] == "input[3].content"
     assert body["data"] == expected_data
@@ -563,6 +618,7 @@ async def test_claude_child_idle_observations_do_not_complete_new_response_ids(
             )
             assert response.status_code == 202, response.text
             assert len(route.store.list_items(route.parent_id).data) == turn
+            assert len(route.completed_turns(route.child_id)) == turn
 
         response = await route.client.post(
             f"/v1/sessions/{route.child_id}/events",
@@ -581,6 +637,9 @@ async def test_claude_child_idle_observations_do_not_complete_new_response_ids(
         assert all(item.data.event_type == "session.subagent.returned" for item in notices)
         assert all(item.data.resource_id == route.child_id for item in notices)
         assert all(item.data.resource["status"] == "completed" for item in notices)
+        assert route.completed_turns(route.child_id) == [
+            f"claude-turn-{done}-observation-2" for done in range(turn + 1)
+        ]
 
 
 @pytest.mark.parametrize(
@@ -752,3 +811,90 @@ async def test_native_child_completes_once_per_confirmed_turn(
         assert all(item.data.event_type == "session.subagent.returned" for item in notices)
         assert all(item.data.resource_id == route.child_id for item in notices)
         assert all(item.data.resource["status"] == "completed" for item in notices)
+        # Only the forwarder's completion counts, never the delivery acknowledgment;
+        # its repeat carries the same occurrence, which the store records once.
+        assert set(route.completed_turns(route.child_id)) == {
+            f"native-turn-{done}" for done in range(index + 1)
+        }
+
+
+async def test_bare_external_failure_preserves_intake_presence_before_enrichment(
+    status_route: _StatusRoute,
+) -> None:
+    route = status_route
+    with capture_debug_rows("server") as rows:
+        response = await route.client.post(
+            f"/v1/sessions/{route.child_id}/events",
+            json={
+                "type": "external_session_status",
+                "data": {"status": "failed", "response_id": "synthetic:signals"},
+            },
+        )
+    assert response.status_code == 202, response.text
+    [failure] = [row for row in rows if row["event_name"] == "session_turn_failed"]
+    attributes = failure["attributes"]
+    assert attributes["failure_wire_error"] == "missing"
+    assert attributes["failure_wire_output"] == "missing"
+    assert attributes["failure_wire_context"] == "missing"
+    assert attributes["failure_connection_source"] == "bound_runner_at_intake"
+    assert attributes["failure_connection_state"] == "no_runner_binding"
+    assert attributes["detail_source"] == "missing"
+    assert attributes["response_id"] == "synthetic:signals"
+    assert attributes["active_response_id_at_failure"] == "resp_active"
+    assert route.store.get_conversation(route.child_id) is not None
+    assert common._session_status_cache[route.child_id] == "failed"
+
+
+async def test_a_runner_driven_turn_reports_its_completion_once(
+    status_route: _StatusRoute,
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    route = status_route
+    route.store.update_conversation(route.parent_id, harness_override="claude-sdk")
+    release = asyncio.Event()
+    release.set()
+    await _relay_runner_stream_once(
+        route.parent_id,
+        _ScriptedRunnerClient(
+            release,
+            [
+                {"type": "response.in_progress", "response": {"id": "resp_sdk"}},
+                {"type": "session.status", "status": "running"},
+                {"type": "response.completed", "response": {"id": "resp_sdk"}},
+                # The idle edge after it is not a second report.
+                {"type": "session.status", "status": "idle"},
+            ],
+        ),
+        route.store,
+    )
+    assert route.completed_turns(route.parent_id) == ["resp_sdk"]
+
+
+async def test_a_failed_turn_report_does_not_stop_the_relay(
+    status_route: _StatusRoute, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions import orchestration
+
+    def unavailable(*_args: Any, **_kwargs: Any) -> str:
+        raise RuntimeError("agent store unavailable")
+
+    route = status_route
+    monkeypatch.setattr(orchestration, "_native_pane_harness", unavailable)
+    release = asyncio.Event()
+    release.set()
+    await orchestration._relay_runner_stream_once(
+        route.parent_id,
+        _ScriptedRunnerClient(
+            release,
+            [
+                {"type": "response.in_progress", "response": {"id": "resp_sdk"}},
+                {"type": "response.completed", "response": {"id": "resp_sdk"}},
+                {"type": "session.status", "status": "idle"},
+            ],
+        ),
+        route.store,
+    )
+    assert route.completed_turns(route.parent_id) == []
+    # The events after the completion were still relayed.
+    assert common._session_status_cache[route.parent_id] == "idle"

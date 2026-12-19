@@ -30,8 +30,11 @@ Resolution order for the config path:
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
+import threading
+import time
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -41,7 +44,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import yaml
-from PIL import Image, ImageSequence, UnidentifiedImageError
 
 from omnigent.server.admin_list import resolve_data_dir
 
@@ -51,6 +53,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SESSION_TITLE_INSTRUCTIONS_KEY = "session_title_instructions"
+#: Agent names the New Chat picker should offer, e.g. ``["polly"]``. Empty or
+#: absent offers the full roster.
+RESTRICT_TO_AGENT_NAMES_KEY = "restrict_to_agent_names"
+#: Agent name a fresh New Chat starts on, e.g. ``"polly"``.
+DEFAULT_AGENT_NAME_KEY = "default_agent_name"
 SESSION_TITLE_INSTRUCTIONS_MAX_CHARS = 4_000
 
 
@@ -67,18 +74,42 @@ def resolve_config_path() -> Path | None:
     return default if default.is_file() else None
 
 
+#: The last config file parsed: ``(identity, mapping)``, where the identity is
+#: the file's path, inode, size, and modification and change times.
+_cached_config: tuple[tuple[str, int, int, int, int], dict[str, Any]] | None = None
+_cached_config_lock = threading.Lock()
+#: File timestamps are coarse, so two quick same-size rewrites can share an
+#: identity. A file changed more recently than this is re-read on every call.
+_CONFIG_SETTLE_NS = 1_000_000_000
+
+
 def load_server_config() -> dict[str, Any]:
     """Load the resolved server config file into a dict.
+
+    Request handlers call this on the event loop, so the parsed file is
+    cached: while the file is unchanged, a call costs one ``stat`` instead
+    of a read and a YAML parse. An edit to the file applies on the next
+    call. Each call returns its own deep copy, which the caller may mutate.
 
     :returns: The parsed mapping, or an empty dict when no config file is
         resolved. A present-but-unreadable / malformed file logs a
         warning and returns ``{}`` rather than crashing startup — the
         entrypoint then falls back to env + defaults.
     """
+    global _cached_config
     path = resolve_config_path()
     if path is None:
         return {}
     try:
+        # Read the clock before the stat: a slow parse must not make a snapshot
+        # that was unsettled when it was taken look settled.
+        checked_at_ns = time.time_ns()
+        stat = os.stat(path)
+        identity = (str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        with _cached_config_lock:
+            cached = _cached_config
+        if cached is not None and cached[0] == identity:
+            return copy.deepcopy(cached[1])
         with open(path, encoding="utf-8") as handle:
             data = yaml.safe_load(handle)
     except (OSError, yaml.YAMLError) as exc:
@@ -88,7 +119,11 @@ def load_server_config() -> dict[str, Any]:
         logger.warning("server config %s is not a mapping — ignoring", path)
         return {}
     logger.info("loaded server config from %s", path)
-    return data
+    if checked_at_ns - max(stat.st_mtime_ns, stat.st_ctime_ns) < _CONFIG_SETTLE_NS:
+        return data
+    with _cached_config_lock:
+        _cached_config = (identity, data)
+    return copy.deepcopy(data)
 
 
 def config_str_list(value: Any) -> list[str]:
@@ -107,37 +142,130 @@ def config_str_list(value: Any) -> list[str]:
     return [str(item).strip() for item in items if str(item).strip()]
 
 
-def session_title_instructions(config: Mapping[str, Any]) -> str | None:
-    """Return validated additional guidance for automatic session titles.
+def automation_trigger_poll_minutes(config: Mapping[str, Any]) -> int:
+    """Read the polling interval for new trigger templates, in whole minutes."""
+    value = config.get("automation_trigger_poll_minutes", 10)
+    if isinstance(value, bool) or not isinstance(value, int) or not 10 <= value <= 240:
+        raise ValueError("automation_trigger_poll_minutes must be an integer from 10 to 240")
+    return value
 
-    The setting is server-owned metadata rather than part of an agent spec.
-    Invalid values fail open to the default title prompt so a config typo can
-    never prevent a user turn from starting.
 
-    :param config: Loaded server config containing the optional
-        ``session_title_instructions`` top-level key.
-    :returns: Stripped custom instructions, or ``None`` when unset or invalid.
+def normalize_session_title_instructions(raw: object, *, source: str) -> str | None:
+    """Validate custom title guidance from the server config or a user setting.
+
+    Invalid values fail open to the default title prompt so a typo can never
+    prevent a user turn from starting.
+
+    :param raw: Candidate guidance, e.g. ``"Prefix titles with the date."``.
+    :param source: Where the value came from, used in warnings, e.g.
+        ``"server config session_title_instructions"``.
+    :returns: Stripped instructions, or ``None`` when unset or invalid.
     """
-    raw = config.get(SESSION_TITLE_INSTRUCTIONS_KEY)
     if raw is None:
         return None
     if not isinstance(raw, str):
-        logger.warning(
-            "server config %s must be a string — using default title instructions",
-            SESSION_TITLE_INSTRUCTIONS_KEY,
-        )
+        logger.warning("%s must be a string — using default title instructions", source)
         return None
     value = raw.strip()
     if not value:
         return None
     if len(value) > SESSION_TITLE_INSTRUCTIONS_MAX_CHARS:
         logger.warning(
-            "server config %s exceeds %d characters — using default title instructions",
-            SESSION_TITLE_INSTRUCTIONS_KEY,
+            "%s exceeds %d characters — using default title instructions",
+            source,
             SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
         )
         return None
     return value
+
+
+def session_title_instructions(config: Mapping[str, Any]) -> str | None:
+    """Return validated additional guidance for automatic session titles.
+
+    The setting is server-owned metadata rather than part of an agent spec.
+
+    :param config: Loaded server config containing the optional
+        ``session_title_instructions`` top-level key.
+    :returns: Stripped custom instructions, or ``None`` when unset or invalid.
+    """
+    return normalize_session_title_instructions(
+        config.get(SESSION_TITLE_INSTRUCTIONS_KEY),
+        source=f"server config {SESSION_TITLE_INSTRUCTIONS_KEY}",
+    )
+
+
+@dataclass(frozen=True)
+class PickerCuration:
+    """Which agents the New Chat picker offers, and which one it starts on.
+
+    Display only: see "Curating the New Chat picker" in ``deploy/README.md``.
+
+    :param restrict_to_agent_names: Names the picker may show. Empty means no
+        restriction, which is the default.
+    :param default_agent_name: Name a fresh New Chat pre-selects, or ``None``.
+        A user's remembered pick still wins; this only decides where someone
+        with no history starts.
+    """
+
+    restrict_to_agent_names: tuple[str, ...] = ()
+    default_agent_name: str | None = None
+
+    @property
+    def restricted(self) -> bool:
+        """Whether the picker is limited to a named set."""
+        return bool(self.restrict_to_agent_names)
+
+    def config(self) -> dict[str, Any]:
+        """Return the public picker block surfaced by ``GET /v1/info``."""
+        return {
+            "restrict_to_agent_names": list(self.restrict_to_agent_names),
+            "default_agent_name": self.default_agent_name,
+        }
+
+
+def load_picker_curation(config: Mapping[str, Any]) -> PickerCuration:
+    """Read the New Chat picker's display curation from the server config.
+
+    Both keys fail open: a malformed value logs and is ignored rather than
+    emptying a deployment's picker over a typo. A default outside a non-empty
+    allowlist is dropped, since it could never be selected.
+
+    :param config: Loaded server config carrying the optional
+        ``restrict_to_agent_names`` and ``default_agent_name`` keys.
+    :returns: The curation, empty when neither key is set.
+    """
+    raw_names = config.get(RESTRICT_TO_AGENT_NAMES_KEY)
+    # Each element has to be a string too: ``[42]`` would otherwise become an
+    # active restriction on ``"42"`` that matches nothing.
+    elements = raw_names if isinstance(raw_names, list) else [raw_names]
+    if raw_names is not None and not all(isinstance(item, str) for item in elements):
+        logger.warning(
+            "server config %s must be a name or a list of names — ignoring it",
+            RESTRICT_TO_AGENT_NAMES_KEY,
+        )
+        raw_names = None
+    # Order is the operator's: the picker shows a restricted roster in the
+    # order it was configured, so a deployment can put its own agent first.
+    names: tuple[str, ...] = tuple(dict.fromkeys(config_str_list(raw_names)))
+
+    raw_default = config.get(DEFAULT_AGENT_NAME_KEY)
+    default: str | None = None
+    if raw_default is not None:
+        if not isinstance(raw_default, str):
+            logger.warning(
+                "server config %s must be a string — ignoring it", DEFAULT_AGENT_NAME_KEY
+            )
+        else:
+            default = raw_default.strip() or None
+    if default is not None and names and default not in names:
+        logger.warning(
+            "server config %s is %r, which %s does not offer — ignoring the default",
+            DEFAULT_AGENT_NAME_KEY,
+            default,
+            RESTRICT_TO_AGENT_NAMES_KEY,
+        )
+        default = None
+    return PickerCuration(restrict_to_agent_names=names, default_agent_name=default)
 
 
 def _config_positive_int(key: str, default: int) -> int:
@@ -201,6 +329,18 @@ def image_compression_concurrency() -> int:
     from omnigent.runtime.content_resolver import MAX_IMAGE_COMPRESSION_CONCURRENCY
 
     return _config_positive_int("image_compression_concurrency", MAX_IMAGE_COMPRESSION_CONCURRENCY)
+
+
+def terminal_file_upload_concurrency() -> int:
+    """Max files sent to terminals that one server process holds in memory at once.
+
+    At the 10 MB per-file cap each holds about 61 MB at its peak: the file, its
+    base64 body, and the tunnel frame's JSON. At the default of 2 that is about
+    120 MB per process; multiply by workers and replicas. A session and a user
+    each hold at most one. Config key
+    ``terminal_file_upload_concurrency``; defaults to 2.
+    """
+    return _config_positive_int("terminal_file_upload_concurrency", 2)
 
 
 def filesystem_attachment_upload_limit() -> int:
@@ -569,6 +709,8 @@ class _IcoEntry:
 
 
 def _valid_ico(content: bytes) -> bool:
+    from PIL import Image
+
     if len(content) < 6 or content[:4] != b"\x00\x00\x01\x00":
         return False
     image_count = int.from_bytes(content[4:6], "little")
@@ -633,6 +775,8 @@ def _valid_ico(content: bytes) -> bool:
 
 
 def _raster_media_type(path: Path, content: bytes) -> str | None:
+    from PIL import Image, ImageSequence, UnidentifiedImageError
+
     expected = _RASTER_FORMATS.get(path.suffix.lower())
     if expected is None:
         return None
@@ -789,3 +933,28 @@ def branding_logo_asset(variant: str = "main") -> BrandingAsset | None:
 def branding_config() -> dict[str, Any]:
     """Branding block surfaced by ``GET /v1/info`` for the web UI."""
     return load_branding_snapshot().config()
+
+
+def read_only_code_hosts(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Host patterns whose pull requests this server serves read-only.
+
+    :param config: Loaded server config with the optional ``read_only_code_hosts`` key, a
+        list of host names where ``*`` matches any run of characters, such as
+        ``["*.code.example.com"]``. Their pull requests can be read, but they offer no write
+        capabilities and the server refuses their writes. A URL or a path isn't a host name
+        and is ignored.
+    """
+    from omnigent.server.read_only_code_hosts import is_host_pattern, parse_patterns
+
+    raw = config.get("read_only_code_hosts")
+    if "read_only_code_hosts" in config and not isinstance(raw, list):
+        logger.warning("server config read_only_code_hosts=%r is not a list, ignoring", raw)
+        return ()
+    for entry in raw or ():
+        if not is_host_pattern(entry):
+            logger.warning(
+                "server config read_only_code_hosts entry %r is not a host name, such as "
+                "code.example.com, ignoring",
+                entry,
+            )
+    return parse_patterns(raw)
