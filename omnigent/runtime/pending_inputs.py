@@ -110,10 +110,11 @@ from __future__ import annotations
 import copy
 import logging
 import re
+import secrets
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -121,6 +122,7 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
+from omnigent.runtime.project_instructions_notice import is_command_text
 
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
@@ -133,6 +135,8 @@ _TTL_S: float = 600.0
 # real queue: nobody sends this many messages within the TTL with none echoed
 # back.
 _MAX_ENTRIES_PER_CONVERSATION = 64
+_MAX_DISPATCH_COMMAND_BLOCKS = 16
+_MAX_DISPATCH_COMMAND_TEXT_LENGTH = 4096
 
 # One attachment reference line a native executor prepends to a pasted message
 # ("[Attached: /tmp/x.png]", "[Attached file: …]", "[Attachment x could not be
@@ -141,9 +145,6 @@ _MAX_ENTRIES_PER_CONVERSATION = 64
 # the person typed is never mistaken for a generated one.
 _ONE_LEADING_ATTACHMENT_MARKER_RE = re.compile(rf"^\s*(?:{ATTACHMENT_MARKER_STRIP_PATTERN})\s*")
 _ATTACHMENT_BLOCK_TYPES = frozenset({"input_image", "input_file"})
-
-# Words Claude Code's composer treats as /exit when sent on their own.
-_CLAUDE_EXIT_WORDS = frozenset({"exit", "quit", ":q", ":q!", ":wq", ":wq!"})
 
 NativeInputCauseClass = Literal[
     "rejected_before_handoff",
@@ -258,11 +259,13 @@ class DrainedInput:
     reason_code: str | None = None
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
+    notice_token: str | None = None
     uncertain: bool = False
     created_at: float | None = None
     recorded_at: float | None = None
     delivery_held_at: float | None = None
     retired: bool = False
+    text_neutralized: bool | None = False
 
 
 @dataclass
@@ -350,8 +353,16 @@ class _Entry:
     reason_code: str | None = None
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
+    # Named by a project-instructions block the runner leads this input with; never logged.
+    notice_token: str | None = field(default_factory=lambda: new_notice_token())
+    # None means the dispatch form was lost across a server restart.
+    text_neutralized: bool | None = False
     retired: bool = False
     delivery_held_at: float | None = None
+    # Comparable text per normalizer, so an echo doesn't renormalize every queued entry.
+    comparable_texts: dict[Callable[[str], str] | None, str] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -440,6 +451,11 @@ def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
     return f"pending_{identifier.hex}"
 
 
+def new_notice_token() -> str:
+    """Mint the echo token a project-instructions block names for one input."""
+    return secrets.token_hex(16)
+
+
 def record(
     conversation_id: str,
     content: list[dict[str, Any]],
@@ -448,6 +464,8 @@ def record(
     *,
     background_titles_enabled: bool = True,
     origin: str | None = None,
+    notice_token: str | None = None,
+    text_neutralized: bool | None = False,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -474,6 +492,9 @@ def record(
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run, kept so the committed item carries it. A malformed
         one is dropped, as on a stored message.
+    :param notice_token: The echo token a saved input was issued, kept across a
+        server restart; ``None`` mints a new one.
+    :param text_neutralized: Whether dispatch neutralized the text; ``None`` when unknown.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -499,6 +520,8 @@ def record(
             origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
+            notice_token=notice_token or new_notice_token(),
+            text_neutralized=text_neutralized,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -586,6 +609,80 @@ def delivery_attributes(entry: DrainedInput | _Entry) -> dict[str, object]:
     if entry.input_enqueued_at_ms is not None:
         attrs["pending_age_ms"] = max(0, int(time.time() * 1000) - entry.input_enqueued_at_ms)
     return attrs
+
+
+def notice_token_for(conversation_id: str, pending_id: str) -> str | None:
+    """The echo token a project-instructions block for this queued input names."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        return entry.notice_token if entry is not None else None
+
+
+def has_notice_token(conversation_id: str, token: str) -> bool:
+    """Whether *token* is a live queued input's echo token."""
+    with _lock:
+        _evict_stale_locked(conversation_id, _now())
+        return any(
+            entry.notice_token == token for entry in _pending.get(conversation_id, {}).values()
+        )
+
+
+def set_text_neutralized(conversation_id: str, pending_id: str, neutralized: bool) -> None:
+    """Remember the text form selected for this input's dispatch."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        if entry is None:
+            return
+        if not neutralized:
+            entry.text_neutralized = False
+            return
+        if len(entry.content) > _MAX_DISPATCH_COMMAND_BLOCKS:
+            entry.text_neutralized = None
+            return
+        text_length = 0
+        text_block_count = 0
+        for block in entry.content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in {"input_text", "text", "output_text"}:
+                text = block.get("text")
+                if isinstance(text, str):
+                    text_length += len(text)
+                    text_block_count += 1
+        text_length += max(0, text_block_count - 1)
+        if text_length > _MAX_DISPATCH_COMMAND_TEXT_LENGTH:
+            # Long inputs stay unknown to avoid scanning their text on the server loop.
+            entry.text_neutralized = None
+        else:
+            entry.text_neutralized = not (
+                _attachment_count(entry.content) == 0
+                and _is_command_entry(entry, claude_commands=True)
+            )
+
+
+def resolve_notice_token(
+    conversation_id: str, token: str, *, hold: bool = False
+) -> DrainedInput | None:
+    """Drain the unheld input whose echo token is *token*, whatever text its echo carries.
+
+    :param hold: Keep it in place, marked held, for :func:`release` or :func:`restore`.
+    :returns: The drained input, or ``None`` when no unheld live input has the token.
+    """
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        entries = _pending.get(conversation_id, {})
+        for pending_id, entry in _active_entries(entries, now):
+            if entry.notice_token != token or entry.held:
+                continue
+            if hold:
+                entry.held = True
+            else:
+                entries.pop(pending_id)
+                if not entries:
+                    _forget_queue_locked(conversation_id)
+            return _drained_input(entry)
+        return None
 
 
 def delivery_attributes_for(conversation_id: str, pending_id: str) -> dict[str, object]:
@@ -805,7 +902,9 @@ def resolve(
         return _drained_input(entry) if entry is not None else None
 
 
-def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput | None:
+def resolve_oldest(
+    conversation_id: str, *, hold: bool = False, only: frozenset[str] | None = None
+) -> DrainedInput | None:
     """
     Drain the oldest pending entry (FIFO) and return it.
 
@@ -833,6 +932,8 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
     :param hold: Keep the entry in place, marked held, instead of removing it;
         the caller settles it with :func:`release` once the persist landed or
         :func:`restore` if it did not. Entries already held are skipped.
+    :param only: Consider only these pending ids, e.g. an echo's
+        :attr:`EchoForms.prepared`, so an input queued after the echo isn't taken.
     :returns: The drained :class:`DrainedInput`, or ``None`` when no
         entry was pending, or only held or interrupted ones remain.
     """
@@ -847,7 +948,7 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
             (
                 pid
                 for pid, entry in _active_entries(entries, now)
-                if not entry.held and not entry.interrupted
+                if not entry.held and not entry.interrupted and (only is None or pid in only)
             ),
             None,
         )
@@ -984,6 +1085,8 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         reason_code=drained.reason_code,
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
+        notice_token=drained.notice_token,
+        text_neutralized=drained.text_neutralized,
         created_at=(
             drained.created_at
             if _shell_command_text(drained.content) and drained.created_at is not None
@@ -1022,6 +1125,84 @@ def release(conversation_id: str, drained: DrainedInput) -> None:
             _forget_queue_locked(conversation_id)
 
 
+@dataclass(frozen=True)
+class EchoSnapshot:
+    """A conversation's queued inputs and their cached forms, listed on the loop."""
+
+    text_normalizer: Callable[[str], str]
+    # (pending id, content, cached normalized form, cached raw form) per queued input.
+    entries: tuple[tuple[str, list[dict[str, Any]], str | None, str | None], ...]
+
+
+@dataclass(frozen=True)
+class EchoForms:
+    """An echo's comparable text, and per attachment count its marker-stripped form."""
+
+    needle: str
+    marker_needles: dict[int, str]
+    prepared: frozenset[str]
+    text_normalizer: Callable[[str], str]
+    # Forms computed for snapshot entries that had none; stored by resolve_matching_text.
+    entry_forms: dict[str, str]
+    # Raw forms distinguish inputs dispatched without neutralization.
+    raw_needle: str
+    raw_entry_forms: dict[str, str]
+    raw_marker_needles: dict[int, str]
+
+
+def echo_snapshot(conversation_id: str, text_normalizer: Callable[[str], str]) -> EchoSnapshot:
+    """List the queued inputs :func:`prepare_echo` needs; call on the loop."""
+    with _lock:
+        entries = _pending.get(conversation_id) or {}
+        return EchoSnapshot(
+            text_normalizer,
+            tuple(
+                (
+                    pid,
+                    entry.content,
+                    entry.comparable_texts.get(text_normalizer),
+                    entry.comparable_texts.get(None),
+                )
+                for pid, entry in entries.items()
+            ),
+        )
+
+
+def prepare_echo(snapshot: EchoSnapshot, text: str) -> EchoForms:
+    """Normalize *text* and the snapshot's uncached entries, in a worker thread.
+
+    Never takes the queue lock: a queued entry's content never changes after it is queued.
+    """
+
+    def comparable(value: str) -> str:
+        return _collapse_whitespace(snapshot.text_normalizer(value))
+
+    counts = {_attachment_count(content) for _pid, content, _form, _raw in snapshot.entries} - {0}
+    entry_forms = {
+        pid: comparable(_content_text(content))
+        for pid, content, form, _raw in snapshot.entries
+        if form is None
+    }
+    raw_entry_forms = {
+        pid: _collapse_whitespace(_content_text(content))
+        for pid, content, _form, raw in snapshot.entries
+        if raw is None
+    }
+    stripped_markers = {count: _strip_generated_markers(text, count) for count in counts}
+    return EchoForms(
+        needle=comparable(text),
+        marker_needles={count: comparable(value) for count, value in stripped_markers.items()},
+        prepared=frozenset(pid for pid, _content, _form, _raw in snapshot.entries),
+        text_normalizer=snapshot.text_normalizer,
+        entry_forms=entry_forms,
+        raw_needle=_collapse_whitespace(text),
+        raw_entry_forms=raw_entry_forms,
+        raw_marker_needles={
+            count: _collapse_whitespace(value) for count, value in stripped_markers.items()
+        },
+    )
+
+
 def resolve_matching_text(
     conversation_id: str,
     text: str,
@@ -1030,6 +1211,9 @@ def resolve_matching_text(
     shell_command: bool = False,
     claude_commands: bool = False,
     report_ambiguity: bool = False,
+    text_normalizer: Callable[[str], str] | None = None,
+    notice_token: str | None = None,
+    echo_forms: EchoForms | None = None,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -1058,6 +1242,11 @@ def resolve_matching_text(
         when a later match jumps over them; see :func:`_is_command_entry`.
     :param report_ambiguity: Mark duplicate normalized matches in ``match_method``
         without changing normal queue consumption. This is checked under the queue lock.
+    :param text_normalizer: A transport's text transformation, applied to both the
+        mirror and each entry before the whitespace and attachment-marker comparisons.
+    :param notice_token: Consider only the input whose echo token this is.
+    :param echo_forms: ``text``'s forms from :func:`prepare_echo`, so it isn't renormalized
+        here; it must come from the same ``text_normalizer``.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -1070,7 +1259,54 @@ def resolve_matching_text(
         nothing carries this text (e.g. it was typed directly in the TUI).
         The matched entry is reported as such even when it was interrupted.
     """
-    exact_needle = _collapse_whitespace(text)
+
+    def comparable_text(value: str) -> str:
+        return _collapse_whitespace(text_normalizer(value) if text_normalizer else value)
+
+    def entry_text(entry: _Entry, normalizer: Callable[[str], str] | None) -> str:
+        # With echo_forms, every candidate's form was computed off the loop by prepare_echo.
+        if (cached := entry.comparable_texts.get(normalizer)) is None:
+            value = _content_text(entry.content)
+            cached = _collapse_whitespace(normalizer(value) if normalizer else value)
+            entry.comparable_texts[normalizer] = cached
+        return cached
+
+    marker_needles: dict[int, str] = dict(echo_forms.marker_needles) if echo_forms else {}
+    raw_marker_needles: dict[int, str] = dict(echo_forms.raw_marker_needles) if echo_forms else {}
+
+    def marker_needle(attachments: int, *, raw: bool = False) -> str:
+        needles = raw_marker_needles if raw else marker_needles
+        if (needle := needles.get(attachments)) is None:
+            stripped = _strip_generated_markers(text, attachments)
+            needle = _collapse_whitespace(stripped) if raw else comparable_text(stripped)
+            needles[attachments] = needle
+        return needle
+
+    exact_needle = echo_forms.needle if echo_forms else comparable_text(text)
+    if text_normalizer is None:
+        raw_needle = exact_needle
+    else:
+        raw_needle = echo_forms.raw_needle if echo_forms else _collapse_whitespace(text)
+
+    def matches_dispatch_text(entry: _Entry, attachments: int = 0) -> bool:
+        if entry.text_neutralized is False:
+            needle = marker_needle(attachments, raw=True) if attachments else raw_needle
+            return entry_text(entry, None) == needle
+        # Unknown dispatches use normalized text so look-alike twins keep queue order.
+        needle = marker_needle(attachments) if attachments else exact_needle
+        return entry_text(entry, text_normalizer) == needle
+
+    def matches_attachment(entry: _Entry, *, dispatch_form: bool = False) -> bool:
+        attachments = 0 if shell_command else _attachment_count(entry.content)
+        if not attachments:
+            return False
+        plain = entry_text(entry, text_normalizer)
+        return bool(plain) and (
+            matches_dispatch_text(entry, attachments)
+            if dispatch_form
+            else marker_needle(attachments) == plain
+        )
+
     if not exact_needle:
         return MatchedDrain(matched=None, skipped=[])
     with _lock:
@@ -1079,7 +1315,22 @@ def resolve_matching_text(
         entries = _pending.get(conversation_id)
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
+        if echo_forms is not None:
+            for pid, form in echo_forms.entry_forms.items():
+                if (entry := entries.get(pid)) is not None:
+                    entry.comparable_texts.setdefault(echo_forms.text_normalizer, form)
+            for pid, form in echo_forms.raw_entry_forms.items():
+                if (entry := entries.get(pid)) is not None:
+                    entry.comparable_texts.setdefault(None, form)
         candidates = list(entries.items() if shell_command else _active_entries(entries, now))
+        if echo_forms is not None:
+            # An input is queued before its dispatch, so one queued after its echo arrived
+            # can't be its source; skipping it keeps its normalization off the loop.
+            candidates = [(pid, entry) for pid, entry in candidates if pid in echo_forms.prepared]
+        if notice_token is not None:
+            candidates = [
+                (pid, entry) for pid, entry in candidates if entry.notice_token == notice_token
+            ]
         if shell_command and any(
             not entry.retired and _shell_command_text(entry.content) == exact_needle
             for _pid, entry in candidates
@@ -1090,7 +1341,7 @@ def resolve_matching_text(
         texts = [
             _shell_command_text(entry.content)
             if shell_command
-            else _collapse_whitespace(_content_text(entry.content))
+            else entry_text(entry, text_normalizer)
             for _pid, entry in ordered
         ]
         # Two passes. An exact (whitespace-collapsed) match first, so two
@@ -1100,33 +1351,50 @@ def resolve_matching_text(
         # of the text, so drop exactly that many from the mirror and compare
         # with the entry's own text — typed marker-like text still counts.
         interrupted = [entry.interrupted for _pid, entry in ordered]
-        match_index = _first_match(texts, exact_needle, interrupted)
+        match_index = None
+        # Compare each input in its dispatch form before the normalized fallback.
+        if text_normalizer is not None and not shell_command:
+            dispatch_matches = [
+                index
+                for index, (_pid, entry) in enumerate(ordered)
+                if matches_dispatch_text(entry)
+            ]
+            match_index = _prefer_live(dispatch_matches, interrupted)
+        matched_dispatch_form = match_index is not None
+        if match_index is None:
+            match_index = _first_match(texts, exact_needle, interrupted)
         match_method = "normalized_text"
         if match_index is None:
             match_method = "attachment_normalized_text"
-            marker_matches: list[int] = []
-            for index, (_pid, entry) in enumerate(ordered):
-                attachments = 0 if shell_command else _attachment_count(entry.content)
-                if attachments == 0 or not texts[index]:
-                    continue
-                if (
-                    _collapse_whitespace(_strip_generated_markers(text, attachments))
-                    == texts[index]
-                ):
-                    marker_matches.append(index)
-            match_index = _prefer_live(marker_matches, interrupted)
+            if text_normalizer is not None and not shell_command:
+                dispatch_matches = [
+                    index
+                    for index, (_pid, entry) in enumerate(ordered)
+                    if matches_attachment(entry, dispatch_form=True)
+                ]
+                match_index = _prefer_live(dispatch_matches, interrupted)
+                matched_dispatch_form = match_index is not None
+            if match_index is None:
+                marker_matches = [
+                    index
+                    for index, (_pid, entry) in enumerate(ordered)
+                    if matches_attachment(entry)
+                ]
+                match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
         if report_ambiguity:
             matches = 0
             for _pid, entry in candidates:
-                plain = _collapse_whitespace(_content_text(entry.content))
-                attachments = _attachment_count(entry.content)
-                if plain == exact_needle or (
-                    attachments
-                    and plain
-                    and _collapse_whitespace(_strip_generated_markers(text, attachments)) == plain
-                ):
+                if matched_dispatch_form:
+                    matches += (
+                        matches_attachment(entry, dispatch_form=True)
+                        if match_method == "attachment_normalized_text"
+                        else matches_dispatch_text(entry)
+                    )
+                    continue
+                plain = entry_text(entry, text_normalizer)
+                if plain == exact_needle or matches_attachment(entry):
                     matches += 1
             if matches > 1:
                 match_method = f"ambiguous_{match_method}"
@@ -1292,6 +1560,8 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         reason_code=entry.reason_code,
         native_turn_id=entry.native_turn_id,
         lifecycle_response_id=entry.lifecycle_response_id,
+        notice_token=entry.notice_token,
+        text_neutralized=entry.text_neutralized,
         created_at=entry.created_at,
         recorded_at=entry.recorded_at,
         delivery_held_at=entry.delivery_held_at,
@@ -1376,10 +1646,7 @@ def _is_command_entry(entry: _Entry, *, claude_commands: bool) -> bool:
         exit words; ``/``-led text counts for every harness.
     :returns: Whether the entry is such a command.
     """
-    text = _collapse_whitespace(_content_text(entry.content))
-    if text.startswith("/"):
-        return True
-    return claude_commands and (text.startswith("!") or text.lower() in _CLAUDE_EXIT_WORDS)
+    return is_command_text(_content_text(entry.content), claude_commands=claude_commands)
 
 
 def _attachment_count(content: list[dict[str, Any]]) -> int:

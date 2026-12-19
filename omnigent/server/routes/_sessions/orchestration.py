@@ -155,6 +155,12 @@ from omnigent.runtime.policies.builder import (
     load_session_usage_and_tree_usage,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.runtime.project_instructions_notice import (
+    CAP_PROJECT_INSTRUCTION_NOTICE,
+    PROJECT_INSTRUCTION_NOTICE_TURN_KEY,
+    normalize_person_text,
+    strip_instructions_update_content,
+)
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, shutdown_state
@@ -3795,6 +3801,14 @@ def _drains_pending_inputs(item: NewConversationItem) -> bool:
     )
 
 
+def _prepare_stripped_echo(
+    snapshot: pending_inputs.EchoSnapshot, content: list[dict[str, Any]]
+) -> tuple[str, pending_inputs.EchoForms]:
+    """Join a stripped echo's text and prepare its matching forms, off the event loop."""
+    text = _message_text(content) or ""
+    return text, pending_inputs.prepare_echo(snapshot, text)
+
+
 async def _persist_external_conversation_item(
     session_id: str,
     conv: Conversation,
@@ -3990,15 +4004,92 @@ async def _persist_external_conversation_item_unlocked(
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
         native_agent = _native_coding_agent_for_session(conv)
+        claude_commands = native_agent is not None and native_agent.harness == "claude-native"
+        router = get_server_runner_router()
+        # Such a runner neutralized the person's text and may have led it with a notice.
+        notice_runner = bool(
+            conv.runner_id
+            and router is not None
+            and router.runner_has_capability(conv.runner_id, CAP_PROJECT_INSTRUCTION_NOTICE)
+        )
+        # Normalized forms still match after the runner disconnects or changes capability.
+        # Each input remembers whether its dispatch also permits an exact raw match.
+        text_normalizer = normalize_person_text
+        echo_forms = await asyncio.to_thread(
+            pending_inputs.prepare_echo,
+            pending_inputs.echo_snapshot(session_id, text_normalizer),
+            text,
+        )
         matched = pending_inputs.resolve_matching_text(
             session_id,
             text,
             hold=True,
-            claude_commands=native_agent is not None and native_agent.harness == "claude-native",
-            **({"report_ambiguity": True} if on_input_receipt is not None else {}),
+            claude_commands=claude_commands,
+            text_normalizer=text_normalizer,
+            report_ambiguity=on_input_receipt is not None,
+            echo_forms=echo_forms,
         )
         drained = matched.matched
         match_method = matched.match_method
+        unmatched_notice = False
+        # Fail closed: only a runner live here without the capability keeps a dead token's
+        # block, so a direct echo after a restart or a reconnect elsewhere is still stripped.
+        known_incapable = bool(
+            conv.runner_id
+            and router is not None
+            and router.runner_is_online(conv.runner_id)
+            and not notice_runner
+        )
+        if drained is None:
+            stripped, token = await asyncio.to_thread(
+                strip_instructions_update_content, item.data.content
+            )
+            live = token is not None and pending_inputs.has_notice_token(session_id, token)
+            if live or (token is not None and not known_incapable):
+                # A live token's block is this server's own, even if the runner was since
+                # downgraded; a capable runner defuses person text, so any well-formed one is.
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"content": stripped})}
+                )
+            if live:
+                stripped_text, stripped_forms = await asyncio.to_thread(
+                    _prepare_stripped_echo,
+                    pending_inputs.echo_snapshot(session_id, normalize_person_text),
+                    stripped,
+                )
+                _restore_drained_inputs(session_id, [*matched.skipped, *matched.uncertain], None)
+                matched = pending_inputs.resolve_matching_text(
+                    session_id,
+                    stripped_text,
+                    hold=True,
+                    claude_commands=claude_commands,
+                    report_ambiguity=True,
+                    text_normalizer=normalize_person_text,
+                    # The token settles only its own input, so a same-text twin stays.
+                    notice_token=token,
+                    echo_forms=stripped_forms,
+                )
+                drained = matched.matched
+                match_method = matched.match_method
+                if drained is None:
+                    # The token names the input its block was dispatched with, so a drifted
+                    # echo still settles it; only text-only turns carry a block.
+                    drained = pending_inputs.resolve_notice_token(session_id, token, hold=True)
+                    matched = pending_inputs.MatchedDrain(matched=drained, skipped=[])
+                    match_method = "notice_token"
+            if token is not None and (
+                drained is None
+                or match_method
+                not in {"normalized_text", "attachment_normalized_text", "notice_token"}
+            ):
+                # A dead token's input is settled or gone: its text or the queue head could
+                # only name another input, so even a raw-kept block settles nothing.
+                _restore_drained_inputs(
+                    session_id, [*matched.skipped, *matched.uncertain], drained
+                )
+                matched = pending_inputs.MatchedDrain(matched=None, skipped=[])
+                drained = None
+                unmatched_notice = True
         if agent_message_candidate:
             # Ambiguous markup can be direct terminal input. Only its exact
             # pending match is evidence of a web submission; preserve others.
@@ -4023,8 +4114,16 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
-            drained = pending_inputs.resolve_oldest(session_id, hold=True)
+        if (
+            drained is None
+            and not unmatched_notice
+            and not agent_message_candidate
+            and not _is_kiro_native_session(conv)
+        ):
+            # An input queued while the echo was being prepared can't be its source.
+            drained = pending_inputs.resolve_oldest(
+                session_id, hold=True, only=echo_forms.prepared
+            )
             if drained is not None:
                 match_method = "fifo_fallback"
                 # The mirror's true owner may be any entry still queued, so none
@@ -4209,7 +4308,7 @@ async def _persist_external_conversation_item_unlocked(
         if (
             on_input_receipt is not None
             and drained.stable_id is not None
-            and match_method in {"normalized_text", "attachment_normalized_text"}
+            and match_method in {"normalized_text", "attachment_normalized_text", "notice_token"}
         ):
             try:
                 await on_input_receipt(drained.stable_id)
@@ -8668,6 +8767,22 @@ def _build_native_terminal_message_event(
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
     event.update(host_chrome_turn_flag())
+    # A capable runner gets the key on every turn, telling it this server strips its block;
+    # the value is the input's echo token when it's queued here, else empty.
+    pending_id = (input_delivery or {}).get("pending_id")
+    router = get_server_runner_router()
+    if (
+        conv.runner_id
+        and router is not None
+        and router.runner_has_capability(conv.runner_id, CAP_PROJECT_INSTRUCTION_NOTICE)
+    ):
+        queued = isinstance(pending_id, str)
+        token = pending_inputs.notice_token_for(conv.id, pending_id) if queued else None
+        event[PROJECT_INSTRUCTION_NOTICE_TURN_KEY] = token or ""
+    if isinstance(pending_id, str):
+        pending_inputs.set_text_neutralized(
+            conv.id, pending_id, PROJECT_INSTRUCTION_NOTICE_TURN_KEY in event
+        )
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
@@ -10600,6 +10715,7 @@ async def _dispatch_session_event_to_runner_impl(
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
                 origin=message_origin,
+                notice_token=startup_input.notice_token if startup_input is not None else None,
             )
             if queues_message
             else None

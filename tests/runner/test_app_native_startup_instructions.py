@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
+from omnigent.runner import session_instructions as saved_instructions
 from omnigent.runner.app import (
     ResolvedSpec,
     _native_startup_instructions_from_spec,
 )
 from omnigent.runner.native.orchestration import _opencode_session_instructions_from_spec
+from omnigent.runtime.project_instructions_notice import FACTORY_PROJECT_NOTICE_HEADING
 from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
@@ -127,6 +132,48 @@ async def test_startup_instructions_end_with_the_session_instructions(
     )
 
 
+@pytest.mark.parametrize("text", [None, "Project guidance.", FACTORY_PROJECT_NOTICE_HEADING])
+async def test_startup_notice_key_failure_keeps_normal_instructions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    memory_guidance: list[tuple[object, ...]],
+    latest_instructions: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+    text: str | None,
+) -> None:
+    from omnigent.runner.native.orchestration import _native_startup_instructions
+    from omnigent.runtime import project_instructions_notice as notice
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    key_path = tmp_path / "project-instructions.key"
+    key_path.mkdir()
+    read_key = Mock(wraps=notice._read_key)
+    monkeypatch.setattr(notice, "_read_key", read_key)
+    for state in ("_given", "_pending", "_launch_nonce"):
+        monkeypatch.setattr(saved_instructions, state, {})
+    for state in ("_prompt_channel", "_notice_servers"):
+        monkeypatch.setattr(saved_instructions, state, set())
+    saved_instructions.remember_notice_server("sess", True)
+    if text is not None:
+        latest_instructions["sess"] = text
+
+    result = await _native_startup_instructions(_spec("Authored text."), None, "sess")
+
+    assert result == (
+        f"Authored text.\n\n{WORKSPACE_IMAGE_INSTRUCTION}\n\nMEMORY GUIDANCE"
+        + (f"\n\n{text}" if text else "")
+    )
+    assert read_key.called is (text == FACTORY_PROJECT_NOTICE_HEADING)
+    assert ("Could not initialize project instructions notice key" in caplog.text) is (
+        text == FACTORY_PROJECT_NOTICE_HEADING
+    )
+    assert str(key_path) not in caplog.text
+    assert not saved_instructions.uses_prompt_channel("sess")
+    assert saved_instructions.session_instructions_nonce("sess") is None
+    latest_instructions["sess"] = FACTORY_PROJECT_NOTICE_HEADING + "\nNew mandate."
+    assert saved_instructions.session_instructions_update("sess") is not None
+
+
 @pytest.mark.parametrize(
     ("external_id", "write_failure", "session_instructions"),
     [
@@ -134,9 +181,17 @@ async def test_startup_instructions_end_with_the_session_instructions(
         ("existing-cascade", None, None),
         (None, "permission", None),
         (None, "containment", None),
+        (None, "cancel", None),
         (None, None, "Project guidance."),
     ],
-    ids=["fresh", "resume", "rule-permission", "rule-containment", "session-instructions"],
+    ids=[
+        "fresh",
+        "resume",
+        "rule-permission",
+        "rule-containment",
+        "cancel",
+        "session-instructions",
+    ],
 )
 async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     tmp_path: Path,
@@ -176,21 +231,31 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     labels = {bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "startup-bridge"}
     previous_rule = None
     if write_failure is not None:
+        for state in ("_given", "_pending", "_launch_nonce"):
+            monkeypatch.setattr(saved_instructions, state, {})
+        for state in ("_prompt_channel", "_notice_servers"):
+            monkeypatch.setattr(saved_instructions, state, set())
+        # The kept rule is an earlier launch's, which named that launch's nonce.
+        saved_instructions.remember_notice_server("sess", True)
+        latest_instructions["sess"] = FACTORY_PROJECT_NOTICE_HEADING + "\nOld mandate."
         bridge_dir = bridge.bridge_dir_for_bridge_id("startup-bridge")
-        bridge.write_agent_instructions(bridge_dir, "Keep previous startup guidance.")
+        bridge.write_agent_instructions(
+            bridge_dir, saved_instructions.launch_session_instructions("sess")
+        )
         previous_rule = (
             bridge.agy_gemini_dir(bridge_dir) / "config/rules/omnigent_instructions.md"
         ).read_text(encoding="utf-8")
-        error = (
-            PermissionError("read-only rules")
-            if write_failure == "permission"
-            else ValueError("rules outside isolated directory")
-        )
+        if write_failure != "cancel":
+            error = (
+                PermissionError("read-only rules")
+                if write_failure == "permission"
+                else ValueError("rules outside isolated directory")
+            )
 
-        def fail_write(*_args: object) -> None:
-            raise error
+            def fail_write(*_args: object) -> None:
+                raise error
 
-        monkeypatch.setattr(bridge, "write_agent_instructions", fail_write)
+            monkeypatch.setattr(bridge, "write_agent_instructions", fail_write)
     relays: list[dict[str, object]] = []
 
     async def relay(_session_id: str, **kwargs: object) -> None:
@@ -229,21 +294,73 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     async with httpx.AsyncClient(
         base_url="http://server.invalid", transport=httpx.MockTransport(handler)
     ) as client:
+        context = orchestration.NativeLaunchContext(
+            session_id="sess",
+            resource_registry=Registry(),
+            publish_event=lambda *_args: None,
+            server_client=client,
+            ensure_comment_relay=relay,
+            agent_spec=spec,
+        )
+        if write_failure == "cancel":
+            started = asyncio.Event()
+            release = threading.Event()
+            finished = threading.Event()
+            loop = asyncio.get_running_loop()
+            write = bridge.write_agent_instructions
+
+            def delayed_write(directory: Path, text: str | None) -> None:
+                if not started.is_set():
+                    loop.call_soon_threadsafe(started.set)
+                    try:
+                        assert release.wait(5)
+                        write(directory, text)
+                    finally:
+                        finished.set()
+                else:
+                    write(directory, text)
+
+            monkeypatch.setattr(bridge, "write_agent_instructions", delayed_write)
+            launch = asyncio.create_task(orchestration._launch_antigravity(context))
+
+            async def relaunch() -> None:
+                with pytest.raises(asyncio.CancelledError):
+                    await launch
+                assert saved_instructions.session_instructions_nonce("sess") is None
+                latest_instructions["sess"] = FACTORY_PROJECT_NOTICE_HEADING + "\nNew mandate."
+                with pytest.raises(LaunchObserved):
+                    await orchestration._launch_antigravity(context)
+
+            await asyncio.wait_for(started.wait(), 5)
+            launch.cancel()
+            replacement = asyncio.create_task(relaunch())
+            try:
+                done, _ = await asyncio.wait({launch}, timeout=0.05)
+                if done:
+                    # An unjoined writer can outlive the next launch's complete write.
+                    await asyncio.wait_for(replacement, 5)
+            finally:
+                release.set()
+                assert await asyncio.to_thread(finished.wait, 5)
+                await asyncio.wait_for(replacement, 5)
+            nonce = saved_instructions.session_instructions_nonce("sess")
+            assert nonce and saved_instructions.uses_prompt_channel("sess")
+            rule = bridge.agy_gemini_dir(bridge_dir) / "config/rules/omnigent_instructions.md"
+            assert rule.read_text(encoding="utf-8") == captured[-1]
+            assert f'nonce="{nonce}"' in captured[-1] and "New mandate." in captured[-1]
+            assert memory_guidance == [(client, "sess", spec, workspace)] * 2
+            return
         with pytest.raises(LaunchObserved):
-            await orchestration._launch_antigravity(
-                orchestration.NativeLaunchContext(
-                    session_id="sess",
-                    resource_registry=Registry(),
-                    publish_event=lambda *_args: None,
-                    server_client=client,
-                    ensure_comment_relay=relay,
-                    agent_spec=spec,
-                )
-            )
+            await orchestration._launch_antigravity(context)
 
     if write_failure is not None:
         assert captured == [previous_rule]
         assert "Could not write Antigravity startup instructions" in caplog.text
+        # The process kept the old note, so a later edit gets no block and stays pending.
+        assert not saved_instructions.uses_prompt_channel("sess")
+        assert saved_instructions.session_instructions_nonce("sess") is None
+        latest_instructions["sess"] = FACTORY_PROJECT_NOTICE_HEADING + "\nNew mandate."
+        assert saved_instructions.session_instructions_update("sess") is not None
     else:
         assert captured == [
             "---\ntrigger: always_on\n---\n\n"

@@ -202,10 +202,13 @@ from omnigent.runner.session_instructions import (
     latest_session_skills,
     mark_delivery_unresolved,
     remember_given_instructions,
+    remember_notice_server,
     remember_pending_instructions,
     remember_session_instructions,
     remember_session_skills,
+    session_instructions_nonce,
     session_instructions_update,
+    uses_prompt_channel,
 )
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
@@ -253,6 +256,12 @@ from omnigent.runner.subagent_work import (
 )
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
+from omnigent.runtime.project_instructions_notice import (
+    PROJECT_INSTRUCTION_NOTICE_TURN_KEY,
+    defuse_person_turn,
+    instructions_update_block,
+    with_instructions_update,
+)
 from omnigent.runtime.prompt import (
     GATED_COMPOSED_INSTRUCTION_HARNESSES,
     build_instructions,
@@ -3455,6 +3464,7 @@ def create_runner_app(
         # An empty string clears the saved text; a message without the field keeps it.
         remember_session_instructions(session_id, envelope.session_instructions)
         remember_session_skills(session_id, envelope.session_skills)
+        remember_notice_server(session_id, envelope.accepts_project_instruction_notice)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -8202,10 +8212,36 @@ def create_runner_app(
             event_body = _wrap_as_message_event(_instr_body)
             instructions_update = None
             given_instructions = None
-            if harness_name == "claude-native" and body.get("role", "user") == "user":
+            if is_native_harness(harness_name) and body.get("role", "user") == "user":
+                noted = uses_prompt_channel(conv_id)
+                if PROJECT_INSTRUCTION_NOTICE_TURN_KEY in body:
+                    # This server strips any well-formed leading block and matches defused
+                    # text, so a person's look-alike tags must never form one. Older servers
+                    # send no key and see the person's text unchanged.
+                    event_body["content"] = defuse_person_turn(event_body.get("content"))
                 given_instructions = latest_session_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
-                if instructions_update:
+                hidden = harness_name == "claude-native" and not noted
+                prompt_content = None
+                if instructions_update and not hidden:
+                    # The server names this input's echo token only when it can strip the block.
+                    token = body.get(PROJECT_INSTRUCTION_NOTICE_TURN_KEY)
+                    nonce = session_instructions_nonce(conv_id)
+                    if (
+                        noted
+                        and nonce is not None
+                        and isinstance(token, str)
+                        and re.fullmatch(r"[0-9a-f]{32}", token)
+                    ):
+                        prompt_content = with_instructions_update(
+                            event_body.get("content"),
+                            instructions_update_block(instructions_update, nonce, token),
+                        )
+                    if prompt_content is None or prompt_content is event_body.get("content"):
+                        # Pending until a text-only turn whose echo the server strips.
+                        prompt_content = None
+                        instructions_update = None
+                if instructions_update and harness_name == "claude-native":
                     from omnigent.harnesses.claude_native.bridge import (
                         BRIDGE_DIR_ENV_VAR,
                         bridge_dir_for_bridge_id,
@@ -8225,6 +8261,7 @@ def create_runner_app(
                             bridge_dir,
                             given_instructions,
                             publication=publication,
+                            hidden=hidden,
                         )
                     except asyncio.CancelledError:
                         # Nothing reached the harness, so no finalizer will settle this turn.
@@ -8243,6 +8280,11 @@ def create_runner_app(
                         instructions_update = None
                     else:
                         remember_pending_instructions(conv_id, given_instructions)
+                if instructions_update and prompt_content is not None:
+                    # Possibly consumed from here on, so a cancel then a revert still repairs.
+                    mark_delivery_unresolved(conv_id)
+                    remember_pending_instructions(conv_id, given_instructions)
+                    event_body["content"] = prompt_content
             if not _owns_live_turn():
                 return
             _inject_mcp_schemas(event_body, _mcp_schemas)

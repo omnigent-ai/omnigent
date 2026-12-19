@@ -7,8 +7,8 @@ by a turn when the session has no terminal yet. An envelope with ``""`` clears t
 saved text. An envelope without the field leaves it as it was; the server leaves
 the field out when it could not read a provider. The framework skills the server
 offers a session (``session_skills``) are kept the same way.
-Processes without a launch record after a runner restart wait until their next launch.
-Unknown removals are not announced, avoiding removal notices for non-Factory sessions.
+A process without a launch record, e.g. after a runner restart, gets no update until its
+next launch, since nothing records what it was told.
 Terminal-only users receive edits on the next routed message or relaunch.
 An update read by a prompt that a policy or routing hook then blocks arrives with the
 next change, or at the session's next launch.
@@ -16,8 +16,12 @@ next change, or at the session's next launch.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
+import logging
+import secrets
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import cachetools
@@ -25,7 +29,12 @@ import cachetools
 from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
+    has_factory_project_instructions,
+    session_nonce,
+    with_update_channel_note,
 )
+
+_logger = logging.getLogger(__name__)
 
 _latest: dict[str, str] = {}
 _latest_skills: dict[str, frozenset[str]] = {}
@@ -33,6 +42,14 @@ _given: dict[str, str | None] = {}
 # Marks a session whose last delivery attempt failed, so the next turn always retries.
 _UNRESOLVED = object()
 _pending: dict[str, object] = {}
+# Sessions launched with the nonce note, whose process reads updates from its prompt.
+_prompt_channel: set[str] = set()
+# Sessions whose server said at init that it strips and matches notice echoes;
+# keyed by session, and the latest init for a session wins.
+_notice_servers: set[str] = set()
+# Each prompt-channel launch's nonce, in memory only: a relaunch names a new one, so blocks
+# kept in a resumed history stop matching, and after a runner restart no block is sent.
+_launch_nonce: dict[str, str] = {}
 
 
 def remember_session_instructions(session_id: str, text: str | None) -> None:
@@ -66,6 +83,17 @@ def forget_session_instructions(session_id: str) -> None:
     _latest_skills.pop(session_id, None)
     _given.pop(session_id, None)
     _pending.pop(session_id, None)
+    _prompt_channel.discard(session_id)
+    _notice_servers.discard(session_id)
+    _launch_nonce.pop(session_id, None)
+
+
+def remember_notice_server(session_id: str, supported: bool) -> None:
+    """Record whether *session_id*'s server handles prompt-channel notice echoes."""
+    if supported:
+        _notice_servers.add(session_id)
+    else:
+        _notice_servers.discard(session_id)
 
 
 def latest_session_instructions(session_id: str) -> str | None:
@@ -84,10 +112,75 @@ def remember_given_instructions(session_id: str, text: str | None) -> None:
     _pending.pop(session_id, None)
 
 
+def remember_launched_instructions(session_id: str, text: str | None, *, prompt: bool) -> None:
+    """Record a launch's text, and whether its process reads updates from the prompt."""
+    remember_given_instructions(session_id, text)
+    _launch_nonce.pop(session_id, None)
+    if prompt:
+        _prompt_channel.add(session_id)
+    else:
+        _prompt_channel.discard(session_id)
+
+
+def launch_session_instructions(session_id: str, *, prompt_channel: bool = True) -> str | None:
+    """Return a launch's saved text and record it; noted when it has Factory text, the
+    launch reads updates from its prompt, and the session's server handles their echoes.
+    """
+    text = latest_session_instructions(session_id)
+    supported = prompt_channel and session_id in _notice_servers
+    nonce = None
+    if supported and has_factory_project_instructions(text):
+        try:
+            nonce = session_nonce(session_id, secrets.token_hex(16))
+        except OSError as error:
+            _logger.warning(
+                "Could not initialize project instructions notice key (%s); "
+                "launch will continue without the update channel",
+                type(error).__name__,
+            )
+    noted = with_update_channel_note(text, nonce) if nonce else text
+    remember_launched_instructions(session_id, text, prompt=noted != text)
+    if nonce is not None and noted != text:
+        _launch_nonce[session_id] = nonce
+    return noted
+
+
+@contextlib.contextmanager
+def launch_note_install(session_id: str) -> Iterator[None]:
+    """Wrap the write that gives a launch its note; on failure the process may hold an older
+    note or none, so its prompt carries no update until the next launch."""
+    try:
+        yield
+    except BaseException:
+        _prompt_channel.discard(session_id)
+        _launch_nonce.pop(session_id, None)
+        raise
+
+
+def uses_prompt_channel(session_id: str) -> bool:
+    """Whether *session_id*'s process was told the nonce, so its prompt may carry updates."""
+    return session_id in _prompt_channel
+
+
+def session_instructions_nonce(session_id: str) -> str | None:
+    """The nonce the session's process was told at launch, if this runner launched it."""
+    return _launch_nonce.get(session_id)
+
+
 def transfer_session_instructions(source_session_id: str, target_session_id: str) -> None:
     """Carry the launch record when the same Claude process changes sessions."""
     if target_session_id not in _latest and source_session_id in _latest:
         _latest[target_session_id] = _latest[source_session_id]
+    if source_session_id in _launch_nonce:
+        _launch_nonce[target_session_id] = _launch_nonce[source_session_id]
+    else:
+        _launch_nonce.pop(target_session_id, None)
+    if source_session_id in _notice_servers:
+        _notice_servers.add(target_session_id)
+    if source_session_id in _prompt_channel:
+        _prompt_channel.add(target_session_id)
+    else:
+        _prompt_channel.discard(target_session_id)
     if source_session_id in _given:
         pending_known = source_session_id in _pending
         pending = _pending.get(source_session_id)
@@ -100,7 +193,7 @@ def transfer_session_instructions(source_session_id: str, target_session_id: str
 
 
 def session_instructions_update(session_id: str) -> str | None:
-    """Return changed text only for a process this runner knows has the hidden hook."""
+    """Return the changed text for a process this runner launched, or ``None``."""
     if session_id not in _given:
         return None
     current = latest_session_instructions(session_id)
@@ -138,14 +231,16 @@ def claim_instructions_publication() -> int:
     return next(_publications)
 
 
-def deliver_in_claim_order(bridge_dir: Path, text: str | None, *, publication: int) -> None:
+def deliver_in_claim_order(
+    bridge_dir: Path, text: str | None, *, publication: int, hidden: bool = True
+) -> None:
     """Write *text* to *bridge_dir* unless a later-claimed publication was accepted there."""
     with _write_lock:
         if _written.get(bridge_dir, 0) > publication:
             return
         # Accepted before the writes, so a failed write still fences older publications.
         _written[bridge_dir] = publication
-        deliver_claude_instructions_update(bridge_dir, text)
+        deliver_claude_instructions_update(bridge_dir, text, hidden=hidden)
 
 
 def advance_publication_barrier(bridge_dir: Path, *, publication: int) -> None:

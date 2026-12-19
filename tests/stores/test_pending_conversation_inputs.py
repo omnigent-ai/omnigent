@@ -635,19 +635,23 @@ async def test_deleting_conversation_deletes_pending_input(db_uri):
     assert store.list_pending_inputs(session.id) == []
 
 
-@pytest.mark.parametrize("cancelled", [False, True])
-def test_fork_does_not_copy_undelivered_messages(db_uri, cancelled):
+@pytest.mark.parametrize("state", ["queued", "cancelled", "submitted"])
+def test_fork_does_not_copy_undelivered_messages(db_uri, state):
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation()
     store.set_labels(session.id, {"omnigent.startup": "pending"})
-    [saved] = store.append(session.id, [_input()])
-    if cancelled:
+    item = _input()
+    # The server-only echo token leaves with its row: no fork, continuation or export has it.
+    item.data.startup_options = StartupInputOptions(notice_token="f" * 32)
+    [saved] = store.append(session.id, [item])
+    if state != "queued":
         assert store.transition_pending_input(
             session.id,
             saved.id,
             expected="in_progress",
-            status=None,
+            status=None if state == "cancelled" else "incomplete",
         )
+    if state == "cancelled":
         assert store.get_item(session.id, saved.id) is None
     assert store.list_items(session.id).data == []
     fork = store.fork_conversation(session.id)

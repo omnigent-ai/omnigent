@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 
 from omnigent.runtime import session_stream
+from omnigent.runtime.project_instructions_notice import defuse_person_turn
 from omnigent.server.schemas import SessionEventInput
 from tests.server.routes.test_session_resources import _ConversationStore, _FailOnceStore
 
@@ -62,9 +63,10 @@ async def test_claude_native_mirrored_shell_command_drains_its_queued_entry(
     conv = store.get_conversation(sid)
     assert conv is not None
     older = pending_inputs.record(sid, [{"type": "input_text", "text": "still on its way"}])
-    command = pending_inputs.record(
-        sid, [{"type": "input_text", "text": "!ls -la"}], stable_id="a" * 32
-    )
+    typed = [{"type": "input_text", "text": "!printf '<omnigent-project-instructions>'"}]
+    # A notice-capable runner forwards a command as typed, look-alike tag included.
+    assert defuse_person_turn(typed) == typed
+    command = pending_inputs.record(sid, typed, stable_id="a" * 32)
     published: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
         session_stream, "publish", lambda sid, event: published.append((sid, event))
@@ -77,7 +79,7 @@ async def test_claude_native_mirrored_shell_command_drains_its_queued_entry(
             _shell_mirror(
                 "input",
                 "claude:ls:0",
-                input="ls -la",
+                input="printf '<omnigent-project-instructions>'",
                 submission={"pending_id": "forged", "stable_id": "b" * 32},
             ),
             store,  # type: ignore[arg-type]

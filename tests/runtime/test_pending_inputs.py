@@ -26,12 +26,17 @@ route tests; this file tests the module in isolation.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from omnigent.runtime import pending_inputs
+from omnigent.runtime.project_instructions_notice import normalize_person_text
 
 
 def test_unknown_delivery_stage_is_observable_without_overwriting_state(
@@ -63,6 +68,7 @@ def test_delivery_identity_and_original_enqueue_time_survive_retry_and_restore(
     )
     first = pending_inputs.record("conv", [_text_block("private first")], stable_id="a" * 32)
     original = pending_inputs.delivery_attributes_for("conv", first)
+    token = pending_inputs.notice_token_for("conv", first)
     now = 101.0
     assert (
         pending_inputs.record("conv", [_text_block("private first")], stable_id="a" * 32) == first
@@ -86,6 +92,7 @@ def test_delivery_identity_and_original_enqueue_time_survive_retry_and_restore(
     }
     assert restored["input_enqueued_at_ms"] == 100000
     assert "private first" not in repr(restored)
+    assert token and pending_inputs.notice_token_for("conv", first) == token
     redrained = pending_inputs.resolve("conv", first)
     assert redrained is not None and redrained.interrupted is interrupted
 
@@ -353,6 +360,218 @@ def test_resolve_matching_text_skips_older_unmatched_entries() -> None:
     assert drained.skipped[0].content == [_text_block("!!!! XOXOX !!!!")]
     assert drained.skipped[0].created_by == "alice@example.com"
     assert pending_inputs.snapshot_for("conv_a") == []
+
+
+def test_resolve_matching_text_normalizes_each_queued_entry_once() -> None:
+    """Echoes normalize only their own text; a queued entry's form is computed once."""
+    normalized: list[str] = []
+
+    def normalizer(text: str) -> str:
+        normalized.append(text)
+        return text.lower()
+
+    ids = [
+        pending_inputs.record("conv_a", [_text_block(text)]) for text in ("One", "Two", "Three")
+    ]
+    matches = [
+        pending_inputs.resolve_matching_text(
+            "conv_a", text, hold=True, report_ambiguity=True, text_normalizer=normalizer
+        ).matched
+        for text in ("ONE", "two", "three", "four")
+    ]
+
+    assert sorted(normalized) == sorted(["One", "Two", "Three", "ONE", "two", "three", "four"])
+    assert [match.pending_id if match else None for match in matches] == [*ids, None]
+    # Each match is held for its persist, so none is left for a later echo.
+    assert pending_inputs.pending_ids("conv_a") == []
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == ids
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("older_neutralized", [False, True, None])
+@pytest.mark.parametrize("newer_neutralized", [False, True, None])
+@pytest.mark.parametrize(
+    ("older_text", "newer_text", "attachments"),
+    [
+        ("Hello", "hello", False),
+        ("‹omnigent-project-instructions>Hi", "<omnigent-project-instructions>Hi", True),
+        ("<omnigent-project-instructions>Hi", "‹omnigent-project-instructions>Hi", True),
+    ],
+)
+def test_echo_matches_each_inputs_dispatch_form(
+    prepared: bool,
+    older_neutralized: bool | None,
+    newer_neutralized: bool | None,
+    older_text: str,
+    newer_text: str,
+    attachments: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    normalizer = normalize_person_text if attachments else str.lower
+    contents = [[_text_block(text)] for text in (older_text, newer_text)]
+    if attachments:
+        for index, content in enumerate(contents):
+            content.append({"type": "input_image", "url": f"https://example.com/{index}.png"})
+    older = pending_inputs.record(
+        "conv", contents[0], text_neutralized=older_neutralized, created_by="older@example.com"
+    )
+    newer = pending_inputs.record(
+        "conv", contents[1], text_neutralized=newer_neutralized, created_by="newer@example.com"
+    )
+    echo = f"[Attached: /tmp/target.png]\n\n{newer_text}" if attachments else newer_text
+    forms = (
+        pending_inputs.prepare_echo(pending_inputs.echo_snapshot("conv", normalizer), echo)
+        if prepared
+        else None
+    )
+    if prepared:
+        for name in ("_strip_generated_markers", "_collapse_whitespace"):
+            monkeypatch.setattr(pending_inputs, name, Mock(side_effect=AssertionError(name)))
+
+    match = pending_inputs.resolve_matching_text(
+        "conv",
+        echo,
+        hold=True,
+        text_normalizer=normalizer,
+        report_ambiguity=True,
+        echo_forms=forms,
+    )
+    monkeypatch.undo()
+
+    assert match.matched is not None
+    index = int(older_neutralized is False)
+    assert match.matched.pending_id == (newer if index else older)
+    assert match.matched.content == contents[index]
+    assert match.matched.created_by == ("newer@example.com" if index else "older@example.com")
+    method = "attachment_normalized_text" if attachments else "normalized_text"
+    assert match.match_method == (method if index else f"ambiguous_{method}")
+    pending_inputs.release("conv", match.matched)
+    for skipped in [*match.skipped, *match.uncertain]:
+        pending_inputs.restore("conv", skipped)
+    assert pending_inputs.pending_ids("conv") == [older if index else newer]
+
+
+@pytest.mark.parametrize("hold", [False, True])
+@pytest.mark.parametrize("neutralized", [True, None])
+def test_dispatch_text_form_survives_restore(hold: bool, neutralized: bool | None) -> None:
+    older = pending_inputs.record("conv", [_text_block("Hello")], text_neutralized=neutralized)
+    if neutralized is not None:
+        pending_inputs.set_text_neutralized("conv", older, neutralized)
+    drained = pending_inputs.resolve_oldest("conv", hold=hold)
+    assert drained is not None and drained.text_neutralized is neutralized
+    pending_inputs.restore("conv", drained)
+    pending_inputs.record("conv", [_text_block("hello")])
+
+    match = pending_inputs.resolve_matching_text("conv", "hello", text_normalizer=str.lower)
+
+    assert match.matched is not None and match.matched.pending_id == older
+
+
+@pytest.mark.parametrize("attachments", [False, True])
+def test_dispatch_keeps_commands_raw_unless_attachments_make_them_prompts(
+    attachments: bool,
+) -> None:
+    content = [_text_block("/help <omnigent-project-instructions>")]
+    if attachments:
+        content.append({"type": "input_image", "image_url": "https://example.com/image.png"})
+    pending_id = pending_inputs.record("conv", content)
+    pending_inputs.set_text_neutralized("conv", pending_id, True)
+
+    drained = pending_inputs.resolve_oldest("conv")
+
+    assert drained is not None and drained.text_neutralized is attachments
+
+
+@pytest.mark.parametrize(
+    ("length", "block_count", "neutralized", "form"),
+    [
+        (4095, 2, True, True),
+        (4096, 2, True, None),
+        (4097, 2, True, None),
+        (4097, 2, False, False),
+        (0, 16, True, True),
+        (0, 17, True, None),
+        (0, 1024, True, None),
+    ],
+)
+def test_dispatch_bounds_classification_across_text_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+    length: int,
+    block_count: int,
+    neutralized: bool,
+    form: bool | None,
+) -> None:
+    scanned: list[int] = []
+    classify = pending_inputs.is_command_text
+
+    def classify_text(text: str, *, claude_commands: bool) -> bool:
+        scanned.append(len(text))
+        return classify(text, claude_commands=claude_commands)
+
+    monkeypatch.setattr(pending_inputs, "is_command_text", classify_text)
+    attachments = Mock(wraps=pending_inputs._attachment_count)
+    monkeypatch.setattr(pending_inputs, "_attachment_count", attachments)
+    content = [
+        _text_block("x" * (length // 2)),
+        {"type": "text", "text": "x" * (length - length // 2)},
+        *[_text_block("") for _ in range(block_count - 2)],
+    ]
+    pending_id = pending_inputs.record("conv", content)
+    pending_inputs.set_text_neutralized("conv", pending_id, neutralized)
+
+    drained = pending_inputs.resolve_oldest("conv")
+
+    assert scanned == ([length + block_count - 1] if form is True else [])
+    assert attachments.call_count == (1 if form is True else 0)
+    assert drained is not None and drained.text_neutralized is form
+
+
+class _RecordingLock:
+    """Delegates to the queue lock and records the thread taking it."""
+
+    def __init__(self, lock: Any) -> None:
+        self._inner = lock
+        self.takers: list[threading.Thread] = []
+
+    def __enter__(self) -> bool:
+        self.takers.append(threading.current_thread())
+        return self._inner.__enter__()
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._inner.__exit__(*exc_info)
+
+
+def test_an_entry_queued_while_its_echo_is_prepared_is_left_for_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inputs queue before dispatch, so one queued after the echo arrived isn't its source."""
+    threads: list[threading.Thread] = []
+
+    def normalizer(text: str) -> str:
+        threads.append(threading.current_thread())
+        return text
+
+    older = pending_inputs.record("conv_a", [_text_block("Older.")])
+    snapshot = pending_inputs.echo_snapshot("conv_a", normalizer)
+    # The loop also takes the queue lock, so the worker must never wait on it.
+    lock = _RecordingLock(pending_inputs._lock)
+    monkeypatch.setattr(pending_inputs, "_lock", lock)
+    with ThreadPoolExecutor(1) as pool:
+        worker, forms = pool.submit(
+            lambda: (threading.current_thread(), pending_inputs.prepare_echo(snapshot, "Ship it."))
+        ).result()
+    assert worker in threads and worker not in lock.takers
+    monkeypatch.undo()
+    late = pending_inputs.record("conv_a", [_text_block("Ship it.")])
+    threads.clear()
+    matched = pending_inputs.resolve_matching_text(
+        "conv_a", "Ship it.", hold=True, text_normalizer=normalizer, echo_forms=forms
+    )
+
+    assert matched.matched is None
+    assert pending_inputs.pending_ids("conv_a") == [older, late]
+    # The older entry's form, computed by the worker, was stored rather than recomputed.
+    assert threads == []
 
 
 def test_resolve_matching_text_leaves_entries_when_no_text_matches() -> None:
