@@ -736,6 +736,7 @@ function loadNavigationHarness({
               holdForwardedChords: () => {},
               releaseForwardedChords: () => {},
               activeConversationId: () => null,
+              allowsLocalhost: (context) => !context?.revoked && deps.allowsLocalhost(context),
             };
           },
         },
@@ -8429,7 +8430,8 @@ describe("main-owned local host eligibility", () => {
     const h = loadNavigationHarness({ serverUrl: "https://server.example", platform: "darwin" });
     t.after(h.cleanup);
     h.api.registerIpc();
-    h.api.createBrowserRegistryForWindow(h.win);
+    // As createWindow stores it: Mac Chrome asks the window's own registry.
+    h.api.windows.get(h.win).browserRegistry = h.api.createBrowserRegistryForWindow(h.win);
     const mac = h.macChromeIpcDeps().localhost;
     for (const hook of [
       "getAgentContextForEvent",

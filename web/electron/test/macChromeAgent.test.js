@@ -1051,6 +1051,34 @@ describe("macChrome agent — localhost, by the in-app browser's rule", () => {
     assert.equal(lan.ok, false);
   });
 
+  it("hands the session's managed-host hints to the in-app recovery and hint, as browserIpc does", async () => {
+    const hooks = localhostHooks();
+    const seen = [];
+    hooks.recoverAgentNavigationForEvent = async (_event, _url, ...hints) => {
+      seen.push(["recover", ...hints.slice(0, 3)]);
+      return false;
+    };
+    hooks.getAgentNavigationHintForEvent = (_event, _url, ...hints) => {
+      seen.push(["hint", ...hints.slice(0, 3)]);
+      return null;
+    };
+    const { agent, allow } = setup({ localhost: hooks });
+    await allow("s1");
+    const refused = await agent("s1", "navigate", {
+      url: "http://localhost:3000/",
+      hostOptions: {
+        ...hostOptions("elsewhere"),
+        rememberedHostId: "managed-1",
+        sourceIsManagedHost: true,
+      },
+    });
+    assert.equal(refused.ok, false);
+    assert.deepEqual(seen, [
+      ["recover", "elsewhere", "managed-1", true],
+      ["hint", "elsewhere", "managed-1", true],
+    ]);
+  });
+
   it("tells the renderer to check the session's host again once the user allows the preview", async () => {
     const { agent, allow } = setup({ localhost: localhostHooks({ allowPreview: true }) });
     await allow("s1");

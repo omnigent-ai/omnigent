@@ -43,14 +43,15 @@ function sessionIdOf(args) {
 }
 
 // The renderer's routing hints for the session's host, as it sends them to the in-app browser.
+// The managed-host pair goes to the in-app browser's recovery and hint hooks by position.
 const HOST_OPTION_KEYS = [
   "sessionHostProtocol",
   "sshPreviewProtocol",
   "trustedRemotePreviewProtocol",
   "sourceHostId",
   "sourceSshTarget",
-  "rememberedArcaHostId",
-  "sourceIsArcaHost",
+  "rememberedHostId",
+  "sourceIsManagedHost",
 ];
 
 function hostOptionsOf(args) {
@@ -94,7 +95,7 @@ function registerMacChromeAgentIpc(
 
   /**
    * Navigate, and if the session's host may not open localhost yet, recover as the in-app
-   * browser does (browserIpc.js): reconnect Arca, or ask the user to allow the SSH preview or
+   * browser does (browserIpc.js): reconnect a managed host, or ask the user to allow the SSH preview or
    * trust the host. An allowed one tells the renderer to check the session's host and retry.
    */
   async function navigateWithLocalhostRecovery(
@@ -118,8 +119,8 @@ function registerMacChromeAgentIpc(
           event,
           url,
           hostOptions.sourceHostId,
-          hostOptions.rememberedArcaHostId,
-          hostOptions.sourceIsArcaHost,
+          hostOptions.rememberedHostId,
+          hostOptions.sourceIsManagedHost,
           () => {
             recoveryRequested = true;
           },
@@ -166,8 +167,8 @@ function registerMacChromeAgentIpc(
       event,
       url,
       hostOptions.sourceHostId,
-      hostOptions.rememberedArcaHostId,
-      hostOptions.sourceIsArcaHost,
+      hostOptions.rememberedHostId,
+      hostOptions.sourceIsManagedHost,
       result.localhostBlocked === true,
       hostOptions.trustedRemotePreviewProtocol,
     );

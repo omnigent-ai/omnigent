@@ -260,16 +260,17 @@ export async function runOnMacChrome(
     claimToken,
     deadlineAt,
     sourceHostId = null,
-    rememberedArcaHostId = null,
-    sourceIsArcaHost = false,
+    rememberedHostId = null,
+    sourceIsManagedHost = false,
   }: {
     actionId: string;
     claimToken: string;
     deadlineAt: number;
     /** The session's host, as the in-app browser gets it: main decides from it where localhost is allowed. */
     sourceHostId?: string | null;
-    rememberedArcaHostId?: string | null;
-    sourceIsArcaHost?: boolean;
+    /** `dispatch`'s managed-host pair, for the in-app browser's localhost recovery and hint. */
+    rememberedHostId?: string | null;
+    sourceIsManagedHost?: boolean;
   },
 ): Promise<{ result: ActionResult; unavailable: boolean }> {
   let unavailable = false;
@@ -314,7 +315,15 @@ export async function runOnMacChrome(
     // options (and the localhost preview's retry) the in-app browser gets.
     const macDesktop: BrowserDesktopBridge = {
       browserOpenOrNavigate: (_id, url, _bounds, options) =>
-        call({ sessionId, op: "navigate", url }, { ...readHostOptions, ...options }),
+        call(
+          { sessionId, op: "navigate", url },
+          {
+            ...readHostOptions,
+            ...options,
+            ...(rememberedHostId ? { rememberedHostId } : {}),
+            ...(sourceIsManagedHost ? { sourceIsManagedHost: true } : {}),
+          },
+        ),
       browserScreenshot: (_id, options) => call({ sessionId, op: "screenshot" }, options),
       browserPerformAction: (_id, name, params, options) => perform(name, params, options),
     };
@@ -331,8 +340,8 @@ export async function runOnMacChrome(
         sent,
         macDesktop,
         sourceHostId,
-        rememberedArcaHostId,
-        sourceIsArcaHost,
+        rememberedHostId,
+        sourceIsManagedHost,
         readHostOptions,
       );
     } else if (action === "tabs") {
@@ -518,108 +527,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       const actions = await loadRelayActions().catch(() => null);
       // The server's wait starts when it takes the claim, after this.
       const deadlineAt = agentActionDeadlineBeforeClaim();
-      // Runs the claimed action in this window's embedded browser.
-      const runEmbedded = async (claimToken: string, notice?: string) => {
-        // browser_tabs can open a URL, so it establishes provenance too.
-        const navigates = navigatesAgentBrowser(evt.action);
-        // Every action but a navigation reads or drives the page already open.
-        const needsHostRevalidation = evt.action !== "navigate";
-        let privilegedView = true;
-        if (needsHostRevalidation && desktop.browserHasView) {
-          try {
-            const view = await desktop.browserHasView(sourceConversationId);
-            privilegedView =
-              view.hostIsThisMachine === true ||
-              view.sshPreviewHost === true ||
-              view.trustedRemotePreviewHost === true;
-          } catch {
-            // A failed probe requires current host metadata before acting.
-          }
-        }
-        const revalidateHost = needsHostRevalidation && privilegedView;
-        const sourceHostId =
-          navigates || revalidateHost
-            ? await fetchSessionHostId(sourceConversationId, { queryClient })
-            : null;
-        const readHostOptions = revalidateHost
-          ? {
-              sessionHostProtocol: SESSION_HOST_PROTOCOL,
-              sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
-              trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
-              sourceHostId,
-            }
-          : undefined;
-        const rememberedArcaHostId = evt.action === "navigate" ? readArcaHostId() : null;
-        const sourceIsArcaHost = navigates && isArcaSessionHost(sourceHostId, rememberedArcaHostId);
-        // The agent browser tools act on the session's current agent tab, within the deadline.
-        const agentDispatch = (
-          ...[id, action, args, bridge, ...rest]: Parameters<typeof dispatch>
-        ) => {
-          const [hostId, rememberedHostId, sourceIsManagedHost, hostOptions] = rest;
-          return actions === null
-            ? Promise.resolve({ ok: false, error: RELAY_LOAD_ERROR })
-            : actions.dispatchAgentBrowserAction(
-                dispatch,
-                id,
-                action,
-                args,
-                bridge,
-                hostId,
-                rememberedHostId,
-                sourceIsManagedHost,
-                { deadlineAt, readHostOptions: hostOptions },
-              );
-        };
-        let result = cancelled
-          ? { ok: false, error: "browser relay context changed" }
-          : await agentDispatch(
-              sourceConversationId,
-              evt.action,
-              evt.args,
-              desktop,
-              sourceHostId,
-              rememberedArcaHostId,
-              sourceIsArcaHost,
-              readHostOptions,
-            );
-        if (
-          !cancelled &&
-          needsHostRevalidation &&
-          !readHostOptions &&
-          !result.ok &&
-          result.error === "Current session host is required to read this browser view"
-        ) {
-          // A view can become host-local after the probe; retry once with fresh provenance.
-          const currentHostId = await fetchSessionHostId(sourceConversationId, { queryClient });
-          result = cancelled
-            ? { ok: false, error: "browser relay context changed" }
-            : await agentDispatch(
-                sourceConversationId,
-                evt.action,
-                evt.args,
-                desktop,
-                currentHostId,
-                rememberedArcaHostId,
-                sourceIsArcaHost,
-                {
-                  sessionHostProtocol: SESSION_HOST_PROTOCOL,
-                  sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
-                  trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
-                  sourceHostId: currentHostId,
-                },
-              );
-        }
-        const posted: ActionResult = notice ? { ...result, notice } : result;
-        emitBrowserActionSettled(evt, sourceConversationId, posted);
-        await postResult(sourceConversationId, evt.actionId, claimToken, posted);
-      };
       // The session's bound desktop runs it on the Mac's Chrome, once the user allows that.
-      const isArcaSessionHost = (hostId: string | null, rememberedArcaHostId: string | null) =>
-        hostId !== null &&
-        queryClient
-          .getQueriesData<Host[]>({ queryKey: ["hosts"] })
-          .flatMap(([, rows]) => rows ?? [])
-          .some((host) => host.host_id === hostId && isArcaHost(host, rememberedArcaHostId));
       const mac = evt.macChromeEligible ? macChromeBridge() : null;
       const deviceId = mac ? await macChromeDeviceId().catch(() => null) : null;
       const boundHere = mac !== null && deviceId !== null && evt.boundDevice === deviceId;
@@ -627,6 +535,9 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       let declined = false;
       // Why the server refused this desktop's Mac claim, if it did: the agent hears it.
       let macRefusal: string | null = null;
+      // The Mac claim, if this desktop won it, and whether the Mac's Chrome runs the action.
+      let macToken: string | null = null;
+      let runsOnMac = false;
       if (mac && deviceId && boundHere) {
         const saved = await mac.consent(sourceConversationId, "get").catch(() => null);
         declined =
@@ -635,7 +546,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
         if (declined) await declineMacChromeClaim(sourceConversationId, evt.actionId, deviceId);
       }
       if (mac && deviceId && boundHere && !declined) {
-        const macToken = await claimAction(
+        const claimed = await claimAction(
           sourceConversationId,
           evt.actionId,
           { executor: "mac_chrome", device_id: deviceId },
@@ -643,76 +554,172 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
             macRefusal = reason;
           },
         );
-        if (macToken) {
+        if (claimed) {
+          macToken = claimed;
           // Asked once the action is held: the server waits only a moment for a claim.
           const allowed =
             (await mac.consent(sourceConversationId, "ask").catch(() => false)) === true;
           if (!allowed || cancelled) {
             noteEmbeddedFallback(sourceConversationId, evt.action);
-            await runEmbedded(macToken);
-            return;
+          } else {
+            const post = async (result: ActionResult) => {
+              emitBrowserActionSettled(evt, sourceConversationId, result);
+              await postResult(sourceConversationId, evt.actionId, claimed, result);
+            };
+            // The answer may have come after the agent was told this timed out: then it doesn't run.
+            if (Date.now() >= deadlineAt) {
+              await post({ ok: false, error: AGENT_ACTION_EXPIRED_ERROR });
+              return;
+            }
+            // The window's advanced-tools switch and the session's tools gate it, as they do embedded.
+            const refused =
+              actions === null
+                ? RELAY_LOAD_ERROR
+                : await actions.macChromeToolsError(
+                    sourceConversationId,
+                    evt.action,
+                    evt.args,
+                    deadlineAt,
+                  );
+            if (refused) {
+              await post({ ok: false, error: refused });
+              return;
+            }
+            notifyMacChromeAction(sourceConversationId, evt.action);
+            runsOnMac = true;
           }
-          const post = async (result: ActionResult) => {
-            emitBrowserActionSettled(evt, sourceConversationId, result);
-            await postResult(sourceConversationId, evt.actionId, macToken, result);
-          };
-          // The answer may have come after the agent was told this timed out: then it doesn't run.
-          if (Date.now() >= deadlineAt) {
-            await post({ ok: false, error: AGENT_ACTION_EXPIRED_ERROR });
-            return;
-          }
-          // The window's advanced-tools switch and the session's tools gate it, as they do embedded.
-          const refused =
-            actions === null
-              ? RELAY_LOAD_ERROR
-              : await actions.macChromeToolsError(
-                  sourceConversationId,
-                  evt.action,
-                  evt.args,
-                  deadlineAt,
-                );
-          if (refused) {
-            await post({ ok: false, error: refused });
-            return;
-          }
-          notifyMacChromeAction(sourceConversationId, evt.action);
-          // Main decides from the session's host where localhost is allowed, as for the in-app browser.
-          const sourceHostId = await fetchSessionHostId(sourceConversationId, { queryClient });
-          const rememberedArcaHostId = evt.action === "navigate" ? readArcaHostId() : null;
-          const { result, unavailable } = await runOnMacChrome(
-            mac,
-            sourceConversationId,
-            evt.action,
-            evt.args,
-            {
-              actionId: evt.actionId,
-              claimToken: macToken,
-              deadlineAt,
-              sourceHostId,
-              rememberedArcaHostId,
-              sourceIsArcaHost: isArcaSessionHost(sourceHostId, rememberedArcaHostId),
-            },
-          );
-          if (unavailable) {
-            // Chrome didn't run it (not installed, failing to start…): the embedded browser
-            // does, with the same claim, and the agent is told why.
-            noteEmbeddedFallback(sourceConversationId, evt.action);
-            await runEmbedded(
-              macToken,
-              `Ran in the desktop's embedded browser, not this session's Mac Chrome: ${result.error ?? "it is unavailable"}`,
-            );
-            return;
-          }
-          await post(result);
-          return;
         }
       }
       // Claim FIRST — only the winner proceeds, so two windows can't double-execute.
-      const claimToken = await claimAction(sourceConversationId, evt.actionId);
+      const claimToken = macToken ?? (await claimAction(sourceConversationId, evt.actionId));
       if (!claimToken) return;
       // Routed, but run embedded here: declined, the Mac claim refused, or another desktop's.
-      if (routedByRelay(evt)) noteEmbeddedFallback(sourceConversationId, evt.action);
-      await runEmbedded(claimToken, macRefusal ? macChromeRefusalNotice(macRefusal) : undefined);
+      if (!macToken && routedByRelay(evt)) noteEmbeddedFallback(sourceConversationId, evt.action);
+      let notice = macRefusal ? macChromeRefusalNotice(macRefusal) : undefined;
+      // browser_tabs can open a URL, so it establishes provenance too.
+      const navigates = navigatesAgentBrowser(evt.action);
+      // Every action but a navigation reads or drives the page already open.
+      const needsHostRevalidation = evt.action !== "navigate";
+      let privilegedView = true;
+      if (needsHostRevalidation && desktop.browserHasView) {
+        try {
+          const view = await desktop.browserHasView(sourceConversationId);
+          privilegedView =
+            view.hostIsThisMachine === true ||
+            view.sshPreviewHost === true ||
+            view.trustedRemotePreviewHost === true;
+        } catch {
+          // A failed probe requires current host metadata before acting.
+        }
+      }
+      const revalidateHost = needsHostRevalidation && privilegedView;
+      const sourceHostId =
+        navigates || revalidateHost
+          ? await fetchSessionHostId(sourceConversationId, { queryClient })
+          : null;
+      const readHostOptions = revalidateHost
+        ? {
+            sessionHostProtocol: SESSION_HOST_PROTOCOL,
+            sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
+            trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
+            sourceHostId,
+          }
+        : undefined;
+      const rememberedArcaHostId = evt.action === "navigate" ? readArcaHostId() : null;
+      const sourceIsArcaHost =
+        navigates && sourceHostId !== null
+          ? queryClient
+              .getQueriesData<Host[]>({ queryKey: ["hosts"] })
+              .flatMap(([, rows]) => rows ?? [])
+              .some(
+                (host) => host.host_id === sourceHostId && isArcaHost(host, rememberedArcaHostId),
+              )
+          : false;
+      // The agent browser tools act on the session's current agent tab, within the deadline.
+      const agentDispatch = (
+        ...[id, action, args, bridge, ...rest]: Parameters<typeof dispatch>
+      ) => {
+        const [hostId, rememberedHostId, sourceIsManagedHost, hostOptions] = rest;
+        return actions === null
+          ? Promise.resolve({ ok: false, error: RELAY_LOAD_ERROR })
+          : actions.dispatchAgentBrowserAction(
+              dispatch,
+              id,
+              action,
+              args,
+              bridge,
+              hostId,
+              rememberedHostId,
+              sourceIsManagedHost,
+              { deadlineAt, readHostOptions: hostOptions },
+            );
+      };
+      // On the Mac's Chrome when it was claimed for it, with the host values the in-app browser
+      // gets. If Chrome can't run it (not installed, failing to start…), the embedded browser
+      // does, with the same claim, and the agent is told why.
+      const routedDispatch = async (
+        ...call: Parameters<typeof dispatch>
+      ): Promise<ActionResult> => {
+        if (!mac || !runsOnMac) return agentDispatch(...call);
+        const [id, action, args, , hostId, rememberedHostId, sourceIsManagedHost] = call;
+        // Main decides from the session's host where localhost is allowed, as for the in-app browser.
+        const macHostId = hostId ?? (await fetchSessionHostId(id, { queryClient }));
+        const { result, unavailable } = await runOnMacChrome(mac, id, action, args, {
+          actionId: evt.actionId,
+          claimToken,
+          deadlineAt,
+          sourceHostId: macHostId,
+          rememberedHostId,
+          sourceIsManagedHost,
+        });
+        if (!unavailable) return result;
+        runsOnMac = false;
+        noteEmbeddedFallback(sourceConversationId, evt.action);
+        notice = `Ran in the desktop's embedded browser, not this session's Mac Chrome: ${result.error ?? "it is unavailable"}`;
+        return agentDispatch(...call);
+      };
+      let result = cancelled
+        ? { ok: false, error: "browser relay context changed" }
+        : await routedDispatch(
+            sourceConversationId,
+            evt.action,
+            evt.args,
+            desktop,
+            sourceHostId,
+            rememberedArcaHostId,
+            sourceIsArcaHost,
+            readHostOptions,
+          );
+      if (
+        !cancelled &&
+        needsHostRevalidation &&
+        !readHostOptions &&
+        !result.ok &&
+        result.error === "Current session host is required to read this browser view"
+      ) {
+        // A view can become host-local after the probe; retry once with fresh provenance.
+        const currentHostId = await fetchSessionHostId(sourceConversationId, { queryClient });
+        result = cancelled
+          ? { ok: false, error: "browser relay context changed" }
+          : await routedDispatch(
+              sourceConversationId,
+              evt.action,
+              evt.args,
+              desktop,
+              currentHostId,
+              rememberedArcaHostId,
+              sourceIsArcaHost,
+              {
+                sessionHostProtocol: SESSION_HOST_PROTOCOL,
+                sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
+                trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
+                sourceHostId: currentHostId,
+              },
+            );
+      }
+      const posted: ActionResult = notice ? { ...result, notice } : result;
+      emitBrowserActionSettled(evt, sourceConversationId, posted);
+      await postResult(sourceConversationId, evt.actionId, claimToken, posted);
       // A session no desktop runs yet: offer this one, for its later actions.
       if (mac && deviceId && evt.boundDevice == null)
         void offerMacChrome(mac, sourceConversationId, deviceId);

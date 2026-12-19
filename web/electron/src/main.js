@@ -4804,32 +4804,10 @@ function hardenAgentPartition(partition, win, canPrompt, getAnchorBounds) {
 // the registry attribute each request to its view.
 const guardedAgentSessions = new WeakSet();
 
-/**
- * Whether an agent's page in `win` may open localhost: the session's host is this Mac, an
- * Arca host, a trusted remote host or an allowed SSH preview host. The in-app browser's rule,
- * which Mac Chrome follows too. Any forward to a remote host's port is already in place.
- */
+/** Whether an agent's page in `win` may open localhost: its in-app browser's rule, which Mac Chrome follows too. */
 function windowAllowsLocalhost(win, context) {
-  if (context?.revoked || !win || win.isDestroyed() || !pinnedOrigin(win)) return false;
-  const target = windowArcaServerUrl(win);
-  return (
-    isArcaAgentContext(arcaIdentities.get(target), context, {
-      enabled: databricksInternalFeaturesEnabled(),
-      managed:
-        isDatabricksManagedServerUrl(windows.get(win)?.serverUrl) &&
-        isDatabricksManagedServerUrl(target),
-      serverTarget: target,
-    }) ||
-    (context?.hostIsTrustedRemotePreview === true &&
-      isTrustedRemoteContext(
-        readTrustedRemoteHosts(loadSettings().trusted_remote_hosts),
-        context,
-        windows.get(win)?.serverUrl,
-      )) ||
-    context?.hostIsThisMachine === true ||
-    (context?.hostIsSshPreview === true &&
-      sshPreviewHosts.allows(windows.get(win)?.serverUrl, context?.sourceHostId))
-  );
+  if (!win || win.isDestroyed()) return false;
+  return windows.get(win)?.browserRegistry?.allowsLocalhost(context) === true;
 }
 
 /** Enforce the agent network policy on documents, subresources, and workers. */
@@ -4981,7 +4959,28 @@ function createBrowserRegistryForWindow(win) {
       if (suppressed) browserPermissionPrompt.dismiss(win);
       sharedDesignTools().visibilityChanged(win);
     },
-    allowsLocalhost: (context) => windowAllowsLocalhost(win, context),
+    allowsLocalhost: (context) => {
+      if (context?.revoked || win.isDestroyed() || !pinnedOrigin(win)) return false;
+      const target = windowArcaServerUrl(win);
+      return (
+        isArcaAgentContext(arcaIdentities.get(target), context, {
+          enabled: databricksInternalFeaturesEnabled(),
+          managed:
+            isDatabricksManagedServerUrl(windows.get(win)?.serverUrl) &&
+            isDatabricksManagedServerUrl(target),
+          serverTarget: target,
+        }) ||
+        (context?.hostIsTrustedRemotePreview === true &&
+          isTrustedRemoteContext(
+            readTrustedRemoteHosts(loadSettings().trusted_remote_hosts),
+            context,
+            windows.get(win)?.serverUrl,
+          )) ||
+        context?.hostIsThisMachine === true ||
+        (context?.hostIsSshPreview === true &&
+          sshPreviewHosts.allows(windows.get(win)?.serverUrl, context?.sourceHostId))
+      );
+    },
     createBoundsController: createBrowserViewBoundsController,
     attachToHost: (view) => {
       win.contentView.addChildView(view);
