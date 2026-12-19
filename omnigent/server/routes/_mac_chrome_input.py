@@ -228,10 +228,14 @@ async def launched_session_labels(
     multi_user: bool,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    source_reads: tuple[Mapping[str, Conversation | None], dict[str, SessionPermission | None]]
+    | None = None,
 ) -> dict[str, str]:
     """The mark for a session *source*'s agent starts in a tracked tree, when others can
     steer that agent.
 
+    :param source_reads: The rows (all labels) and *owner*'s grants this request's check of
+        *source* already read, so they aren't read again.
     :returns: ``{FOREIGN_INPUT_LABEL_KEY: "1"}`` for a source that couldn't drive the owner's
         Mac Chrome itself, else ``{}``.
     """
@@ -242,7 +246,9 @@ async def launched_session_labels(
         multi_user=multi_user,
         conversation_store=conversation_store,
         permission_store=permission_store,
-        conversation_cache={},
+        # A copy: rows this walk reads carry only the labels it needs.
+        conversation_cache=dict(source_reads[0]) if source_reads else {},
+        grant_cache=source_reads[1] if source_reads else None,
     ):
         return {}
     return {FOREIGN_INPUT_LABEL_KEY: "1"}

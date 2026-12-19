@@ -15596,6 +15596,7 @@ async def _create_session_from_existing_agent(
                 multi_user=permission_store is not None,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                source_reads=getattr(request.state, "orchestration_source_reads", None),
             )
             if created_by is not None
             else {}

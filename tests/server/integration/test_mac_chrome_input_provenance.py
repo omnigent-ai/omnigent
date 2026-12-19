@@ -530,7 +530,10 @@ async def test_a_session_launched_by_an_agent_others_can_steer_is_marked(
     db_uri: str,
     source_shared: bool,
 ) -> None:
+    from collections import Counter
+
     from omnigent.server.routes._mac_chrome_input import launched_session_labels
+    from tests._helpers.statements import is_write_statement, recorded_statements
 
     source_row, _target, _captured = peers
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -540,17 +543,38 @@ async def test_a_session_launched_by_an_agent_others_can_steer_is_marked(
         permissions.grant("bob", source_row["id"], LEVEL_EDIT)
     source = conversations.get_conversation(source_row["id"])
     assert source is not None
-
-    # What session creation stamps on a session this source's agent starts.
-    labels = await launched_session_labels(
-        source,
-        "alice",
-        multi_user=True,
-        conversation_store=conversations,
-        permission_store=permissions,
+    # What the create's orchestration check of the source leaves on the request: the rows
+    # it read (all labels) and the launcher's grants on them.
+    source_reads = (
+        {source.id: source},
+        {source.id: permissions.get("alice", source.id)},
     )
 
+    # What session creation stamps on a session this source's agent starts.
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        labels = await launched_session_labels(
+            source,
+            "alice",
+            multi_user=True,
+            conversation_store=conversations,
+            permission_store=permissions,
+            source_reads=source_reads,
+        )
+
     assert labels == ({FOREIGN_INPUT_LABEL_KEY: "1"} if source_shared else {})
+    reads = Counter(
+        "session row"
+        if statement.startswith("SELECT conversations.")
+        else "grant by key"
+        if statement.startswith("SELECT session_permissions.workspace_id AS")
+        else "grant page"
+        if statement.startswith("SELECT session_permissions.workspace_id, session_permissions")
+        else statement
+        for statement in statements
+        if not is_write_statement(statement) and not statement.startswith("PRAGMA")
+    )
+    # Only the owner-private check's one bounded grant page is new work.
+    assert reads == Counter({"grant page": 1}), reads
 
 
 @pytest.mark.parametrize("tracked", [True, False])
