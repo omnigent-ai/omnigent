@@ -777,6 +777,12 @@ def register_hooks_routes(
             # (or None when absent).
             tool_name=tool_name,
             tool_input=tool_input if isinstance(tool_input, dict) else None,
+            # Only a hook-supplied id can re-park, so only it earns the question grace.
+            repark_grace_s=(
+                _sf._HARNESS_QUESTION_REPARK_GRACE_S
+                if is_claude and tool_name == "AskUserQuestion" and elicitation_id is not None
+                else None
+            ),
         )
         if config_edit and result is not None and elicitation_id is not None:
             _forget_config_edit_card_deadline(session_id, elicitation_id)
