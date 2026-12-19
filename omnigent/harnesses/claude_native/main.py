@@ -51,7 +51,7 @@ from enum import Enum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import FrameType
-from typing import TYPE_CHECKING, Any, Protocol, TextIO, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Protocol, Self, TextIO, TypeAlias, cast
 from urllib.parse import urlparse
 
 if TYPE_CHECKING:
@@ -145,7 +145,10 @@ from omnigent.models.claude_model_vocabulary import (
     CUSTOM_MODEL_OPTION_ENV_VAR,
     CUSTOM_MODEL_OPTION_NAME_ENV_VAR,
     LEGACY_CUSTOM_SLOT_ROW_ID,
+    LONG_CONTEXT_MARKER,
+    MODEL_VOCABULARY_ENV_VARS,
     claude_model_alias,
+    model_id_with_1m_marker,
     served_canonical_overrides,
 )
 from omnigent.native._native_resume_backup import keep_original_resume_transcript
@@ -499,6 +502,65 @@ class ClaudeNativeUcodeConfig:
     model_overrides: dict[str, str] = field(default_factory=dict)
     subscription_auth: bool = False
 
+    def marks_long_context(self) -> bool:
+        """Whether Claude Code sizes this config's model windows from a ``[1m]`` spelling.
+
+        Claude Code caps a bare custom gateway id at 200K; subscription, Bedrock and
+        Anthropic-endpoint launches size the window themselves.
+        """
+        return (
+            not self.subscription_auth
+            and not self.env.get("CLAUDE_CODE_USE_BEDROCK")
+            and not _serves_canonical_anthropic_ids(self)
+        )
+
+    def with_long_context_pins(self) -> Self:
+        """Mark the family-alias pins and custom slot that serve a 1M-capable model.
+
+        A later ``/model opus`` lands on the bare pin, which drops the pane to 200K
+        even though the launch model carried ``[1m]``.
+
+        :returns: This config itself when no pin changes, otherwise a copy whose
+            eligible pins end in ``[1m]``.
+        """
+        if not self.marks_long_context():
+            return self
+        env = dict(self.env)
+        marked: dict[str, str] = {}
+        for env_var in MODEL_VOCABULARY_ENV_VARS:
+            pinned = env.get(env_var, "").strip()
+            if not pinned:
+                continue
+            spelled = model_id_with_1m_marker(pinned)
+            if spelled != pinned:
+                env[env_var] = spelled
+                marked[env_var] = spelled
+        if not marked:
+            return self
+        _logger.info("native-claude: marked 1M-capable model pins: %s", marked)
+        return replace(self, env=env)
+
+    def catalog_model_for_pane_model(
+        self, rows: Sequence[Mapping[str, object]], model: str
+    ) -> str:
+        """Name the catalog row whose ``[1m]`` terminal spelling is *model*.
+
+        Smart Routing persists, and the pane reports, the spelling the terminal runs,
+        e.g. ``gw-sonnet-5[1m]``, while the catalog lists that row bare. A ``[1m]``
+        variant the catalog lists itself keeps its own spelling.
+
+        :param rows: Catalog rows, e.g. ``[{"id": "sonnet", "model": "gw-sonnet-5"}]``.
+        :param model: A persisted pick or reported model, e.g. ``"gw-sonnet-5[1m]"``.
+        :returns: The row's catalog model, e.g. ``"gw-sonnet-5"``; otherwise *model*.
+        """
+        if not self.marks_long_context():
+            return model
+        pane_rows = claude_rows_with_long_context_models(rows, self.with_long_context_pins().env)
+        for row, pane_row in zip(rows, pane_rows, strict=True):
+            if pane_row.get("model") == model and row.get("model") != model:
+                return str(row.get("model"))
+        return model
+
 
 def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> bool:
     """Whether the config's endpoint accepts canonical Anthropic ids and aliases.
@@ -838,6 +900,33 @@ def claude_config_with_launch_model_pinned(
         f" (displacing {displaced})" if displaced else "",
     )
     return replace(claude_config, env=env)
+
+
+def claude_rows_with_long_context_models(
+    rows: Sequence[Mapping[str, object]],
+    pane_env: Mapping[str, str],
+) -> list[dict[str, object]]:
+    """Report each catalog row's model as the terminal pinned by *pane_env* runs it.
+
+    The catalog is probed from the unmarked config, so a row whose alias the
+    terminal pins with ``[1m]`` would otherwise name a different model than the
+    one the pane reports after switching to it.
+
+    :param rows: Catalog rows, e.g. ``[{"id": "opus", "model": "gw-opus-5"}]``.
+    :param pane_env: The terminal's model pins, e.g.
+        ``{"ANTHROPIC_DEFAULT_OPUS_MODEL": "gw-opus-5[1m]"}``.
+    :returns: Copies of *rows*, e.g. ``[{"id": "opus", "model": "gw-opus-5[1m]"}]``.
+    """
+    pinned = {pane_env.get(env_var) for env_var in MODEL_VOCABULARY_ENV_VARS}
+    listed = {row.get("model") for row in rows}
+    out: list[dict[str, object]] = []
+    for row in rows:
+        marked = f"{row.get('model')}{LONG_CONTEXT_MARKER}"
+        if marked in pinned and marked not in listed:
+            out.append({**row, "model": marked})
+        else:
+            out.append(dict(row))
+    return out
 
 
 def _claude_model_display_name(tier: str, model_id: str) -> str:

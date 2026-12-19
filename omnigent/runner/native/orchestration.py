@@ -10429,7 +10429,6 @@ async def _auto_create_claude_terminal(
     _runner_auth = _RunnerDatabricksAuth(_auth_factory)
 
     from omnigent.harnesses.claude_native.main import (
-        _serves_canonical_anthropic_ids,
         build_native_claude_terminal_env,
         claude_config_with_launch_model_pinned,
         claude_config_with_routed_arms_pinned,
@@ -10775,7 +10774,11 @@ async def _auto_create_claude_terminal(
                 extra={"session_id": session_id},
             )
         if session_model_override and launch_catalog:
-            pick = session_model_override
+            pick = (
+                claude_config.catalog_model_for_pane_model(launch_catalog, session_model_override)
+                if claude_config is not None
+                else session_model_override
+            )
             resolved_request = resolve_claude_native_model_selection(pick, claude_config) or pick
 
             def _serves_pick(rows: list[dict[str, object]]) -> bool:
@@ -10922,7 +10925,12 @@ async def _auto_create_claude_terminal(
                 ):
                     resumed_model = resumed_default_model
                 else:
-                    resumed_model = claude_catalog_launch_spelling(launch_catalog, reported_model)
+                    resumed_model = claude_catalog_launch_spelling(
+                        launch_catalog,
+                        claude_config.catalog_model_for_pane_model(launch_catalog, reported_model)
+                        if claude_config is not None
+                        else reported_model,
+                    )
             if resumed_model:
                 _logger.info(
                     "claude session=%s resumes on its reported model %r",
@@ -10953,13 +10961,7 @@ async def _auto_create_claude_terminal(
     # Claude Code sizes the context window client-side from the model id and caps
     # a bare custom gateway id at 200K; the [1m] marker opts a 1M-capable
     # Opus/Sonnet launch into its real 1M window.
-    if (
-        claude_config is not None
-        and not claude_config.subscription_auth
-        and not claude_config.env.get("CLAUDE_CODE_USE_BEDROCK")
-        and not _serves_canonical_anthropic_ids(claude_config)
-        and launch_model
-    ):
+    if claude_config is not None and claude_config.marks_long_context() and launch_model:
         from omnigent.models.claude_model_vocabulary import model_id_with_1m_marker
 
         launch_model = model_id_with_1m_marker(launch_model)
@@ -10975,6 +10977,11 @@ async def _auto_create_claude_terminal(
     timings.mark("catalog")
     if record_launch_config is not None and not _launch_config_resolution_failed:
         record_launch_config(session_id, claude_config)
+    # The pane's own pins carry the marker too, so reselecting the model keeps its
+    # window; the recorded config stays bare, keeping its catalog fingerprint.
+    terminal_claude_config = (
+        claude_config.with_long_context_pins() if claude_config is not None else None
+    )
     # Persist the vocabulary + launch model onto the bridge so mid-session
     # ``/model`` conversion reads THIS session's pins, not the runner's
     # ambient env (the CLI path records these at prepare time; the runner
@@ -10985,7 +10992,7 @@ async def _auto_create_claude_terminal(
     await asyncio.to_thread(
         record_model_vocabulary,
         bridge_dir,
-        launch_env=claude_config.env if claude_config is not None else None,
+        launch_env=terminal_claude_config.env if terminal_claude_config is not None else None,
         launch_model=launch_model,
         # The catalog rows are the CLI's own picker, so their ids are the
         # spellings a later ``/model`` can type — a managed picker names
@@ -11264,7 +11271,7 @@ async def _auto_create_claude_terminal(
         # MCP schemas are loaded on demand.
         {
             **build_native_claude_terminal_env(
-                claude_config,
+                terminal_claude_config,
                 client_surface=resource_registry.client_surface(session_id),
                 auto_compact_window=claude_window,
             ),

@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -1352,6 +1352,54 @@ def test_launch_model_needs_no_custom_slot_when_already_speakable(
     assert claude_native.claude_config_with_launch_model_pinned(config, launch_model) is config
     assert config.env == initial_env
     assert claude_native.claude_config_with_launch_model_pinned(None, "x") is None
+
+
+def test_long_context_pins_mark_only_1m_capable_models() -> None:
+    """Pins reached by ``/model`` keep a 1M-capable model's window."""
+    config = replace(
+        _gateway_probe_config(
+            ANTHROPIC_DEFAULT_FABLE_MODEL="databricks-claude-fable-5",
+            ANTHROPIC_DEFAULT_OPUS_MODEL="databricks-claude-opus-5",
+            ANTHROPIC_DEFAULT_SONNET_MODEL="databricks-claude-sonnet-4-6[1m]",
+            ANTHROPIC_DEFAULT_HAIKU_MODEL="databricks-claude-haiku-4-5",
+            ANTHROPIC_CUSTOM_MODEL_OPTION="databricks-claude-sonnet-5",
+        ),
+        model="databricks-claude-opus-5",
+    )
+    initial_env = dict(config.env)
+
+    marked = config.with_long_context_pins()
+
+    assert marked.env == {
+        **initial_env,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-5[1m]",
+        "ANTHROPIC_CUSTOM_MODEL_OPTION": "databricks-claude-sonnet-5[1m]",
+    }
+    assert marked.model == "databricks-claude-opus-5"
+    assert config.env == initial_env
+    assert marked.with_long_context_pins() is marked
+    older = _gateway_probe_config(ANTHROPIC_DEFAULT_OPUS_MODEL="databricks-claude-opus-4-5")
+    assert older.with_long_context_pins() is older
+
+
+def test_catalog_rows_name_the_model_a_1m_pane_runs() -> None:
+    """A row whose pin carries ``[1m]`` names that model unless the catalog lists it too."""
+    pane_env = {
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-5[1m]",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "databricks-claude-sonnet-5[1m]",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "databricks-claude-haiku-4-5",
+    }
+    rows = [
+        {"id": "opus", "model": "databricks-claude-opus-5", "displayName": "Opus 5"},
+        {"id": "sonnet", "model": "databricks-claude-sonnet-5"},
+        {"id": "sonnet[1m]", "model": "databricks-claude-sonnet-5[1m]"},
+        {"id": "haiku", "model": "databricks-claude-haiku-4-5"},
+    ]
+
+    assert claude_native.claude_rows_with_long_context_models(rows, pane_env) == [
+        {**rows[0], "model": "databricks-claude-opus-5[1m]"},
+        *rows[1:],
+    ]
 
 
 def test_managed_settings_pin_keeps_alias_passthrough_on_a_gateway(
