@@ -2154,34 +2154,20 @@ def _ensure_default_native_agents(
     """
     from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 
-    seeded: set[str] = set()
     for agent in NATIVE_CODING_AGENTS:
         provider = native_provider_for_key(agent.key)
         if provider is None:
             raise OmnigentError(
                 f"native coding agent {agent.key!r} has no provider row to seed from"
             )
-        try:
-            bundle_bytes = _build_native_bundle(provider)
-        except (NotImplementedError, OmnigentError) as exc:
-            # Not every native agent is seedable from a built-in spec: a
-            # materializer that raises NotImplementedError on purpose, or a
-            # missing hook, is skipped rather than taking the whole server down
-            # at startup; such an agent is still resolvable for sessions bound
-            # to it by id. (omp now seeds — its materializer was implemented.)
-            _logger.warning(
-                "Skipping seed of native agent %r: %s", agent.agent_name, exc
-            )
-            continue
         _ensure_builtin_agent(
             agent_store,
             artifact_store,
             agent_cache,
             name=agent.agent_name,
-            bundle_bytes=bundle_bytes,
+            bundle_bytes=_build_native_bundle(provider),
         )
-        seeded.add(agent.agent_name)
-    return frozenset(seeded)
+    return frozenset(agent.agent_name for agent in NATIVE_CODING_AGENTS)
 
 
 # Light framing for a seeded ACP picker agent. ACP agents run their own tool
