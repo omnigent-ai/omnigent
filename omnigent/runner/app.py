@@ -6408,6 +6408,7 @@ def create_runner_app(
         logger=_logger,
         subagent_work_id_for_session=_subagent_work_id_for_session,
         has_live_turn=_has_live_or_arriving_turn,
+        turn_is_live=_has_live_turn,
         cached_bridge_dir=lambda conv_id: (
             None
             if (binding := _session_comment_relays.get(conv_id)) is None
