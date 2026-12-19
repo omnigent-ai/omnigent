@@ -76,6 +76,9 @@ function realChrome({ chromeArgs = [] } = {}) {
       const page = rc.benignPages.get(url.pathname);
       response.setHeader("content-type", page?.type ?? "text/html");
       response.setHeader("access-control-allow-origin", "*");
+      for (const [name, value] of Object.entries(page?.headers ?? {})) {
+        response.setHeader(name, value);
+      }
       response.end(page?.body ?? "<title>benign</title><p>benign</p>");
     });
     await new Promise((resolve) => {
@@ -181,6 +184,26 @@ describe(
       );
       await sleep(2000);
       assert.deepEqual(hits, []);
+    });
+
+    it("blocks a download a page starts, and tells the agent", async () => {
+      const name = `omnigent-download-${process.pid}-${Date.now()}.bin`;
+      benignPages.set("/download", {
+        type: "application/octet-stream",
+        headers: { "content-disposition": `attachment; filename="${name}"` },
+        body: "downloaded bytes",
+      });
+      benignPages.set("/downloader", { body: `<a id="get" href="/download">get</a>` });
+      const opened = await agent("navigate", { url: `http://${BENIGN}/downloader` });
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      await inAgentTab(`document.getElementById("get").click(); true`);
+      await sleep(1500);
+      const snapshot = await agent("perform", { action: "snapshot" });
+      assert.equal(snapshot.notice, "The page tried to download a file; the desktop blocked it.");
+      const written = path.join(os.homedir(), "Downloads", name);
+      const landed = fs.existsSync(written);
+      if (landed) fs.rmSync(written, { force: true });
+      assert.equal(landed, false, "nothing written to ~/Downloads");
     });
 
     it("keeps a tab with a dedicated worker usable, and the worker's fetches held", async () => {

@@ -212,6 +212,8 @@ async function guardAgentPage(
   // dismissed (a "leave this page?" accepted). The agent hears of a few, with the document that
   // showed each: what one said is page data (see withDialogs).
   const dialogs = { shown: [], omitted: 0 };
+  // Downloads Chrome refused for this tab since its last result (createMacChromeAgent).
+  const downloads = { blocked: 0 };
   page.on("message", (_event, method, params, sessionId) => {
     if (method !== "Page.javascriptDialogOpening" || sessionId) return;
     void page
@@ -271,6 +273,7 @@ async function guardAgentPage(
     watch,
     registry,
     dialogs,
+    downloads,
     policy,
     entry: { view: { webContents: contents } },
   };
@@ -531,7 +534,8 @@ function createMacChromeAgent(
 
   connection.on("event", (method, params, sessionId) => {
     if (sessionId) return;
-    if (method === "Target.attachedToTarget") void onPageAttached(params);
+    if (method === "Browser.downloadWillBegin") noteBlockedDownload(params.frameId);
+    else if (method === "Target.attachedToTarget") void onPageAttached(params);
     else if (
       method === "Target.detachedFromTarget" &&
       !refusedWorkers.get(params.sessionId)?.untilStopped
@@ -539,12 +543,21 @@ function createMacChromeAgent(
       refusedWorkers.delete(params.sessionId);
     }
   });
+  /** A download a page started, which Chrome refused: the agent hears of it in its tab's next result. */
+  function noteBlockedDownload(frameId) {
+    const tab =
+      [...guarded].find((t) => t.targetId === frameId || t.contents.mainFrameId === frameId) ??
+      [...guarded].find((t) => t.watch.hasChildTarget(frameId));
+    if (tab) tab.downloads.blocked += 1;
+  }
+
   // Pop-ups are held only once this is on, so no tab is used before it, and a failure is retried.
-  // Chrome announces the workers already running before it answers; they end first.
+  // Chrome announces the workers already running before it answers; they end first. Downloads
+  // are refused: a page the agent opens could otherwise write files to the Mac unasked.
   let autoAttaching = null;
   function ready() {
-    autoAttaching ??= connection
-      .send("Target.setAutoAttach", {
+    autoAttaching ??= Promise.all([
+      connection.send("Target.setAutoAttach", {
         autoAttach: true,
         waitForDebuggerOnStart: true,
         flatten: true,
@@ -554,7 +567,9 @@ function createMacChromeAgent(
           { type: "shared_worker", exclude: false },
           { exclude: true },
         ],
-      })
+      }),
+      connection.send("Browser.setDownloadBehavior", { behavior: "deny", eventsEnabled: true }),
+    ])
       .then(() => Promise.allSettled([...ending]))
       .catch((error) => {
         autoAttaching = null;
@@ -812,15 +827,28 @@ function createMacChromeAgent(
    */
   function withDialogs(tab, policy, result) {
     const { shown, omitted } = tab.dialogs;
-    if (shown.length === 0 && omitted === 0) return result;
-    const told = shown
-      .splice(0)
-      .map(({ type, message, loaderId }) =>
-        readRefusal(tab, policy, loaderId) ? `a dialog (${type})` : `${type} "${message}"`,
+    const notices = [];
+    if (shown.length > 0 || omitted > 0) {
+      const told = shown
+        .splice(0)
+        .map(({ type, message, loaderId }) =>
+          readRefusal(tab, policy, loaderId) ? `a dialog (${type})` : `${type} "${message}"`,
+        );
+      tab.dialogs.omitted = 0;
+      if (omitted > 0) told.push(`${omitted} more dialog${omitted === 1 ? "" : "s"}`);
+      notices.push(`The page showed ${told.join(", ")}; the desktop dismissed it.`);
+    }
+    // Told by count only: a file's name and address are the page's.
+    const { blocked } = tab.downloads;
+    if (blocked > 0) {
+      tab.downloads.blocked = 0;
+      notices.push(
+        blocked === 1
+          ? "The page tried to download a file; the desktop blocked it."
+          : `The page tried to download ${blocked} files; the desktop blocked them.`,
       );
-    tab.dialogs.omitted = 0;
-    if (omitted > 0) told.push(`${omitted} more dialog${omitted === 1 ? "" : "s"}`);
-    return { ...result, notice: `The page showed ${told.join(", ")}; the desktop dismissed it.` };
+    }
+    return notices.length > 0 ? { ...result, notice: notices.join(" ") } : result;
   }
 
   async function screenshotAction(sessionId, { deadlineAt, policy }) {

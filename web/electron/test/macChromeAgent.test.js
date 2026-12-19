@@ -1429,4 +1429,59 @@ describe("macChrome agent — page data only from a document the agent may read"
       );
     }
   });
+
+  it("refuses every download, and tells the agent one was blocked without naming it", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const denied = browser.sent.findIndex((m) => m.method === "Browser.setDownloadBehavior");
+    assert.deepEqual(browser.sent[denied].params, { behavior: "deny", eventsEnabled: true });
+    const firstNavigate = browser.sent.findIndex((m) => m.method === "Page.navigate");
+    assert.ok(denied < firstNavigate, "before the agent loads anything");
+    const [page] = [...browser.targets.values()].filter((p) => p.url === "https://public.example/");
+    for (const guid of ["g1", "g2"]) {
+      browser.emit({
+        method: "Browser.downloadWillBegin",
+        params: {
+          frameId: page.frameId,
+          guid,
+          url: `https://public.example/${SECRET}.zip`,
+          suggestedFilename: `${SECRET}.zip`,
+        },
+      });
+    }
+    await settle();
+    const told = await agent("s1", "perform", { action: "snapshot" });
+    assert.equal(told.ok, true);
+    assert.equal(told.notice, "The page tried to download 2 files; the desktop blocked them.");
+    assert.equal((await agent("s1", "perform", { action: "snapshot" })).notice, undefined, "once");
+  });
+
+  it("refuses a claim's later step once its session was revoked, even if allowed again", async () => {
+    const { agent, allow, invoke, browsers } = setup();
+    await allow("s1");
+    const claim = { actionId: "baction_regrant", claimToken: "tok" };
+    const first = await agent("s1", "navigate", {
+      url: "https://public.example/",
+      ...claim,
+      step: 1,
+    });
+    assert.equal(first.ok, true);
+    await invoke("omnigent:mac-chrome:consent", { sessionId: "s1", op: "revoke" });
+    await allow("s1");
+    const navigations = browsers[0].sent.filter((m) => m.method === "Page.navigate").length;
+    const later = await agent("s1", "navigate", {
+      url: "https://second.example/",
+      ...claim,
+      step: 2,
+    });
+    assert.deepEqual(later, {
+      ok: false,
+      error: "this session's agent may not use your Mac's Chrome",
+    });
+    assert.equal(browsers[0].sent.filter((m) => m.method === "Page.navigate").length, navigations);
+    // A new claim, under the new grant, runs.
+    assert.equal((await agent("s1", "navigate", { url: "https://second.example/" })).ok, true);
+  });
 });

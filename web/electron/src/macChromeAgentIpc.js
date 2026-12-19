@@ -216,16 +216,18 @@ function registerMacChromeAgentIpc(
   }
 
   /** The deadline this step of a claim runs to, or null when it already ran: steps only go forward. */
-  function spend(server, sessionId, { actionId, step, deadlineAt }) {
+  function spend(server, sessionId, { actionId, step, deadlineAt, grant }) {
     const key = `${server}|${sessionId}|${actionId}`;
     const claim = claims.get(key);
-    if (claim && step <= claim.step) return null;
+    if (claim && step <= claim.step) return { error: "that browser action already ran" };
+    // A claim runs under its first step's grant: a revoke ends it, even once allowed again.
+    if (claim && claim.grant !== grant) return { error: NO_CONSENT_ERROR };
     // The first step fixes it, at most the server's wait for the result: the renderer can't extend it.
     const fixed = claim?.deadlineAt ?? Math.min(deadlineAt, Date.now() + MAX_ACTION_MS);
     claims.delete(key);
-    claims.set(key, { step, deadlineAt: fixed });
+    claims.set(key, { step, deadlineAt: fixed, grant });
     if (claims.size > MAX_RUN_ACTIONS) claims.delete(claims.keys().next().value);
-    return fixed;
+    return { deadlineAt: fixed };
   }
 
   ipcMain.handle("omnigent:mac-chrome:device-id", (event) => {
@@ -290,12 +292,14 @@ function registerMacChromeAgentIpc(
         return { ok: false, error: "an action needs its step and deadline" };
       }
       if (Date.now() >= requestedDeadline) return { ok: false, error: EXPIRED_ERROR };
-      const deadlineAt = spend(server, sessionId, {
+      const spent = spend(server, sessionId, {
         actionId,
         step,
         deadlineAt: requestedDeadline,
+        grant,
       });
-      if (deadlineAt === null) return { ok: false, error: "that browser action already ran" };
+      if (spent.error) return { ok: false, error: spent.error };
+      const { deadlineAt } = spent;
       if (Date.now() >= deadlineAt) return { ok: false, error: EXPIRED_ERROR };
       const owner = host.ownerFor(event, userIdOf(args));
       owner.touch();
