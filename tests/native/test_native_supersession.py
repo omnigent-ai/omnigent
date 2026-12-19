@@ -52,3 +52,29 @@ def test_clear_replacement_retries_unfiled_only_after_project_not_found(
         assert retry_body == {"agent_id": "ag", "labels": {"k": "v"}, "title": "Fix login flow"}
     else:
         assert retry_body is None
+
+
+def test_sub_agent_replacement_keeps_parent_and_sub_agent_name() -> None:
+    body = clear_replacement_create_body(
+        {
+            "title": "Summarize logs",
+            "parent_session_id": "conv_parent",
+            "sub_agent_name": "summarizer",
+        },
+        agent_id="ag",
+        labels={"bridge": "b1"},
+    )
+
+    assert body["parent_session_id"] == "conv_parent"
+    assert body["sub_agent_name"] == "summarizer"
+    # A child's title is its uniqueness key under the parent, and the old child keeps it.
+    assert "title" not in body
+
+
+def test_sub_agent_without_name_keeps_only_its_parent() -> None:
+    body = clear_replacement_create_body(
+        {"parent_session_id": "conv_parent"}, agent_id="ag", labels={}
+    )
+
+    assert body["parent_session_id"] == "conv_parent"
+    assert "sub_agent_name" not in body

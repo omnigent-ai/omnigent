@@ -9,6 +9,8 @@ import type { AgentConfig } from "@/lib/agentsApi";
 import type { ManagedAgent } from "@/hooks/useCustomAgents";
 import { useAppCommands } from "@/shell/appCommands";
 import { clearSettingsSearchFocus } from "@/shell/settingsSearch/settingsSearchFocus";
+import { pendingWorkItems } from "@/lib/pendingWork";
+import { unloadBlocked } from "@/test/unloadBlocked";
 
 const flags = vi.hoisted(() => ({
   install: true,
@@ -462,6 +464,20 @@ describe("editing custom agents", () => {
       "custom-agent-create:submit",
     );
   });
+  it("marks the create page's required fields required, though their names drop the asterisk", async () => {
+    mount("/settings/custom-agents/new");
+    const required = [
+      await screen.findByRole("textbox", { name: "Name" }),
+      screen.getByRole("combobox", { name: "Harness" }),
+      screen.getByRole("textbox", { name: "Model" }),
+    ];
+    for (const field of required) expect(field).toBeRequired();
+    for (const field of [
+      screen.getByRole("textbox", { name: "Description" }),
+      screen.getByRole("textbox", { name: "System instructions" }),
+    ])
+      expect(field).not.toBeRequired();
+  });
   it("renders the agent page from its Settings catalog entry, with Cancel owning the discard dialog", async () => {
     configResponses();
     await openEditor();
@@ -618,6 +634,16 @@ describe("editing custom agents", () => {
     clearSettingsSearchFocus();
     expect(screen.getByLabelText("Description")).toHaveValue("Unsaved");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+  it("asks before the page unloads while the agent has unsaved edits, naming the agent", async () => {
+    configResponses();
+    await openEditor();
+    expect(unloadBlocked()).toBe(false);
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Unsaved" } });
+    expect(unloadBlocked()).toBe(true);
+    expect(pendingWorkItems()).toEqual([{ kind: "agent", name: "research" }]);
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Original" } });
+    expect(unloadBlocked()).toBe(false);
   });
   it("confirms a dirty draft before returning to the list", async () => {
     configResponses();
