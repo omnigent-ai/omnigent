@@ -1115,9 +1115,18 @@ function IdentityPane({
             projectId={projectId}
             overrides={overrides}
             agentId={agentId}
+            agentChanged={agentId !== identityAgentId(identity)}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
-            permission={identity}
+            permission={
+              !access.owner ||
+              (overrides.harness === identity.session_overrides.harness &&
+                overrides.host_id === identity.session_overrides.host_id &&
+                overrides.model === identity.session_overrides.model &&
+                overrides.cost_control === identity.session_overrides.cost_control)
+                ? identity
+                : undefined
+            }
             onAgentChange={(next) => {
               setAgentId(next);
               setSaved(null);
@@ -1616,8 +1625,9 @@ function ReviewerChoices({
     <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviews changes</legend>
       <p className="text-muted-foreground">
-        Any selected role may approve changes. Tickets entering review go to the first role. Choose
-        up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
+        Any selected role may approve changes. Tickets entering review go to every selected role.
+        Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
+        person.
       </p>
       {identityIds.length === 0 ? (
         <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />

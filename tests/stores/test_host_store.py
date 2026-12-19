@@ -1965,10 +1965,13 @@ def test_delete_host_hides_row_and_retains_cleanup_tombstone(db_uri: str) -> Non
         token_expires_at=now_epoch() + 3600,
     )
 
-    deleted = store.delete_host("dcf4eb5fc0b04985ec45f79cfda95566")
+    host_id = "dcf4eb5fc0b04985ec45f79cfda95566"
+    assert store.get_hosts({host_id}) == {host_id: store.get_host(host_id)}
+    deleted = store.delete_host(host_id)
     assert deleted is not None
     assert deleted.sandbox_id == "sb-m5"
-    assert store.get_host("dcf4eb5fc0b04985ec45f79cfda95566") is None
+    assert store.get_host(host_id) is None
+    assert store.get_hosts({host_id}) == {}
     assert (
         store.resolve_launch_token("dcf4eb5fc0b04985ec45f79cfda95566", "raw-launch-token-5")
         is None

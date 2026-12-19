@@ -237,6 +237,7 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _is_devin_native_subagent,
     _launch_runner_on_host,
+    _managed_launch_failed,
     _native_coding_agent_for_session,
     _owns_host_runner,
     _parse_background_tasks,
@@ -349,7 +350,12 @@ from omnigent.server.session_orchestration import (
     peer_message_context,
     require_orchestration_source,
 )
-from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
+from omnigent.server.startup_inputs import (
+    StartupDispatch,
+    StartupInputContext,
+    failed_managed_launch_reason,
+    session_inputs,
+)
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
     record_subagent_activity,
@@ -386,6 +392,7 @@ from omnigent.telemetry.request_headers import (
 from omnigent.telemetry.request_headers import (
     parse_installation_id_header as _tel_parse_installation_id,
 )
+from omnigent.tools.builtins.session_message import PEER_SEND_WAKE_WAIT_S, PEER_WAKE_RETRY_HEADER
 from omnigent.tools.client_specified import parse_client_side_tool_specs
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -889,6 +896,18 @@ def _client_holds_host_offline_sends(headers: Mapping[str, str]) -> bool:
 def _host_offline_hold_message() -> str:
     """Return the refusal text for a send the client holds until the host reconnects."""
     return "The host for this session is offline. Your message will be sent when it reconnects."
+
+
+def _peer_wake_wait_s(peer_message: bool, headers: Mapping[str, str]) -> float | None:
+    """Return the short wake wait for a peer send whose sender retries that 503, else ``None``.
+
+    Only the retry header selects the short wait. A hold-only sender (an older runner
+    with a 60 s budget) keeps the full rendezvous wait, since it cannot retry in time.
+    """
+    retries_short_wait = headers.get(PEER_WAKE_RETRY_HEADER, "").lower() == "on"
+    if peer_message and _client_holds_host_offline_sends(headers) and retries_short_wait:
+        return PEER_SEND_WAKE_WAIT_S
+    return None
 
 
 def _sandbox_starting_message(provider_hint: str | None) -> str:
@@ -2098,6 +2117,23 @@ def register_events_routes(
             )
             == "claude-sdk"
         )
+        # Archiving keeps the session's grants, so only its owner can pick an
+        # archived session back up; other collaborators wait for a restore.
+        if (
+            human_input
+            and conv.archived
+            and not await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
+                conv,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+        ):
+            raise OmnigentError(
+                "This session is archived; only its owner can send messages to it.",
+                code=ErrorCode.FORBIDDEN,
+            )
         # Checked and marked with no await between, so an input and a
         # ``/clear`` moving the session cannot both proceed. Covers saved
         # startup inputs too, which are dispatched without ``in_flight``.
@@ -2427,7 +2463,9 @@ def register_events_routes(
             # and native initialization are still checked before it is saved.
             if forwarding_cap is not None and current.labels.get("omnigent.startup") == "ready":
                 return None
-            if not await startup.accepts(current, request.app):
+            if not await startup.accepts(
+                current, request.app, _client_holds_host_offline_sends(request.headers)
+            ):
                 return None
             await refuse_forwarding_unavailable()
             if peer_message:
@@ -4149,6 +4187,7 @@ def register_events_routes(
                     app_state=request.app.state,
                     conversation_store=conversation_store,
                     request=request,
+                    launch_wait_s=_peer_wake_wait_s(peer_message, request.headers),
                 ),
                 headers=request.headers,
             )
@@ -4180,9 +4219,11 @@ def register_events_routes(
             _managed_launch = (
                 _managed_tracker.get(session_id) if _managed_tracker is not None else None
             )
-            if _managed_launch is not None:
+            if _managed_launch is not None and not (
+                _managed_launch.settled.is_set() and conv.runner_id is not None
+            ):
                 await _await_managed_launch_for_send(
-                    _await_settled_managed_launch(_managed_launch),
+                    _await_settled_managed_launch(_managed_launch, conv, conversation_store),
                     headers=request.headers,
                 )
                 # The launch bound host_id / workspace / runner_id to
@@ -4192,6 +4233,8 @@ def register_events_routes(
                 if conv is None:
                     raise _session_not_found()
                 runner_client = await _get_runner_client(session_id, runner_router)
+            elif (reason := failed_managed_launch_reason(conv)) is not None:
+                raise _managed_launch_failed(reason)
         # Check for a wrong-replica routing miss before attempting healing or
         # dispatch. The runner tunnel is registered on the same replica as its
         # host; when the tunnel is absent here but the host is live elsewhere,
@@ -4366,6 +4409,7 @@ def register_events_routes(
                             app_state=request.app.state,
                             conversation_store=conversation_store,
                             request=request,
+                            launch_wait_s=_peer_wake_wait_s(peer_message, request.headers),
                         ),
                         headers=request.headers,
                     ):

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -22,7 +23,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.tools import TOOLS, FactoryTools
+from omnigent.factory.tools import TOOLS, FactoryTools, parse_tool_arguments
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.runner.identity import (
@@ -356,6 +357,81 @@ async def test_tools_call_the_board_in_process_as_the_session(
         (ticket["id"], finished_at)
     ], page
     assert sent == ["/v1/factory/mcp"] * 9
+    create_schema = next(
+        tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_create"
+    )
+    # Discovery stays compatible with gateways that forbid the new arguments.
+    assert set(create_schema["inputSchema"]["properties"]) == {
+        "title",
+        "description",
+        "stage_id",
+        "labels",
+        "related_ids",
+        "external_ref",
+    }
+    assert "source_ticket_id" not in json.dumps(create_schema)
+    assert "follow_up_for" not in json.dumps(create_schema)
+    failed, follow_up = await _call(
+        client, agent, "ticket_create", title="Follow-up", source_ticket_id=ticket["id"]
+    )
+    assert not failed, follow_up
+    failed, follow_up = await _call(client, agent, "ticket_get", ticket_id=follow_up["id"])
+    assert not failed, follow_up
+    assert follow_up["requested_by"] == follow_up["owner_id"] == ALICE
+    assert follow_up["related_ids"] == [ticket["id"]]
+    # Future callers can already send both hidden arguments through the gateway.
+    _as(db_uri, agent, BOB)
+    _share(db_uri, project_id, LEVEL_EDIT)
+    failed, deliberate = await _call(
+        client,
+        agent,
+        "ticket_create",
+        title="Requested follow-up",
+        source_ticket_id=ticket["id"],
+        follow_up_for="caller",
+    )
+    assert not failed, deliberate
+    failed, deliberate = await _call(client, agent, "ticket_get", ticket_id=deliberate["id"])
+    assert not failed, deliberate
+    assert deliberate["requested_by"] == deliberate["owner_id"] == BOB
+    assert deliberate["related_ids"] == [ticket["id"]]
+
+
+async def test_ticket_events_rejects_oversized_cursor_before_numeric_guidance() -> None:
+    with pytest.raises(OmnigentError, match="String should have at most 200 characters"):
+        parse_tool_arguments("ticket_events", {"ticket_id": "a" * 32, "after": "1" * 201})
+
+
+async def test_ticket_events_pages_since_position(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    failed, ticket = await _call(client, agent, "ticket_create", title="Plan")
+    assert not failed, ticket
+    for text in ("First", "Second"):
+        failed, comment = await _call(
+            client, agent, "ticket_comment", ticket_id=ticket["id"], text=text
+        )
+        assert not failed, comment
+
+    options = {"ticket_id": ticket["id"], "since_position": 0, "newest_first": True, "limit": 1}
+    failed, page = await _call(client, agent, "ticket_events", **options)
+    assert not failed and [event["position"] for event in page["data"]] == [2], page
+    failed, page = await _call(
+        client, agent, "ticket_events", **options, after=page["next_cursor"]
+    )
+    assert not failed and [event["position"] for event in page["data"]] == [1], page
+    assert page["next_cursor"] is None
+
+    for position in (1, "1"):
+        failed, error = await _call(
+            client, agent, "ticket_events", ticket_id=ticket["id"], after=position
+        )
+        assert failed and "next_cursor" in error and "since_position" in error, error
 
 
 @pytest.mark.parametrize(

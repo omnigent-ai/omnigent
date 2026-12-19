@@ -263,8 +263,11 @@ the header menu), and each place is a separate entry point.
   member can start from a role template (**Blank**, **Reviewer**, **Designer**,
   **PM**, **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
-  fold under **Agent & model**, marked **Project defaults** or **Custom**. Human
-  Managers can also use that section for owner-authorized placement and
+  fold under **Agent & model**, marked **Project defaults** or **Custom**.
+  This section shows the effective harness and permission mode when available.
+  The owner can use **Permission mode** to replace an unsupported choice or
+  **Remove permission_mode** to inherit the default.
+  Human Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
   With beta available, a selected role other than the Lead also shows its own KPI
@@ -272,8 +275,8 @@ the header menu), and each place is a separate entry point.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
-  Any selected reviewer can approve changes; tickets entering review go to the
-  first listed role. Additional reviewers must be roles created by a person.
+  Any selected reviewer can approve changes; tickets entering review go to every
+  listed reviewer. Additional reviewers must be roles created by a person.
   On a project whose Factory was first turned on since the Lead could, the Lead's
   own session can also choose them, once, with its `reviewer_set` tool, as
   `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
@@ -421,7 +424,11 @@ the header menu), and each place is a separate entry point.
   decides so), archiving also stops the managed sandbox when no other session
   uses it (another session on the host, or a side chat or sub-agent of the
   session, keeps it running); the next message after an unarchive resumes it,
-  unless the managed sandbox reaper has terminated it by then.
+  unless the managed sandbox reaper has terminated it by then. Each archive
+  shows an "Archived N sessions" pill with Undo and View archived; archives in
+  quick succession merge into it. It closes within 5 seconds of the first
+  archive, even while the pointer rests on it, and its × closes it at once
+  without undoing.
 - `row-quick-actions`: on non-touch desktop clients with a sidebar narrower than
   320px, hovering a row immediately opens Pin, Archive and the "…" menu in a
   panel beside it. The same panel expands to session details after the usual
@@ -551,7 +558,9 @@ the header menu), and each place is a separate entry point.
 - `fork`: fork the whole session or from a message; the fork keeps images and
   their files, elapsed "worked for" time, and can switch agent or host.
   For a native target, the fork dialog also offers model, reasoning effort,
-  and permission mode pickers. Forking onto a new sandbox lists the sandbox's
+  and permission mode pickers; with a model picker (including Cursor) the
+  Model row lists the chosen host's models, and an untouched Model row sends
+  no override, so a failed or missing catalog cannot pin a model. Forking onto a new sandbox lists the sandbox's
   models as New Chat does. A long model list from several creators (Pi)
   shows creator headings; it has no search or collapsible groups.
   Closing the dialog mid-clone keeps the clone running: a toast reports it
@@ -585,6 +594,11 @@ the header menu), and each place is a separate entry point.
   machine is offline can recover onto a new sandbox too. Only providers whose
   `/v1/info` capabilities report `accepts_session_move` are offered (not those
   that manage sandbox profiles), and none once the session has no host.
+- `failed-sandbox-placement`: the **Sandbox launch failed** banner offers
+  **Choose a sandbox** only to the session owner. It opens the existing Switch
+  host dialog for that session, where the owner chooses placement and repositories.
+  Opening or cancelling the dialog provisions nothing; recovery starts only after
+  explicit submission. A refused request stays in the dialog with its error.
 
 - `clone`: copy a session into a new workspace, including a typed `~` path.
   Participating sandbox providers require a [profile selection](sandbox-profiles.md)
@@ -631,8 +645,9 @@ the header menu), and each place is a separate entry point.
   SDK sub-agents reuse their loaded session state.
 - `import-progress`: import recent sessions or one session by ID from an online
   machine. Settings shows a spinner and count; the sidebar heading retains
-  progress after leaving Settings. Results stay compact, with expandable failure
-  details and retry of the original selection.
+  progress after leaving Settings. Results list every session saved in the run as
+  it is saved, failures stay visible with their reasons, and sessions with no
+  history sit in a collapsed skipped notice. Retry re-runs the original selection.
 - `resume-imported`: an imported session can be resumed onto a chosen local host.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
@@ -835,6 +850,33 @@ the header menu), and each place is a separate entry point.
   Spaces list or a `?space=` link, which shows it in that session again.
 
 ## How to get to it (user POV)
+
+  With the server's `space_owner_cache` feature on as well, a published space's
+  live records push to the panel over `WS /v1/spaces/{app_id}/updates`: the panel
+  subscribes with its revision and the collections it shows, gets a snapshot of
+  each collection's first records, and then receives a coalesced `changed` frame
+  for each burst of writes, scoped shared or viewer, with a snapshot frame again
+  for a collection with too many changes for one frame. Writes the panel sends
+  itself push back without a re-read. Sockets reconnect (4409, with the space's
+  routing key) when the serving process changes or at a lifetime bound, close
+  with 4404 while the feature is off or the space is gone, and close with
+  `revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
+  the viewer's or the space's cap, where the panel falls back to re-reading on
+  its own. A subscribe naming a revision a republish replaced closes with 4412,
+  naming that revision; the panel subscribes again once it shows the published
+  one. With the feature off, sockets are refused at connect and the panel
+  polls its collections as before.
+  To drive it, run the server with `OMNIGENT_FEATURES` including `spaces` and
+  `space_owner_cache`. For one server with exclusive storage access set
+  `owner_cache_single_process=True`. Custom providers can return true from
+  `writers_publish()` once legacy writes drain and all commits reach the owner.
+  Without that guarantee the server closes with 4404 and clients keep polling.
+  Show a published space beside a session and watch its `updates`
+  socket in the browser's network panel while records change; publish another
+  revision to see the panel reconnect and resubscribe with it. The socket cases
+  in `tests/server/routes/test_spaces_owner_cache.py` and
+  `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
+  browser.
 
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
@@ -1114,10 +1156,30 @@ Quoted replies recover as serialized text.
 sessions** on the empty landing. The X beside the landing button dismisses the
 suggestion and keeps it hidden after reload in this browser; Settings → Import
 sessions remains available. Choose a machine, harness, and recent count
-or session ID. After starting, go Back to the session list; its heading shows
-progress and links back to Settings. Imported sessions appear in the normal list,
-except Codex threads archived in Codex, which land in Archived, so the list can
-show fewer sessions than the import count.
+or session ID. If no machine is online, the pickers are replaced by the command
+to run on the machine you want to import from, `omnigent host --server <url>`
+with this server's address; a deployment can replace it with its own connect
+command. The pickers return once a machine is online. After starting, go Back to
+the session list; its heading shows progress and links back to Settings.
+Imported sessions appear in the normal list, except Codex threads archived in
+Codex, which land in Archived, so the list can show fewer sessions than the
+import count.
+While the run is going, the panel shows a count such as "Importing 7 of 20…", and
+each session is added under "Newly imported sessions" as it is saved. The summary
+then reads, for example, "Imported 12 · 2 failed", "Nothing new to import", or
+"Imported 3 · stopped early" when the run stopped early; sessions saved before the
+stop are kept. Each session that could not be imported has its own row under
+"N couldn't be imported", with its reason, harness and session ID and, when the
+server gives them, a Details disclosure showing the code and error id. Sessions
+with no history are not failures: they sit under a collapsed "N sessions skipped:
+no history to import" notice, one line each, and are not retried.
+"Retry failed (N)" counts only failures a re-run can fix without any change on
+your side. If none qualify but the whole import stopped on a retryable error, such
+as a dropped connection or the time limit, the button reads "Import again".
+Otherwise there is no button: the reasons on the failed rows and any fix commands
+on the error banner say what to change first. Retry needs an online machine,
+re-runs the import, and skips sessions already imported. A whole-import error
+shows its message, any copyable fix commands, and Details when known.
 On phones, the progress link opens the Import panel directly; its header arrow
 returns to the Settings menu.
 For a local Pi session, the CLI also accepts
@@ -1811,7 +1873,8 @@ feature overrides cannot enable unavailable ticket routes.
 - **`unarchive`, Undo toast:**
   `tests/e2e_ui/sessions/test_sidebar_lifecycle.py::test_sidebar_session_organization_round_trip`
   archives two sessions and restores both to Mine through Undo, including after
-  a reload.
+  a reload. The pill's × and its 5-second close while hovered have web unit
+  coverage in `web/src/shell/archiveUndoToast.test.tsx`.
 - **`delete`:**
   `tests/e2e_ui/sessions/test_sidebar_delete.py::test_delete_session_removes_row_and_from_store`,
   `tests/e2e_ui/sessions/test_sidebar_bulk_actions.py::test_bulk_delete_removes_sessions`
@@ -1942,6 +2005,11 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/server/integration/test_sessions_permissions.py::test_fork_switch_denies_session_scoped_target_without_access`.
   These exercise authenticated routes and stores; the single-user browser
   recipe cannot prove cross-user access rules.
+- **`fork`, model row for a native target:**
+  `web/src/shell/ForkSessionDialog.test.tsx` ("Cursor target") covers the
+  host-resolved Cursor model row next to the mode: an explicit pick is sent as
+  the fork's model override; a failed lookup with only the mode touched sends
+  no model.
 - **`clone`:**
   `tests/e2e_ui/sessions/test_clone_session.py::test_clone_session_copies_transcript_and_navigates`,
   `tests/e2e_ui/fork_session/test_typed_workspace_enables_clone.py::test_typed_tilde_workspace_enables_clone`
@@ -2232,8 +2300,9 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/e2e_ui/sessions/test_import_oversized_session.py` verifies recent and
   exact-ID imports through a real host when a transcript exceeds the tunnel's
   message cap; the batch summary links to all three sessions in the sidebar.
-  Component coverage checks compact large batches, failure expansion, retry
-  after navigation, and collapsed headings. `web/src/shell/NewChatDialog.test.tsx`
+  Component coverage checks the full saved-session list for large batches, the
+  visible failure list, the collapsed skipped notice, retry after navigation,
+  and the "Import again" retry of a whole-import error. `web/src/shell/NewChatDialog.test.tsx`
   covers the landing import link and dismissal, including persistence after
   remount and unavailable storage.
 
