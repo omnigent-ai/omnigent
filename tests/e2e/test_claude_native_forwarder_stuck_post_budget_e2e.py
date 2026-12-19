@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -212,11 +212,16 @@ def _forwarder(
     home: Path,
     tmp_root: Path,
     budget_s: int = _BUDGET_S,
+    extra_env: Mapping[str, str] | None = None,
 ) -> Iterator[Path]:
     home.mkdir(exist_ok=True)
     env = isolated_process_env(
         home,
-        {"TMPDIR": str(tmp_root), "OMNIGENT_NATIVE_POST_RETRY_BUDGET_S": str(budget_s)},
+        {
+            "TMPDIR": str(tmp_root),
+            "OMNIGENT_NATIVE_POST_RETRY_BUDGET_S": str(budget_s),
+            **(extra_env or {}),
+        },
         None,
     )
     log_path = bridge_dir.parent / f"{bridge_dir.name}-forwarder.log"
@@ -325,6 +330,9 @@ def test_forwarder_stops_reposting_a_start_the_server_keeps_failing(
 _OUTAGE_BUDGET_S = 45
 _OUTAGE_S = 90.0
 _OUTAGE_WATCH_S = 240.0
+# A line still failing past the budget with nothing else getting through retries in the slow
+# lane; shorten it like the budget so the line lands within the watch. Older forwarders ignore it.
+_OUTAGE_IDLE_RETRY_ENV = {"OMNIGENT_NATIVE_POST_IDLE_RETRY_S": "30"}
 _FLAPPING_LINE = "t2184-outage-L1"
 
 
@@ -487,7 +495,13 @@ def _run_line_scenario[DoorT: _LineDoor](
             tmp_root = bridge_root.parent.parent
             home = tmp_path / "runner-home"
             with _forwarder(
-                door.url, parent_id, bridge, home, tmp_root, budget_s=_OUTAGE_BUDGET_S
+                door.url,
+                parent_id,
+                bridge,
+                home,
+                tmp_root,
+                budget_s=_OUTAGE_BUDGET_S,
+                extra_env=_OUTAGE_IDLE_RETRY_ENV,
             ) as log:
                 deadline = time.monotonic() + _OUTAGE_WATCH_S
                 landed = False
