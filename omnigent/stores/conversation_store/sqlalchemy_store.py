@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
@@ -1157,6 +1157,139 @@ def _fetch_labels_bulk(
         ):
             by_raw_id.setdefault(raw_id, {})[key] = value
     return {cast(str, id_bytes_to_hex(raw_id)): labels for raw_id, labels in by_raw_id.items()}
+
+
+# Row and chunk bounds for ``list_conversations_by_runner_id`` behind ``bounded_store_reads``.
+# Each UNION ALL label batch reads at most 10 * 2 * 500 = 10,000 rows (<= 10,001).
+_RUNNER_SESSIONS_PAGE_SIZE = 500
+_RUNNER_SESSIONS_ID_CHUNK_SIZE = 200
+_RUNNER_SESSION_LABELS_PAGE_SIZE = 500
+_RUNNER_SESSION_LABELS_UNION_CONVS = 10
+
+
+def _fetch_runner_session_labels(
+    open_session: Callable[[], AbstractContextManager[Session]],
+    conversation_ids: list[str],
+    *,
+    keys: tuple[str, ...] | None = None,
+) -> dict[str, dict[str, str]]:
+    """
+    Load the same label map as :func:`_fetch_labels_bulk` in bounded statements and transactions.
+
+    Each exact-key chunk, ``UNION ALL`` first-page batch, and continuation page opens its own
+    short-lived read session (matching ``READ COMMITTED`` cross-statement visibility rather than
+    holding one transaction open across an unbounded number of label pages).
+
+    :param open_session: Factory yielding a managed conversation-database session.
+    :param conversation_ids: At most ``_RUNNER_SESSIONS_ID_CHUNK_SIZE`` distinct ids.
+    :param keys: Optional exact label keys to load; ``None`` loads all ordinary labels.
+    :returns: Mapping ``{conversation_id: {key: value}}``; ids with no labels are absent.
+    """
+    out: dict[str, dict[str, str]] = {}
+    unique_ids = sorted(set(conversation_ids))
+    if not unique_ids or keys == ():
+        return out
+    label = SqlConversationLabel
+    workspace_id = current_workspace_id()
+    base = (
+        select(label.conversation_id, label.key, label.value)
+        .with_hint(label, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+        .where(label.workspace_id == workspace_id)
+    )
+
+    if keys is not None:
+        exact_keys = list(dict.fromkeys(keys))
+        exact_key_set = set(exact_keys)
+        max_pairs = _RUNNER_SESSIONS_ID_CHUNK_SIZE
+        for key_start in range(0, len(exact_keys), max_pairs):
+            key_chunk = exact_keys[key_start : key_start + max_pairs]
+            ids_per_statement = max(1, max_pairs // len(key_chunk))
+            for id_start in range(0, len(unique_ids), ids_per_statement):
+                with open_session() as session:
+                    rows = list(
+                        session.execute(
+                            base.where(
+                                label.conversation_id.in_(
+                                    unique_ids[id_start : id_start + ids_per_statement]
+                                ),
+                                label.key.in_(key_chunk),
+                            )
+                        ).all()
+                    )
+                for conv_id, key, value in rows:
+                    if not key.startswith(RECOVERY_LABEL_PREFIX) or (
+                        key == EXPIRED_AUTOMATIC_LABEL and key in exact_key_set
+                    ):
+                        out.setdefault(conv_id, {})[key] = value
+        return out
+
+    page_size = _RUNNER_SESSION_LABELS_PAGE_SIZE
+    union_convs = _RUNNER_SESSION_LABELS_UNION_CONVS
+    # Walk the two disjoint non-receipt key intervals per conversation using bounded UNION ALL
+    # equality-seek batches (<= 10 conversations * 2 intervals * 500 rows = 10,000 <= 10,001) so
+    # every engine seeks PRIMARY directly without IN-before-ORDER-BY.
+    key_ranges = (label.key < RECEIPT_LABEL_PREFIX, label.key >= RECEIPT_LABEL_PREFIX_END)
+    for batch_start in range(0, len(unique_ids), union_convs):
+        batch_ids = unique_ids[batch_start : batch_start + union_convs]
+        branches = [
+            select(
+                label.conversation_id,
+                label.key,
+                label.value,
+                literal(range_idx).label("range_idx"),
+            )
+            .with_hint(label, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .where(
+                label.workspace_id == workspace_id,
+                label.conversation_id == conv_id,
+                key_range,
+            )
+            .order_by(label.key)
+            .limit(page_size)
+            for conv_id in batch_ids
+            for range_idx, key_range in enumerate(key_ranges)
+        ]
+        with open_session() as session:
+            if session.get_bind().dialect.name == "sqlite":
+                # SQLite rejects parenthesized per-branch ORDER BY/LIMIT inside UNION ALL.
+                batch_rows = [row for branch in branches for row in session.execute(branch).all()]
+            else:
+                batch_rows = list(session.execute(union_all(*branches)).all())
+        counts: dict[tuple[str, int], int] = {}
+        last_keys: dict[tuple[str, int], str] = {}
+        for conv_id, key, value, range_idx in batch_rows:
+            branch_key = (conv_id, range_idx)
+            counts[branch_key] = counts.get(branch_key, 0) + 1
+            last_keys[branch_key] = key
+            if not key.startswith(RECOVERY_LABEL_PREFIX):
+                out.setdefault(conv_id, {})[key] = value
+        for conv_id in batch_ids:
+            for range_idx, key_range in enumerate(key_ranges):
+                branch_key = (conv_id, range_idx)
+                if counts.get(branch_key, 0) < page_size:
+                    continue
+                after_key = last_keys[branch_key]
+                while True:
+                    with open_session() as session:
+                        dialect_name = session.get_bind().dialect.name
+                        tail = list(
+                            session.execute(
+                                base.where(
+                                    label.conversation_id == conv_id,
+                                    key_range,
+                                    keyset_after(dialect_name, (label.key,), (after_key,)),
+                                )
+                                .order_by(label.key)
+                                .limit(page_size)
+                            ).all()
+                        )
+                    for row_conv_id, key, value in tail:
+                        if not key.startswith(RECOVERY_LABEL_PREFIX):
+                            out.setdefault(row_conv_id, {})[key] = value
+                    if len(tail) < page_size:
+                        break
+                    after_key = tail[-1][1]
+    return out
 
 
 def _read_session_recovery(session: Session, conversation_id: str) -> SessionRecovery | None:
@@ -8687,45 +8820,116 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities.
         """
-        query = select(SqlConversationMetadata).where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.runner_id == runner_id,
-        )
-        if after is not None:
-            query = query.where(SqlConversationMetadata.id > after)
-        if limit is not None:
-            query = query.order_by(SqlConversationMetadata.id).limit(limit)
-        with self._session("list_conversations_by_runner_id") as session:
-            meta_rows = session.execute(query).scalars().all()
-        if not meta_rows:
+        if not bounded_store_reads_enabled():
+            query = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.runner_id == runner_id,
+            )
+            if after is not None:
+                query = query.where(SqlConversationMetadata.id > after)
+            if limit is not None:
+                query = query.order_by(SqlConversationMetadata.id).limit(limit)
+            with self._session("list_conversations_by_runner_id") as session:
+                meta_rows = session.execute(query).scalars().all()
+            if not meta_rows:
+                return []
+            conv_ids = [m.id for m in meta_rows]
+            meta_by_id = {m.id: m for m in meta_rows}
+            with self._conv_session("list_conversations_by_runner_id") as ap_sess:
+                ap_rows = (
+                    ap_sess.execute(
+                        select(SqlConversation).where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.id.in_(conv_ids),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                # Hydrate labels (one batched query, no N+1): the runner
+                # session-init envelope is built from ``conversation.labels``, and
+                # the reconnect path (``_on_runner_connect``) sources its
+                # conversations here. Without this the envelope ships empty labels,
+                # so fork directives (carry-history / source transcript) never reach
+                # the runner and a forked native session launches without history.
+                labels_by_conv = _fetch_labels_bulk(ap_sess, conv_ids, keys=label_keys)
+            if limit is not None:
+                position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
+                ap_rows = sorted(ap_rows, key=lambda row: position[row.id])
+            return [
+                _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
+                for r in ap_rows
+            ]
+
+        if limit is not None and limit <= 0:
             return []
-        conv_ids = [m.id for m in meta_rows]
-        meta_by_id = {m.id: m for m in meta_rows}
-        with self._conv_session("list_conversations_by_runner_id") as ap_sess:
-            ap_rows = (
-                ap_sess.execute(
-                    select(SqlConversation).where(
-                        SqlConversation.workspace_id == current_workspace_id(),
-                        SqlConversation.id.in_(conv_ids),
+        workspace_id = current_workspace_id()
+        meta_rows_paged: list[SqlConversationMetadata] = []
+        cursor = after
+        while True:
+            page_size = (
+                _RUNNER_SESSIONS_PAGE_SIZE
+                if limit is None
+                else min(_RUNNER_SESSIONS_PAGE_SIZE, limit - len(meta_rows_paged))
+            )
+            with self._session("list_conversations_by_runner_id") as session:
+                dialect_name = session.get_bind().dialect.name
+                query = (
+                    select(SqlConversationMetadata)
+                    .with_hint(
+                        SqlConversationMetadata,
+                        "FORCE INDEX (ix_conversation_metadata_runner_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.runner_id == runner_id,
                     )
                 )
-                .scalars()
-                .all()
+                if cursor is not None:
+                    query = query.where(
+                        keyset_after(dialect_name, (SqlConversationMetadata.id,), (cursor,))
+                    )
+                query = query.order_by(SqlConversationMetadata.id).limit(page_size)
+                page = list(session.execute(query).scalars().all())
+            meta_rows_paged.extend(page)
+            if len(page) < page_size or (limit is not None and len(meta_rows_paged) >= limit):
+                break
+            cursor = page[-1].id
+        if not meta_rows_paged:
+            return []
+        conv_ids = [m.id for m in meta_rows_paged]
+        meta_by_id = {m.id: m for m in meta_rows_paged}
+        result: list[Conversation] = []
+        for start in range(0, len(conv_ids), _RUNNER_SESSIONS_ID_CHUNK_SIZE):
+            id_chunk = conv_ids[start : start + _RUNNER_SESSIONS_ID_CHUNK_SIZE]
+            with self._conv_session("list_conversations_by_runner_id") as ap_sess:
+                ap_rows = (
+                    ap_sess.execute(
+                        select(SqlConversation)
+                        .with_hint(SqlConversation, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id.in_(id_chunk),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            ap_by_id = {row.id: row for row in ap_rows}
+            found_ids = [conv_id for conv_id in id_chunk if conv_id in ap_by_id]
+            labels_by_conv = _fetch_runner_session_labels(
+                lambda: self._conv_session("list_conversations_by_runner_id"),
+                found_ids,
+                keys=label_keys,
             )
-            # Hydrate labels (one batched query, no N+1): the runner
-            # session-init envelope is built from ``conversation.labels``, and
-            # the reconnect path (``_on_runner_connect``) sources its
-            # conversations here. Without this the envelope ships empty labels,
-            # so fork directives (carry-history / source transcript) never reach
-            # the runner and a forked native session launches without history.
-            labels_by_conv = _fetch_labels_bulk(ap_sess, conv_ids, keys=label_keys)
-        if limit is not None:
-            position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
-            ap_rows = sorted(ap_rows, key=lambda row: position[row.id])
-        return [
-            _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
-            for r in ap_rows
-        ]
+            for conv_id in found_ids:
+                result.append(
+                    _to_conversation(
+                        ap_by_id[conv_id], meta_by_id.get(conv_id), labels_by_conv.get(conv_id, {})
+                    )
+                )
+        return result
 
     def set_host_id(
         self,
