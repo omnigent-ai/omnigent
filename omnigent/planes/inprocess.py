@@ -43,13 +43,14 @@ from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.server.mcp_identity import session_turn_user
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
-from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn, factory_input_saved
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.stores.factory_delivery import FactoryDeliveryCollision
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 _logger = logging.getLogger(__name__)
 
@@ -316,22 +317,35 @@ class InProcessTurnDelivery:
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
             return False
-        conv = await asyncio.to_thread(
-            self._inputs.conversations.get_conversation, session_id, label_keys=request.label_keys
-        )
-        if conv is None or conv.project_id != request.project_id:
+        if request.user_id is not None and len(request.user_id) > 128:
             return False
-        return await deliver_turn(
-            self._app,
-            self._inputs,
-            conv,
-            request.text,
-            user_id=request.user_id,
-            stable_id=request.stable_id,
-            automatic=request.automatic,
-            label_keys=request.label_keys,
-            delivery_claim=request.delivery_claim,
+        label_keys = tuple(sorted({CLOSED_LABEL_KEY, *(request.label_keys or ())}))
+        conv = await asyncio.to_thread(
+            self._inputs.conversations.get_conversation, session_id, label_keys=label_keys
         )
+        if conv is None:
+            return False
+        if conv.project_id != request.project_id:
+            return False
+        if conv.archived or is_session_closed(conv.labels, conv.title):
+            return await asyncio.to_thread(
+                factory_input_saved, self._inputs.conversations, session_id, request.stable_id
+            )
+        try:
+            return await deliver_turn(
+                self._app,
+                self._inputs,
+                conv,
+                request.text,
+                user_id=request.user_id,
+                stable_id=request.stable_id,
+                automatic=request.automatic,
+                label_keys=label_keys,
+                delivery_claim=request.delivery_claim,
+                factory_delivery=True,
+            )
+        except FactoryDeliveryCollision:
+            return True
 
     async def withdraw_forwards(
         self, session_id: str, workspace_id: int, project_id: str, binding_id: str

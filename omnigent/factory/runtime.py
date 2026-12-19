@@ -1345,6 +1345,12 @@ class FactoryRuntime:
             session = self.session_conversation(
                 session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
             )
+        return self.eligible_project_session(project, session)
+
+    def eligible_project_session(
+        self, project: Project, session: Conversation | None
+    ) -> Conversation | None:
+        """Check a loaded destination whose labels include the closed-session marker."""
         if session is None or session.archived or is_session_closed(session.labels, session.title):
             return None
         owner = self.owner_of_session(session) if self._session_owner is not None else None
@@ -1355,21 +1361,29 @@ class FactoryRuntime:
                 "Not delivering project %s ticket activity to session %s, which is outside "
                 "the project or its owner's sessions",
                 project.id,
-                session_id,
+                session.id,
             )
             return None
         return session
 
-    def notification_input_saved(self, project: Project, session_id: str, input_id: str) -> bool:
-        """Whether an expiring reservation already has an input in its owner's project."""
+    def notification_input_saved(
+        self, project: Project, session_id: str | Conversation | None, input_id: str
+    ) -> bool:
+        """Check saved evidence, reusing a loaded destination or fetching its identity only."""
         if self._sessions is None:
             return False
-        session = self._sessions.get_conversation(session_id)
+        session = (
+            self._sessions.get_conversation(session_id, label_keys=())
+            if isinstance(session_id, str)
+            else session_id
+        )
         if session is None or parse_id(session.project_id) != parse_id(project.id):
             return False
         if self._session_owner is not None and self._session_owner(session) != project.user_id:
             return False
-        return self._sessions.get_item(session_id, input_id) is not None
+        return self._sessions.get_item(
+            session.id, input_id
+        ) is not None or self._sessions.factory_delivery_saved(session.id, input_id)
 
     def finish_identity_session_start(self, session_id: str) -> None:
         """Commit readiness only while this creator still owns its reservation."""

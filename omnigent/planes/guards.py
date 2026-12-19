@@ -33,6 +33,7 @@ CONVERSATION_READS = frozenset(
         "list_project_conversation_ids_page",
         "list_side_chat_ids",
         "get_item",
+        "factory_delivery_saved",
         "transcript_boundary_after_item",
         "list_items",
         "list_latest_message_items_for_conversations",

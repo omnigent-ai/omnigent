@@ -12272,7 +12272,13 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     query_sizes = []
 
     def capture_size(_conn, _cursor, _statement, parameters, _context, _many):
-        query_sizes.append(len(parameters))
+        # Count caller binds once; fixed receipt bounds do not grow with the family.
+        bound = _context.compiled_parameters
+        query_sizes.append(
+            len(bound[0].keys() - {"receipt_prefix", "receipt_prefix_end"})
+            if bound
+            else len(parameters)
+        )
 
     engines = {store._engine, store._conv_engine}
     for engine in engines:

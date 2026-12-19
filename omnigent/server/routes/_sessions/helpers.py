@@ -9515,7 +9515,7 @@ def _build_new_item(
         item_data["startup_options"] = {
             key: value
             for key, value in item_data["startup_options"].items()
-            if key not in {"factory_level_cap", "factory_source_session_id"}
+            if key not in {"factory_level_cap", "factory_source_session_id", "factory_delivery"}
         }
 
     if body.type == "terminal_command":

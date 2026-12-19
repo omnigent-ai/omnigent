@@ -21,6 +21,7 @@ class PlaneError(BaseModel):
     code: str
     message: str
     retry_after: int | None = None
+    delivery_refused: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 class TurnDeliveryRequest(BaseModel):
@@ -69,7 +70,10 @@ class TurnDelivery(Protocol):
     """Accept a turn without exposing session storage to its caller."""
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
-        """Return True for delivered or saved, False to drop, or None to retry later."""
+        """Return True for saved, False to drop, or None to retry.
+
+        Receipt capacity raises FactoryDeliveryDeferred with the admission wait.
+        """
         ...
 
     async def withdraw_forwards(
