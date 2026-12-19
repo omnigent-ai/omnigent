@@ -3506,6 +3506,8 @@ class TestStreamEventStreaming(unittest.TestCase):
             # keeps large MCP definitions deferred until they are needed.
             self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch", "TodoWrite"])
             self.assertEqual(query_calls[0]["env"]["ENABLE_TOOL_SEARCH"], "true")
+            # The CLI hides TodoWrite while its Task tools are on.
+            self.assertEqual(query_calls[0]["env"]["CLAUDE_CODE_ENABLE_TASKS"], "0")
             self.assertEqual(query_calls[0]["allowed_tools"], [])
             self.assertEqual(query_calls[1]["session_id"], "session-b")
             self.assertEqual(query_calls[2]["session_id"], "session-a")
