@@ -31,11 +31,21 @@ from omnigent.tools.builtins.session_message import (
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 
-def _shared_with_editors(session_id: str, user_id: str, permissions: PermissionStore) -> bool:
-    """Whether anyone besides the owner holds a stored grant that can add input."""
+def _shared_with_editors(
+    session_id: str, user_id: str, permissions: PermissionStore, *, max_pages: int | None = None
+) -> bool:
+    """Whether anyone besides the owner holds a stored grant that can add input.
+
+    With *max_pages*, a scan that would read more pages counts as shared, so the answer stays
+    bounded and fails closed.
+    """
     cursor: str | None = None
+    pages = 0
     while True:
+        if max_pages is not None and pages >= max_pages:
+            return True
         grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
+        pages += 1
         if any(g.user_id != user_id and g.level >= LEVEL_EDIT for g in grants):
             return True
         if cursor is None:
@@ -72,6 +82,7 @@ def require_owned_session(
     return_root: bool = False,
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
     owner_private: bool = False,
+    max_grant_pages: int | None = None,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -131,7 +142,7 @@ def require_owned_session(
         if private:
             # Owner-private data stays closed to editors of a shared session.
             if owner_private and (
-                _shared_with_editors(current.id, user_id, permissions)
+                _shared_with_editors(current.id, user_id, permissions, max_pages=max_grant_pages)
                 or project_shares_input(user_id, current)
             ):
                 raise OmnigentError(

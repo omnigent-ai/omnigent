@@ -1036,6 +1036,31 @@ describe("space session", () => {
     expect(receipt).toEqual({ actionId: "act1", delivery: "sent" });
     expect(sendUserMessage).toHaveBeenCalledWith("s_1", expect.stringContaining("Space action"));
     expect(sendUserMessage).not.toHaveBeenCalledWith("s_router", expect.anything());
+
+    // A failed Home lookup (the server's eligibility check erroring) keeps the action on the
+    // viewer's own session too: the ordinary lookup reads normally and delivers there.
+    let homeLookupFails = true;
+    server.use(
+      rest.get(`${API}/app-1/session`, (req, res, ctx) =>
+        queriedProject(req) === "proj-1" && homeLookupFails
+          ? res(ctx.status(500), ctx.json({ error: { code: "INTERNAL", message: "No" } }))
+          : res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+    );
+    const second = await requestSpaceAction(
+      EDITOR,
+      { action: "run_card", params: { cardId: "c2" } },
+      navigate,
+      undefined,
+      undefined,
+      "proj-1",
+    );
+    homeLookupFails = false;
+    expect(second).toEqual({ actionId: "act1", delivery: "sent" });
+    expect(sendUserMessage).toHaveBeenLastCalledWith(
+      "s_1",
+      expect.stringContaining("Space action"),
+    );
   });
 
   it("joins a request that is still open in a session instead of sending it again", async () => {

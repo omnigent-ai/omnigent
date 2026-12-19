@@ -891,7 +891,7 @@ class SpaceService:
         on_access_lost: Callable[[str], None] | None = None,
         cached_space: str | None = None,
         on_created: Callable[[str], None] | None = None,
-        home_router: Callable[[str, str, str], str | None] | None = None,
+        home_router: Callable[[str, str, str], Any] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -912,10 +912,10 @@ class SpaceService:
         :param on_created: Called with a space ID once this request has finished making it, or
             removed it after a failure: a request that read the space while it was made may
             have cached it half made, and that is dropped.
-        :param home_router: Names the session a project's Home space routes actions to, as
-            ``home_router(space_id, project_id, viewer_id)``, or ``None`` when the project does
-            not route this space to it. Consulted only for a space-session lookup that names a
-            project; any exception counts as no route.
+        :param home_router: Returns the router conversation a project's Home space routes actions
+            to, as ``home_router(space_id, project_id, viewer_id)``, or ``None`` when the project
+            does not route this space to it. Consulted only for a space-session lookup that names
+            a project; any exception, including the eligibility check, counts as no route.
         """
         self.store = store
         self.access = access
@@ -2898,18 +2898,21 @@ class SpaceService:
         self, space: Space, permissions: SpacePermissions, project_id: str
     ) -> str | None:
         """The router session *project_id* routes this space's actions to for the viewer, or
-        ``None``: no router, not a publisher, or any failure. Every check that decides it is in
-        the router's resolver; this keeps a failure from ever routing an action."""
+        ``None``: no router, not eligible, not a publisher, or any failure, the eligibility check
+        included. The router resolver and :meth:`SessionStateReader.home_eligible` decide it."""
         if self._home_router is None or not permissions.publish:
             return None
         try:
-            session_id = self._home_router(space.id, project_id, self.viewer.user_id)
+            router = self._home_router(space.id, project_id, self.viewer.user_id)
+            if router is None:
+                return None
+            if self.sessions is not None and not self.sessions.home_eligible(router):
+                return None
+            session_id = router.id
         except Exception:  # noqa: BLE001 - logged; the action keeps today's routing
             _log.warning("could not resolve a Home space's router session", exc_info=True)
             return None
-        if not isinstance(session_id, str) or not self._takes_actions(session_id):
-            return None
-        return session_id
+        return session_id if isinstance(session_id, str) else None
 
     def _takes_actions(self, session_id: str) -> bool:
         return self.sessions is None or self.sessions.takes_actions(session_id)

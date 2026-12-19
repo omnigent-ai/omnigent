@@ -5889,7 +5889,7 @@ def create_app(
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
 
-        def _home_router(space_id: str, project_id: str, viewer_id: str) -> str | None:
+        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
             # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
             factory_runtime = getattr(app.state, "factory", None)
             if factory_runtime is None or not app.state.spaces_available():

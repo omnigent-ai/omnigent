@@ -966,12 +966,12 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
             "home_session_id": ids["lead"],
         }
         # A lookup changes nothing: no write statement, and no stored byte. Its reads are the
-        # request's sign-in (3), the resolver's (6, see tests/factory/test_home_router.py), and the
-        # session check for the router (the session's own reads, and the sharing check's project,
-        # Lead and grants reads again). A later Home lookup reads the same.
+        # request's sign-in (3), the resolver's six (see tests/factory/test_home_router.py), and
+        # the router's eligibility check, which reuses the conversation the resolver loaded and
+        # reads its grants once, on a bounded scan.
         reads = [s for s in statements if not s.startswith("PRAGMA")]
         assert [s for s in statements if is_write_statement(s)] == []
-        assert len(reads) == 25, len(reads)
+        assert len(reads) == 19, len(reads)
         assert files_by_content(tmp_path / "spaces") == before
         plain = (await client.get(f"{base}/session")).json()
         assert plain == {"session_id": None, "version": None}

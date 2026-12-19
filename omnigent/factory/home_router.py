@@ -7,6 +7,7 @@ unless the owner picked another role), instead of the owner's own space session.
 
 from __future__ import annotations
 
+from omnigent.entities import Conversation
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
     factory_enabled,
@@ -19,8 +20,8 @@ from omnigent.factory.ticket_store import parse_id
 
 def home_space_router_session(
     factory: FactoryRuntime, project_id: str, space_id: str, viewer_id: str
-) -> str | None:
-    """Return the eligible Home project's live router session, or ``None`` when routing is refused.
+) -> Conversation | None:
+    """Return the eligible Home project's live router conversation, or ``None`` when refused.
 
     Reads run in the order they're needed, each once: the flag (no query), the project row
     (without the implicit gate refresh), its settings, its grants, then the router, whose
@@ -38,5 +39,4 @@ def home_space_router_session(
     if factory.project_has_other_editors(project):
         return None
     # A missing Lead makes the router lookup return None, so no separate Lead check is needed.
-    router = factory.live_router_session(project)
-    return router.id if router is not None else None
+    return factory.live_router_session(project)

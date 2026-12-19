@@ -38,6 +38,7 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY as CREATED_BY_SESSION_LABEL,
 )
 from omnigent.stores.conversation_store import runner_seen_is_fresh
+from omnigent.util.session_lifecycle import is_session_closed
 
 # Delivered but not started within this long: the message did not reach a turn.
 START_GRACE_S = 120
@@ -354,17 +355,37 @@ class SessionStateReader:
         can_read: Callable[[str], bool],
         user_id: str | None = None,
         can_take_actions: Callable[[str], bool] | None = None,
+        can_take_home: Callable[[Any], bool] | None = None,
     ) -> None:
         """
         :param can_take_actions: Whether a readable session may also do the caller's space
             actions: its agent's space calls must be allowed, so on a server with sharing
             it is one the caller owns and hasn't shared with edit access. ``None`` allows any
             readable session.
+        :param can_take_home: The same test for a conversation already loaded with the labels
+            :meth:`home_eligible` needs, on a bounded read. ``None`` falls back to
+            ``can_take_actions``.
         """
         self._store = conversation_store
         self._can_read = can_read
         self._user_id = user_id
         self._can_take_actions = can_take_actions
+        self._can_take_home = can_take_home
+
+    def home_eligible(self, conversation: Any) -> bool:
+        """Whether the caller may route a Home space's actions to this loaded session.
+
+        Reads nothing that *conversation* already carries: it is archived or closed, or the
+        caller can't read it, or the owner-private check refuses it (which runs on its
+        bounded grant scan, see the ``can_take_home`` callable).
+        """
+        if conversation.archived or is_session_closed(conversation.labels, conversation.title):
+            return False
+        if not self._can_read(conversation.id):
+            return False
+        if self._can_take_home is not None:
+            return self._can_take_home(conversation)
+        return self._can_take_actions is None or self._can_take_actions(conversation.id)
 
     def available(self, session_id: str) -> bool:
         """Whether the session still exists, is not archived and the caller can read it."""

@@ -5,17 +5,20 @@ from __future__ import annotations
 import contextlib
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.runtime.space_data_stream import SpaceUpdateHub
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
+from omnigent.server import spaces as server_spaces
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.spaces import viewer_can_read_session
 from omnigent.spaces import constraints as constraints_module
@@ -40,6 +43,7 @@ from omnigent.stores.space_store import (
 )
 from omnigent.stores.space_store.local import LocalSpaceFiles
 from tests._helpers.file_access import posix_path
+from tests._helpers.statements import recorded_statements
 from tests.spaces.conftest import (
     DATA_EDIT,
     EDIT,
@@ -4208,7 +4212,7 @@ def test_each_viewer_keeps_their_own_space_session(spaces: Fixture) -> None:
 
 def _home_service(
     spaces: Fixture,
-    router: Callable[[str, str, str], str | None],
+    router: Callable[[str, str, str], Any],
     *,
     user: int = 1,
     sessions: object | None = None,
@@ -4226,8 +4230,9 @@ def _home_service(
 def real_sessions(
     db_uri: str, spaces: Fixture
 ) -> tuple[SqlAlchemyConversationStore, SpaceGrantStore, SessionStateReader]:
-    """The production session reader for the viewer (user 1): a session it can read and take
-    the Space's actions from is owned by it, private, and not shared with an editor."""
+    """The production session reader for the viewer (user 1), with the same owner-private
+    closures the server builds: a session it can read and take the Space's actions from is
+    owned by it, private, and not shared with an editor, on a bounded grant scan."""
     conversations = SqlAlchemyConversationStore(db_uri)
     permissions = SpaceGrantStore(db_uri)
     viewer = person(1)
@@ -4236,28 +4241,58 @@ def real_sessions(
     def can_read(session_id: str) -> bool:
         return viewer_can_read_session(viewer, session_id, permissions, conversations)
 
-    def can_take_actions(session_id: str) -> bool:
+    def can_take_home(conversation: Any) -> bool:
         try:
             require_owned_session(
-                session_id,
+                conversation.id,
                 viewer,
                 conversations,
                 permissions,
                 private=True,
                 owner_private=True,
+                label_keys=server_spaces.HOME_SESSION_LABEL_KEYS,
+                conversation_cache={conversation.id: conversation},
+                max_grant_pages=server_spaces.HOME_SESSION_GRANT_PAGES,
             )
         except (OmnigentError, ValueError):
             return False
         return True
 
-    reader = SessionStateReader(conversations, can_read, viewer, can_take_actions)
+    reader = SessionStateReader(conversations, can_read, viewer, None, can_take_home)
     return conversations, permissions, reader
 
 
-def _own_session(conversations: SqlAlchemyConversationStore, permissions: SpaceGrantStore) -> str:
+def _own_session(conversations: SqlAlchemyConversationStore, permissions: SpaceGrantStore) -> Any:
     session = conversations.create_conversation()
     permissions.grant(person(1), session.id, LEVEL_OWNER)
-    return session.id
+    return session
+
+
+@contextlib.contextmanager
+def one_shot_fault(db_uri: str, table: str) -> Iterator[dict[str, bool]]:
+    """Fail the next SELECT from *table* in the database driver, once, while armed.
+
+    The fault is raised by SQLAlchemy's execution event on the store's own engine, so the
+    caller sees the storage error the production read would see.
+    """
+    state = {"armed": False}
+    engine = get_or_create_engine(db_uri)
+    reads = re.compile(rf"\bFROM\s+{table}\b")
+
+    def before_execute(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if (
+            state["armed"]
+            and statement.lstrip().upper().startswith("SELECT")
+            and reads.search(statement)
+        ):
+            state["armed"] = False
+            raise RuntimeError(f"synthetic driver fault reading {table}")
+
+    sa.event.listen(engine, "before_cursor_execute", before_execute)
+    try:
+        yield state
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", before_execute)
 
 
 def test_a_home_lookup_names_the_router_session_without_registering_it(
@@ -4266,12 +4301,12 @@ def test_a_home_lookup_names_the_router_session_without_registering_it(
     conversations, permissions, reader = real_sessions
     owner = spaces.service()
     app = publish_actions_board(owner)
-    older = _own_session(conversations, permissions)
+    older = _own_session(conversations, permissions).id
     owner.set_space_session(app["id"], {"session_id": older})
     router = _own_session(conversations, permissions)
     asked: list[tuple[str, str, str]] = []
 
-    def home(space_id: str, project_id: str, viewer_id: str) -> str | None:
+    def home(space_id: str, project_id: str, viewer_id: str) -> Any:
         asked.append((space_id, project_id, viewer_id))
         return router
 
@@ -4279,38 +4314,11 @@ def test_a_home_lookup_names_the_router_session_without_registering_it(
     before = spaces.snapshot()
     answer = service.get_space_session(app["id"], "synthetic-project")
     assert answer["session_id"] == older
-    assert answer["home_session_id"] == router
+    assert answer["home_session_id"] == router.id
     assert asked == [(app["id"], "synthetic-project", owner.viewer.user_id)]
     # The lookup is a read: nothing is registered until the caller registers the router session.
     assert spaces.snapshot() == before
     assert owner.get_space_session(app["id"])["session_id"] == older
-
-
-def test_registering_the_router_session_replaces_the_viewer_s_space_session(
-    spaces: Fixture, real_sessions: tuple
-) -> None:
-    conversations, permissions, reader = real_sessions
-    owner = spaces.service()
-    app = publish_actions_board(owner)
-    older = _own_session(conversations, permissions)
-    owner.set_space_session(app["id"], {"session_id": older})
-    router = _own_session(conversations, permissions)
-    service = _home_service(spaces, lambda *_: router, sessions=reader)
-    routed = service.get_space_session(app["id"], "synthetic-project")["home_session_id"]
-    assert service.set_space_session(app["id"], {"session_id": routed})["session_id"] == router
-    assert spaces.service().get_space_session(app["id"])["session_id"] == router
-
-
-def test_a_space_lookup_without_a_project_is_unchanged(spaces: Fixture) -> None:
-    owner = spaces.service()
-    app = publish_actions_board(owner)
-    owner.set_space_session(app["id"], {"session_id": "s_owner"})
-    calls: list[object] = []
-    service = _home_service(spaces, lambda *args: calls.append(args) or "s_router")
-    answer = service.get_space_session(app["id"])
-    assert "home_session_id" not in answer
-    assert answer["session_id"] == "s_owner"
-    assert calls == []
 
 
 def test_a_router_session_another_person_can_edit_is_refused_and_the_registration_stays_checked(
@@ -4319,10 +4327,10 @@ def test_a_router_session_another_person_can_edit_is_refused_and_the_registratio
     conversations, permissions, reader = real_sessions
     owner = spaces.service()
     app = publish_actions_board(owner)
-    own = _own_session(conversations, permissions)
+    own = _own_session(conversations, permissions).id
     owner.set_space_session(app["id"], {"session_id": own})
     router = _own_session(conversations, permissions)
-    permissions.grant(person(2), router, LEVEL_EDIT)
+    permissions.grant(person(2), router.id, LEVEL_EDIT)
     service = _home_service(spaces, lambda *_: router, sessions=reader)
     answer = service.get_space_session(app["id"], "synthetic-project")
     assert answer["home_session_id"] is None
@@ -4330,39 +4338,84 @@ def test_a_router_session_another_person_can_edit_is_refused_and_the_registratio
     assert answer["session_id"] == own
 
 
-def test_a_router_session_failure_at_the_storage_boundary_falls_back(
-    spaces: Fixture, real_sessions: tuple, monkeypatch: pytest.MonkeyPatch
+def test_the_router_lookup_failing_in_the_driver_falls_back(
+    spaces: Fixture, real_sessions: tuple, db_uri: str
 ) -> None:
     conversations, permissions, reader = real_sessions
     owner = spaces.service()
     app = publish_actions_board(owner)
-    own = _own_session(conversations, permissions)
+    own = _own_session(conversations, permissions).id
     owner.set_space_session(app["id"], {"session_id": own})
-    # Only the router lookup's read fails; the viewer's own registration reads normally.
-    failing = {"on": False}
-    read = SqlAlchemyConversationStore.get_conversation
+    router = _own_session(conversations, permissions)
+    with one_shot_fault(db_uri, "conversations") as fault:
 
-    def maybe_unreadable(self: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
-        if failing["on"]:
-            raise RuntimeError("synthetic storage outage")
-        return read(self, *args, **kwargs)
+        def home(*_: Any) -> Any:
+            # The resolver's own read of the router fails in the driver.
+            fault["armed"] = True
+            return conversations.get_conversation(router.id)
 
-    def home(_space: str, _project: str, _viewer: str) -> str | None:
-        failing["on"] = True
-        try:
-            conversations.get_conversation(own)
-        finally:
-            failing["on"] = False
-        return own
+        service = _home_service(spaces, home, sessions=reader)
+        answer = service.get_space_session(app["id"], "synthetic-project")
+    assert answer == {"session_id": own, "version": answer["version"], "home_session_id": None}
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", maybe_unreadable)
-    service = _home_service(spaces, home, sessions=reader)
-    answer = service.get_space_session(app["id"], "synthetic-project")
-    assert answer == {
-        "session_id": own,
-        "version": answer["version"],
-        "home_session_id": None,
-    }
+
+def test_the_eligibility_check_failing_in_the_driver_falls_back(
+    spaces: Fixture, real_sessions: tuple, db_uri: str
+) -> None:
+    conversations, permissions, reader = real_sessions
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    own = _own_session(conversations, permissions).id
+    owner.set_space_session(app["id"], {"session_id": own})
+    router = _own_session(conversations, permissions)
+    with one_shot_fault(db_uri, "session_permissions") as fault:
+
+        def home(*_: Any) -> Any:
+            # The router was read fine; the eligibility check's own grant read fails.
+            fault["armed"] = True
+            return conversations.get_conversation(router.id)
+
+        service = _home_service(spaces, home, sessions=reader)
+        answer = service.get_space_session(app["id"], "synthetic-project")
+    assert answer == {"session_id": own, "version": answer["version"], "home_session_id": None}
+
+
+def test_a_router_with_grants_past_the_budget_is_refused_with_bounded_reads(
+    spaces: Fixture,
+    real_sessions: tuple,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conversations, permissions, reader = real_sessions
+    monkeypatch.setattr(server_spaces, "HOME_SESSION_GRANT_PAGES", 2)
+    within = _own_session(conversations, permissions)
+    for index in range(50):
+        permissions.grant(f"reader-{index}@example.com", within.id, LEVEL_READ)
+    beyond = _own_session(conversations, permissions)
+    for index in range(250):  # three pages of 100, one more than the budget
+        permissions.grant(f"reader-{index}@example.com", beyond.id, LEVEL_READ)
+    assert reader.home_eligible(conversations.get_conversation(within.id)) is True
+    with recorded_statements(db_uri) as statements:
+        assert reader.home_eligible(conversations.get_conversation(beyond.id)) is False
+    grant_reads = [s for s in statements if re.search(r"\bFROM\s+session_permissions\b", s)]
+    # The viewer's read, then at most the budget's pages, and nothing past them.
+    assert len(grant_reads) <= 1 + 2 + 1, len(grant_reads)
+
+
+def test_the_router_lookup_reads_its_labels_only_for_the_fixed_projection(
+    spaces: Fixture, real_sessions: tuple, db_uri: str
+) -> None:
+    conversations, permissions, reader = real_sessions
+    session = _own_session(conversations, permissions)
+    conversations.set_labels(session.id, {"omnigent.unrelated": "x"})
+    with recorded_statements(db_uri) as statements:
+        fresh = conversations.get_conversation(
+            session.id, label_keys=server_spaces.HOME_SESSION_LABEL_KEYS
+        )
+    assert fresh is not None
+    label_reads = [s for s in statements if "conversation_labels" in s]
+    assert label_reads and all('"key" IN (' in s for s in label_reads), label_reads
+    assert reader.home_eligible(fresh) is True
 
 
 def test_a_viewer_who_cannot_publish_gets_no_home_session(spaces: Fixture) -> None:

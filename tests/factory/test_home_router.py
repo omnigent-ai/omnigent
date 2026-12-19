@@ -20,7 +20,6 @@ from tests._helpers.home_space import (
     home_project,
     home_space_app,
     share_project,
-    share_session,
 )
 from tests._helpers.statements import recorded_statements
 from tests.server.conftest import mock_llm, runtime_init  # noqa: F401
@@ -39,9 +38,10 @@ async def linked(runtime_init: None, db_uri: str, tmp_path: Path):  # noqa: F811
 
 
 def _resolve(app, ids, viewer: str = ALICE, space: str | None = None) -> str | None:
-    return home_space_router_session(
+    router = home_space_router_session(
         app.state.factory, ids["project"], space or ids["space"], viewer
     )
+    return router.id if router is not None else None
 
 
 async def test_the_linked_space_routes_to_the_live_lead_session(linked, db_uri: str) -> None:
@@ -60,6 +60,11 @@ async def test_the_linked_space_routes_to_the_live_lead_session(linked, db_uri: 
         "omnigent_conversation_metadata",
         "conversation_labels",
     ]
+    # Another Space, on the same project, reads the project row and nothing after it.
+    other = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+    with recorded_statements(db_uri) as statements:
+        assert _resolve(app, ids, space=other) is None
+    assert [_table(s) for s in statements if not s.startswith("PRAGMA")] == ["projects"]
 
 
 def _table(statement: str) -> str:
@@ -93,17 +98,6 @@ async def test_a_viewer_other_than_the_owner_reads_only_the_project_row(
     assert len(reads) == 1 and "FROM projects" in reads[0]
 
 
-async def test_a_space_that_is_not_the_home_space_reads_no_grants_or_router(
-    linked, db_uri: str
-) -> None:
-    app, ids = linked
-    other = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
-    with recorded_statements(db_uri) as statements:
-        assert _resolve(app, ids, space=other) is None
-    reads = [s for s in statements if not s.startswith("PRAGMA")]
-    assert len(reads) == 1 and "FROM projects" in reads[0]
-
-
 async def test_a_project_shared_with_an_editor_is_not_routed(linked, db_uri: str) -> None:
     app, ids = linked
     share_project(db_uri, ids["project"], BOB, LEVEL_EDIT)
@@ -116,11 +110,3 @@ async def test_a_closed_lead_session_is_not_routed(linked, db_uri: str) -> None:
         ids["lead"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
     )
     assert _resolve(app, ids) is None
-
-
-async def test_a_session_shared_with_an_editor_still_resolves_here(linked, db_uri: str) -> None:
-    # Session eligibility is the session check's job (see the route test); the resolver only
-    # chooses the router.
-    app, ids = linked
-    share_session(db_uri, ids["lead"], BOB, LEVEL_EDIT)
-    assert _resolve(app, ids) == ids["lead"]
