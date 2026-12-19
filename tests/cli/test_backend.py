@@ -10,6 +10,8 @@ wiring that routes ``--server`` through them.
 
 from __future__ import annotations
 
+import dataclasses
+import errno
 import hashlib
 import io
 import json
@@ -573,7 +575,7 @@ def test_ensure_host_daemon_reuses_healthy_background_daemon(
     monkeypatch.setattr(cli, "_pid_alive", lambda pid: True)
     # Old enough to be eligible for the tunnel-health check, and online.
     monkeypatch.setattr(cli.time, "time", lambda: 1_000_100.0)
-    monkeypatch.setattr(cli, "_daemon_host_online", lambda record, **_kw: True)
+    monkeypatch.setattr(cli, "_daemon_host_status_probe", lambda record, **_kw: _ONLINE)
     torn_down: list[str] = []
     monkeypatch.setattr(
         cli, "_terminate_host_unit", lambda record, *, reason: torn_down.append(reason)
@@ -928,43 +930,7 @@ def _online_record() -> cli._HostDaemonRecord:
     )
 
 
-def test_daemon_host_online_true_when_server_reports_online(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The probe returns ``True`` only on a 200 with ``status == "online"``."""
-    monkeypatch.setattr(
-        cli,
-        "_host_http_json",
-        lambda **_kw: cli._HostHttpResult(status_code=200, body={"status": "online"}),
-    )
-    assert cli._daemon_host_online(_online_record()) is True
-
-
-def test_daemon_host_online_false_when_offline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A host the server reports as offline is not online."""
-    monkeypatch.setattr(
-        cli,
-        "_host_http_json",
-        lambda **_kw: cli._HostHttpResult(status_code=200, body={"status": "offline"}),
-    )
-    assert cli._daemon_host_online(_online_record()) is False
-
-
-def test_daemon_host_online_false_when_server_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed request (status 0) means the host is not reachable/online."""
-    monkeypatch.setattr(
-        cli,
-        "_host_http_json",
-        lambda **_kw: cli._HostHttpResult(status_code=0, body="ConnectError: refused"),
-    )
-    assert cli._daemon_host_online(_online_record()) is False
-
-
-def test_daemon_host_online_false_when_no_host_id(
+def test_daemon_host_status_probe_skips_request_without_host_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Without a known host id there is nothing to probe."""
@@ -984,7 +950,7 @@ def test_daemon_host_online_false_when_no_host_id(
         host_id=None,
         resolved_server_url="http://127.0.0.1:8123",
     )
-    assert cli._daemon_host_online(record) is False
+    assert cli._daemon_host_status_probe(record) is None
 
 
 def _server_record(target: str = "http://127.0.0.1:59999") -> cli._HostDaemonRecord:
@@ -1250,7 +1216,9 @@ _PROXY_ENV_VARS = (
 )
 
 
-def _socks_proxy_without_extra(monkeypatch: pytest.MonkeyPatch, base_url: str) -> None:
+def _socks_proxy_without_extra(
+    monkeypatch: pytest.MonkeyPatch, base_url: str, host_id: str | None = None
+) -> None:
     """Point the ambient environment at a SOCKS proxy httpx cannot build.
 
     Reproduces a shell exporting ``ALL_PROXY=socks5://…`` on an install
@@ -1261,12 +1229,14 @@ def _socks_proxy_without_extra(monkeypatch: pytest.MonkeyPatch, base_url: str) -
     :param monkeypatch: Fixture used to scope the environment changes.
     :param base_url: Server URL to pre-seed headers for, so the probe does
         not resolve real credentials.
+    :param host_id: Host the request is scoped to, e.g. ``"host_abc"``;
+        part of the header cache key.
     """
     for name in _PROXY_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
     monkeypatch.setitem(sys.modules, "socksio", None)
-    monkeypatch.setitem(cli._host_http_headers_cache, base_url, {})
+    monkeypatch.setitem(cli._host_http_headers_cache, (base_url, host_id), {})
 
 
 def test_host_http_json_reports_failure_when_socks_extra_missing(
@@ -1386,39 +1356,246 @@ def test_attach_preflight_reports_a_rejection_not_a_missing_session(
     assert sleeps == []
 
 
-def test_daemon_host_online_false_when_socks_extra_missing(
+def test_daemon_host_status_probe_unknown_when_socks_extra_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The reuse probe degrades to "offline" instead of failing the command.
+    """The reuse probe degrades to "unknown" instead of failing the command.
 
-    ``_daemon_host_online`` runs on the way into every command that ensures
-    the backend, so an unbuildable proxy must not escape as an exception.
+    The probe runs on the way into every command that ensures the backend,
+    so an unbuildable proxy must not escape as an exception. Uses a remote
+    server because loopback targets bypass proxies.
     """
-    _socks_proxy_without_extra(monkeypatch, "http://127.0.0.1:8123")
+    base_url = "https://server.example.com"
+    _socks_proxy_without_extra(monkeypatch, base_url, host_id="host_abc")
 
-    assert cli._daemon_host_online(_online_record()) is False
+    result = cli._daemon_host_status_probe(_server_record(base_url))
+
+    assert result is not None and "socksio" in str(result.body)
+    assert cli._host_status_state(result) == "unknown"
+
+
+_ONLINE = cli._HostHttpResult(status_code=200, body={"status": "online"})
+_OFFLINE = cli._HostHttpResult(status_code=200, body={"status": "offline"})
+_TIMED_OUT = cli._HostHttpResult(status_code=0, body="ReadTimeout: timed out")
+_REFUSED = cli._HostHttpResult(status_code=0, body="ConnectError: [Errno 61] Connection refused")
+_LOCAL_REFUSED = cli._HostHttpResult(
+    status_code=0, body="ConnectError: [Errno 61] Connection refused", unreachable=True
+)
+
+
+class _FakeClock:
+    """Monotonic clock that only advances when ``time.sleep`` is called."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _patch_probe_sequence(
+    monkeypatch: pytest.MonkeyPatch, results: list[cli._HostHttpResult | None]
+) -> tuple[_FakeClock, list[int]]:
+    """Feed *results* to the host-status probe (repeating the last) on a fake clock."""
+    clock = _FakeClock()
+    monkeypatch.setattr(cli.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(cli.time, "sleep", clock.sleep)
+    calls: list[int] = []
+
+    def _probe(record: object, **_kw: object) -> cli._HostHttpResult | None:
+        calls.append(1)
+        return results[min(len(calls), len(results)) - 1]
+
+    monkeypatch.setattr(cli, "_daemon_host_status_probe", _probe)
+    return clock, calls
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        pytest.param(_ONLINE, "online", id="online"),
+        pytest.param(_OFFLINE, "offline", id="explicit-offline"),
+        pytest.param(
+            cli._HostHttpResult(status_code=404, body={"detail": "host not found"}),
+            "offline",
+            id="host-not-found",
+        ),
+        pytest.param(_TIMED_OUT, "unknown", id="timeout"),
+        pytest.param(_REFUSED, "unknown", id="remote-connect-error"),
+        pytest.param(_LOCAL_REFUSED, "offline", id="loopback-connect-refused"),
+        pytest.param(
+            cli._HostHttpResult(status_code=404, body={"detail": "Not Found"}),
+            "unknown",
+            id="generic-404",
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=403, body={"detail": "forbidden"}),
+            "unknown",
+            id="auth-forbidden",
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=503, body={"detail": "busy"}), "unknown", id="5xx"
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=200, body="not json"), "unknown", id="unparseable"
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=401, body={"detail": "unauthorized"}),
+            "unknown",
+            id="auth-rejected",
+        ),
+        pytest.param(None, "unknown", id="nothing-to-probe"),
+    ],
+)
+def test_host_status_state_classifies_probe_results(
+    result: cli._HostHttpResult | None, expected: str
+) -> None:
+    """Offline is the server's own answer or a loopback ``unreachable`` (local server refused).
+
+    Every other failure to get an answer is unknown.
+    """
+    assert cli._host_status_state(result) == expected
 
 
 def test_daemon_tunnel_recovers_returns_true_on_immediate_online(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the host is already online, recovery returns without polling."""
-    monkeypatch.setattr(cli, "_daemon_host_online", lambda record, **_kw: True)
-
-    def _must_not_sleep(_s: float) -> None:
-        raise AssertionError("must not sleep when already online")
-
-    monkeypatch.setattr(cli.time, "sleep", _must_not_sleep)
+    clock, calls = _patch_probe_sequence(monkeypatch, [_ONLINE])
     assert cli._daemon_tunnel_recovers(_online_record()) is True
+    assert len(calls) == 1 and clock.sleeps == []
 
 
 def test_daemon_tunnel_recovers_false_when_never_online(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A persistently-offline host fails recovery within the grace window."""
-    monkeypatch.setattr(cli, "_daemon_host_online", lambda record, **_kw: False)
-    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
-    assert cli._daemon_tunnel_recovers(_online_record(), grace_s=0.0) is False
+    """A host the server reports offline throughout the grace window fails recovery."""
+    clock, calls = _patch_probe_sequence(monkeypatch, [_OFFLINE])
+    assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is False
+    assert clock.now >= 105.0 and len(calls) > 1
+
+
+def test_daemon_tunnel_recovers_offline_then_online_within_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that reconnects inside the grace window is reused."""
+    clock, calls = _patch_probe_sequence(monkeypatch, [_OFFLINE, _OFFLINE, _ONLINE])
+    assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is True
+    assert len(calls) == 3 and clock.now < 105.0
+
+
+@pytest.mark.parametrize("result", [_TIMED_OUT, _REFUSED], ids=["timeout", "remote-connect-error"])
+def test_daemon_tunnel_recovers_unknown_status_keeps_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    result: cli._HostHttpResult,
+) -> None:
+    """A probe that gets no answer from the server must not condemn the daemon."""
+    _patch_probe_sequence(monkeypatch, [_OFFLINE, result])
+    with caplog.at_level("WARNING", logger="omnigent.cli"):
+        assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is True
+    assert "host status unknown (no definitive answer from server); reusing daemon" in caplog.text
+
+
+def test_daemon_tunnel_recovers_false_when_local_server_refuses_throughout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A loopback refusal held through the grace window means the local server is gone."""
+    clock, calls = _patch_probe_sequence(monkeypatch, [_LOCAL_REFUSED])
+    assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is False
+    assert clock.now >= 105.0 and len(calls) > 1
+
+
+@pytest.mark.parametrize(
+    ("record_changes", "server_pid_alive", "expected"),
+    [
+        pytest.param({"resolved_server_url": None}, False, False, id="no-url-server-dead"),
+        pytest.param({"resolved_server_url": None}, True, True, id="no-url-server-slow"),
+        pytest.param({"host_id": None}, True, False, id="no-host-id"),
+    ],
+)
+def test_daemon_tunnel_recovers_when_nothing_to_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    record_changes: dict[str, object],
+    server_pid_alive: bool,
+    expected: bool,
+) -> None:
+    """A daemon with no host id, or whose local server is confirmed dead, is not kept.
+
+    A local server that has no discoverable URL but whose recorded process still runs
+    is slow, not dead, so its daemon is kept.
+    """
+    clock = _FakeClock()
+    monkeypatch.setattr(cli.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(cli.time, "sleep", clock.sleep)
+    monkeypatch.setattr(cli, "local_server_url_if_healthy", lambda: None)
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: None)
+    pid_path = tmp_path / "local_server.pid"
+    monkeypatch.setattr("omnigent.host.local_server._LOCAL_SERVER_PID_PATH", pid_path)
+    if server_pid_alive:
+        pid_path.write_text(f"{os.getpid()}\n6767\n")
+    monkeypatch.setattr(
+        cli, "_host_http_json", lambda **kwargs: pytest.fail(f"unexpected HTTP call: {kwargs}")
+    )
+    record = dataclasses.replace(_online_record(), **record_changes)
+
+    assert cli._daemon_tunnel_recovers(record, grace_s=5.0) is expected
+
+
+@pytest.mark.parametrize(
+    ("results", "expect_terminated"),
+    [
+        pytest.param([_TIMED_OUT], False, id="timeout-reused"),
+        pytest.param([_REFUSED], False, id="remote-connect-error-reused"),
+        pytest.param([_LOCAL_REFUSED], True, id="loopback-refused-through-grace-terminated"),
+        pytest.param([_OFFLINE], True, id="offline-through-grace-terminated"),
+        pytest.param([_OFFLINE, _OFFLINE, _ONLINE], False, id="offline-then-online-reused"),
+    ],
+)
+def test_ensure_host_daemon_reuse_by_host_status(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    results: list[cli._HostHttpResult],
+    expect_terminated: bool,
+) -> None:
+    """Only offline (including loopback unreachable) held through the grace window tears down."""
+    captured: dict[str, object] = {}
+    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    _write_daemon_registry_record(
+        tmp_path,
+        pid=4242,
+        target="local",
+        mode="local",
+        server_url=None,
+        log_path=str(tmp_path / "daemon.log"),
+        started_at=1_000_000,
+        config_sig=cli.server_config_signature(),
+        resolved_server_url="http://127.0.0.1:8123",
+        host_id="host_abc",
+    )
+    monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: cli._pid_alive(record.pid))
+    monkeypatch.setattr(cli, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(cli.time, "time", lambda: 1_000_100.0)
+    _patch_probe_sequence(monkeypatch, results)
+    torn_down: list[str] = []
+    monkeypatch.setattr(
+        cli, "_terminate_host_unit", lambda record, *, reason: torn_down.append(reason)
+    )
+
+    _ensure_host_daemon(None)
+
+    if expect_terminated:
+        assert torn_down == ["host tunnel is offline"]
+        assert "args" in captured  # fresh daemon spawned
+    else:
+        assert torn_down == []
+        assert "args" not in captured  # existing daemon reused
 
 
 def test_ensure_backend_exits_clean_on_config_change(
@@ -2796,14 +2973,22 @@ def test_pid_is_foreign_classifies_kill_permission_error(
     assert cli._pid_is_foreign(4242) is False
 
 
-def test_host_http_json_marks_connection_refused_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("connect_errno", "expect_unreachable"),
+    [
+        pytest.param(None, True, id="refused"),
+        pytest.param(errno.EMFILE, False, id="emfile"),
+        pytest.param(errno.EADDRNOTAVAIL, False, id="eaddrnotavail"),
+    ],
+)
+def test_host_http_json_marks_only_connection_refused_unreachable(
+    monkeypatch: pytest.MonkeyPatch, connect_errno: int | None, expect_unreachable: bool
 ) -> None:
-    """A loopback connect failure is classified unreachable.
+    """Only a refused loopback connection is unreachable; a local socket failure is not.
 
-    Binds and releases a loopback port so nothing is listening, then
-    requests it: the ``ConnectError`` must surface as ``status_code=0``
-    with ``unreachable=True`` (a timeout or HTTP error must not).
+    The refused case binds and releases a loopback port so nothing is listening.
+    The others fail socket creation the way fd or port exhaustion does: httpx
+    reports both as ``ConnectError``, but they say nothing about the server.
     """
     import socket
 
@@ -2812,6 +2997,12 @@ def test_host_http_json_marks_connection_refused_unreachable(
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    if connect_errno is not None:
+
+        def _fail_connect(*_args: object, **_kwargs: object) -> socket.socket:
+            raise OSError(connect_errno, os.strerror(connect_errno))
+
+        monkeypatch.setattr(socket, "create_connection", _fail_connect)
 
     result = cli._host_http_json(
         base_url=f"http://127.0.0.1:{port}",
@@ -2821,8 +3012,9 @@ def test_host_http_json_marks_connection_refused_unreachable(
     )
 
     assert result.status_code == 0
-    assert result.unreachable is True
     assert "ConnectError" in str(result.body)
+    assert result.unreachable is expect_unreachable
+    assert cli._host_status_state(result) == ("offline" if expect_unreachable else "unknown")
 
 
 def test_host_stop_slow_local_server_with_live_pid_keeps_force_guidance(
@@ -2904,6 +3096,7 @@ def test_host_http_json_loopback_timeout_is_not_unreachable(
             raise httpx.ReadTimeout("timed out")
 
     monkeypatch.setattr(httpx, "Client", _TimingOutClient)
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda **_kw: {})
 
     result = cli._host_http_json(
         base_url="http://127.0.0.1:6767",
@@ -2915,6 +3108,7 @@ def test_host_http_json_loopback_timeout_is_not_unreachable(
     assert result.status_code == 0
     assert result.unreachable is False
     assert "ReadTimeout" in str(result.body)
+    assert cli._host_status_state(result) == "unknown"
 
 
 def test_host_http_json_loopback_http_error_is_not_unreachable(
