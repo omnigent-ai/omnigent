@@ -105,6 +105,8 @@ export function useRunnerHealth(
 ): Map<string, SessionLiveness> {
   const [statusMap, setStatusMap] = useState<Map<string, SessionLiveness>>(new Map());
   const [hostStatusRevision, setHostStatusRevision] = useState(0);
+  // Rebuilt rows, ordering and runner metadata must not restart the same health poll.
+  const sessionIdsKey = JSON.stringify([...new Set(sessions?.map(({ id }) => id) ?? [])].sort());
 
   // Desktop reconnects and sandbox wakes update the badge without waiting for the next poll.
   useEffect(() => {
@@ -118,14 +120,13 @@ export function useRunnerHealth(
   }, []);
 
   useEffect(() => {
-    if (!sessions || sessions.length === 0) {
+    const ids = JSON.parse(sessionIdsKey) as string[];
+    if (ids.length === 0) {
       // Nothing to poll: clear any stale fallback state so a session that
       // dropped out of the poll set doesn't keep a stuck liveness value.
       setStatusMap((prev) => (prev.size === 0 ? prev : new Map()));
       return;
     }
-
-    const ids = sessions.map((c) => c.id);
 
     let pauseWhileHidden = reducedUiPollingEnabled();
     const isVisible = () => !pauseWhileHidden || document.visibilityState !== "hidden";
@@ -200,7 +201,7 @@ export function useRunnerHealth(
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (timer !== null) clearTimeout(timer);
     };
-  }, [sessions, hostStatusRevision]);
+  }, [sessionIdsKey, hostStatusRevision]);
 
   return statusMap;
 }

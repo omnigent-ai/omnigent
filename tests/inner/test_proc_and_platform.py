@@ -8,6 +8,7 @@ file runs on both Linux CI and a Windows box.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import signal
@@ -290,6 +291,26 @@ def test_process_alive_is_a_nondestructive_probe() -> None:
 def test_process_alive_false_for_bogus_pid() -> None:
     assert _proc.process_alive(2_000_000_000) is False
     assert _proc.process_alive(-1) is False
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (psutil.STATUS_RUNNING, True),
+        (psutil.STATUS_SLEEPING, True),
+        (psutil.STATUS_STOPPED, True),
+        (psutil.STATUS_ZOMBIE, False),
+        (psutil.STATUS_DEAD, False),
+    ],
+)
+def test_process_alive_checks_exit_status(
+    monkeypatch: pytest.MonkeyPatch, status: str, expected: bool
+) -> None:
+    process = Mock()
+    process.status.return_value = status
+    monkeypatch.setattr(_proc.psutil, "Process", lambda pid: process)
+
+    assert _proc.process_alive(1234) is expected
 
 
 @pytest.mark.parametrize("status", [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD])
@@ -1073,3 +1094,199 @@ def test_process_age_ms_is_none_when_the_process_is_unreadable(
     monkeypatch.setattr("psutil.Process", _Process)
 
     assert _proc.process_age_ms() is None
+
+
+@pytest.mark.asyncio
+async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pi's gateway auth helper runs under the platform shell and reaps its tree on timeout."""
+    import shutil
+
+    from omnigent.inner import pi_executor
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+    from omnigent.onboarding.provider_config import FamilyConfig
+    from omnigent.runtime.workflow import _provider_auth_command
+
+    quoted_token = "tok with 'quotes' & $var %TEMP%"
+    family = FamilyConfig(base_url="https://gateway.invalid/openai", api_key=quoted_token)
+    assert (
+        await pi_executor._fetch_shell_command_token(_provider_auth_command(family))
+        == quoted_token
+    )
+
+    if shutil.which("sh") is not None:
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        for tool_name in ("databricks", "jq"):
+            fake_tool = fake_bin / tool_name
+            fake_tool.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_tool.chmod(0o755)
+        with monkeypatch.context() as bearer_env:
+            bearer_env.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+            bearer_env.setenv("DATABRICKS_BEARER", "tok-from-bearer")
+            assert (
+                await pi_executor._fetch_shell_command_token(
+                    databricks_bearer_token_command("https://example.invalid")
+                )
+                == "tok-from-bearer"
+            )
+
+    if _platform.IS_POSIX:
+        stderr_child_pid_file = tmp_path / "stderr_child.pid"
+        try:
+            assert (
+                await pi_executor._fetch_shell_command_token(
+                    f"sleep 2 >/dev/null & echo $! > '{stderr_child_pid_file}'; "
+                    "printf review-token",
+                    timeout_s=0.5,
+                )
+                == "review-token"
+            )
+        finally:
+            if stderr_child_pid_file.exists():
+                stderr_pid = int(stderr_child_pid_file.read_text(encoding="utf-8").strip())
+                if _proc.process_alive(stderr_pid):
+                    with contextlib.suppress(psutil.Error, OSError):
+                        psutil.Process(stderr_pid).kill()
+
+    py = f'"{sys.executable}"'
+    assert (
+        await pi_executor._fetch_shell_command_token(f"{py} -c \"print('tok-123')\"") == "tok-123"
+    )
+
+    async def _assert_cancel_kills_descendant(pid_path: Path) -> None:
+        task = asyncio.create_task(
+            pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{pid_path.as_posix()}').write_text("
+                "str(p.pid), encoding='utf-8')\"",
+                timeout_s=10.0,
+            )
+        )
+        try:
+            wait_deadline = time.monotonic() + 5.0
+            while not pid_path.exists() and time.monotonic() < wait_deadline:
+                await asyncio.sleep(0.05)
+            assert pid_path.exists()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            cancelled_pid = int(pid_path.read_text(encoding="utf-8").strip())
+            kill_deadline = time.monotonic() + 2.0
+            while _proc.process_alive(cancelled_pid) and time.monotonic() < kill_deadline:
+                await asyncio.sleep(0.05)
+            assert not _proc.process_alive(cancelled_pid)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            if pid_path.exists():
+                cancelled_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                if _proc.process_alive(cancelled_pid):
+                    with contextlib.suppress(psutil.Error, OSError):
+                        psutil.Process(cancelled_pid).kill()
+
+    if _platform.IS_WINDOWS:
+        with monkeypatch.context() as no_sh:
+            no_sh.setattr(pi_executor.shutil, "which", lambda _: None)
+            assert (
+                await pi_executor._fetch_shell_command_token(f"{py} -c \"print('tok-cmd')\"")
+                == "tok-cmd"
+            )
+            await _assert_cancel_kills_descendant(tmp_path / "cmd_cancel_child.pid")
+    else:
+        await _assert_cancel_kills_descendant(tmp_path / "posix_cancel_child.pid")
+
+    with pytest.raises(OSError, match="command failed") as failed:
+        await pi_executor._fetch_shell_command_token(
+            f"{py} -c \"import sys; print('secret'); "
+            "print('secret', file=sys.stderr); sys.exit(1)\""
+        )
+    assert "secret" not in str(failed.value)
+
+    with pytest.raises(OSError, match="empty token"):
+        await pi_executor._fetch_shell_command_token(f"{py} -c \"print('   ')\"")
+
+    pid_file = tmp_path / "grandchild.pid"
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError, match="timed out"):
+            await pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys, time; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{pid_file.as_posix()}').write_text(str(p.pid), encoding='utf-8'); "
+                'time.sleep(30)"',
+                timeout_s=1.5,
+            )
+        assert time.monotonic() - started < 10.0
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _proc.process_alive(grandchild_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _proc.process_alive(grandchild_pid)
+    finally:
+        if pid_file.exists():
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if _proc.process_alive(grandchild_pid):
+                with contextlib.suppress(psutil.Error, OSError):
+                    psutil.Process(grandchild_pid).kill()
+
+    exited_pid_file = tmp_path / "exited_parent_child.pid"
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError, match="timed out"):
+            await pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{exited_pid_file.as_posix()}').write_text("
+                "str(p.pid), encoding='utf-8')\"",
+                timeout_s=1.5,
+            )
+        assert time.monotonic() - started < 10.0
+        orphan_pid = int(exited_pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _proc.process_alive(orphan_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _proc.process_alive(orphan_pid)
+    finally:
+        if exited_pid_file.exists():
+            orphan_pid = int(exited_pid_file.read_text(encoding="utf-8").strip())
+            if _proc.process_alive(orphan_pid):
+                with contextlib.suppress(psutil.Error, OSError):
+                    psutil.Process(orphan_pid).kill()
+
+
+@pytest.mark.windows_only
+def test_claude_bridge_accepts_long_path_when_tempdir_is_short_alias(tmp_path: Path) -> None:
+    """Claude bridge normalizes an 8.3 short TEMP root to match resolved long bridge paths."""
+    import ctypes
+
+    long_temp = (tmp_path / "long_temp_directory_name").resolve()
+    long_temp.mkdir()
+    buf = ctypes.create_unicode_buffer(1024)
+    kernel32 = ctypes.windll.kernel32
+    length = kernel32.GetShortPathNameW(str(long_temp), buf, len(buf))
+    short_temp = buf.value if length else ""
+    if not short_temp or short_temp == str(long_temp):
+        pytest.skip("volume does not expose an 8.3 short alias for temp paths")
+
+    target = long_temp / f"omnigent-{_platform.stable_user_id()}" / "claude-native" / "case"
+    env = {**os.environ, "TEMP": short_temp, "TMP": short_temp}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; "
+            "from omnigent.harnesses.claude_native import bridge; "
+            f"bridge._ensure_secure_dir(Path(r'{target}'))",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert target.is_dir()

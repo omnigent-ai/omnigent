@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import TracebackType
@@ -103,7 +104,9 @@ class _HeartbeatStreamResponse:
 
 
 @pytest.mark.asyncio
-async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
+async def test_runner_relay_ready_waits_for_runner_heartbeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """
     Omnigent relay readiness is set only after the runner stream heartbeat.
 
@@ -115,6 +118,18 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
     """
     from omnigent.server.routes import sessions as sessions_module
 
+    closed: list[bool] = []
+    original_aiter_text = httpx.Response.aiter_text
+
+    async def tracked_aiter_text(response, chunk_size=None):
+        try:
+            async for chunk in original_aiter_text(response, chunk_size):
+                yield chunk
+        finally:
+            closed.append(True)
+
+    # Observe the actual HTTP text generator while the real relay consumes it.
+    monkeypatch.setattr(httpx.Response, "aiter_text", tracked_aiter_text)
     sessions_module._runner_relay_tasks.clear()
     release = asyncio.Event()
     requests: list[httpx.Request] = []
@@ -167,6 +182,7 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
                 )
                 if handle is not None:
                     await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
+                    assert closed == [True]
                 sessions_module._runner_relay_tasks.clear()
 
     ready_row = next(row for row in rows if row["event_name"] == "runner_stream_ready")
@@ -297,6 +313,92 @@ class _ScriptedRunnerClient:
         """
         del method, path, timeout
         return _ScriptedStreamResponse(self._release, self._events)
+
+
+@pytest.mark.parametrize(
+    "wire",
+    [
+        "",
+        "\n",
+        "\n\n\n\n\n",
+        "data: first\n\ndata: second\n\nunfinished\n",
+        ": keepalive\n\nno data\n\ndata: {invalid}\n\n",
+        'data: {"text": "\\n\\n and \u03bb"}\n\n',
+        "data: first\r\n\r\ndata: second\n\n",
+    ],
+)
+def test_runner_relay_framing_preserves_chunk_boundaries(wire: str) -> None:
+    from omnigent.server.routes._sessions.orchestration import _runner_sse_frames
+
+    expected = wire.split("\n\n")
+    chunkings = [[wire[:split], "", wire[split:]] for split in range(len(wire) + 1)]
+    chunkings.append(list(wire))
+    for chunks in chunkings:
+        fragments: list[str] = []
+        frames = [frame for chunk in chunks for frame in _runner_sse_frames(chunk, fragments)]
+        assert frames == expected[:-1]
+        assert "".join(fragments) == expected[-1]
+
+
+@pytest.mark.parametrize("chunk_size", [128, 4096])
+@pytest.mark.asyncio
+async def test_runner_relay_framing_search_is_linear(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    """A fragmented large frame must not rescan its growing prefix on every chunk."""
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    searched_characters = 0
+
+    class SearchCountingText(str):
+        def __add__(self, other: str) -> SearchCountingText:
+            return SearchCountingText(super().__add__(other))
+
+        def __radd__(self, other: str) -> SearchCountingText:
+            return SearchCountingText(other + str(self))
+
+        def find(self, sub: str, start: int = 0) -> int:
+            nonlocal searched_characters
+            position = super().find(sub, start)
+            searched_characters += (
+                len(self) - start if position < 0 else position + len(sub) - start
+            )
+            return position
+
+        def __contains__(self, sub: str) -> bool:
+            return self.find(sub) >= 0
+
+        def partition(self, sep: str) -> tuple[str, str, str]:
+            self.find(sep)
+            before, separator, after = super().partition(sep)
+            return (
+                SearchCountingText(before),
+                SearchCountingText(separator),
+                SearchCountingText(after),
+            )
+
+    wire = (
+        "data: "
+        + json.dumps({"type": "session.heartbeat", "padding": "x" * (256 * 1024)})
+        + "\n\n"
+        + "data: [DONE]\n\n"
+    )
+
+    async def fragmented_text(self: _ScriptedStreamResponse) -> AsyncIterator[str]:
+        for offset in range(0, len(wire), chunk_size):
+            yield SearchCountingText(wire[offset : offset + chunk_size])
+
+    monkeypatch.setattr(_ScriptedStreamResponse, "aiter_text", fragmented_text)
+    ready = asyncio.Event()
+    await _relay_runner_stream_once(
+        "framing-search",
+        cast(httpx.AsyncClient, _ScriptedRunnerClient(asyncio.Event(), [])),
+        conversation_store=None,  # type: ignore[arg-type]
+        ready=ready,
+    )
+    assert ready.is_set()
+    print(f"chunk_size={chunk_size} input_chars={len(wire)} searched_chars={searched_characters}")
+    assert searched_characters <= 2 * len(wire)
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
@@ -3407,6 +3509,204 @@ async def test_mark_runner_sessions_offline_only_fails_interrupted_turns(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_code", ["runner_process_crash", "runner_disconnected"])
+@pytest.mark.parametrize("parked", [False, True], ids=["repark-gap", "held-poll"])
+@pytest.mark.parametrize("replacement", [False, True], ids=["no-replacement", "new-prompt"])
+async def test_runner_crash_expires_only_claude_mcp_prompts(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, error_code: str, parked: bool, replacement: bool
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.runtime import pending_elicitations, session_stream
+    from omnigent.server import session_live_state
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import ErrorDetail
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(runner_id="runner-offline")
+    store.set_session_live_status(conv.id, "waiting")
+    snapshot = store.get_conversation(conv.id)
+    assert snapshot is not None
+    session_live_state.configure(store)
+    claude_id = "elicit_claude_" + "a" * 32
+    replacement_id = "elicit_claude_" + "b" * 32
+    other_id = "elicit_other"
+    future = asyncio.get_running_loop().create_future()
+    if parked:
+        sessions_module._harness_elicitation_registry[claude_id] = future
+        sessions_module._harness_elicitation_owners[claude_id] = conv.id
+    for elicitation_id, policy in (
+        (claude_id, "claude_native_mcp_elicitation"),
+        (other_id, "another_harness"),
+    ):
+        session_stream.publish(
+            conv.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": elicitation_id,
+                "params": {"mode": "form", "message": "Choose", "policy_name": policy},
+            },
+        )
+    resolve = orchestration._resolve_elicitation
+    publish_resolved = orchestration._publish_elicitation_resolved
+
+    def publish_after_replacement(*args, **kwargs):
+        publish_resolved(*args, **kwargs)
+        if replacement:
+            session_stream.publish(
+                conv.id,
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": replacement_id,
+                    "params": {
+                        "mode": "form",
+                        "message": "New prompt",
+                        "policy_name": "claude_native_mcp_elicitation",
+                    },
+                },
+            )
+
+    monkeypatch.setattr(orchestration, "_publish_elicitation_resolved", publish_after_replacement)
+    try:
+        await sessions_module._mark_runner_sessions_offline(
+            [snapshot], ErrorDetail(code=error_code, message="Runner stopped."), store
+        )
+        remaining = {e["elicitation_id"] for e in pending_elicitations.snapshot_for(conv.id)}
+        if error_code == "runner_process_crash":
+            assert remaining == ({other_id, replacement_id} if replacement else {other_id})
+            if parked:
+                assert future.result().action == "cancel"
+            with pytest.raises(OmnigentError) as exc:
+                await resolve(
+                    conv.id, {"elicitation_id": claude_id, "action": "accept"}, None, store
+                )
+            assert exc.value.code == ErrorCode.CONFLICT
+            tombstone = sessions_module._harness_pre_resolved_elicitations[claude_id]
+            assert tombstone.result.action == "cancel"
+            assert tombstone.expired_on_runner_crash
+            fingerprint = sessions_module._harness_elicitation_request_fingerprint(
+                sessions_module.ElicitationRequestParams(
+                    mode="form", message="Choose", policy_name="claude_native_mcp_elicitation"
+                )
+            )
+            assert (
+                sessions_module._consume_pre_resolved_harness_elicitation(
+                    conv.id, claude_id, fingerprint
+                )
+                is tombstone
+            )
+        else:
+            assert remaining == {claude_id, other_id}
+            assert not future.done()
+    finally:
+        session_live_state.configure(None)
+        sessions_module._session_status_cache.pop(conv.id, None)
+        session_stream.close(conv.id)
+        pending_elicitations.resolve(conv.id, claude_id)
+        pending_elicitations.resolve(conv.id, other_id)
+        pending_elicitations.resolve(conv.id, replacement_id)
+        sessions_module._harness_elicitation_registry.pop(claude_id, None)
+        sessions_module._harness_elicitation_owners.pop(claude_id, None)
+        sessions_module._harness_pre_resolved_elicitations.pop(claude_id, None)
+
+
+@pytest.mark.asyncio
+async def test_runner_crash_fences_all_forms_before_ancestor_fanout(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.runtime import pending_elicitations, session_stream
+    from omnigent.server import session_live_state
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import ErrorDetail
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(runner_id="runner-offline")
+    store.set_session_live_status(conv.id, "waiting")
+    snapshot = store.get_conversation(conv.id)
+    assert snapshot is not None
+    session_live_state.configure(store)
+    ids = ["elicit_claude_" + char * 32 for char in ("a", "b")]
+    for elicitation_id in ids:
+        session_stream.publish(
+            conv.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": elicitation_id,
+                "params": {
+                    "mode": "form",
+                    "message": "Choose",
+                    "policy_name": "claude_native_mcp_elicitation",
+                },
+            },
+        )
+    fanout_started = threading.Event()
+    release_fanout = threading.Event()
+
+    def block_fanout(*args):
+        fanout_started.set()
+        release_fanout.wait(timeout=10)
+
+    monkeypatch.setattr(orchestration, "_publish_elicitation_resolved_to_ancestors", block_fanout)
+    sweep = asyncio.create_task(
+        sessions_module._mark_runner_sessions_offline(
+            [snapshot], ErrorDetail(code="runner_process_crash", message="Runner stopped."), store
+        )
+    )
+    try:
+        assert await asyncio.to_thread(fanout_started.wait, 5)
+        assert not pending_elicitations.snapshot_for(conv.id)
+        with pytest.raises(OmnigentError) as exc:
+            await orchestration._resolve_elicitation(
+                conv.id, {"elicitation_id": ids[1], "action": "accept"}, None, store
+            )
+        assert exc.value.code == ErrorCode.CONFLICT
+        assert sessions_module._harness_pre_resolved_elicitations[ids[1]].result.action == "cancel"
+    finally:
+        release_fanout.set()
+        await sweep
+        session_live_state.configure(None)
+        sessions_module._session_status_cache.pop(conv.id, None)
+        session_stream.close(conv.id)
+        for elicitation_id in ids:
+            pending_elicitations.resolve(conv.id, elicitation_id)
+            sessions_module._harness_pre_resolved_elicitations.pop(elicitation_id, None)
+
+
+def test_runner_crash_preserves_an_already_recorded_verdict() -> None:
+    from omnigent.runtime import pending_elicitations, session_stream
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import ElicitationResult
+
+    session_id = "conv_existing_verdict"
+    elicitation_id = "elicit_claude_" + "a" * 32
+    session_stream.publish(
+        session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "params": {
+                "mode": "form",
+                "message": "Choose",
+                "policy_name": "claude_native_mcp_elicitation",
+            },
+        },
+    )
+    previous = sessions_module._PreResolvedHarnessElicitation(
+        session_id=session_id, created_at=time.time(), result=ElicitationResult(action="accept")
+    )
+    sessions_module._harness_pre_resolved_elicitations[elicitation_id] = previous
+    try:
+        assert orchestration._cancel_crashed_claude_mcp_elicitations(session_id) == []
+        assert sessions_module._harness_pre_resolved_elicitations[elicitation_id] is previous
+    finally:
+        pending_elicitations.resolve(session_id, elicitation_id)
+        sessions_module._harness_pre_resolved_elicitations.pop(elicitation_id, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cached", [False, True], ids=["persisted", "cached"])
 @pytest.mark.parametrize("fail_idle_top_level", [False, True])
 async def test_offline_sweep_preserves_existing_failure(
@@ -4710,3 +5010,157 @@ async def test_relay_persists_recoverable_turn_and_terminal_fence(
         return
     assert state.response_id == "turn"
     assert state.phase == ("active" if outcome in {"unfinished", "idle"} else "stopped")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending", ["completed", "failed", "cancelled", "incomplete", "idle", "sticky-idle", "handoff"]
+)
+async def test_active_response_opener_is_immutable_and_cleared(db_uri: str, ending: str) -> None:
+    import uuid
+
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.helpers import _publish_status
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from tests._helpers.statements import recorded_statements
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    opener = await _forward_user_input(store, session.id)
+    replacement = uuid.uuid4().hex
+    response_id = f"resp_{uuid.uuid4().hex}"
+    cache = getattr(common, "_session_response_opener_cache", {})
+    try:
+        with recorded_statements(db_uri) as statements:
+            await _deliver_runner_events(
+                store,
+                session.id,
+                [
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": response_id},
+                        "persisted_item_id": opener,
+                    },
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": response_id},
+                        "persisted_item_id": replacement,
+                    },
+                ],
+            )
+        assert cache.get(session.id) == (response_id, opener)
+        assert not statements, statements
+        if ending == "handoff":
+            _relinquish_session_live_state(session.id)
+        elif ending in {"idle", "sticky-idle"}:
+            if ending == "sticky-idle":
+                _publish_status(session.id, "failed", persist_live_status=False)
+                await _deliver_runner_events(
+                    store,
+                    session.id,
+                    [
+                        {
+                            "type": "response.in_progress",
+                            "response": {"id": response_id},
+                            "persisted_item_id": opener,
+                        }
+                    ],
+                )
+            _publish_status(session.id, "idle", persist_live_status=False)
+        else:
+            await _deliver_runner_events(
+                store,
+                session.id,
+                [
+                    {
+                        "type": f"response.{ending}",
+                        "response": {"id": response_id, "status": ending},
+                    }
+                ],
+            )
+        assert cache.get(session.id) is None
+    finally:
+        _relinquish_session_live_state(session.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echo", [None, "not-an-id", "g" * 32, "a" * 33, 123])
+async def test_new_response_replaces_the_old_opener_without_inheriting_it(
+    db_uri: str, echo: Any
+) -> None:
+
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    opener = await _forward_user_input(store, session.id)
+    cache = getattr(common, "_session_response_opener_cache", {})
+    try:
+        await _deliver_runner_events(
+            store,
+            session.id,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_first"},
+                    "persisted_item_id": opener,
+                }
+            ],
+        )
+        assert cache.get(session.id) == ("resp_first", opener)
+        await _forward_user_input(store, session.id, stable_id=opener)
+        await _deliver_runner_events(
+            store,
+            session.id,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_next"},
+                    "persisted_item_id": echo,
+                },
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_next"},
+                    "persisted_item_id": opener,
+                },
+            ],
+        )
+        assert cache.get(session.id) == ("resp_next", None)
+    finally:
+        _relinquish_session_live_state(session.id)
+
+
+@pytest.mark.asyncio
+async def test_forwarded_opener_ids_are_bounded_and_consumed(db_uri: str) -> None:
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    try:
+        ids = [await _forward_user_input(store, session.id) for _ in range(17)]
+        forwarded = getattr(common, "_session_forwarded_input_ids", {}).get(session.id)
+        assert forwarded is not None and list(forwarded) == ids[-16:]
+        for response_id, item_id, expected in (
+            ("resp_evicted", ids[0], None),
+            ("resp_accepted", ids[-1], ids[-1]),
+            ("resp_consumed", ids[-1], None),
+        ):
+            await _deliver_runner_events(
+                store,
+                session.id,
+                [
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": response_id},
+                        "persisted_item_id": item_id,
+                    }
+                ],
+            )
+            assert common._session_response_opener_cache.get(session.id) == (response_id, expected)
+    finally:
+        _relinquish_session_live_state(session.id)

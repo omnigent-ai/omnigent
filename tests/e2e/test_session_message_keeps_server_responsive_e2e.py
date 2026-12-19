@@ -76,9 +76,9 @@ from omnigent.cli import main
 main()
 """
 _AGENT_READ_DELAY_S = 1.0
-# A posted message reads the agent several times, so the post takes several
-# seconds at this delay. A healthy call answers in milliseconds meanwhile; with
-# the reads on the event loop, an overlapping call waits for one or two of them.
+# A posted message reads the agent once, so the post takes about one delay. A
+# healthy call answers in milliseconds meanwhile; with the read on the event
+# loop, an overlapping call waits for it.
 _MAX_PROBE_LATENCY_S = 0.5
 _MIN_PROBE_CALLS = 5
 # The reply waits until the test has switched the fault off, so the turn's own
@@ -184,7 +184,7 @@ def test_a_message_posted_while_agent_reads_are_slow_keeps_other_requests_fast(
 
         # Positive evidence: the slow reads really ran, and the message became a turn.
         posted.raise_for_status()
-        assert ended - started >= 3 * _AGENT_READ_DELAY_S, ended - started
+        assert ended - started >= _AGENT_READ_DELAY_S, ended - started
         turn = poll_session_until_terminal(
             client,
             session_id=session_id,

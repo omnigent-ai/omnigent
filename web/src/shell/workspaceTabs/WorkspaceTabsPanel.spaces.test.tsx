@@ -322,7 +322,7 @@ describe("space tabs in the tabs sidebar", () => {
     const { rerender, props } = renderPanel({ onMaximizeKeepingSidebar });
     await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
 
-    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true, keepSidebar: true }));
+    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true }));
     await waitFor(() =>
       expect(within(workspaceTabs()).getByRole("tab", { name: /Board/ })).toHaveAttribute(
         "aria-selected",
@@ -351,7 +351,7 @@ describe("space tabs in the tabs sidebar", () => {
     const onMaximizeKeepingSidebar = vi.fn();
     renderPanel({ placement: "drawer", onToggleMaximized, onMaximizeKeepingSidebar });
     await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
-    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true, keepSidebar: true }));
+    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true }));
     expect(await screen.findByText("shows Board")).toBeInTheDocument();
     expect(within(workspaceTabs()).getByRole("tab", { name: /Board/ })).toHaveAttribute(
       "aria-selected",
