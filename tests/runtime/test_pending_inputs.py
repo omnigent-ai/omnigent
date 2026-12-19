@@ -31,6 +31,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -446,11 +447,23 @@ def test_dispatch_keeps_commands_raw_unless_attachments_make_them_prompts(
 
 
 @pytest.mark.parametrize(
-    ("length", "neutralized", "form"),
-    [(4096, True, True), (4097, True, None), (4097, False, False)],
+    ("length", "block_count", "neutralized", "form"),
+    [
+        (4095, 2, True, True),
+        (4096, 2, True, None),
+        (4097, 2, True, None),
+        (4097, 2, False, False),
+        (0, 16, True, True),
+        (0, 17, True, None),
+        (0, 1024, True, None),
+    ],
 )
 def test_dispatch_bounds_classification_across_text_blocks(
-    monkeypatch: pytest.MonkeyPatch, length: int, neutralized: bool, form: bool | None
+    monkeypatch: pytest.MonkeyPatch,
+    length: int,
+    block_count: int,
+    neutralized: bool,
+    form: bool | None,
 ) -> None:
     scanned: list[int] = []
     classify = pending_inputs.is_command_text
@@ -460,13 +473,20 @@ def test_dispatch_bounds_classification_across_text_blocks(
         return classify(text, claude_commands=claude_commands)
 
     monkeypatch.setattr(pending_inputs, "is_command_text", classify_text)
-    content = [_text_block("x" * 2048), {"type": "text", "text": "x" * (length - 2048)}]
+    attachments = Mock(wraps=pending_inputs._attachment_count)
+    monkeypatch.setattr(pending_inputs, "_attachment_count", attachments)
+    content = [
+        _text_block("x" * (length // 2)),
+        {"type": "text", "text": "x" * (length - length // 2)},
+        *[_text_block("") for _ in range(block_count - 2)],
+    ]
     pending_id = pending_inputs.record("conv", content)
     pending_inputs.set_text_neutralized("conv", pending_id, neutralized)
 
     drained = pending_inputs.resolve_oldest("conv")
 
-    assert scanned == ([length + 1] if form is True else [])
+    assert scanned == ([length + block_count - 1] if form is True else [])
+    assert attachments.call_count == (1 if form is True else 0)
     assert drained is not None and drained.text_neutralized is form
 
 

@@ -7377,6 +7377,7 @@ async def test_kiro_native_dispatch_forwards_without_persisting(
         assert result.pending_id is not None
         assert result.pending_id.startswith("pending_")
         token = pending_inputs.notice_token_for(conv.id, result.pending_id)
+        assert isinstance(token, str) and token
         assert (token == _SavedInput.notice_token) == (startup_input is not None)
         assert [call[0] for call in client.post_json_calls] == [
             "/v1/sessions/823dbd1aab969b5a813fac59bb977a77/resources/terminals",

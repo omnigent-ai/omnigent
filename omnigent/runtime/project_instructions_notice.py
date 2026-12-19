@@ -139,12 +139,17 @@ def session_nonce(session_id: str, launch: str, data_dir: Path | None = None) ->
     return hmac.new(_install_key(data_dir), message, hashlib.sha256).hexdigest()[:32]
 
 
+def has_factory_project_instructions(text: str | None) -> bool:
+    """Whether the saved text includes Factory's project notice heading."""
+    return bool(text and _FACTORY_TEXT.search(text) is not None)
+
+
 def with_update_channel_note(text: str | None, nonce: str) -> str | None:
     """Append the note naming the launch's nonce when a launch carries Factory project text.
 
     Other launch text, such as a fork environment's, is returned unchanged.
     """
-    if not text or _FACTORY_TEXT.search(text) is None:
+    if not has_factory_project_instructions(text):
         return text or None
     note = (
         "Omnigent may later send this session's current project instructions through its "

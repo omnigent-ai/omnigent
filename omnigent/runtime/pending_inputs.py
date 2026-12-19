@@ -135,6 +135,7 @@ _TTL_S: float = 600.0
 # real queue: nobody sends this many messages within the TTL with none echoed
 # back.
 _MAX_ENTRIES_PER_CONVERSATION = 64
+_MAX_DISPATCH_COMMAND_BLOCKS = 16
 _MAX_DISPATCH_COMMAND_TEXT_LENGTH = 4096
 
 # One attachment reference line a native executor prepends to a pasted message
@@ -635,7 +636,11 @@ def set_text_neutralized(conversation_id: str, pending_id: str, neutralized: boo
         if not neutralized:
             entry.text_neutralized = False
             return
+        if len(entry.content) > _MAX_DISPATCH_COMMAND_BLOCKS:
+            entry.text_neutralized = None
+            return
         text_length = 0
+        text_block_count = 0
         for block in entry.content:
             if not isinstance(block, dict):
                 continue
@@ -643,6 +648,8 @@ def set_text_neutralized(conversation_id: str, pending_id: str, neutralized: boo
                 text = block.get("text")
                 if isinstance(text, str):
                     text_length += len(text)
+                    text_block_count += 1
+        text_length += max(0, text_block_count - 1)
         if text_length > _MAX_DISPATCH_COMMAND_TEXT_LENGTH:
             # Long inputs stay unknown to avoid scanning their text on the server loop.
             entry.text_neutralized = None

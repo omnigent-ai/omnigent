@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import logging
 import secrets
 import threading
 from collections.abc import Iterator
@@ -28,9 +29,12 @@ import cachetools
 from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
+    has_factory_project_instructions,
     session_nonce,
     with_update_channel_note,
 )
+
+_logger = logging.getLogger(__name__)
 
 _latest: dict[str, str] = {}
 _latest_skills: dict[str, frozenset[str]] = {}
@@ -124,7 +128,16 @@ def launch_session_instructions(session_id: str, *, prompt_channel: bool = True)
     """
     text = latest_session_instructions(session_id)
     supported = prompt_channel and session_id in _notice_servers
-    nonce = session_nonce(session_id, secrets.token_hex(16)) if supported else None
+    nonce = None
+    if supported and has_factory_project_instructions(text):
+        try:
+            nonce = session_nonce(session_id, secrets.token_hex(16))
+        except OSError as error:
+            _logger.warning(
+                "Could not initialize project instructions notice key (%s); "
+                "launch will continue without the update channel",
+                type(error).__name__,
+            )
     noted = with_update_channel_note(text, nonce) if nonce else text
     remember_launched_instructions(session_id, text, prompt=noted != text)
     if nonce is not None and noted != text:

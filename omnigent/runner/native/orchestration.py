@@ -7748,7 +7748,7 @@ async def _auto_create_antigravity_terminal(
     )
     try:
         with launch_note_install(session_id):
-            await asyncio.to_thread(write_agent_instructions, bridge_dir, startup_instructions)
+            await to_thread_joined(write_agent_instructions, bridge_dir, startup_instructions)
     except (OSError, ValueError) as error:
         _logger.warning(
             "Could not write Antigravity startup instructions (%s); terminal launch will continue",
