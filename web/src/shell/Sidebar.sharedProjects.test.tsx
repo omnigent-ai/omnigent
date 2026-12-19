@@ -19,6 +19,7 @@ import { resetLandingDraft } from "./NewChatDialog";
 import { FACTORY_SHARED_PROJECT_KEY, useFactoryProject } from "@/projectHome/useFactoryProject";
 import { Sidebar } from "./Sidebar";
 import { SIDEBAR_ACTIVE_HIGHLIGHT } from "./sidebarStyles";
+import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "./sidebarNav";
 
 const activeHighlight = SIDEBAR_ACTIVE_HIGHLIGHT.split(" ");
 
@@ -216,8 +217,12 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
   const view = render(sidebar());
   const updateDefault = (enabled: boolean) =>
     view.rerender(sidebar({ sidebar_owner_filter_all_default: enabled }));
-  const remount = () => {
+  const remount = (cold = false) => {
     view.unmount();
+    if (cold) {
+      client.clear();
+      client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    }
     render(sidebar());
   };
   return { own, other, mine, theirs, namesake, sharing, remount, updateDefault };
@@ -317,8 +322,11 @@ it.each([true, false])(
   },
 );
 
-it("expands and collapses owned and shared folders together", async () => {
-  const { own, other } = renderSharedProjects("all", true);
+it("expands only owned folders and collapses manually opened shared folders", async () => {
+  const { own, other, sharing, remount } = renderSharedProjects("all", true);
+  const sharedKey = `shared-project:${other.id}`;
+  const savedExpansion = () =>
+    JSON.parse(localStorage.getItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY) ?? "[]") as string[];
   await screen.findByTitle(`Shared project: ${other.name}`);
   const openMenu = () =>
     fireEvent.pointerDown(screen.getByRole("button", { name: "Project list actions" }), {
@@ -329,14 +337,28 @@ it("expands and collapses owned and shared folders together", async () => {
   fireEvent.click(screen.getByTestId("expand-all-projects"));
   expect(screen.getByRole("button", { name: own.name })).toHaveAttribute("aria-expanded", "true");
   expect(
-    screen.getByRole("button", { name: `Collapse shared project ${other.name}` }),
-  ).toHaveAttribute("aria-expanded", "true");
+    screen.getByRole("button", { name: `Expand shared project ${other.name}` }),
+  ).toHaveAttribute("aria-expanded", "false");
+  expect(savedExpansion()).toContain(own.name);
+  expect(savedExpansion()).not.toContain(sharedKey);
+  expect(sharing.identityRequests).toEqual([]);
+  remount(true);
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  expect(screen.getByRole("button", { name: own.name })).toHaveAttribute("aria-expanded", "true");
+  expect(
+    screen.getByRole("button", { name: `Expand shared project ${other.name}` }),
+  ).toHaveAttribute("aria-expanded", "false");
+  expect(sharing.identityRequests).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
+  await waitFor(() => expect(sharing.identityRequests).toHaveLength(1));
+  expect(savedExpansion()).toContain(sharedKey);
   openMenu();
   fireEvent.click(screen.getByTestId("collapse-all-projects"));
   expect(screen.getByRole("button", { name: own.name })).toHaveAttribute("aria-expanded", "false");
   expect(
     screen.getByRole("button", { name: `Expand shared project ${other.name}` }),
   ).toHaveAttribute("aria-expanded", "false");
+  expect(savedExpansion()).toEqual([]);
 });
 
 it("drops a session on its owned folder when a shared folder has the same name", async () => {

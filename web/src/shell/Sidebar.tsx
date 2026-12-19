@@ -4131,9 +4131,10 @@ function ConversationList({
   );
 
   const expandAllProjects = useCallback((allNames: string[]) => {
-    setExpandedProjects(() => {
-      writeExpandedProjectSections(allNames);
-      return allNames;
+    setExpandedProjects((previous) => {
+      const next = [...new Set([...previous, ...allNames])];
+      writeExpandedProjectSections(next);
+      return next;
     });
   }, []);
   const collapseAllProjects = useCallback(() => {
@@ -4494,7 +4495,7 @@ function ConversationList({
     saveOrder.mutate(order === "manual" ? restored : null);
   };
   const runProjectExpansion = (id: ProjectExpansionId) => {
-    if (id === "expand-all") expandAllProjects(projectNamesInList);
+    if (id === "expand-all") expandAllProjects(sections.projectGroups.map((group) => group.name));
     else collapseAllProjects();
   };
   // ⌘K's rows run what the controls would run now, not what they ran when the rows were built.
