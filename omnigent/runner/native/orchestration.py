@@ -10741,6 +10741,7 @@ async def _auto_create_claude_terminal(
     # A pick the provider cannot serve is dropped only once the fallback
     # terminal is actually up, so a failed launch never loses it.
     reset_pick_after_launch = False
+    unserved_pick: str | None = None
     # Explicit launches (model-flows design §4): consult the shared catalog
     # only when it can change the outcome — to validate an explicit request,
     # or to resolve a Default launch that would otherwise pass no ``--model``
@@ -10888,6 +10889,7 @@ async def _auto_create_claude_terminal(
                         extra={"session_id": session_id},
                     )
                     launch_model = unpinned_launch_model
+                    unserved_pick = pick
         if launch_model is None and launch_catalog:
             # A Default resume keeps its reported model while a fresh catalog offers it.
             resumed_model: str | None = None
@@ -11427,6 +11429,16 @@ async def _auto_create_claude_terminal(
     timings.mark("tmux_launch")
     if reset_pick_after_launch:
         await _clear_session_model_override(session_id, server_client)
+    if unserved_pick is not None:
+        await _post_native_launch_notice(
+            session_id=session_id,
+            server_client=server_client,
+            code="claude_native_model_unavailable",
+            notice=(
+                f"{unserved_pick} isn't available on this host; "
+                f"using {launch_model or 'the default model'}."
+            ),
+        )
     # Surface the terminal on the live SSE stream so an already-connected
     # web UI enables the Terminal toggle immediately. The required-terminal
     # launch helper registers the resource and starts the activity watcher but

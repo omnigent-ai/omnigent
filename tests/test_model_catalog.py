@@ -132,6 +132,7 @@ def test_managed_claude_gateway_uses_native_catalog(
     )
     monkeypatch.setattr(model_catalog_store, "_data_dir", lambda: tmp_path)
     model_id = "system.ai.claude-sonnet-5-5[1m]"
+    gateway_model_id = "system.ai.gemini-4-neon[1m]"
     fingerprint = claude_catalog_fingerprint(None)
     if cache_state != "missing":
         model_catalog_store.write_catalog(
@@ -140,6 +141,7 @@ def test_managed_claude_gateway_uses_native_catalog(
             [
                 {"id": "sonnet", "model": model_id, "isDefault": True},
                 {"id": model_id, "model": model_id},
+                {"id": gateway_model_id, "model": gateway_model_id},
             ],
         )
         if cache_state == "stale":
@@ -155,7 +157,7 @@ def test_managed_claude_gateway_uses_native_catalog(
     assert listing.source == ("static" if cache_state == "missing" else "cli")
     assert listing.verified is (cache_state == "fresh")
     assert [model.id for model in listing.models] == (
-        [] if cache_state == "missing" else [model_id]
+        [] if cache_state == "missing" else [model_id, gateway_model_id]
     )
     assert "no usable model provider" not in listing.note
 
