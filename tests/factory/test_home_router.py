@@ -60,6 +60,11 @@ async def test_the_linked_space_routes_to_the_live_lead_session(linked, db_uri: 
         "omnigent_conversation_metadata",
         "conversation_labels",
     ]
+    # Closing the router session ends its routing, without any other change to the project.
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        ids["lead"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
+    )
+    assert _resolve(app, ids) is None
     # Another Space, on the same project, reads the project row and nothing after it.
     other = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
     with recorded_statements(db_uri) as statements:
@@ -101,12 +106,4 @@ async def test_a_viewer_other_than_the_owner_reads_only_the_project_row(
 async def test_a_project_shared_with_an_editor_is_not_routed(linked, db_uri: str) -> None:
     app, ids = linked
     share_project(db_uri, ids["project"], BOB, LEVEL_EDIT)
-    assert _resolve(app, ids) is None
-
-
-async def test_a_closed_lead_session_is_not_routed(linked, db_uri: str) -> None:
-    app, ids = linked
-    SqlAlchemyConversationStore(db_uri).set_labels(
-        ids["lead"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
-    )
     assert _resolve(app, ids) is None

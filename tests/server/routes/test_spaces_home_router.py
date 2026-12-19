@@ -140,16 +140,3 @@ async def test_a_router_within_the_budget_is_routed(
         for index in range(50):
             permissions.grant(f"reader-{index}@example.com", ids["lead"], LEVEL_READ)
         assert (await _lookup(client, ids))["home_session_id"] == ids["lead"]
-
-
-async def test_the_router_labels_are_read_only_through_the_key_projection(
-    runtime_init: None, db_uri: str, tmp_path: Path
-) -> None:
-    app = home_space_app(db_uri, tmp_path)
-    async with _journey(app) as client:
-        ids = await home_project(client, app, db_uri)
-        with recorded_statements(db_uri) as statements:
-            answer = await _lookup(client, ids)
-    assert answer["home_session_id"] == ids["lead"]
-    label_reads = [s for s in _reads(statements) if "conversation_labels" in s]
-    assert label_reads and all('"key" IN (' in s for s in label_reads), label_reads

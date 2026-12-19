@@ -805,9 +805,6 @@ def viewer_can_read_session(
     session_id: str,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
-    *,
-    conversation: Any = None,
-    label_keys: tuple[str, ...] | None = None,
 ) -> bool:
     """Whether the viewer may show a space beside a session, or make it the space session.
 
@@ -823,13 +820,7 @@ def viewer_can_read_session(
         return True
     try:
         return check_session_access(
-            user_id,
-            session_id,
-            LEVEL_READ,
-            permission_store,
-            conversation_store,
-            conversation,
-            label_keys=label_keys,
+            user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
     except (OmnigentError, ValueError):
         return False
@@ -1752,21 +1743,13 @@ def create_spaces_router(
             )
 
         def can_take_home(conversation: Any, project_input_checked: bool) -> bool:
-            # The Home router's test, on the conversation the lookup already loaded: readable,
-            # and owner-private on a bounded grant scan (a scan past its budget refuses it). Its
+            # The Home router's test, on the conversation the lookup already loaded: owner-private
+            # on a bounded grant scan (a scan past its budget refuses it). Owning the session
+            # implies reading it, so the owner check also stands in for the read check. Its
             # project's input was checked by the lookup when project_input_checked is set.
             if auth_provider is None or permission_store is None or user_id == RESERVED_USER_LOCAL:
                 return True
             try:
-                if not viewer_can_read_session(
-                    user_id,
-                    conversation.id,
-                    permission_store,
-                    conversation_store,
-                    conversation=conversation,
-                    label_keys=HOME_SESSION_LABEL_KEYS,
-                ):
-                    return False
                 require_owned_session(
                     conversation.id,
                     user_id,
