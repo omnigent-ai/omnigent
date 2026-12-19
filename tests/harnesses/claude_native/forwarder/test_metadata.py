@@ -1202,9 +1202,7 @@ async def test_forward_pane_signals_fails_and_interrupts_a_rejected_api_retry(
             state=hook_state,
             retry_tracker=forwarder._PostRetryTracker(),
             dedupe=dedupe,
-            task_subjects={},
-            task_statuses={},
-            task_order=[],
+            task_list=forwarder.ClaudeTaskList(),
         )
 
     async def _poll(pane: str) -> None:
@@ -1352,9 +1350,7 @@ async def test_forward_pane_signals_interrupts_a_rejected_api_retry_only_after_r
                 state=state,
                 retry_tracker=forwarder._PostRetryTracker(),
                 dedupe=dedupe,
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
             )
 
         record_hook_event(

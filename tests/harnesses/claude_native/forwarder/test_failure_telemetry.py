@@ -201,9 +201,7 @@ async def test_category_only_failure_retains_current_api_error_after_restart(
                 state=forwarder.HookForwardState(event_cursor=0, byte_offset=0),
                 retry_tracker=forwarder._PostRetryTracker(),
                 dedupe=forwarder._ForwardDedupeState(),
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
                 response_id=response_id,
             )
 
@@ -350,9 +348,7 @@ async def _poll_hooks(
         state=state,
         retry_tracker=retry_tracker or forwarder._PostRetryTracker(),
         dedupe=dedupe,
-        task_subjects={},
-        task_statuses={},
-        task_order=[],
+        task_list=forwarder.ClaudeTaskList(),
         response_id=response_id,
     )
 
@@ -784,9 +780,7 @@ async def test_hook_category_and_identity_survive_retry(tmp_path: Path) -> None:
                 state=initial,
                 retry_tracker=forwarder._PostRetryTracker(),
                 dedupe=forwarder._ForwardDedupeState(),
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
                 response_id="resp_synthetic",
                 diagnostic_health=lambda: {
                     "diagnostic_capture_state": "disabled",
@@ -858,9 +852,7 @@ async def test_hook_telemetry_failure_does_not_block_status(
                 state=state,
                 retry_tracker=forwarder._PostRetryTracker(),
                 dedupe=forwarder._ForwardDedupeState(),
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
                 response_id="resp_synthetic",
             )
     assert state.event_cursor == 1

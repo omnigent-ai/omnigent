@@ -637,9 +637,7 @@ async def test_forward_status_events_stamps_response_id_on_idle(tmp_path: Path) 
             state=hook_state,
             retry_tracker=forwarder._PostRetryTracker(),
             dedupe=dedupe,
-            task_subjects={},
-            task_statuses={},
-            task_order=[],
+            task_list=forwarder.ClaudeTaskList(),
             response_id="resp_turn_1",
         )
 

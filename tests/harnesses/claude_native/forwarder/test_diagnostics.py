@@ -444,9 +444,7 @@ async def _forward_stop_edge(client: httpx.AsyncClient, bridge_dir: Path, sessio
         state=forwarder.HookForwardState(event_cursor=0, byte_offset=0),
         retry_tracker=forwarder._PostRetryTracker(),
         dedupe=forwarder._ForwardDedupeState(),
-        task_subjects={},
-        task_statuses={},
-        task_order=[],
+        task_list=forwarder.ClaudeTaskList(),
     )
 
 

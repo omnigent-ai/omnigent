@@ -455,9 +455,7 @@ async def _poll_completion_hooks(
             retry_tracker=tracker,
             compaction_retry_tracker=tracker,
             dedupe=forwarder._ForwardDedupeState(),
-            task_subjects={},
-            task_statuses={},
-            task_order=[],
+            task_list=forwarder.ClaudeTaskList(),
         )
 
 
@@ -681,9 +679,7 @@ async def test_permanently_missing_uuid_persists_sdk_fallback_and_unblocks_hooks
                 retry_tracker=hook_tracker,
                 compaction_retry_tracker=snapshot_tracker,
                 dedupe=forwarder._ForwardDedupeState(),
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
             )
 
         for attempt in range(3):

@@ -21,6 +21,7 @@ from omnigent.inner.executor import (
     INTERRUPTION_MARKER_TEXT,
     ExecutorConfig,
     ExecutorError,
+    SessionTodosReported,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -31,6 +32,9 @@ from omnigent.inner.executor import (
 from tests._helpers.live_server import terminate_process
 from tests._helpers.managed_mcp import expand_entry_value
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
+
+# Claude Code's checklist tools, always offered alongside Skill and ToolSearch.
+_CHECKLIST_TOOLS = ["TaskCreate", "TaskGet", "TaskUpdate", "TaskList", "TodoWrite"]
 
 
 @pytest.fixture
@@ -3503,8 +3507,10 @@ class TestStreamEventStreaming(unittest.TestCase):
             )
             # Skill remains available for configured skills; ToolSearch
             # keeps large MCP definitions deferred until they are needed.
-            self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch"])
+            self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch", *_CHECKLIST_TOOLS])
             self.assertEqual(query_calls[0]["env"]["ENABLE_TOOL_SEARCH"], "true")
+            # The Task tools stay on; the CLI offers TodoWrite only where they are off.
+            self.assertNotIn("CLAUDE_CODE_ENABLE_TASKS", query_calls[0]["env"])
             self.assertEqual(query_calls[0]["allowed_tools"], [])
             self.assertEqual(query_calls[1]["session_id"], "session-b")
             self.assertEqual(query_calls[2]["session_id"], "session-a")
@@ -3575,7 +3581,7 @@ class TestStreamEventStreaming(unittest.TestCase):
                 ]
             # OS operations route through sys_os_* MCP tools, not SDK
             # built-ins. Skill and ToolSearch do not widen OS access.
-            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch"])
+            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch", *_CHECKLIST_TOOLS])
             self.assertIn("mcp__omnigent__sleep", captured_options["allowed_tools"])
             self.assertNotIn("Bash", captured_options["allowed_tools"])
             self.assertIsInstance(events[-1], TurnComplete)
@@ -3643,7 +3649,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             # (Bash/Read/Edit/Write/Glob/Grep) stay absent — that's
             # what this test pins. Neither base tool widens the FS attack
             # surface.
-            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch"])
+            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch", *_CHECKLIST_TOOLS])
             self.assertEqual(captured_options["allowed_tools"], ["mcp__omnigent__sleep"])
             self.assertIsInstance(events[-1], TurnComplete)
 
@@ -6303,7 +6309,7 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
                 "",
             )
         ]
-        assert captured_options["tools"] == ["Skill", "ToolSearch", "Bash"]
+        assert captured_options["tools"] == ["Skill", "ToolSearch", *_CHECKLIST_TOOLS, "Bash"]
         expected_allowed = (
             ["mcp__omnigent__sys_ping"] if permission_mode in ("auto", "bypassPermissions") else []
         )
@@ -7404,6 +7410,182 @@ async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
             usages.append(turn.usage)
     await executor.close()
     return usages
+
+
+class _HookFires:
+    """A scripted point where the CLI runs the hook callbacks matching *payload*."""
+
+    def __init__(self, payload: dict) -> None:
+        self.payload = payload
+
+
+def _hook_firing_sdk(script: list[object]):
+    """Real SDK message types; the client replays *script*, firing hooks where it says."""
+    import re
+
+    import claude_agent_sdk as real_sdk
+
+    sdk = _scripted_usage_sdk([[]])
+
+    class _FakeSDK(sdk):
+        HookMatcher = real_sdk.HookMatcher
+
+        class ClaudeSDKClient(_SDKClient):
+            async def receive_response(self):
+                for step in script:
+                    if not isinstance(step, _HookFires):
+                        yield step
+                        continue
+                    payload = step.payload
+                    for matcher in self.options.hooks.get(payload["hook_event_name"], []):
+                        if matcher.matcher and not re.fullmatch(
+                            matcher.matcher, payload.get("tool_name", "")
+                        ):
+                            continue
+                        for hook in matcher.hooks:
+                            assert await hook(payload, None, {"signal": None}) == {}
+
+    return _FakeSDK
+
+
+def _tool_call(call_id: str, name: str, tool_input: dict, parent: str | None = None):
+    from claude_agent_sdk.types import AssistantMessage, ToolUseBlock
+
+    return AssistantMessage(
+        content=[ToolUseBlock(id=call_id, name=name, input=tool_input)],
+        model="claude-sonnet-4",
+        parent_tool_use_id=parent,
+    )
+
+
+def _tool_result(call_id: str, is_error: bool = False):
+    from claude_agent_sdk.types import ToolResultBlock, UserMessage
+
+    return UserMessage(
+        content=[ToolResultBlock(tool_use_id=call_id, content="ok", is_error=is_error)]
+    )
+
+
+async def _hook_turn_events(script: list[object]) -> list[object]:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    executor = ClaudeSDKExecutor()
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_hook_firing_sdk([*script, _sdk_result({}, num_turns=1)]),
+    ):
+        try:
+            return [
+                event
+                async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+            ]
+        finally:
+            await executor.close()
+
+
+@pytest.mark.asyncio
+async def test_todo_write_reports_the_main_agents_checklist_exactly_once() -> None:
+    """Each main-agent ``TodoWrite`` that ran reports its whole list once, after its result.
+
+    Claude Code fires ``PostToolUse`` only for a call that ran, so a rejected call
+    changes nothing; a subagent's list (``agent_id`` set) is its own.
+    """
+
+    def todo_write(call_id, todos, *, ran=True, agent_id=None):
+        call = _tool_call(call_id, "TodoWrite", {"todos": todos}, parent=agent_id and "toolu_task")
+        hook = {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "TodoWrite",
+            "tool_input": {"todos": todos},
+        }
+        if agent_id:
+            hook["agent_id"] = agent_id
+        return [call, *([_HookFires(hook)] if ran else []), _tool_result(call_id, not ran)]
+
+    planned = [
+        {"content": "Read code", "status": "in_progress", "activeForm": "Reading code"},
+        {"content": "Fix bug", "status": "pending", "activeForm": "Fixing bug"},
+    ]
+    progressed = [
+        {"content": "Read code", "status": "completed", "activeForm": "Reading code"},
+        {"content": "Fix bug", "status": "in_progress", "activeForm": "Fixing bug"},
+    ]
+    events = await _hook_turn_events(
+        [
+            *todo_write("toolu_plan", planned),
+            *todo_write("toolu_rejected", [], ran=False),
+            *todo_write("toolu_sub", [], agent_id="agent_1"),
+            *todo_write("toolu_progress", progressed),
+        ]
+    )
+
+    reported = [event.todos for event in events if isinstance(event, SessionTodosReported)]
+    assert reported == [planned, progressed]
+    # The list follows its call's result, so the panel never runs ahead of the transcript.
+    for index, event in enumerate(events):
+        if isinstance(event, SessionTodosReported):
+            assert isinstance(events[index - 1], ToolCallComplete)
+    assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+async def test_claude_code_task_hooks_report_the_sessions_todo_list() -> None:
+    def task_call(call_id, name, tool_input, *hooks):
+        return [
+            _tool_call(call_id, name, tool_input),
+            *(_HookFires(hook) for hook in hooks),
+            _tool_result(call_id),
+        ]
+
+    def update(task_id, status):
+        return {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "TaskUpdate",
+            "tool_input": {"taskId": task_id, "status": status},
+        }
+
+    events = await _hook_turn_events(
+        [
+            *task_call(
+                "toolu_1",
+                "TaskCreate",
+                {"subject": "Write the parser"},
+                {
+                    "hook_event_name": "TaskCreated",
+                    "task_id": "1",
+                    "task_subject": "Write the parser",
+                },
+            ),
+            *task_call(
+                "toolu_2",
+                "TaskCreate",
+                {"subject": "Add tests"},
+                {"hook_event_name": "TaskCreated", "task_id": "2", "task_subject": "Add tests"},
+            ),
+            *task_call("toolu_3", "TaskUpdate", {}, update("1", "in_progress")),
+            # Completing a task fires both hooks before its result; the panel gets one list.
+            *task_call(
+                "toolu_4",
+                "TaskUpdate",
+                {},
+                {"hook_event_name": "TaskCompleted", "task_id": "1"},
+                update("1", "completed"),
+            ),
+            *task_call("toolu_5", "TaskList", {}),
+        ]
+    )
+
+    reported = [
+        [(todo["content"], todo["status"]) for todo in event.todos]
+        for event in events
+        if isinstance(event, SessionTodosReported)
+    ]
+    assert reported == [
+        [("Write the parser", "pending")],
+        [("Write the parser", "pending"), ("Add tests", "pending")],
+        [("Write the parser", "in_progress"), ("Add tests", "pending")],
+        [("Write the parser", "completed"), ("Add tests", "pending")],
+    ]
 
 
 @pytest.mark.asyncio
