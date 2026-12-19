@@ -3042,6 +3042,36 @@ def test_fetch_session_pages_mid_pagination_failure_is_not_unreachable(
     assert result.unreachable is False
 
 
+@pytest.mark.parametrize("first_cursor", [None, "conv_abc123"])
+def test_fetch_session_pages_refuses_stalled_cursor(
+    monkeypatch: pytest.MonkeyPatch, first_cursor: str | None
+) -> None:
+    """A partial listing cannot be used as a complete daemon-session inventory."""
+    calls: list[str | None] = []
+
+    def _fake_host_http_json(**kwargs: Any) -> cli._HostHttpResult:
+        after = kwargs["params"].get("after")
+        calls.append(after)
+        return cli._HostHttpResult(
+            status_code=200,
+            body={
+                "data": [{"id": "conv_abc123", "status": "running"}],
+                "last_id": first_cursor,
+                "has_more": True,
+            },
+        )
+
+    monkeypatch.setattr(cli, "_host_http_json", _fake_host_http_json)
+
+    result = cli._fetch_session_pages(base_url="https://server.example.com", connected_only=False)
+
+    assert calls == ([None] if first_cursor is None else [None, first_cursor])
+    assert result.error == "session list pagination did not advance"
+    assert result.sessions
+    assert all(session["id"] == "conv_abc123" for session in result.sessions)
+    assert result.unreachable is False
+
+
 def test_host_stop_session_stops_only_named_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
