@@ -361,15 +361,19 @@ describe("space session", () => {
     let answerSession: () => void = () => {};
     let answerRegistration: () => void = () => {};
     server.use(
-      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
-        new Promise<MockResult>((resolve) => {
-          answerSession = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
-        }),
+      rest.get(
+        `${API}/app-1/session`,
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerSession = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
+          }),
       ),
-      rest.put(`${API}/app-1/session`, (_req, res) =>
-        new Promise<MockResult>((resolve) => {
-          answerRegistration = () => resolve(res());
-        }),
+      rest.put(
+        `${API}/app-1/session`,
+        (_req, res) =>
+          new Promise<MockResult>((resolve) => {
+            answerRegistration = () => resolve(res());
+          }),
       ),
       rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
     );
