@@ -372,12 +372,19 @@ def _refuses_plan_description(response: httpx.Response | str, body: dict[str, An
     )
 
 
+def is_session_not_found(response: httpx.Response) -> bool:
+    """Whether the server reports the session itself missing, not an unknown route."""
+    return response.status_code == 404 and _server_message(response) in {
+        "Session not found",
+        "Conversation not found",
+    }
+
+
 def _journal_error(response: httpx.Response, conversation_id: str) -> str:
     """Distinguish a missing session from other route errors, including disabled workflows."""
-    message = _server_message(response)
-    if response.status_code == 404 and message in {"Session not found", "Conversation not found"}:
+    if is_session_not_found(response):
         return _error("session_not_found", conversation_id=conversation_id)
-    return _error(message)
+    return _error(_server_message(response))
 
 
 def _idempotency_key(call_id: str | None) -> str:

@@ -9,6 +9,7 @@ retry. It is never silently dropped or applied twice.
 
 from __future__ import annotations
 
+import subprocess
 import time
 from collections.abc import Callable
 
@@ -16,7 +17,7 @@ import httpx
 import pytest
 
 from tests.e2e.resilience.lab.driver import SessionDriver
-from tests.e2e.resilience.lab.lab import Harness, Lab
+from tests.e2e.resilience.lab.lab import Harness, Lab, wait_for
 from tests.e2e.resilience.lab.proxy import Fault
 from tests.e2e.resilience.lab.report import ScenarioReport
 from tests.e2e.resilience.scenarios import _contract as contract
@@ -169,3 +170,67 @@ def _check_outcome(
         report.check("refused_message_not_delivered", copies == 0, f"{copies} copies")
         return
     contract.check_turn_completes(report, driver, turn)
+
+
+def _terminal_sockets(lab: Lab, session_id: str) -> list[str]:
+    assert lab.observer is not None
+    response = lab.observer.get(f"/v1/sessions/{session_id}/resources")
+    response.raise_for_status()
+    return [
+        str(row["metadata"]["tmux_socket"])
+        for row in response.json().get("data", [])
+        if row.get("type") == "terminal" and (row.get("metadata") or {}).get("tmux_socket")
+    ]
+
+
+def _tmux_alive(socket: str) -> bool:
+    result = subprocess.run(
+        ["tmux", "-S", socket, "has-session"], capture_output=True, timeout=10, check=False
+    )
+    return result.returncode == 0
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("harness", contract.HARNESSES)
+def test_s5_host_offline_user_deletes_session(
+    lab_factory: Callable[..., Lab], harness: Harness
+) -> None:
+    """A session deleted while its host is offline must stop on the host once it returns."""
+    outage_s = 20
+    lab = lab_factory()
+    driver = SessionDriver.create(lab, harness)
+    driver.round_trip()
+    sockets = _terminal_sockets(lab, driver.session_id)
+    assert sockets and all(_tmux_alive(socket) for socket in sockets)
+
+    assert lab.client is not None
+    started = time.time()
+    faults = _host_offline(lab)
+    try:
+        wait_for(
+            lambda: True if not lab.snapshot(driver.session_id).get("host_online") else None,
+            timeout=contract.SETTLE_S,
+            what="the server to see the host offline",
+        )
+        lab.events.emit("user", "delete", action="deletes the session")
+        response = lab.client.delete(f"/v1/sessions/{driver.session_id}", timeout=120)
+        assert response.status_code == 200, f"{response.status_code} {response.text}"
+        time.sleep(max(0.0, started + outage_s - time.time()))
+    finally:
+        for fault in faults:
+            fault.clear()
+
+    def _host_online() -> bool | None:
+        assert lab.observer is not None
+        host = lab.observer.get(f"/v1/hosts/{lab.host_id}")
+        return True if host.status_code == 200 and host.json().get("status") == "online" else None
+
+    wait_for(_host_online, timeout=contract.SETTLE_S, what="the host to reconnect")
+    stopped = contract.eventually(
+        lambda: True if not any(_tmux_alive(socket) for socket in sockets) else None,
+        timeout=contract.RECOVERY_S,
+    )
+    assert stopped, (
+        f"session deleted during the outage still runs its {harness} terminal "
+        f"{contract.RECOVERY_S:g}s after the host returned: {sockets}"
+    )

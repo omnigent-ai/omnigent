@@ -1417,6 +1417,69 @@ async def test_delete_session_calls_full_runner_teardown(
     )
 
 
+async def test_delete_session_tears_down_each_sub_agent_on_its_runner(
+    client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deleting a parent also tears down every sub-agent on that sub-agent's runner.
+
+    The parent's runner teardown never reaches a descendant, so an idle child's
+    native forwarder would otherwise keep running. One offline descendant runner
+    must not stop the others from being torn down.
+    """
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    child = conv_store.create_conversation(
+        kind="sub_agent", title="worker:notes", parent_conversation_id=session_id
+    )
+    offline_child = conv_store.create_conversation(
+        kind="sub_agent", title="worker:review", parent_conversation_id=session_id
+    )
+    grandchild = conv_store.create_conversation(
+        kind="sub_agent", title="worker:deep", parent_conversation_id=child.id
+    )
+    deleted_paths: list[str] = []
+
+    def _capture(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            deleted_paths.append(request.url.path)
+        return httpx.Response(200, json={"deleted": True})
+
+    fake_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_capture),
+        base_url="http://runner",
+    )
+
+    async def _get_runner(
+        target_id: str,
+        runner_router: object,
+        *,
+        conversation: object,
+        for_control: bool = False,
+    ) -> httpx.AsyncClient:
+        assert for_control
+        if target_id == offline_child.id:
+            raise OmnigentError("runner offline", code=ErrorCode.RUNNER_UNAVAILABLE)
+        return fake_runner
+
+    monkeypatch.setattr(sessions_module, "_get_runner_client", _get_runner)
+    try:
+        resp = await client.delete(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+    finally:
+        await fake_runner.aclose()
+
+    assert deleted_paths[0] == f"/v1/sessions/{session_id}"
+    assert sorted(deleted_paths[1:]) == sorted(
+        [f"/v1/sessions/{child.id}", f"/v1/sessions/{grandchild.id}"]
+    )
+    for deleted_id in (session_id, child.id, offline_child.id, grandchild.id):
+        assert conv_store.get_conversation(deleted_id) is None
+
+
 @pytest.mark.posix_only
 async def test_delete_session_reaps_child_that_ignores_sigterm(
     client: httpx.AsyncClient,

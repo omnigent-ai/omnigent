@@ -2065,3 +2065,91 @@ async def test_auto_create_codex_terminal_unreadable_thread_starts_fresh(
         runner_app_mod._AUTO_FORWARDER_TASKS.pop(session_id, None)
         runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         await _drain_forwarder_runs(runs)
+
+
+class _SessionLookupServerClient(NullServerClient):
+    """Answers each session lookup with a caller-chosen response or transport failure."""
+
+    def __init__(self, lookups: dict[str, httpx.Response | Exception]) -> None:
+        """
+        :param lookups: Session id to the reply its ``GET /v1/sessions/{id}`` gets.
+        """
+        self._lookups = lookups
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        """Return the scripted reply for a session lookup, a stub 200 otherwise."""
+        reply = self._lookups.get(url.removeprefix("/v1/sessions/"))
+        if reply is None:
+            return await super().get(url, **kwargs)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+@pytest.mark.asyncio
+async def test_reconnect_tears_down_only_sessions_the_server_reports_deleted(
+    tmp_path: Path,
+) -> None:
+    """A reconnect stops forwarders and terminals of sessions deleted while the tunnel was down.
+
+    Only an explicit session-not-found answer counts as deleted; a live session,
+    an outage, an unknown route, or an unanswered lookup keeps everything running.
+    """
+    from omnigent.runner import create_runner_app
+    from omnigent.terminals.registry import TerminalRegistry
+    from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
+    from tests.runner.helpers import make_test_terminal_instance
+
+    request = httpx.Request("GET", "http://server/v1/sessions")
+    lookups: dict[str, httpx.Response | Exception] = {
+        "0b9c1e5d3f2a4c6e8a1b3d5f7e9c2a4b": httpx.Response(
+            404, request=request, json={"error": {"message": "Session not found"}}
+        ),
+        "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f": httpx.Response(
+            404, request=request, json={"error": {"message": "Conversation not found"}}
+        ),
+        "2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a": httpx.Response(
+            200, request=request, json={"id": "2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a"}
+        ),
+        "3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b": httpx.Response(
+            503, request=request, json={"error": {"message": "Service unavailable"}}
+        ),
+        "4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c": httpx.Response(
+            404, request=request, json={"detail": "Not Found"}
+        ),
+        "5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d": httpx.ConnectError("tunnel down", request=request),
+    }
+    deleted_ids = {"0b9c1e5d3f2a4c6e8a1b3d5f7e9c2a4b", "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"}
+    terminal_session_id = "0b9c1e5d3f2a4c6e8a1b3d5f7e9c2a4b"
+    kept_terminal_session_id = "3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b"
+    terminals = TerminalRegistry()
+    for session_id in (terminal_session_id, kept_terminal_session_id):
+        terminals._by_conversation[session_id] = {
+            ("claude", "main"): make_test_terminal_instance("claude", session_id, tmp_path)
+        }
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=_SessionLookupServerClient(lookups),  # type: ignore[arg-type]
+        terminal_registry=terminals,
+    )
+    forwarders = {
+        session_id: asyncio.create_task(asyncio.Event().wait(), name=f"forwarder-{session_id}")
+        for session_id in lookups
+    }
+    try:
+        for session_id, forwarder in forwarders.items():
+            runner_app_mod._register_auto_forwarder_task(session_id, forwarder)
+        await asyncio.sleep(0)
+
+        await app.state.catch_up_scan()
+
+        stopped = {session_id for session_id, task in forwarders.items() if task.done()}
+        assert stopped == deleted_ids
+        assert deleted_ids.isdisjoint(runner_app_mod._AUTO_FORWARDER_TASKS)
+        assert terminals.active_conversation_ids() == [kept_terminal_session_id]
+    finally:
+        for session_id, forwarder in forwarders.items():
+            forwarder.cancel()
+            runner_app_mod._AUTO_FORWARDER_TASKS.pop(session_id, None)
+        await asyncio.gather(*forwarders.values(), return_exceptions=True)
+        terminals._by_conversation.clear()
