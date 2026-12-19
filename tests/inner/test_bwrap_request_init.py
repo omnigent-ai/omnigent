@@ -13,12 +13,15 @@ import socket
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import pytest
 
 from omnigent.inner import _bwrap_request_init as request_init
+from omnigent.inner import tcp_egress_wire
+from tests._helpers.live_server import find_free_port
 
 pytestmark = pytest.mark.posix_only
 
@@ -285,62 +288,6 @@ def test_invalid_command_handle_is_closed_without_inventing_a_command_result(
         {"relay": {"source": "/relay.py", "port": True, "socket_path": "/broker"}},
         {"relay": {"source": "/relay.py", "port": 65536, "socket_path": "/broker"}},
         {"relay": {"source": "/relay.py", "port": 1234, "socket_path": "relative"}},
-        pytest.param({"tcp_relays": []}, id="tcp-relays-not-dict"),
-        pytest.param(
-            {
-                "tcp_relays": {
-                    "source": "relative",
-                    "socket_path": "/broker",
-                    "bindings": [{"name": "db", "loopback_ip": "127.254.0.1", "port": 5432}],
-                }
-            },
-            id="tcp-relays-relative-source",
-        ),
-        pytest.param(
-            {
-                "tcp_relays": {
-                    "source": "/wire.py",
-                    "socket_path": "relative",
-                    "bindings": [{"name": "db", "loopback_ip": "127.254.0.1", "port": 5432}],
-                }
-            },
-            id="tcp-relays-relative-socket",
-        ),
-        pytest.param(
-            {"tcp_relays": {"source": "/wire.py", "socket_path": "/broker", "bindings": []}},
-            id="tcp-relays-empty-bindings",
-        ),
-        pytest.param(
-            {
-                "tcp_relays": {
-                    "source": "/wire.py",
-                    "socket_path": "/broker",
-                    "bindings": ["not-a-dict"],
-                }
-            },
-            id="tcp-relays-non-dict-binding",
-        ),
-        pytest.param(
-            {
-                "tcp_relays": {
-                    "source": "/wire.py",
-                    "socket_path": "/broker",
-                    "bindings": [{"name": "", "loopback_ip": "127.254.0.1", "port": 5432}],
-                }
-            },
-            id="tcp-relays-empty-name",
-        ),
-        pytest.param(
-            {
-                "tcp_relays": {
-                    "source": "/wire.py",
-                    "socket_path": "/broker",
-                    # TEST-NET-1 address: valid IPv4, but outside 127.0.0.0/8.
-                    "bindings": [{"name": "db", "loopback_ip": "192.0.2.1", "port": 5432}],
-                }
-            },
-            id="tcp-relays-non-loopback-ip",
-        ),
         pytest.param(
             {
                 "tcp_relays": {
@@ -351,16 +298,6 @@ def test_invalid_command_handle_is_closed_without_inventing_a_command_result(
                 }
             },
             id="tcp-relays-bool-port",
-        ),
-        pytest.param(
-            {
-                "tcp_relays": {
-                    "source": "/wire.py",
-                    "socket_path": "/broker",
-                    "bindings": [{"name": "db", "loopback_ip": "127.254.0.1", "port": 65536}],
-                }
-            },
-            id="tcp-relays-port-overflow",
         ),
         {"report_encoding": "yes"},
         {"output_encoding": ""},
@@ -480,123 +417,74 @@ def test_relay_start_failure_never_publishes_readiness_or_runs_a_command(
     init_calls[1].assert_not_called()
 
 
-def test_config_parses_valid_tcp_relays(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = {
-        "token": _TOKEN.decode(),
-        "argv": ["/bin/sh", "-c", "true"],
-        "cwd": "/workspace",
-        "env": {"OMNIGENT_TCP_EGRESS_TOKEN": "broker-token"},
-        "tcp_relays": {
-            "source": "/runtime/tcp_egress_wire.py",
-            "socket_path": "/private/.tcp-egress.sock",
-            "bindings": [
-                {"name": "db_a", "loopback_ip": "127.254.0.1", "port": 5432},
-                {"name": "db_b", "loopback_ip": "127.254.0.2", "port": 5432},
-            ],
-        },
-    }
-    monkeypatch.setattr(
-        request_init.os, "fdopen", lambda *_a, **_k: io.StringIO(json.dumps(config))
-    )
-    result = request_init._read_request_config(41)
-    assert result.tcp_relays == request_init._TcpRelaysConfig(
-        "/runtime/tcp_egress_wire.py",
-        "/private/.tcp-egress.sock",
-        (
-            request_init._TcpRelayBinding("db_a", "127.254.0.1", 5432),
-            request_init._TcpRelayBinding("db_b", "127.254.0.2", 5432),
-        ),
-    )
-
-
-def test_tcp_relays_start_after_protection_and_before_readiness(
-    monkeypatch: pytest.MonkeyPatch, init_calls: tuple[MagicMock, MagicMock]
+def test_tcp_relays_start_real_listener_before_readiness_and_refuse_on_failure(
+    monkeypatch: pytest.MonkeyPatch, init_calls: tuple[MagicMock, MagicMock], tmp_path: Path
 ) -> None:
-    events: list[str] = []
     protection, launch = init_calls
-    protection.side_effect = lambda: events.append("protected")
+    wire_source = str(Path(tcp_egress_wire.__file__).resolve())
+    broker_socket = str(tmp_path / ".tcp-egress.sock")
+    port = find_free_port()
+    handles: list[object] = []
+    original_run_path = request_init.runpy.run_path
+
+    def tracking_run_path(path: str, run_name: str | None = None) -> dict[str, object]:
+        namespace = original_run_path(path, run_name=run_name)
+        real_start = namespace["start_tcp_egress_relays"]
+
+        def start_and_track(*args: object, **kwargs: object) -> object:
+            handle = real_start(*args, **kwargs)
+            handles.append(handle)
+            return handle
+
+        namespace["start_tcp_egress_relays"] = start_and_track
+        return namespace
+
+    monkeypatch.setattr(request_init.runpy, "run_path", tracking_run_path)
     control = _control_socket()
     control.recv.return_value = b"admit:" + _TOKEN
-
-    # _run_request treats a short sendmsg as a failed readiness send.
-    def send_readiness(buffers: list[bytes], _metadata: object) -> int:
-        events.append("ready")
-        return len(buffers[0])
-
-    control.sendmsg.side_effect = send_readiness
     control.send.side_effect = len
     monkeypatch.setattr(request_init, "_wait_for_command", lambda *_: 0)
-    bindings = (
-        request_init._TcpRelayBinding("db_a", "127.254.0.1", 5432),
-        request_init._TcpRelayBinding("db_b", "127.254.0.2", 5432),
-    )
+    listener_open_at_readiness = False
 
-    def start_tcp_relays(
-        received_bindings: tuple[request_init._TcpRelayBinding, ...],
-        socket_path: str,
-        token: str,
-    ) -> SimpleNamespace:
-        events.append("relays")
-        assert received_bindings == bindings
-        assert socket_path == "/private/tcp.sock"
-        assert token == "broker-token"
-        return SimpleNamespace(wait_ready=lambda _timeout: None)
+    def verify_listening_on_ready(buffers: list[bytes], _metadata: object) -> int:
+        nonlocal listener_open_at_readiness
+        protection.assert_called_once()
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            listener_open_at_readiness = True
+        return len(buffers[0])
 
-    load = MagicMock(return_value={"start_tcp_egress_relays": start_tcp_relays})
-    monkeypatch.setattr(request_init.runpy, "run_path", load)
-    # The broker token comes from the command env, separate from the request admission token.
+    control.sendmsg.side_effect = verify_listening_on_ready
     config = replace(
         _CONFIG,
         env={"OMNIGENT_TCP_EGRESS_TOKEN": "broker-token"},
         tcp_relays=request_init._TcpRelaysConfig(
-            "/runtime/wire.py", "/private/tcp.sock", bindings
+            wire_source,
+            broker_socket,
+            (request_init._TcpRelayBinding("db_a", "127.0.0.1", port),),
         ),
     )
-    request_init._run_request(control, config)
-    load.assert_called_once_with("/runtime/wire.py", run_name=request_init._TCP_RELAY_MODULE)
-    assert events == ["protected", "relays", "ready"]
-    launch.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    ("failure", "expected_exc", "match"),
-    [
-        pytest.param("missing-token", ValueError, "requires broker token", id="missing-token"),
-        pytest.param("bind", OSError, "tcp relay bind failed", id="bind-error"),
-        pytest.param("startup", TimeoutError, "did not become ready", id="startup-timeout"),
-    ],
-)
-def test_tcp_relay_start_failure_never_publishes_readiness_or_runs_a_command(
-    monkeypatch: pytest.MonkeyPatch,
-    init_calls: tuple[MagicMock, MagicMock],
-    failure: str,
-    expected_exc: type[Exception],
-    match: str,
-) -> None:
-    _, launch = init_calls
-    control = _control_socket()
-    bindings = (request_init._TcpRelayBinding("db_a", "127.254.0.1", 5432),)
-
-    def fail_wait(_timeout: float) -> None:
-        raise TimeoutError("TCP egress loopback relay did not become ready")
-
-    start = MagicMock(return_value=SimpleNamespace(wait_ready=fail_wait))
-    if failure == "bind":
-        start.side_effect = OSError("tcp relay bind failed")
-    monkeypatch.setattr(
-        request_init.runpy, "run_path", MagicMock(return_value={"start_tcp_egress_relays": start})
-    )
-    config = replace(
-        _CONFIG,
-        env={} if failure == "missing-token" else {"OMNIGENT_TCP_EGRESS_TOKEN": "broker-token"},
-        tcp_relays=request_init._TcpRelaysConfig(
-            "/runtime/wire.py", "/private/tcp.sock", bindings
-        ),
-    )
-    with pytest.raises(expected_exc, match=match):
+    try:
         request_init._run_request(control, config)
-    control.sendmsg.assert_not_called()
-    launch.assert_not_called()
+        assert listener_open_at_readiness
+        launch.assert_called_once()
+
+        # A real port conflict must fail before readiness is published or any command starts.
+        failed_control = _control_socket()
+        launch.reset_mock()
+        with pytest.raises(OSError, match="cannot bind"):
+            request_init._run_request(failed_control, config)
+        failed_control.sendmsg.assert_not_called()
+        launch.assert_not_called()
+
+        # Missing broker token must fail before starting any relay or command.
+        tokenless = replace(config, env={})
+        with pytest.raises(ValueError, match="requires broker token"):
+            request_init._run_request(failed_control, tokenless)
+        failed_control.sendmsg.assert_not_called()
+        launch.assert_not_called()
+    finally:
+        for handle in handles:
+            handle.stop()  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(

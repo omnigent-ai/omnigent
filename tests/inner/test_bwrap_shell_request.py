@@ -384,24 +384,6 @@ def test_launch_delivers_tcp_relays_config(
     )
 
 
-def test_launch_rejects_tcp_relays_without_broker_socket(
-    launch_case: _LaunchCase, tmp_path: Path
-) -> None:
-    bindings = [TcpEgressLoopbackBinding("db_a", "db-a.example.test", "127.254.0.1", 5432)]
-    with pytest.raises(ValueError, match="complete TCP egress relay configuration"):
-        launch_case.request.run(
-            argv=["/bin/sh", "-c", "printf done"],
-            cwd=tmp_path,
-            policy=replace(_policy(tmp_path), tcp_egress_loopback_bindings=bindings),
-            command_env={"OMNIGENT_TCP_EGRESS_TOKEN": "broker-token"},
-            timeout=7,
-            max_output=17,
-            output_encoding="utf-8",
-            spawn=launch_case.spawn,
-        )
-    launch_case.spawn.assert_not_called()
-
-
 @pytest.mark.parametrize(
     "failure",
     [

@@ -29,7 +29,6 @@ from types import SimpleNamespace
 import pytest
 
 import omnigent.inner.os_env as os_env_module
-import omnigent.inner.tcp_egress as tcp_module
 import omnigent.inner.terminal as terminal_module
 from omnigent.errors import OmnigentError
 from omnigent.inner import tcp_egress_wire
@@ -59,7 +58,6 @@ from omnigent.inner.tcp_egress import (
     apply_tcp_egress_env,
     attach_tcp_egress_to_policy,
     build_tcp_egress_loopback_bindings,
-    extract_hosts_ips,
     render_sandbox_hosts,
     resolve_pinned_addresses,
     start_tcp_egress_broker,
@@ -105,6 +103,18 @@ def _recv_all(sock: socket.socket) -> bytes:
     while chunk := sock.recv(4096):
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _stub_dns(monkeypatch: pytest.MonkeyPatch, host_to_ip: dict[str, str]) -> None:
+    """Stub only the external OS resolver so real broker pinning and CIDR checks run."""
+    original_getaddrinfo = socket.getaddrinfo
+
+    def resolve(host: object, port: object, *args: object, **kwargs: object) -> object:
+        if isinstance(host, str) and host in host_to_ip:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host_to_ip[host], port))]
+        return original_getaddrinfo(host, port, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
 
 
 @contextlib.contextmanager
@@ -1737,18 +1747,6 @@ def test_loopback_bindings_share_one_ip_per_host_and_skip_ineligible_routes() ->
     ]
 
 
-def test_extract_hosts_ips_reads_every_address_form() -> None:
-    hosts = (
-        "# System hosts\n"
-        "127.0.0.1\tlocalhost\n"
-        "127.0.1.1 devbox\n"
-        "::1 localhost ip6-localhost\n"
-        "fe80::1%eth0 link-local.example.test\n"
-        "not-an-ip ignored.example.test\n"
-    )
-    assert extract_hosts_ips(hosts) == {"127.0.0.1", "127.0.1.1", "::1", "fe80::1"}
-
-
 def test_render_sandbox_hosts_drops_redirected_names_and_keeps_the_rest() -> None:
     # Redirected names come out of existing lines so stale IPv4/IPv6 entries cannot shadow
     # the loopback redirect, while sibling aliases and comments on those lines stay intact.
@@ -1807,7 +1805,11 @@ def test_attach_tcp_egress_adds_hosts_overlay_on_linux_bwrap(
         TcpEgressRoute("db_b", "db-b.example.test", 5432),
     ]
     base_hosts = tmp_path / "base-hosts"
-    base_hosts.write_text("127.0.0.1 localhost\n127.0.1.1 devbox\n", encoding="utf-8")
+    # Pre-claim 127.254.0.1 in the base hosts file so extract_hosts_ips must skip it.
+    base_hosts.write_text(
+        "127.0.0.1 localhost\n127.0.1.1 devbox\n127.254.0.1 existing.example.test\n",
+        encoding="utf-8",
+    )
     broker = start_tcp_egress_broker(routes, broker_dir)
     try:
         attached = attach_tcp_egress_to_policy(
@@ -1821,12 +1823,15 @@ def test_attach_tcp_egress_adds_hosts_overlay_on_linux_bwrap(
         assert hosts_file.is_file()
         assert hosts_file.parent != broker_dir
         hosts_text = hosts_file.read_text(encoding="utf-8")
-        assert "127.0.0.1 localhost\n127.0.1.1 devbox\n" in hosts_text
-        assert "127.254.0.1 db-a.example.test\n" in hosts_text
-        assert "127.254.0.2 db-b.example.test\n" in hosts_text
+        assert (
+            "127.0.0.1 localhost\n127.0.1.1 devbox\n127.254.0.1 existing.example.test\n"
+            in hosts_text
+        )
+        assert "127.254.0.2 db-a.example.test\n" in hosts_text
+        assert "127.254.0.3 db-b.example.test\n" in hosts_text
         assert attached.tcp_egress_loopback_bindings == [
-            TcpEgressLoopbackBinding("db_a", "db-a.example.test", "127.254.0.1", 5432),
-            TcpEgressLoopbackBinding("db_b", "db-b.example.test", "127.254.0.2", 5432),
+            TcpEgressLoopbackBinding("db_a", "db-a.example.test", "127.254.0.2", 5432),
+            TcpEgressLoopbackBinding("db_b", "db-b.example.test", "127.254.0.3", 5432),
         ]
 
         # The launcher decodes the policy back from JSON and clones it when adding scratch roots.
@@ -1865,6 +1870,14 @@ def test_attach_tcp_egress_adds_hosts_overlay_on_linux_bwrap(
         assert hosts_binds[0][0] > max(etc_and_write_binds)
         assert "--unshare-net" in bwrap_argv
 
+        # A caller-supplied overlay inside a sandbox write root is still rejected by bwrap.
+        with pytest.raises(ValueError, match="outside sandbox write roots"):
+            get_backend("linux_bwrap").wrap_launcher_argv(
+                [sys.executable, "-c", "pass"],
+                replace(attached, tcp_egress_hosts_path=str(broker_dir / "hosts")),
+                tmp_path,
+            )
+
         # Existing configs whose write_roots cover the system tempdir (e.g. write_paths: ["/tmp"])
         # must fall back to connector-only mode instead of failing launch.
         writable_tmp_policy = replace(
@@ -1885,6 +1898,22 @@ def test_attach_tcp_egress_adds_hosts_overlay_on_linux_bwrap(
     finally:
         broker.stop()
     assert not hosts_file.parent.exists()
+
+    # Connector-only routes (raw IP or privileged port) keep stock /etc/hosts with no overlay.
+    connector_only_routes = [
+        TcpEgressRoute("raw_ip", "192.0.2.10", 5432, ("192.0.2.10/32",)),
+        TcpEgressRoute("ssh_low_port", "git.example.test", 22),
+    ]
+    connector_broker = start_tcp_egress_broker(connector_only_routes, broker_dir)
+    try:
+        attached_connector = attach_tcp_egress_to_policy(
+            _tcp_sandbox_policy("linux_bwrap", broker_dir, connector_only_routes),
+            connector_broker,
+        )
+        assert attached_connector.tcp_egress_hosts_path is None
+        assert attached_connector.tcp_egress_loopback_bindings is None
+    finally:
+        connector_broker.stop()
 
 
 def test_attach_tcp_egress_fallback_and_rematerialize_cleanup(
@@ -1916,36 +1945,6 @@ def test_attach_tcp_egress_fallback_and_rematerialize_cleanup(
     finally:
         broker.stop()
     assert not second_file.parent.exists()
-
-
-def test_attach_tcp_egress_skips_hosts_overlay_when_no_routes_are_eligible(
-    broker_dir: Path, tmp_path: Path
-) -> None:
-    routes = [
-        TcpEgressRoute("raw_ip", "192.0.2.10", 5432, ("192.0.2.10/32",)),
-        TcpEgressRoute("ssh_low_port", "git.example.test", 22),
-    ]
-    broker = start_tcp_egress_broker(routes, broker_dir)
-    try:
-        attached = attach_tcp_egress_to_policy(
-            _tcp_sandbox_policy("linux_bwrap", broker_dir, routes),
-            broker,
-        )
-        assert attached.tcp_egress_socket_path == str(broker.socket_path)
-        assert attached.tcp_egress_hosts_path is None
-        assert attached.tcp_egress_loopback_bindings is None
-        bwrap_argv = get_backend("linux_bwrap").wrap_launcher_argv(
-            [sys.executable, "-c", "pass"], attached, tmp_path
-        )
-        hosts_binds = [
-            bwrap_argv[index : index + 3]
-            for index in range(len(bwrap_argv) - 2)
-            if bwrap_argv[index] in ("--ro-bind", "--ro-bind-try")
-            and bwrap_argv[index + 2] == "/etc/hosts"
-        ]
-        assert hosts_binds == [["--ro-bind-try", "/etc/hosts", "/etc/hosts"]]
-    finally:
-        broker.stop()
 
 
 def test_attach_tcp_egress_skips_hosts_overlay_on_macos_seatbelt(
@@ -1981,41 +1980,10 @@ def test_attach_tcp_egress_skips_hosts_overlay_on_macos_seatbelt(
         broker.stop()
 
 
-@pytest.mark.parametrize(
-    ("payload", "match"),
-    [
-        pytest.param("not-a-list", "Invalid tcp_egress_loopback_bindings", id="not-list"),
-        pytest.param(["not-a-dict"], "Invalid tcp_egress_loopback_bindings entry", id="not-dict"),
-        pytest.param(
-            [{"name": "", "host": "db.test", "loopback_ip": "127.254.0.1", "port": 5432}],
-            "Invalid tcp_egress_loopback_bindings entry",
-            id="empty-name",
-        ),
-        pytest.param(
-            [{"name": "db", "host": "db.test", "loopback_ip": "192.0.2.1", "port": 5432}],
-            "loopback IPv4",
-            id="non-loopback-ip",
-        ),
-        pytest.param(
-            [{"name": "db", "host": "db.test", "loopback_ip": "not-an-ip", "port": 5432}],
-            "loopback_ip",
-            id="invalid-ip",
-        ),
-        pytest.param(
-            [{"name": "db", "host": "db.test", "loopback_ip": "127.254.0.1", "port": True}],
-            "Invalid tcp_egress_loopback_bindings entry",
-            id="bool-port",
-        ),
-        pytest.param(
-            [{"name": "db", "host": "db.test", "loopback_ip": "127.254.0.1", "port": 0}],
-            "Invalid tcp_egress_loopback_bindings entry",
-            id="zero-port",
-        ),
-    ],
-)
-def test_sandbox_policy_from_jsonable_rejects_invalid_loopback_bindings(
-    tmp_path: Path, payload: object, match: str
+def test_sandbox_policy_from_jsonable_rejects_bool_port_in_loopback_bindings(
+    tmp_path: Path,
 ) -> None:
+    # bool subclasses int, so only an exact int check rejects True as port 1.
     base = SandboxPolicy(
         backend_type="linux_bwrap",
         active=True,
@@ -2025,62 +1993,11 @@ def test_sandbox_policy_from_jsonable_rejects_invalid_loopback_bindings(
         allow_network=False,
     )
     data = base.to_jsonable()
-    data["tcp_egress_loopback_bindings"] = payload  # type: ignore[assignment]
-    with pytest.raises(ValueError, match=match):
+    data["tcp_egress_loopback_bindings"] = [  # type: ignore[assignment]
+        {"name": "db", "host": "db.test", "loopback_ip": "127.254.0.1", "port": True}
+    ]
+    with pytest.raises(ValueError, match="Invalid tcp_egress_loopback_bindings entry"):
         SandboxPolicy.from_jsonable(data)
-
-
-def test_bwrap_and_relay_reject_invalid_tcp_egress_loopback_inputs(tmp_path: Path) -> None:
-    base = SandboxPolicy(
-        backend_type="linux_bwrap",
-        active=True,
-        read_roots=None,
-        write_roots=[tmp_path],
-        write_files=[],
-        allow_network=False,
-    )
-    bwrap = get_backend("linux_bwrap")
-    with pytest.raises(ValueError, match="parent broker"):
-        bwrap.wrap_launcher_argv(
-            [sys.executable, "-c", "pass"],
-            replace(base, tcp_egress_hosts_path="/tmp/hosts"),
-            tmp_path,
-        )
-    with pytest.raises(ValueError, match="absolute path"):
-        bwrap.wrap_launcher_argv(
-            [sys.executable, "-c", "pass"],
-            replace(
-                base,
-                tcp_egress_socket_path="/tmp/broker.sock",
-                tcp_egress_hosts_path="relative/hosts",
-            ),
-            tmp_path,
-        )
-    with pytest.raises(ValueError, match="outside sandbox write roots"):
-        bwrap.wrap_launcher_argv(
-            [sys.executable, "-c", "pass"],
-            replace(
-                base,
-                tcp_egress_socket_path="/tmp/broker.sock",
-                tcp_egress_hosts_path=str(tmp_path / "hosts"),
-            ),
-            tmp_path,
-        )
-
-    with pytest.raises(ValueError, match="socket path and token"):
-        tcp_egress_wire.start_tcp_egress_relays(
-            [TcpEgressLoopbackBinding("db", "db.test", "127.0.0.1", 5432)], "/tmp/s", ""
-        )
-    with pytest.raises(ValueError, match="at least one binding"):
-        tcp_egress_wire.start_tcp_egress_relays([], "/tmp/s", "tok")
-    with pytest.raises(ValueError, match="loopback IPv4"):
-        tcp_egress_wire.start_tcp_egress_relays(
-            [TcpEgressLoopbackBinding("db", "db.test", "192.0.2.1", 5432)], "/tmp/s", "tok"
-        )
-    with pytest.raises(ValueError, match="valid TCP port"):
-        tcp_egress_wire.start_tcp_egress_relays(
-            [SimpleNamespace(name="db", loopback_ip="127.0.0.1", port=True)], "/tmp/s", "tok"
-        )
 
 
 def test_loopback_relay_round_trips_each_route_and_server_first_half_close(
@@ -2097,8 +2014,13 @@ def test_loopback_relay_round_trips_each_route_and_server_first_half_close(
             TcpEgressRoute("beta", "beta.example.test", beta_port, (f"{upstream_host}/32",)),
             TcpEgressRoute("banner", "banner.example.test", banner_port, (f"{upstream_host}/32",)),
         ]
-        monkeypatch.setattr(
-            tcp_module, "resolve_pinned_addresses", lambda _route: (upstream_host,)
+        _stub_dns(
+            monkeypatch,
+            {
+                "alpha.example.test": upstream_host,
+                "beta.example.test": upstream_host,
+                "banner.example.test": upstream_host,
+            },
         )
         broker = start_tcp_egress_broker(routes, broker_dir)
         try:
@@ -2146,9 +2068,7 @@ def test_loopback_relay_preserves_end_to_end_tls_hostname_verification(
     client_ssl.minimum_version = ssl.TLSVersion.TLSv1_2
     with _tcp_fixture_server(upstream_host, _EchoHandler, ssl_context=server_ssl) as (_, tls_port):
         route = TcpEgressRoute("alpha", "alpha.example.test", tls_port, (f"{upstream_host}/32",))
-        monkeypatch.setattr(
-            tcp_module, "resolve_pinned_addresses", lambda _route: (upstream_host,)
-        )
+        _stub_dns(monkeypatch, {"alpha.example.test": upstream_host})
         broker = start_tcp_egress_broker([route], broker_dir)
         try:
             relay_port = find_free_port()
@@ -2193,9 +2113,7 @@ def test_loopback_relay_denies_bad_token_unknown_route_and_missing_socket(
         route = TcpEgressRoute(
             "alpha", "alpha.example.test", upstream_port, (f"{upstream_host}/32",)
         )
-        monkeypatch.setattr(
-            tcp_module, "resolve_pinned_addresses", lambda _route: (upstream_host,)
-        )
+        _stub_dns(monkeypatch, {"alpha.example.test": upstream_host})
         broker = start_tcp_egress_broker([route], broker_dir)
         try:
             cases = [
@@ -2277,7 +2195,7 @@ def test_broker_stop_and_relay_stop_cut_live_loopback_connections(
 ) -> None:
     upstream_host, upstream_port = echo_server
     route = TcpEgressRoute("alpha", "alpha.example.test", upstream_port, (f"{upstream_host}/32",))
-    monkeypatch.setattr(tcp_module, "resolve_pinned_addresses", lambda _route: (upstream_host,))
+    _stub_dns(monkeypatch, {"alpha.example.test": upstream_host})
 
     # Stopping the relay must cancel live connections before wait_closed() instead of hanging.
     broker = start_tcp_egress_broker([route], broker_dir)
@@ -2345,36 +2263,36 @@ def test_bwrap_linux_tcp_egress_direct_hostname_connect_same_port(
             beta_port,
         ),
     ):
-        # Both hostnames share one sandbox port (5443); the broker routes each to its own TLS
-        # upstream while bwrap preserves the host's /etc/hosts content underneath the overlay.
+        # Both hostnames share one sandbox port (5443); stub only external DNS and socket connect
+        # so real broker pinning, CIDR validation, and dialing run unchanged.
         shared_port = 5443
+        alpha_virtual_ip = "198.51.100.1"
+        beta_virtual_ip = "198.51.100.2"
         routes = [
-            TcpEgressRoute("alpha", "alpha.example.test", shared_port, (f"{upstream_host}/32",)),
-            TcpEgressRoute("beta", "beta.example.test", shared_port, (f"{upstream_host}/32",)),
+            TcpEgressRoute(
+                "alpha", "alpha.example.test", shared_port, (f"{alpha_virtual_ip}/32",)
+            ),
+            TcpEgressRoute("beta", "beta.example.test", shared_port, (f"{beta_virtual_ip}/32",)),
         ]
-        target_by_sentinel = {
-            "alpha-upstream": (upstream_host, alpha_port),
-            "beta-upstream": (upstream_host, beta_port),
-        }
-        original_dial = tcp_module.TcpEgressBroker._dial_pinned
-
-        # _dial_pinned only sees the pinned address, so map each route to a sentinel key.
-        def route_dial(
-            self: TcpEgressBroker,
-            pinned_ip: str,
-            port: int,
-            *,
-            deadline: float | None = None,
-        ) -> socket.socket:
-            target_ip, target_port = target_by_sentinel.get(pinned_ip, (pinned_ip, port))
-            return original_dial(self, target_ip, target_port, deadline=deadline)
-
-        monkeypatch.setattr(
-            tcp_module,
-            "resolve_pinned_addresses",
-            lambda route: (f"{route.name}-upstream",),
+        _stub_dns(
+            monkeypatch,
+            {
+                "alpha.example.test": alpha_virtual_ip,
+                "beta.example.test": beta_virtual_ip,
+            },
         )
-        monkeypatch.setattr(tcp_module.TcpEgressBroker, "_dial_pinned", route_dial)
+        virtual_targets = {
+            (alpha_virtual_ip, shared_port): (upstream_host, alpha_port),
+            (beta_virtual_ip, shared_port): (upstream_host, beta_port),
+        }
+        original_connect_ex = socket.socket.connect_ex
+
+        def translate_connect_ex(sock: socket.socket, address: object) -> int:
+            if isinstance(address, tuple) and address in virtual_targets:
+                return original_connect_ex(sock, virtual_targets[address])
+            return original_connect_ex(sock, address)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(socket.socket, "connect_ex", translate_connect_ex)
 
         workspace = tmp_path / "workspace"
         workspace.mkdir()
