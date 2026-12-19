@@ -4733,7 +4733,14 @@ describe("automation trigger type", () => {
     });
 
     it("reopens a saved trigger on its events and saves other edits without resending it", async () => {
-      render(dialog({ editingTask: eventTask }, events));
+      // A prompt that reads like a template's still opens on the events.
+      const task = {
+        ...eventTask,
+        prompt: "This automation watches Jira and starts one Omnigent session for each new item.",
+      };
+      render(dialog({ editingTask: task }, events));
+      expect(screen.queryByTestId("task-trigger-type")).not.toBeInTheDocument();
+      expect(screen.getByTestId("task-prompt-input")).toBeInTheDocument();
       expect(screen.getByTestId("task-event-turn-failed")).toBeChecked();
       expect(screen.getByTestId("task-event-kept-filters")).toHaveTextContent("agent_ids");
       expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();

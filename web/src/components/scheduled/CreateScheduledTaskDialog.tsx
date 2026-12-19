@@ -431,8 +431,10 @@ function ScheduledTaskDialogContent({
   const [sourceSnapshot, setSourceSnapshot] = useState<Session | null>(null);
   // A task saved from a trigger template keeps its one session on edit too; only
   // the reset below stays, for a session that's broken or stale.
+  // An event trigger runs on its events, whatever its prompt reads like.
   const editingTemplateTrigger =
     editingTask !== null &&
+    !editingTask.triggerConfig &&
     editingTask.sessionMode === "continue" &&
     isTriggerPrompt(editingTask.prompt);
   // A trigger with a valid header reopens in its form. One edited outside the form
