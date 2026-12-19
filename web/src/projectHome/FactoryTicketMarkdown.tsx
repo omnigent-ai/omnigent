@@ -310,6 +310,7 @@ export function FoldedTicketMarkdown({
   className,
   personMentions,
   roleMentions,
+  linkedPullRequests,
 }: {
   children: string;
   sessionId?: string | null;
@@ -317,6 +318,7 @@ export function FoldedTicketMarkdown({
   className?: string;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
+  linkedPullRequests?: LoadedTicketPullRequests;
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
@@ -334,6 +336,7 @@ export function FoldedTicketMarkdown({
             className={className}
             personMentions={personMentions}
             roleMentions={roleMentions}
+            linkedPullRequests={linkedPullRequests}
           >
             {shown.text}
           </TicketMarkdown>

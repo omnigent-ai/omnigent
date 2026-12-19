@@ -1274,9 +1274,14 @@ it.each([
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
   const server = serve();
+  const linkedPullRequest = "https://github.com/example/repo/pull/18551";
+  server.outputs.push({ url: linkedPullRequest });
+  server.events[0] = comment(0, "Review **#18551**");
   await resolveIdentity();
   const view = mount(<TicketView />);
   const region = await screen.findByRole("region", { name: server.ticket.title });
+  const reference = await screen.findByRole("link", { name: "#18551" });
+  expect(reference).toHaveAttribute("href", linkedPullRequest);
   expect(
     within(region).getByText("sign-in", { selector: '[data-streamdown="strong"]' }),
   ).toBeVisible();
