@@ -766,7 +766,8 @@ export declare type ComparisonUnavailable = Message<"omnigent.api.workspace.v1al
   shallow: boolean;
 
   /**
-   * For GIT_FAILED: Git's last error line, or the signal that stopped it.
+   * For GIT_FAILED: the command and exit code, a known problem, or the signal
+   * that stopped it. Git's output is included only when verbose errors are enabled.
    *
    * @generated from field: string detail = 4;
    */
@@ -1905,6 +1906,14 @@ export declare type GetPullRequestRequest = Message<"omnigent.api.workspace.v1al
    * @generated from field: string pr_url = 1;
    */
   prUrl: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 2;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2538,6 +2547,14 @@ export declare type UpdatePullRequestDetailsRequest = Message<"omnigent.api.work
    * @generated from field: optional string body = 3;
    */
   body?: string | undefined;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2580,6 +2597,14 @@ export declare type UpdateLabelsRequest = Message<"omnigent.api.workspace.v1alph
    * @generated from field: repeated string remove = 3;
    */
   remove: string[];
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2645,6 +2670,14 @@ export declare type UpdateReviewersRequest = Message<"omnigent.api.workspace.v1a
    * @generated from field: repeated omnigent.api.workspace.v1alpha1.Reviewer remove = 3;
    */
   remove: Reviewer[];
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2740,6 +2773,14 @@ export declare type MergePullRequestRequest = Message<"omnigent.api.workspace.v1
    * @generated from field: string expected_head_oid = 3;
    */
   expectedHeadOid: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2789,6 +2830,14 @@ export declare type MergePullRequestAsAccountRequest = Message<"omnigent.api.wor
    * @generated from field: string account = 4;
    */
   account: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 5;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2853,6 +2902,14 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
    * @generated from field: repeated string pr_urls = 1;
    */
   prUrls: string[];
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 2;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -3522,6 +3579,14 @@ export declare type SetPullRequestStateRequest = Message<"omnigent.api.workspace
    * @generated from field: string state = 2;
    */
   state: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 3;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -3561,6 +3626,14 @@ export declare type SetPullRequestDraftRequest = Message<"omnigent.api.workspace
    * @generated from field: bool draft = 2;
    */
   draft: boolean;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 3;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**

@@ -7,6 +7,7 @@ import re
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -870,23 +871,35 @@ def test_reown_disabled_rejects_foreign_owner_claiming_host_id(
     assert host_store.list_hosts(user_id="bob@example.com") == []
 
 
-def test_set_offline(host_store: HostStore) -> None:
-    """
-    Verify that set_offline transitions a host from online to offline.
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_set_offline(
+    host_store: HostStore, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    """An abandoned disconnect must leave liveness and unrelated host fields unchanged."""
+    from tests._helpers.statements import recorded_statements
 
-    If status is still "online" after set_offline, the UPDATE
-    statement is not executing or not committing.
-    """
-    host_store.upsert_on_connect(
+    host = host_store.upsert_on_connect(
         host_id="7b463227e479b3a677307588a5d9e44f",
         name="laptop",
         user_id="carol@example.com",
+        configured_harnesses={"example": True},
     )
-    host_store.set_offline("7b463227e479b3a677307588a5d9e44f")
+    monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: host.updated_at + 5)
+    with recorded_statements(engines=[host_store._engine]) as statements:
+        host_store.set_offline(host.host_id, cancelled=lambda: cancelled)
 
-    fetched = host_store.get_host("7b463227e479b3a677307588a5d9e44f")
-    assert fetched is not None
-    assert fetched.status == "offline"
+    fetched = host_store.get_host(host.host_id)
+    assert fetched == (
+        host if cancelled else replace(host, status="offline", updated_at=host.updated_at + 5)
+    )
+    reads = [sql for sql in statements if sql.startswith("SELECT")]
+    assert len(reads) == 1
+    assert set(re.findall(r"hosts\.([a-z_]+)", reads[0].split("FROM")[0])) == {
+        "workspace_id",
+        "host_id",
+        "status",
+        "updated_at",
+    }
 
 
 def test_set_offline_noop_for_unknown_host(
@@ -1069,6 +1082,13 @@ def test_managed_heartbeat_renews_connected_host_token(
         assert [operation for operation in operations if operation not in {"PRAGMA", "BEGIN"}] == (
             [] if write_state == "cancelled-before" else ["UPDATE"]
         )
+    host_reads = [sql for sql in statements if sql.startswith("SELECT") and "\nFROM hosts " in sql]
+    assert len(host_reads) == int(token_ttl_s is not None and write_state != "cancelled-before")
+    for sql in host_reads:
+        assert set(re.findall(r"hosts\.([a-z_]+)", sql.split("FROM")[0])) == {
+            "user_id",
+            "account_generation",
+        }
 
     expected_expiry = started_at + expires_in
     if token_ttl_s is not None and not cancelled.is_set():
@@ -1945,10 +1965,13 @@ def test_delete_host_hides_row_and_retains_cleanup_tombstone(db_uri: str) -> Non
         token_expires_at=now_epoch() + 3600,
     )
 
-    deleted = store.delete_host("dcf4eb5fc0b04985ec45f79cfda95566")
+    host_id = "dcf4eb5fc0b04985ec45f79cfda95566"
+    assert store.get_hosts({host_id}) == {host_id: store.get_host(host_id)}
+    deleted = store.delete_host(host_id)
     assert deleted is not None
     assert deleted.sandbox_id == "sb-m5"
-    assert store.get_host("dcf4eb5fc0b04985ec45f79cfda95566") is None
+    assert store.get_host(host_id) is None
+    assert store.get_hosts({host_id}) == {}
     assert (
         store.resolve_launch_token("dcf4eb5fc0b04985ec45f79cfda95566", "raw-launch-token-5")
         is None

@@ -12,7 +12,6 @@ _COLD_PROCESS_CHECK = textwrap.dedent(
     import asyncio
     import sys
     import threading
-    from types import SimpleNamespace
 
     import omnigent.server.app  # loaded before the server handles a request
     from omnigent.server.routes._sessions.orchestration import (
@@ -57,7 +56,6 @@ _COLD_PROCESS_CHECK = textwrap.dedent(
                     _automatic_approval_launch_args(
                         body,
                         smart_routing=smart_routing,
-                        agent=SimpleNamespace(name="agent_a"),
                         selected_harness=harness,
                         spec=None,
                     )

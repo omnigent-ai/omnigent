@@ -9,6 +9,8 @@ export const PULL_REQUEST_LIST_POLL_MS = 30_000;
 
 /** The open PR's poll in a session that tracks its PRs, with `github_read_budget` on. */
 export const SELECTED_PULL_REQUEST_BUDGET_POLL_MS = 30_000;
+/** That poll with the read budget off, and the user's Faster choice with it on. */
+export const UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS = 10_000;
 
 /** The first wait before a read that failed polls again; it doubles with each failure in a row. */
 export const FAILED_READ_POLL_MS = 60_000;

@@ -15,10 +15,13 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { FoldedTicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
+import type { LoadedTicketPullRequests } from "@/projectHome/FactoryTicketPullRequests";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { FileActionHost } from "@/shell/fileCommands/FileActionHost";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
+import type * as RunnerHealthProviderModule from "@/hooks/RunnerHealthProvider";
+import type * as SandboxAutoWakeModule from "@/hooks/useSandboxAutoWake";
 import {
   mentionPillMarkdown,
   type PersonMentionForm,
@@ -34,6 +37,22 @@ const { copyTextMock } = vi.hoisted(() => ({
   copyTextMock: vi.fn<(text: string) => Promise<void>>(),
 }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
+const { requestSandboxWakeMock, workspaceHealth } = vi.hoisted(() => ({
+  requestSandboxWakeMock: vi.fn(),
+  workspaceHealth: {
+    runnerOnline: undefined as boolean | undefined,
+    hostOnline: undefined as boolean | null | undefined,
+  },
+}));
+vi.mock("@/hooks/useSandboxAutoWake", async (importOriginal) => ({
+  ...(await importOriginal<typeof SandboxAutoWakeModule>()),
+  requestSandboxWake: requestSandboxWakeMock,
+}));
+vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
+  ...(await importOriginal<typeof RunnerHealthProviderModule>()),
+  useSessionRunnerOnline: () => workspaceHealth.runnerOnline,
+  useSessionHostOnline: () => workspaceHealth.hostOnline,
+}));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 import { toast } from "sonner";
 
@@ -44,6 +63,9 @@ beforeEach(() => {
   fetchMock.mockReset();
   toastMock.mockReset();
   copyTextMock.mockReset().mockResolvedValue(undefined);
+  requestSandboxWakeMock.mockReset();
+  workspaceHealth.runnerOnline = undefined;
+  workspaceHealth.hostOnline = undefined;
   vi.mocked(toast.success).mockReset();
   vi.mocked(toast.error).mockReset();
   vi.stubGlobal("fetch", fetchMock);
@@ -97,6 +119,7 @@ const FILE_VIEWER = {
   conversationId: undefined as string | undefined,
   workspaceRoot: WORKSPACE as string | null,
   workspaceHome: "/home/u" as string | null,
+  sandboxResumable: false,
 };
 
 // Same shape, but with a live conversation id so the existence check can run
@@ -121,11 +144,13 @@ function renderMarkdown(
     personMentions = [],
     roleMentions = [],
     folded = false,
+    linkedPullRequests,
   }: {
     host?: boolean;
     personMentions?: readonly PersonMentionForm[];
     roleMentions?: readonly RoleMentionForm[];
     folded?: boolean;
+    linkedPullRequests?: LoadedTicketPullRequests;
   } = {},
 ): void {
   changedPaths = changed;
@@ -140,7 +165,11 @@ function renderMarkdown(
           {host && <FileActionHost />}
           {folded ? (
             <MemoryRouter>
-              <FoldedTicketMarkdown personMentions={personMentions} roleMentions={roleMentions}>
+              <FoldedTicketMarkdown
+                personMentions={personMentions}
+                roleMentions={roleMentions}
+                linkedPullRequests={linkedPullRequests}
+              >
                 {markdown}
               </FoldedTicketMarkdown>
             </MemoryRouter>
@@ -245,6 +274,39 @@ describe("markdown links to workspace files", () => {
 
     fireEvent.keyDown(screen.getByRole("button", { name: "notes.md" }), { key: "Enter" });
     expect(openFile).toHaveBeenCalledWith("docs/notes.md");
+  });
+
+  it("keeps recognized file paths clickable while asleep and requests a wake only on activation", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    renderMarkdown("[reports/output.csv](reports/output.csv) and see `reports/chart.png`", [], {
+      ...FILE_VIEWER_WITH_SESSION,
+      sandboxResumable: true,
+    });
+
+    const linkedFile = screen.getByRole("button", { name: "reports/output.csv" });
+    const inlineFile = screen.getByRole("button", { name: "reports/chart.png" });
+    expect(requestSandboxWakeMock).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.click(linkedFile);
+    expect(requestSandboxWakeMock).toHaveBeenCalledOnce();
+    expect(requestSandboxWakeMock).toHaveBeenCalledWith("conv_1");
+    expect(openFile).toHaveBeenCalledWith("reports/output.csv");
+
+    fireEvent.click(inlineFile);
+    expect(requestSandboxWakeMock).toHaveBeenCalledTimes(2);
+    expect(openFile).toHaveBeenLastCalledWith("reports/chart.png");
+  });
+
+  it("does not make an unavailable non-resumable host look openable", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    renderMarkdown("[reports/output.csv](reports/output.csv)", [], FILE_VIEWER_WITH_SESSION);
+
+    expect(screen.queryByRole("button", { name: "reports/output.csv" })).toBeNull();
+    expect(requestSandboxWakeMock).not.toHaveBeenCalled();
   });
 
   it("preserves a root-level filename with a cited line through sanitization", () => {
@@ -742,24 +804,32 @@ describe("person mention pills", () => {
     expect(document.body).toHaveTextContent("@ß @ẞ @Σ @ς");
   });
 
-  it("keeps role chips in folded and expanded ticket activity", () => {
-    renderMarkdown(
-      `Ask @Engineer.\n\n${"Details. ".repeat(110)}\n\nThen @Engineer.`,
-      [],
-      FILE_VIEWER,
-      "loading",
-      {
-        folded: true,
-        roleMentions: [{ form: "Engineer", label: "Engineer", roleId: "engineer" }],
-      },
-    );
-    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
-    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(2);
-    fireEvent.click(screen.getByRole("button", { name: "Show less" }));
-    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
+  it.each([undefined, [], ["https://github.com/example/repo/pull/12"]])(
+    "keeps role chips in folded and expanded ticket activity with PR cache %j",
+    (urls) => {
+      renderMarkdown(
+        `Ask @PR 12 about PR 12, not \\#12.\n\n${"Details. ".repeat(110)}\n\nThen @PR 12.`,
+        [],
+        FILE_VIEWER,
+        "loading",
+        {
+          folded: true,
+          roleMentions: [{ form: "PR 12", label: "PR 12", roleId: "engineer" }],
+          linkedPullRequests: urls && { complete: true, urls },
+        },
+      );
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+      expect(screen.getByTestId("role-mention-pill")).toHaveTextContent("@PR 12");
+      expect(screen.queryAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(
+        urls ?? [],
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("uses the same safe matcher for role chips and keeps the role's avatar identity", () => {
     renderMarkdown(
