@@ -265,6 +265,7 @@ export async function loadAllSessions(
   signal?: AbortSignal,
 ): Promise<Conversation[]> {
   const viewerId = await resolveIdentity();
+  signal?.throwIfAborted();
   const previewById = new Map(
     preview
       .filter((session) => isCanvasSession(session, viewerId))
@@ -279,6 +280,7 @@ export async function loadAllSessions(
     // Each page's cursor comes from the previous response, so pages are sequential.
     // oxlint-disable-next-line no-await-in-loop
     const page = await fetchSessionPage(after, limit, signal);
+    signal?.throwIfAborted();
     // An unresolved identity must not confirm an empty board and erase saved layouts.
     if (viewerId === null && page.data.some((session) => session.owner)) {
       throw new Error("Could not determine session ownership. Try again.");
@@ -351,16 +353,25 @@ function liveRows(queryClient: QueryClient): Map<string, Conversation> {
 export function applyLiveRows(
   sessions: readonly Conversation[],
   live: ReadonlyMap<string, Conversation>,
+  previous?: ReadonlyMap<string, Conversation>,
 ): Conversation[] {
   let changed = false;
   const next: Conversation[] = [];
   for (const row of sessions) {
-    const fresh = live.get(row.id);
-    if (!isCanvasSession(fresh && fresh.updated_at >= row.updated_at ? fresh : row)) {
+    const cached = live.get(row.id);
+    // Status can change without a timestamp bump. Don't replay an unchanged
+    // sidebar copy over a newer Canvas read when the board becomes visible.
+    const fresh =
+      cached &&
+      (cached.updated_at > row.updated_at ||
+        (cached.updated_at === row.updated_at && cached !== previous?.get(row.id)))
+        ? cached
+        : row;
+    if (!isCanvasSession(fresh)) {
       changed = true;
       continue;
     }
-    if (!fresh || fresh.updated_at < row.updated_at || sameCard(fresh, row)) {
+    if (fresh === row || sameCard(fresh, row)) {
       next.push(row);
       continue;
     }
@@ -370,24 +381,21 @@ export function applyLiveRows(
   return changed ? next : [...sessions];
 }
 
-export function useCanvasSessions(): CanvasSessions {
+export function useCanvasSessions(visible = true): CanvasSessions {
   const queryClient = useQueryClient();
   const canvasSessionsPollSeconds = getOmnigentPollIntervals()?.canvasSessions;
   const pollIntervalMs =
     canvasSessionsPollSeconds && canvasSessionsPollSeconds > 0
       ? canvasSessionsPollSeconds * 1000
       : SESSION_POLL_INTERVAL_MS;
-  const [awaitingStoredIdentity, setAwaitingStoredIdentity] = useState(() => {
-    const viewerId = getCurrentUserId();
-    if (rememberedSessions(queryClient, viewerId) !== undefined) return false;
-    return viewerId === null && hasStoredSessionsForServer();
-  });
+  const [awaitingPreview, setAwaitingPreview] = useState(
+    () => !visible || (getCurrentUserId() === null && hasStoredSessionsForServer()),
+  );
   const [state, setState] = useState(() => {
-    const remembered = awaitingStoredIdentity
+    const remembered = awaitingPreview
       ? undefined
       : rememberedSessions(queryClient, getCurrentUserId());
-    const sessions =
-      remembered ?? (awaitingStoredIdentity ? [] : cachedSessionPreview(queryClient));
+    const sessions = remembered ?? (awaitingPreview ? [] : cachedSessionPreview(queryClient));
     return {
       sessions,
       loaded: remembered !== undefined || sessions.length > 0,
@@ -399,8 +407,10 @@ export function useCanvasSessions(): CanvasSessions {
   });
   const sessionsRef = useRef(state.sessions);
   const completeRef = useRef(state.complete);
-  const inFlightRef = useRef<Promise<void> | null>(null);
+  const inFlightRef = useRef<{ request: Promise<void>; controller: AbortController } | null>(null);
   const lastRefreshAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const lastTick = useRef<{ at: number; phase: number } | null>(null);
+  const lastSidebarRows = useRef<ReadonlyMap<string, Conversation> | undefined>(undefined);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -413,7 +423,7 @@ export function useCanvasSessions(): CanvasSessions {
   // A persisted cache may be keyed by an identity that is still resolving on
   // startup. Wait rather than flashing the short anonymous sidebar preview.
   useEffect(() => {
-    if (!awaitingStoredIdentity) return;
+    if (!visible || !awaitingPreview) return;
     let cancelled = false;
     void resolveIdentity().then((viewerId) => {
       if (cancelled) return;
@@ -427,15 +437,18 @@ export function useCanvasSessions(): CanvasSessions {
         loaded: remembered !== undefined || sessions.length > 0,
         complete: remembered !== undefined,
       }));
-      setAwaitingStoredIdentity(false);
+      setAwaitingPreview(false);
     });
     return () => {
       cancelled = true;
     };
-  }, [awaitingStoredIdentity, queryClient]);
+  }, [visible, awaitingPreview, queryClient]);
 
   const refresh = useCallback((): Promise<void> => {
-    if (inFlightRef.current) return inFlightRef.current;
+    if (!visible) return Promise.resolve();
+    if (inFlightRef.current) return inFlightRef.current.request;
+    const controller = new AbortController();
+    const { signal } = controller;
     lastRefreshAtRef.current = Date.now();
     const existing = sessionsRef.current;
     // Once the full list is known, routine refreshes stay quiet.
@@ -446,7 +459,8 @@ export function useCanvasSessions(): CanvasSessions {
       try {
         const serverId = currentServerId();
         const viewerId = await resolveIdentity();
-        await loadAllSessions(existing, (progress) => {
+        if (signal.aborted) return;
+        const onPage = (progress: SessionLoadProgress) => {
           const sessions = progress.hasMore
             ? mergePartial(existing, progress.sessions)
             : progress.sessions;
@@ -468,32 +482,43 @@ export function useCanvasSessions(): CanvasSessions {
             networkConfirmed: current.networkConfirmed || !progress.hasMore,
             error: null,
           }));
-        });
+        };
+        await loadAllSessions(existing, onPage, signal);
       } catch (reason) {
-        if (aliveRef.current) {
+        if (aliveRef.current && !signal.aborted) {
           setState((current) => ({
             ...current,
             error: reason instanceof Error ? reason.message : "Could not load sessions",
           }));
         }
       } finally {
-        if (aliveRef.current) {
+        if (aliveRef.current && !signal.aborted) {
           setState((current) => ({ ...current, loaded: true, loadingMore: false }));
         }
       }
     })();
-    inFlightRef.current = request;
+    inFlightRef.current = { request, controller };
     void request.finally(() => {
-      if (inFlightRef.current === request) inFlightRef.current = null;
+      if (inFlightRef.current?.request === request) inFlightRef.current = null;
     });
     return request;
-  }, [queryClient]);
+  }, [queryClient, visible]);
 
   // Initial load, then poll like the sidebar does and catch up when the tab
   // becomes visible or the window regains focus after a poll interval.
   useEffect(() => {
-    if (awaitingStoredIdentity) return;
-    void refresh();
+    if (!visible) {
+      // Covering the mounted board stops pagination. Unlike an unmount,
+      // the next reveal needs a new walk, even if this one just started.
+      if (inFlightRef.current) {
+        inFlightRef.current.controller.abort();
+        inFlightRef.current = null;
+        lastRefreshAtRef.current = Number.NEGATIVE_INFINITY;
+        lastTick.current = null;
+      }
+      return;
+    }
+    if (awaitingPreview) return;
     const refreshIfVisible = () => {
       if (!document.hidden) void refresh();
     };
@@ -513,26 +538,54 @@ export function useCanvasSessions(): CanvasSessions {
       1,
       Math.round(CONNECTED_STREAM_REFETCH_INTERVAL_MS / pollIntervalMs),
     );
-    let tick = 0;
-    const timer = setInterval(() => {
-      tick += 1;
-      if (sessionUpdatesSocket.isConnected() && tick % connectedTickStride !== 0) return;
+    // Keep the timer's phase independent of focus and retry reads. A short
+    // cover can straddle a base tick that a connected board would have skipped.
+    const now = Date.now();
+    const elapsed = Math.max(0, now - (lastTick.current?.at ?? now));
+    const skipped = Math.floor(elapsed / pollIntervalMs);
+    let tick = (lastTick.current?.phase ?? 0) + skipped;
+    const poll = () => {
+      tick = (tick + 1) % connectedTickStride;
+      lastTick.current = { at: Date.now(), phase: tick };
+      if (sessionUpdatesSocket.isConnected() && tick !== 0) return;
       refreshIfVisible();
-    }, pollIntervalMs);
+    };
+    let timer: ReturnType<typeof setInterval>;
+    let resume: ReturnType<typeof setTimeout> | undefined;
+    if (
+      !lastTick.current ||
+      tick >= connectedTickStride ||
+      (skipped > 0 && !sessionUpdatesSocket.isConnected())
+    ) {
+      tick = 0;
+      lastTick.current = { at: now, phase: tick };
+      refreshOnReturn();
+      timer = setInterval(poll, pollIntervalMs);
+    } else {
+      const remaining = pollIntervalMs - (elapsed % pollIntervalMs);
+      resume = setTimeout(() => {
+        timer = setInterval(poll, pollIntervalMs);
+        poll();
+      }, remaining);
+    }
     window.addEventListener("focus", refreshOnReturn);
     document.addEventListener("visibilitychange", refreshOnReturn);
     return () => {
+      clearTimeout(resume);
       clearInterval(timer);
       window.removeEventListener("focus", refreshOnReturn);
       document.removeEventListener("visibilitychange", refreshOnReturn);
     };
-  }, [awaitingStoredIdentity, pollIntervalMs, refresh]);
+  }, [visible, awaitingPreview, pollIntervalMs, refresh]);
 
   // Live updates: the sessions stream patches the sidebar's cache in place;
   // mirror those rows so cards change with the sidebar instead of on the next poll.
   useEffect(() => {
-    const mirror = () => {
-      const next = applyLiveRows(sessionsRef.current, liveRows(queryClient));
+    if (!visible) return;
+    const mirror = (beforeCover?: ReadonlyMap<string, Conversation>) => {
+      const rows = liveRows(queryClient);
+      const next = applyLiveRows(sessionsRef.current, rows, beforeCover);
+      lastSidebarRows.current = rows;
       if (next === sessionsRef.current) return;
       if (
         next.length === sessionsRef.current.length &&
@@ -560,9 +613,9 @@ export function useCanvasSessions(): CanvasSessions {
     const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
       if (event.query.queryKey[0] === "conversations") mirror();
     });
-    mirror();
+    mirror(lastSidebarRows.current);
     return unsubscribe;
-  }, [queryClient]);
+  }, [queryClient, visible]);
 
   return { ...state, refresh };
 }
