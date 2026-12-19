@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -15,6 +16,7 @@ import httpx
 
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.runner.identity import token_bound_runner_id
+from omnigent.server_listener import spawn_server_process
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
 from tests._helpers.compat import (
     compat_runner_cwd,
@@ -22,7 +24,7 @@ from tests._helpers.compat import (
     compat_server_cwd,
     compat_server_python,
 )
-from tests._helpers.live_server import find_free_port, isolated_process_env, terminate_process
+from tests._helpers.live_server import isolated_process_env, terminate_process
 
 
 class ServerRunner:
@@ -43,6 +45,7 @@ class ServerRunner:
         binding_token: str,
         health_timeout: float,
         poll_interval: float,
+        server_args: Sequence[str] = (),
     ) -> None:
         self.root = root
         self.workspace = workspace if workspace is not None else root / "workspace"
@@ -50,7 +53,8 @@ class ServerRunner:
         self.server_home = root / "server-home"
         for path in (self.workspace, self.runner_home, self.server_home):
             path.mkdir(parents=True, exist_ok=True)
-        self.port = find_free_port()
+        self._listener = resources.enter_context(socket.create_server(("127.0.0.1", 0)))
+        self.port = self._listener.getsockname()[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.database_uri = database_uri or f"sqlite:///{root / 'chat.db'}"
         self.artifact_location = artifact_location or root / "artifacts"
@@ -62,6 +66,7 @@ class ServerRunner:
         self._health_timeout = health_timeout
         self._poll_interval = poll_interval
         self._server_bootstrap = server_bootstrap
+        self._server_args = list(server_args)
         self._server_env = dict(server_env)
         self._base_env = dict(base_env) if base_env is not None else None
         self._server_cwd = server_cwd
@@ -77,6 +82,7 @@ class ServerRunner:
         env: Mapping[str, str | None],
         *,
         cwd: Path | None = None,
+        listener: socket.socket | None = None,
     ) -> subprocess.Popen[bytes]:
         log = self._resources.enter_context(self.log_path(name).open("ab"))
         pinned_python = compat_server_python() if name == "server" else compat_runner_python()
@@ -86,8 +92,12 @@ class ServerRunner:
             neutral_cwd = compat_server_cwd() if name == "server" else compat_runner_cwd()
             assert neutral_cwd is not None
             cwd = Path(neutral_cwd)
-        proc = subprocess.Popen(
+            if listener is not None:
+                listener.close()
+                listener = None
+        proc = spawn_server_process(
             [pinned_python or sys.executable, *args],
+            listener=listener,
             env=isolated_process_env(home, env, self._base_env),
             cwd=cwd,
             stdout=log,
@@ -173,24 +183,33 @@ class ServerRunner:
         """Start the server, preserving its database and endpoint on restart."""
         assert self.server is None or self.server.poll() is not None
         args = ["-c", self._server_bootstrap] if self._server_bootstrap else ["-m", "omnigent.cli"]
-        self.server = self._spawn(
-            "server",
-            [
-                *args,
+        if self._listener.fileno() < 0:
+            self._listener = self._resources.enter_context(
+                socket.create_server(("127.0.0.1", self.port))
+            )
+        try:
+            self.server = self._spawn(
                 "server",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.port),
-                "--database-uri",
-                self.database_uri,
-                "--artifact-location",
-                str(self.artifact_location),
-            ],
-            self.server_home,
-            {"OMNIGENT_RUNNER_TUNNEL_TOKEN": self._token, **self._server_env},
-            cwd=self._server_cwd,
-        )
+                [
+                    *args,
+                    "server",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.port),
+                    "--database-uri",
+                    self.database_uri,
+                    "--artifact-location",
+                    str(self.artifact_location),
+                    *self._server_args,
+                ],
+                self.server_home,
+                {"OMNIGENT_RUNNER_TUNNEL_TOKEN": self._token, **self._server_env},
+                cwd=self._server_cwd,
+                listener=self._listener,
+            )
+        finally:
+            self._listener.close()
         if wait_ready:
             self._wait_ready()
 
@@ -276,11 +295,13 @@ def server_runner(
     health_timeout: float = 120.0,
     poll_interval: float = 1.0,
     wait_ready: bool = True,
+    server_args: Sequence[str] = (),
 ) -> Iterator[ServerRunner]:
     """Yield a ready server; explicitly call start_runner with scenario overrides.
 
     A supplied base_env replaces ambient inheritance for both processes.
-    Environment overrides set values; None removes a variable.
+    Environment overrides set values; None removes a variable. ``server_args``
+    are appended to the server CLI (for example ``--config path``).
     Set wait_ready=False to start both processes before waiting for the runner.
     Cleanup applies even when readiness fails. Detached Omnigent descendants
     are attributed only to this stack's directories, never the whole machine.
@@ -299,6 +320,7 @@ def server_runner(
             binding_token=binding_token or secrets.token_urlsafe(32),
             health_timeout=health_timeout,
             poll_interval=poll_interval,
+            server_args=server_args,
         )
         # Register before process callbacks so direct children terminate first.
         for scope in (root, stack.runner_home / ".omnigent", stack.server_home / ".omnigent"):

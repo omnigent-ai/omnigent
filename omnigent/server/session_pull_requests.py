@@ -16,6 +16,7 @@ import asyncio
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Any
 
@@ -43,29 +44,50 @@ _RELATIONSHIPS = frozenset({"created", "worked_on", "attached", "inferred"})
 FRESHNESS_S = 300.0
 _ATTEMPTS_MAX = 10_000
 
-# custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows
-_stores: dict[str, SessionPullRequestStore] = {}
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by database URLs; queries scope rows
+_stores: dict[tuple[str, str | None], SessionPullRequestStore] = {}
 _stores_lock = threading.Lock()
+
+
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
+    with _stores_lock:
+        return {url for key in _stores for url in key if url is not None}
+
+
+def clear_store_cache(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Forget matching stores, optionally checking each store before removing it."""
+    with _stores_lock:
+        for key in [key for key in _stores if database_uri in key]:
+            if predicate is None or predicate(_stores[key]):
+                del _stores[key]
 
 
 def open_store(conversation_store: object) -> SessionPullRequestStore | None:
     """Return the PR store beside the session metadata, or ``None`` without a SQL backend.
 
     :param conversation_store: The server's conversation store; PRs live in the
-        database at its ``storage_location``.
+        database at its ``storage_location`` and run labels at its
+        ``conversation_storage_location``.
     """
     location = getattr(conversation_store, "storage_location", None)
     if not isinstance(location, str) or not location:
         return None
+    conversation_location = getattr(conversation_store, "conversation_storage_location", None)
+    if not isinstance(conversation_location, str) or not conversation_location:
+        conversation_location = None
+    key = (location, conversation_location)
     with _stores_lock:
-        store = _stores.get(location)
+        store = _stores.get(key)
         if store is None:
             try:
-                store = SessionPullRequestStore(location)
+                store = SessionPullRequestStore(location, conversation_location)
             except Exception:
                 _logger.warning("Session pull request storage is unavailable", exc_info=True)
                 return None
-            _stores[location] = store
+            _stores[key] = store
         return store
 
 
@@ -382,8 +404,9 @@ class PullRequestRefresher:
         self._delay_s = turn_end_delay_s
         # Sessions with a turn no read has covered yet, by when that turn ended.
         self._turn_ended: dict[tuple[int, str], float] = {}
-        # When each listed session was last refreshed, on the monotonic clock.
-        self._attempted: dict[tuple[int, str], float] = {}
+        # Attempt-time order lets cleanup stop at the first fresh session.
+        self._attempted: OrderedDict[tuple[int, str], float] = OrderedDict()
+        self._expired_attempts_since_compaction = 0
         self._running: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._closed = False
 
@@ -419,10 +442,23 @@ class PullRequestRefresher:
         if last is not None and now - last < FRESHNESS_S:
             return
         if len(self._attempted) >= _ATTEMPTS_MAX:
-            self._attempted = {
-                key: value for key, value in self._attempted.items() if now - value < FRESHNESS_S
-            }
+            previous_size = len(self._attempted)
+            if now - next(reversed(self._attempted.values())) >= FRESHNESS_S:
+                self._attempted.clear()
+                self._expired_attempts_since_compaction = 0
+            else:
+                while self._attempted:
+                    oldest = next(iter(self._attempted.values()))
+                    if now - oldest < FRESHNESS_S:
+                        break
+                    self._attempted.popitem(last=False)
+                self._expired_attempts_since_compaction += previous_size - len(self._attempted)
+                # Accumulated removals pay for copying survivors and release peak capacity.
+                if self._expired_attempts_since_compaction >= len(self._attempted):
+                    self._attempted = OrderedDict(self._attempted)
+                    self._expired_attempts_since_compaction = 0
         self._attempted[key] = now
+        self._attempted.move_to_end(key)
         self._start(key, refresh_now=True)
 
     def _start(self, key: tuple[int, str], *, refresh_now: bool) -> None:

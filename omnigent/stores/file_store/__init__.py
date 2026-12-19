@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from omnigent.entities import PagedList, StoredFile
+
+if TYPE_CHECKING:
+    from sqlalchemy import Engine
 
 
 class FileStore(ABC):
@@ -32,6 +35,15 @@ class FileStore(ABC):
             e.g. ``"sqlite:///files.db"``.
         """
         self.storage_location = storage_location
+
+    @property
+    def transaction_engine(self) -> Engine | None:
+        """Engine for coordinated writes to core file rows, or None if unsupported.
+
+        Wrappers may forward this capability when direct SQL transactions preserve
+        their guarantees. Callers must still require the project's same engine.
+        """
+        return None
 
     @abstractmethod
     def create(
@@ -166,5 +178,23 @@ class FileStore(ABC):
 
         :param session_id: Owning session/conversation id.
         :returns: The now-orphaned artifact-store keys to clean up.
+        """
+        ...
+
+    @abstractmethod
+    def delete_session_files_batch(
+        self, session_id: str, *, limit: int
+    ) -> tuple[int, builtins.list[str]]:
+        """
+        Delete up to *limit* of a session's file rows, oldest first, in one transaction.
+
+        Call again until fewer than *limit* rows are deleted. The returned blob
+        keys may still be shared, e.g. by a fork: once the session has no rows
+        left, check each with :meth:`is_blob_key_orphaned` before deleting it,
+        so the checks never scan the session's own remaining rows.
+
+        :param session_id: Owning session/conversation id.
+        :param limit: Most rows to delete, e.g. ``100``.
+        :returns: The number of rows deleted and their blob keys.
         """
         ...

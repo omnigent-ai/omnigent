@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useHostDiskStatus } from "@/hooks/useHostDiskStatus";
+import { hostDiskWarning } from "@/lib/hostDiskStatus";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2Icon,
@@ -14,7 +16,8 @@ import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -49,6 +52,7 @@ import {
   harnessFixMode,
   harnessStatus,
   type HarnessFixMode,
+  type HarnessFixResult,
 } from "@/lib/harnessFix";
 import { useSettingsRoute } from "../../shell/settingsNav";
 import {
@@ -62,15 +66,15 @@ import {
   HARNESSES_GRID_ENTRY,
   type NativeHarnessId,
   type FixOpener,
-  harnessFixOwner,
 } from "./search/catalog/harnesses";
 import { SettingsItem } from "./search/SettingsItem";
-import { SettingsOverlayOwner } from "./search/settingsOwnership";
 import {
-  type SettingsControlProps,
-  settingsControlId,
-  settingsControlProps,
-} from "./search/settingsControl";
+  SettingsOverlayOwner,
+  SettingsOwner,
+  settingsOverlayProps,
+  settingsRuntimeChoiceProps,
+} from "./search/settingsOwnership";
+import { type SettingsControlProps, settingsControlProps } from "./search/settingsControl";
 
 interface HarnessEntry {
   /** Native harness slug (e.g. "claude-native") — the readiness/install key. */
@@ -154,8 +158,13 @@ export const SettingsHarnessesSection = () => {
     () => sortedHosts.filter((h) => h.status === "online"),
     [sortedHosts],
   );
-  const selectedHost =
+  const listedHost =
     onlineHosts.find((h) => h.host_id === selectedHostId) ?? onlineHosts[0] ?? null;
+  const { data: diskStatus } = useHostDiskStatus(listedHost?.host_id, listedHost);
+  const selectedHost = useMemo(
+    () => (listedHost ? { ...listedHost, disk_status: diskStatus } : null),
+    [listedHost, diskStatus],
+  );
   useRefreshHarnessAccounts(
     selectedHost?.host_id ?? null,
     canSetup && selectedHost?.harness_accounts_supported === true,
@@ -169,6 +178,34 @@ export const SettingsHarnessesSection = () => {
     mode: HarnessFixMode;
     opener: FixOpener;
   } | null>(null);
+  // The fix dialog's result: record the host's new state and the notice it leaves behind.
+  const handleFixed = ({
+    configuredHarnesses,
+    credentialKind,
+    version,
+    gatewayInference,
+    harnessAccounts,
+  }: HarnessFixResult) => {
+    if (!fixTarget) return;
+    const { host: fixedHost, entry } = fixTarget;
+    applyHarnessFixResult(queryClient, fixedHost.host_id, {
+      configuredHarnesses,
+      harnessAccounts,
+      gatewayInference,
+    });
+    if (credentialKind) {
+      setCredentialKinds((current) => ({
+        ...current,
+        [hostHarnessKey(fixedHost.host_id, entry.harness)]: credentialKind,
+      }));
+    }
+    setReadyNotice({
+      harness: entry.harness,
+      hostId: fixedHost.host_id,
+      version,
+      account: harnessAccounts?.[harnessAccountKey(entry.harness)],
+    });
+  };
   const openFix = (
     entry: HarnessEntry,
     targetHost: Host,
@@ -248,6 +285,7 @@ export const SettingsHarnessesSection = () => {
               </Tabs>
             </div>
           </SettingsItem>
+          {selectedHost && hostDiskWarning(selectedHost) && <MachineField host={selectedHost} />}
           {!selectedHost && <NoHostNotice loading={hostsLoading} />}
           {filtered.length === 0 && (
             <p className="text-ui text-muted-foreground">
@@ -282,10 +320,10 @@ export const SettingsHarnessesSection = () => {
           </div>
         </>
       )}
-      {fixTarget && (
+      {fixTarget?.opener === "setUp" && (
         <SettingsOverlayOwner
-          entry={harnessFixOwner(fixTarget.entry.harness, fixTarget.opener)}
-          opener={fixTarget.opener}
+          entry={HARNESS_CARD_ENTRIES.entry(fixTarget.entry.harness)}
+          opener="setUp"
         >
           <HarnessFixDialog
             open
@@ -294,32 +332,39 @@ export const SettingsHarnessesSection = () => {
             host={fixTarget.host}
             harness={fixTarget.entry.harness}
             harnessLabel={fixTarget.entry.name}
-            onFixed={({
-              configuredHarnesses,
-              credentialKind,
-              version,
-              gatewayInference,
-              harnessAccounts,
-            }) => {
-              const { host: fixedHost, entry } = fixTarget;
-              applyHarnessFixResult(queryClient, fixedHost.host_id, {
-                configuredHarnesses,
-                harnessAccounts,
-                gatewayInference,
-              });
-              if (credentialKind) {
-                setCredentialKinds((current) => ({
-                  ...current,
-                  [hostHarnessKey(fixedHost.host_id, entry.harness)]: credentialKind,
-                }));
-              }
-              setReadyNotice({
-                harness: entry.harness,
-                hostId: fixedHost.host_id,
-                version,
-                account: harnessAccounts?.[harnessAccountKey(entry.harness)],
-              });
-            }}
+            onFixed={handleFixed}
+          />
+        </SettingsOverlayOwner>
+      )}
+      {fixTarget?.opener === "fixAction" && (
+        <SettingsOverlayOwner
+          entry={HARNESS_DETAIL_ENTRIES.entry(fixTarget.entry.harness)}
+          opener="fixAction"
+        >
+          <HarnessFixDialog
+            open
+            onOpenChange={(open) => !open && setFixTarget(null)}
+            mode={fixTarget.mode}
+            host={fixTarget.host}
+            harness={fixTarget.entry.harness}
+            harnessLabel={fixTarget.entry.name}
+            onFixed={handleFixed}
+          />
+        </SettingsOverlayOwner>
+      )}
+      {fixTarget?.opener === "credentialAction" && (
+        <SettingsOverlayOwner
+          entry={HARNESS_CREDENTIAL_ENTRIES.entry(fixTarget.entry.harness)}
+          opener="credentialAction"
+        >
+          <HarnessFixDialog
+            open
+            onOpenChange={(open) => !open && setFixTarget(null)}
+            mode={fixTarget.mode}
+            host={fixTarget.host}
+            harness={fixTarget.entry.harness}
+            harnessLabel={fixTarget.entry.name}
+            onFixed={handleFixed}
           />
         </SettingsOverlayOwner>
       )}
@@ -375,30 +420,42 @@ function HostSelect({
             className="h-8 shrink-0 gap-1.5"
             data-testid="harness-host-select"
             componentId="settings.harnesses.host"
+            {...settingsControlProps(HARNESSES_GRID_ENTRY, "machine", {
+              runtime: selected?.name ?? "Select a host",
+            })}
           >
             <HostStatusDot online={selected?.status === "online"} />
             <span className="max-w-40 truncate">{selected?.name ?? "Select a host"}</span>
             <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-52">
-          {hosts.map((h) => {
-            const online = h.status === "online";
-            return (
-              <DropdownMenuItem
-                key={h.host_id}
-                disabled={!online}
-                onSelect={() => online && onSelect(h.host_id)}
-                data-active={h.host_id === selected?.host_id ? "true" : undefined}
-                data-testid={`harness-host-${h.host_id}`}
-                className="gap-1.5 data-[active=true]:bg-muted dark:data-[active=true]:bg-muted/50"
-              >
-                <HostStatusDot online={online} />
-                <span className="min-w-0 flex-1 truncate">{h.name}</span>
-                {!online && <span className="text-xs text-muted-foreground">Offline</span>}
-              </DropdownMenuItem>
-            );
-          })}
+        <DropdownMenuContent
+          align="start"
+          className="min-w-52"
+          {...settingsOverlayProps(HARNESSES_GRID_ENTRY, "machine")}
+        >
+          {/* One host is the selected one, so its item is checked. */}
+          <DropdownMenuRadioGroup value={selected?.host_id ?? ""}>
+            {hosts.map((h) => {
+              const online = h.status === "online";
+              return (
+                <DropdownMenuRadioItem
+                  key={h.host_id}
+                  value={h.host_id}
+                  disabled={!online}
+                  onSelect={() => online && onSelect(h.host_id)}
+                  data-active={h.host_id === selected?.host_id ? "true" : undefined}
+                  data-testid={`harness-host-${h.host_id}`}
+                  {...settingsRuntimeChoiceProps(HARNESSES_GRID_ENTRY, "machine")}
+                  className="gap-1.5 data-[active=true]:bg-muted dark:data-[active=true]:bg-muted/50"
+                >
+                  <HostStatusDot online={online} />
+                  <span className="min-w-0 flex-1 truncate">{h.name}</span>
+                  {!online && <span className="text-xs text-muted-foreground">Offline</span>}
+                </DropdownMenuRadioItem>
+              );
+            })}
+          </DropdownMenuRadioGroup>
         </DropdownMenuContent>
       </DropdownMenu>
     </div>
@@ -598,6 +655,9 @@ function HarnessCard({
   const opensDetail = status.ready || (needsAttention && canFix);
   const navigate = useNavigate();
   const card = HARNESS_CARD_ENTRIES.entry(entry.harness);
+  // The link is named by the harness; its status and description are its description.
+  const statusId = useId();
+  const descriptionId = useId();
   const body = (
     <>
       <div className="flex items-start justify-between gap-2">
@@ -605,16 +665,18 @@ function HarnessCard({
           <HarnessIcon entry={entry} />
           <div className="flex min-w-0 flex-col">
             <span className="truncate text-ui font-medium text-foreground">{entry.name}</span>
-            <HarnessStatusText
-              status={status}
-              enhanced={canSetup}
-              configuredCredential={
-                status.ready && canSetup
-                  ? (configuredAccountLabel(host, entry.harness) ??
-                    credentialPresentation(host, entry.harness, credentialKind).label)
-                  : undefined
-              }
-            />
+            <div id={statusId}>
+              <HarnessStatusText
+                status={status}
+                enhanced={canSetup}
+                configuredCredential={
+                  status.ready && canSetup
+                    ? (configuredAccountLabel(host, entry.harness) ??
+                      credentialPresentation(host, entry.harness, credentialKind).label)
+                    : undefined
+                }
+              />
+            </div>
           </div>
         </div>
         {(status.ready || (needsAttention && canFix && mode !== "install")) && (
@@ -638,7 +700,9 @@ function HarnessCard({
           <SetupButton entry={entry} onSetup={() => onFix("install")} />
         )}
       </div>
-      <p className="line-clamp-2 text-sm text-muted-foreground">{entry.description}</p>
+      <p id={descriptionId} className="line-clamp-2 text-sm text-muted-foreground">
+        {entry.description}
+      </p>
     </>
   );
   const className =
@@ -648,9 +712,8 @@ function HarnessCard({
     <SettingsItem entry={card} className="grid">
       {opensDetail ? (
         <Link
-          // Named by the harness, as its declared part is; the id lets search find the link.
-          aria-label={card.label}
-          data-settings-control={settingsControlId(card, "open")}
+          {...settingsControlProps(card, "open")}
+          aria-describedby={`${statusId} ${descriptionId}`}
           to={`/settings/harnesses/${entry.harness}${status.ready ? "" : "?tab=settings"}`}
           // Only cards that open a details page get the hover, so it reads as clickable.
           className={cn(
@@ -732,7 +795,9 @@ function HarnessDetail({
   });
   const header = (
     <>
-      <BackButton label="Harnesses" to="/settings/harnesses" />
+      <SettingsOwner entry={HARNESS_DETAIL_ENTRIES.entry(entry.harness)} part="back">
+        <BackButton label="Harnesses" to="/settings/harnesses" />
+      </SettingsOwner>
       <div className="flex items-start justify-between gap-4">
         <div className="flex min-w-0 items-center gap-3">
           <HarnessIcon entry={entry} />
@@ -750,7 +815,7 @@ function HarnessDetail({
           </div>
         </div>
       </div>
-      {host && canSetup && <MachineField host={host} />}
+      {host && (canSetup || hostDiskWarning(host)) && <MachineField host={host} />}
     </>
   );
   const credentialCard = (
@@ -885,11 +950,29 @@ function isCredentialProblem(reason: string | null): boolean {
 }
 
 function MachineField({ host }: { host: Host }) {
+  const warning = hostDiskWarning(host);
   return (
     <div className="mt-6 grid max-w-xl grid-cols-[8rem_1fr] items-center gap-3">
       <span className="text-ui text-muted-foreground">Machine</span>
       <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-ui">
         {host.name}
+        {warning && (
+          <div role="status" className="mt-2 text-amber-600 dark:text-amber-500">
+            <p className="flex items-center gap-1.5 font-medium">
+              <TriangleAlertIcon className="size-4" aria-hidden />
+              {warning}
+            </p>
+            {host.disk_status?.volumes
+              .filter((v) => v.level !== "normal")
+              .map((v) => (
+                <p key={v.path} className="mt-1 text-xs">
+                  {v.path}: {(v.free_bytes / 1024 ** 3).toFixed(1)} GiB free of{" "}
+                  {(v.total_bytes / 1024 ** 3).toFixed(0)} GiB.
+                </p>
+              ))}
+            <p className="mt-1 text-xs">Free space to keep git writes and sessions working.</p>
+          </div>
+        )}
       </div>
     </div>
   );
