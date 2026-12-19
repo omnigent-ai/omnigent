@@ -20,6 +20,7 @@ import type {
 } from "@/components/diff-review/reviewNavigation";
 import { currentLinesByPath } from "@/components/diff-review/useReviewTextLayer";
 import { fetchFileDiff, fileDiffQueryKey, type FileDiffResponse } from "@/hooks/useFileDiff";
+import { NO_TEXT_DIFF } from "@/lib/noTextDiff";
 import {
   useForgetDiffTextWhenRevoked,
   useWorkingCopyBaseCommands,
@@ -162,6 +163,7 @@ export async function fetchWorkingCopyText(
     stopIfGone();
     response = await queryClient.fetchQuery({ queryKey, queryFn, staleTime: 0 });
   }
+  if (response.content_state) return { unavailable: NO_TEXT_DIFF[response.content_state] };
   if (response.baseline_state === "unknown") return { unavailable: ORIGINAL_CONTENT_UNAVAILABLE };
   return { before: response.before, after: response.after };
 }
