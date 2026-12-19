@@ -806,7 +806,6 @@ def test_start_host_writes_host_config_before_launching_the_host() -> None:
         host_config=_GATEWAY_HOST_CONFIG,
     )
 
-    # The write leads the exec that also resolves the workspace.
     config_write = render_host_config_write_command(_GATEWAY_HOST_CONFIG)
     write_index = next(
         i for i, cmd in enumerate(launcher.commands) if cmd.startswith(config_write)
