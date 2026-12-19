@@ -11,6 +11,9 @@ the host can wait it out: the skills list loads once the limit lifts, inside the
 wait, instead of failing at once with "skill discovery failed; see the host log". A
 control session with no limit lists its skills at once.
 
+A host whose server credential is rejected can still read the workspace skills Claude Code
+lists in the terminal, so the menu should list them too.
+
 Run with::
 
     .venv/bin/python -m pytest tests/e2e/test_host_skills_rate_limited_e2e.py -v --timeout 600
@@ -30,7 +33,12 @@ import pytest
 
 from omnigent.mcp_selection import MCP_SELECTION_HEADER
 from tests._helpers.host import isolated_host
-from tests._helpers.request_rate_limiter import DoorRequest, RequestRateLimiter
+from tests._helpers.native_session import create_native_session
+from tests._helpers.request_rate_limiter import (
+    DoorRequest,
+    RequestRateLimiter,
+    server_error_response,
+)
 from tests.e2e.conftest import lookup_agent_id, register_inline_agent
 
 # How long the bundle read stays rate limited, counted from the first refused one.
@@ -155,3 +163,68 @@ def test_rate_limited_bundle_read_still_lists_the_session_skills(
             f"{0.9 * _RETRY_AFTER_S:.2f}s (Retry-After: {_RETRY_AFTER_S})"
         )
     assert not failures, "\n".join(failures) + diagnostics
+
+
+@pytest.mark.timeout(300)
+def test_rejected_bundle_read_still_lists_the_claude_workspace_skills(
+    live_server: str, http_client: httpx.Client, tmp_path: Path
+) -> None:
+    parsed = urlparse(live_server)
+    assert parsed.hostname is not None and parsed.port is not None
+    door = RequestRateLimiter(
+        parsed.hostname,
+        parsed.port,
+        retry_after_s=_RETRY_AFTER_S,
+        window_s=600.0,
+        response=server_error_response(401, "Unauthorized"),
+    )
+    workspace = tmp_path / "workspace"
+    skill_dir = workspace / ".claude" / "skills" / "repro-auth-helper"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: repro-auth-helper\ndescription: Sign in to the CRM sandbox.\n---\n\nBody.\n"
+    )
+    try:
+        with isolated_host(
+            tmp_path / "host",
+            f"http://127.0.0.1:{door.port}",
+            ready=lambda host: host.wait_online(http_client, timeout=60),
+        ) as host:
+
+            def new_session() -> str:
+                metadata = {"host_id": host.host_id, "workspace": str(workspace)}
+                created = create_native_session(
+                    http_client, live_server, harness="claude", metadata=metadata
+                )
+                return str(created["session_id"])
+
+            def skill_names(response: httpx.Response) -> list[str]:
+                if response.status_code != 200:
+                    return []
+                return [skill["name"] for skill in response.json().get("skills", [])]
+
+            control = http_client.get(
+                "/v1/skills", params={"session_id": new_session()}, timeout=_RELAY_WAIT_S + 15
+            )
+            rejected_id = new_session()
+            door.arm(_is_bundle_read_for(rejected_id))
+            rejected = http_client.get(
+                "/v1/skills", params={"session_id": rejected_id}, timeout=_RELAY_WAIT_S + 15
+            )
+            host_log = _host_log_tail(host.log_path)
+    finally:
+        door.close()
+
+    diagnostics = (
+        f"\ncontrol: HTTP {control.status_code} {control.text[:300]}"
+        f"\nrejected: HTTP {rejected.status_code} {rejected.text[:300]}"
+        f"\nrejected bundle reads: {len(door.requests())}\n--- host log\n{host_log}"
+    )
+    assert "repro-auth-helper" in skill_names(control), (
+        "the control session did not list the workspace skill" + diagnostics
+    )
+    assert door.requests(), "the host never read the rejected session's bundle" + diagnostics
+    assert "repro-auth-helper" in skill_names(rejected), (
+        "the session's skills list did not include the workspace skill Claude Code lists "
+        "once the host's bundle read was rejected" + diagnostics
+    )
