@@ -2479,6 +2479,93 @@ class SqlAlchemyProjectTicketStore:
             self._session_immediate, "update_ticket_notification_state", write
         )
 
+    def reserve_notification_route(
+        self, event: TicketEvent, candidate: dict[str, Any]
+    ) -> TicketEvent | None:
+        """Freeze the next tier, or reuse the tier another owner already chose."""
+
+        def reserve(route: dict[str, Any]) -> dict[str, Any]:
+            if route.get("current"):
+                return route
+            deliveries = [
+                item
+                for item in candidate["deliveries"]
+                if item["session"] not in route.get("done", {})
+            ]
+            return (
+                {**route, "current": {**candidate, "deliveries": deliveries}}
+                if deliveries
+                else route
+            )
+
+        return self._change_notification_route(event, reserve)
+
+    def record_notification_route_outcomes(
+        self,
+        event: TicketEvent,
+        current: dict[str, Any],
+        outcomes: Mapping[str, bool],
+        *,
+        pending: bool,
+    ) -> TicketEvent | None:
+        """Remember definitive outcomes so refused ids are never attempted again."""
+        # Tier completion follows durable results, including other owners' acknowledgements.
+        del pending
+
+        def record(route: dict[str, Any]) -> dict[str, Any]:
+            if route.get("current") != current:
+                return route
+            done = dict(route.get("done", {}))
+            for session_id, outcome in outcomes.items():
+                done[session_id] = done.get(session_id) is True or outcome
+            accepted = any(done.get(item["session"]) is True for item in current["deliveries"])
+            unresolved = any(item["session"] not in done for item in current["deliveries"])
+            return {
+                **route,
+                "done": done,
+                "current": current if unresolved or (accepted and not current["hold"]) else None,
+            }
+
+        return self._change_notification_route(event, record)
+
+    def note_notification_retry_expired(self, event: TicketEvent) -> TicketEvent | None:
+        """Keep a reason when an unconfirmed delivery reaches its retry deadline."""
+        return self._change_notification_route(
+            event, lambda route: {**route, "reason": "retry_window_expired_delivery_unconfirmed"}
+        )
+
+    def _change_notification_route(
+        self, event: TicketEvent, change: Callable[[dict[str, Any]], dict[str, Any]]
+    ) -> TicketEvent | None:
+        if current_workspace_id() != event.workspace_id:
+            raise TicketStoreError("notification route requires its workspace scope")
+
+        def write(session: Session) -> TicketEvent | None:
+            row = get_envelope_row(
+                session,
+                SqlProjectTicketEvent,
+                (event.workspace_id, event.project_id, event.ticket_id, event.id),
+                with_for_update=True,
+            )
+            if row is None or row.notification_state != event.notification_state:
+                return None
+            metadata = row.payload.get(BATCH_PAYLOAD_KEY, {})
+            route = metadata.get("immediate_route", {})
+            updated = change(route)
+            if updated != route:
+                payload = {
+                    **row.payload,
+                    BATCH_PAYLOAD_KEY: {**metadata, "immediate_route": updated},
+                }
+                if not _update_notifications(session, [(row, row.notification_state)], [payload]):
+                    return None
+                set_committed_value(row, "payload", payload)
+            return _event(row, self._session_ids)
+
+        return run_write_transaction(
+            self._session_immediate, "update_ticket_notification_route", write
+        )
+
     def reserve_notification_batch(
         self,
         events: Sequence[TicketEvent],
@@ -2772,6 +2859,8 @@ class SqlAlchemyProjectTicketStore:
         self,
         event: TicketEvent | PendingNotification,
         recover_state: Callable[[TicketEvent], int],
+        *,
+        record_retry_reason: bool = True,
     ) -> int | None:
         """Return the committed recovery state, or None if the handoff no longer needs recovery."""
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
@@ -2781,6 +2870,7 @@ class SqlAlchemyProjectTicketStore:
             NOTIFICATION_HANDOFF_PENDING,
             worker_session_ids=None,
             recover_state=recover_state,
+            record_retry_reason=record_retry_reason,
         )
 
     def _set_notification_handoff(
@@ -2790,6 +2880,7 @@ class SqlAlchemyProjectTicketStore:
         *,
         worker_session_ids: Sequence[str] | None,
         recover_state: Callable[[TicketEvent], int] | None = None,
+        record_retry_reason: bool = True,
     ) -> int | None:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification handoff requires its workspace scope")
@@ -2806,6 +2897,17 @@ class SqlAlchemyProjectTicketStore:
             next_state = recover_state(_event(row, self._session_ids)) if recover_state else state
             _require_state(next_state)
             payload = row.payload
+            if (
+                record_retry_reason
+                and recover_state is not None
+                and next_state == NOTIFICATION_SKIPPED
+            ):
+                metadata = payload.get(BATCH_PAYLOAD_KEY, {})
+                route = {
+                    **metadata.get("immediate_route", {}),
+                    "reason": "retry_window_expired_delivery_unconfirmed",
+                }
+                payload = {**payload, BATCH_PAYLOAD_KEY: {**metadata, "immediate_route": route}}
             if worker_session_ids is not None:
                 if state != NOTIFICATION_HANDOFF_PENDING:
                     raise TicketStoreError("worker sessions require a pending handoff")

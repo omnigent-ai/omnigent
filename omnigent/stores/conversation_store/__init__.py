@@ -1420,6 +1420,13 @@ class ConversationStore(ABC):
         """
         ...
 
+    def factory_delivery_saved(
+        self, conversation_id: str, item_id: str, *, candidate: NewConversationItem | None = None
+    ) -> bool:
+        """Server-only receipt evidence for a Factory input that no longer has an item."""
+        del conversation_id, item_id, candidate
+        return False
+
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         """The exclusive transcript position after an observed item, or None if absent."""
         del conversation_id, item_id
