@@ -2786,17 +2786,30 @@ async def test_upload_and_list_session_files(
     assert body["session_id"] == "79b22ebd2309e48fdeb450c65611d51b"
     assert body["name"] == "report.txt"
     file_id = body["id"]
+    image = file_store.create(
+        session_id=body["session_id"],
+        filename="café.webp",
+        bytes=32,
+        source_metadata={"width": 6000, "details": [{"caption": "été", "_sa_state": 1}]},
+    )
 
     with monkeypatch.context() as mp:
         calling_threads = record_calling_threads(mp, file_store, "list")
+        render_threads = record_calling_threads(mp, JSONResponse, "render")
         list_resp = await file_client.get(
             "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         )
     assert list_resp.status_code == 200
-    ids = [f["id"] for f in list_resp.json()["data"]]
-    assert file_id in ids
-    assert calling_threads
+    assert list_resp.headers["content-type"] == "application/json"
+    resources = {item["id"]: item for item in list_resp.json()["data"]}
+    assert resources[file_id] == body
+    assert resources[image.id]["metadata"]["source_metadata"] == {
+        "width": 6000,
+        "details": [{"caption": "été"}],
+    }
+    assert len(calling_threads) == 1
     assert threading.get_ident() not in calling_threads
+    assert render_threads == calling_threads
 
 
 @pytest.mark.asyncio

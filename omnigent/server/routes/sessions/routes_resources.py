@@ -29,6 +29,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -2605,7 +2606,7 @@ def register_resources_routes(
         after: str | None = Query(default=None),
         before: str | None = Query(default=None),
         order: str = Query(default="desc", pattern="^(asc|desc)$"),
-    ) -> dict[str, Any]:
+    ) -> JSONResponse:
         """
         List files owned by a session.
 
@@ -2625,22 +2626,35 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        page = await asyncio.to_thread(
-            file_store.list,
-            session_id=session_id,
-            limit=limit,
-            after=after,
-            before=before,
-            order=order,
-        )
-        data = [_stored_file_to_resource(session_id, f) for f in page.data]
-        return {
-            "object": "list",
-            "data": data,
-            "first_id": page.first_id,
-            "last_id": page.last_id,
-            "has_more": page.has_more,
-        }
+
+        def _read_page(files: FileStore) -> JSONResponse:
+            """Only opaque source metadata needs FastAPI's recursive encoding and key filtering."""
+            page = files.list(
+                session_id=session_id,
+                limit=limit,
+                after=after,
+                before=before,
+                order=order,
+            )
+            data = []
+            for stored in page.data:
+                resource = _stored_file_to_resource(session_id, stored)
+                if stored.source_metadata is not None:
+                    resource["metadata"]["source_metadata"] = jsonable_encoder(
+                        stored.source_metadata
+                    )
+                data.append(resource)
+            return JSONResponse(
+                {
+                    "object": "list",
+                    "data": data,
+                    "first_id": page.first_id,
+                    "last_id": page.last_id,
+                    "has_more": page.has_more,
+                }
+            )
+
+        return await asyncio.to_thread(_read_page, file_store)
 
     @router.post(
         "/sessions/{session_id}/resources/files",
