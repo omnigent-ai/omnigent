@@ -270,6 +270,8 @@ export function saveVoiceSettings(
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
+        retryRateLimited: true,
+        replaces: Object.keys(patch).map((field) => `settings:voice:${field}`),
       });
       if (!res.ok) throw await apiErrorFromResponse(res);
       const saved = parseServerPreferences(await res.json());
@@ -345,6 +347,8 @@ export async function saveVoiceProviderCredential(
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ api_key: apiKey.trim() }),
+      retryRateLimited: true,
+      replaces: `voice-credential:${providerId}`,
     },
   );
   if (!res.ok) throw await apiErrorFromResponse(res);
@@ -366,7 +370,11 @@ export async function removeVoiceProviderCredential(
   const owner = currentState(scope);
   const res = await authenticatedFetch(
     `/v1/voice/providers/${encodeURIComponent(providerId)}/credential`,
-    { method: "DELETE" },
+    {
+      method: "DELETE",
+      retryRateLimited: true,
+      replaces: `voice-credential:${providerId}`,
+    },
   );
   if (!res.ok) throw await apiErrorFromResponse(res);
   const caps = parseVoiceCapabilities(await res.json());

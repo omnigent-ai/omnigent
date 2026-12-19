@@ -530,6 +530,8 @@ export async function startReadAloud(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: speech.requestText, truncated: speech.truncated, ...options }),
       signal: controller.signal,
+      // Synthesis changes no server state; playbackSeq drops a reply that lands late.
+      retryRateLimited: true,
     });
     if (playbackSeq !== seq) return { ok: false };
     if (scope !== voiceScopeKey()) {
