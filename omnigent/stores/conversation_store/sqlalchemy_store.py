@@ -238,6 +238,8 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _LABEL_KEY_BATCH_SIZE = 500
+# Ids one metadata ``IN`` statement binds in a split-database spawn-tree read.
+_METADATA_ID_BATCH_SIZE = 500
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
@@ -6751,17 +6753,21 @@ class SqlAlchemyConversationStore(ConversationStore):
         light = [stored for public, _parent, stored in tree if public not in full_row_ids]
         if light and not joined:
             with self._session("list_spawn_tree_for_policy_page") as session:
-                usage_by_id = {
-                    str(row.id): row.session_usage
-                    for row in session.execute(
-                        select(
-                            SqlConversationMetadata.id, SqlConversationMetadata.session_usage
-                        ).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_(light),
-                        )
-                    ).all()
-                }
+                for batch in batched(light, _METADATA_ID_BATCH_SIZE):
+                    usage_by_id.update(
+                        {
+                            str(row.id): row.session_usage
+                            for row in session.execute(
+                                select(
+                                    SqlConversationMetadata.id,
+                                    SqlConversationMetadata.session_usage,
+                                ).where(
+                                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                                    SqlConversationMetadata.id.in_(batch),
+                                )
+                            ).all()
+                        }
+                    )
         # One bulk read after the walk, so these rows are no older than the
         # listing they replace. A row recreated under another root since the
         # walk is no longer this tree's member: leave it out, so the engine
@@ -6792,6 +6798,25 @@ class SqlAlchemyConversationStore(ConversationStore):
             last_id=tree[-1][0] if tree else None,
             has_more=has_more,
         )
+
+    def list_spawn_tree_usage_page(
+        self,
+        root_conversation_id: str,
+        *,
+        limit: int,
+        after: str | None = None,
+    ) -> PagedList[SpawnTreeUsage] | None:
+        """Page the policy-tree walk with no full rows: ids, parents and usage alone.
+
+        Same members as the tree listing, so the roll-up's sums don't change; it
+        just skips the labels and metadata each full row decodes. A subclass the
+        walk doesn't serve gets ``None`` and keeps the full listing.
+        """
+        page = self.list_spawn_tree_for_policy_page(
+            root_conversation_id, full_row_ids=frozenset(), limit=limit, after=after
+        )
+        # With no full-row ids, every member comes back as a SpawnTreeUsage.
+        return cast("PagedList[SpawnTreeUsage] | None", page)
 
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int
