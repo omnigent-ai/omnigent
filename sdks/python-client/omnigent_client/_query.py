@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from typing import Literal
 
 from ._types import File
 
@@ -33,6 +34,21 @@ class QueryResult:
 
     text: str
     files: list[File] = field(default_factory=list)
+
+
+TurnWaitOutcome = Literal["completed", "failed", "cancelled", "incomplete", "timed_out"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class AwaitTurnResult(QueryResult):
+    """Result of awaiting a turn with outcome reporting enabled.
+
+    :param outcome: The observed terminal turn outcome. ``"timed_out"``
+        means the local wait deadline expired and the turn may still be
+        running. ``None`` means the wait ended without either signal.
+    """
+
+    outcome: TurnWaitOutcome | None
 
 
 class QueryStream:
