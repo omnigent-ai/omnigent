@@ -407,7 +407,7 @@ def test_design_reference_has_a_theme_aware_illustrated_home_empty_state() -> No
     section = text.split("## Illustrated empty state\n", 1)[1].split("## Example\n", 1)[0]
     assert "Whenever there is nothing to show yet" in section
     assert '<section class="omni-empty" aria-labelledby="empty-title">' in section
-    assert '<svg ' in section and 'aria-hidden="true"' in section
+    assert "<svg " in section and 'aria-hidden="true"' in section
     assert 'stroke="currentColor"' in section and "var(--omni-surface)" in section
     assert '<h2 id="empty-title"' in section
     assert section.index("This is your project's Home") < section.index("Results will appear")
