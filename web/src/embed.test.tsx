@@ -139,12 +139,13 @@ describe("macOS Electron embed", () => {
 });
 
 describe("embed color scheme", () => {
-  // The scope root resolves `color` from the light tokens, so the portal root
-  // must re-apply the foreground color for overlays to read dark-mode text.
+  // The scope root resolves its colors from the light tokens, so the portal root
+  // re-applies them: overlays read dark-mode text, and the dark background still
+  // shows where the iOS keyboard shrinks the app shell.
   it.each([
     ["dark", true],
     ["light", false],
-  ])("re-applies the foreground color on the %s portal root", (_name, isDarkMode) => {
+  ])("re-applies the theme colors on the %s portal root", (_name, isDarkMode) => {
     render(
       <MemoryRouter>
         <OmnigentApp fetcher={fetcher} isDarkMode={isDarkMode} />
@@ -153,6 +154,7 @@ describe("embed color scheme", () => {
 
     const portalRoot = getEmbedRoot()!;
     expect(portalRoot).toHaveClass("text-foreground");
+    expect(portalRoot).toHaveClass("bg-background");
     expect(portalRoot.classList.contains("dark")).toBe(isDarkMode);
   });
 

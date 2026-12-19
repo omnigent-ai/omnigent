@@ -216,9 +216,9 @@ function OmnigentProviders({
     //   - the inner div carries the selected `dark` class (when dark) and is
     //     the Radix portal root, so both the app and its overlays read the dark
     //     token overrides. Light mode = no `dark` class → inherits the scope
-    //     root's light tokens. It re-applies `text-foreground` because the scope
-    //     root resolves `color` from the light tokens, and overlays without
-    //     their own text color would inherit that value.
+    //     root's light tokens. It re-applies `bg-background text-foreground`
+    //     because the scope root resolves both from the light tokens; overlays
+    //     and the gap behind the iOS keyboard would otherwise show them.
     <div
       ref={scopeRootRef}
       className="omnigent-app"
@@ -229,7 +229,7 @@ function OmnigentProviders({
       <div
         ref={scopeRef}
         tabIndex={isNativeShell() ? undefined : -1}
-        className={cn(isDarkMode && "dark", "text-foreground")}
+        className={cn(isDarkMode && "dark", "bg-background text-foreground")}
         style={{ height: "100%", width: "100%", colorScheme: isDarkMode ? "dark" : "light" }}
       >
         <ServerRestartBanner />
