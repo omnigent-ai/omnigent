@@ -267,6 +267,28 @@ export const OPTION_LEFT_WORD_BACK = "\x1bb"; // ESC b: back a word
 export const OPTION_RIGHT_WORD_FORWARD = "\x1bf"; // ESC f: forward a word
 
 /**
+ * True when an in-flight IME composition owns *event*'s printable key.
+ *
+ * Keeps printable composing keys away from xterm's premature-finalization
+ * path without cancelling IME input, so the line is committed once at
+ * ``compositionend``. Functional keys, keyCode 229, and Ctrl/Meta/Alt chords
+ * keep their existing paths.
+ *
+ * :param event: Browser keyboard event from xterm's custom key handler.
+ * :returns: ``true`` when the handler must claim the event for the IME.
+ */
+export function compositionOwnsKeyEvent(event: KeyboardEvent): boolean {
+  return (
+    event.isComposing &&
+    event.keyCode !== 229 &&
+    event.key.length === 1 &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  );
+}
+
+/**
  * Return the terminal bytes to send for a browser key event.
  *
  * These key families need synthesized bytes because neither xterm.js nor the
@@ -904,6 +926,8 @@ export class TerminalSession implements DraftTerminal {
     });
 
     this.term.attachCustomKeyEventHandler((e) => {
+      // No preventDefault: the IME must still receive the key it owns.
+      if (compositionOwnsKeyEvent(e)) return false;
       const payload = terminalKeyEventPayload(e);
       if (payload === null) return true;
       // xterm invokes this handler for keydown, keypress, and keyup.
