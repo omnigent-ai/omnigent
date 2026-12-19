@@ -421,6 +421,8 @@ class NotificationBatch:
     members: tuple[tuple[str, str], ...]
     text: str
     created_at: int
+    # Retry budgets never participate in the stable delivery identity.
+    capacity: dict[str, dict[str, int]] = field(default_factory=dict, compare=False)
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -439,6 +441,9 @@ class NotificationBatch:
     def input_id(self) -> str:
         manifest = json.dumps(self.metadata, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(manifest.encode()).hexdigest()[:32]
+
+
+_DeliveryT = TypeVar("_DeliveryT", TicketEvent, NotificationBatch)
 
 
 def notification_batch(event: TicketEvent) -> NotificationBatch:
@@ -472,6 +477,7 @@ def notification_batch(event: TicketEvent) -> NotificationBatch:
             members,
             manifest["text"],
             manifest["created_at"],
+            capacity=manifest.get("immediate_route", {}).get("capacity", {}),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise EnvelopeDecodeError("invalid notification reservation") from exc
@@ -2479,6 +2485,306 @@ class SqlAlchemyProjectTicketStore:
             self._session_immediate, "update_ticket_notification_state", write
         )
 
+    def reserve_notification_route(
+        self, event: TicketEvent, candidate: dict[str, Any]
+    ) -> TicketEvent | None:
+        """Freeze the next tier, or reuse the tier another owner already chose."""
+
+        def reserve(route: dict[str, Any], session: Session) -> dict[str, Any]:
+            if route.get("current"):
+                return route
+            recipients = {item["session"] for item in candidate["deliveries"]}
+            if not candidate["hold"] and any(
+                saved and session_id not in recipients
+                for session_id, saved in route.get("done", {}).items()
+            ):
+                return route
+            if route.get("after") and not candidate.get("after"):
+                router = candidate.get("router", route.get("router"))
+                if any(
+                    item["worker"] or item["session"] != router for item in candidate["deliveries"]
+                ):
+                    return route
+                route = {**route, "router": router}
+            if candidate.get("after") and route.get("after"):
+                proposed_time, proposed_id = _split_cursor(candidate["after"], 2)
+                saved_time, saved_id = _split_cursor(route["after"], 2)
+                if (_cursor_int(proposed_time), proposed_id) >= (
+                    _cursor_int(saved_time),
+                    saved_id,
+                ):
+                    return route
+            deliveries = [
+                item
+                for item in candidate["deliveries"]
+                if item["session"] not in route.get("done", {})
+            ]
+            if deliveries:
+                # Completed peers still belong to a partially delivered fanout.
+                deliveries = [
+                    item
+                    for item in candidate["deliveries"]
+                    if route.get("done", {}).get(item["session"]) is not False
+                ]
+            if candidate.get("after") and not route.get("after"):
+                created_at, session_id = _split_cursor(candidate["after"], 2)
+                position = (_cursor_int(created_at), session_id)
+                done = dict(route.get("done", {}))
+                refused = [session_id for session_id, accepted in done.items() if not accepted]
+                retained = {candidate.get("router")}
+                for start in range(0, len(refused), SESSION_PAGE_MAX):
+                    ids = [
+                        _stored_session(self._session_ids, value, "session")
+                        for value in refused[start : start + SESSION_PAGE_MAX]
+                    ]
+                    rows = session.execute(
+                        select(
+                            SqlProjectTicketSession.session_id, SqlProjectTicketSession.created_at
+                        ).where(
+                            SqlProjectTicketSession.workspace_id == event.workspace_id,
+                            SqlProjectTicketSession.project_id == event.project_id,
+                            SqlProjectTicketSession.ticket_id == event.ticket_id,
+                            SqlProjectTicketSession.session_id.in_(ids),
+                        )
+                    )
+                    for saved_id, saved_at in rows:
+                        public_id = self._session_ids.to_public(saved_id)
+                        if (saved_at, public_id) < position:
+                            retained.add(public_id)
+                done = {
+                    session_id: value
+                    for session_id, value in done.items()
+                    if value is True or session_id in retained
+                }
+                route = {
+                    **route,
+                    "done": done,
+                    "after": candidate["after"],
+                    "router": candidate.get("router"),
+                }
+            if candidate.get("after") and not deliveries:
+                completed = {item["session"] for item in candidate["deliveries"]}
+                return {
+                    **route,
+                    "after": candidate["after"],
+                    "done": {
+                        session_id: value
+                        for session_id, value in route.get("done", {}).items()
+                        if value is True or session_id not in completed
+                    },
+                }
+            return (
+                {**route, "current": {**candidate, "deliveries": deliveries}}
+                if deliveries
+                else route
+            )
+
+        return self._change_notification_route(event, reserve)
+
+    def defer_notification_capacity(
+        self, event: _DeliveryT, deferrals: Mapping[str, tuple[int, int]]
+    ) -> _DeliveryT | None:
+        """Advance recipient admission budgets in at most one transaction per tier."""
+        route = (
+            {"capacity": event.capacity}
+            if isinstance(event, NotificationBatch)
+            else event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
+        )
+        saved = route.get("capacity", {})
+        if all(
+            session_id in saved
+            and min(retry_at, saved[session_id]["until"]) <= saved[session_id]["retry_at"]
+            for session_id, (retry_at, _until) in deferrals.items()
+        ):
+            return event
+
+        def defer(route: dict[str, Any], _session: Session) -> dict[str, Any]:
+            if isinstance(event, NotificationBatch):
+                recipients = {event.session_id}
+            elif event.notification_state == NOTIFICATION_SINGLETON_PENDING:
+                recipients = {notification_singleton_recipient(event, allow_remote=True)}
+            else:
+                recipients = {
+                    item["session"] for item in (route.get("current") or {}).get("deliveries", [])
+                }
+            capacity = {
+                recipient: budget
+                for recipient, budget in route.get("capacity", {}).items()
+                if recipient in recipients
+            }
+            for session_id, (retry_at, until) in deferrals.items():
+                if session_id not in recipients or session_id in route.get("done", {}):
+                    continue
+                # Never renew the window: a later ambiguous attempt may already have saved.
+                budget = capacity.get(session_id, {})
+                deadline = budget.get("until", until)
+                capacity[session_id] = {
+                    "retry_at": min(deadline, max(budget.get("retry_at", 0), retry_at)),
+                    "until": deadline,
+                }
+            return {
+                **{
+                    key: value
+                    for key, value in route.items()
+                    if key not in ("capacity_until", "capacity_retry_at")
+                },
+                "capacity": capacity,
+            }
+
+        if isinstance(event, NotificationBatch):
+            if current_workspace_id() != event.workspace_id:
+                raise EnvelopeWorkspaceError("notification batch requires its workspace scope")
+
+            def write(session: Session) -> NotificationBatch | None:
+                rows = select_envelope_rows(
+                    session, self._batch_rows(event).with_for_update(), SqlProjectTicketEvent
+                )
+                rows = [
+                    row for row in rows if row.notification_state == NOTIFICATION_BATCH_PENDING
+                ]
+                if not rows or any(
+                    notification_batch(_event(row, self._session_ids)).input_id != event.input_id
+                    for row in rows
+                ):
+                    return None
+                current = rows[0].payload[BATCH_PAYLOAD_KEY].get("immediate_route", {})
+                updated = defer(current, session)
+                if updated != current and not _update_notifications(
+                    session,
+                    [(row, NOTIFICATION_BATCH_PENDING) for row in rows],
+                    [
+                        {
+                            **row.payload,
+                            BATCH_PAYLOAD_KEY: {
+                                **row.payload[BATCH_PAYLOAD_KEY],
+                                "immediate_route": updated,
+                            },
+                        }
+                        for row in rows
+                    ],
+                ):
+                    return None
+                return replace(event, capacity=updated.get("capacity", {}))
+
+            return cast(
+                _DeliveryT | None,
+                run_write_transaction(
+                    self._session_immediate, "update_ticket_notification_route", write
+                ),
+            )
+        return cast(_DeliveryT | None, self._change_notification_route(event, defer))
+
+    def record_notification_route_outcomes(
+        self,
+        event: TicketEvent,
+        current: dict[str, Any],
+        outcomes: Mapping[str, bool],
+    ) -> TicketEvent | None:
+        """Remember definitive outcomes so refused ids are never attempted again."""
+        # Tier completion follows durable results, including other owners' acknowledgements.
+
+        def record(route: dict[str, Any], _session: Session) -> dict[str, Any]:
+            if route.get("current") != current:
+                accepted_ids = {
+                    item["session"]
+                    for item in current["deliveries"]
+                    if outcomes.get(item["session"]) is True
+                }
+                if not accepted_ids:
+                    return route
+                done = {**route.get("done", {}), **dict.fromkeys(accepted_ids, True)}
+                return {**route, "current": route.get("current") or current, "done": done}
+            done = dict(route.get("done", {}))
+            for session_id, outcome in outcomes.items():
+                done[session_id] = done.get(session_id) is True or outcome
+            accepted = any(done.get(item["session"]) is True for item in current["deliveries"])
+            unresolved = any(item["session"] not in done for item in current["deliveries"])
+            updated = {
+                **route,
+                "done": done,
+                "current": current if unresolved or (accepted and not current["hold"]) else None,
+            }
+            if route.get("capacity"):
+                updated["capacity"] = {
+                    recipient: budget
+                    for recipient, budget in route["capacity"].items()
+                    if done.get(recipient) is not False
+                }
+            if current.get("after") and not unresolved and not accepted:
+                updated["after"] = current["after"]
+                updated["router"] = route.get("router", current.get("router"))
+                updated["done"] = {
+                    session_id: value
+                    for session_id, value in done.items()
+                    if session_id not in {item["session"] for item in current["deliveries"]}
+                }
+            return updated
+
+        return self._change_notification_route(
+            event,
+            record,
+            accepted_workers=[
+                item["session"]
+                for item in current["deliveries"]
+                if item["worker"] and outcomes.get(item["session"]) is True
+            ],
+        )
+
+    def _change_notification_route(
+        self,
+        event: TicketEvent,
+        change: Callable[[dict[str, Any], Session], dict[str, Any]],
+        *,
+        accepted_workers: Sequence[str] = (),
+    ) -> TicketEvent | None:
+        if current_workspace_id() != event.workspace_id:
+            raise TicketStoreError("notification route requires its workspace scope")
+
+        def write(session: Session) -> TicketEvent | None:
+            row = get_envelope_row(
+                session,
+                SqlProjectTicketEvent,
+                (event.workspace_id, event.project_id, event.ticket_id, event.id),
+                with_for_update=True,
+            )
+            if row is None or (
+                row.notification_state != event.notification_state
+                and not (
+                    accepted_workers
+                    and row.notification_state
+                    in (
+                        NOTIFICATION_PENDING,
+                        NOTIFICATION_HANDOFF_PENDING,
+                        NOTIFICATION_ROUTER_PENDING,
+                    )
+                )
+            ):
+                return None
+            metadata = row.payload.get(BATCH_PAYLOAD_KEY, {})
+            route = metadata.get("immediate_route", {})
+            updated = change(route, session)
+            if updated != route:
+                payload = {
+                    **row.payload,
+                    BATCH_PAYLOAD_KEY: {**metadata, "immediate_route": updated},
+                }
+                if accepted_workers and event.kind == "comment" and event.actor.session_id is None:
+                    handoff = payload.get(HANDOFF_PAYLOAD_KEY, {})
+                    answered = handoff.get("answered", [])
+                    workers = dict.fromkeys([*handoff.get("pending", []), *accepted_workers])
+                    payload[HANDOFF_PAYLOAD_KEY] = {
+                        "pending": [worker for worker in workers if worker not in answered],
+                        "answered": answered,
+                    }
+                if not _update_notifications(session, [(row, row.notification_state)], [payload]):
+                    return None
+                set_committed_value(row, "payload", payload)
+            return _event(row, self._session_ids)
+
+        return run_write_transaction(
+            self._session_immediate, "update_ticket_notification_route", write
+        )
+
     def reserve_notification_batch(
         self,
         events: Sequence[TicketEvent],
@@ -2772,6 +3078,8 @@ class SqlAlchemyProjectTicketStore:
         self,
         event: TicketEvent | PendingNotification,
         recover_state: Callable[[TicketEvent], int],
+        *,
+        record_retry_reason: bool = True,
     ) -> int | None:
         """Return the committed recovery state, or None if the handoff no longer needs recovery."""
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
@@ -2781,6 +3089,7 @@ class SqlAlchemyProjectTicketStore:
             NOTIFICATION_HANDOFF_PENDING,
             worker_session_ids=None,
             recover_state=recover_state,
+            record_retry_reason=record_retry_reason,
         )
 
     def _set_notification_handoff(
@@ -2790,6 +3099,7 @@ class SqlAlchemyProjectTicketStore:
         *,
         worker_session_ids: Sequence[str] | None,
         recover_state: Callable[[TicketEvent], int] | None = None,
+        record_retry_reason: bool = True,
     ) -> int | None:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification handoff requires its workspace scope")
@@ -2806,6 +3116,17 @@ class SqlAlchemyProjectTicketStore:
             next_state = recover_state(_event(row, self._session_ids)) if recover_state else state
             _require_state(next_state)
             payload = row.payload
+            if (
+                record_retry_reason
+                and recover_state is not None
+                and next_state == NOTIFICATION_SKIPPED
+            ):
+                metadata = payload.get(BATCH_PAYLOAD_KEY, {})
+                route = {
+                    **metadata.get("immediate_route", {}),
+                    "reason": "retry_window_expired_delivery_unconfirmed",
+                }
+                payload = {**payload, BATCH_PAYLOAD_KEY: {**metadata, "immediate_route": route}}
             if worker_session_ids is not None:
                 if state != NOTIFICATION_HANDOFF_PENDING:
                     raise TicketStoreError("worker sessions require a pending handoff")
