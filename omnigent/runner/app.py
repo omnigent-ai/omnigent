@@ -11108,7 +11108,6 @@ def create_runner_app(
         # bounded retries; the server is reachable again now, so re-deliver
         # those stranded wakes or the parent never learns its child finished.
         _retry_stranded_wakes()
-        await _teardown_sessions_deleted_while_offline()
         for session_id in list(_session_histories):
             if _is_native_harness(session_id):
                 continue
@@ -11187,6 +11186,8 @@ def create_runner_app(
                     session_id,
                     exc_info=True,
                 )
+        # After the history catch-up, so messages queued for live sessions start first.
+        await _teardown_sessions_deleted_while_offline()
 
     app.state.catch_up_scan = _catch_up_scan
 

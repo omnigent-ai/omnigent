@@ -5429,11 +5429,8 @@ def register_events_routes(
             )
         # Capture relay IDs before subtree deletion removes parent links.
         descendant_ids = await _best_effort_stop(session_id, conversation_store, runner_router)
-        # Runner-side resource cleanup is best-effort: if the bound
-        # runner is offline or unbound, the session must still be
-        # deletable. Server-owned records (files and conversation row
-        # below) live independently of the runner; a runner that was
-        # offline tears down deleted sessions when it reconnects.
+        # Runner cleanup is best effort, so a session stays deletable while its
+        # runner is offline; that runner tears down deleted sessions on reconnect.
         if not await _delete_on_runner(session_id, runner_router, conversation=conv):
             from omnigent.runtime import get_terminal_registry
 
