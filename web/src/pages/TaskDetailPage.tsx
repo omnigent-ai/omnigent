@@ -715,7 +715,7 @@ function TaskDetailContent({
           {paused ? "Paused" : "Active"}
         </span>
         <span className="text-muted-foreground" data-testid="task-detail-schedule">
-          {triggerMode ? "Runs when new items match" : scheduleSummary}
+          {triggerMode && !task.triggerConfig ? "Runs when new items match" : scheduleSummary}
           {!triggerMode && !task.triggerConfig && nextRun && ` · Next run ${nextRun}`}
         </span>
       </div>

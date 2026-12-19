@@ -69,6 +69,8 @@ const EVENT_TRIGGER = {
   rrule: "FREQ=WEEKLY",
   next_run_at: "2026-11-19T00:00:00Z",
   session_mode: "continue",
+  // A prompt that reads like a template's still runs on its events.
+  prompt: ISSUE_TRIGGER.prompt,
   trigger_config: { provider: "omnigent", events: ["turn.failed"] },
 };
 

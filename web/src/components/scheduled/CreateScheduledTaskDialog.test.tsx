@@ -4725,8 +4725,9 @@ describe("automation trigger type", () => {
       );
     });
 
+    // The server keeps a weekly rule for servers without event triggers.
     const eventTask = scheduledTask({
-      rrule: null,
+      rrule: "FREQ=WEEKLY",
       sessionMode: "continue",
       triggerConfig: { provider: "omnigent", events: ["turn.failed"], agent_ids: ["ag_2"] },
     });

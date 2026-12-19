@@ -88,10 +88,10 @@ function WorkflowAutomationRow({ automation, now }: { automation: ScheduledTask;
             className="mt-0.5 text-xs text-muted-foreground"
             data-testid="workflow-automation-schedule"
           >
-            {triggerMode
-              ? "Runs when new items match"
-              : automation.triggerConfig
-                ? describeOmnigentEventTrigger(automation.triggerConfig)
+            {automation.triggerConfig
+              ? describeOmnigentEventTrigger(automation.triggerConfig)
+              : triggerMode
+                ? "Runs when new items match"
                 : describeSchedule(automation.rrule, automation.timezone)}
             {nextRun && ` · Next run ${nextRun}`}
             {lastRun && (

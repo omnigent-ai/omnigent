@@ -173,7 +173,7 @@ function ScheduledTaskRowContent({
             {" · "}
           </>
         )}
-        {triggerMode ? "Runs when new items match" : scheduleSummary}
+        {triggerMode && !task.triggerConfig ? "Runs when new items match" : scheduleSummary}
         {!triggerMode && !task.triggerConfig && nextRun && (
           <>
             {" · "}
