@@ -26,6 +26,7 @@ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
       managed_sandboxes_enabled: false,
       sandbox_provider: null,
       features: { factory: true },
+      factory_project_permission_modes: true as boolean | undefined,
     },
   },
 }));
@@ -142,6 +143,7 @@ beforeEach(() => {
     managed_sandboxes_enabled: false,
     sandbox_provider: null,
     features: { factory: true },
+    factory_project_permission_modes: true,
   };
   getProjectMock.mockReset();
   updateMock.mockReset();
@@ -469,6 +471,7 @@ describe("ProjectSettingsDialog", () => {
       managed_sandboxes_enabled: false,
       sandbox_provider: null,
       features: { factory: false },
+      factory_project_permission_modes: true,
     };
     getProjectMock.mockResolvedValue({
       id: "p_1",
@@ -756,6 +759,100 @@ describe("ProjectSettingsDialog", () => {
       harness: "codex-native",
     });
   const ladder = (...efforts: string[]) => efforts.map((reasoningEffort) => ({ reasoningEffort }));
+
+  it.each([undefined, "auto"])(
+    "lets the owner clear a stored mode without a picker for harness %s",
+    async (harness) => {
+      factoryEnabledMock.value = true;
+      availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+      const config = { agent_id: "ag_claude", harness };
+      getProjectMock.mockResolvedValue({
+        id: "p_1",
+        name: "Work",
+        config: { ...config, permission_mode: "plan" },
+      });
+      renderDialog();
+
+      const clear = await screen.findByRole("button", { name: "Clear saved permission mode" });
+      expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+      fireEvent.click(clear);
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", config));
+    },
+  );
+
+  it("keeps a hidden mode when saving a new base branch", async () => {
+    factoryEnabledMock.value = true;
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), pickerAgent()] });
+    const config = { agent_id: "ag_claude", permission_mode: "plan", use_worktree: true };
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults("p_1", { agentId: "ag_1" }, config);
+    renderDialog();
+
+    const branch = await screen.findByTestId("project-settings-base-branch");
+    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+    fireEvent.change(branch, { target: { value: "main" } });
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("p_1", {
+        ...config,
+        agent_id: "ag_1",
+        base_branch: "main",
+      }),
+    );
+  });
+
+  it.each([
+    ["claude-native", ["Manual", "Plan", "Accept edits", "Auto"], "plan"],
+    ["codex-native", ["Read Only", "Ask for approval", "Approve for me"], "ask-for-approval"],
+  ] as const)("keeps %s modes across agent changes", async (harness, options, mode) => {
+    factoryEnabledMock.value = true;
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
+    const config = { agent_id: "ag_claude", harness };
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
+    renderDialog();
+
+    const field = await screen.findByTestId("project-settings-permission-mode");
+    fireEvent.pointerDown(field, { button: 0, pointerType: "mouse" });
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Agent / harness default",
+      ...options,
+    ]);
+    fireEvent.click(screen.getByRole("option", { name: options[1] }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(options[1]);
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("p_1", {
+        harness,
+        permission_mode: mode,
+      }),
+    );
+  });
+
+  it.each([
+    ["Factory is off", false, true],
+    ["server support is absent", true, undefined],
+  ])("preserves opaque mode settings when %s", async (_, factory, capability) => {
+    factoryEnabledMock.value = factory;
+    serverInfoMock.value.factory_project_permission_modes = capability;
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    const config = { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" };
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
+    renderDialog();
+    const clear = await screen.findByRole("button", { name: "Clear" });
+    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+    fireEvent.click(clear);
+    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("p_1", {
+        harness: "claude-native",
+        permission_mode: "plan",
+      }),
+    );
+  });
 
   it("stores a picked effort for Claude Code and hides the field for an agent without one", async () => {
     availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });

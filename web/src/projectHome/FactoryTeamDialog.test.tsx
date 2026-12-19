@@ -1140,6 +1140,17 @@ describe("a role's session settings", () => {
   });
 
   it.each([
+    ["own agent", "ag_claude", {}, "Agent / harness default"],
+    ["same harness", null, { harness: "claude-native" }, "Agent / harness default"],
+    ["project settings", null, {}, "Project default · Plan"],
+    ["own mode", null, { permission_mode: "acceptEdits" }, "Accept edits"],
+  ] as const)("shows the mode for %s", async (_, agentId, overrides, label) => {
+    serve({ owned: true, projectConfig: { harness: "claude-native", permission_mode: "plan" } });
+    const dialog = renderSettings(agentId, overrides);
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(label);
+  });
+
+  it.each([
     ["Cursor", "ag_cursor", "ask"],
     ["Devin", "ag_devin", "accept-edits"],
   ])("chooses a safe explicit mode when switching to %s", async (label, agentId, mode) => {
@@ -3419,6 +3430,7 @@ describe("the Team's layout", () => {
   it("calls a role Project defaults when the project copied its agent from the default", async () => {
     serve({
       owned: true,
+      projectConfig: { harness: "claude-native", permission_mode: "plan" },
       identities: [
         LEAD,
         { ...DESIGNER, agent_id: "ag_role", agent_is_role_copy: true, owner_set: ["agent_id"] },
@@ -3433,7 +3445,13 @@ describe("the Team's layout", () => {
     // The project's own copy is no choice: it reads as the default it came from.
     expect(fold).toHaveTextContent("Project defaults");
     unfoldSettings(dialog);
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
+      "Project default · Plan",
+    );
     await pickOption(dialog, "Agent", "Codex");
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
+      "Agent / harness default",
+    );
     expect(fold).toHaveTextContent("Custom");
   });
 
