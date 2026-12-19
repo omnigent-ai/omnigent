@@ -1,5 +1,5 @@
 // Formal decisions must survive stale requirements and failed reads without automatic replay.
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   QueryClient,
   QueryClientProvider,
@@ -103,6 +103,46 @@ it.each([
     expect(region).toHaveTextContent(row.scope === "ticket" ? "Applies to this ticket" : "commit");
     if (row.unavailable_reason) expect(region).toHaveTextContent(row.unavailable_reason);
   }
+});
+
+// The current server's shape: each pending row is also its approvals row.
+const approval = { ...requirement, name: "Risk approval", required: true, applies: true };
+it.each([
+  ["an eligible viewer", approval, "Your sign-off is needed"],
+  [
+    "a viewer without the action",
+    {
+      ...approval,
+      eligible: false,
+      action: null,
+      unavailable_reason: "Only the project owner or a Manager can add risk-ok",
+    },
+    "Sign-offs are needed",
+  ],
+])("highlights current-server approvals for %s", async (_case, row, title) => {
+  const writes: unknown[] = [];
+  setup((method, body) => {
+    if (method === "POST") writes.push(body);
+    const open = { ...row, recorded: false };
+    const given = { ...row, recorded: true, eligible: false, action: null };
+    return [
+      200,
+      writes.length
+        ? { ...initial, snapshot: "b".repeat(64), approvals: [given], pending: [] }
+        : { ...initial, approvals: [open], pending: [open] },
+    ];
+  });
+  const card = await screen.findByRole("region", { name: title });
+  if (row.unavailable_reason) {
+    expect(card).toHaveTextContent(row.unavailable_reason);
+    expect(screen.queryByRole("button")).toBeNull();
+    return;
+  }
+  fireEvent.click(within(card).getByRole("button", { name: "Approve Risk approval" }));
+  const plain = await screen.findByRole("region", { name: "Approvals" });
+  expect(plain).toHaveTextContent("Sign-off recorded.");
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
 });
 
 it.each([
