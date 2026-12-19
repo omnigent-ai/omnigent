@@ -820,9 +820,9 @@ async def test_first_managed_upload_waits_for_host_binding(
     waiting = asyncio.Event()
     original = routes_resources._await_settled_managed_launch
 
-    async def observe_wait(launch):
+    async def observe_wait(launch, conv, conversation_store):
         waiting.set()
-        await original(launch)
+        await original(launch, conv, conversation_store)
 
     monkeypatch.setattr(routes_resources, "_await_settled_managed_launch", observe_wait)
     async with httpx.AsyncClient(

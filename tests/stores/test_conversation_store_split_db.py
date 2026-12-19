@@ -755,6 +755,7 @@ def test_agent_store_resolves_session_id_across_dbs(
         agent_bundle_location="112c4ebea353b873df12de9d02f539ab/bundle",
         agent_description=None,
         title="split session",
+        inference_snapshot={"runtime_config": {}},
     )
     # Agent row lands in the Omnigent DB; the binding on the AP DB's
     # conversations.agent_id column.
@@ -768,6 +769,10 @@ def test_agent_store_resolves_session_id_across_dbs(
     agent = agent_store.get("112c4ebea353b873df12de9d02f539ab")
     assert agent is not None
     assert agent.session_id == created.conversation.id
+
+    parent, bound_agent = store.get_parent_launch_context(created.conversation)
+    assert parent.inference_snapshot == {"runtime_config": {}}
+    assert bound_agent == agent
 
     updated = agent_store.update(
         "112c4ebea353b873df12de9d02f539ab", "112c4ebea353b873df12de9d02f539ab/bundle2"
@@ -1497,3 +1502,79 @@ def test_interruption_notice_preserves_stop_fence(
         ],
     )
     assert store.get_session_recovery(conv.id) == (None if user_authored else state)
+
+
+# ── Project text-refresh pages: bounded reads, each on its own database ──
+
+
+def _project_session(
+    store: SqlAlchemyConversationStore,
+    project_id: str,
+    *,
+    runner: bool = True,
+    agent: bool = True,
+    archived: bool = False,
+    persona: str | None = None,
+) -> str:
+    from omnigent.db.utils import generate_agent_id
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    conv = store.create_conversation(
+        title="session",
+        agent_id=generate_agent_id() if agent else None,
+        runner_id="runner-1" if runner else None,
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: persona} if persona else None,
+    )
+    if archived:
+        store.update_conversation(conv.id, archived=True)
+    return conv.id
+
+
+def test_project_text_refresh_page_filters_across_both_databases(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    from uuid import uuid4
+
+    project = uuid4().hex
+    keep = _project_session(store, project, persona="role-a")
+    _project_session(store, project, persona="role-b")
+    _project_session(store, project, runner=False, persona="role-a")
+    _project_session(store, project, agent=False, persona="role-a")
+    _project_session(store, project, archived=True, persona="role-a")
+
+    page = store.project_text_refresh_page(
+        project, identity_id="role-a", after=None, examined_budget=500
+    )
+
+    assert page.candidates == [keep]
+    assert page.examined == 5
+    assert page.next_after is None
+
+
+def test_project_text_refresh_page_bounds_rows_examined_when_matches_are_sparse(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    from uuid import uuid4
+
+    project = uuid4().hex
+    for _ in range(60):
+        _project_session(store, project, archived=True)
+    matches = {_project_session(store, project) for _ in range(3)}
+
+    found: set[str] = set()
+    examined_per_page: list[int] = []
+    after: str | None = None
+    while True:
+        page = store.project_text_refresh_page(
+            project, identity_id=None, after=after, examined_budget=20
+        )
+        examined_per_page.append(page.examined)
+        found.update(page.candidates)
+        if page.next_after is None:
+            break
+        after = page.next_after
+
+    assert found == matches
+    assert max(examined_per_page) <= 20
+    assert sum(examined_per_page) == 63

@@ -126,6 +126,7 @@ from pathlib import Path
 from ._cwd_scan import MaskedEntry, MaskKind, merge_scan_roots, scan_cwd_mask_entries
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
 from .sandbox import (
+    DEFAULT_CWD_ALLOW_HIDDEN,
     SandboxBackend,
     SandboxPolicy,
     _check_relative_grant_containment,
@@ -227,10 +228,9 @@ _BROAD_GRANT_PATHS: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 # Top-level cwd dotfiles allowed through by default when the spec
-# doesn't override ``cwd_allow_hidden``. Identical to the bwrap
-# default so a user who ports a spec between platforms gets the same
-# allowlist.
-_DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
+# doesn't override ``cwd_allow_hidden``. Shared with bwrap so a spec
+# ported between platforms gets the same allowlist.
+_DEFAULT_CWD_ALLOW_HIDDEN = DEFAULT_CWD_ALLOW_HIDDEN
 
 # S5 (security): per-user HOME subpaths denied by default UNLESS the
 # operator explicitly opts in via a ``read_paths`` entry at-or-under
@@ -548,6 +548,8 @@ class SeatbeltSandboxBackend(SandboxBackend):
         """
         if policy.tcp_egress and policy.tcp_egress_socket_path is None:
             raise ValueError("tcp_egress requires its parent broker before sandbox launch")
+        if policy.tcp_egress_hosts_path is not None or policy.tcp_egress_loopback_bindings:
+            raise ValueError("TCP egress loopback redirects are only supported on linux_bwrap")
         del chdir  # See docstring — Seatbelt has no --chdir analog.
         profile_path = _write_profile_to_tempfile(self._profile(argv, policy, cwd, target))
         return [_SANDBOX_EXEC_PATH, "-f", profile_path, *argv]
@@ -627,6 +629,8 @@ class SeatbeltSandboxBackend(SandboxBackend):
             :attr:`SandboxPolicy.egress_socket_path` to conditionally
             start the in-helper relay.
         """
+        if policy.tcp_egress_hosts_path is not None or policy.tcp_egress_loopback_bindings:
+            raise ValueError("TCP egress loopback redirects are only supported on linux_bwrap")
         if policy.egress_relay_port is not None and policy.egress_socket_path is not None:
             from omnigent.inner.egress.relay import start_relay
 
