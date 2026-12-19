@@ -515,12 +515,44 @@ async def _stream_converse(
     model = kwargs["modelId"]
     response = await asyncio.to_thread(client.converse_stream, **kwargs)
     stream = response.get("stream", [])
+    tool_blocks_without_input: set[int] = set()
 
     for event in stream:
-        if "contentBlockDelta" in event:
-            delta = event["contentBlockDelta"].get("delta", {})
+        if "contentBlockStart" in event:
+            block = event["contentBlockStart"]
+            if tool_use := block.get("start", {}).get("toolUse"):
+                tool_blocks_without_input.add(block["contentBlockIndex"])
+                yield _stream_tool_chunk(
+                    model,
+                    block["contentBlockIndex"],
+                    {
+                        "id": tool_use["toolUseId"],
+                        "type": "function",
+                        "function": {"name": tool_use["name"]},
+                    },
+                )
+        elif "contentBlockDelta" in event:
+            block = event["contentBlockDelta"]
+            delta = block.get("delta", {})
             if text := delta.get("text"):
                 yield _stream_text_chunk(model, text)
+            elif tool_use := delta.get("toolUse"):
+                if input_fragment := tool_use.get("input"):
+                    tool_blocks_without_input.discard(block["contentBlockIndex"])
+                    yield _stream_tool_chunk(
+                        model,
+                        block["contentBlockIndex"],
+                        {"function": {"arguments": input_fragment}},
+                    )
+        elif "contentBlockStop" in event:
+            block_index = event["contentBlockStop"]["contentBlockIndex"]
+            if block_index in tool_blocks_without_input:
+                tool_blocks_without_input.discard(block_index)
+                yield _stream_tool_chunk(
+                    model,
+                    block_index,
+                    {"function": {"arguments": "{}"}},
+                )
         elif "messageStop" in event:
             # Bedrock always includes stopReason in messageStop;
             # fail loud if missing.
@@ -531,6 +563,15 @@ async def _stream_converse(
             usage = event["metadata"].get("usage", {})
             if usage:
                 yield _stream_usage_chunk(model, usage)
+
+
+def _stream_tool_chunk(
+    model: str, content_block_index: int, tool_call_delta: dict[str, Any]
+) -> dict[str, Any]:
+    """Build a tool-call chunk keyed by its Bedrock content block index."""
+    return _stream_content_chunk(
+        model, {"tool_calls": [{"index": content_block_index, **tool_call_delta}]}
+    )
 
 
 def _stream_text_chunk(
@@ -544,6 +585,11 @@ def _stream_text_chunk(
     :param text: The text content of this delta.
     :returns: Chat Completions chunk dict.
     """
+    return _stream_content_chunk(model, {"content": text})
+
+
+def _stream_content_chunk(model: str, delta: dict[str, Any]) -> dict[str, Any]:
+    """Build a Chat Completions chunk for text or tool-use content."""
     return {
         "id": f"bedrock-{int(time.time())}",
         "object": "chat.completion.chunk",
@@ -552,7 +598,7 @@ def _stream_text_chunk(
         "choices": [
             {
                 "index": 0,
-                "delta": {"content": text},
+                "delta": delta,
                 "finish_reason": None,
             }
         ],
