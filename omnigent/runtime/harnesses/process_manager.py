@@ -46,6 +46,7 @@ from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
 from omnigent.inner.agent_env import strip_desktop_session_env
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
+from omnigent.process_logging import shared_process_log_env
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses._harness_zygote_client import (
@@ -575,6 +576,9 @@ def _build_harness_spawn_env(env: dict[str, str] | None) -> dict[str, str]:
     :returns: The harness environment with explicit desktop grants and no runner-auth secrets.
     """
     merged = strip_desktop_session_env(os.environ)
+    # The harness logs into the runner's file on purpose; the runner removed
+    # the variable from its own environment, so pass it on explicitly.
+    merged.update(shared_process_log_env())
     if env:
         merged.update(env)
     return strip_runner_auth_secrets(merged)

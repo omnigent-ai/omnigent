@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
 from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runtime.harnesses.process_manager import (
     HarnessProcessManager,
@@ -243,6 +244,25 @@ def test_build_harness_spawn_env_strips_binding_token_without_overrides(
     assert RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR not in env
     assert "bug-binding-token-secret" not in env.values()  # not leaked under another key
     assert env["PATH_MARKER_FOR_TEST"] == "marker-value"
+
+
+def test_build_harness_spawn_env_keeps_the_runner_log_for_the_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The harness still logs into the runner's file after the runner consumed the variable.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    monkeypatch.delenv(PROCESS_LOG_FILE_ENV_VAR, raising=False)
+    monkeypatch.setattr(
+        "omnigent.process_logging._parent_published_log_path",
+        Path("/var/log/omnigent/runner-published.log"),
+    )
+
+    env = _build_harness_spawn_env(None)
+
+    assert env[PROCESS_LOG_FILE_ENV_VAR] == str(Path("/var/log/omnigent/runner-published.log"))
+    assert PROCESS_LOG_FILE_ENV_VAR not in os.environ
 
 
 @pytest.mark.parametrize("with_overrides", [False, True])
