@@ -41,6 +41,12 @@ export interface ListReconcileScheduler {
   schedule: (scope?: ReconcileScope) => void;
   /** Record a frame; asks for a full reconcile if none started in RECONCILE_WHILE_ACTIVE_MS. */
   noteActivity: () => void;
+  /**
+   * Ask for a reconcile of every list in `delayMs`. Until then it stands in for the
+   * activity round, and a round over every list that starts first replaces it.
+   * A no-op while one is already deferred.
+   */
+  scheduleDeferred: (delayMs: number) => void;
   /** Drop a pending reconcile and stop scheduling new ones. */
   dispose: () => void;
 }
@@ -64,13 +70,23 @@ export function createListReconcileScheduler(
   // The lists were just loaded when the stream starts, so that counts as a round
   // over every list. Rounds over named lists don't refresh the others.
   let lastFullStart = now();
+  // A deferred round over every list, waiting out its delay.
+  let deferredTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const dropDeferred = (): void => {
+    if (deferredTimer !== null) clearTimeout(deferredTimer);
+    deferredTimer = null;
+  };
 
   const fire = async (): Promise<void> => {
     const scope = requested ?? "all";
     requested = null;
     running = true;
     const started = now();
-    if (scope === "all") lastFullStart = started;
+    if (scope === "all") {
+      lastFullStart = started;
+      dropDeferred();
+    }
     let roundTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -110,11 +126,20 @@ export function createListReconcileScheduler(
   return {
     schedule,
     noteActivity() {
+      if (deferredTimer !== null) return;
       if (now() - lastFullStart >= RECONCILE_WHILE_ACTIVE_MS) schedule();
+    },
+    scheduleDeferred(delayMs) {
+      if (disposed || deferredTimer !== null) return;
+      deferredTimer = setTimeout(() => {
+        deferredTimer = null;
+        schedule();
+      }, delayMs);
     },
     dispose() {
       disposed = true;
       requested = null;
+      dropDeferred();
       if (timer !== null) clearTimeout(timer);
       timer = null;
     },
