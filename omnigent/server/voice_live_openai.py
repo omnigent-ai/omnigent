@@ -253,7 +253,8 @@ def normalize_openai_sideband_event(
     etype = str(event.get("type", ""))
 
     if etype == "error":
-        err = event.get("error") if isinstance(event.get("error"), Mapping) else {}
+        raw_err = event.get("error")
+        err = raw_err if isinstance(raw_err, Mapping) else {}
         vendor_code = str(err.get("code") or "")
         vendor_type = str(err.get("type") or "")
         if vendor_code == "response_cancel_not_active":
@@ -281,7 +282,8 @@ def normalize_openai_sideband_event(
         }
 
     if etype == "response.created":
-        resp = event.get("response") if isinstance(event.get("response"), Mapping) else {}
+        raw_resp = event.get("response")
+        resp = raw_resp if isinstance(raw_resp, Mapping) else {}
         response_id = _extract_response_id(resp.get("id")) or _extract_response_id(
             event.get("response_id")
         )
@@ -294,7 +296,8 @@ def normalize_openai_sideband_event(
         }
 
     if etype == "response.done":
-        resp = event.get("response") if isinstance(event.get("response"), Mapping) else {}
+        raw_resp = event.get("response")
+        resp = raw_resp if isinstance(raw_resp, Mapping) else {}
         response_id = _extract_response_id(resp.get("id")) or _extract_response_id(
             event.get("response_id")
         )
