@@ -127,4 +127,26 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
         args=("acp",),
         omnigent_mcp=False,
     ),
+    # Lumo Code (Proton, https://github.com/ProtonLumo/lumo-code) drives
+    # ``lumo acp``. Ships via a curl installer (not npm) and authenticates
+    # through its own ``lumo login`` (Proton sign-in) or ``LUMO_API_KEY``;
+    # Omnigent stores no credential. Its ACP server adds the client's
+    # ``mcpServers`` to the session alongside the user's own, so the Omnigent
+    # MCP server is offered.
+    "lumo": AcpCliHarness(
+        install=HarnessInstallSpec(
+            "Lumo Code",
+            "lumo",
+            None,
+            login_args=("login",),
+            install_hint="curl -fsSL https://lumo.protondownload.com/code/latest/install.sh | sh",
+            auth_hint=(
+                "run `lumo login` (Proton sign-in) or forward LUMO_API_KEY "
+                "with `OMNIGENT_RUNNER_ENV_PASSTHROUGH=LUMO_API_KEY`"
+            ),
+        ),
+        args=("acp",),
+        aliases=("lumo-code",),
+        env_passthrough=("LUMO_API_KEY",),
+    ),
 }
