@@ -175,18 +175,28 @@ afterEach(() => {
 });
 
 describe("ProjectSettingsDialog", () => {
-  it("requires a host when Factory is turned on while settings is open", async () => {
-    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+  it("validates a cleared draft host when Factory enables against a saved host", async () => {
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/repo" },
+    });
     renderDialog();
     await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+    chooseHost("None, choose for each session");
     expect(screen.getByTestId("project-settings-host")).toHaveTextContent(
       "None, choose for each session",
     );
 
+    // Enabling validates the saved runtime, while the form still has unsaved placement edits.
     act(() => factoryEnabledMock.report?.(true));
     expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Choose a host");
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    expect(screen.getByRole("alert")).toHaveTextContent("Choose a host before saving.");
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose a host for this Factory project.");
+    expect(screen.getByTestId("project-settings-host")).toHaveAttribute(
+      "aria-describedby",
+      screen.getByRole("alert").id,
+    );
     expect(projectPatch).not.toHaveBeenCalled();
     fireEvent.pointerDown(screen.getByTestId("project-settings-host"), {
       button: 0,
@@ -207,6 +217,49 @@ describe("ProjectSettingsDialog", () => {
         workspace: "/picked/dir",
       }),
     );
+  });
+
+  it("selects the host returned by SSH connect and clears the old Factory directory", async () => {
+    factoryEnabledMock.value = true;
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/old-host/repo" },
+    });
+    const desktopWindow = window as { omnigentDesktop?: unknown };
+    const previousDesktop = desktopWindow.omnigentDesktop;
+    desktopWindow.omnigentDesktop = {
+      kind: "electron",
+      connectSshHost: async () => ({
+        ok: true,
+        identity: { serverUrl: window.location.origin, hostId: "h2" },
+      }),
+    };
+    try {
+      renderDialog();
+      await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+      chooseHost("Connect new host");
+      fireEvent.change(await screen.findByTestId("ssh-connect-destination"), {
+        target: { value: "devbox" },
+      });
+      fireEvent.click(screen.getByTestId("ssh-connect-submit"));
+      await waitFor(() => expect(screen.queryByTestId("connect-host-dialog")).toBeNull());
+      expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Desktop");
+      expect(screen.queryByText("/old-host/repo")).not.toBeInTheDocument();
+      expect(projectPatch).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText("Browse…"));
+      fireEvent.click(screen.getByText("pick dir"));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "h2",
+          workspace: "/picked/dir",
+        }),
+      );
+    } finally {
+      if (previousDesktop === undefined) delete desktopWindow.omnigentDesktop;
+      else desktopWindow.omnigentDesktop = previousDesktop;
+    }
   });
 
   it.each([
@@ -441,6 +494,27 @@ describe("ProjectSettingsDialog", () => {
     await waitFor(() =>
       expect(projectPatch).toHaveBeenCalledWith("p_1", { host_id: "h1", use_worktree: true }),
     );
+  });
+
+  it("saves a model edit on a legacy Factory project with no saved host", async () => {
+    factoryEnabledMock.value = true;
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_claude", model: "sonnet" },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent(/sonnet/i),
+    );
+    expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Choose a host");
+    await pickSelectOption("project-settings-model", /opus/i);
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude", model: "opus" }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("preserves mixed managed placement during an unrelated edit", async () => {

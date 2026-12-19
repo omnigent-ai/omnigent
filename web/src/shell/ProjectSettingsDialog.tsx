@@ -52,7 +52,6 @@ import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { AgentHarnessPicker, ConnectHostDialog } from "./NewChatDialog";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
-/** Select sentinel for "no default" — Radix Select can't hold an empty value. */
 const NONE = "__none__";
 const CONNECT_HOST = "__connect_host__";
 
@@ -156,7 +155,6 @@ export function ProjectSettingsDialog({
   const [effort, setEffort] = useState<string>(NONE);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
-  const [hostRequired, setHostRequired] = useState(false);
   const [factoryStatus, setFactoryStatus] = useState<{
     projectId: string;
     enabled: boolean;
@@ -176,7 +174,15 @@ export function ProjectSettingsDialog({
   const factoryEnabled =
     isFeatureEnabled(info, "factory") &&
     (factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled);
-  const showHostRequired = factoryEnabled && hostRequired;
+  const selectHost = (nextHostId: string) => {
+    if (nextHostId !== hostId && factoryEnabled) {
+      setWorkspace("");
+      setWorkspaceHostId(null);
+    }
+    setHostId(nextHostId);
+    setPlacementChanged(true);
+    setRuntimeIssue(null);
+  };
 
   // The agent picker and the host Select portal their dropdowns OUTSIDE
   // DialogContent, so their dismiss (pick an option / click the body while
@@ -231,7 +237,6 @@ export function ProjectSettingsDialog({
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
     setWorkspaceOpen(false);
     setConnectOpen(false);
-    setHostRequired(false);
     setRuntimeIssue(null);
     setPlacementChanged(false);
   }, [open, stored, loadFailed, launch]);
@@ -258,10 +263,6 @@ export function ProjectSettingsDialog({
     // Guard against submitting a blank draft seeded from a failed load, which
     // the server would read as "clear the stored defaults".
     if (loadFailed) return;
-    if (factoryEnabled && hostId === NONE) {
-      setHostRequired(true);
-      return;
-    }
     // A last-start agent that no longer exists saves as the stored agent, even
     // before the fallback effect below has re-rendered the field.
     const savedAgentId = launchAgentGone ? (stored?.agent_id ?? null) : agentId;
@@ -452,14 +453,7 @@ export function ProjectSettingsDialog({
                   setConnectOpen(true);
                   return;
                 }
-                if (nextHostId !== hostId && factoryEnabled) {
-                  setWorkspace("");
-                  setWorkspaceHostId(null);
-                }
-                setHostId(nextHostId);
-                setHostRequired(false);
-                setPlacementChanged(true);
-                setRuntimeIssue(null);
+                selectHost(nextHostId);
               }}
               onOpenChange={onDropdownOpenChange}
               disabled={isLoading}
@@ -467,8 +461,10 @@ export function ProjectSettingsDialog({
               <SelectTrigger
                 className="w-full"
                 data-testid="project-settings-host"
-                aria-invalid={showHostRequired || runtimeIssue?.field === "host"}
-                aria-describedby={showHostRequired ? "project-settings-host-error" : undefined}
+                aria-invalid={runtimeIssue?.field === "host"}
+                aria-describedby={
+                  runtimeIssue?.field === "host" ? "project-settings-host-error" : undefined
+                }
               >
                 <SelectValue placeholder="Choose a host" />
               </SelectTrigger>
@@ -492,20 +488,17 @@ export function ProjectSettingsDialog({
                   </SelectItem>
                 )}
                 <SelectSeparator />
-                <SelectItem value={CONNECT_HOST}>Connect new host</SelectItem>
+                <SelectItem value={CONNECT_HOST} className="text-muted-foreground">
+                  Connect new host
+                </SelectItem>
               </SelectContent>
             </Select>
-            {showHostRequired && (
+            {runtimeIssue?.field === "host" && (
               <p
                 id="project-settings-host-error"
                 className="mt-1.5 text-destructive text-sm"
                 role="alert"
               >
-                Choose a host before saving.
-              </p>
-            )}
-            {runtimeIssue?.field === "host" && (
-              <p className="mt-1.5 text-destructive text-sm" role="alert">
                 {runtimeIssue.message}
               </p>
             )}
@@ -812,6 +805,10 @@ export function ProjectSettingsDialog({
         open={connectOpen}
         onOpenChange={setConnectOpen}
         serverUrl={getCliServerUrl()}
+        onSshConnected={(connectedHostId) => {
+          setConnectOpen(false);
+          selectHost(connectedHostId);
+        }}
       />
     </Dialog>
   );
