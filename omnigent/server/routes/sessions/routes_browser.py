@@ -21,7 +21,7 @@ from fastapi import (
 )
 from pydantic import BaseModel
 
-from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY, bound_device_id
+from omnigent.chrome_browser_desktop_binding import bound_device_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import (
     session_stream,
@@ -57,8 +57,9 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._mac_chrome_input import (
     OWNER_PRIVATE_GRANT_PAGE,
-    any_foreign_input,
+    PROVENANCE_LABEL_KEYS,
     mac_chrome_on,
+    provenance_clean,
     session_takes_only_owner_input,
 )
 from omnigent.server.routes._sessions.common import (
@@ -90,12 +91,12 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 _logger = logging.getLogger(__name__)
 
 # The labels the ownership walks read (``runner_hosts_session`` and the owner-private
-# check), plus the foreign-input mark, so rows authorization already read serve them all.
+# check), plus the provenance labels, so rows authorization already read serve them all.
 _OWNERSHIP_LABEL_KEYS = (
     CLOSED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
-    FOREIGN_INPUT_LABEL_KEY,
+    *PROVENANCE_LABEL_KEYS,
 )
 # What a stamped request reads of its session once: the binding and the ownership labels.
 _MAC_CHROME_SESSION_LABEL_KEYS = (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY, *_OWNERSHIP_LABEL_KEYS)
@@ -207,7 +208,8 @@ def register_browser_routes(
                 cache[conversation.id] = conversation
             # Mac Chrome is signed in as the owner, so only their own input may steer it:
             # the session's own runner, and a session no one else can add input to, in
-            # one ownership walk, then no one else's input in any session it walked.
+            # one ownership walk, then no one else's input in any session it walked and a
+            # root created while that was tracked.
             mac_chrome = (
                 conversation is not None
                 and await asyncio.to_thread(
@@ -221,9 +223,11 @@ def register_browser_routes(
                     conversation_cache=cache,
                     owner_private=True,
                     grant_page_limit=OWNER_PRIVATE_GRANT_PAGE,
-                    label_keys=(FOREIGN_INPUT_LABEL_KEY,),
+                    label_keys=PROVENANCE_LABEL_KEYS,
                 )
-                and not any_foreign_input(cache)
+                and await asyncio.to_thread(
+                    provenance_clean, conversation, cache, conversation_store
+                )
             )
             if mac_chrome and conversation is not None:
                 binding = conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)

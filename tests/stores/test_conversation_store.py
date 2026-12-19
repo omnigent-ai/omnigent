@@ -321,6 +321,36 @@ def test_fork_reads_no_grants_to_decide_its_provenance(
     assert (FOREIGN_INPUT_LABEL_KEY in fork.labels) is (forked_by_owner is False)
 
 
+@pytest.mark.parametrize("forked_by_owner", [None, True])
+@pytest.mark.parametrize("root_tracked", [False, True])
+@pytest.mark.parametrize("from_child", [False, True])
+def test_a_fork_is_tracked_only_from_a_tracked_root(
+    conversation_store: SqlAlchemyConversationStore,
+    forked_by_owner: bool | None,
+    root_tracked: bool,
+    from_child: bool,
+) -> None:
+    """A fork's history is its source tree's; it never gets a stamp of its own."""
+    from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
+
+    root = conversation_store.create_conversation(
+        labels={PROVENANCE_TRACKED_LABEL_KEY: "1"} if root_tracked else None
+    )
+    source = (
+        conversation_store.create_conversation(parent_conversation_id=root.id)
+        if from_child
+        else root
+    )
+
+    fork = conversation_store.fork_conversation(
+        source.id, created_by="alice", forked_by_owner=forked_by_owner
+    )
+
+    # Off (None), a sub-agent's fork doesn't read its root and stays untracked.
+    expected = root_tracked and (not from_child or forked_by_owner is not None)
+    assert (PROVENANCE_TRACKED_LABEL_KEY in fork.labels) is expected
+
+
 def test_fork_drops_the_automation_run_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

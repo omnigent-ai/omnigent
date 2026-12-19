@@ -14,7 +14,12 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY, new_desktop_binding
+from omnigent.chrome_browser_desktop_binding import (
+    FOREIGN_INPUT_LABEL_KEY,
+    PROVENANCE_TRACKED_LABEL_KEY,
+    new_desktop_binding,
+)
+from omnigent.errors import OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.routes._sessions.common import _ALLOWED_EVENT_TYPES
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
@@ -697,3 +702,97 @@ async def test_a_client_cannot_clear_the_mark(
     )
     assert patched.status_code == 400, patched.text
     assert _marked(db_uri, target["id"])
+
+
+def _tracked(db_uri: str, session_id: str) -> bool:
+    labels = SqlAlchemyConversationStore(db_uri).get_labels(
+        session_id, (PROVENANCE_TRACKED_LABEL_KEY,)
+    )
+    return PROVENANCE_TRACKED_LABEL_KEY in labels
+
+
+async def test_a_session_from_before_the_flag_was_on_stays_off_mac_chrome(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """An admin's write while the flag was off left no mark, so nothing proves it clean."""
+    from omnigent.server.feature_flags import FeatureFlags
+    from tests.server.integration.test_sessions_permissions import _create_session_as
+
+    _source, target, _captured = peers
+    assert _tracked(db_uri, target["id"])
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("admin")
+    permissions.set_admin("admin", True)
+    flags = auth_app.state.feature_flags
+    auth_app.state.feature_flags = FeatureFlags()
+    try:
+        before = await _create_session_as(auth_client, "", "alice")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
+        ) as person:
+            posted = await person.post(
+                f"/v1/sessions/{before['id']}/events",
+                json=_MESSAGE,
+                headers={"X-Forwarded-Email": "admin"},
+            )
+        assert posted.status_code < 300, posted.text
+    finally:
+        auth_app.state.feature_flags = flags
+
+    assert not _tracked(db_uri, before["id"])
+    assert not _marked(db_uri, before["id"])
+    runner = _bind_runner(db_uri, before["id"])
+    assert not await _mac_chrome_offered(auth_client, db_uri, before["id"], runner)
+
+
+async def test_a_client_cannot_set_or_clear_the_tracked_stamp(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    import json
+
+    from omnigent.policy_label_guard import reject_policy_label_writes
+    from omnigent.server.feature_flags import FeatureFlags
+    from tests.server.helpers import build_agent_bundle
+
+    _source, target, _captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    cleared = await auth_client.patch(
+        f"/v1/sessions/{target['id']}",
+        json={"labels": {PROVENANCE_TRACKED_LABEL_KEY: ""}},
+        headers=_ALICE,
+    )
+    assert cleared.status_code == 400, cleared.text
+    assert _tracked(db_uri, target["id"])
+
+    store.delete_label(target["id"], PROVENANCE_TRACKED_LABEL_KEY)
+    stamped = await auth_client.patch(
+        f"/v1/sessions/{target['id']}",
+        json={"labels": {PROVENANCE_TRACKED_LABEL_KEY: "1"}},
+        headers=_ALICE,
+    )
+    assert stamped.status_code == 400, stamped.text
+    assert not _tracked(db_uri, target["id"])
+
+    # A client seeding it at creation while the flag is off gets an untracked session.
+    flags = auth_app.state.feature_flags
+    auth_app.state.feature_flags = FeatureFlags()
+    try:
+        created = await auth_client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"labels": {PROVENANCE_TRACKED_LABEL_KEY: "1"}})},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle(name="a"), "application/gzip")},
+            headers=_ALICE,
+        )
+    finally:
+        auth_app.state.feature_flags = flags
+    assert created.status_code == 201, created.text
+    assert not _tracked(db_uri, created.json()["session_id"])
+
+    with pytest.raises(OmnigentError):
+        reject_policy_label_writes([PROVENANCE_TRACKED_LABEL_KEY])

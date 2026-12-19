@@ -17,7 +17,11 @@ nobody else can post into. Two rules decide that, and both must hold:
   launched by one that isn't; and a child created by one, or by someone else.
 
 Marks are written only while ``chrome_browser`` is on, so the off path adds no reads or
-writes. Input taken while it was off isn't remembered.
+writes. Input taken while it was off isn't remembered, so Mac Chrome also needs the tree's
+root to carry :data:`PROVENANCE_TRACKED_LABEL_KEY`, stamped when a top-level session is
+created with the flag on: sessions from before the flag was turned on never qualify. Once
+the flag has been turned off it must not be turned back on, since sessions stamped before
+then took untracked input while it was off.
 """
 
 from __future__ import annotations
@@ -32,7 +36,10 @@ import cachetools
 from starlette.requests import Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+from omnigent.chrome_browser_desktop_binding import (
+    FOREIGN_INPUT_LABEL_KEY,
+    PROVENANCE_TRACKED_LABEL_KEY,
+)
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
@@ -82,6 +89,48 @@ def any_foreign_input(rows: Mapping[str, Conversation | None]) -> bool:
     return any(row is not None and foreign_input_marked(row.labels) for row in rows.values())
 
 
+# The labels a provenance check reads on each row it walks.
+PROVENANCE_LABEL_KEYS: Final[tuple[str, ...]] = (
+    FOREIGN_INPUT_LABEL_KEY,
+    PROVENANCE_TRACKED_LABEL_KEY,
+)
+
+
+def provenance_clean(
+    session: Conversation,
+    rows: Mapping[str, Conversation | None],
+    conversation_store: ConversationStore,
+) -> bool:
+    """Whether no one else's input reached *session*: none of *rows* is marked, and its
+    tree's root was created while marks were tracked.
+
+    Blocking when the root isn't among *rows*: it reads the root's labels.
+
+    :param rows: The session and the rows its input comes through, read with
+        :data:`PROVENANCE_LABEL_KEYS`.
+    """
+    if any_foreign_input(rows):
+        return False
+    root_id = session.root_conversation_id
+    root = session if root_id == session.id else rows.get(root_id)
+    labels = (
+        root.labels
+        if root is not None
+        else conversation_store.get_labels(root_id, (PROVENANCE_TRACKED_LABEL_KEY,))
+    )
+    return bool(labels) and PROVENANCE_TRACKED_LABEL_KEY in labels
+
+
+def stamp_provenance_tracking(
+    connection: _ServedBy, labels: dict[str, str], *, parent_session_id: str | None
+) -> None:
+    """Stamp a top-level session's creation labels as tracked while ``chrome_browser`` is
+    on. Call after the client's labels are checked, so only the server sets it.
+    """
+    if parent_session_id is None and mac_chrome_on(connection):
+        labels[PROVENANCE_TRACKED_LABEL_KEY] = "1"
+
+
 def session_takes_only_owner_input(
     session_id: str,
     owner: str | None,
@@ -110,9 +159,11 @@ def session_takes_only_owner_input(
         session = conversation_cache.get(session_id)
         if session is None:
             session = conversation_store.get_conversation(
-                session_id, label_keys=(FOREIGN_INPUT_LABEL_KEY,)
+                session_id, label_keys=PROVENANCE_LABEL_KEYS
             )
-        return session is None or not foreign_input_marked(session.labels)
+        return session is None or provenance_clean(
+            session, {session.id: session}, conversation_store
+        )
     if owner is None or permission_store is None:
         return False
     try:
@@ -124,13 +175,16 @@ def session_takes_only_owner_input(
             private=True,
             owner_private=True,
             allow_inactive=True,
-            label_keys=(FOREIGN_INPUT_LABEL_KEY,),
+            label_keys=PROVENANCE_LABEL_KEYS,
             conversation_cache=conversation_cache,
             grant_page_limit=OWNER_PRIVATE_GRANT_PAGE,
         )
     except OmnigentError:
         return False
-    return not any_foreign_input(conversation_cache)
+    session = conversation_cache.get(session_id)
+    return session is not None and provenance_clean(
+        session, conversation_cache, conversation_store
+    )
 
 
 def is_foreign_author(

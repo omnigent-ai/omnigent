@@ -175,7 +175,7 @@ from omnigent.server.routes._errors import (
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
-from omnigent.server.routes._mac_chrome_input import mac_chrome_on
+from omnigent.server.routes._mac_chrome_input import mac_chrome_on, stamp_provenance_tracking
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
@@ -2896,6 +2896,9 @@ def register_core_routes(
                 **project_resolution.launch_labels,
             }
         _scope_muted_label_seed(parsed_metadata.labels, user_id)
+        stamp_provenance_tracking(
+            request, parsed_metadata.labels, parent_session_id=parsed_metadata.parent_session_id
+        )
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
         apply_browser_agent_tools_creation_labels(parsed_metadata.labels, request.headers)

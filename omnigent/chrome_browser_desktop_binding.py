@@ -15,6 +15,11 @@ CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY = "omnigent.chrome_browser.desktop_devic
 # Mac Chrome is off for good. Written on the session and its tree's root; a fork of any
 # session in a marked tree is marked too, since it carries that input in its history.
 FOREIGN_INPUT_LABEL_KEY = "omnigent.chrome_browser.foreign_input"
+# Server-owned: the session was created as a top-level session while ``chrome_browser``
+# was on, so every write to its tree since has been tracked. Mac Chrome needs it on the
+# tree's root; a session from before the flag was on can't prove a clean history. Forks
+# copy it from the source's root, and nothing else writes it.
+PROVENANCE_TRACKED_LABEL_KEY = "omnigent.chrome_browser.provenance_tracked"
 
 
 def new_desktop_binding(device_id: str) -> str:

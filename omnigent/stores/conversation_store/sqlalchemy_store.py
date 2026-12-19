@@ -42,7 +42,10 @@ from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
-from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+from omnigent.chrome_browser_desktop_binding import (
+    FOREIGN_INPUT_LABEL_KEY,
+    PROVENANCE_TRACKED_LABEL_KEY,
+)
 from omnigent.db.account_authority import AccountAuthority, require_active_account
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
@@ -9059,8 +9062,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             decided by the caller while Mac Chrome provenance is tracked. ``False``
             gives the fork the foreign-input mark, since its history is another
             person's input; ``True`` marks it only when the source's root is
-            marked. ``None`` (tracking off) reads nothing beyond the source's own
-            labels.
+            marked. Either way the fork is tracked when the source's root is.
+            ``None`` (tracking off) reads nothing beyond the source's own labels,
+            so only a fork of a root keeps its tracked stamp.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
@@ -9585,16 +9589,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(f"{_SANDBOX_REPO_LABEL_KEY}.")
                 and not (source_workspace_missing and key.startswith("omnigent.last_task_error_"))
             }
-            # Someone other than the owner reached the source's tree (its root carries every
-            # mark), or forks it, and the fork inherits that history: it keeps the embedded
-            # browser too.
-            if forked_by_owner is not None and FOREIGN_INPUT_LABEL_KEY not in fork_labels:
-                if not forked_by_owner or (
-                    source.root_conversation_id != source_conversation_id
-                    and _fetch_labels(
-                        session, source.root_conversation_id, keys=(FOREIGN_INPUT_LABEL_KEY,)
+            # The fork's history is its source tree's, whose root carries every mark and the
+            # tracked stamp: it is tracked only when that root is, and marked when the root
+            # is or when someone other than its owner forks it.
+            source_is_root = source.root_conversation_id == source_conversation_id
+            if not source_is_root:
+                fork_labels.pop(PROVENANCE_TRACKED_LABEL_KEY, None)
+            if forked_by_owner is not None:
+                root_labels = (
+                    fork_labels
+                    if source_is_root
+                    else _fetch_labels(
+                        session,
+                        source.root_conversation_id,
+                        keys=(FOREIGN_INPUT_LABEL_KEY, PROVENANCE_TRACKED_LABEL_KEY),
                     )
-                ):
+                )
+                if not source_is_root and PROVENANCE_TRACKED_LABEL_KEY in root_labels:
+                    fork_labels[PROVENANCE_TRACKED_LABEL_KEY] = "1"
+                if not forked_by_owner or FOREIGN_INPUT_LABEL_KEY in root_labels:
                     fork_labels[FOREIGN_INPUT_LABEL_KEY] = "1"
             source_workspace = source_meta_ref.workspace if source_meta_ref else None
             source_ext_session = source_meta_ref.external_session_id if source_meta_ref else None

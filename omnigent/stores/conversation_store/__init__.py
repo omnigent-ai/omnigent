@@ -3319,8 +3319,9 @@ class ConversationStore(ABC):
             decided by the caller while Mac Chrome provenance is tracked. ``False``
             gives the fork the foreign-input mark, since its history is another
             person's input; ``True`` marks it only when the source's root is
-            marked. ``None`` (tracking off) reads nothing beyond the source's own
-            labels.
+            marked. Either way the fork is tracked when the source's root is.
+            ``None`` (tracking off) reads nothing beyond the source's own labels,
+            so only a fork of a root keeps its tracked stamp.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
