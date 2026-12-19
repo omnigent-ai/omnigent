@@ -158,6 +158,18 @@ describe("the sidebar's destinations in ⌘K", () => {
     await waitFor(() => expect(navLabels()).toEqual(["Go to Canvas", "Go to Usage"]));
   });
 
+  it("offers Go to Pull requests exactly when the sidebar links it", async () => {
+    const { unmount } = renderSidebar({ features: QUICK_PICK });
+    await screen.findByText("Alpha");
+    expect(screen.queryByTestId("pull-requests-nav")).toBeNull();
+    expect(navLabels()).toEqual([]);
+    unmount();
+    usePaletteCommandsStore.setState({ groups: {} });
+    renderSidebar({ features: { ...QUICK_PICK, pull_requests_page: true } });
+    expect(await screen.findByTestId("pull-requests-nav")).toBeInTheDocument();
+    await waitFor(() => expect(navLabels()).toEqual(["Go to Pull requests"]));
+  });
+
   it("offers neither without their pages, nor with the palette flag off", async () => {
     const { unmount } = renderSidebar({ features: QUICK_PICK });
     await screen.findByText("Alpha");
