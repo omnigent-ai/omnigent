@@ -2910,6 +2910,29 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
    * @generated from field: bool pull_request_metadata_sdk = 2;
    */
   pullRequestMetadataSdk: boolean;
+
+  /**
+   * Revalidate instead of reading: probe each pull request's REST endpoints with the
+   * validators the web kept for it. Needs pull_request_metadata_sdk.
+   *
+   * @generated from field: bool revalidate = 3;
+   */
+  revalidate: boolean;
+
+  /**
+   * By a URL in pr_urls; a pull request without an entry is probed with no validators.
+   *
+   * @generated from field: map<string, omnigent.api.workspace.v1alpha1.PullRequestValidators> validators = 4;
+   */
+  validators: { [key: string]: PullRequestValidators };
+
+  /**
+   * Cold fill: list fields to read beside today's, grouped by the account each URL is read
+   * as. Needs pull_request_metadata_sdk, and not revalidate; no field twice.
+   *
+   * @generated from field: repeated omnigent.api.workspace.v1alpha1.PullRequestListField fields = 5;
+   */
+  fields: PullRequestListField[];
 };
 
 /**
@@ -2917,6 +2940,94 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
  * Use `create(GetPullRequestListStatsRequestSchema)` to create a new message.
  */
 export declare const GetPullRequestListStatsRequestSchema: GenMessage<GetPullRequestListStatsRequest>;
+
+/**
+ * What the web kept from a pull request's last answers, for one revalidation.
+ *
+ * @generated from message omnigent.api.workspace.v1alpha1.PullRequestValidators
+ */
+export declare type PullRequestValidators = Message<"omnigent.api.workspace.v1alpha1.PullRequestValidators"> & {
+  /**
+   * ETag of pulls/<n>.
+   *
+   * @generated from field: string pull = 1;
+   */
+  pull: string;
+
+  /**
+   * ETag of pulls/<n>/reviews?per_page=100.
+   *
+   * @generated from field: string reviews = 2;
+   */
+  reviews: string;
+
+  /**
+   * The head commit the check ETags belong to: 40 or 64 lowercase hex characters.
+   *
+   * @generated from field: string head_sha = 3;
+   */
+  headSha: string;
+
+  /**
+   * ETags of the head's check-runs pages, in page order; at most 5.
+   *
+   * @generated from field: repeated string check_runs = 4;
+   */
+  checkRuns: string[];
+
+  /**
+   * ETag of commits/<head>/status.
+   *
+   * @generated from field: string status = 5;
+   */
+  status: string;
+
+  /**
+   * Confirm the checks or the reviews in this pass, even when pulls/<n> is unchanged.
+   *
+   * @generated from field: bool probe_checks = 6;
+   */
+  probeChecks: boolean;
+
+  /**
+   * @generated from field: bool probe_reviews = 7;
+   */
+  probeReviews: boolean;
+
+  /**
+   * The base branch's required status checks from its branch protection rule; at most 50.
+   *
+   * @generated from field: repeated string required_checks = 8;
+   */
+  requiredChecks: string[];
+
+  /**
+   * False when the branch protection rule couldn't be read, or never was.
+   *
+   * @generated from field: bool required_checks_known = 9;
+   */
+  requiredChecksKnown: boolean;
+
+  /**
+   * The web saw REST and GraphQL disagree on this repository's CI.
+   *
+   * @generated from field: bool ci_graphql_only = 10;
+   */
+  ciGraphqlOnly: boolean;
+
+  /**
+   * The base branch, for its rulesets' required checks when pulls/<n> is unchanged.
+   *
+   * @generated from field: string base_ref = 11;
+   */
+  baseRef: string;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.PullRequestValidators.
+ * Use `create(PullRequestValidatorsSchema)` to create a new message.
+ */
+export declare const PullRequestValidatorsSchema: GenMessage<PullRequestValidators>;
 
 /**
  * @generated from message omnigent.api.workspace.v1alpha1.GetPullRequestListStatsResponse
@@ -4997,6 +5108,52 @@ export enum PushUnresolved {
  * Describes the enum omnigent.api.workspace.v1alpha1.PushUnresolved.
  */
 export declare const PushUnresolvedSchema: GenEnum<PushUnresolved>;
+
+/**
+ * A list field the cold fill can read beside today's stats.
+ *
+ * @generated from enum omnigent.api.workspace.v1alpha1.PullRequestListField
+ */
+export enum PullRequestListField {
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_TITLE = 1;
+   */
+  TITLE = 1,
+
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_AUTHOR = 2;
+   */
+  AUTHOR = 2,
+
+  /**
+   * Requested reviewers and teams, and each reviewer's latest review.
+   *
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_REVIEWERS = 3;
+   */
+  REVIEWERS = 3,
+
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_LABELS = 4;
+   */
+  LABELS = 4,
+
+  /**
+   * The base branch and its branch protection rule's required checks, for revalidation.
+   *
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS = 5;
+   */
+  REQUIRED_CHECKS = 5,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.PullRequestListField.
+ */
+export declare const PullRequestListFieldSchema: GenEnum<PullRequestListField>;
 
 /**
  * What an editor completion searches for.
