@@ -32,7 +32,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
-from omnigent.entities import ScheduledTask
+from omnigent.entities import Agent, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_notice
@@ -41,6 +41,7 @@ from omnigent.factory.beta.store import (
     DAY_RANGE_MAX,
     PAGE_MAX,
     WORKSPACE_SCOPE,
+    BetaCapError,
     BetaClaimTakenError,
     BetaStoreError,
     Event,
@@ -192,14 +193,25 @@ def list_links(
 def _link_for(
     store: SqlAlchemyBetaFactoryStore, project_id: str, channel_id: str
 ) -> dict[str, Any] | None:
-    """Find the project's link to *channel_id* within one fixed-size page."""
+    """Return a matching link or refuse a different channel before setup."""
     page = list_links(store, project_id, limit=LINK_LOOKUP_LIMIT)
     if page.next_cursor is not None:
         raise OmnigentError(
             "This project has more Slack links than a channel lookup can read",
             code=ErrorCode.CONFLICT,
         )
-    return next((found for found in page.items if found["channel_id"] == channel_id), None)
+    for link in page.items:
+        if link["channel_id"] == channel_id:
+            return link
+    if page.items:
+        linked = page.items[0]
+        name = linked["channel_name"]
+        channel = f"#{name} ({linked['channel_id']})" if name else linked["channel_id"]
+        raise OmnigentError(
+            f"This project is already linked to Slack channel {channel}. Unlink it first.",
+            code=ErrorCode.CONFLICT,
+        )
+    return None
 
 
 def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **detail: Any) -> None:
@@ -291,11 +303,16 @@ def _claim_link(
         claimed = store.put_with_claim(
             project_id, BINDING_KIND, binding_id, payload, claim_kind=CLAIM_KIND
         )
-    except BetaClaimTakenError as error:
-        # The holder may be a link to the same channel that this project made just now.
+    except (BetaClaimTakenError, BetaCapError) as error:
+        if isinstance(error, BetaCapError) and error.limit != BINDING_KIND:
+            raise
+        # A concurrent Link can win either the channel claim or the project binding cap.
         existing = _link_for(store, project_id, channel_id)
         if existing is not None:
             return existing
+        if isinstance(error, BetaCapError):
+            # The winning link was removed before we could read it.
+            raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT) from None
         message, details = _claim_conflict_message(factory, error.holder_project_id, actor)
         raise OmnigentError(message, code=ErrorCode.CONFLICT, details=details) from None
     if claimed is None:
@@ -489,62 +506,131 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         return replace(placement, guard=unchanged) if placement is not None else None
 
-    async def manager_agent(request: Request, caller: BetaCaller) -> str:
+    def project_agent_id(caller: BetaCaller) -> str | None:
+        configured = caller.project.config.get("agent_id")
+        return parse_id(configured) if isinstance(configured, str) else None
+
+    async def manager_agent(
+        request: Request,
+        caller: BetaCaller,
+        placement: ManagerPlacement,
+        previous: ScheduledTask | None = None,
+    ) -> tuple[str, tuple[str, ...]]:
+        from omnigent.harness_availability import harness_launch_availability
         from omnigent.server.bundles import agent_for_user
+        from omnigent.server.launch_resolver import resolve_launch_harness
         from omnigent.server.proactive_agent import reject_proactive_agent_id
         from omnigent.server.routes._session_create_validation import validate_session_agent
+        from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES
+        from omnigent.server.session_mcp_selection import mcp_selection_for, task_sandbox
 
         state = request.app.state
         if state.factory.slack_manager_tasks() is None:
             raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
         agents = state.agent_store
         curation = state.picker_curation
-        agent = (
-            await asyncio.to_thread(agents.get_by_name, curation.default_agent_name)
-            if curation.default_agent_name
-            else None
-        )
-        if agent is None and curation.default_agent_name:
-            raise _invalid("The configured default agent is unavailable; choose another default")
-        if agent is None:
-            # Bound each indexed page and the total discovery work; a default skips the walk.
+
+        def available(candidate: Agent) -> bool:
+            if candidate.name in getattr(state, "suppressed_agent_names", ()):
+                return False
+            if not placement.configured_harnesses:
+                return True
+            # Use built-in names and warm specs only. Never load a bundle during discovery.
+            cache = state.factory.agent_cache
+            spec = cache.peek_spec(candidate.id, candidate.bundle_location) if cache else None
+            harness = resolve_launch_harness(candidate, None, spec)
+            ready, _ = harness_launch_availability(harness, placement.configured_harnesses)
+            return ready is not False
+
+        async def validate(agent_id: str) -> Agent:
+            reject_proactive_agent_id(agent_id)
+            return await validate_session_agent(
+                user_id=caller.user_id,
+                agent_id=agent_id,
+                agent_store=agents,
+                permission_store=state.permission_store,
+                conversation_store=state.factory.conversation_store,
+            )
+
+        async def choose_agent() -> Agent:
+            configured = project_agent_id(caller)
+            if configured:
+                try:
+                    candidate = await validate(configured)
+                except OmnigentError as error:
+                    if error.code not in (
+                        ErrorCode.NOT_FOUND,
+                        ErrorCode.FORBIDDEN,
+                        ErrorCode.INVALID_INPUT,
+                    ):
+                        raise
+                else:
+                    if available(candidate):
+                        return candidate
+            if curation.default_agent_name:
+                default = await asyncio.to_thread(agents.get_by_name, curation.default_agent_name)
+                if default is None:
+                    raise _invalid(
+                        "The configured default agent is unavailable; choose another default"
+                    )
+                return await validate(default.id)
+
+            # Bound each indexed page and the total discovery work.
             after = None
             for _ in range(MANAGER_AGENT_MAX_PAGES):
                 page = await asyncio.to_thread(
                     agents.list, limit=MANAGER_AGENT_PAGE_SIZE, after=after, order="asc"
                 )
-                agent = next(
-                    (
-                        item
-                        for item in page.data
-                        if item.session_id is None
+                for item in page.data:
+                    if (
+                        item.session_id is None
                         and item.project_id is None
                         and (item.kind == "server" or item.created_by == caller.user_id)
-                        and item.name not in getattr(state, "suppressed_agent_names", ())
                         and (
                             not curation.restrict_to_agent_names
                             or item.name in curation.restrict_to_agent_names
                         )
-                    ),
-                    None,
-                )
-                if agent is not None or not page.has_more:
+                        and available(item)
+                    ):
+                        return await validate(item.id)
+                if not page.has_more:
                     break
                 after = page.last_id
-        if agent is None:
             raise _invalid("Choose a default agent before linking Slack")
-        reject_proactive_agent_id(agent.id)
-        await validate_session_agent(
-            user_id=caller.user_id,
-            agent_id=agent.id,
-            agent_store=agents,
-            permission_store=state.permission_store,
-            conversation_store=state.factory.conversation_store,
-        )
+
+        agent = await choose_agent()
         bound = await asyncio.to_thread(
             agent_for_user, agents, state.factory.artifact_store, agent, caller.user_id
         )
-        return bound.id
+        sandbox = task_sandbox(state.sandbox_config, placement.execution_target)
+        selection = mcp_selection_for(sandbox)
+        stored = previous.mcp_services if previous is not None else ()
+        try:
+            spec = await asyncio.to_thread(
+                state.factory.agent_cache.load_spec,
+                bound.id,
+                bound.bundle_location,
+                expand_env=bound.operator_authored,
+            )
+        except (KeyError, AttributeError, ValueError, ImportError, OSError):
+            # The fire path reports an unloadable agent. Still check the owner's services.
+            spec = None
+
+        def available_services() -> tuple[str, ...]:
+            allowed: list[str] = []
+            unavailable = (ErrorCode.FORBIDDEN, ErrorCode.CONFLICT, ErrorCode.INVALID_INPUT)
+            check = partial(selection.validate, request, spec=spec, user_id=caller.project.user_id)
+            for service in dict.fromkeys(("slack", *stored)):
+                if len(allowed) == MAX_MCP_REGISTRY_SERVICES:
+                    break
+                try:
+                    allowed.extend(check([service]))
+                except OmnigentError as error:
+                    if error.code not in unavailable:
+                        raise
+            return tuple(allowed)
+
+        return bound.id, await asyncio.to_thread(available_services)
 
     @router.get(base + "/links")
     async def get_slack_links(
@@ -617,13 +703,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def link_slack_channel(
         request: Request, body: SlackLinkBody, caller: BetaCaller = owner
     ) -> dict[str, Any]:
-        """Link the project to a Slack channel. A channel another project holds is refused
-        with 409, unless that project is gone. A client that resends routing refusals gets
-        400 ``wrong_replica`` while the Lead's host is connected to another replica."""
+        """Link the project to one Slack channel. A different link on the project or a
+        channel held by another live project returns 409. Clients that resend routing
+        refusals get 400 ``wrong_replica`` when the Lead's host is on another replica."""
         channel_id, team_id, channel_name = _cleaned(body)
         default_name = request.app.state.picker_curation.default_agent_name
         if (
             default_name
+            and not project_agent_id(caller)
             and await asyncio.to_thread(request.app.state.agent_store.get_by_name, default_name)
             is None
         ):
@@ -635,7 +722,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if existing is None:
             # Only a new link is refused; a retry for a channel already linked returns it.
             await asyncio.to_thread(
-                require_factory_sharing_allowed, request.app.state, caller.project.user_id
+                require_factory_sharing_allowed,
+                request.app.state,
+                caller.project.user_id,
+                actor=caller.user_id,
             )
         placement = None
         placement_error = None
@@ -675,13 +765,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "Start the Lead, then use Repair to set up its Slack manager"
                     )
                     return found
-                agent_id = await manager_agent(request, caller)
+                agent_id, services = await manager_agent(request, caller, placement)
                 found = await request.app.state.factory.slack_manager_executor.run(
                     ensure_manager,
                     request.app.state.factory,
                     caller.project,
                     found["id"],
                     agent_id,
+                    mcp_services=services,
                     placement=placement,
                 )
             if found.get("manager_task_id"):
@@ -867,11 +958,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             return binding
         loop = asyncio.get_running_loop()
 
-        def resolve_agent(_previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
-            chosen = asyncio.run_coroutine_threadsafe(
-                manager_agent(request, caller), loop
+        def resolve_agent(previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
+            return asyncio.run_coroutine_threadsafe(
+                manager_agent(request, caller, placement, previous), loop
             ).result()
-            return chosen, ()
 
         def interrupt(session_id: str) -> None:
             handler = getattr(request.app.state, "session_interrupt", None)

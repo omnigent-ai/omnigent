@@ -162,3 +162,39 @@ it("hides cached action controls after a failed read and never equates a stored 
   expect(await screen.findByRole("alert")).toHaveTextContent("Sign-offs unavailable");
   expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull();
 });
+
+it("shows each approval once and withdraws the owner's decision with the current snapshot", async () => {
+  const key = "d".repeat(32);
+  const writes: unknown[] = [];
+  setup((method, body) => {
+    if (method === "POST") writes.push(body);
+    const recorded = writes.length === 1;
+    return [
+      200,
+      {
+        ...initial,
+        snapshot: String(writes.length).repeat(64),
+        approvals: [
+          { ...requirement, name: "Risk approval", required: true, recorded: false, applies: true },
+          {
+            ...requirement,
+            key,
+            name: "Legal",
+            required: false,
+            applies: true,
+            recorded,
+            action: recorded ? "withdraw" : "approve",
+          },
+        ],
+      },
+    ];
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Approve Legal" }));
+  expect(screen.getAllByText("Risk approval")).toHaveLength(1);
+  fireEvent.click(await screen.findByRole("button", { name: "Withdraw Legal" }));
+  expect(await screen.findByText("Approval withdrawn.")).toBeVisible();
+  expect(writes).toEqual([
+    { key, snapshot: "0".repeat(64) },
+    { key, snapshot: "1".repeat(64), withdraw: true },
+  ]);
+});

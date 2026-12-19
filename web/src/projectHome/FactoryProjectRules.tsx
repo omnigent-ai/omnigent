@@ -8,16 +8,19 @@ import {
   FileTextIcon,
   ListOrderedIcon,
   Settings2Icon,
+  TagsIcon,
   UsersIcon,
 } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryTeamEditor, TEAM_ROUTING, teamAccess } from "./FactoryTeamDialog";
+import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
 
 const sections = [
   { key: "mandate", label: "Mandate", icon: FileTextIcon },
   { key: "stages", label: "Stages", icon: ListOrderedIcon },
-  { key: "approvals", label: "Who approves what", icon: BadgeCheckIcon },
+  { key: "kinds", label: "Ticket kinds", icon: TagsIcon },
+  { key: "approvals", label: "Approvals", icon: BadgeCheckIcon },
   { key: "team", label: "Agent teams", icon: BotIcon },
   { key: "people", label: "Ownership & access", icon: UsersIcon },
   { key: "advanced", label: "Advanced", icon: Settings2Icon },
@@ -158,11 +161,19 @@ export function FactoryProjectRules({
                     projectId={projectId}
                     access={teamAccess(owner, settings.permission_level)}
                     active={viewActive}
-                    betaAvailable={settings.beta_available === true}
                     focusOnEntry={focusTeamEntry}
                     initialSelection={teamSelection}
                     reviewWorkflow={reviewWorkflow}
                     rulesRefusal
+                    routingStatus={
+                      <FactoryReviewerStatus
+                        projectId={projectId}
+                        owner={owner}
+                        repair
+                        reviewWorkflow={reviewWorkflow}
+                        label="Reviewer setup"
+                      />
+                    }
                     onSelectionChange={openTeam}
                   />
                 )}
