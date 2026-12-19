@@ -4686,7 +4686,7 @@ describe("automation trigger type", () => {
       expect(submit).toBeDisabled();
       fireEvent.click(screen.getByTestId("task-event-turn-failed"));
       fireEvent.click(screen.getByTestId("task-event-turn-completed"));
-      type("task-event-title-contains", " deploy ");
+      type("task-event-title-contains", "deploy");
       fireEvent.click(submit);
       await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
       const input = mutateAsync.mock.calls[0][0];
@@ -4741,6 +4741,13 @@ describe("automation trigger type", () => {
       const input = updateMutateAsync.mock.calls[0][0].input;
       expect(input).not.toHaveProperty("triggerConfig");
       expect(input.rrule).toBeUndefined();
+    });
+
+    it("keeps a saved trigger's events fixed while the server has event triggers off", () => {
+      render(dialog({ editingTask: eventTask }));
+      expect(screen.getByTestId("task-event-unavailable")).toBeInTheDocument();
+      expect(screen.getByTestId("task-event-turn-failed")).toBeDisabled();
+      expect(screen.getByTestId("create-scheduled-task-submit")).toBeEnabled();
     });
 
     it("saves changed events with the filters and events the form doesn't show", async () => {

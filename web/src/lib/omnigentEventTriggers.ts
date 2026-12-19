@@ -94,12 +94,14 @@ export function keptOmnigentEvents(config: OmnigentEventTriggerConfig): string[]
   return config.events.filter((event) => !EVENT_ORDER.includes(event));
 }
 
-/** The config to save: offered events in list order, then any others, and no empty title filter. */
+/**
+ * The config to save: offered events in list order, then any others, and no blank title
+ * filter. A title is kept as typed, since the server matches its spaces too.
+ */
 export function normalizeOmnigentEventTrigger(
   config: OmnigentEventTriggerConfig,
 ): OmnigentEventTriggerConfig {
   const { title_contains: title, include_own_sessions: includeOwn, ...rest } = config;
-  const trimmedTitle = title?.trim() ?? "";
   return {
     ...rest,
     provider: "omnigent",
@@ -107,7 +109,7 @@ export function normalizeOmnigentEventTrigger(
       ...EVENT_ORDER.filter((event) => config.events.includes(event)),
       ...[...new Set(keptOmnigentEvents(config))].sort(),
     ],
-    ...(trimmedTitle !== "" ? { title_contains: trimmedTitle } : {}),
+    ...(title !== undefined && title.trim() !== "" ? { title_contains: title } : {}),
     ...(includeOwn ? { include_own_sessions: true } : {}),
   };
 }
@@ -116,8 +118,12 @@ export function sameOmnigentEventTrigger(
   left: OmnigentEventTriggerConfig,
   right: OmnigentEventTriggerConfig,
 ): boolean {
+  // A saved blank title still filters, so only an absent or empty one counts as none.
   const canonical = (config: OmnigentEventTriggerConfig) => {
-    const normalized = normalizeOmnigentEventTrigger(config) as Record<string, unknown>;
+    const normalized: Record<string, unknown> = {
+      ...normalizeOmnigentEventTrigger(config),
+      title_contains: config.title_contains || undefined,
+    };
     return JSON.stringify(
       Object.keys(normalized)
         .sort()

@@ -36,7 +36,7 @@ describe("omnigent event triggers", () => {
       normalizeOmnigentEventTrigger({
         provider: "omnigent",
         events: ["ticket.ask", "turn.completed"],
-        title_contains: "  ",
+        title_contains: "",
         include_own_sessions: false,
         project_ids: ["p1"],
       }),
@@ -66,5 +66,24 @@ describe("omnigent event triggers", () => {
         { provider: "omnigent", events: ["turn.failed"] },
       ),
     ).toBe(false);
+    // The server matches a title's spaces, so a blank or padded saved title is an edit away.
+    for (const [saved, typed] of [
+      [" ", ""],
+      [" deploy ", "deploy"],
+    ]) {
+      expect(
+        sameOmnigentEventTrigger(
+          { provider: "omnigent", events: ["turn.failed"], title_contains: typed },
+          { provider: "omnigent", events: ["turn.failed"], title_contains: saved },
+        ),
+      ).toBe(false);
+    }
+    expect(
+      normalizeOmnigentEventTrigger({
+        provider: "omnigent",
+        events: ["turn.failed"],
+        title_contains: " deploy ",
+      }).title_contains,
+    ).toBe(" deploy ");
   });
 });

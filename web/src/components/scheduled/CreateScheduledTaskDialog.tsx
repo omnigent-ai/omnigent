@@ -2435,7 +2435,9 @@ function ScheduledTaskDialogContent({
                     <div className="sm:col-span-6">
                       <OmnigentEventTriggerFields
                         config={eventTrigger}
+                        continuesSession={sessionMode === "continue"}
                         disabled={curationPending || mutationPending}
+                        unavailable={!curationPending && !eventTriggersSupported}
                         onChange={setEventTrigger}
                       />
                     </div>

@@ -61,21 +61,36 @@ function EventGroup({
 
 export function OmnigentEventTriggerFields({
   config,
-  disabled = false,
+  continuesSession,
+  disabled: disabledByForm = false,
+  unavailable = false,
   onChange,
 }: {
   config: OmnigentEventTriggerConfig;
+  /** Whether runs continue one session, which takes events arriving while it's busy together. */
+  continuesSession: boolean;
   disabled?: boolean;
+  /** The server has event triggers off, so the events can't be changed. */
+  unavailable?: boolean;
   onChange: (config: OmnigentEventTriggerConfig) => void;
 }) {
+  const disabled = disabledByForm || unavailable;
   const kept = keptOmnigentEventFilters(config);
   const keptEvents = keptOmnigentEvents(config);
   return (
     <div className="flex flex-col gap-4" data-testid="task-event-trigger-fields">
       <p className="text-ui text-muted-foreground">
-        Runs when any of these happen in a session or ticket you can read. Events that arrive
-        together, or while the session it continues is busy, go out in one message.
+        Runs when any of these happen in a session or ticket you can read.
+        {continuesSession
+          ? " Events that arrive together, or while the session it continues is busy, go out in one message."
+          : " Each run starts a new session."}
       </p>
+      {unavailable && (
+        <p className="text-ui text-warning" role="status" data-testid="task-event-unavailable">
+          Event triggers are off on this server, so these events can&apos;t be changed. Other
+          settings still save.
+        </p>
+      )}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <EventGroup
           title="Sessions"
