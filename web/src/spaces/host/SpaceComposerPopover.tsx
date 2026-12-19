@@ -165,7 +165,8 @@ export function HostedSpaceComposerPopover({
     setDeferred(false);
     reopenSpaceComposerDock(dockSession, spaceId);
   }, [active, deferred, dockSession, spaceId]);
-  if (!open && notice !== null) setNotice(null);
+  // Kept while the page is hidden, for when it opens again there.
+  if (!open && !deferred && notice !== null) setNotice(null);
   // Leaving the page while it's open closes it, after a tick, as the session popover does.
   useEffect(
     () => () => {

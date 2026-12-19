@@ -1121,14 +1121,35 @@ function SideChatComposer({
     const current =
       useChatStore.getState().sideChatComposers[composerKey] ?? EMPTY_SIDE_CHAT_COMPOSER;
     entry!.setState({ restoredSendDraft: null });
-    if (current.quotes?.length) return;
     // A grid cell shows the restored text with its tags as tokens, as it restored it.
     const shown = gridCell ? { ...restored, text: recallGridDraft(restored.text).text } : restored;
+    const [first, ...rest] = current.quotes ?? [];
+    if (first) {
+      // Restored ahead of quotes added since, unchanged: only that part goes, the quotes stay.
+      const sameFiles =
+        current.files.length === shown.files.length &&
+        current.files.every((file) => shown.files.includes(file));
+      if (sameFiles && first.before === shown.text)
+        updateComposer(composerKey, (draft) => ({
+          ...draft,
+          files: [],
+          quotes: [{ ...first, before: "" }, ...rest],
+        }));
+      return;
+    }
     if (
       restoredSendDraftUnchanged(shown, restored.stableId, current.text, current.files, undefined)
     )
       clearComposer(composerKey);
-  }, [fullSession, childId, composerKey, restoredSendDraft, clearComposer, gridCell]);
+  }, [
+    fullSession,
+    childId,
+    composerKey,
+    restoredSendDraft,
+    clearComposer,
+    updateComposer,
+    gridCell,
+  ]);
   const setText = useCallback(
     (next: string) => updateComposer(composerKey, (current) => ({ ...current, text: next })),
     [composerKey, updateComposer],

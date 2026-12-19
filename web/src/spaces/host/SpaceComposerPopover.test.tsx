@@ -544,18 +544,22 @@ describe("a session's composer over a space shown outside any session", () => {
     expect(screen.queryByTestId("space-composer-popover")).toBeNull();
     expect(useSpaceComposerDock.getState().open).toBe(false);
     // The send fails while the space is hidden: nothing opens over the hidden page.
-    entry.failedSendDraft = {
-      conversationId: sessionId,
-      text: "Ship it",
-      files: [],
-      stableId: "s1",
-    };
+    const failed = { conversationId: sessionId, text: "Ship it", files: [], stableId: "s1" };
+    entry.failedSendDraft = failed;
     view.rerender(hosted(false));
     expect(useSpaceComposerDock.getState().open).toBe(false);
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+    // The session's chat panel, still showing, puts the text back into the shared draft.
+    entry.failedSendDraft = null;
+    entry.restoredSendDraft = { ...failed, delivered: false };
+    view.rerender(hosted(false));
     expect(screen.queryByTestId("space-composer-popover")).toBeNull();
 
     view.rerender(hosted(true));
     expect(screen.getByRole("button", { name: `Send to ${sessionId}` })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn’t send the message; it’s back in the draft.",
+    );
   });
 
   it("leaves an Escape that cancels IME composition to the input method", () => {

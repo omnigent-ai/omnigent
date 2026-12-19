@@ -4001,4 +4001,24 @@ it("keeps a failed send from a project Home's Reply composer when another Reply 
   expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
   expect(entry.getState().failedSendDraft).toBeNull();
   expect(entry.getState().restoredSendDraft).toMatchObject({ text: "Ship it" });
+
+  // The viewer adds a question after the quote; then the first message proves delivered after all.
+  fireEvent.change(screen.getByTestId("side-chat-input"), { target: { value: "Why?" } });
+  act(() =>
+    entry.setState({
+      restoredSendDraft: { ...entry.getState().restoredSendDraft!, delivered: true },
+    }),
+  );
+  // Its text leaves the draft; the quote and the question stay.
+  expect(screen.queryByRole("textbox", { name: "Reply text before quote 1" })).toBeNull();
+  expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+  expect(screen.getByTestId("side-chat-input")).toHaveValue("Why?");
+
+  const post = vi.mocked(sessionsApi.postEvent).mockReset().mockResolvedValue({ queued: true });
+  fireEvent.click(screen.getByTestId("side-chat-send"));
+  await waitFor(() => expect(post).toHaveBeenCalledOnce());
+  const sent = JSON.stringify(post.mock.calls[0][1]);
+  expect(sent).toContain("Churn fell");
+  expect(sent).toContain("Why?");
+  expect(sent).not.toContain("Ship it");
 });
