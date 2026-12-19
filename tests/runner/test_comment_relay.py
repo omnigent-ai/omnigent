@@ -1138,24 +1138,21 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
 async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
     relay_env: _RelayEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Codex side chat's ``sys_session_message`` runs as the side chat, not its parent.
-
-    Side chats share the parent's relay, so the server would otherwise see the
-    parent messaging itself. Other tools and unmatched threads keep the parent.
-    """
+    """A Codex side chat on its parent's relay sends ``sys_session_message`` as itself."""
     from omnigent.harnesses.codex_native import forwarder, side_chat
 
-    callers: list[tuple[str, str]] = []
+    mcp_calls: list[tuple[str, str]] = []
+    null_post = NullServerClient.post
 
-    class CallerProbe:
-        def __init__(self, session_id: str, *_args: Any, **_kwargs: Any) -> None:
-            self.session_id = session_id
+    async def record_mcp_post(client: NullServerClient, url: str, **kwargs: Any) -> Any:
+        if not url.endswith("/mcp"):
+            return await null_post(client, url, **kwargs)
+        mcp_calls.append((kwargs["json"]["params"]["name"], url))
+        result = {"content": [{"type": "text", "text": "{}"}], "isError": False}
+        request = httpx.Request("POST", f"http://server{url}")
+        return httpx.Response(200, json={"result": result}, request=request)
 
-        async def call_tool(self, _spec: Any, name: str, _arguments: Any) -> str:
-            callers.append((name, self.session_id))
-            return "{}"
-
-    monkeypatch.setattr("omnigent.runner.app.ProxyMcpManager", CallerProbe)
+    monkeypatch.setattr(NullServerClient, "post", record_mcp_post)
     resp = await _launch_terminal(relay_env.client, relay_env.session_id, bridge_inject_dir=True)
     assert resp.status_code == 200, resp.text
     parent = relay_env.session_id
@@ -1200,11 +1197,12 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
         finally:
             side_chat.unregister_side_chat_forwarder(relay_env.bridge_dir, codex_client)
 
-    assert callers == [
-        ("sys_session_message", "conv_side"),
-        ("sys_session_message", parent),
-        ("sys_session_message", parent),
-        ("list_comments", parent),
+    parent_mcp = f"/v1/sessions/{parent}/mcp"
+    assert mcp_calls == [
+        ("sys_session_message", "/v1/sessions/conv_side/mcp"),
+        ("sys_session_message", parent_mcp),
+        ("sys_session_message", parent_mcp),
+        ("list_comments", parent_mcp),
     ]
 
 

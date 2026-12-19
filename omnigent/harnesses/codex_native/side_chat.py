@@ -135,6 +135,7 @@ async def side_chat_session_for_thread(parent_session_id: str, thread_id: str) -
         thread, a spawned sub-agent, or a thread no parent forwarder maps.
     """
     from omnigent.harnesses.claude_native.bridge import url_component
+    from omnigent.runner.native import _SESSION_METADATA_PARAMS
 
     for active in list(_side_chat_forwarders.values()):
         if active.state.parent_session_id != parent_session_id:
@@ -146,7 +147,7 @@ async def side_chat_session_for_thread(parent_session_id: str, thread_id: str) -
         return None
     child_path = f"/v1/sessions/{url_component(child_session_id)}"
     response = await wait_out_rate_limits(
-        lambda: active.ap_client.get(child_path, params={"include_usage": "false"})
+        lambda: active.ap_client.get(child_path, params=_SESSION_METADATA_PARAMS)
     )
     response.raise_for_status()
     if _side_chat_thread_id(response.json(), parent_session_id) != thread_id:

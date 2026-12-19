@@ -1249,11 +1249,11 @@ async def test_side_chat_session_for_thread_maps_only_its_parents_side_chats(
             },
         },
     }
-    reads: list[str] = []
+    reads: list[tuple[str, dict[str, str]]] = []
 
     def _child(request: httpx.Request) -> httpx.Response:
         session_id = request.url.path.rsplit("/", 1)[-1]
-        reads.append(session_id)
+        reads.append((session_id, dict(request.url.params)))
         return httpx.Response(200, json=children[session_id])
 
     parent_state = fwd._CodexForwarderState(parent_session_id="conv_parent")
@@ -1290,7 +1290,17 @@ async def test_side_chat_session_for_thread_maps_only_its_parents_side_chats(
             side_chat.unregister_side_chat_forwarder(tmp_path / "parent", clients[1])
 
     assert resolved == ["conv_side", None, None, None, None]
-    assert reads == ["conv_side", "conv_worker", "conv_side"]
+    metadata_only = {
+        "include_items": "false",
+        "include_liveness": "false",
+        "include_usage": "false",
+        "include_live_status": "false",
+    }
+    assert reads == [
+        ("conv_side", metadata_only),
+        ("conv_worker", metadata_only),
+        ("conv_side", metadata_only),
+    ]
 
 
 @pytest.mark.asyncio
