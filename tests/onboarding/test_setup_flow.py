@@ -575,12 +575,14 @@ def _cli_returns(
     )
 
 
+@pytest.mark.usefixtures("databricks_config_file")
 @pytest.mark.parametrize(
     "exc", [OSError("exec failed"), subprocess.TimeoutExpired("databricks", 10)]
 )
 def test_existing_profile_hosts_is_empty_when_cli_cannot_run(
     monkeypatch: pytest.MonkeyPatch, exc: Exception
 ) -> None:
+    """The listing can't be read (``None``); the wrapper still reports no profiles."""
     monkeypatch.setattr(setup_mod, "find_databricks_cli", lambda: _CLI)
 
     def failing(argv: list[str], **kwargs: object) -> None:
@@ -588,9 +590,11 @@ def test_existing_profile_hosts_is_empty_when_cli_cannot_run(
 
     monkeypatch.setattr(subprocess, "run", failing)
 
+    assert setup_mod.list_cli_profile_hosts() is None
     assert setup_mod._existing_profile_hosts() == {}
 
 
+@pytest.mark.usefixtures("databricks_config_file")
 @pytest.mark.parametrize(
     ("returncode", "stdout"),
     [
@@ -598,16 +602,20 @@ def test_existing_profile_hosts_is_empty_when_cli_cannot_run(
         (0, "not json"),
         (0, "[]"),  # valid JSON, wrong top-level shape
         (0, '{"profiles": "nope"}'),
+        (0, "{}"),  # no profiles key
     ],
 )
 def test_existing_profile_hosts_is_empty_for_unusable_cli_output(
     monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: str
 ) -> None:
+    """Unusable output is ``None``, not "no profiles"; the wrapper still reports none."""
     _cli_returns(monkeypatch, returncode=returncode, stdout=stdout)
 
+    assert setup_mod.list_cli_profile_hosts() is None
     assert setup_mod._existing_profile_hosts() == {}
 
 
+@pytest.mark.usefixtures("databricks_config_file")
 def test_existing_profile_hosts_skips_malformed_entries(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = (
         '{"profiles": [{"name": "ok", "host": "https://ok"}, "junk",'
