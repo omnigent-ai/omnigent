@@ -35,13 +35,14 @@ import socket
 from typing import Any
 
 from omnigent.inner import _proc
+from omnigent.inner._exit_notify import ExitNotifier
 from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR
 
 logger = logging.getLogger(__name__)
 
-# Cadence for polling the zygote for a forked harness's exit code. The harness
-# runs for the life of the conversation, so this only matters around teardown;
-# 0.1s keeps wait() responsive without loading the control channel.
+# Cadence for polling the zygote for a forked harness's exit code when the
+# platform has no exit notification (see ZygoteHarnessProc._poll_loop), or
+# after one fired; 0.1s keeps wait() responsive.
 _POLL_INTERVAL_S = 0.1
 
 # Reported when a harness's real exit code can't be recovered because the
@@ -76,25 +77,43 @@ class ZygoteHarnessProc:
         self._poll_task: asyncio.Task[None] | None = asyncio.ensure_future(self._poll_loop())
 
     async def _poll_loop(self) -> None:
-        """Poll the zygote until this harness exits, then cache its code."""
-        while self.returncode is None:
-            try:
-                code = await self._client.poll(self.pid)
-            except ZygoteHarnessUnavailable:
-                # The zygote (the harness's OS parent) died, so its exit code
-                # can no longer be recovered. Probe the harness pid directly: if
-                # it is gone, record a non-zero sentinel so a crashed / never-
-                # bound harness reads as a failure rather than a clean exit; if
-                # it is somehow still alive, keep polling.
-                if not await asyncio.to_thread(_proc.process_alive, self.pid):
-                    self.returncode = _ZYGOTE_LOST_EXIT_CODE
+        """Wait for this harness to exit, then cache its code from the zygote.
+
+        Where the kernel can report the exit (:class:`ExitNotifier`), the
+        zygote is asked once to confirm the pid is still this harness, then
+        again only after the exit, instead of every tick for the
+        conversation's whole life. Without a notifier it polls on the timer.
+        """
+        # Armed before the first poll: if that poll finds the harness still
+        # running, the notifier is known to watch this harness and not a
+        # process that reused its pid.
+        notifier = ExitNotifier.open(self.pid)
+        try:
+            while self.returncode is None:
+                try:
+                    code = await self._client.poll(self.pid)
+                except ZygoteHarnessUnavailable:
+                    # The zygote (the harness's OS parent) died, so its exit
+                    # code can no longer be recovered. Probe the harness pid
+                    # directly: if it is gone, record a non-zero sentinel so a
+                    # crashed / never-bound harness reads as a failure rather
+                    # than a clean exit; if it is somehow still alive, keep
+                    # polling.
+                    if not await asyncio.to_thread(_proc.process_alive, self.pid):
+                        self.returncode = _ZYGOTE_LOST_EXIT_CODE
+                        return
+                    await asyncio.sleep(_POLL_INTERVAL_S)
+                    continue
+                if code is not None:
+                    self.returncode = code
                     return
+                if notifier is not None and not notifier.exited():
+                    await notifier.wait()
+                    continue  # gone now: the next poll collects its code
                 await asyncio.sleep(_POLL_INTERVAL_S)
-                continue
-            if code is not None:
-                self.returncode = code
-                return
-            await asyncio.sleep(_POLL_INTERVAL_S)
+        finally:
+            if notifier is not None:
+                notifier.close()
 
     async def wait(self) -> int:
         """Block until the harness exits, returning its code.
