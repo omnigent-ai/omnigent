@@ -59,9 +59,12 @@ def _local(plugin_path: Path | None) -> PortableConfiguration:
     return PortableConfiguration.from_config(load_global_config(), plugin_opt_outs=plugins)
 
 
-async def _request(
-    server: str, operation: ConfigurationSave | None = None
-) -> ConfigurationSnapshot:
+async def server_bearer(server: str) -> tuple[str, str | None]:
+    """Resolve *server* to its API base and the signed-in user's bearer for it.
+
+    :param server: The server API URL, e.g. ``"https://omnigent.example.com"``.
+    :returns: ``(api_base, bearer)``; *bearer* is ``None`` when no login applies.
+    """
     from omnigent.cli_auth import pin_databricks_org_id
     from omnigent.runner._entry import _make_auth_token_factory
 
@@ -74,6 +77,13 @@ async def _request(
         server_url=server, _allow_initial_token=False, _allow_delegated_mint=False
     )
     bearer = await asyncio.to_thread(factory) if factory is not None else None
+    return server, bearer
+
+
+async def _request(
+    server: str, operation: ConfigurationSave | None = None
+) -> ConfigurationSnapshot:
+    server, bearer = await server_bearer(server)
     async with open_server_client(server, bearer_token=bearer, timeout=10) as client:
         response = (
             await client.get(_ROUTE)
@@ -86,29 +96,13 @@ async def _request(
         return ConfigurationSnapshot.model_validate_json(response.content)
 
 
-class _CloudGroup(click.Group):
-    def invoke(self, ctx: click.Context) -> object:
-        # Local import: httpx is only needed to classify a cloud command's failure.
-        import httpx
+def selected_server_url(server: str | None) -> str:
+    """The server API URL a command targets: *server*, else the configured one.
 
-        try:
-            return super().invoke(ctx)
-        except (ValueError, OSError, Timeout, httpx.HTTPError, yaml.YAMLError) as exc:
-            error = click.ClickException(str(exc))
-            setattr(error, SUPPRESS_RECOVERY_HINT_ATTR, True)
-            raise error from exc
-
-
-@click.group("cloud", cls=_CloudGroup)
-@click.option("--server", help="Server API URL; defaults to your configured server.")
-@click.option(
-    "--plugin-opt-outs",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Include this launcher's existing plugin opt-out JSON file.",
-)
-@click.pass_context
-def cloud(ctx: click.Context, server: str | None, plugin_opt_outs: Path | None) -> None:
-    """Save or import portable defaults. Later edits stay local until explicitly saved."""
+    :param server: An explicit ``--server`` value, or ``None``.
+    :returns: The validated URL without a trailing slash.
+    :raises ValueError: When none is configured or the URL is not usable.
+    """
     config = load_global_config()
     if not isinstance(config, dict):
         raise ValueError("Local configuration must be a mapping")
@@ -132,7 +126,35 @@ def cloud(ctx: click.Context, server: str | None, plugin_opt_outs: Path | None) 
         or not ServerUrl(selected).is_workspace_hosted
     ):
         raise ValueError("Only the numeric ?o= workspace selector is supported")
-    ctx.obj = (selected.rstrip("/"), plugin_opt_outs)
+    return selected.rstrip("/")
+
+
+class ServerCommandGroup(click.Group):
+    """Report a server command's expected failures as plain CLI errors."""
+
+    def invoke(self, ctx: click.Context) -> object:
+        # Local import: httpx is only needed to classify a server command's failure.
+        import httpx
+
+        try:
+            return super().invoke(ctx)
+        except (ValueError, OSError, Timeout, httpx.HTTPError, yaml.YAMLError) as exc:
+            error = click.ClickException(str(exc))
+            setattr(error, SUPPRESS_RECOVERY_HINT_ATTR, True)
+            raise error from exc
+
+
+@click.group("cloud", cls=ServerCommandGroup)
+@click.option("--server", help="Server API URL; defaults to your configured server.")
+@click.option(
+    "--plugin-opt-outs",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Include this launcher's existing plugin opt-out JSON file.",
+)
+@click.pass_context
+def cloud(ctx: click.Context, server: str | None, plugin_opt_outs: Path | None) -> None:
+    """Save or import portable defaults. Later edits stay local until explicitly saved."""
+    ctx.obj = (selected_server_url(server), plugin_opt_outs)
 
 
 def _preview(before: PortableConfiguration | None, after: PortableConfiguration | None) -> None:

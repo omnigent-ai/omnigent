@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from omnigent.server.github_app import GitHubAppError
-from omnigent.server.github_app_client import GitHubAppClient
+from omnigent.server.github_app_client import GitHubAppClient, GitHubTokenRejectedError
 from tests.server.github_app_fixtures import make_config
 
 
@@ -169,3 +169,53 @@ async def test_list_branches_non_200_raises() -> None:
 
     with pytest.raises(GitHubAppError):
         await _client(handler).list_branches("ghu_bad", "caffeinelabs/nope")
+
+
+@pytest.mark.asyncio
+async def test_inspect_token_reads_owner_scopes_and_expiry() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer ghp_example"
+        return httpx.Response(
+            200,
+            json={"login": "octocat", "id": 7},
+            headers={
+                "x-oauth-scopes": "gist, read:org, repo",
+                "github-authentication-token-expiration": "2030-01-02 03:04:05 UTC",
+            },
+        )
+
+    info = await _client(handler).inspect_token("ghp_example")
+    assert (info.login, info.user_id) == ("octocat", 7)
+    assert info.scopes == "gist, read:org, repo"
+    assert info.expires_at == 1893553445
+
+
+@pytest.mark.asyncio
+async def test_inspect_token_fine_grained_has_no_scopes() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"login": "octocat", "id": 7})
+
+    info = await _client(handler).inspect_token("github_pat_example")
+    assert info.scopes is None
+    assert info.expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_inspect_token_401_is_rejected_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"message": "Bad credentials"})
+
+    with pytest.raises(GitHubTokenRejectedError):
+        await _client(handler).inspect_token("gho_revoked")
+
+
+@pytest.mark.asyncio
+async def test_client_without_app_config_reads_but_cannot_refresh() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/user"
+        return httpx.Response(200, json={"login": "octocat", "id": 7})
+
+    client = GitHubAppClient(None, transport=httpx.MockTransport(handler))
+    assert await client.fetch_login("gho_example") == ("octocat", 7)
+    with pytest.raises(GitHubAppError):
+        await client.refresh_token("ghr_old")

@@ -4,8 +4,8 @@ Wiring a new provider into the server is a single entry here plus its
 :class:`~omnigent.server.routes.connections_base.ConnectionHooks` adapter —
 not another hand-copied block in :func:`create_app`. ``create_app`` iterates
 :func:`connection_providers` to set ``app.state.<name>_{config,store,client}``
-and mount the provider's router whenever it is configured (both its config and
-its connection store are present).
+and mount the provider's router whenever it is configured (its connection store
+is present, with its config unless the provider is ``store_only``).
 """
 
 from __future__ import annotations
@@ -34,6 +34,10 @@ class ConnectionProvider:
         managed-sandbox launcher whose ``owner_credential_provider`` is this
         provider (e.g. Databricks Sandboxes created and driven as their owner).
         ``None`` when the provider cannot back an owner identity.
+    :param store_only: Whether the provider is wired with a connection store
+        and no OAuth config, for connections users add with their own token
+        (GitHub with ``OMNIGENT_GITHUB_USER_TOKENS``). Its router factory and
+        client factory then receive ``config=None``.
     """
 
     name: str
@@ -41,6 +45,7 @@ class ConnectionProvider:
     router_factory: Callable[..., Any]
     credential_resolver: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
     owner_identity_resolver: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
+    store_only: bool = False
 
 
 def connection_providers() -> list[ConnectionProvider]:
@@ -71,6 +76,7 @@ def connection_providers() -> list[ConnectionProvider]:
             client_factory=GitHubAppClient,
             router_factory=create_connections_github_router,
             credential_resolver=resolve_github_credential,
+            store_only=True,
         ),
         ConnectionProvider(
             name="databricks",
