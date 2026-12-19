@@ -805,6 +805,9 @@ def viewer_can_read_session(
     session_id: str,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
+    *,
+    conversation: Any = None,
+    label_keys: tuple[str, ...] | None = None,
 ) -> bool:
     """Whether the viewer may show a space beside a session, or make it the space session.
 
@@ -820,7 +823,13 @@ def viewer_can_read_session(
         return True
     try:
         return check_session_access(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            user_id,
+            session_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
+            conversation,
+            label_keys=label_keys,
         )
     except (OmnigentError, ValueError):
         return False
@@ -1742,13 +1751,22 @@ def create_spaces_router(
                 conversation_store,
             )
 
-        def can_take_home(conversation: Any) -> bool:
-            # The Home router's test: the same owner-private check, on the conversation the
-            # lookup already loaded, with a fixed label projection and a bounded grant scan
-            # (a scan past its budget refuses the session).
+        def can_take_home(conversation: Any, project_input_checked: bool) -> bool:
+            # The Home router's test, on the conversation the lookup already loaded: readable,
+            # and owner-private on a bounded grant scan (a scan past its budget refuses it). Its
+            # project's input was checked by the lookup when project_input_checked is set.
             if auth_provider is None or permission_store is None or user_id == RESERVED_USER_LOCAL:
                 return True
             try:
+                if not viewer_can_read_session(
+                    user_id,
+                    conversation.id,
+                    permission_store,
+                    conversation_store,
+                    conversation=conversation,
+                    label_keys=HOME_SESSION_LABEL_KEYS,
+                ):
+                    return False
                 require_owned_session(
                     conversation.id,
                     user_id,
@@ -1759,6 +1777,7 @@ def create_spaces_router(
                     label_keys=HOME_SESSION_LABEL_KEYS,
                     conversation_cache={conversation.id: conversation},
                     max_grant_pages=HOME_SESSION_GRANT_PAGES,
+                    project_checked_session_id=conversation.id if project_input_checked else None,
                 )
             except (OmnigentError, ValueError):
                 return False

@@ -2903,10 +2903,13 @@ class SpaceService:
         if self._home_router is None or not permissions.publish:
             return None
         try:
-            router = self._home_router(space.id, project_id, self.viewer.user_id)
-            if router is None:
+            found = self._home_router(space.id, project_id, self.viewer.user_id)
+            if found is None:
                 return None
-            if self.sessions is not None and not self.sessions.home_eligible(router):
+            router = found.conversation
+            if self.sessions is not None and not self.sessions.home_eligible(
+                router, project_input_checked=found.project_input_checked
+            ):
                 return None
             session_id = router.id
         except Exception:  # noqa: BLE001 - logged; the action keeps today's routing

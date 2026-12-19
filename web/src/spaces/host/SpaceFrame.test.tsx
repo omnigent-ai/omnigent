@@ -679,7 +679,7 @@ describe("SpaceFrame", () => {
     });
 
     it("delivers a Home tab action to the router session, and other actions to the viewer's own", async () => {
-      const posted: string[] = [];
+      const posted: { path: string; body: string }[] = [];
       const json = (body: unknown) =>
         new Response(JSON.stringify(body), {
           status: 200,
@@ -708,7 +708,7 @@ describe("SpaceFrame", () => {
             );
           }
           if (path.endsWith("/events") && init?.method === "POST") {
-            posted.push(path);
+            posted.push({ path, body: String(init.body ?? "") });
           }
           return Promise.resolve(json({ items: [] }));
         }),
@@ -747,14 +747,28 @@ describe("SpaceFrame", () => {
           );
         });
         await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+        // The bridge answers the action's own request with its receipt.
+        const response = await waitFor(() => {
+          const found = port.postMessage.mock.calls
+            .map(([message]) => message as { kind: string; id: string; result?: unknown })
+            .find((message) => message.kind === "response" && message.id === "r1");
+          expect(found).toBeDefined();
+          return found;
+        });
         view.unmount();
+        return response;
       };
       try {
-        await sendAction({ id: "project-1", name: "Payments" });
-        expect(posted).toEqual(["/v1/sessions/s_router/events"]);
+        const routed = await sendAction({ id: "project-1", name: "Payments" });
+        expect(routed).toMatchObject({ result: { actionId: "a1", delivery: "sent" } });
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_router/events"]);
+        expect(posted[0].body).toContain("Space action");
+        // The message is JSON inside a JSON event, so the quotes around the action ID are escaped.
+        expect(posted[0].body).toMatch(/action_id\\?":\\?"a1/);
         posted.length = 0;
-        await sendAction();
-        expect(posted).toEqual(["/v1/sessions/s_1/events"]);
+        const plain = await sendAction();
+        expect(plain).toMatchObject({ result: { actionId: "a1", delivery: "sent" } });
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_1/events"]);
       } finally {
         vi.unstubAllGlobals();
       }

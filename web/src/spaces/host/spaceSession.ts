@@ -616,7 +616,10 @@ export async function openSpaceSession(
     deliver &&
     actionId !== undefined
   ) {
-    registered = await homeRouterSession(app.id, homeProjectId, signal);
+    const routed = await homeRouterSession(app.id, homeProjectId, signal);
+    if (routed !== undefined) {
+      registered = routed.sessionId;
+    }
   }
   if (target !== undefined && deliver && actionId !== undefined) {
     try {
@@ -684,7 +687,7 @@ async function homeRouterSession(
   appId: string,
   projectId: string,
   signal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<{ sessionId: string | null } | undefined> {
   let found: { home: string | null; registered: string | null };
   try {
     found = await getHomeSpaceSession(appId, projectId, signal);
@@ -692,18 +695,22 @@ async function homeRouterSession(
     return undefined;
   }
   if (found.home === null) {
-    return undefined;
+    // No Home route: the viewer's own registration, which the lookup returned, is the answer.
+    return { sessionId: found.registered };
   }
   if (found.registered === found.home) {
     // Already registered: the lookup checked it, so nothing is written.
-    return found.home;
+    return { sessionId: found.home };
+  }
+  if (signal?.aborted) {
+    throw new BridgeError("CANCELLED", "The call was cancelled.");
   }
   try {
     await setSpaceSession(appId, found.home);
   } catch {
     return undefined;
   }
-  return found.home;
+  return { sessionId: found.home };
 }
 
 /** Queues an action requested by the space and hands it to the viewer's space session. */

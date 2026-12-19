@@ -355,7 +355,7 @@ class SessionStateReader:
         can_read: Callable[[str], bool],
         user_id: str | None = None,
         can_take_actions: Callable[[str], bool] | None = None,
-        can_take_home: Callable[[Any], bool] | None = None,
+        can_take_home: Callable[[Any, bool], bool] | None = None,
     ) -> None:
         """
         :param can_take_actions: Whether a readable session may also do the caller's space
@@ -372,20 +372,20 @@ class SessionStateReader:
         self._can_take_actions = can_take_actions
         self._can_take_home = can_take_home
 
-    def home_eligible(self, conversation: Any) -> bool:
+    def home_eligible(self, conversation: Any, *, project_input_checked: bool = False) -> bool:
         """Whether the caller may route a Home space's actions to this loaded session.
 
-        Reads nothing that *conversation* already carries: it is archived or closed, or the
-        caller can't read it, or the owner-private check refuses it (which runs on its
-        bounded grant scan, see the ``can_take_home`` callable).
+        Checks the loaded *conversation* without reloading it: archived or closed sessions are
+        refused here, and the read, ownership and sharing checks run in ``can_take_home``.
+        ``project_input_checked`` says the caller already checked the session's project.
         """
         if conversation.archived or is_session_closed(conversation.labels, conversation.title):
             return False
-        if not self._can_read(conversation.id):
-            return False
         if self._can_take_home is not None:
-            return self._can_take_home(conversation)
-        return self._can_take_actions is None or self._can_take_actions(conversation.id)
+            return self._can_take_home(conversation, project_input_checked)
+        return self._can_read(conversation.id) and (
+            self._can_take_actions is None or self._can_take_actions(conversation.id)
+        )
 
     def available(self, session_id: str) -> bool:
         """Whether the session still exists, is not archived and the caller can read it."""

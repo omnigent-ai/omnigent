@@ -1004,6 +1004,32 @@ describe("space session", () => {
     expect(fakeServer.requests("put", `${API}/app-1/session`)).toHaveLength(1);
   });
 
+  it("delivers a Home action to the viewer's own session when the server doesn't answer home_session_id", async () => {
+    // An older server answers the lookup without the Home field; nothing is registered.
+    server.use(
+      rest.post(`${API}/app-1/actions`, (_req, res, ctx) => res(ctx.status(201), ctx.json(ENTRY))),
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.post(`${API}/app-1/actions/:id/delivery`, (_req, res, ctx) =>
+        res(ctx.json({ items: [] })),
+      ),
+    );
+
+    const receipt = await requestSpaceAction(
+      EDITOR,
+      { action: "run_card", params: { cardId: "c1" } },
+      navigate,
+      undefined,
+      undefined,
+      "proj-1",
+    );
+
+    expect(receipt).toEqual({ actionId: "act1", delivery: "sent" });
+    expect(sendUserMessage).toHaveBeenCalledWith("s_1", expect.stringContaining("Space action"));
+    expect(fakeServer.requests("put", `${API}/app-1/session`)).toHaveLength(0);
+  });
+
   it("falls back to the viewer's space session when the router session can't be registered", async () => {
     server.use(
       rest.post(`${API}/app-1/actions`, (_req, res, ctx) => res(ctx.status(201), ctx.json(ENTRY))),

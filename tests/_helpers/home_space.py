@@ -7,11 +7,17 @@ they do in production.
 
 from __future__ import annotations
 
+import contextlib
+import re
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import httpx
+import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -96,3 +102,27 @@ def share_session(db_uri: str, session_id: str, user: str, level: int) -> None:
 def files_by_content(root: Path) -> dict[str, bytes]:
     """Every stored file under *root* with its bytes, to show a read changed nothing."""
     return {str(path): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+@contextlib.contextmanager
+def one_shot_fault(db_uri: str, table: str) -> Iterator[dict[str, bool]]:
+    """Fail the next SELECT from *table* in the database driver, once, while armed.
+
+    The fault is raised by SQLAlchemy's execution event on the server's own engine, so the
+    request sees the storage error the production read would see.
+    """
+    state = {"armed": False}
+    reads = re.compile(rf"\bFROM\s+{table}\b")
+
+    def before_execute(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if state["armed"] and statement.lstrip().upper().startswith("SELECT"):
+            if reads.search(statement):
+                state["armed"] = False
+                raise RuntimeError(f"synthetic driver fault reading {table}")
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", before_execute)
+    try:
+        yield state
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", before_execute)

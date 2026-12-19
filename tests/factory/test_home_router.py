@@ -41,7 +41,7 @@ def _resolve(app, ids, viewer: str = ALICE, space: str | None = None) -> str | N
     router = home_space_router_session(
         app.state.factory, ids["project"], space or ids["space"], viewer
     )
-    return router.id if router is not None else None
+    return router.conversation.id if router is not None else None
 
 
 async def test_the_linked_space_routes_to_the_live_lead_session(linked, db_uri: str) -> None:

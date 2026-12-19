@@ -83,6 +83,7 @@ def require_owned_session(
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
     owner_private: bool = False,
     max_grant_pages: int | None = None,
+    project_checked_session_id: str | None = None,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -141,9 +142,11 @@ def require_owned_session(
             break
         if private:
             # Owner-private data stays closed to editors of a shared session.
+            # The caller may have checked this session's project already, from the same request.
+            project_input_checked = current.id == project_checked_session_id
             if owner_private and (
                 _shared_with_editors(current.id, user_id, permissions, max_pages=max_grant_pages)
-                or project_shares_input(user_id, current)
+                or (not project_input_checked and project_shares_input(user_id, current))
             ):
                 raise OmnigentError(
                     "Sessions shared with edit access cannot send messages, launch "
