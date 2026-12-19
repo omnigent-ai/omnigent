@@ -100,12 +100,15 @@ class ExecutorConfig:
         model response.
     :param extra: Arbitrary executor-specific kwargs merged into the
         underlying SDK call, e.g. ``{"stepwise_internal_turns": True}``.
+    :param session_id: The Omnigent session (conversation) this turn belongs to, e.g.
+        ``"conv_abc123"``, whether or not telemetry is on; ``None`` when unknown.
     """
 
     model: str | None = None
     temperature: float = 0.0
     max_tokens: int = 100000
     extra: ExecutorExtra = field(default_factory=dict)
+    session_id: str | None = None
 
 
 # ---------------------------------------------------------------------------

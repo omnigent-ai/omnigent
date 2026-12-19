@@ -1,0 +1,147 @@
+"""Antigravity (``agy acp``) behavior for the generic ACP executor.
+
+Google's Antigravity CLI serves ACP on stdio. This package holds only what differs
+from a protocol-only ACP agent; the composed :data:`ANTIGRAVITY_ACP_EXTENSION` is
+injected by :mod:`omnigent.inner.antigravity_acp.harness`.
+
+- Credentials come from the same Gemini setup as ``antigravity-native``: a Gemini
+  API key or gateway, or a Databricks profile served through the local Unity
+  Gateway proxy. Without one, agy uses its own Google sign-in (``agy acp --login``).
+- The Omnigent system prompt goes in ``session/new`` ``_meta`` when agy advertises
+  ``agentCapabilities._meta.antigravity.systemPrompt.append``.
+- File writes are not delegated: offering them makes agy replace its diff edits
+  with whole-file writes.
+- agy ends a failed turn normally and writes the error as message text; that text
+  becomes a turn error.
+- A fresh agy session gets the earlier turns, tool calls included, as one budgeted
+  Markdown handoff (see :mod:`omnigent.inner.acp_handoff`).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import re
+import shlex
+from collections.abc import Mapping
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner.acp_executor import AcpAgentConfig
+from omnigent.inner.acp_extension import AcpExtension, AcpPermissionStance
+from omnigent.inner.acp_handoff import render_handoff
+
+GOOGLE_SIGN_IN_METHOD = "oauth-personal"
+API_KEY_METHOD = "gemini-api-key"
+_EXECUTOR_ERROR_PREFIX = "⚠ agent executor error:"
+# A status-coded failure, e.g. "⚠ NOT_FOUND (code 404): Requested entity was not found."
+_STATUS_ERROR_PATTERN = re.compile(r"⚠ [A-Z][A-Z_]* \(code \d+\):")
+# agentInfo.version, e.g. "1.5.30" (or "v1.5.30").
+_VERSION_PATTERN = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+_STEERING_RELEASE = (1, 5, 0)
+
+
+def configure_antigravity_acp(config: AcpAgentConfig) -> AcpAgentConfig:
+    """Resolve the Gemini credential and auth method for one ``agy acp`` process.
+
+    :param config: The generic config built from the ``HARNESS_ACP_*`` env.
+    :returns: The config with agy's environment, auth method and, for a
+        Databricks profile, the command wrapped in the Unity Gateway proxy.
+    :raises OmnigentError: When the configured Gemini provider is unusable.
+    """
+    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+    from omnigent.harnesses.antigravity_native.gateway import wrap_agy_gateway_launch
+
+    env = {**config.spawn_env, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    try:
+        credentials = resolve_antigravity_credentials()
+    except OmnigentError as exc:
+        raise OmnigentError(
+            exc.message + " Run omni setup on the host to repair the Gemini configuration.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        ) from None
+    if credentials is None:
+        return dataclasses.replace(config, spawn_env=env, auth_method_id=GOOGLE_SIGN_IN_METHOD)
+    env.update(credentials.environment())
+    config_file = os.environ.get("DATABRICKS_CONFIG_FILE")
+    if credentials.profile is not None and config_file:
+        # The gateway resolves the profile again and must read the same profile file.
+        env["DATABRICKS_CONFIG_FILE"] = config_file
+    argv = wrap_agy_gateway_launch(shlex.split(config.command), env)
+    return dataclasses.replace(
+        config,
+        command=shlex.join(argv),
+        spawn_env=env,
+        auth_method_id=API_KEY_METHOD,
+        model=config.model or credentials.model,
+    )
+
+
+def antigravity_system_prompt_meta(
+    initialize_result: Mapping[str, object], system_prompt: str
+) -> dict[str, object] | None:
+    """Return the ``session/new`` ``_meta`` that appends *system_prompt*, if supported."""
+    capabilities = initialize_result.get("agentCapabilities")
+    meta = capabilities.get("_meta") if isinstance(capabilities, dict) else None
+    vendor = meta.get("antigravity") if isinstance(meta, dict) else None
+    prompt = vendor.get("systemPrompt") if isinstance(vendor, dict) else None
+    if not isinstance(prompt, dict) or prompt.get("append") is not True:
+        return None
+    return {"antigravity": {"systemPrompt": {"append": system_prompt}}}
+
+
+def antigravity_steers_with_prompt(initialize_result: Mapping[str, object]) -> bool:
+    """Whether agy steers a running turn with the next prompt, from its reported version.
+
+    agy 1.5.0 steers a running turn; 1.4 queues the prompt until the turn ends.
+    """
+    info = initialize_result.get("agentInfo")
+    version = info.get("version") if isinstance(info, dict) else None
+    match = _VERSION_PATTERN.match(version.strip()) if isinstance(version, str) else None
+    if match is None:
+        return False
+    return tuple(int(part) for part in match.groups()) >= _STEERING_RELEASE
+
+
+def antigravity_turn_error(text: str) -> str | None:
+    """Return agy's error message when a message chunk reports a failed turn.
+
+    agy writes failures as reply text in two shapes; a reply that merely
+    contains ``⚠`` mid-text is an ordinary answer.
+    """
+    stripped = text.strip()
+    if stripped.startswith(_EXECUTOR_ERROR_PREFIX) or _STATUS_ERROR_PATTERN.match(stripped):
+        return stripped
+    return None
+
+
+# agy offers only ``default``, ``accept-edits`` and ``plan`` (``yolo`` and ``auto_edit``
+# are refused), so Omnigent answers its requests itself and keeps agy in ``default``
+# for the modes it has no session id for.
+ANTIGRAVITY_PERMISSION_STANCE = AcpPermissionStance(
+    session_modes={
+        "auto": "default",
+        "default": "default",
+        "bypassPermissions": "default",
+        "acceptEdits": "accept-edits",
+        "plan": "plan",
+    },
+    read_tool_names=frozenset({"read_file", "list_dir", "grep_search", "view_file"}),
+    auto_edit_modes=frozenset({"acceptEdits"}),
+    # agy's edit tools name their file TargetFile; AbsolutePath is its file-path argument.
+    edit_path_arguments=frozenset({"TargetFile", "AbsolutePath"}),
+)
+
+ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
+    name="antigravity",
+    configure=configure_antigravity_acp,
+    system_prompt_meta=antigravity_system_prompt_meta,
+    delegate_fs_writes=False,
+    turn_error_text=antigravity_turn_error,
+    # agy rejects unknown model ids; answering on its default would mislabel the turn.
+    strict_model_selection=True,
+    steers_with_prompt=antigravity_steers_with_prompt,
+    permission_stance=ANTIGRAVITY_PERMISSION_STANCE,
+    history_handoff=render_handoff,
+)
+
+__all__ = ["ANTIGRAVITY_ACP_EXTENSION"]

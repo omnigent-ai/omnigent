@@ -332,6 +332,8 @@ import {
   CLAUDE_NATIVE_PERMISSION_MODES,
 } from "@/lib/claudePermissionMode";
 import {
+  ACP_DEFAULT_PERMISSION_MODE,
+  acpPermissionOptions,
   AGY_NATIVE_DEFAULT_SKIP_MODE,
   AGY_NATIVE_SKIP_MODES,
   AGY_NATIVE_SKIP_VALUE,
@@ -3302,6 +3304,8 @@ function NewChatLandingContent({
   const [permissionMode, setPermissionMode] = useState<string>(
     () => restoredDraft?.permissionMode ?? CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
   );
+  // ACP session permission mode (e.g. antigravity-acp), kept apart from Claude's.
+  const [acpPermissionMode, setAcpPermissionMode] = useState<string>(ACP_DEFAULT_PERMISSION_MODE);
   // Codex approval preset, selected from the composer permissions menu.
   const [approvalMode, setApprovalMode] = useState<string>(
     () => restoredDraft?.approvalMode ?? CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
@@ -3962,6 +3966,13 @@ function NewChatLandingContent({
   // The selected native harness persists and restores harness-specific model,
   // effort, and permission knobs.
   const selectedNativeHarness = nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? null;
+  // The ACP harness the session will run (a per-session pick, else the agent's own) when it
+  // takes a permission mode. ACP agents aren't native coding agents, so the native picker skips them.
+  const acpHarnessCandidate = pickedHarness ?? selectedAgent?.harness ?? null;
+  const acpPermissionHarness =
+    selectedNativeHarness === null && acpPermissionOptions(acpHarnessCandidate).length > 0
+      ? acpHarnessCandidate
+      : null;
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -4973,7 +4984,9 @@ function NewChatLandingContent({
     ? smartRoutingApprovalSupported
       ? SMART_ROUTING_APPROVAL_OPTIONS
       : []
-    : nativePermissionOptions(selectedNativeHarness);
+    : acpPermissionHarness
+      ? acpPermissionOptions(acpPermissionHarness)
+      : nativePermissionOptions(selectedNativeHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -4993,6 +5006,10 @@ function NewChatLandingContent({
         setSmartRoutingApproval(approval.value);
         writeSmartRoutingApproval(approval.value);
       }
+      return;
+    }
+    if (acpPermissionHarness) {
+      setAcpPermissionMode(mode);
       return;
     }
     if (!selectedNativeHarness) return;
@@ -7120,6 +7137,13 @@ function NewChatLandingContent({
           },
           // Permission / approval / cursor mode → CLI flag pair, persisted as
           // terminal_launch_args. Omitted for the default and non-native agents.
+          // ACP harnesses take their session mode as `permission_mode`; the server
+          // validates it and keeps it on the session for the runner. Ask is sent too,
+          // so it overrides a spec that skips approval.
+          permission_mode:
+            !smartRoutingHarnessSelected && acpPermissionHarness !== null
+              ? acpPermissionMode
+              : undefined,
           terminal_launch_args: smartRoutingHarnessSelected
             ? undefined
             : agentSupportsPermissionMode &&
@@ -8311,6 +8335,7 @@ function NewChatLandingContent({
                         planActive={
                           (supportsPermissionMode && permissionMode === "plan") ||
                           (supportsCursorMode && cursorExecMode === "plan") ||
+                          (acpPermissionHarness !== null && acpPermissionMode === "plan") ||
                           (codexPlanModeSelectable && codexPlanMode)
                         }
                         planLabel={codexPlanModeSelectable ? codexPlanToggleLabel : undefined}
@@ -8661,6 +8686,19 @@ function NewChatLandingContent({
                           }
                           loading={pickerLoading}
                           interactiveWhileLoading={interactiveWhileLoading}
+                          options={directModeOptions}
+                          onSelect={selectDirectMode}
+                          testIdPrefix="new-chat-landing"
+                        />
+                      ) : acpPermissionHarness ? (
+                        <ComposerPermissionPicker
+                          label="Permission mode"
+                          value={
+                            directModeOptions.find((mode) => mode.value === acpPermissionMode)
+                              ?.label ?? acpPermissionMode
+                          }
+                          harness={acpPermissionHarness}
+                          selectedValue={acpPermissionMode}
                           options={directModeOptions}
                           onSelect={selectDirectMode}
                           testIdPrefix="new-chat-landing"

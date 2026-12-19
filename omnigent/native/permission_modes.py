@@ -1,6 +1,6 @@
 """Native permission modes accepted by automations and their launch arguments."""
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 # Any explicit agent choice, including yolo: false, suppresses automatic defaults.
 SPEC_PERMISSION_MODE_KEYS = ("permission_mode", "yolo", "exec_mode")
@@ -54,6 +54,16 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
     },
 }
 
+# ACP harnesses keep the session's mode in a conversation label rather than CLI args.
+# Keep ACP_PERMISSION_MODES aligned with the web's ACP mode table in nativeHarnessModes.ts.
+ACP_PERMISSION_MODES: dict[str, tuple[str, ...]] = {
+    "antigravity-acp": ("default", "acceptEdits", "plan", "bypassPermissions"),
+}
+ACP_PERMISSION_MODE_LABEL_KEY = "omnigent.acp.permission_mode"
+# Turn fields earlier runners read the ACP mode from; the server strips them from client
+# event data. Runners now read it only from the session-init snapshot.
+ACP_PERMISSION_MODE_TURN_KEYS = ("acp_permission_mode", "session_acp_permission_mode")
+
 # Shared by every rejection of an automation's permission_mode.
 AGENT_DEFAULT_PERMISSION_MODE_HINT = "JSON null (not the string 'null') for the agent default"
 
@@ -73,7 +83,9 @@ APPROVAL_SKIPPING_PERMISSION_MODES: frozenset[str] = frozenset(
 )
 
 
-def created_session_launch_args(harness: str | None, mode: str) -> list[str] | None:
+def created_session_launch_args(
+    harness: str | None, mode: str, *, person_top_level: bool = False
+) -> list[str] | None:
     """
     Launch args for a session created with ``permission_mode``, e.g. by ``sys_session_create``.
 
@@ -83,15 +95,19 @@ def created_session_launch_args(harness: str | None, mode: str) -> list[str] | N
 
     :param harness: The new session's canonical harness, e.g. ``"codex-native"``.
     :param mode: A mode in that harness's vocabulary, e.g. ``"approve-for-me"``.
+    :param person_top_level: A person creates this top-level session in person, e.g. from
+        New Chat. An ACP harness may then skip approval, as a native CLI may through its
+        ``terminal_launch_args``.
     :returns: The CLI args, or ``None`` when the mode is the harness's own default.
     :raises ValueError: The mode skips approval, or the harness doesn't offer it.
     """
-    if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+    person_acp_create = person_top_level and harness in ACP_PERMISSION_MODES
+    if mode in APPROVAL_SKIPPING_PERMISSION_MODES and not person_acp_create:
         raise ValueError(
             f"permission_mode {mode!r} skips approval, which a created session can't use; "
             "choose a mode that asks for approval or uses the harness's reviewer"
         )
-    modes = PERMISSION_LAUNCH_ARGS.get(harness or "", {})
+    modes = _permission_mode_args(harness)
     if mode not in modes:
         choices = [name for name in modes if name not in APPROVAL_SKIPPING_PERMISSION_MODES]
         supported = f"use one of {', '.join(map(repr, choices))}" if choices else "omit it"
@@ -99,6 +115,35 @@ def created_session_launch_args(harness: str | None, mode: str) -> list[str] | N
             f"permission_mode {mode!r} is not a mode of {harness or 'this agent'!r}; {supported}"
         )
     return list(modes[mode]) or None
+
+
+def _permission_mode_args(harness: str | None) -> dict[str, list[str]]:
+    """The modes a harness takes at create time, each with its CLI args (empty for ACP)."""
+    if harness in ACP_PERMISSION_MODES:
+        return {name: [] for name in ACP_PERMISSION_MODES[harness]}
+    return PERMISSION_LAUNCH_ARGS.get(harness or "", {})
+
+
+def acp_permission_init_mode(
+    labels: Mapping[str, str] | None, harness_override: str | None
+) -> str | None:
+    """
+    The session's ACP permission mode for its runner init snapshot, from the server's label.
+
+    The runner checks it again against the harness it spawns, which for a session on its
+    agent's own harness only the runner resolves.
+
+    :param labels: The session's labels, e.g. ``{"omnigent.acp.permission_mode": "plan"}``.
+    :param harness_override: The session's harness override, e.g. ``"antigravity-acp"``.
+    :returns: The mode, or ``None`` when unset or not offered by the override's harness
+        (by any ACP harness when there is no override).
+    """
+    mode = (labels or {}).get(ACP_PERMISSION_MODE_LABEL_KEY)
+    if harness_override is not None:
+        offered = ACP_PERMISSION_MODES.get(harness_override, ())
+    else:
+        offered = tuple(m for modes in ACP_PERMISSION_MODES.values() for m in modes)
+    return mode if mode in offered else None
 
 
 def without_codex_permission_args(
@@ -191,6 +236,12 @@ PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
         "yolo": "full-access",
     },
     "antigravity-native": {"default": "manual", "skip": "full-access"},
+    "antigravity-acp": {
+        "default": "manual",
+        "acceptEdits": "edit-automatic",
+        "plan": "read-only",
+        "bypassPermissions": "full-access",
+    },
 }
 
 # A child spawned to do work inherits these. A planning or read-only parent's

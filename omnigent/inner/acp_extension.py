@@ -40,9 +40,36 @@ and vendor-specific tool-gating hooks.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from omnigent.inner.acp_subagents import AcpSubAgentSource
+
+if TYPE_CHECKING:
+    from omnigent.inner.acp_executor import AcpAgentConfig
+    from omnigent.inner.executor import Message
+
+
+@dataclass(frozen=True)
+class AcpPermissionStance:
+    """How a vendor's permission modes map onto its session modes and its requests.
+
+    :param session_modes: Omnigent mode -> the agent's own session mode id, sent with
+        ``session/set_mode`` when ``session/new`` advertises that id.
+    :param read_tool_names: The agent's names for tools that only read, allowed in every
+        mode the stance serves when the request has no kind. ACP's ``read``, ``search``
+        and ``think`` kinds count too.
+    :param auto_edit_modes: Omnigent modes that also allow requests of kind ``edit`` whose
+        every target lies inside the session's cwd and outside ``.git``.
+    :param edit_path_arguments: The agent's ``rawInput`` keys naming the file an edit
+        writes, e.g. ``"TargetFile"``, checked beside ACP's ``locations``.
+    """
+
+    session_modes: Mapping[str, str] = field(default_factory=dict)
+    read_tool_names: frozenset[str] = frozenset()
+    auto_edit_modes: frozenset[str] = frozenset()
+    edit_path_arguments: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -55,10 +82,45 @@ class AcpExtension:
     :param subagent_sources: Dialects that recognize this vendor's sub-agent
         lifecycle reporting (see :mod:`omnigent.inner.acp_subagents`). Empty —
         the default — means the executor does no sub-agent scanning at all.
+    :param configure: Adjusts the agent config before the executor is built, e.g.
+        to resolve the vendor's credentials into ``spawn_env`` or wrap the command.
+    :param system_prompt_meta: Given the ``initialize`` result and the system
+        prompt, returns the ``session/new`` ``_meta`` that carries the prompt, or
+        ``None`` to fold it into the first user turn as usual.
+    :param delegate_fs_writes: Whether to offer ``fs.writeTextFile`` when file
+        access is delegated. Some agents switch edits to whole-file writes when
+        it is offered.
+    :param turn_error_text: Given an ``agent_message_chunk`` text, returns an error
+        message when the agent reports a failed turn as message text instead of
+        a JSON-RPC error, else ``None``.
+    :param strict_model_selection: Fail the turn when the agent rejects a model
+        selection, instead of answering on the model it already has.
+    :param steers_with_prompt: Given the ``initialize`` result, returns whether a
+        ``session/prompt`` sent during a running turn steers that turn. Off by
+        default, so a mid-turn message waits for the next turn.
+    :param permission_stance: Which permission modes the vendor serves and what the
+        client answers without asking. ``None`` (the default) keeps the protocol-only
+        behavior: approval cards unless ``bypassPermissions``.
+    :param history_handoff: Given a fresh session's earlier messages (tool calls and
+        results included), the Omnigent tool names the turn exposes and the Omnigent
+        session id (or ``None``), returns them as one Markdown document. It is sent as an
+        embedded resource when the agent accepts ``embeddedContext``, else as a text block
+        before the new message. ``None`` (the default) replays a plain transcript without
+        tool history.
     """
 
     name: str
     subagent_sources: tuple[AcpSubAgentSource, ...] = field(default=())
+    configure: Callable[[AcpAgentConfig], AcpAgentConfig] | None = None
+    system_prompt_meta: Callable[[Mapping[str, object], str], dict[str, object] | None] | None = (
+        None
+    )
+    delegate_fs_writes: bool = True
+    turn_error_text: Callable[[str], str | None] | None = None
+    strict_model_selection: bool = False
+    steers_with_prompt: Callable[[Mapping[str, object]], bool] | None = None
+    permission_stance: AcpPermissionStance | None = None
+    history_handoff: Callable[[Sequence[Message], frozenset[str], str | None], str] | None = None
 
     @property
     def surfaces_subagents(self) -> bool:
