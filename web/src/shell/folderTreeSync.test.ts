@@ -1,5 +1,5 @@
 import { FileTreeModel } from "@/components/file-tree/vendored";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { WorkspaceFile } from "@/hooks/useWorkspaceChangedFiles";
 import { type FolderListing, syncFolderListings, visibleTreeRow } from "./folderTreeSync";
 
@@ -50,7 +50,75 @@ function liveTree(listings: FolderListing[]) {
 const ROOT_WITH_CHAIN: FolderListing = { folder: "", entries: [folder("pkg", "pkg/inner")] };
 const INNER: FolderListing = { folder: "pkg/inner", entries: [file("pkg/inner/a.ts")] };
 
+describe("syncFolderListings", () => {
+  it("bounds parent lookups by the number of paths across many refreshed folders", () => {
+    const names = Array.from({ length: 64 }, (_, index) => `pkg-${index}`);
+    const listings = [
+      { folder: "", entries: names.map((name) => folder(name)) },
+      ...names.map((name) => ({ folder: name, entries: [file(`${name}/a.ts`)] })),
+    ];
+    const { present } = syncFolderListings(new Set(), listings);
+    // Count path splits during reconciliation, not time spent rendering the tree.
+    const splits = vi.spyOn(String.prototype, "lastIndexOf");
+    try {
+      const sync = syncFolderListings(present, listings);
+      const lookups = splits.mock.calls.length;
+      expect(sync.operations).toEqual([]);
+      expect(lookups).toBeLessThanOrEqual(present.size * 2);
+    } finally {
+      splits.mockRestore();
+    }
+  });
+
+  it("filters a partial subtree before replacements and fills missing parents only on add", () => {
+    const present = new Set(["old/", "old/missing/a.ts", "other.ts", "src/lib/"]);
+    const sync = syncFolderListings(
+      present,
+      [
+        { folder: "src/lib", entries: [file("src/lib/b.ts")] },
+        { folder: "old", entries: [file("old/stale.ts")] },
+        { folder: "", entries: [file("old")] },
+      ],
+      (path, type) => type !== "directory" || path !== "old",
+    );
+    expect(sync.operations).toEqual([
+      { type: "remove", path: "old/", recursive: true },
+      { type: "remove", path: "other.ts", recursive: false },
+      { type: "add", path: "old" },
+      { type: "add", path: "src/lib/b.ts" },
+    ]);
+    expect([...sync.present]).toEqual(["src/lib/", "old", "src/lib/b.ts", "src/"]);
+    expect(sync.removedFolders).toEqual(["old"]);
+    expect([...sync.loadedFolders]).toEqual(["", "src/lib"]);
+  });
+});
+
 describe("syncFolderListings against a real tree", () => {
+  it("removes children in insertion order after overlapping listings remove and re-add a file", () => {
+    const a = file("pkg/a.ts");
+    const b = file("pkg/b.ts");
+    const c = file("pkg/c.ts");
+    const tree = liveTree([
+      { folder: "", entries: [folder("pkg")] },
+      { folder: "pkg", entries: [a, b] },
+    ]);
+    const sync = tree.refresh([
+      { folder: "pkg", entries: [b, c] },
+      { folder: "pkg", entries: [a, b, c] },
+      { folder: "pkg", entries: [] },
+    ]);
+    expect(sync.operations).toEqual([
+      { type: "remove", path: a.path, recursive: false },
+      { type: "add", path: c.path },
+      { type: "add", path: a.path },
+      { type: "remove", path: b.path, recursive: false },
+      { type: "remove", path: c.path, recursive: false },
+      { type: "remove", path: a.path, recursive: false },
+    ]);
+    expect([...sync.present]).toEqual(["pkg/"]);
+    expect(tree.holds(a.path)).toBe(false);
+  });
+
   it("keeps a chain's folders when the hint goes away, and lists the folder for real", () => {
     const tree = liveTree([ROOT_WITH_CHAIN, INNER]);
     expect(tree.first.loadedFolders).toContain("pkg");

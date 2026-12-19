@@ -56,14 +56,6 @@ function isInside(path: string, folder: string): boolean {
   return path.startsWith(`${folder}/`);
 }
 
-/** Adds a path and the folders above it, which the tree creates along with it. */
-function addPresent(present: Set<string>, treePath: string) {
-  present.add(treePath);
-  for (let folder = parentOf(treePath); folder !== ""; folder = parentOf(`${folder}/`)) {
-    present.add(`${folder}/`);
-  }
-}
-
 /** Whether the tree may show a path, by its path below the tree's root and its kind. */
 export type TreePathShows = (path: string, type: "file" | "directory") => boolean;
 
@@ -91,7 +83,8 @@ export function syncFolderListings(
     if (!isFolder) return;
     const gone = path.slice(0, -1);
     removedFolders.push(gone);
-    for (const inside of [...next]) if (isInside(inside, gone)) next.delete(inside);
+    // A partial tree can hold descendants without all their intermediate folders.
+    for (const inside of next) if (isInside(inside, gone)) next.delete(inside);
   };
 
   if (shows) {
@@ -109,6 +102,26 @@ export function syncFolderListings(
   const ordered = [...listings].sort((left, right) => depth(left.folder) - depth(right.folder));
   // A folder's own listing outranks a chain hint about it, however fresh either is.
   const listedFolders = new Set(listings.map((listing) => listing.folder));
+  // One listing can scan the tree directly. For several, group held children once,
+  // keeping their insertion order even when the same folder is listed again.
+  const childrenByFolder = listings.length > 1 ? new Map<string, Set<string>>() : null;
+  if (childrenByFolder) {
+    for (const folder of listedFolders) childrenByFolder.set(folder, new Set());
+    for (const path of next) childrenByFolder.get(parentOf(path))?.add(path);
+  }
+  const add = (treePath: string) => {
+    if (next.has(treePath)) return;
+    operations.push({ type: "add", path: treePath });
+    // The tree creates any missing ancestors along with the new path.
+    let path = treePath;
+    for (;;) {
+      next.add(path);
+      const parent = parentOf(path);
+      childrenByFolder?.get(parent)?.add(path);
+      if (parent === "") return;
+      path = folderTreePath(parent);
+    }
+  };
   // A hint may not create a folder where the tree holds a file of that name.
   const crossesFile = (folderPath: string) => {
     for (let folder = folderPath.slice(0, -1); folder !== ""; folder = parentOf(`${folder}/`)) {
@@ -122,23 +135,21 @@ export function syncFolderListings(
     const listed = listingTreePaths(entries);
     const children = new Set(listed.entries);
 
-    for (const path of [...next]) {
-      if (next.has(path) && parentOf(path) === folder && !children.has(path)) remove(path);
+    const held = childrenByFolder?.get(folder);
+    for (const path of held ?? next) {
+      if (!held && parentOf(path) !== folder) continue;
+      if (children.has(path)) continue;
+      remove(path);
+      held?.delete(path);
     }
-    for (const path of listed.entries) {
-      if (next.has(path)) continue;
-      operations.push({ type: "add", path });
-      addPresent(next, path);
-    }
+    for (const path of listed.entries) add(path);
     loadedFolders.add(folder);
     // Chain hints only add: a folder the hint no longer names may still be there.
     for (const chain of listed.chains) {
       if (chain.folders.some((chainFolder) => listedFolders.has(chainFolder))) continue;
       if (crossesFile(chain.path)) continue;
       chain.folders.forEach((chainFolder) => loadedFolders.add(chainFolder));
-      if (next.has(chain.path)) continue;
-      operations.push({ type: "add", path: chain.path });
-      addPresent(next, chain.path);
+      add(chain.path);
     }
   }
   for (const folder of [...loadedFolders]) if (isRemoved(folder)) loadedFolders.delete(folder);
