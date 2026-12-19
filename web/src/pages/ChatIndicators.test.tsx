@@ -1,9 +1,15 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import type { SandboxStatus } from "@/lib/types";
 import { bindConversationForTest, handleSessionEvent, useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
-import { McpStartupIndicator, SandboxActionBanner } from "./ChatIndicators";
+import { McpStartupIndicator, SandboxActionBanner, SandboxFailedIndicator } from "./ChatIndicators";
+
+vi.mock("@/hooks/useHosts", () => ({
+  useHosts: () => ({ data: [], isLoading: false, error: null }),
+}));
 
 const conversationId = "indicator-test-session";
 
@@ -17,12 +23,83 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  conversationRegistry.clear();
   useChatStore.setState({
     conversationId: null,
     mcpStartup: null,
     mcpStartupLaunch: { pending: false, dismissed: false },
   });
 });
+
+it("shows a scoped launch failure without a query provider", () => {
+  render(
+    <ConversationScopeContext.Provider value="failed-session">
+      <SandboxFailedIndicator status={{ stage: "failed", error: "provider quota exceeded" }} />
+    </ConversationScopeContext.Provider>,
+  );
+  expect(screen.getByTestId("error-headline")).toHaveTextContent("Sandbox launch failed");
+  expect(screen.queryByRole("button", { name: "Choose a sandbox" })).toBeNull();
+});
+
+it.each([4, 2, null, undefined])(
+  "offers placement only to a loaded owner (%s)",
+  (permissionLevel) => {
+    const queryClient = new QueryClient();
+    if (permissionLevel !== undefined)
+      queryClient.setQueryData(["session", "failed-session"], {
+        permissionLevel,
+        hostId: null,
+        runnerId: null,
+      });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ConversationScopeContext.Provider value="failed-session">
+          <SandboxFailedIndicator status={{ stage: "failed", error: "provider quota exceeded" }} />
+        </ConversationScopeContext.Provider>
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    if (permissionLevel !== 4 && permissionLevel !== null) {
+      expect(screen.queryByRole("button", { name: "Choose a sandbox" })).toBeNull();
+      return;
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Choose a sandbox" }));
+    expect(screen.getByRole("dialog", { name: "Switch host" })).toBeVisible();
+  },
+);
+
+it.each([
+  [null, null, true],
+  ["sandbox-host", null, false],
+  [null, "runner-bound", false],
+  [null, "runner_token_move_claim", false],
+] as const)(
+  "offers placement only without a host or runner (%s, %s)",
+  (hostId, runnerId, offered) => {
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(["session", "failed-session"], {
+      permissionLevel: 4,
+      hostId,
+      runnerId,
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ConversationScopeContext.Provider value="failed-session">
+          <SandboxFailedIndicator status={{ stage: "failed", error: "provider quota exceeded" }} />
+        </ConversationScopeContext.Provider>
+      </QueryClientProvider>,
+    );
+    const button = screen.queryByRole("button", { name: "Choose a sandbox" });
+    if (offered) {
+      expect(button).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Choose a sandbox" }));
+      expect(screen.getByRole("dialog", { name: "Switch host" })).toBeVisible();
+    } else {
+      expect(button).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+  },
+);
 
 describe("McpStartupIndicator lifecycle", () => {
   it("renders live progress and disappears when the round settles", () => {
