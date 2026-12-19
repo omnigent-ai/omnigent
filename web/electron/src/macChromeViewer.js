@@ -12,6 +12,7 @@
 // methods, with checked fields, ever reach Chrome from the pane.
 
 const { EventEmitter } = require("node:events");
+const { outsideStep } = require("./macChromeStep");
 
 const VIEWER_JPEG_QUALITY = 85;
 // A hidden or stalled pane must not stop Chrome painting for good.
@@ -320,8 +321,10 @@ class MacChromeViewer extends EventEmitter {
 
     this.onPageMessage = (_event, method, params) => this.pageEvent(method, params);
     this.onPageDetach = (_event, reason) => this.pageDetached(reason);
+    // An agent's step announces its tab picks synchronously; the user's view follows them on its
+    // own account, so the step's guard (a revoke, its deadline) never stops the view's commands.
     this.onTabsChanged = (changedSessionId) => {
-      if (changedSessionId === this.sessionId) this.tabsChanged();
+      if (changedSessionId === this.sessionId) outsideStep(() => this.tabsChanged());
     };
     this.onConnectionClose = () => this.close(VIEWER_CLOSE.failed, "Mac Chrome exited");
     this.ackTimer = null;

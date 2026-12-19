@@ -8,6 +8,7 @@ const { EventEmitter } = require("node:events");
 
 const { CdpConnection } = require("../src/macChromeCdp");
 const { MacChromeTabs } = require("../src/macChromeTabs");
+const { runStep } = require("../src/macChromeStep");
 const {
   ACK_TIMEOUT_MS,
   VIEWER_CLOSE,
@@ -587,6 +588,36 @@ describe("macChromeViewer following the agent", () => {
       second,
     );
     assert.deepEqual(chrome.sent("Target.activateTarget").at(-1).params, { targetId: second });
+  });
+
+  it("follows an agent's tab pick even once that step's guard refuses", async () => {
+    const chrome = fakeChrome();
+    const tabs = new MacChromeTabs(chrome.connection);
+    await tabs.start();
+    await tabs.ensureSessionTab("conv_1");
+    const { port } = await attached({ tabs, chrome });
+    const second = await tabs.openTab("conv_1");
+    // The agent's step picks the tab, then its grant is revoked before the view has switched.
+    let revoked = false;
+    runStep(
+      () => (revoked ? "revoked" : null),
+      () => {
+        tabs.setShownTab("conv_1", second);
+        revoked = true;
+      },
+    );
+    await settle(30);
+    assert.equal(port.closed, false);
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      second,
+    );
+    assert.ok(
+      chrome.sent("Page.startScreencast").some((c) => c.sessionId === chrome.sessionOf(second)),
+    );
   });
 
   it("keeps the user's own tab pick while it is under way", async () => {

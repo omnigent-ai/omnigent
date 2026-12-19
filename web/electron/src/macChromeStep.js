@@ -47,6 +47,11 @@ function runStep(refusal, fn) {
   return steps.run({ refusal }, fn);
 }
 
+/** Run `fn` outside any step, for work a step only set off (a viewer following its tab). */
+function outsideStep(fn) {
+  return steps.exit(fn);
+}
+
 /** Why the current step may not send `method` now, or null (outside a step, always null). */
 function stepRefusal(method) {
   const step = steps.getStore();
@@ -54,4 +59,4 @@ function stepRefusal(method) {
   return step.refusal();
 }
 
-module.exports = { StepRefusal, UNCHECKED_METHODS, runStep, stepRefusal };
+module.exports = { StepRefusal, UNCHECKED_METHODS, outsideStep, runStep, stepRefusal };
