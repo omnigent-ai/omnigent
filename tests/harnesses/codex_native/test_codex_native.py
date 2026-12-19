@@ -886,6 +886,17 @@ _PROVIDER_POLICY_CONFLICT = {
             },
             True,
         ),
+        (
+            {
+                **_PROVIDER_POLICY_CONFLICT,
+                "data": {
+                    "type": "modelProviderPolicyConflict",
+                    "modelProvider": "Databricks",
+                    "requiredModelProvider": "Databricks",
+                },
+            },
+            True,
+        ),
     ],
     ids=[
         "no_rollout_path",
@@ -893,6 +904,7 @@ _PROVIDER_POLICY_CONFLICT = {
         "internal_error",
         "missing_rollout",
         "no_required_provider",
+        "already_required_provider",
     ],
 )
 def test_preload_codex_thread_surfaces_refusals_it_cannot_restamp(
