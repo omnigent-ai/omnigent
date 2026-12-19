@@ -25,6 +25,13 @@ _logger = logging.getLogger(__name__)
 _REGISTRY_FILE = "process-registry.json"
 _OWNER_LOCK_DIR = "process-owners"
 _TAG_ARG_PREFIX = "omnigent_crash_teardown_tag="
+# A wedged lock holder must not hang every launch and teardown on the host.
+_REGISTRY_LOCK_TIMEOUT_S = 2.0
+_REGISTRY_LOCK_POLL_S = 0.05
+
+
+class _RegistryLockTimeoutError(Exception):
+    """The registry lock stayed held past ``_REGISTRY_LOCK_TIMEOUT_S``."""
 
 
 @dataclass(frozen=True)
@@ -163,12 +170,19 @@ def register_codex_native_process(
         owner_lock_path=str(owner_lock_path) if owner_lock_path is not None else None,
     )
     path = registry_path or codex_native_process_registry_path()
-    with _registry_lock(path):
-        entries = [
-            existing for existing in _read_registry(path) if existing.session_tag != session_tag
-        ]
-        entries.append(entry)
-        _write_registry(path, entries)
+    try:
+        with _registry_lock(path):
+            entries = [
+                existing
+                for existing in _read_registry(path)
+                if existing.session_tag != session_tag
+            ]
+            entries.append(entry)
+            _write_registry(path, entries)
+    except _RegistryLockTimeoutError:
+        _logger.warning(
+            "codex-native process registry lock busy; pid %d is not crash-reapable", pid
+        )
 
 
 def unregister_codex_native_process(
@@ -186,9 +200,13 @@ def unregister_codex_native_process(
     if not session_tag:
         return
     path = registry_path or codex_native_process_registry_path()
-    with _registry_lock(path):
-        entries = [entry for entry in _read_registry(path) if entry.session_tag != session_tag]
-        _write_registry(path, entries)
+    try:
+        with _registry_lock(path):
+            entries = [entry for entry in _read_registry(path) if entry.session_tag != session_tag]
+            _write_registry(path, entries)
+    except _RegistryLockTimeoutError:
+        # A stale entry is harmless: reconciliation drops it once the child is gone.
+        _logger.warning("codex-native process registry lock busy; entry left for reconciliation")
 
 
 def reconcile_codex_native_process_registry(*, registry_path: Path | None = None) -> None:
@@ -203,23 +221,26 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
     :returns: None.
     """
     path = registry_path or codex_native_process_registry_path()
-    with _registry_lock(path):
-        survivors: list[CodexNativeProcessEntry] = []
-        for entry in _read_registry(path):
-            if _owner_lock_held(entry.owner_lock_path):
-                survivors.append(entry)
-                continue
-            matches_entry = _process_matches_entry(entry)
-            if matches_entry is None:
-                survivors.append(entry)
-                continue
-            if not matches_entry:
-                continue
-            if not _terminate_process_group(entry):
-                survivors.append(entry)
-                continue
-            _reap_tmux_session(entry.tmux_session_name)
-        _write_registry(path, survivors)
+    try:
+        with _registry_lock(path):
+            survivors: list[CodexNativeProcessEntry] = []
+            for entry in _read_registry(path):
+                if _owner_lock_held(entry.owner_lock_path):
+                    survivors.append(entry)
+                    continue
+                matches_entry = _process_matches_entry(entry)
+                if matches_entry is None:
+                    survivors.append(entry)
+                    continue
+                if not matches_entry:
+                    continue
+                if not _terminate_process_group(entry):
+                    survivors.append(entry)
+                    continue
+                _reap_tmux_session(entry.tmux_session_name)
+            _write_registry(path, survivors)
+    except _RegistryLockTimeoutError:
+        _logger.warning("codex-native process registry lock busy; skipping reconciliation")
 
 
 @contextlib.contextmanager
@@ -236,6 +257,8 @@ def _registry_lock(path: Path) -> Generator[None, None, None]:
 
     :param path: Registry file path being mutated.
     :returns: Context manager guarding the mutation.
+    :raises _RegistryLockTimeoutError: If another holder keeps the lock past
+        ``_REGISTRY_LOCK_TIMEOUT_S``.
     """
     if fcntl is None:
         yield
@@ -244,7 +267,16 @@ def _registry_lock(path: Path) -> Generator[None, None, None]:
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + _REGISTRY_LOCK_TIMEOUT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise _RegistryLockTimeoutError(path) from None
+                time.sleep(_REGISTRY_LOCK_POLL_S)
     except OSError:
         _logger.warning("codex-native process registry lock failed", exc_info=True)
         if fd is not None:
