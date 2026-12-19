@@ -122,6 +122,7 @@ from omnigent.runtime import (
     pending_inputs,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.policies.builder import any_policies_apply
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server import (
@@ -11619,7 +11620,21 @@ async def _evaluate_output_policy(
     spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
     if spec is None:
         return None
-    if not spec.guardrails and not get_caps().default_policies and get_policy_store() is None:
+    # With no policy that can see this text, the engine would allow it and write
+    # nothing, so skip its build (a spawn-tree walk plus fresh label, state and
+    # policy reads) as ``POST /policies/evaluate`` does. A new policy invalidates
+    # the caches the check reads, so it applies to the next segment. A spec that
+    # declares guardrail labels always takes the full build, which seeds and
+    # validates them.
+    if not (spec.guardrails and spec.guardrails.labels) and not await asyncio.to_thread(
+        any_policies_apply,
+        spec=spec,
+        conversation_id=session_id,
+        default_policies=get_caps().default_policies,
+        policy_store=get_policy_store(),
+        phase=Phase.RESPONSE,
+        conversation=conv,
+    ):
         return None
 
     engine = await asyncio.to_thread(

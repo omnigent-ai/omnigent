@@ -31,7 +31,7 @@ from omnigent.server.routes.sessions import (
 )
 from omnigent.server.schemas import SessionEventInput
 from omnigent.spec import AgentSpec
-from omnigent.spec.types import Phase, PolicySpec
+from omnigent.spec.types import LabelDef, Phase, PolicySpec
 from omnigent.stores.conversation_store import DeliveryClaim
 
 # ── Stub stores ──────────────────────────────────────────────
@@ -219,6 +219,7 @@ def _make_spec_no_guardrails() -> AgentSpec:
 
 _CACHE_PATCH = "omnigent.server.routes.sessions.get_agent_cache"
 _ENGINE_PATCH = "omnigent.server.routes.sessions.build_policy_engine"
+_OUTPUT_POLICIES_APPLY_PATCH = "omnigent.server.routes._sessions.helpers.any_policies_apply"
 _HOLD_GATE_PATCH = "omnigent.server.routes.sessions._hold_native_ask_gate"
 _STREAM_PATCH = "omnigent.server.routes.sessions.session_stream"
 
@@ -947,6 +948,8 @@ async def test_output_allow_verdict(text: str, turn_final: bool | None) -> None:
     with (
         patch(_CACHE_PATCH) as mock_cache,
         patch(_ENGINE_PATCH) as mock_build,
+        # A policy applies, so the check builds the engine (mocked here).
+        patch(_OUTPUT_POLICIES_APPLY_PATCH, return_value=True),
     ):
         mock_cache.return_value.load.return_value = loaded
         mock_engine = mock_build.return_value
@@ -999,6 +1002,8 @@ async def test_output_deny_replaces_text():
     with (
         patch(_CACHE_PATCH) as mock_cache,
         patch(_ENGINE_PATCH) as mock_build,
+        # A policy applies, so the check builds the engine (mocked here).
+        patch(_OUTPUT_POLICIES_APPLY_PATCH, return_value=True),
     ):
         mock_cache.return_value.load.return_value = loaded
         mock_engine = mock_build.return_value
@@ -1022,6 +1027,50 @@ async def test_output_deny_replaces_text():
     denied_text = denied_content[0]["text"]
     assert "[Denied by policy: Response contains a secret]" in denied_text
     assert "sk-1234" not in denied_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("labels", "builds"),
+    [(None, False), ({"tier": LabelDef(initial="low")}, True)],
+)
+async def test_output_check_builds_an_engine_only_when_it_can_matter(
+    labels: dict[str, LabelDef] | None, builds: bool
+) -> None:
+    """No policy can see the text: allow it without building an engine.
+
+    A spec that declares labels still takes the full build, which seeds and
+    validates them.
+    """
+    from omnigent.server.routes.sessions import _evaluate_output_policy
+    from omnigent.spec.types import GuardrailsSpec
+
+    conv_store = _FakeConversationStore()
+    agent_store = _FakeAgentStore(agent=_make_agent())
+    conv = conv_store.get_conversation("sess_1")
+    spec = AgentSpec(spec_version=1, name="test-agent", guardrails=GuardrailsSpec(labels=labels))
+    loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
+
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
+        return PolicyResult(action=PolicyAction.ALLOW)
+
+    with (
+        patch(_CACHE_PATCH) as mock_cache,
+        patch(_ENGINE_PATCH) as mock_build,
+    ):
+        mock_cache.return_value.load.return_value = loaded
+        mock_build.return_value.evaluate = _eval
+        result = await _evaluate_output_policy(
+            "sess_1",
+            conv,
+            _make_assistant_message_body("plain text"),
+            conv_store,
+            agent_store,
+            None,
+        )
+
+    assert result is None
+    assert mock_build.called is builds
 
 
 def test_build_evaluation_context_request_accepts_string_data() -> None:
