@@ -294,6 +294,8 @@ class StartupInputContext:
     factory_source_session_id: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
+    #: Live in-memory check run just before the claim; when it returns False, nothing is claimed.
+    admitted: Callable[[], bool] | None = None
 
     async def is_disconnected(self) -> bool:
         return False
@@ -345,6 +347,10 @@ class StartupInputContext:
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = await self.factory_cap_enabled(store, session_id, conversation=conversation)
+        # Last read before the transition: a gate that turned off during a held launch leaves
+        # the input queued.
+        if self.admitted is not None and not self.admitted():
+            return False
         claimed: list[bool] = []
 
         def transition(**changes: Any) -> bool:
@@ -612,6 +618,8 @@ class ManagedStartupInputs:
         ] = {}
         self._runner_workers: dict[tuple[int, str], tuple[Any, asyncio.Task[None]]] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
+        # Each delivery task's send context, so a host connection can tell a claimed send.
+        self._delivery_contexts: dict[asyncio.Task[Any], StartupInputContext] = {}
         self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
         # When each submitted input still awaiting its echo was sent, for its hold.
         self._sent_at: dict[tuple[int, str, str], float] = {}
@@ -1564,6 +1572,7 @@ class ManagedStartupInputs:
         item: ConversationItem,
         *,
         label_keys: tuple[str, ...] | None = None,
+        admitted: Callable[[], bool] | None = None,
     ) -> None:
         options = (
             item.data.startup_options
@@ -1580,7 +1589,9 @@ class ManagedStartupInputs:
             scheduled_run_scope(options.scheduled_run if options else None, session_id=session_id),
         ):
             start_fire_stage("input_validation", session_id=session_id)
-            await self._deliver_scoped(app, session_id, item, label_keys=label_keys)
+            await self._deliver_scoped(
+                app, session_id, item, label_keys=label_keys, admitted=admitted
+            )
 
     async def _deliver_scoped(
         self,
@@ -1589,6 +1600,7 @@ class ManagedStartupInputs:
         item: ConversationItem,
         *,
         label_keys: tuple[str, ...] | None = None,
+        admitted: Callable[[], bool] | None = None,
     ) -> None:
         if self.dispatch is None:
             return
@@ -1635,7 +1647,9 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                admitted=admitted,
             )
+            self._delivery_contexts[task] = context
             event = SessionEventInput(
                 type=item.type,
                 data={**item.data.model_dump(exclude={"startup_options"}), "stable_id": item.id},
@@ -1796,12 +1810,18 @@ class ManagedStartupInputs:
             )
         finally:
             self._deliveries.pop(key, None)
+            self._delivery_contexts.pop(task, None)
             if context is not None and context.deferred:
                 _, previous = self._closed_retries.get(key, (0.0, 0.0))
                 backoff = min(max(previous * 2, 1.0), 60.0)
                 self._closed_retries[key] = (time.monotonic() + backoff, backoff)
             else:
                 self._closed_retries.pop(key, None)
+
+    def delivery_accepted(self, task: asyncio.Task[Any]) -> bool:
+        """Whether this delivery task's input is claimed, so its send must then finish."""
+        context = self._delivery_contexts.get(task)
+        return context is not None and context.submitted
 
     def _closed_retry_wait(self, key: tuple[int, str]) -> float:
         """Seconds before a session whose queue a continuation closed is tried again."""
