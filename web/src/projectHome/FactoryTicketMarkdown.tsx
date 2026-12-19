@@ -12,13 +12,22 @@ import {
 } from "react";
 import {
   parsePullRequestRefHref,
-  splitPullRequestRefs,
+  remarkPullRequestRefs,
   type PullRequestRef,
+  type PullRequestRefOptions,
 } from "@/components/ai-elements/pullRequestRefs";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { ticketPullRequestParts } from "./TicketPullRequestLink";
 import { parseMarkdownIntoBlocks } from "streamdown";
-import { MarkdownLink, ProseMarkdown } from "@/components/blocks/ChatMarkdown";
+import { defaultUrlTransform } from "react-markdown";
+import { unified } from "unified";
+import remarkParse from "remark-parse";
+import remarkGfm from "remark-gfm";
+import {
+  MarkdownLink,
+  ProseMarkdown,
+  ticketMentionMatcher,
+} from "@/components/blocks/ChatMarkdown";
 import {
   WORKSPACE_FILE_LINK_ATTR,
   WORKSPACE_IMAGE_ATTR,
@@ -317,6 +326,80 @@ export function markdownExcerpt(body: string): { text: string; markdown: boolean
   };
 }
 
+const previewParser = unified().use(remarkParse).use(remarkGfm);
+interface PreviewNode {
+  type: string;
+  value?: string;
+  alt?: string | null;
+  url?: string;
+  identifier?: string;
+  children?: PreviewNode[];
+}
+interface PreviewSegment {
+  text: string;
+  url?: string;
+}
+
+/** Flatten only after the shared PR parser has excluded code, escapes and authored links. */
+function linkedMarkdownPreview(body: string, options: PullRequestRefOptions): PreviewSegment[] {
+  const tree = previewParser.parse(body);
+  remarkPullRequestRefs(options)(tree, { value: body });
+  const definitions = new Map<string, string>();
+  const collectDefinitions = (node: PreviewNode) => {
+    if (
+      node.type === "definition" &&
+      node.identifier &&
+      node.url &&
+      !definitions.has(node.identifier)
+    ) {
+      definitions.set(node.identifier, node.url);
+    }
+    node.children?.forEach(collectDefinitions);
+  };
+  collectDefinitions(tree);
+  const flatten = (node: PreviewNode, url?: string): PreviewSegment[] => {
+    if (node.type === "definition") return [];
+    const href =
+      node.type === "link"
+        ? node.url
+        : node.type === "linkReference"
+          ? definitions.get(node.identifier ?? "")
+          : url;
+    if (node.type === "break") return [{ text: " " }];
+    if (node.value !== undefined || node.alt != null) {
+      return [{ text: (node.value ?? node.alt ?? "").replace(/\s+/g, " "), url: href }];
+    }
+    const blocks = ["root", "blockquote", "list", "listItem", "table", "tableRow"].includes(
+      node.type,
+    );
+    return (node.children ?? []).reduce<PreviewSegment[]>((segments, child) => {
+      const next = flatten(child, href);
+      if (blocks && segments.length && next.length) {
+        const last = segments.at(-1)!.text;
+        segments.push({ text: /[.!?:;,]["')\]]*$/.test(last) ? " " : " · " });
+      }
+      segments.push(...next);
+      return segments;
+    }, []);
+  };
+  const segments = flatten(tree);
+  const text = segments.map((segment) => segment.text).join("");
+  const preview = clipped(text, PREVIEW_CHARACTERS);
+  const kept = preview.endsWith("…") && preview !== text ? preview.length - 1 : preview.length;
+  let offset = 0;
+  const shown = segments.flatMap<PreviewSegment>((segment) => {
+    const length = Math.min(segment.text.length, Math.max(0, kept - offset));
+    offset += segment.text.length;
+    const url =
+      length < segment.text.length && parsePullRequestRefHref(segment.url)
+        ? undefined
+        : segment.url;
+    return length ? [{ text: segment.text.slice(0, length), url }] : [];
+  });
+  if (kept < text.length) shown.push({ text: "…" });
+  return shown.length ? shown : [{ text: "…" }];
+}
+
 /** Ticket Markdown that folds a long body to an excerpt, with Show more and Show less. */
 export function FoldedTicketMarkdown({
   children,
@@ -339,6 +422,19 @@ export function FoldedTicketMarkdown({
   const contentId = useId();
   const pullRequests = useTicketPullRequestReferences(linkedPullRequests);
   const excerpt = useMemo(() => markdownExcerpt(children), [children]);
+  const preview = useMemo(
+    () =>
+      excerpt && !excerpt.markdown && pullRequests?.size
+        ? linkedMarkdownPreview(children, {
+            allowRepositoryPaths: true,
+            protectedRanges: ticketMentionMatcher([
+              ...(roleMentions ?? []),
+              ...(personMentions ?? []).map(({ form, label }) => ({ form, label })),
+            ]),
+          })
+        : null,
+    [children, excerpt, pullRequests, roleMentions, personMentions],
+  );
   const shown = !expanded && excerpt ? excerpt : { text: children, markdown: true };
   let previewOffset = 0;
   return (
@@ -360,21 +456,18 @@ export function FoldedTicketMarkdown({
         ) : (
           <TicketPullRequestsContext.Provider value={pullRequests}>
             <p className={cn("text-sm wrap-anywhere", className)}>
-              {pullRequests?.size
-                ? splitPullRequestRefs(shown.text, null, { allowRepositoryPaths: true }).map(
-                    (node) => {
-                      const text = node.value ?? node.children?.[0]?.value;
-                      previewOffset += text?.length ?? 0;
-                      const reference = parsePullRequestRefHref(node.url);
-                      return reference && ticketPullRequestReferenceUrl(reference, pullRequests) ? (
-                        <TicketMarkdownLink key={previewOffset} href={node.url}>
-                          {text}
-                        </TicketMarkdownLink>
-                      ) : (
-                        text
-                      );
-                    },
-                  )
+              {preview
+                ? preview.map(({ text, url }) => {
+                    previewOffset += text.length;
+                    const href = url && defaultUrlTransform(url);
+                    return href ? (
+                      <TicketMarkdownLink key={previewOffset} href={href}>
+                        {text}
+                      </TicketMarkdownLink>
+                    ) : (
+                      text
+                    );
+                  })
                 : shown.text}
             </p>
           </TicketPullRequestsContext.Provider>

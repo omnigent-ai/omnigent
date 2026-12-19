@@ -1412,8 +1412,8 @@ function personMentionTitle(marker: string, label: string): string {
   return `${marker}${label}`;
 }
 
-/** Turn trusted roster and person forms into links for non-clickable mention chips. */
-function remarkPersonMentions(forms: readonly TicketMentionForm[], marker: string) {
+/** Match trusted mentions with the same boundaries and ambiguity rules as their chips. */
+export function ticketMentionMatcher(forms: readonly TicketMentionForm[]) {
   const orderedForms = [...forms].sort((left, right) => right.form.length - left.form.length);
   const labels = orderedForms.map((mention) => ({
     mention,
@@ -1425,9 +1425,8 @@ function remarkPersonMentions(forms: readonly TicketMentionForm[], marker: strin
       .join("|")})(?![\\p{L}\\p{N}_]|[.+@-]+[\\p{L}\\p{N}_])`,
     "giu",
   );
-  const mentionNodes = (value: string): MarkdownTextNode[] => {
-    const result: MarkdownTextNode[] = [];
-    let offset = 0;
+  return (value: string) => {
+    const result: { start: number; end: number; mention: TicketMentionForm }[] = [];
     for (const match of value.matchAll(pattern)) {
       const index = match.index;
       const form = match[1];
@@ -1437,6 +1436,19 @@ function remarkPersonMentions(forms: readonly TicketMentionForm[], marker: strin
       const mention = (roles[0] ?? candidates[0])?.mention;
       if (!mention) continue;
       if (mention.roleId === null) continue;
+      result.push({ start: index, end: index + match[0].length, mention });
+    }
+    return result;
+  };
+}
+
+/** Turn trusted roster and person forms into links for non-clickable mention chips. */
+function remarkPersonMentions(forms: readonly TicketMentionForm[], marker: string) {
+  const matches = ticketMentionMatcher(forms);
+  const mentionNodes = (value: string): MarkdownTextNode[] => {
+    const result: MarkdownTextNode[] = [];
+    let offset = 0;
+    for (const { start: index, end, mention } of matches(value)) {
       const { label } = mention;
       if (index > offset) result.push({ type: "text", value: value.slice(offset, index) });
       result.push({
@@ -1445,7 +1457,7 @@ function remarkPersonMentions(forms: readonly TicketMentionForm[], marker: strin
         title: personMentionTitle(marker, String(forms.indexOf(mention))),
         children: [{ type: "text", value: `@${label}` }],
       });
-      offset = index + match[0].length;
+      offset = end;
     }
     if (offset < value.length) result.push({ type: "text", value: value.slice(offset) });
     return result;
@@ -1595,7 +1607,12 @@ export function FilePathAwareMessageResponse({
               ? [
                   [
                     remarkPullRequestRefs,
-                    typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {},
+                    {
+                      ...(typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {}),
+                      ...(mentionForms.length > 0
+                        ? { protectedRanges: ticketMentionMatcher(mentionForms) }
+                        : {}),
+                    },
                   ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
                 ]
               : []),
