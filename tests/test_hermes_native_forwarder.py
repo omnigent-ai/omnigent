@@ -129,6 +129,41 @@ def test_discover_lone_candidate_only_when_no_cwd_recorded(tmp_path: Path) -> No
     assert f._discover_session_id(db, "/whatever", 1000.0) == "S_nocwd"
 
 
+def test_discover_examines_a_bounded_number_of_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = str(tmp_path)
+    db = tmp_path / "state.db"
+    with sqlite3.connect(db) as con:
+        con.executescript(_SCHEMA)
+        con.executemany(
+            "INSERT INTO sessions(id, source, cwd, started_at) VALUES (?, 'cli', ?, ?)",
+            [
+                ("mine", workspace, 1000.0),
+                ("other_1", "/other", 1001.0),
+                ("other_2", "/other", 1002.0),
+            ],
+        )
+    monkeypatch.setattr(f, "_DISCOVERY_SCAN_LIMIT", 3)
+    assert f._discover_session_id(db, workspace, 999.0) == "mine"
+    monkeypatch.setattr(f, "_DISCOVERY_SCAN_LIMIT", 2)
+    assert f._discover_session_id(db, workspace, 999.0) is None
+
+    monkeypatch.setattr(f, "_DISCOVERY_SCAN_LIMIT", 1)
+    lone_db = tmp_path / "lone.db"
+    with sqlite3.connect(lone_db) as con:
+        con.executescript(_SCHEMA)
+        con.execute("INSERT INTO sessions(id, source, started_at) VALUES ('chat', 'cli', 1001.0)")
+        con.execute(
+            "INSERT INTO messages(session_id, role, content) VALUES ('chat', 'user', 'hi')"
+        )
+    assert f._discover_session_id(lone_db, workspace, 999.0, require_messages=True) == "chat"
+    # Past the budget a lone populated row may not be the only candidate.
+    with sqlite3.connect(lone_db) as con:
+        con.execute("INSERT INTO sessions(id, source, started_at) VALUES ('older', 'cli', 1000.0)")
+    assert f._discover_session_id(lone_db, workspace, 999.0, require_messages=True) is None
+
+
 def test_discover_skips_excluded_session(tmp_path: Path) -> None:
     workspace = str(tmp_path)
     db = tmp_path / "state.db"
@@ -213,6 +248,127 @@ def test_discover_session_id_v11_no_cwd_binds_lone_session(tmp_path: Path) -> No
     assert f._discover_session_id(db, str(tmp_path), 1000.0) == "20260710_1"
     # Floor still applies: a session started before launch is not bound.
     assert f._discover_session_id(db, str(tmp_path), 2000.0) is None
+
+
+def test_isolated_discovery_waits_for_transcript(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    _seed_db_v11(db, started_at=1000.0, session_id="startup")
+    with sqlite3.connect(db) as con:
+        con.execute("DELETE FROM messages WHERE session_id = 'startup'")
+        con.execute("INSERT INTO sessions VALUES ('helper', 'local', 1001.0, 'startup')")
+        con.execute(
+            "INSERT INTO messages(session_id, role, content) VALUES (?, 'assistant', 'Helper')",
+            ("helper",),
+        )
+    assert f._discover_session_id(db, str(tmp_path), 999.0, require_messages=True) is None
+    assert f._discover_session_id(db, str(tmp_path), 999.0) is None
+    assert f._is_unused_root_session(db, "startup")
+    assert not f._is_unused_root_session(db, "helper")
+
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO sessions VALUES ('chat', 'local', 1002.0, NULL)")
+        con.execute(
+            "INSERT INTO messages(session_id, role, content) VALUES ('chat', 'assistant', 'Hello')"
+        )
+    assert f._discover_session_id(db, str(tmp_path), 999.0, require_messages=True) == "chat"
+    assert not f._is_unused_root_session(db, "chat")
+
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO sessions VALUES ('other', 'local', 1003.0, NULL)")
+        con.execute(
+            "INSERT INTO messages(session_id, role, content) VALUES (?, 'assistant', 'Other')",
+            ("other",),
+        )
+    assert f._discover_session_id(db, str(tmp_path), 999.0, require_messages=True) is None
+
+
+@pytest.mark.parametrize(
+    ("prior_binding", "shared_store"), [(None, False), ("startup", False), (None, True)]
+)
+def test_forwarder_switches_from_empty_startup_only_in_private_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_binding: str | None, shared_store: bool
+) -> None:
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, Mock
+
+    bridge_dir = tmp_path / "bridge"
+    home = bridge_dir / "hermes_home"
+    home.mkdir(parents=True)
+    db = home / "state.db"
+    _seed_db_v11(db, started_at=1000.0, session_id="startup")
+    with sqlite3.connect(db) as con:
+        con.execute("DELETE FROM messages")
+    if shared_store:
+        monkeypatch.setenv("HERMES_STATE_DB", str(db))
+    if prior_binding is not None:
+        assert f._write_state(
+            bridge_dir, f._ForwardState(hermes_session_id=prior_binding, launch_epoch_s=999.0)
+        )
+
+    async def verify() -> None:
+        reply_posted = asyncio.Event()
+        startup_published = asyncio.Event()
+        client = AsyncMock()
+
+        async def patch(_url, *, json):
+            if json["external_session_id"] == "startup":
+                startup_published.set()
+                with sqlite3.connect(db) as con:
+                    con.execute("INSERT INTO sessions VALUES ('chat', 'local', 1001.0, NULL)")
+                    con.executemany(
+                        "INSERT INTO messages(session_id, role, content) VALUES ('chat', ?, ?)",
+                        [("user", "ping"), ("assistant", "PONG_4242")],
+                    )
+            return Mock()
+
+        async def post(_url, *, json):
+            if json["type"] == "external_conversation_item":
+                item = json["data"]["item_data"]
+                if item.get("role") == "assistant":
+                    assert item["content"] == [{"type": "output_text", "text": "PONG_4242"}]
+                    reply_posted.set()
+            return Mock()
+
+        client.patch.side_effect = patch
+        client.post.side_effect = post
+
+        @asynccontextmanager
+        async def fake_server(*_args, **_kwargs):
+            yield client
+
+        monkeypatch.setattr("omnigent.cli_auth.open_server_client", fake_server)
+        task = asyncio.create_task(
+            f.forward_hermes_store_to_session(
+                base_url="http://example.test",
+                headers={},
+                session_id="conv_hermes",
+                bridge_dir=bridge_dir,
+                agent_name="hermes-native-ui",
+                workspace=str(tmp_path),
+                launch_epoch_s=999.0,
+                db_path=None if shared_store else db,
+                poll_interval_s=0,
+            )
+        )
+        try:
+            if shared_store:
+                await asyncio.wait_for(startup_published.wait(), timeout=2.0)
+                # Let several polls run after the chat row is inserted.
+                await asyncio.sleep(0.2)
+            else:
+                await asyncio.wait_for(reply_posted.wait(), timeout=2.0)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        session_ids = [
+            call.kwargs["json"]["external_session_id"] for call in client.patch.await_args_list
+        ]
+        # In the shared store the populated row may be a sibling terminal's chat.
+        assert session_ids == (["startup"] if shared_store else ["startup", "chat"])
+        assert reply_posted.is_set() is not shared_store
+
+    asyncio.run(verify())
 
 
 def test_read_new_items_v11_no_active_column(tmp_path: Path) -> None:
@@ -623,12 +779,28 @@ async def test_forward_loop_repins_to_child_after_compaction(tmp_path, monkeypat
     # only message so we don't mirror it; compaction triggers the re-pin).
     f._write_state(bridge_dir, f._ForwardState(hermes_session_id="parent_1", last_id=1))
 
-    posted: list[f._MirrorItem] = []
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, Mock
 
-    async def _fake_post(_client, *, session_id, item):
-        posted.append(item)
+    posted: list[dict] = []
+    client = AsyncMock()
 
-    monkeypatch.setattr(f, "_post_conversation_item", _fake_post)
+    async def post(_url, *, json):
+        if json["type"] == "external_conversation_item":
+            posted.append(json["data"]["item_data"])
+            # Fail fast on an unexpected extra post; a bounce never reaches the patched sleep.
+            if len(posted) > 2:
+                raise asyncio.CancelledError
+        return Mock()
+
+    client.post.side_effect = post
+    client.patch.return_value = Mock()
+
+    @asynccontextmanager
+    async def fake_server(*_args, **_kwargs):
+        yield client
+
+    monkeypatch.setattr("omnigent.cli_auth.open_server_client", fake_server)
     monkeypatch.setattr(f, "_persist_hermes_compaction_item", lambda *a, **k: _noop())
 
     iteration = {"n": 0}
@@ -653,7 +825,7 @@ async def test_forward_loop_repins_to_child_after_compaction(tmp_path, monkeypat
         )
 
     # Re-pinned to the child and mirrored its messages.
-    roles = [i.item_data.get("role") for i in posted]
+    roles = [item.get("role") for item in posted]
     assert roles == ["user", "assistant"]
     assert f._read_state(bridge_dir).hermes_session_id == "child_1"
 
