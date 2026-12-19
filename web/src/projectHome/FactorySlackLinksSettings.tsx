@@ -160,6 +160,7 @@ function EnabledSlackLinksSettings({
   const linksKey = factoryKeys.slackLinks(projectId);
   const titleId = useId();
   const linkErrorId = useId();
+  const linkNoticeId = useId();
   const [draft, setDraft] = useState({
     channel_id: "",
     team_id: "",
@@ -475,12 +476,12 @@ function EnabledSlackLinksSettings({
       )}
       {canManage && (
         <>
-          <Alert role="note" className="bg-muted/50">
+          <Alert id={linkNoticeId} role="note" className="bg-muted/50">
             <InfoIcon />
             <AlertDescription>
               Anyone who can see this project’s board can open its Lead session and read the Slack
-              messages it receives from this channel, including who sent them. The watcher forwards
-              messages that @mention the bot and the replies in those threads.
+              messages it receives from this channel, including who sent them. Only messages that
+              @mention the bot, and replies in those threads, are forwarded.
             </AlertDescription>
           </Alert>
           <div>
@@ -490,6 +491,7 @@ function EnabledSlackLinksSettings({
               disabled={!channelId}
               loading={link.isPending}
               onClick={submit}
+              aria-describedby={linkNoticeId}
             >
               Link channel
             </Button>

@@ -73,12 +73,13 @@ describe("FactorySlackLinksSettings", () => {
     fireEvent.change(await screen.findByLabelText("Channel link or ID"), {
       target: { value: "C0EXAMPLE" },
     });
-    const notice = screen.getByText(
-      "Anyone who can see this project’s board can open its Lead session and read the Slack messages it receives from this channel, including who sent them. The watcher forwards messages that @mention the bot and the replies in those threads.",
+    const privacy =
+      "Anyone who can see this project’s board can open its Lead session and read the Slack messages it receives from this channel, including who sent them. Only messages that @mention the bot, and replies in those threads, are forwarded.";
+    const linkButton = screen.getByRole("button", { name: "Link channel" });
+    expect(screen.getByText(privacy).closest("[role=note]")?.nextElementSibling).toContainElement(
+      linkButton,
     );
-    expect(notice.closest("[role=note]")?.nextElementSibling).toContainElement(
-      screen.getByRole("button", { name: "Link channel" }),
-    );
+    expect(linkButton).toHaveAccessibleDescription(privacy);
     fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(`Not saved: ${message}`);
