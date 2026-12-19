@@ -131,6 +131,7 @@ import {
 import { parentIdFromLabels } from "@/lib/sessionHost";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import {
+  appendReplyDraft,
   appendReplyQuote,
   removeReplyQuote,
   restoreReplyDraft,
@@ -1075,16 +1076,25 @@ function SideChatComposer({
     if (!fullSession || !failedSendDraft) return;
     const current =
       useChatStore.getState().sideChatComposers[composerKey] ?? EMPTY_SIDE_CHAT_COMPOSER;
+    const quotes = current.quotes ?? [];
+    // Quotes added since (a Reply while the send was out) aren't newer typing: they stay after it.
+    const typed = quotes.some((quote) => quote.before.trim() !== "");
     const failed = takeFailedSendDraft(
       childId,
-      !!(current.text.trim() || current.files.length || current.quotes?.length),
+      !!(current.text.trim() || current.files.length || typed),
     );
     if (!failed) return;
     const { accepted, errors } = validateAttachments(failed.files, attachmentPolicy);
     errors.forEach((message) => toast.error(message));
     // A grid cell restores its tags as tokens, as its edit-and-resend does.
     const recalled = gridCell ? recallGridDraft(failed.text) : null;
-    updateComposer(composerKey, () => ({ text: recalled?.text ?? failed.text, files: accepted }));
+    const restoredText = recalled?.text ?? failed.text;
+    updateComposer(composerKey, () => ({
+      ...(quotes.length > 0
+        ? appendReplyDraft({ quotes: [], text: restoredText }, { quotes, text: "" })
+        : { text: restoredText }),
+      files: accepted,
+    }));
     if (recalled) setSessionMentions(childId, recalled.mentions);
     // Track the displayed draft for delivery; filtered files require a fresh send ID.
     const entry = conversationRegistry.peek(childId)!;

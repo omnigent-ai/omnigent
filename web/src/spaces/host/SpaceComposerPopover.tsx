@@ -107,10 +107,13 @@ export function HostedSpaceComposerPopover({
   spaceId,
   areaRef,
   Composer,
+  active = true,
 }: {
   spaceId: string;
   areaRef: RefObject<HTMLElement | null>;
   Composer: HostedSpaceComposer;
+  /** Whether the page shows the space; while it doesn't, the popover closes and failures wait. */
+  active?: boolean;
 }) {
   // The session it last opened for, kept while closed so a failed send can bring it back.
   const dockSession = useSpaceComposerDock((state) =>
@@ -121,20 +124,48 @@ export function HostedSpaceComposerPopover({
   // A failed upload waits in the session; a failed text send comes back into the draft.
   const entry = useConversationEntryState(dockSession);
   const failures = entry.failedUploads.length;
-  const textFailed = entry.failedSendDraft !== null;
-  const knownFailures = useRef({ failures, textFailed });
-  const [draftReturned, setDraftReturned] = useState(false);
+  const failedSend = entry.failedSendDraft;
+  const restored = entry.restoredSendDraft;
+  const known = useRef({ failures, failedSend, restored });
+  // The failed send the composer hasn't taken yet, to tell whether it put the text back.
+  const awaitedSend = useRef<typeof failedSend>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  // A failure while the page was hidden, shown once it is back.
+  const [deferred, setDeferred] = useState(false);
   useEffect(() => {
-    const known = knownFailures.current;
-    knownFailures.current = { failures, textFailed };
+    const before = known.current;
+    known.current = { failures, failedSend, restored };
     if (dockSession === null) return;
-    if (failures > known.failures) reopenSpaceComposerDock(dockSession, spaceId);
-    if (textFailed && !known.textFailed) {
-      setDraftReturned(true);
-      reopenSpaceComposerDock(dockSession, spaceId);
+    let reopen = failures > before.failures;
+    if (failedSend !== null && before.failedSend === null) {
+      awaitedSend.current = failedSend;
+      reopen = true;
     }
-  }, [dockSession, failures, textFailed, spaceId]);
-  if (!open && draftReturned) setDraftReturned(false);
+    const awaited = awaitedSend.current;
+    if (failedSend === null && awaited !== null) {
+      awaitedSend.current = null;
+      const returned =
+        restored !== before.restored && restored !== null && restored.stableId === awaited.stableId;
+      setNotice(
+        returned
+          ? "Couldn’t send the message; it’s back in the draft."
+          : "Couldn’t send the message.",
+      );
+    }
+    if (!reopen) return;
+    if (active) reopenSpaceComposerDock(dockSession, spaceId);
+    else setDeferred(true);
+  }, [dockSession, failures, failedSend, restored, spaceId, active]);
+  useEffect(() => {
+    if (!active) {
+      if (useSpaceComposerDock.getState().spaceId === spaceId) closeSpaceComposerDock();
+      return;
+    }
+    if (!deferred || dockSession === null) return;
+    setDeferred(false);
+    reopenSpaceComposerDock(dockSession, spaceId);
+  }, [active, deferred, dockSession, spaceId]);
+  if (!open && notice !== null) setNotice(null);
   // Leaving the page while it's open closes it, after a tick, as the session popover does.
   useEffect(
     () => () => {
@@ -144,13 +175,13 @@ export function HostedSpaceComposerPopover({
     },
     [spaceId],
   );
-  if (!open || dockSession === null) return null;
+  if (!open || !active || dockSession === null) return null;
   const sessionId = dockSession;
   return (
     <PopoverFrame
       sessionId={sessionId}
       areaRef={areaRef}
-      notice={draftReturned ? "Couldn’t send the message; it’s back in the draft." : undefined}
+      notice={notice ?? undefined}
       // Its Retry and Remove are in the session's transcript.
       retryAction={
         <Link

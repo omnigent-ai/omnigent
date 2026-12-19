@@ -618,6 +618,11 @@ export function SpaceFrame({
       mountedRef.current = false;
     };
   }, []);
+  // Counts the times the page stopped showing the space, so a Reply started before ends.
+  const hiddenCountRef = useRef(0);
+  useEffect(() => {
+    if (ticketsActive === false) hiddenCountRef.current += 1;
+  }, [ticketsActive]);
 
   // Errors this mount reports to the server, checked and throttled. A new mount gets a new
   // reporter (see the effect below); a preview reports nothing.
@@ -799,9 +804,14 @@ export function SpaceFrame({
         return;
       }
       const current = latestRef.current.app;
-      // Leaving the page (parked, or gone) ends what a Reply would open over it.
+      // Leaving the page (parked, hidden, or gone) ends what a Reply would open over it.
       const leaving = leavingRef.current;
-      const wanted = () => mountedRef.current && !leaving.signal.aborted;
+      const hidden = hiddenCountRef.current;
+      const wanted = () =>
+        mountedRef.current &&
+        !leaving.signal.aborted &&
+        !frameOffScreen(parkedRef.current, latestRef.current.ticketsActive) &&
+        hiddenCountRef.current === hidden;
       void quoteInSpaceSession(
         current,
         kind,
@@ -1655,6 +1665,7 @@ export function SpaceFrame({
           spaceId={app.id}
           areaRef={frameHostRef}
           Composer={hostedComposer}
+          active={ticketsActive !== false}
         />
       )}
       {/* A parked frame fetches nothing: its sessions' prompts load again once it shows. */}

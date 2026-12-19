@@ -23,12 +23,14 @@ import {
 const entry = vi.hoisted(() => ({
   failedUploads: [] as unknown[],
   failedSendDraft: null as unknown,
+  restoredSendDraft: null as unknown,
 }));
 const device = vi.hoisted(() => ({ mobile: false }));
 vi.mock("@/hooks/useConversationEntryState", () => ({
   useConversationEntryState: () => ({
     failedUploads: entry.failedUploads,
     failedSendDraft: entry.failedSendDraft,
+    restoredSendDraft: entry.restoredSendDraft,
   }),
 }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => device.mobile }));
@@ -53,6 +55,7 @@ function fillScreen() {
 beforeEach(() => {
   entry.failedUploads = [];
   entry.failedSendDraft = null;
+  entry.restoredSendDraft = null;
   device.mobile = false;
 });
 
@@ -476,11 +479,16 @@ describe("a session's composer over a space shown outside any session", () => {
     expect(screen.queryByRole("button", { name: "Leave full screen to retry" })).toBeNull();
   });
 
-  it("opens again when a text send it closed for fails, saying the draft is back", () => {
+  it("opens again when a text send it closed for fails, saying the draft is back once it is", () => {
     const area = createRef<HTMLDivElement>();
-    const hosted = () => (
+    const hosted = (active = true) => (
       <div ref={area}>
-        <HostedSpaceComposerPopover spaceId="g1" areaRef={area} Composer={HeldComposer} />
+        <HostedSpaceComposerPopover
+          spaceId="g1"
+          areaRef={area}
+          Composer={HeldComposer}
+          active={active}
+        />
       </div>
     );
     const view = render(hosted());
@@ -489,19 +497,65 @@ describe("a session's composer over a space shown outside any session", () => {
     expect(screen.queryByTestId("space-composer-popover")).toBeNull();
 
     // The send's request fails: the session keeps its text for the composer to restore.
-    entry.failedSendDraft = { conversationId: sessionId, text: "Ship it", files: [] };
+    const failed = { conversationId: sessionId, text: "Ship it", files: [], stableId: "s1" };
+    entry.failedSendDraft = failed;
+    view.rerender(hosted());
+    expect(screen.getByRole("button", { name: `Send to ${sessionId}` })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    // The composer puts the text back.
+    entry.failedSendDraft = null;
+    entry.restoredSendDraft = { ...failed, delivered: false };
     view.rerender(hosted());
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Couldn’t send the message; it’s back in the draft.",
     );
-    expect(screen.getByRole("button", { name: `Send to ${sessionId}` })).toBeInTheDocument();
 
     // Closed again, the notice goes with it.
     fireEvent.click(screen.getByRole("button", { name: "Close, keeping the draft" }));
-    entry.failedSendDraft = null;
-    view.rerender(hosted());
     act(() => openSpaceComposerDock(sessionId, "g1", anchor));
     expect(screen.queryByRole("alert")).toBeNull();
+
+    // A failure the composer couldn't put back, as the viewer had typed since, says only that.
+    entry.failedSendDraft = { ...failed, stableId: "s2" };
+    view.rerender(hosted());
+    entry.failedSendDraft = null;
+    view.rerender(hosted());
+    expect(screen.getByRole("alert")).toHaveTextContent(/^Couldn’t send the message\.$/);
+  });
+
+  it("closes while its page hides the space, and shows a failure from then once the space is back", () => {
+    const area = createRef<HTMLDivElement>();
+    const hosted = (active: boolean) => (
+      <div ref={area}>
+        <HostedSpaceComposerPopover
+          spaceId="g1"
+          areaRef={area}
+          Composer={HeldComposer}
+          active={active}
+        />
+      </div>
+    );
+    const view = render(hosted(true));
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+
+    view.rerender(hosted(false));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+    expect(useSpaceComposerDock.getState().open).toBe(false);
+    // The send fails while the space is hidden: nothing opens over the hidden page.
+    entry.failedSendDraft = {
+      conversationId: sessionId,
+      text: "Ship it",
+      files: [],
+      stableId: "s1",
+    };
+    view.rerender(hosted(false));
+    expect(useSpaceComposerDock.getState().open).toBe(false);
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    view.rerender(hosted(true));
+    expect(screen.getByRole("button", { name: `Send to ${sessionId}` })).toBeInTheDocument();
   });
 
   it("leaves an Escape that cancels IME composition to the input method", () => {

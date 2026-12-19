@@ -17,7 +17,7 @@ import { MemoryRouter } from "react-router-dom";
 import type { ReactNode } from "react";
 import type { ComposerMicButtonProps } from "@/components/ComposerMicButton";
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import * as filesApi from "@/lib/filesApi";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -36,6 +36,7 @@ import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 import type * as ChatStoreModule from "@/store/chatStore";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
+import type * as PermissionsModule from "@/hooks/usePermissions";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
@@ -55,6 +56,8 @@ import {
   resetDesignOutbox,
   useDesignOutbox,
 } from "@/components/BrowserPane/designTools/core/designOutbox";
+import { queueSpaceComposerQuote, resetSpaceComposerQuotes } from "@/lib/spaceComposerQuotes";
+import { FactoryHomeSpaceComposer } from "@/projectHome/FactoryHomeSpaceComposer";
 import { SideChatPane } from "./SideChatPane";
 
 vi.mock("@/store/chatStore", async (importOriginal) => ({
@@ -92,6 +95,11 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
   }),
 }));
 vi.mock("@/hooks/useWorkingLabelTick", () => ({ useWorkingLabelTick: () => 0 }));
+// A project Home's Reply composer checks edit access through the sidebar's sessions.
+vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
+  ...(await importOriginal<typeof PermissionsModule>()),
+  useCanEdit: () => true,
+}));
 const skillsFixture = vi.hoisted(() => ({
   current: {
     skills: [] as { name: string; description: string }[],
@@ -3958,4 +3966,39 @@ describe("Send to main chat", () => {
     );
     expect(screen.queryByTestId("side-chat-send-to-main")).toBeNull();
   });
+});
+
+it("keeps a failed send from a project Home's Reply composer when another Reply arrives meanwhile", async () => {
+  onTestFinished(resetSpaceComposerQuotes);
+  const entry = conversationRegistry.acquire(childId);
+  entry.setState({ sessionStatus: "idle", abortController: new AbortController() });
+  useChatStore.setState({ send: initialStoreState.send });
+  let rejectPost: (error: Error) => void = () => {};
+  vi.spyOn(sessionsApi, "postEvent").mockImplementation(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectPost = reject;
+      }),
+  );
+  renderPane(<FactoryHomeSpaceComposer sessionId={childId} onSent={vi.fn()} />);
+  const input = screen.getByTestId("side-chat-input");
+  fireEvent.change(input, { target: { value: "Ship it" } });
+  fireEvent.click(screen.getByTestId("side-chat-send"));
+  await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledOnce());
+  expect(input).toHaveValue("");
+
+  // A second Reply quotes the space while the first message is still going out.
+  act(() => queueSpaceComposerQuote(childId, "reply", "Churn fell", "session_panel"));
+  expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+
+  await act(async () => rejectPost(new Error("Network down")));
+  // The failed text is back, with the newer quote after it.
+  await waitFor(() =>
+    expect(screen.getByRole("textbox", { name: "Reply text before quote 1" })).toHaveValue(
+      "Ship it",
+    ),
+  );
+  expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+  expect(entry.getState().failedSendDraft).toBeNull();
+  expect(entry.getState().restoredSendDraft).toMatchObject({ text: "Ship it" });
 });
