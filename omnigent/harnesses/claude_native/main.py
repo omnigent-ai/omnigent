@@ -318,11 +318,15 @@ PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S = 300.0
 #: The latest live discovery per (profile, workspace URL), with its monotonic time.
 _live_claude_discovery: dict[tuple[str, str], tuple[float, DatabricksClaudeCatalog]] = {}
 _FAILED_LIVE_DISCOVERY_HOLD_S = 60.0
+# Two 10 s listings, a 30 s auth allowance, and scheduling margin.
+_LIVE_DISCOVERY_WAIT_TIMEOUT_S = 55.0
+_LIVE_DISCOVERY_ABANDON_AFTER_S = 60.0
 
 
 @dataclass
 class _ClaudeDiscoveryAttempt:
     workspace_url: str
+    started_at: float
     result: Future[DatabricksClaudeCatalog] = field(default_factory=Future)
     retry_after: float = 0.0
 
@@ -3452,33 +3456,41 @@ def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCa
 
     key = (profile, workspace_url)
     with _live_claude_discovery_lock:
+        now = time.monotonic()
+        remembered = _live_claude_discovery.get(key)
+        if remembered is not None and now - remembered[0] < _live_discovery_max_age_s.get():
+            return remembered[1]
         attempt = _live_claude_discovery_attempts.get(profile)
         shared_attempt = (
             attempt is not None
             and attempt.workspace_url == workspace_url
-            and (not attempt.result.done() or time.monotonic() < attempt.retry_after)
+            and (
+                (
+                    not attempt.result.done()
+                    and now - attempt.started_at < _LIVE_DISCOVERY_ABANDON_AFTER_S
+                )
+                or now < attempt.retry_after
+            )
         )
         if not shared_attempt:
-            remembered = _live_claude_discovery.get(key)
-            if (
-                remembered is not None
-                and time.monotonic() - remembered[0] < _live_discovery_max_age_s.get()
-            ):
-                return remembered[1]
-            attempt = _ClaudeDiscoveryAttempt(workspace_url)
+            attempt = _ClaudeDiscoveryAttempt(workspace_url, started_at=now)
             _live_claude_discovery_attempts[profile] = attempt
     assert attempt is not None
     if shared_attempt:
-        return attempt.result.result()
+        return attempt.result.result(timeout=_LIVE_DISCOVERY_WAIT_TIMEOUT_S)
     try:
         creds = resolve_databricks_workspace(profile)
         catalog = discover_databricks_claude_catalog(creds.host, creds.token)
-    except BaseException as exc:
+    except Exception as exc:
         attempt.retry_after = time.monotonic() + _FAILED_LIVE_DISCOVERY_HOLD_S
         attempt.result.set_exception(exc)
         raise
+    except BaseException as exc:
+        attempt.result.set_exception(exc)
+        raise
     with _live_claude_discovery_lock:
-        _live_claude_discovery[key] = (time.monotonic(), catalog)
+        if _live_claude_discovery_attempts.get(profile) is attempt:
+            _live_claude_discovery[key] = (time.monotonic(), catalog)
     attempt.result.set_result(catalog)
     return catalog
 

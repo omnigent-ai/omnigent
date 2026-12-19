@@ -10027,9 +10027,7 @@ def _claude_launch_metadata_from_envelope(
         ),
         fork_carry_history=snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=snapshot.own_cost_usd,
-        reported_model=(
-            snapshot.reported_model if concrete_reported_model(snapshot.reported_model) else None
-        ),
+        reported_model=concrete_reported_model(snapshot.reported_model),
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10073,7 +10071,6 @@ async def _load_legacy_claude_launch_metadata(
     fork_source = labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY)
     cost_control_mode = snapshot.get("cost_control_mode_override")
     harness_override = snapshot.get("harness_override")
-    reported_model = snapshot.get("reported_model")
     routing_class = routing_class_from_snapshot(
         cost_control_mode=cost_control_mode if isinstance(cost_control_mode, str) else None,
         harness_override=harness_override if isinstance(harness_override, str) else None,
@@ -10103,11 +10100,7 @@ async def _load_legacy_claude_launch_metadata(
         ),
         fork_carry_history=labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
-        reported_model=(
-            reported_model
-            if isinstance(reported_model, str) and _snapshot_reported_model(snapshot)
-            else None
-        ),
+        reported_model=_snapshot_reported_model(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10923,8 +10916,7 @@ async def _auto_create_claude_terminal(
             reported_model = reported_resume_model
             if reported_model:
                 try:
-                    if validate_model_override(reported_model) != reported_model:
-                        reported_model = None
+                    reported_model = validate_model_override(reported_model)
                 except ValueError:
                     reported_model = None
             from omnigent.models.claude_model_vocabulary import (
