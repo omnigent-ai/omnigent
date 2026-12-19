@@ -259,10 +259,42 @@ def test_record_flock_is_held_states(tmp_path: Path) -> None:
     assert record_flock_is_held(record) is False
 
 
+@pytest.fixture(autouse=True)
+def _no_real_zygote(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep an in-process daemon entry from starting a real runner zygote."""
+    from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
+
+    monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "0")
+
+
+@pytest.fixture
+def early_zygote_events(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Let the daemon entry begin a fake zygote; returns its start and stop calls."""
+    from omnigent.host import runner_zygote
+
+    events: list[str] = []
+
+    class _Zygote:
+        def start(self) -> None:
+            events.append("start")
+
+        def stop(self) -> None:
+            events.append("stop")
+
+    monkeypatch.setattr(runner_zygote, "_prestarted_zygote", None)
+    monkeypatch.setattr(runner_zygote, "runner_zygote_enabled", lambda: True)
+    monkeypatch.setattr("omnigent.inner._proc.usable_cpu_count", lambda: 2)
+    monkeypatch.setattr(runner_zygote, "ZygoteManager", _Zygote)
+    return events
+
+
 def test_background_daemon_claims_record_before_connecting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, early_zygote_events: list[str]
 ) -> None:
-    """The elected child owns and records the target before opening a tunnel."""
+    """The elected child owns and records the target before opening a tunnel.
+
+    It begins the zygote before the host exists, for the host to claim.
+    """
     from omnigent.host import _daemon_entry
     from omnigent.host import identity as identity_module
     from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -297,6 +329,11 @@ def test_background_daemon_claims_record_before_connecting(
         lifecycle_lock: object,
         server_still_ours: object,
     ) -> None:
+        from omnigent.host import runner_zygote
+
+        # Waiting to be claimed, and not stopped under the host.
+        assert runner_zygote.claim_prestarted_runner_zygote() is not None
+        assert "stop" not in early_zygote_events
         assert record_flock_is_held(daemon_record_path(target, base_dir=tmp_path)) is True
         assert lifecycle_lock is not None
         # An explicit server URL is the user's choice; there is no local server to own.
@@ -366,12 +403,14 @@ def test_local_daemon_binds_reconnects_to_its_own_server(
 
 @pytest.mark.parametrize("held", ["target", "workspace"])
 def test_background_daemon_loser_exits_before_connecting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str, early_zygote_events: list[str]
 ) -> None:
     """A second child for one target, or for one host id and workspace, never connects.
 
     It leaves the live owner's record alone, and a child that yields to the
     workspace's daemon removes its own record and releases its target lock.
+    A child that loses the target begins no zygote; one that yields the
+    workspace stops the zygote it began.
     """
     from omnigent.host import _daemon_entry
     from omnigent.host import identity as identity_module
@@ -411,6 +450,10 @@ def test_background_daemon_loser_exits_before_connecting(
     before = record_path.read_text() if record_path.exists() else None
     try:
         _daemon_entry.main()
+        if held == "target":
+            assert early_zygote_events == []
+        else:
+            assert "stop" in early_zygote_events
         assert (record_path.read_text() if record_path.exists() else None) == before
         if held == "workspace":
             assert not (tmp_path / "host.pid").exists()

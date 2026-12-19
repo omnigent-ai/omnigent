@@ -50,6 +50,40 @@ _DEFAULT_MALLOC_ARENA_MAX = "2"
 _DEFAULT_MALLOC_TRIM_THRESHOLD = "134217728"  # 128 MiB
 
 
+def usable_cpu_count() -> int:
+    """CPUs this process may use: its affinity mask, capped by a cgroup CPU quota.
+
+    :returns: At least 1; a fractional quota rounds down, e.g. ``1.5`` CPUs is 1.
+    """
+    try:
+        count = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        # No affinity API (macOS, Windows).
+        count = os.cpu_count() or 1
+    quota = cgroup_cpu_quota()
+    return count if quota is None else max(1, min(count, int(quota)))
+
+
+def cgroup_cpu_quota(cgroup_root: Path = Path("/sys/fs/cgroup")) -> float | None:
+    """The cgroup CPU quota in CPUs, e.g. ``1.5``; ``None`` when unlimited or unreadable.
+
+    :param cgroup_root: Where the cgroup filesystem is mounted.
+    """
+    # shortcut: reads only the cgroup at the mount root, which in a container is the
+    # container's own; walk /proc/self/cgroup if a nested host cgroup's quota must count.
+    try:
+        try:
+            quota, period = (cgroup_root / "cpu.max").read_text().split()
+        except FileNotFoundError:
+            # cgroup v1
+            quota = (cgroup_root / "cpu/cpu.cfs_quota_us").read_text()
+            period = (cgroup_root / "cpu/cpu.cfs_period_us").read_text()
+        # v2 spells unlimited "max" (a ValueError here), v1 spells it -1.
+        return int(quota) / int(period) if int(quota) > 0 else None
+    except (OSError, ValueError, ZeroDivisionError):
+        return None
+
+
 def malloc_tuning_env() -> dict[str, str]:
     """Env vars that bound glibc allocator RSS for a spawned child.
 
