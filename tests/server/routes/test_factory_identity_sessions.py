@@ -3162,8 +3162,11 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     cleared = await client.patch(lead_url, json={"session_overrides": {}}, headers=HEADERS)
     assert cleared.status_code == 200, cleared.text
     assert (await _start(client, project_id, "orchestrator")).status_code == 400
+    # A stale project mode without a selected harness cannot block Start.
     SqlAlchemyProjectStore(db_uri).update(
-        project_id, user_id=ALICE, config={"agent_id": NATIVE_AGENT_ID}
+        project_id,
+        user_id=ALICE,
+        config={"agent_id": NATIVE_AGENT_ID, "permission_mode": "read-only"},
     )
     started = await _start(client, project_id, str(uuid.UUID(LEAD_IDENTITY_UUID)))
     assert started.status_code == 200, started.text
@@ -4284,6 +4287,73 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     conversations.update_conversation(running_session.id, archived=True)
     # With its saved mode, the next start runs in that one.
     assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "overrides", "expected"),
+    [
+        pytest.param(NATIVE_AGENT_ID, {}, "auto", id="own-agent"),
+        pytest.param(None, {"harness": "claude-native"}, "auto", id="same-harness"),
+        pytest.param(None, {}, "plan", id="project"),
+        pytest.param(None, {"permission_mode": "acceptEdits"}, "acceptEdits", id="own-mode"),
+        pytest.param("copy", {}, "plan", id="automatic-copy"),
+    ],
+)
+async def test_role_launch_permission_mode(
+    client_for: Any,
+    db_uri: str,
+    agent_id: str | None,
+    overrides: dict[str, str],
+    expected: str,
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=ALICE,
+        config={
+            "agent_id": NATIVE_AGENT_ID,
+            "harness": "claude-native",
+            "permission_mode": "plan",
+        },
+    )
+    if agent_id == "copy":
+        role = await client.post(
+            f"/v1/projects/{project_id}/identities", json={"name": "Designer"}, headers=HEADERS
+        )
+        assert role.status_code == 200, role.text
+        assert role.json()["agent_is_role_copy"] is True
+        identity_id = role.json()["id"]
+    else:
+        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            agent_id=agent_id,
+            session_overrides=overrides,
+        )
+    if "permission_mode" in overrides:
+        refused = await client.post(
+            "/v1/sessions",
+            json={
+                "project_id": project_id,
+                "project_identity_id": identity_id,
+                "harness_override": "codex-native",
+            },
+            headers=HEADERS,
+        )
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["error"]["code"] == "invalid_input"
+        assert "acceptEdits" in refused.text
+
+    started = await _start(client, project_id, identity_id)
+    assert started.status_code == 200, started.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["session_id"])
+    assert session is not None
+    role = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert role.status_code == 200, role.text
+    assert role.json()["effective_permission_mode"] == expected
+    assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"][expected]
 
 
 async def _project_without_agents(
