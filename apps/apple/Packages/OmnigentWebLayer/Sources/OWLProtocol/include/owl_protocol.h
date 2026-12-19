@@ -17,7 +17,8 @@
 #include "owl_chromium.h"
 
 #define OWL_PROTOCOL_MAJOR 1
-#define OWL_PROTOCOL_MINOR 8
+#define OWL_PROTOCOL_MINOR 9
+#define OWL_PROTOCOL_MINOR_LOOPBACK_PROXY 9
 
 /// The first minor version with projected browser UI (prompts, downloads, popups, IME, drag and
 /// drop). Each side enables those features only when the peer advertises at least this minor;
@@ -217,6 +218,8 @@ typedef CF_ENUM(uint16_t, OWLField) {
   // 1.7: unpacked extension folders to load, a JSON list of absolute paths. See DESIGN.md,
   // "Extensions (protocol 1.7)".
   OWLFieldExtensionPaths = 131,
+  OWLFieldProxyPort = 132,
+  OWLFieldProxyPassword = 133,
 };
 
 /// Structured 1.1 fields are UTF-8 JSON strings, because the TLV encoding has no lists:
@@ -391,6 +394,7 @@ typedef CF_ENUM(uint16_t, OWLMessageKind) {
   OWLMessageKindHealthReport = 131,      // H->C HealthKind ElapsedMilliseconds Text (one log
                                          //      line of key=value pairs, see owl_freeze.h; never
                                          //      page content, typed text or a full URL)
+  OWLMessageKindPageDebuggerEvent = 133, // H->C Method JSON for the embedded tab debugger.
   OWLMessageKindAgentDragIntercepted = 132, // H->C JSON (Input.dragIntercepted), since 1.8.
 };
 
