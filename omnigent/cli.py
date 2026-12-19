@@ -2298,9 +2298,6 @@ def main() -> None:
     if not argv:
         argv = ["start"] if sys.stdin.isatty() else ["--help"]
 
-    # Shorthand: ``omnigent --server <url>`` → ``start --server <url>``, the
-    # same host start as bare ``omnigent`` but on that server. Only ``start``'s
-    # own options qualify; any other leading flag stays the run shorthand below.
     if _is_start_shorthand(argv):
         argv = ["start", *argv]
 
@@ -2425,7 +2422,6 @@ def main() -> None:
         raise SystemExit(1) from exc
 
 
-# ``omnigent start``'s value-less options; see :func:`_is_start_shorthand`.
 _START_SHORTHAND_FLAGS = frozenset({"--no-open", "--open-in-desktop", "--non-interactive"})
 
 
