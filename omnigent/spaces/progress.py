@@ -356,6 +356,8 @@ class SessionStateReader:
         user_id: str | None = None,
         can_take_actions: Callable[[str], bool] | None = None,
         can_take_home: Callable[[Any, bool], bool] | None = None,
+        *,
+        can_take_actions_with_project: Callable[[str, str], bool] | None = None,
     ) -> None:
         """
         :param can_take_actions: Whether a readable session may also do the caller's space
@@ -365,12 +367,15 @@ class SessionStateReader:
         :param can_take_home: The same test for a conversation already loaded with the labels
             :meth:`home_eligible` needs, on a bounded read. ``None`` falls back to
             ``can_take_actions``.
+        :param can_take_actions_with_project: The action check with a project whose input policy
+            was checked by the same request. ``None`` falls back to ``can_take_actions``.
         """
         self._store = conversation_store
         self._can_read = can_read
         self._user_id = user_id
         self._can_take_actions = can_take_actions
         self._can_take_home = can_take_home
+        self._can_take_actions_with_project = can_take_actions_with_project
 
     def home_eligible(self, conversation: Any, *, project_input_checked: bool = False) -> bool:
         """Whether the caller may route a Home space's actions to this loaded session.
@@ -394,10 +399,12 @@ class SessionStateReader:
         conversation = self._store.get_conversations([session_id]).get(session_id)
         return conversation is not None and not getattr(conversation, "archived", False)
 
-    def takes_actions(self, session_id: str) -> bool:
+    def takes_actions(self, session_id: str, *, checked_project_id: str | None = None) -> bool:
         """Whether the session is available and its agent could do the caller's actions."""
         if not self.available(session_id):
             return False
+        if checked_project_id is not None and self._can_take_actions_with_project is not None:
+            return self._can_take_actions_with_project(session_id, checked_project_id)
         return self._can_take_actions is None or self._can_take_actions(session_id)
 
     def read(self, session_ids: Iterable[str]) -> SessionStates:

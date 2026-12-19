@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -48,10 +49,12 @@ from tests._helpers.home_space import (
     files_by_content,
     home_project,
     home_space_app,
+    share_project,
     share_session,
 )
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.server.helpers import create_test_session
 from tests.spaces.grant_store import SpaceGrantStore
 
 pytestmark = pytest.mark.asyncio
@@ -978,6 +981,40 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
         assert files_by_content(tmp_path / "spaces") == before
         plain = (await client.get(f"{base}/session")).json()
         assert plain == {"session_id": None, "version": None}
+
+        # A distinct registration in this project reuses the resolver's project-policy check.
+        other = (await create_test_session(client))["id"]
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(other, ids["project"])
+        registered = await client.put(f"{base}/session", json={"session_id": other})
+        assert registered.status_code == 200, registered.text
+        before = files_by_content(tmp_path / "spaces")
+        with recorded_statements(db_uri) as statements:
+            lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["session_id"] == other
+        assert lookup.json()["home_session_id"] == ids["lead"]
+        reads = [s for s in statements if not s.startswith("PRAGMA")]
+        assert not [s for s in statements if is_write_statement(s)]
+        for table in ("projects", "project_shares", "project_identities"):
+            assert len([s for s in reads if re.search(rf"\bFROM\s+{table}\b", s)]) == 1
+        assert len(reads) == 24, len(reads)
+        assert files_by_content(tmp_path / "spaces") == before
+        # Reusing the project check never bypasses the session's own editor grants.
+        share_session(db_uri, other, BOB, LEVEL_EDIT)
+        lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["session_id"] is None
+        assert lookup.json()["home_session_id"] == ids["lead"]
+
+        # A registration in another project still gets its own project policy check.
+        different = await home_project(client, app, db_uri, name="Other board")
+        registered = await client.put(f"{base}/session", json={"session_id": different["lead"]})
+        assert registered.status_code == 200, registered.text
+        share_project(db_uri, different["project"], BOB, LEVEL_EDIT)
+        lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["session_id"] is None
+        assert lookup.json()["home_session_id"] == ids["lead"]
 
         registered = await client.put(
             f"{base}/session", json={"session_id": ids["lead"]}, headers=as_user(ALICE)

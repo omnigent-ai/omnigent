@@ -61,12 +61,14 @@ def as_user(user: str) -> dict[str, str]:
     return {"X-Forwarded-Email": user}
 
 
-async def home_project(client: httpx.AsyncClient, app: FastAPI, db_uri: str) -> dict[str, str]:
+async def home_project(
+    client: httpx.AsyncClient, app: FastAPI, db_uri: str, *, name: str = "Board"
+) -> dict[str, str]:
     """A Factory project owned by ALICE with its Lead's session live, and a Space it links as
     the Home space. Returns the project, Lead session and Space IDs."""
     created = await client.post(
         "/v1/projects",
-        json={"name": "Board", "config": {"host_type": "managed"}},
+        json={"name": name, "config": {"host_type": "managed"}},
         headers=as_user(ALICE),
     )
     assert created.status_code == 200, created.text

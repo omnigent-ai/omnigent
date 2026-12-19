@@ -93,17 +93,15 @@ async def test_flag_off_resolves_nothing_and_runs_no_statement(
     assert [s for s in statements if not s.startswith("PRAGMA")] == []
 
 
-async def test_a_viewer_other_than_the_owner_reads_only_the_project_row(
-    linked, db_uri: str
+@pytest.mark.parametrize("case", ["non-owner", "project-editor"])
+async def test_home_router_refuses_non_owner_or_shared_project(
+    linked, db_uri: str, case: str
 ) -> None:
     app, ids = linked
+    if case == "project-editor":
+        share_project(db_uri, ids["project"], BOB, LEVEL_EDIT)
     with recorded_statements(db_uri) as statements:
-        assert _resolve(app, ids, viewer=BOB) is None
-    reads = [s for s in statements if not s.startswith("PRAGMA")]
-    assert len(reads) == 1 and "FROM projects" in reads[0]
-
-
-async def test_a_project_shared_with_an_editor_is_not_routed(linked, db_uri: str) -> None:
-    app, ids = linked
-    share_project(db_uri, ids["project"], BOB, LEVEL_EDIT)
-    assert _resolve(app, ids) is None
+        assert _resolve(app, ids, viewer=BOB if case == "non-owner" else ALICE) is None
+    if case == "non-owner":
+        reads = [s for s in statements if not s.startswith("PRAGMA")]
+        assert len(reads) == 1 and "FROM projects" in reads[0]

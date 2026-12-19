@@ -12,18 +12,11 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from omnigent.entities import Conversation
-from omnigent.errors import OmnigentError
 from omnigent.factory.identity_store import ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.server import session_orchestration
 from omnigent.server import spaces as server_spaces
 from omnigent.server.auth import LEVEL_READ
-from omnigent.stores.conversation_store import (
-    PROJECT_IDENTITY_LABEL_KEY,
-    SIDE_CHAT_LABEL_KEY,
-    SIDE_CHAT_SOURCE_LABEL_KEY,
-)
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.home_space import (
@@ -85,32 +78,22 @@ async def test_a_configured_non_lead_router_is_the_one_routed_to(
         assert answer["home_session_id"] != ids["lead"]
 
 
-async def test_a_driver_fault_in_the_resolver_falls_back_to_the_registration(
-    runtime_init: None, db_uri: str, tmp_path: Path
+@pytest.mark.parametrize(
+    "table",
+    [
+        pytest.param("project_identities", id="resolver"),
+        pytest.param("session_permissions", id="eligibility"),
+    ],
+)
+async def test_a_driver_fault_falls_back_to_the_registration(
+    runtime_init: None, db_uri: str, tmp_path: Path, table: str
 ) -> None:
     app = home_space_app(db_uri, tmp_path)
     async with _journey(app) as client:
         ids = await home_project(client, app, db_uri)
         own = (await create_test_session(client))["id"]
         await _register(client, ids, own)
-        # The resolver reads the Lead's identity row; that read fails in the driver.
-        with one_shot_fault(db_uri, "project_identities") as fault:
-            fault["armed"] = True
-            answer = await _lookup(client, ids)
-        assert answer["home_session_id"] is None
-        assert answer["session_id"] == own
-
-
-async def test_a_driver_fault_in_the_eligibility_check_falls_back_to_the_registration(
-    runtime_init: None, db_uri: str, tmp_path: Path
-) -> None:
-    app = home_space_app(db_uri, tmp_path)
-    async with _journey(app) as client:
-        ids = await home_project(client, app, db_uri)
-        own = (await create_test_session(client))["id"]
-        await _register(client, ids, own)
-        # The resolver reads no session grants, so the first one read is the eligibility check's.
-        with one_shot_fault(db_uri, "session_permissions") as fault:
+        with one_shot_fault(db_uri, table) as fault:
             fault["armed"] = True
             answer = await _lookup(client, ids)
         assert answer["home_session_id"] is None
@@ -136,36 +119,6 @@ async def test_a_router_with_grants_past_the_limit_is_refused_with_one_grant_pag
         if re.search(r"\bFROM\s+session_permissions\b", s) and "ORDER BY" in s
     ]
     assert len(grant_pages) == 1, grant_pages
-
-
-async def test_project_check_is_skipped_only_for_the_checked_session(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app = home_space_app(db_uri, tmp_path)
-    async with _journey(app) as client:
-        source = (await create_test_session(client))["id"]
-        side = (await create_test_session(client))["id"]
-    conversations = SqlAlchemyConversationStore(db_uri)
-    conversations.set_labels(side, {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source})
-    checked: list[str] = []
-
-    def shared(_user_id: str, session: Conversation) -> bool:
-        checked.append(session.id)
-        return True
-
-    monkeypatch.setattr(session_orchestration, "project_shares_input", shared)
-    with pytest.raises(OmnigentError, match="shared with edit access"):
-        session_orchestration.require_owned_session(
-            side,
-            ALICE,
-            conversations,
-            SqlAlchemyPermissionStore(db_uri),
-            private=True,
-            owner_private=True,
-            project_checked_session_id=side,
-            grant_page_limit=3,
-        )
-    assert checked == [source]
 
 
 async def test_a_router_at_the_grant_limit_is_routed(

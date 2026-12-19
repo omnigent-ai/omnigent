@@ -1760,13 +1760,13 @@ def create_spaces_router(
                     label_keys=HOME_SESSION_LABEL_KEYS,
                     conversation_cache={conversation.id: conversation},
                     grant_page_limit=HOME_SESSION_GRANT_LIMIT,
-                    project_checked_session_id=conversation.id if project_input_checked else None,
+                    checked_project_id=conversation.project_id if project_input_checked else None,
                 )
             except (OmnigentError, ValueError):
                 return False
             return True
 
-        def can_take_actions(session_id: str) -> bool:
+        def can_take_actions(session_id: str, checked_project_id: str | None = None) -> bool:
             # The same test an agent's space call from that session must pass.
             if auth_provider is None or permission_store is None or user_id == RESERVED_USER_LOCAL:
                 return True
@@ -1778,6 +1778,7 @@ def create_spaces_router(
                     permission_store,
                     private=True,
                     owner_private=True,
+                    checked_project_id=checked_project_id,
                 )
             except (OmnigentError, ValueError):
                 return False
@@ -1785,7 +1786,12 @@ def create_spaces_router(
 
         owned_by = None if auth_provider is None else user_id
         return SessionStateReader(
-            conversation_store, can_read, owned_by, can_take_actions, can_take_home
+            conversation_store,
+            can_read,
+            owned_by,
+            can_take_actions,
+            can_take_home,
+            can_take_actions_with_project=can_take_actions,
         )
 
     def _display_names(user_ids: Sequence[str]) -> dict[str, str]:

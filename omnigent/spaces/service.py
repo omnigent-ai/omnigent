@@ -2873,13 +2873,18 @@ class SpaceService:
         """
         space, permissions = self._resolve(app_id)
         home = None if project_id is None else self._home_session(space, permissions, project_id)
+        home_id, checked_project_id = home if home is not None else (None, None)
         # A session the Home check just validated needs no second check for the registration.
-        result = self._registered_space_session(space, validated=home)
+        result = self._registered_space_session(
+            space, validated=home_id, checked_project_id=checked_project_id
+        )
         if project_id is not None:
-            result["home_session_id"] = home
+            result["home_session_id"] = home_id
         return result
 
-    def _registered_space_session(self, space: Space, *, validated: str | None = None) -> dict:
+    def _registered_space_session(
+        self, space: Space, *, validated: str | None = None, checked_project_id: str | None = None
+    ) -> dict:
         record = self._viewer_record(space)
         if record is None:
             return {"session_id": None, "version": None}
@@ -2887,7 +2892,7 @@ class SpaceService:
         if (
             isinstance(session_id, str)
             and session_id != validated
-            and not self._takes_actions(session_id)
+            and not self._takes_actions(session_id, checked_project_id=checked_project_id)
         ):
             # A deleted or archived session, or one since shared with edit access, no longer
             # takes the space's work; the next one started from the space replaces it.
@@ -2896,10 +2901,11 @@ class SpaceService:
 
     def _home_session(
         self, space: Space, permissions: SpacePermissions, project_id: str
-    ) -> str | None:
-        """The router session *project_id* routes this space's actions to for the viewer, or
-        ``None``: no router, not eligible, not a publisher, or any failure, the eligibility check
-        included. The router resolver and :meth:`SessionStateReader.home_eligible` decide it."""
+    ) -> tuple[str, str | None] | None:
+        """The Home router session and its already-checked project, or ``None`` when refused.
+
+        The resolver and :meth:`SessionStateReader.home_eligible` decide eligibility.
+        """
         if self._home_router is None or not permissions.publish:
             return None
         try:
@@ -2912,13 +2918,16 @@ class SpaceService:
             ):
                 return None
             session_id = router.id
+            checked_project_id = router.project_id if found.project_input_checked else None
         except Exception:  # noqa: BLE001 - logged; the action keeps today's routing
             _log.warning("could not resolve a Home space's router session", exc_info=True)
             return None
-        return session_id if isinstance(session_id, str) else None
+        return (session_id, checked_project_id) if isinstance(session_id, str) else None
 
-    def _takes_actions(self, session_id: str) -> bool:
-        return self.sessions is None or self.sessions.takes_actions(session_id)
+    def _takes_actions(self, session_id: str, *, checked_project_id: str | None = None) -> bool:
+        return self.sessions is None or self.sessions.takes_actions(
+            session_id, checked_project_id=checked_project_id
+        )
 
     def set_space_session(self, app_id: str, body: dict) -> dict:
         """Registers one of the sessions the viewer can read as their space session."""
