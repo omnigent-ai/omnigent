@@ -52,8 +52,13 @@ export function SpaceOpenPage() {
   const loadedRows = useContext(SidebarDataContext)?.loadedRows;
   const loadedRowsRef = useRef(loadedRows);
   // A space opened from the Spaces menu while this page is up wins, even before this page's
-  // own open starts: this page then opens nothing until the viewer retries it.
+  // own open starts: this page then opens nothing until it is navigated to again or retried.
+  // The page can stay mounted across those navigations (another space, or a menu open's
+  // fallback to this one), so each starts over.
   const supersededRef = useRef(false);
+  useEffect(() => {
+    supersededRef.current = false;
+  }, [location.key]);
   useEffect(
     () =>
       onSpaceOpenStart(() => {
@@ -108,7 +113,8 @@ export function SpaceOpenPage() {
     return () => {
       cancelled = true;
     };
-  }, [data, go, fullScreen, attempt, queryClient]);
+    // Each navigation to this page opens the space again, even when its details are cached.
+  }, [data, go, fullScreen, attempt, queryClient, location.key]);
 
   if (error === undefined) {
     return (

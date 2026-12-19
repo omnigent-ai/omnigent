@@ -278,6 +278,7 @@ export function openSpaceAtKnownSession(
   navigate: SpaceNavigate,
   { fullScreen = true, wanted }: SpaceOpenOptions = {},
 ): Promise<void> {
+  if (wanted !== undefined && !wanted()) return Promise.resolve();
   const remembered = lastOpenedBeside.get(app.id);
   const movesAtStart = settledMoveCount(app.id);
   requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen });

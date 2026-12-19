@@ -273,6 +273,41 @@ describe("Space in the sidebar", () => {
       expect(useSpaceRailRequest.getState().requested?.key).toBe(spaceRailKey("kpi"));
     });
 
+    it("shows Retry on the space's own page when a pin can't be opened beside a link page that gave way", async () => {
+      // The link page for the board waits on its details, and gives way to the pin.
+      let answerBoardDetails: (space: ReturnType<typeof spaceFixture>) => void = () => {};
+      vi.mocked(getSpace).mockImplementation(async (spaceId) =>
+        spaceId === "board"
+          ? new Promise((resolve) => {
+              answerBoardDetails = resolve;
+            })
+          : spaceFixture({ id: spaceId, name: "KPI story" }),
+      );
+      vi.mocked(linkSpaceToSession).mockRejectedValue(new Error("link refused"));
+      renderWithSpaces(
+        <>
+          <SpaceSidebarNav active={false} />
+          <Routes>
+            <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
+          </Routes>
+        </>,
+        { path: { pathname: "/space/board", state: { inApp: true } } },
+      );
+      await waitFor(() => expect(getSpace).toHaveBeenCalledWith("board", expect.anything()));
+      await clickPin("KPI story");
+      await waitFor(() => expect(answers.has("kpi")).toBe(true));
+      const firstLookup = answers.get("kpi");
+      // Its session is found, but showing the space there fails: the pin falls back to the
+      // space's own page, which the link page's component shows without having given way.
+      await act(async () => firstLookup?.("session-kpi"));
+      const location = screen.getByLabelText("location");
+      await waitFor(() => expect(location).toHaveTextContent(/^\/space\/kpi$/));
+      await waitFor(() => expect(answers.get("kpi")).not.toBe(firstLookup));
+      await act(async () => answers.get("kpi")?.("session-kpi"));
+      expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+      answerBoardDetails(spaceFixture({ id: "board" }));
+    });
+
     it.each([
       ["stays there", false, /^\/c\/elsewhere$/],
       ["comes Back", true, /^\/c\/another$/],

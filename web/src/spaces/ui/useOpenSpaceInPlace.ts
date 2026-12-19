@@ -40,6 +40,17 @@ function subscribeOpening(listener: () => void): () => void {
 
 const openingSpaceId = () => openingSpace?.spaceId ?? null;
 
+// Every move of the page, heard by each pending open. Any mounted opener reports it (the
+// sidebar's always is), so an open whose row has gone, after its own move, still hears it.
+let pageKey: string | null = null;
+const pageMoveListeners = new Set<(key: string) => void>();
+
+function notePageMove(key: string): void {
+  if (key === pageKey) return;
+  pageKey = key;
+  for (const listener of pageMoveListeners) listener(key);
+}
+
 /** Leaves any open still under way behind, for another action that moves the page. */
 export function supersedeSpaceOpens(): void {
   latestOpen += 1;
@@ -87,23 +98,27 @@ export function useOpenSpaceInPlace(): {
       current.current.mounted = false;
     };
   }, []);
-  // Each pending open hears every move of the page, so leaving it ends the open even if Back
-  // returns to the same entry before the open's answer comes.
-  const pageMoves = useRef(new Set<() => void>());
-  useEffect(() => {
-    for (const listener of pageMoves.current) listener();
-  }, [location.key]);
+  useEffect(() => notePageMove(location.key), [location.key]);
   const openingId = useSyncExternalStore(subscribeOpening, openingSpaceId, openingSpaceId);
 
   const open = useCallback(
     (spaceOrId: Space | string) => {
       const spaceId = typeof spaceOrId === "string" ? spaceOrId : spaceOrId.id;
       const startedAt = current.current.locationKey;
+      // The open owns the page it started on, then each page it moves to itself. Any other move
+      // ends it for good, even if Back returns to a page it owned before its answer comes.
+      let ownedKey = startedAt;
+      let movingItself = false;
       let left = false;
-      const onPageMove = () => {
-        if (current.current.locationKey !== startedAt) left = true;
+      const onPageMove = (key: string) => {
+        if (movingItself) {
+          movingItself = false;
+          ownedKey = key;
+        } else if (key !== ownedKey) {
+          left = true;
+        }
       };
-      pageMoves.current.add(onPageMove);
+      pageMoveListeners.add(onPageMove);
       const token = ++latestOpen;
       for (const listener of startListeners) listener();
       const latest = () => token === latestOpen;
@@ -113,16 +128,17 @@ export function useOpenSpaceInPlace(): {
       const fullScreen = current.current.isMobile || spaceOpensFullScreen(spaceId);
       setOpeningSpace({ token, spaceId });
       const settle = () => {
-        pageMoves.current.delete(onPageMove);
+        pageMoveListeners.delete(onPageMove);
         if (openingSpace?.token === token) setOpeningSpace(null);
       };
-      // Only the first move checks the page: a later one (the server naming another session)
-      // replaces the page this one opened, and the open checks for itself that it still stands.
+      // After its first move the open needs only to be the latest and not left: a later move
+      // (the server naming another session) replaces the page this one opened, from any row.
       let moved = false;
-      const wanted = () => (moved ? latest() : stillHere());
+      const wanted = () => (moved ? latest() && !left : stillHere());
       const go = (url: string) => {
         if (!wanted()) return;
         const path = appPathFromUrl(url);
+        movingItself = true;
         navigate(fullScreen ? withSpaceFullScreen(path, spaceId) : path, { replace: moved });
         moved = true;
       };
