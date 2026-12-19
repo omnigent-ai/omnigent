@@ -168,9 +168,15 @@ def fire_offset_seconds(task_id: str, window_s: float) -> int:
     return int.from_bytes(hashlib.sha256(task_id.encode("utf-8")).digest()[:8], "big") % window
 
 
-def manual_trigger_key(authorized_session_id: str | None = None) -> str:
-    """A fresh key for one Run now request; each request is its own occurrence."""
-    key = f"manual:{uuid.uuid4().hex}"
+def manual_trigger_key(
+    authorized_session_id: str | None = None, request_key: str | None = None
+) -> str:
+    """The key for one Run now request; each request is its own occurrence.
+
+    A client's *request_key* (letters, digits, ``-`` and ``_``) keeps a resent request
+    on its first occurrence; without one, every request gets a fresh key.
+    """
+    key = f"manual:{request_key or uuid.uuid4().hex}"
     return f"{key}:session:{authorized_session_id}" if authorized_session_id else key
 
 

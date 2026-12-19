@@ -84,6 +84,17 @@ describe("runScheduledTaskNow", () => {
       expect.objectContaining({ method: "POST" }),
     );
   });
+
+  it("names each request with a fresh idempotency key", async () => {
+    fetchMock.mockResolvedValue(mockResponse({ triggered: true, id: "st_1" }, { status: 202 }));
+    await runScheduledTaskNow("st_1");
+    await runScheduledTaskNow("st_1");
+    const keys = fetchMock.mock.calls.map(
+      ([, init]) => JSON.parse((init as RequestInit).body as string).idempotency_key as string,
+    );
+    expect(keys[0]).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+    expect(keys[1]).not.toBe(keys[0]);
+  });
 });
 
 describe("listScheduledTasks", () => {
