@@ -1,7 +1,4 @@
-// Parses the file and folder references agents write (markdown links, inline
-// code, prose) into candidate paths; `useFileReference` checks they exist.
 
-// ── Positions ────────────────────────────────────────────────────────────────
 
 /** A cited path with the line position split off. */
 export interface FileCitation {
@@ -13,9 +10,7 @@ export interface FileCitation {
   hasPosition: boolean;
 }
 
-// `:12`, `:12:5`, `:12-18` (hyphen or en dash), or `:580,1116` (first line kept).
 const COLON_POSITION_SUFFIX = /:(\d+)(?::(\d+)|[-–](\d+)|(?:,\d+)+)?$/;
-// `#L12`, `#L12C5`, `#L12-L18`, `#L12-18`; a range's end column is discarded.
 const HASH_POSITION_SUFFIX = /#L(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C\d+)?)?$/i;
 
 /** Splits a trailing line position off `text`, keeping the path as written. */
@@ -44,7 +39,6 @@ export function shortFileCitationLabel(text: string): string | null {
   return text.slice(slash + 1);
 }
 
-// A position written after the reference: `` `a.py` (lines 104–106) ``, `(line 7)`.
 const TRAILING_LINE_NOTE = /^\s*\((?:lines?|L)\s*(\d+)(?:\s*[-–]\s*L?(\d+))?\)/i;
 
 /** The line position a parenthesized note right after a reference cites, if any. */
@@ -57,7 +51,6 @@ export function trailingLineNote(text: string): { line: number; endLine?: number
   return { line, ...(Number.isSafeInteger(endLine) && endLine > line ? { endLine } : {}) };
 }
 
-// ── References ───────────────────────────────────────────────────────────────
 
 /** Where the reference text came from; it decides how much shape evidence is needed. */
 export type FileReferenceSource = "link" | "code" | "prose";
@@ -83,14 +76,10 @@ export interface FileReference {
   candidateFolderHints?: boolean[];
 }
 
-// Characters that mark a template or placeholder rather than a real path.
 const PLACEHOLDER = /[<>{}*?|$`\n\r\t]|…|\.\.\.$/;
 const URL_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const WINDOWS_PATH = /^[A-Za-z]:[\\/]|^\\\\/;
-// A file name: something before a dot, then an extension with a letter in it,
-// so `v1.2` and `3.14` are not names but `app.tsx` and `Dockerfile.dev` are.
 const FILE_NAME_WITH_EXTENSION = /^[^/\s][^/]*\.[A-Za-z0-9_-]*[A-Za-z][A-Za-z0-9_-]*$/;
-// A shell command that names a path (`python scripts/x.py`, `cat src/a.ts`), not a path.
 const COMMAND_PREFIX =
   /^(?:git|python3?|node|npx?|pnpm|yarn|uv|pip|cat|less|head|tail|rg|grep|sed|awk|cd|ls|mv|cp|rm|mkdir|touch|chmod|bash|sh|zsh|source|vim?|nano|code|open|make|cargo|go|just|pytest|docker|kubectl|curl|claude|codex)\s/;
 const EXTENSIONLESS_FILE_NAMES = new Set([
@@ -144,7 +133,6 @@ function fileUriPath(text: string): string | null {
   } catch {
     return null;
   }
-  // An encoded `#` or `:` belongs to the file name and must not read as a position.
   if (/[?#]/.test(path) || splitFileCitation(path).hasPosition) return null;
   return path + url.hash;
 }
@@ -168,13 +156,10 @@ export function parseFileReference(raw: string, source: FileReferenceSource): Fi
   if (source !== "link" && PLACEHOLDER.test(text)) return null;
 
   const citation = splitFileCitation(text);
-  // A `#` or `?` left after the position is a URL fragment or query, not a file.
   if (/[?#]/.test(citation.path)) return null;
   const folderHint = citation.path.length > 1 && citation.path.endsWith("/");
   const path = citation.path.replace(/(.)\/+$/, "$1");
   if (!path || path === "/" || path === "~" || path === "." || path === "..") return null;
-  // A segment that starts or ends with whitespace is prose or a command line
-  // (`see docs`, `a / b`), never a real directory name.
   const segments = path.split("/");
   if (segments.some((segment) => segment !== segment.trim())) return null;
   if (source !== "link" && /(^|\s)(?:-{1,2}\w|--(?=\s|$))/.test(path)) return null; // command flags
@@ -189,14 +174,10 @@ export function parseFileReference(raw: string, source: FileReferenceSource): Fi
   }
   if (source === "prose") {
     if (/\s/.test(path) && !anchored) return null;
-    // Slash-words (`pub/sub`, `ALB/NLB`), fractions (`1/2`) and routes
-    // (`/merge`) need an extension, a trailing slash or a position to count.
     const strong = folderHint || citation.hasPosition || looksLikeFileName(fileName);
-    // A path that runs through spaces must end like a file to be told apart from prose.
     if (!strong && (/\s/.test(path) || !(anchored && segments.filter(Boolean).length >= 3))) {
       return null;
     }
-    // A bare word with a dot (`19.x`, `e.g`, `example.com`) needs a known extension.
     if (!hasDirectory && !EXTENSIONLESS_FILE_NAMES.has(fileName) && !hasKnownExtension(fileName)) {
       return null;
     }
@@ -232,7 +213,6 @@ function hasKnownExtension(name: string): boolean {
   return !!extension && KNOWN_FILE_EXTENSIONS.has(extension);
 }
 
-// Extensions common enough in agent replies that a bare `name.ext` is a file.
 const KNOWN_FILE_EXTENSIONS = new Set(
   (
     "ts tsx js jsx mjs cjs py pyi rs go java kt kts scala swift m mm c cc cpp h hpp cs rb php " +
@@ -242,7 +222,6 @@ const KNOWN_FILE_EXTENSIONS = new Set(
   ).split(" "),
 );
 
-// ── Prose ────────────────────────────────────────────────────────────────────
 
 /** A reference found in a run of prose, with the longest text it could span. */
 export interface ProseFileReference {
@@ -256,11 +235,9 @@ export interface ProseFileReference {
   extents: { end: number; reference: FileReference }[];
 }
 
-// Wrapping punctuation that is never part of a path at its edges.
 const LEADING_WRAPPERS = /^[("'[“‘<]+/;
 const TRAILING_PUNCTUATION = /[.,;:!?"'”’>\]]+$/;
 const MAX_SPACE_EXTENSIONS = 6;
-// Punctuation at the end of a word that closes the clause a path could run through.
 const CLAUSE_END = /[.,;:!?)"'”’]$/;
 
 function trimToken(token: string): { offset: number; text: string } {
@@ -269,11 +246,9 @@ function trimToken(token: string): { offset: number; text: string } {
   for (;;) {
     const before = text;
     text = text.replace(TRAILING_PUNCTUATION, "");
-    // A closing paren belongs to the path only when the path opened one.
     if (text.endsWith(")") && countOf(text, "(") < countOf(text, ")")) text = text.slice(0, -1);
     if (text === before) break;
   }
-  // `notes.md:12:` keeps its position; a bare trailing colon was punctuation.
   return { offset: lead, text };
 }
 
@@ -344,8 +319,6 @@ export function findProseFileReferences(text: string): ProseFileReference[] {
     const reference = parseFileReference(token, "prose");
     const extents: ProseFileReference["extents"] = [];
     if (/^(?:\/|~\/|\.\.?\/)/.test(token) && !CLAUSE_END.test(tokens[index].raw)) {
-      // Offer the spaced extensions of an anchored path, longest first. They
-      // stop at a line break or at punctuation that ends a clause.
       let last = index;
       while (
         last + 1 < tokens.length &&
@@ -363,7 +336,6 @@ export function findProseFileReferences(text: string): ProseFileReference[] {
     if (reference) extents.push({ end: start + token.length, reference });
     if (!extents.length) continue;
     found.push({ start, extents });
-    // Skip the tokens the longest extent covers.
     while (index + 1 < tokens.length && tokens[index + 1].start < extents[0].end) index += 1;
   }
   return found;

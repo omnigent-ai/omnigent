@@ -1,5 +1,3 @@
-// Resolves a parsed file reference against the session's filesystem; it links
-// only once a candidate is found to exist.
 
 import { useEffect } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
@@ -117,8 +115,6 @@ export function useFileReference(
   const sandboxResumable = useWorkspaceSandboxResumable();
 
   const candidates = reference?.candidates ?? [];
-  // A miss counts only from a listing fetched after this reference first rendered:
-  // an earlier mention may have cached the directory before the agent wrote the file.
   const renderedAt = firstRenderedAt(`${conversationId}\n${candidates.join("\n")}`);
   const resolutions = candidates.map((candidate) =>
     resolveReferenceCandidate(candidate, root, home),
@@ -126,17 +122,14 @@ export function useFileReference(
   const resolvedPaths = resolutions.map((resolution) =>
     resolution && resolution !== "pending" ? resolution.path : null,
   );
-  // A folder can't be in the changed list, and an outside path is never a change.
   const folderHintAt = (index: number) =>
     reference?.candidateFolderHints?.[index] ?? reference?.folderHint ?? false;
   const changed = resolvedPaths.map(
     (path, index) => !folderHintAt(index) && !!path && !path.startsWith("/") && isChangedPath(path),
   );
   const firstChanged = changed.indexOf(true);
-  // Without a session nothing can be listed, so the changed list is the only evidence.
   const checking = !!openFile && serveable !== false && !!conversationId;
 
-  // Only candidates tried before the first changed one need a listing.
   const listings = useQueries({
     queries: resolvedPaths.map((path, index) =>
       workspaceDirListingQuery(
@@ -147,8 +140,6 @@ export function useFileReference(
     ),
   });
 
-  // Walk candidates in order: the first found wins, but only once every
-  // earlier candidate is known to be missing, so a link never switches target.
   let winner = -1;
   let winnerKind: "file" | "folder" = "file";
   let undecided = false;
@@ -165,10 +156,8 @@ export function useFileReference(
     }
     const query = listings[index];
     let state = candidateState(query.isSuccess ? query.data : null, resolution.path);
-    // A listing that can't run leaves the changed list as the only evidence.
     if (state === "pending" && !checking) continue;
     if (state === "missing" && missIsOutdated(query, renderedAt)) state = "pending";
-    // A path written with a trailing slash can only name a folder.
     if (state === "file" && folderHintAt(index)) state = "missing";
     if (state === "pending") {
       undecided = true;
@@ -182,7 +171,6 @@ export function useFileReference(
   const anyResolved = resolvedPaths.some((path) => path !== null);
   const allMissing = winner < 0 && !undecided && anyResolved;
 
-  // Fallback: a workspace search for a file whose path ends in the candidate.
   const searchable =
     !!reference && options.search !== false && allMissing && checking && worthSearching(reference);
   const searchTerms = searchable ? searchSuffixes(resolvedPaths) : [];
@@ -191,10 +179,7 @@ export function useFileReference(
     queryKey: ["file-reference-search", conversationId, searchName],
     queryFn: ({ signal }) =>
       fetchWorkspaceFileSearch(conversationId!, searchName, "", "", "", signal),
-    // The changed-files list may still name the file, so wait for it before searching.
     enabled: searchable && !!searchName && !!conversationId && !changedPathsLoading,
-    // A cited file rarely moves mid-conversation; re-searching on every remount
-    // (scrolling history) would rescan the workspace for each bare file name.
     staleTime: 5 * 60_000,
   });
   let searchMatch: string | null = null;
@@ -211,15 +196,12 @@ export function useFileReference(
       );
       const complete = !result.truncated && !result.hasMore;
       if (matches.length === 1 && complete) searchMatch = matches[0].path;
-      // Only a complete, fresh search that found nothing proves the file is missing;
-      // several matches are ambiguous, not missing.
       else if (matches.length || !complete || missIsOutdated(search, renderedAt)) {
         searchPending = true;
       }
     }
   }
 
-  // Re-check an outdated miss; a hit stays cached.
   const outdated = listings
     .map((query, index) => {
       const path = resolvedPaths[index];
@@ -296,13 +278,10 @@ export function useFileReference(
   }
   if (undecided || searchPending) return { ...base, status: "pending", open: null };
   if (!anyResolved) return { ...base, status: "invalid", open: null };
-  // Checks that never ran (no session, or a workspace that can't be served)
-  // haven't verified anything.
   if (!checking) return { ...base, status: "pending", open: null };
   return { ...base, status: "missing", open: null };
 }
 
-// When each reference first rendered, so remounting it while scrolling doesn't re-check it.
 const firstRendered = new Map<string, number>();
 
 function firstRenderedAt(key: string): number {

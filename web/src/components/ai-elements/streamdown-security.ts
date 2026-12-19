@@ -74,11 +74,8 @@ const PARKED_GITHUB_VIDEO_TAG = "omnigent-github-video";
 export const WORKSPACE_FILE_LINK_ATTR = "data-omnigent-file";
 export const WORKSPACE_IMAGE_ATTR = "data-omnigent-image";
 const PARKED_WORKSPACE_IMAGE_TAG = "omnigent-workspace-image";
-// A file reference found in prose, rendered by the chat's file-reference component.
 export const PROSE_FILE_REFERENCE_TAG = "omnigent-file-ref";
-// On that element: the lengths of the ways the reference could end, longest first.
 export const PROSE_FILE_REFERENCE_ENDS_ATTR = "data-omnigent-ref-ends";
-// On an inline code span: a `(lines 10–12)` position written right after it.
 export const INLINE_CODE_LINE_NOTE_ATTR = "data-omnigent-line";
 
 // A protocol, protocol-relative or in-page href, never a workspace file. A `:12`
@@ -289,7 +286,6 @@ function decodeFilePath(path: string): string {
   return splitWorkspaceFileCitation(decoded).hasPosition ? path : decoded;
 }
 
-// Elements whose text is never scanned for prose file references.
 const NO_PROSE_REFERENCES = new Set([
   "a",
   "code",

@@ -1386,7 +1386,6 @@ describe("a link to a changed file while the changed-files list loads", () => {
         </FileViewerContext.Provider>
       </QueryClientProvider>
     );
-    // The listing of src/ answers first and doesn't contain the file.
     fetchMock.mockResolvedValue(jsonResponse({ object: "list", data: [], has_more: false }));
     const { rerender } = render(tree({ ...FILE_VIEWER_WITH_SESSION, changedPathsLoading: true }));
     await waitFor(() =>

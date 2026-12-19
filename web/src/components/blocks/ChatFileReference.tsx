@@ -1,5 +1,3 @@
-// Renders file and folder references in chat markdown as links that open the
-// FileViewer, or the Files tree for a folder.
 
 import type React from "react";
 import { useMemo } from "react";
@@ -39,14 +37,9 @@ import { MessageVideo } from "./MessageVideo";
 import { isVideoFile } from "@/lib/video";
 import { useFileViewerConversationId, useWorkspacePaths } from "@/shell/FileViewerContext";
 
-// Streamdown hands each component override the source hast node alongside the
-// element's own props; spread onto a DOM element it renders node="[object Object]".
 export type WithHastNode<T> = T & { node?: unknown };
 
-// Streamdown's own anchor styling. index.css keys the pointer cursor and the
-// table-cell `overflow-wrap` rule on the `data-streamdown="link"` attribute.
 export const STREAMDOWN_LINK_CLASS = "wrap-anywhere font-medium text-link underline";
-// A dotted underline marks "opens in the app" apart from a link that leaves it.
 const FILE_LINK_CLASS = cn(STREAMDOWN_LINK_CLASS, "decoration-dotted underline-offset-2");
 
 /** Keyboard activation for a non-button element given `role="button"`. */
@@ -95,8 +88,6 @@ export function InlineCodeFileReference({
 
   if (open) {
     const shortLabel = shortFileCitationLabel(text);
-    // An inline <code>, not a <button>: a button is an atomic inline-block,
-    // so a long path couldn't wrap across lines.
     return (
       <code
         role="button"
@@ -116,7 +107,6 @@ export function InlineCodeFileReference({
       </code>
     );
   }
-  // Streamdown's default inline-code styling, so non-path code looks unchanged.
   return (
     <code
       className={cn("rounded bg-muted px-1.5 py-0.5 font-mono text-ui", className)}
@@ -145,16 +135,13 @@ export function ProseFileReference({
   }, [text, ends]);
   const reference = merged?.reference ?? null;
   const resolved = useFileReference(reference, {
-    // Searching for a bare prose word is too noisy; a directory or position is evidence.
     search:
       !!reference &&
       new Set(merged?.candidateLengths).size === 1 &&
       (reference.hasDirectory || reference.citation.hasPosition),
   });
   if (!merged) return children;
-  // While a longer extent may still win, the tail can't be read on its own yet.
   if (!resolved.open && resolved.status === "pending") return children;
-  // Unlinked, only the shortest extent is spent; the rest may hold other references.
   const length = resolved.open
     ? resolved.candidateIndex >= 0
       ? merged.candidateLengths[resolved.candidateIndex]
@@ -237,9 +224,7 @@ export function MarkdownFileLink({
 }: Omit<React.ComponentPropsWithoutRef<"a">, "href"> & { path: string }) {
   const reference = useMemo(() => parseFileReference(path, "link"), [path]);
   const resolved = useFileReference(reference, { openWhileAsleep: true });
-  // A destination the parser rejects (`/`, `..`) is still copied as written.
   const copyPath = resolved.copyPath || path;
-  // File actions need a path the resolver accepted; anything else only copies the text.
   const targetPath = resolved.path || null;
   const conversationId = useFileViewerConversationId();
   const { root, home } = useWorkspacePaths();
@@ -275,7 +260,6 @@ export function MarkdownFileLink({
         </FileLinkContextMenu>
       );
     }
-    // Not verified yet, or a folder with no Files tree to show it.
     return (
       <FileLinkContextMenu
         copyPath={copyPath}
@@ -290,8 +274,6 @@ export function MarkdownFileLink({
     );
   }
 
-  // Link text that spells out the linked file and position shows just its name;
-  // a descriptive label, or text citing a different place, is kept as written.
   const linkText = typeof children === "string" ? children : null;
   const shortLabel =
     linkText && citesSamePlace(linkText, path, resolved, root, home)
@@ -440,7 +422,6 @@ function FileLinkMenuItems({
   target: FileCommandTarget;
   onOpen: (() => void) | null;
 }) {
-  // Opening from the menu keeps the link's cited line.
   const { commands, run } = useFileCommandsForTarget(target, { onOpen });
   return commands.map((command) => (
     <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={ContextMenuItem} />

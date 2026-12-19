@@ -1,5 +1,3 @@
-// The shapes here come from Claude Code and Codex replies and their system
-// prompts' file-reference rules; see the header of fileReferences.ts.
 
 import { describe, expect, it } from "vitest";
 import {
