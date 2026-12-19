@@ -11,7 +11,7 @@ import base64
 import json
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -24,6 +24,7 @@ from omnigent.server.routes.connections_harness_logins import (
     create_connections_harness_login_router,
 )
 from omnigent.server.routes.host_credentials import create_host_credentials_router
+from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
 
 
 class SecretBox:  # fake SecretCipher: key- and context-bound
@@ -80,9 +81,11 @@ def _codex_token(workspace_id: str, plan_type: str = "enterprise") -> str:
 
 
 def _app(
-    db_uri: str, config: HarnessLoginConfig
+    db_uri: str, config: HarnessLoginConfig, cipher: object | None = None
 ) -> tuple[TestClient, HarnessLoginConnectionStore]:
-    store = HarnessLoginConnectionStore(db_uri, SecretBox("enc"), provider=config.cli)
+    store = HarnessLoginConnectionStore(
+        db_uri, cipher if cipher is not None else SecretBox("enc"), provider=config.cli
+    )
     app = FastAPI()
     setattr(app.state, f"{config.cli}_store", store)
     setattr(app.state, f"{config.cli}_client", config)
@@ -353,7 +356,7 @@ class _HarnessCase:
 
 
 def _iso(offset_seconds: float) -> str:
-    return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).isoformat()
+    return (datetime.now(UTC) + timedelta(seconds=offset_seconds)).isoformat()
 
 
 def _harness_cases() -> list[_HarnessCase]:
@@ -396,9 +399,7 @@ def _harness_cases() -> list[_HarnessCase]:
             access_token="claude-access",
             secret_material="claude-refresh-secret",
             good_credential={"claudeAiOauth": claude_oauth},
-            personal_credential={
-                "claudeAiOauth": {**claude_oauth, "subscriptionType": "max"}
-            },
+            personal_credential={"claudeAiOauth": {**claude_oauth, "subscriptionType": "max"}},
             expired_credential={
                 "claudeAiOauth": {**claude_oauth, "expiresAt": (time.time() - 3600) * 1000}
             },
@@ -517,7 +518,7 @@ def test_unverifiable_or_wrong_tenant_fails_closed(db_uri: str, case: _HarnessCa
         assert store.get("alice@example.com") is None
 
     # Verifier attesting a tenant outside the allowlist: rejected for all.
-    wrong = {key: "not-allowed" for key in case.attested_tenant}
+    wrong = dict.fromkeys(case.attested_tenant, "not-allowed")
     client2, store2 = _app(db_uri, _case_config(case, attested=wrong))
     bob = {"x-test-user": "bob@example.com"}
     response2 = client2.post(
@@ -551,9 +552,7 @@ def test_expired_credential_vends_connected_false(db_uri: str, case: _HarnessCas
 
 
 @pytest.mark.parametrize("case", _harness_cases(), ids=lambda c: c.cli)
-def test_flag_off_and_allowlist_tightening_every_harness(
-    db_uri: str, case: _HarnessCase
-) -> None:
+def test_flag_off_and_allowlist_tightening_every_harness(db_uri: str, case: _HarnessCase) -> None:
     config = _case_config(case)
     client, _store = _app(db_uri, config)
     assert (
@@ -565,7 +564,7 @@ def test_flag_off_and_allowlist_tightening_every_harness(
         == 200
     )
     # Operator tightens the allowlist: vending stops for existing connections.
-    config.allowlists = {field: ("someone-else",) for field in case.allowlists}
+    config.allowlists = dict.fromkeys(case.allowlists, ("someone-else",))
     vend = client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST)
     assert vend.json() == {"connected": False}
     # Flag off: routes 404 and vending stops.
@@ -610,4 +609,36 @@ def test_connect_rejects_unparseable_expiry(db_uri: str) -> None:
         headers=_ALICE,
     )
     assert response.status_code == 422
+    assert store.get("alice@example.com") is None
+
+
+class _KmsWithoutEnvelopeWrites(SecretBox):
+    """Fake cipher modelling KMS with envelope writes off (>4 KB refused)."""
+
+    def encrypt(self, plaintext: str, *, context) -> str:
+        if len(plaintext.encode("utf-8")) > 4096:
+            raise SecretTooLargeError(
+                "Credential exceeds the KMS limit of 4096 serialized bytes. "
+                "Ask your administrator to enable KMS envelope encryption or "
+                "configure Vault Transit for larger credentials."
+            )
+        return super().encrypt(plaintext, context=context)
+
+
+def test_connect_large_login_on_kms_without_envelope_writes_is_422(db_uri: str) -> None:
+    config = HarnessLoginConfig(
+        cli="codex",
+        provider_names=("codex-enterprise",),
+        allowlists={"allowed_workspace_ids": ("ws-example",)},
+    )
+    client, store = _app(db_uri, config, cipher=_KmsWithoutEnvelopeWrites("enc"))
+    # Pad the JWT so the stored secret exceeds the KMS direct-encrypt limit.
+    token = _codex_token("ws-example") + "x" * 5000
+    response = client.post(
+        "/v1/connections/codex/connect",
+        json={"credential": {"access_token": token}},
+        headers=_ALICE,
+    )
+    assert response.status_code == 422
+    assert "envelope" in response.json()["detail"]
     assert store.get("alice@example.com") is None

@@ -2,9 +2,10 @@
 
 On a shared server, each user connects their own enterprise harness
 logins (Codex, Claude Code, Antigravity, GitHub Copilot) once in
-**Settings → Harnesses**. Logins are stored envelope-encrypted per user
-(KMS/Vault), refreshed server-side, and vended access-token-only to
-server-launched sessions (managed sandbox, shared host, remote runner).
+**Settings → Harnesses**. Logins are stored encrypted per user in the
+credential store (KMS or Vault Transit), refreshed server-side, and
+vended access-token-only to server-launched sessions (managed sandbox,
+shared host, remote runner).
 Own-host local logins are untouched. The feature is behind the
 default-off `harness_logins` flag.
 
@@ -41,6 +42,14 @@ providers:
 The credential store needs an encryption key
 (`OMNIGENT_CREDENTIAL_KMS_KEY_ID` or `OMNIGENT_CREDENTIAL_VAULT_KEY`
 with `VAULT_ADDR` / `VAULT_TOKEN`).
+
+Harness-login blobs routinely exceed 4 KB. On KMS, storing one needs
+envelope encryption: enable the `kms_envelope_writes` feature (after
+the reader-first rollout in `designs/FEATURE_FLAGS.md`) and grant the
+server `kms:GenerateDataKey` on the credential key; without it,
+connecting a large login is rejected with an explanatory error. Vault
+Transit has no 4 KB limit, so a Vault deployment needs no extra flag
+or permission for large logins.
 
 With only this configured, users connect by pasting credentials
 manually in Settings → Harnesses.

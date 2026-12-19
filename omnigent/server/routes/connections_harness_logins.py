@@ -32,6 +32,7 @@ from omnigent.server.harness_logins import (
     parse_and_validate_connect,
 )
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
 
 _logger = logging.getLogger(__name__)
 
@@ -129,9 +130,15 @@ def create_connections_harness_login_router(
         except HarnessLoginError as exc:
             _logger.warning("harness login connect rejected: provider=%s user=%s", cli, user_id)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        connection = await asyncio.to_thread(
-            store.upsert, user_id, secret=secret, metadata=metadata
-        )
+        try:
+            connection = await asyncio.to_thread(
+                store.upsert, user_id, secret=secret, metadata=metadata
+            )
+        except SecretTooLargeError as exc:
+            # KMS without envelope writes cannot store a >4 KB login;
+            # surface the operator action instead of a 500.
+            _logger.warning("harness login too large to store: provider=%s user=%s", cli, user_id)
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         _logger.info("harness login connected: provider=%s user=%s", cli, user_id)
         return {
             "connected": True,
@@ -219,9 +226,13 @@ def create_connections_harness_login_router(
         for key, value in attested.items():
             tenant.setdefault(key, value)
         metadata["tenant"] = tenant
-        connection = await asyncio.to_thread(
-            store.upsert, user_id, secret=secret, metadata=metadata
-        )
+        try:
+            connection = await asyncio.to_thread(
+                store.upsert, user_id, secret=secret, metadata=metadata
+            )
+        except SecretTooLargeError as exc:
+            _logger.warning("harness login too large to store: provider=%s user=%s", cli, user_id)
+            return {**attempt, "state": "failed", "error": str(exc)}
         _logger.info("harness login connected via broker: provider=%s user=%s", cli, user_id)
         return {
             **attempt,

@@ -11,10 +11,7 @@ is reachable. Requires a Transit key created with ``derived=true``.
 
 from __future__ import annotations
 
-import base64
-import json
 import os
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -188,129 +185,76 @@ def test_autodetect_single_then_ambiguous(monkeypatch: pytest.MonkeyPatch) -> No
         build_secret_cipher()
 
 
-# ── Envelope encryption against a FAKE Vault Transit client (no server) ─────
-
-
 class _FakeTransit:
-    """In-memory Transit stand-in: decrypt succeeds only under the same
-    key name and derived context, else raises hvac's ``InvalidRequest`` with
-    the ``message authentication failed`` Transit reports for a MAC failure."""
+    """In-memory Vault Transit stand-in (not a live Vault).
+
+    Mirrors the derived-key contract the cipher relies on: a ciphertext
+    decrypts only under the same ``context`` it was encrypted with, and a
+    mismatch raises the same ``InvalidRequest`` a real Transit returns.
+    Records plaintext sizes so tests can assert the whole secret went in
+    one call.
+    """
 
     def __init__(self) -> None:
-        self.store: dict[str, tuple[str, str, str]] = {}
-        self.plaintext_lengths: list[int] = []
+        self.store: dict[str, tuple[str | None, str]] = {}
+        self.plaintext_sizes: list[int] = []
         self._n = 0
 
     def encrypt_data(
-        self, *, name: str, mount_point: str, plaintext: str, context: str
-    ) -> dict[str, Any]:
-        self.plaintext_lengths.append(len(base64.b64decode(plaintext)))
+        self, *, name: str, mount_point: str, plaintext: str, context: str | None = None
+    ) -> Any:
+        import base64
+
+        self.plaintext_sizes.append(len(base64.b64decode(plaintext)))
         self._n += 1
         ciphertext = f"vault:v1:fake-{self._n}"
-        self.store[ciphertext] = (name, context, plaintext)
+        self.store[ciphertext] = (context, plaintext)
         return {"data": {"ciphertext": ciphertext}}
 
     def decrypt_data(
-        self, *, name: str, mount_point: str, ciphertext: str, context: str
-    ) -> dict[str, Any]:
+        self, *, name: str, mount_point: str, ciphertext: str, context: str | None = None
+    ) -> Any:
         import hvac.exceptions as vexc
 
         entry = self.store.get(ciphertext)
-        if entry is None or entry[0] != name or entry[1] != context:
+        if entry is None or entry[0] != context:
             raise vexc.InvalidRequest("message authentication failed")
-        return {"data": {"plaintext": entry[2]}}
+        return {"data": {"plaintext": entry[1]}}
 
 
-def _make_fake_vault(key_name: str = "cred-key") -> tuple[VaultSecretCipher, _FakeTransit]:
-    pytest.importorskip("hvac")  # decrypt imports hvac.exceptions for error typing
-    transit = _FakeTransit()
-    client = SimpleNamespace(secrets=SimpleNamespace(transit=transit))
-    return VaultSecretCipher(key_name, client=client), transit
+class _FakeHvacClient:
+    """Minimal hvac.Client shape: only ``secrets.transit`` is used."""
+
+    def __init__(self) -> None:
+        self.transit = _FakeTransit()
+        self.secrets = type("Secrets", (), {"transit": self.transit})()
 
 
-def _tamper_envelope_field(ciphertext: str, field: str) -> str:
-    """Flip one byte of a base64 envelope header field, keeping the format valid."""
-    assert ciphertext.startswith("osenv1:")
-    header = json.loads(base64.urlsafe_b64decode(ciphertext.removeprefix("osenv1:")))
-    raw = bytearray(base64.b64decode(header[field]))
-    raw[0] ^= 0xFF
-    header[field] = base64.b64encode(bytes(raw)).decode("ascii")
-    encoded = base64.urlsafe_b64encode(json.dumps(header).encode()).decode("ascii")
-    return f"osenv1:{encoded}"
+def test_vault_large_harness_login_blob_roundtrips_without_envelope() -> None:
+    """A >4 KB harness-login blob stores via Vault with no envelope/flag.
 
+    Transit has no 4096-byte limit (unlike KMS Encrypt), so the cipher
+    must pass the whole blob in one call and bind it to the row context:
+    another user/provider reads as disconnected, never wrong plaintext.
+    Uses the labelled fake above, not a live Vault.
+    """
+    pytest.importorskip("hvac")
+    import json
 
-def test_fake_vault_large_secret_roundtrip_and_transit_only_sees_data_key() -> None:
-    cipher, transit = _make_fake_vault()
-    secret = "s" * (64 * 1024)
-    ct = cipher.encrypt(secret, context=CTX_ALICE)
-    assert ct.startswith("osenv1:")
-    assert cipher.decrypt(ct, context=CTX_ALICE) == secret
-    assert cipher.decrypt(ct, context=CTX_BOB) is None
-    assert transit.plaintext_lengths == [32]
-
-
-def test_fake_vault_small_secret_roundtrip() -> None:
-    cipher, _transit = _make_fake_vault()
-    ct = cipher.encrypt("small", context=CTX_ALICE)
-    assert ct.startswith("osenv1:")
-    assert cipher.decrypt(ct, context=CTX_ALICE) == "small"
-
-
-def test_fake_vault_legacy_osvault_ciphertext_still_decrypts() -> None:
-    # Pre-envelope rows: direct Transit encryption, ``osvault:<key>:<transit>``.
-    cipher, transit = _make_fake_vault()
-    from omnigent.stores.credential_store.vault_cipher import _context_b64
-
-    resp = transit.encrypt_data(
-        name="cred-key",
-        mount_point="transit",
-        plaintext=base64.b64encode(b"legacy-secret").decode("ascii"),
-        context=_context_b64(CTX_ALICE),
+    client = _FakeHvacClient()
+    cipher = VaultSecretCipher("omnigent-cred", client=client)
+    blob = json.dumps(
+        {"access_token": "a" * 3000, "refresh_token": "r" * 3000, "expires_at": 1893456000}
     )
-    key_b64 = base64.urlsafe_b64encode(b"cred-key").decode("ascii")
-    legacy = f"osvault:{key_b64}:{resp['data']['ciphertext']}"
-    assert cipher.decrypt(legacy, context=CTX_ALICE) == "legacy-secret"
-    assert cipher.decrypt(legacy, context=CTX_BOB) is None
-
-
-@pytest.mark.parametrize("field", ["ciphertext", "nonce"])
-def test_fake_vault_tampered_envelope_returns_none(field: str) -> None:
-    cipher, _transit = _make_fake_vault()
-    ct = cipher.encrypt("secret", context=CTX_ALICE)
-    assert cipher.decrypt(_tamper_envelope_field(ct, field), context=CTX_ALICE) is None
-
-
-def test_fake_vault_tampered_or_swapped_wrapped_key_returns_none() -> None:
-    cipher, _transit = _make_fake_vault()
-    first = cipher.encrypt("first-secret", context=CTX_ALICE)
-    second = cipher.encrypt("second-secret", context=CTX_ALICE)
-
-    def header_of(ct: str) -> dict[str, Any]:
-        return json.loads(base64.urlsafe_b64decode(ct.removeprefix("osenv1:")))
-
-    def with_wrapped_key(ct: str, wrapped_key: str) -> str:
-        header = header_of(ct)
-        header["wrapped_key"] = wrapped_key
-        return "osenv1:" + base64.urlsafe_b64encode(json.dumps(header).encode()).decode("ascii")
-
-    # Unknown Transit ciphertext -> MAC failure -> None.
-    assert cipher.decrypt(with_wrapped_key(first, "vault:v1:fake-999"), context=CTX_ALICE) is None
-    # Same row identity, so the swapped key unwraps — the GCM tag must still fail.
-    swapped = with_wrapped_key(first, header_of(second)["wrapped_key"])
-    assert cipher.decrypt(swapped, context=CTX_ALICE) is None
-
-
-def test_fake_vault_key_repoint_raises_before_transit() -> None:
-    cipher, transit = _make_fake_vault()
-    ct = cipher.encrypt("secret", context=CTX_ALICE)
-    client = SimpleNamespace(secrets=SimpleNamespace(transit=transit))
-    repointed = VaultSecretCipher("other-key", client=client)
-    with pytest.raises(ValueError):
-        repointed.decrypt(ct, context=CTX_ALICE)
-
-
-def test_fake_vault_corrupt_envelope_returns_none() -> None:
-    cipher, _transit = _make_fake_vault()
-    assert cipher.decrypt("osenv1:not-valid!!", context=CTX_ALICE) is None
-    empty_header = "osenv1:" + base64.urlsafe_b64encode(b"{}").decode("ascii")
-    assert cipher.decrypt(empty_header, context=CTX_ALICE) is None
+    assert len(blob.encode("utf-8")) > 4096
+    ctx = {
+        "workspace_id": "0",
+        "user_id": "alice@example.com",
+        "provider": "codex",
+        "account_id": "",
+    }
+    ciphertext = cipher.encrypt(blob, context=ctx)
+    assert client.transit.plaintext_sizes == [len(blob.encode("utf-8"))]
+    assert cipher.decrypt(ciphertext, context=ctx) == blob
+    assert cipher.decrypt(ciphertext, context={**ctx, "user_id": "bob@example.com"}) is None
+    assert cipher.decrypt(ciphertext, context={**ctx, "provider": "claude"}) is None
