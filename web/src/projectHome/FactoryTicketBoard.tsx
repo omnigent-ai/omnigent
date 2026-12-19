@@ -2044,6 +2044,7 @@ function LanePageLoader({
   // Each user scroll toward the end permits one page, even if the sentinel stays visible.
   const budget = useRef<AutoLoadBudget>({ scope: "lane", count: 0 });
   const [scrollEpoch, setScrollEpoch] = useState(0);
+  const [controlFocused, setControlFocused] = useState(false);
   const [scrollMeasurement, setScrollMeasurement] = useState<{
     data: typeof query.data;
     updatedAt: number;
@@ -2079,18 +2080,23 @@ function LanePageLoader({
     const root = scrollRoot.current;
     if (!root || !query.hasNextPage || query.isError) return;
     let previousScrollTop = root.scrollTop;
-    let userInputPending = false;
+    let userInputAt: number | null = null;
     const inputEvents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
     const recordUserInput = () => {
-      userInputPending = true;
+      userInputAt = performance.now();
     };
     const resumeLoading = () => {
       const movedTowardEnd = root.scrollTop > previousScrollTop;
       previousScrollTop = root.scrollTop;
-      if (!movedTowardEnd) return;
-      const followsUserInput = userInputPending;
-      userInputPending = false;
-      if (!followsUserInput || query.isFetching || budget.current.count === 0) return;
+      const followsUserInput = userInputAt !== null && performance.now() - userInputAt < 1000;
+      userInputAt = null;
+      if (
+        !movedTowardEnd ||
+        !followsUserInput ||
+        query.isFetchingNextPage ||
+        budget.current.count === 0
+      )
+        return;
       budget.current.count = 0;
       setScrollEpoch((value) => value + 1);
     };
@@ -2102,7 +2108,9 @@ function LanePageLoader({
       for (const event of inputEvents) root.removeEventListener(event, recordUserInput);
       root.removeEventListener("scroll", resumeLoading);
     };
-  }, [scrollRoot, query.hasNextPage, query.isError, query.isFetching]);
+  }, [scrollRoot, query.hasNextPage, query.isError, query.isFetchingNextPage]);
+  const actionAvailable = query.hasNextPage && !query.isFetching && !query.isError;
+  const visibleFallback = !canScroll && actionAvailable && budget.current.count > 0;
   return (
     <>
       {query.isError && query.data !== undefined && (
@@ -2129,22 +2137,24 @@ function LanePageLoader({
         </p>
       )}
       {query.hasNextPage && !query.isError && (
-        <>
-          <div ref={sentinelRef} aria-hidden="true" className="h-px shrink-0" />
-          {!canScroll && !query.isFetching && budget.current.count > 0 && (
-            <Button
-              variant="ghost"
-              size="xs"
-              className="mt-1 self-start text-muted-foreground"
-              onClick={() => {
-                budget.current.count = 1;
-                load(false);
-              }}
-            >
-              Show more
-            </Button>
-          )}
-        </>
+        <div ref={sentinelRef} aria-hidden="true" className="h-px shrink-0" />
+      )}
+      {(query.hasNextPage || controlFocused) && (
+        <button
+          type="button"
+          className={`${visibleFallback ? "mt-1 underline underline-offset-2 " : "sr-only "}self-start rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+          aria-disabled={!actionAvailable}
+          aria-busy={query.isFetching}
+          onFocus={() => setControlFocused(true)}
+          onBlur={() => setControlFocused(false)}
+          onClick={() => {
+            if (!actionAvailable) return;
+            budget.current.count = 1;
+            load(false);
+          }}
+        >
+          {query.hasNextPage ? "Show more tickets" : "All tickets shown"}
+        </button>
       )}
     </>
   );

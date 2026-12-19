@@ -10396,6 +10396,7 @@ describe("Factory board retained state", () => {
       let nextPageUnavailable = true;
       let releasePage: (() => void) | undefined;
       let holdPage = true;
+      let releaseManualPage: (() => void) | undefined;
       const recorded = serve({
         owned: true,
         level: LEVEL_MANAGE,
@@ -10418,8 +10419,8 @@ describe("Factory board retained state", () => {
               releasePage = () => resolve([500, {}]);
             });
           }
-          if (path.endsWith("/tickets"))
-            return [
+          if (path.endsWith("/tickets")) {
+            const reply: Reply = [
               200,
               {
                 data: [
@@ -10445,6 +10446,13 @@ describe("Factory board retained state", () => {
                     : "lane-next",
               },
             ];
+            if (last && !filtered) {
+              return new Promise((resolve) => {
+                releaseManualPage = () => resolve(reply);
+              });
+            }
+            return reply;
+          }
           if (path.endsWith("/read-state"))
             return [
               200,
@@ -10460,7 +10468,12 @@ describe("Factory board retained state", () => {
       Object.defineProperties(scrollBox, {
         scrollHeight: {
           configurable: true,
-          get: () => (within(lane).queryByRole("button", { name: "Show more" }) ? 620 : 590),
+          get: () =>
+            within(lane)
+              .queryByRole("button", { name: "Show more tickets" })
+              ?.classList.contains("sr-only") === false
+              ? 620
+              : 590,
         },
         clientHeight: { configurable: true, value: 600 },
       });
@@ -10491,8 +10504,22 @@ describe("Factory board retained state", () => {
       expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
       await approachEnd(scrollBox, false);
       expect(pageRequests()).toHaveLength(2);
-      fireEvent.click(within(lane).getByRole("button", { name: "Show more" }));
+      const pagingControl = within(lane).getByRole("button", { name: "Show more tickets" });
+      expect(pagingControl).not.toHaveClass("sr-only");
+      act(() => pagingControl.focus());
+      fireEvent.click(pagingControl);
+      await waitFor(() => expect(releaseManualPage).toBeDefined());
+      expect(pagingControl).toHaveFocus();
+      expect(pagingControl).toHaveAttribute("aria-disabled", "true");
+      expect(pagingControl).toHaveAttribute("aria-busy", "true");
+      fireEvent.click(pagingControl);
+      expect(pageRequests()).toHaveLength(3);
+      await act(async () => releaseManualPage!());
       await within(lane).findByRole("link", { name: /Last card/ });
+      expect(pagingControl).toHaveFocus();
+      expect(pagingControl).toHaveTextContent("All tickets shown");
+      act(() => pagingControl.blur());
+      expect(within(lane).queryByRole("button", { name: "All tickets shown" })).toBeNull();
       await approachEnd(scrollBox);
       expect(pageRequests()).toHaveLength(3);
       for (const resource of ["tickets", "read-state"])
@@ -10519,7 +10546,9 @@ describe("Factory board retained state", () => {
         ),
       );
       expect(within(filteredLane).queryByRole("status")).toBeNull();
-      expect(within(filteredLane).queryByRole("button", { name: "Show more" })).toBeNull();
+      expect(within(filteredLane).getByRole("button", { name: "Show more tickets" })).toHaveClass(
+        "sr-only",
+      );
       // Scroll restoration can raise the offset repeatedly after a lane remounts.
       await act(async () => {
         fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
@@ -10530,7 +10559,28 @@ describe("Factory board retained state", () => {
       });
       await approachEnd(filteredScroll, false);
       expect(pageRequests()).toHaveLength(4);
-      await approachEnd(filteredScroll);
+      await act(async () => {
+        fireEvent.keyDown(filteredScroll, { key: "ArrowUp" });
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop - 100 } });
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
+      await approachEnd(filteredScroll, false);
+      expect(pageRequests()).toHaveLength(4);
+      const inputTime = performance.now();
+      const clock = vi.spyOn(performance, "now").mockReturnValue(inputTime);
+      fireEvent.pointerDown(filteredScroll);
+      clock.mockReturnValue(inputTime + 1001);
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
+      await approachEnd(filteredScroll, false);
+      expect(pageRequests()).toHaveLength(4);
+      clock.mockRestore();
+      await act(async () => {
+        fireEvent.keyDown(filteredScroll, { key: "PageDown" });
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
+      await approachEnd(filteredScroll, false);
       await waitFor(() => expect(pageRequests()).toHaveLength(5));
       expect(pageRequests()[4].path).toContain("after=filtered-last");
       await waitFor(() =>
