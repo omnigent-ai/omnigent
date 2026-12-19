@@ -2713,6 +2713,7 @@ def test_trust_written_without_an_observed_answer_is_never_recorded(
     if fault == "menu_seen_in_an_earlier_agy":
         agy_pane.pane_pid = "5151"
     elif fault == "menu_seen_before_a_relaunch":
+        _mod.mint_agy_launch_id(session)
         write_tmux_target(session, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     elif fault == "note_writable_by_others":
         os.chmod(session / "trust_pending.json", 0o666)
