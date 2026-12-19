@@ -31,6 +31,7 @@ from omnigent.planes.api import (
 )
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
+from omnigent.stores.factory_delivery import FactoryDeliveryDeferred, FactoryDeliveryRefused
 
 _logger = logging.getLogger(__name__)
 
@@ -54,9 +55,13 @@ class SharedTokenAuth:
         return secrets.compare_digest(supplied, self._token)
 
 
-def _error(status: int, code: str, message: str) -> JSONResponse:
+def _error(
+    status: int, code: str, message: str, *, delivery_refused: bool = False
+) -> JSONResponse:
     return JSONResponse(
-        PlaneError(code=code, message=message).model_dump(exclude_none=True),
+        PlaneError(code=code, message=message, delivery_refused=delivery_refused).model_dump(
+            exclude_none=True
+        ),
         status_code=status,
         headers={PLANE_API_HEADER: PLANE_API_VERSION},
     )
@@ -148,6 +153,12 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     automatic=body.automatic,
                     label_keys=body.label_keys,
                     delivery_claim=body.delivery_claim,
+                )
+            except FactoryDeliveryDeferred:
+                return _error(429, "retry", "Receipt capacity unavailable; retry on the next pass")
+            except FactoryDeliveryRefused:
+                return _error(
+                    422, "invalid", "Delivery id belongs to another message", delivery_refused=True
                 )
             except OmnigentError as exc:
                 if exc.code == ErrorCode.CONFLICT:

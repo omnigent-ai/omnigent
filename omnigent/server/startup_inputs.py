@@ -63,6 +63,11 @@ from omnigent.stores.conversation_store import (
     StartupAttemptSuperseded,
     runner_seen_is_fresh,
 )
+from omnigent.stores.factory_delivery import (
+    FactoryDeliveryDeferred,
+    FactoryDeliveryRefused,
+    delivery_fingerprint,
+)
 from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
 
@@ -542,10 +547,18 @@ async def deliver_turn_result(
     local = inputs.drains_here(app, conv)
     if not local:
         if conv.archived or conv.agent_id is None:
-            return False
+            return None
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
-            return "delivering"
+            candidate = NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                created_by=user_id,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+            )
+            if delivery_fingerprint(saved) != delivery_fingerprint(candidate):
+                raise FactoryDeliveryRefused()
+            return "saved"
         flags = getattr(app.state, "feature_flags", None)
         if not (
             getattr(app.state, "host_sharded", False)
@@ -575,7 +588,7 @@ async def deliver_turn_result(
         },
     )
     try:
-        await inputs.enqueue(
+        saved = await inputs.enqueue(
             conv.id,
             event,
             user_id=user_id,
@@ -583,20 +596,24 @@ async def deliver_turn_result(
             first=False,
             automatic=automatic,
             delivery_claim=delivery_claim,
+            factory_delivery=True,
         )
+    except FactoryDeliveryRefused:
+        raise
+    except FactoryDeliveryDeferred as exc:
+        _logger.warning("Factory delivery deferred: %s", exc)
+        raise
     except OmnigentError as exc:
         if exc.code != ErrorCode.CONFLICT:
             raise
-        # A conflict can also mean the queue refused this input before saving it.
-        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
-        if saved is None:
-            return None
-    if not local:
+        _logger.warning("Factory delivery deferred: %s", exc)
+        return None
+    if saved.deduplicated or not local:
         return "saved"
     started = await inputs.deliver_pending(
         app, conv.id, conv if label_keys is not None else None, label_keys=label_keys
     )
-    return "delivering" if started else None
+    return "delivering" if started else "saved"
 
 
 class ManagedStartupInputs:
@@ -728,6 +745,7 @@ class ManagedStartupInputs:
         factory_level_cap: int | None = None,
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
+        factory_delivery: bool = False,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -772,6 +790,7 @@ class ManagedStartupInputs:
                     automatic=automatic,
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
+                    factory_delivery=factory_delivery,
                 )
             }
         )
@@ -794,11 +813,14 @@ class ManagedStartupInputs:
                 factory_level_cap,
                 append,
             )
-        if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
-            raise OmnigentError(
-                "This input id already belongs to a different message",
-                code=ErrorCode.CONFLICT,
-            )
+        if saved[0].deduplicated:
+            if factory_delivery:
+                return saved[0]
+            if not _stable_id_reuse_is_exact_retry(saved[0], item):
+                raise OmnigentError(
+                    "This input id already belongs to a different message",
+                    code=ErrorCode.CONFLICT,
+                )
         if not first:
             conv = await asyncio.to_thread(
                 self.conversations.get_conversation,

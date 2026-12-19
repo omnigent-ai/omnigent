@@ -21,6 +21,7 @@ class PlaneError(BaseModel):
     code: str
     message: str
     retry_after: int | None = None
+    delivery_refused: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 class TurnDeliveryRequest(BaseModel):

@@ -1321,7 +1321,9 @@ class FactoryRuntime:
             return False
         if self._session_owner is not None and self._session_owner(session) != project.user_id:
             return False
-        return self._sessions.get_item(session_id, input_id) is not None
+        return self._sessions.get_item(
+            session_id, input_id
+        ) is not None or self._sessions.factory_delivery_saved(session_id, input_id)
 
     def finish_identity_session_start(self, session_id: str) -> None:
         """Commit readiness only while this creator still owns its reservation."""

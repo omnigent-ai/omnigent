@@ -101,6 +101,7 @@ from omnigent.factory.responder import (
 from omnigent.factory.signoffs import APPROVED_LABEL, label_values
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
+    BATCH_PAYLOAD_KEY,
     HANDOFF_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_BATCH_PENDING,
@@ -640,7 +641,7 @@ class FactoryNotifications:
             return await self._deliver(session, text, **options)
         return await asyncio.wait_for(self._deliver(session, text, **options), deadline)
 
-    async def _current(self, event: TicketEvent) -> TicketEvent | None:
+    async def _current(self, event: TicketEvent | PendingNotification) -> TicketEvent | None:
         """The event as stored now, or ``None`` when it can't be read."""
         return await asyncio.to_thread(self._runtime.tickets.notification_event, event)
 
@@ -1418,9 +1419,22 @@ class FactoryNotifications:
                 return None
             event = remaining
         roles = load_roles or self._pass_roles_for(project)
-        plan = await asyncio.to_thread(self._plan, project, event, roles)
+        route = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
+        current = route.get("current")
+        if current:
+            tier = await asyncio.to_thread(self._route_deliveries, project, current)
+            if tier is None:
+                return None
+            plan = _Plan(
+                [tier],
+                automatic=current["automatic"],
+                relay=current["relay"],
+                hold=current["hold"],
+            )
+        else:
+            plan = await asyncio.to_thread(self._plan, project, event, roles)
         if isinstance(plan, int):
-            return event, plan
+            return event, NOTIFICATION_QUEUED if any(route.get("done", {}).values()) else plan
         actor = TurnActor(event.actor.user_id)
         if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
             _logger.warning(
@@ -1432,28 +1446,62 @@ class FactoryNotifications:
             return event, NOTIFICATION_SKIPPED
         tiers = iter(plan.tiers)
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
+            if not tier:
+                continue
+            proposed = {
+                "deliveries": [
+                    {
+                        "session": delivery.session.id,
+                        "text": delivery.text,
+                        "worker": delivery.worker,
+                    }
+                    for delivery in tier
+                ],
+                "automatic": plan.automatic,
+                "relay": plan.relay,
+                "hold": plan.hold,
+            }
+            reserved = await to_thread_joined(
+                self._runtime.tickets.reserve_notification_route, event, proposed
+            )
+            if reserved is None:
+                return None
+            event = reserved
+            route = event.payload[BATCH_PAYLOAD_KEY].get("immediate_route", {})
+            current = route.get("current")
+            if not current:
+                continue
+            frozen_tier = await asyncio.to_thread(self._route_deliveries, project, current, tier)
+            if frozen_tier is None:
+                return None
+            tier = frozen_tier
             if event.kind == "comment" and event.actor.session_id is None and tier:
                 # Claim router comments too, so a concurrent pair cannot also own them.
                 workers = [delivery.session.id for delivery in tier if delivery.worker]
-                if workers or await asyncio.to_thread(self._batch_writes_enabled):
-                    claimed_state = (
-                        NOTIFICATION_HANDOFF_PENDING if workers else NOTIFICATION_ROUTER_PENDING
-                    )
-                    handoff_started = await to_thread_joined(
-                        self._runtime.tickets.set_notification_state,
-                        event,
-                        claimed_state,
-                        worker_session_ids=workers or None,
-                    )
-                    if not handoff_started:
-                        return None
-                    event = replace(event, notification_state=claimed_state)
+                claimed_state = (
+                    NOTIFICATION_HANDOFF_PENDING if workers else NOTIFICATION_ROUTER_PENDING
+                )
+                handoff_started = await to_thread_joined(
+                    self._runtime.tickets.set_notification_state,
+                    event,
+                    claimed_state,
+                    worker_session_ids=workers or None,
+                )
+                if not handoff_started:
+                    return None
+                event = replace(event, notification_state=claimed_state)
             taken: list[_Delivery] = []
+            outcomes: dict[str, bool] = {}
             pending = False
             for delivery in tier:
                 if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
                     return None
                 stable_id = delivery_id(event, delivery.session.id)
+                known = route.get("done", {}).get(delivery.session.id)
+                if known is not None:
+                    if known:
+                        taken.append(delivery)
+                    continue
                 if stable_id in self._held_deliveries:
                     # Accepted on an earlier pass while the event was held.
                     taken.append(delivery)
@@ -1464,7 +1512,7 @@ class FactoryNotifications:
                         delivery.text,
                         actor=actor,
                         stable_id=stable_id,
-                        automatic=plan.automatic,
+                        automatic=current["automatic"],
                     )
                 )
                 if _DELIVERY_DEADLINE.get() is None:
@@ -1497,28 +1545,67 @@ class FactoryNotifications:
                     _record_outcome("delivered" if accepted else "failed")
                 if accepted is None:
                     pending = True
-                elif accepted:
-                    taken.append(delivery)
-                    if plan.relay:
-                        self._record_relay(event)
-                    if plan.hold:
-                        self._held_deliveries[stable_id] = None
-                        while len(self._held_deliveries) > CANDIDATE_CURSORS_MAX:
-                            self._held_deliveries.popitem(last=False)
+                else:
+                    outcomes[delivery.session.id] = accepted
+                    if accepted:
+                        taken.append(delivery)
+                        if current["relay"]:
+                            self._record_relay(event)
+                        if current["hold"]:
+                            self._held_deliveries[stable_id] = None
+                            while len(self._held_deliveries) > CANDIDATE_CURSORS_MAX:
+                                self._held_deliveries.popitem(last=False)
+            if outcomes:
+                recorded = await to_thread_joined(
+                    self._runtime.tickets.record_notification_route_outcomes,
+                    event,
+                    current,
+                    outcomes,
+                    pending=pending,
+                )
+                if recorded is None:
+                    return None
+                event = recorded
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
-            if pending or plan.hold:
+            if pending or current["hold"]:
                 return None
             if taken:
                 person = event.kind == "comment" and event.actor.session_id is None
                 worker = person and any(delivery.worker for delivery in taken)
                 return event, NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
+        done = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {}).get("done", {})
+        if any(done.values()) and not plan.hold:
+            return event, NOTIFICATION_QUEUED
         return None
+
+    def _route_deliveries(
+        self, project: Project, route: dict[str, Any], proposed: list[_Delivery] | None = None
+    ) -> list[_Delivery] | None:
+        """Resolve frozen recipients without consulting their current roles or routing."""
+        sessions = {delivery.session.id: delivery.session for delivery in proposed or []}
+        deliveries = []
+        for item in route["deliveries"]:
+            session = sessions.get(item["session"]) or self._runtime.project_session(
+                project, item["session"]
+            )
+            if session is None:
+                return None
+            deliveries.append(_Delivery(session, item["text"], item["worker"]))
+        return deliveries
 
     async def _expired_handoff(
         self, project: Project, event: TicketEvent | PendingNotification
     ) -> int | None:
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
+            opened = event if isinstance(event, TicketEvent) else await self._current(event)
+            if opened is None:
+                return None
+            noted = await to_thread_joined(
+                self._runtime.tickets.note_notification_retry_expired, opened
+            )
+            if noted is None:
+                return None
             return NOTIFICATION_SKIPPED
 
         def recover_state(current: TicketEvent) -> int:

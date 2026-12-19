@@ -199,6 +199,13 @@ from omnigent.stores.conversation_store.overrides import (
 from omnigent.stores.conversation_store.overrides import (
     encode_session_overrides as _encode_session_overrides,
 )
+from omnigent.stores.factory_delivery import (
+    FactoryDeliveryRefused,
+    delivery_fingerprint,
+    receipt_bucket,
+    receipt_exists,
+    reserve_receipt,
+)
 from omnigent.stores.host_store import (
     HOST_LIVENESS_TTL_S,
     Host,
@@ -5009,6 +5016,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         [data] = self._decode_item_data_batch([row.data])
         return _to_item(row, data)
 
+    def factory_delivery_saved(self, conversation_id: str, item_id: str) -> bool:
+        with self._conv_session("check_factory_delivery_receipt") as session:
+            row = session.get(
+                SqlConversationLabel,
+                (current_workspace_id(), conversation_id, receipt_bucket(item_id)),
+            )
+            return receipt_exists(row.value if row else None, item_id)
+
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         with self._conv_session("capture_transcript_boundary") as session:
             position = session.scalar(
@@ -5287,6 +5302,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Postgres text column never sees a NUL (tool output can embed one, e.g.
         # reading a binary file), which would abort the whole INSERT.
         recovery_candidates: dict[int, NewConversationItem] = {}
+        factory_inputs = [
+            item
+            for item in items
+            if item.stable_id is not None
+            and item.response_id == PENDING_INPUT_RESPONSE_ID
+            and isinstance(item.data, MessageData)
+            and item.data.startup_options is not None
+            and item.data.startup_options.factory_delivery
+        ]
         input_candidates: set[int] = set()
         interruption_notices: set[int] = set()
         for index, item in enumerate(items):
@@ -5388,32 +5412,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     or current.get(STARTUP_SETTLED_BY_LABEL, "") != startup_failure_claim
                 ):
                     return []
-            if delivery_claim is not None:
-                # Lock order: destination conversation, then worker receipt label.
-                # Re-pinning locks only the label; it never locks the destination.
-                changed = cast(
-                    "CursorResult[Any]",
-                    session.execute(
-                        update(SqlConversationLabel)
-                        .where(
-                            SqlConversationLabel.workspace_id == current_workspace_id(),
-                            SqlConversationLabel.conversation_id == delivery_claim.conversation_id,
-                            SqlConversationLabel.key == delivery_claim.label_key,
-                            SqlConversationLabel.value == delivery_claim.expected,
-                        )
-                        .values(value=delivery_claim.completed, updated_at=now_epoch())
-                    ),
-                )
-                if changed.rowcount == 0:
-                    raise OmnigentError("Delivery claim changed", code=ErrorCode.CONFLICT)
-
             # Idempotent-append probe: rows already stored under a stable id are
             # those items' result. Each id is a bind parameter, so probe in bounded
             # batches; the lock just taken serializes concurrent retries.
             stable_ids = list(
                 dict.fromkeys(item.stable_id for item in items if item.stable_id is not None)
             )
-            existing_by_id: dict[str, SqlConversationItem] = {}
             deduped_by_id: dict[str, ConversationItem] = {}
             if stable_ids:
                 existing_rows: list[SqlConversationItem] = []
@@ -5438,7 +5442,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         row.id in replaced_ids and row.response_id == PENDING_INPUT_RESPONSE_ID
                     )
                 ]
-                existing_by_id = {row.id: row for row in existing_rows}
                 decoded = self._decode_item_data_batch([row.data for row in existing_rows])
                 deduped_by_id.update(
                     {
@@ -5446,9 +5449,54 @@ class SqlAlchemyConversationStore(ConversationStore):
                         for row, data in zip(existing_rows, decoded, strict=True)
                     }
                 )
-                if label_change is not None and items[0].stable_id not in existing_by_id:
+                reserved_here: set[str] = set()
+                for item in factory_inputs:
+                    assert item.stable_id is not None
+                    fingerprint = delivery_fingerprint(item)
+                    existing = deduped_by_id.get(item.stable_id)
+                    key = receipt_bucket(item.stable_id)
+                    label = session.get(SqlConversationLabel, (workspace_id, conversation_id, key))
+                    value, saved_at = reserve_receipt(
+                        label.value if label else None,
+                        item.stable_id,
+                        fingerprint,
+                        now,
+                        LABEL_VALUE_MAX_LEN,
+                    )
+                    if (
+                        saved_at is None
+                        and existing is not None
+                        and delivery_fingerprint(existing) != fingerprint
+                    ):
+                        raise FactoryDeliveryRefused()
+                    if saved_at is not None and item.stable_id not in reserved_here:
+                        deduped_by_id[item.stable_id] = existing or ConversationItem(
+                            id=item.stable_id,
+                            type=item.type,
+                            status="completed",
+                            response_id=item.response_id,
+                            created_at=saved_at,
+                            data=item.data,
+                            created_by=item.created_by,
+                            deduplicated=True,
+                        )
+                    elif label is None:
+                        reserved_here.add(item.stable_id)
+                        session.add(
+                            SqlConversationLabel(
+                                workspace_id=workspace_id,
+                                conversation_id=conversation_id,
+                                key=key,
+                                value=value,
+                                updated_at=now,
+                            )
+                        )
+                    elif saved_at is None:
+                        reserved_here.add(item.stable_id)
+                        label.value, label.updated_at = value, now
+                if label_change is not None and items[0].stable_id not in deduped_by_id:
                     self._apply_label_change(session, conversation_id, label_change)
-                if all(item.stable_id in existing_by_id for item in items):
+                if all(item.stable_id in deduped_by_id for item in items):
                     # Pure duplicate re-post: nothing inserts, so leave
                     # ``updated_at`` and the position counter untouched — a
                     # retry must not make an old conversation look active.
@@ -5460,13 +5508,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if item.stable_id is not None
                     ]
 
+            if delivery_claim is not None:
+                # Lock order: destination conversation, then worker receipt label.
+                # Re-pinning locks only the label; it never locks the destination.
+                changed = cast(
+                    "CursorResult[Any]",
+                    session.execute(
+                        update(SqlConversationLabel)
+                        .where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == delivery_claim.conversation_id,
+                            SqlConversationLabel.key == delivery_claim.label_key,
+                            SqlConversationLabel.value == delivery_claim.expected,
+                        )
+                        .values(value=delivery_claim.completed, updated_at=now_epoch())
+                    ),
+                )
+                if changed.rowcount == 0:
+                    raise OmnigentError("Delivery claim changed", code=ErrorCode.CONFLICT)
+
             has_new_input = any(
-                index in input_candidates and item.stable_id not in existing_by_id
+                index in input_candidates and item.stable_id not in deduped_by_id
                 for index, item in enumerate(items)
             )
             recovery = _read_session_recovery(session, conversation_id) if has_new_input else None
             append_rows = []
-            seen_stable_ids: set[str] = set(existing_by_id)
+            seen_stable_ids: set[str] = set(deduped_by_id)
             for index, (item, prepared, search) in enumerate(prepared_rows):
                 if item.stable_id is None or item.stable_id not in seen_stable_ids:
                     if (
@@ -5508,7 +5575,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             replacements: dict[str, tuple[int, int]] = {}
             for item, prepared, _ in prepared_rows:
-                if item.replaces_pending_id is None or item.stable_id in existing_by_id:
+                if item.replaces_pending_id is None or item.stable_id in deduped_by_id:
                     continue
                 row = session.execute(
                     select(
@@ -5539,7 +5606,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 cast(str, values["id"])
                 for item, values, _ in prepared_rows
                 if item.response_id == PENDING_INPUT_RESPONSE_ID
-                and item.stable_id not in existing_by_id
+                and item.stable_id not in deduped_by_id
             }
             if new_pending:
                 queued = list(
@@ -5560,7 +5627,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             has_new_conversation_activity = any(
                 item.type != "resource_event"
-                and (item.stable_id is None or item.stable_id not in existing_by_id)
+                and (item.stable_id is None or item.stable_id not in deduped_by_id)
                 for item in items
             )
             if conv_row is not None and has_new_conversation_activity:
@@ -5598,7 +5665,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             batch_stable: dict[str, ConversationItem] = {}
             for item, prepared, search in append_rows:
                 if item.stable_id is not None:
-                    if item.stable_id in existing_by_id:
+                    if item.stable_id in deduped_by_id:
                         persisted.append(deduped_by_id[item.stable_id])
                         continue
                     if item.stable_id in batch_stable:
