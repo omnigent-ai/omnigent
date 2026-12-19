@@ -721,7 +721,8 @@ function ScheduledTaskDialogContent({
   );
   // A new automation's default schedule runs at a random minute, so the automations that keep
   // it don't all start together. The minute is chosen once per draft, after /v1/info settles,
-  // and replaces only the untouched default.
+  // and replaces only the untouched default. A deployment can keep the default minute instead.
+  const fixedDraftMinute = isFeatureEnabled(info, "automation_fixed_default_minute");
   const draftScheduleRef = useRef<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
   const draftMinuteChosenRef = useRef(false);
 
@@ -889,10 +890,11 @@ function ScheduledTaskDialogContent({
   useEffect(() => {
     if (!open || isEdit || curationPending || draftMinuteChosenRef.current) return;
     draftMinuteChosenRef.current = true;
+    if (fixedDraftMinute) return;
     const randomized = randomMinuteScheduleModel();
     draftScheduleRef.current = randomized;
     setSchedule((current) => (current === DEFAULT_SCHEDULE_MODEL ? randomized : current));
-  }, [open, isEdit, curationPending]);
+  }, [open, isEdit, curationPending, fixedDraftMinute]);
 
   // A new task starts on a server sandbox when one is offered, so it doesn't
   // depend on the creator's machine being online at fire time; otherwise it pins
