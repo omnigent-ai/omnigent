@@ -190,6 +190,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             ("artifact_save", {"filename": "a.md", "content": "a"}),
             ("file_view", {"file_id": "0" * 32}),
             ("file_comments", {"action": "list", "file_id": "0" * 32}),
+            ("home_space_set", {"space_id": "overview_1"}),
         ):
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}
@@ -357,6 +358,44 @@ async def test_tools_call_the_board_in_process_as_the_session(
         (ticket["id"], finished_at)
     ], page
     assert sent == ["/v1/factory/mcp"] * 9
+    create_schema = next(
+        tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_create"
+    )
+    # Discovery stays compatible with gateways that forbid the new arguments.
+    assert set(create_schema["inputSchema"]["properties"]) == {
+        "title",
+        "description",
+        "stage_id",
+        "labels",
+        "related_ids",
+        "external_ref",
+    }
+    assert "source_ticket_id" not in json.dumps(create_schema)
+    assert "follow_up_for" not in json.dumps(create_schema)
+    failed, follow_up = await _call(
+        client, agent, "ticket_create", title="Follow-up", source_ticket_id=ticket["id"]
+    )
+    assert not failed, follow_up
+    failed, follow_up = await _call(client, agent, "ticket_get", ticket_id=follow_up["id"])
+    assert not failed, follow_up
+    assert follow_up["requested_by"] == follow_up["owner_id"] == ALICE
+    assert follow_up["related_ids"] == [ticket["id"]]
+    # Future callers can already send both hidden arguments through the gateway.
+    _as(db_uri, agent, BOB)
+    _share(db_uri, project_id, LEVEL_EDIT)
+    failed, deliberate = await _call(
+        client,
+        agent,
+        "ticket_create",
+        title="Requested follow-up",
+        source_ticket_id=ticket["id"],
+        follow_up_for="caller",
+    )
+    assert not failed, deliberate
+    failed, deliberate = await _call(client, agent, "ticket_get", ticket_id=deliberate["id"])
+    assert not failed, deliberate
+    assert deliberate["requested_by"] == deliberate["owner_id"] == BOB
+    assert deliberate["related_ids"] == [ticket["id"]]
 
 
 async def test_ticket_events_rejects_oversized_cursor_before_numeric_guidance() -> None:

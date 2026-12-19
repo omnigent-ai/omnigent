@@ -2368,6 +2368,80 @@ describe("SpaceFrame", () => {
         expect.stringContaining("702 weekly signups"),
       ]);
     });
+
+    it("opens nothing over a project's Home once it is hidden while the Reply looks up the session", async () => {
+      let answerLookup: (response: Response) => void = () => {};
+      const lookups = vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            answerLookup = resolve;
+          }),
+      );
+      vi.stubGlobal("fetch", lookups);
+      const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
+      const HostedComposer = () => <div data-testid="hosted-composer" />;
+      const home = (shown: boolean) => (
+        <MemoryRouter>
+          <SpaceFrame
+            app={editor}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+            ticketsActive={shown}
+            hostedComposer={HostedComposer}
+          />
+        </MemoryRouter>
+      );
+      const view = render(home(true));
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => frame.focus());
+      act(() =>
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "s1",
+              method: "ui.v1.selection",
+              params: {
+                selection: {
+                  text: "Signups climbed",
+                  rect: { x: 10, y: 10, width: 40, height: 12 },
+                  occurrence: 1,
+                },
+              },
+              deadlineMs: 5_000,
+            },
+          }),
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
+      await waitFor(() => expect(lookups).toHaveBeenCalled());
+
+      // The viewer goes to Board, and back, before the lookup answers.
+      view.rerender(home(false));
+      view.rerender(home(true));
+      await act(async () => {
+        answerLookup(
+          new Response(JSON.stringify({ session_id: "conv_story", version: "v1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(useSpaceComposerDock.getState().open).toBe(false);
+      expect(screen.queryByTestId("hosted-composer")).toBeNull();
+      const apply = vi.fn((_quote: SpaceComposerQuote) => true);
+      renderHook(() => useSpaceComposerQuotes("conv_story", apply, "session_panel"));
+      expect(apply).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -3370,7 +3444,19 @@ describe("space push", () => {
       expect.objectContaining({
         event: "space.snapshot",
         collections: { cards: [{ id: "a", version: "2" }] },
+        partial: false,
       }),
+    );
+    // A reconciliation of one collection reaches the frame as partial, so its other watches stay.
+    act(() =>
+      listener.onFrame({
+        kind: "snapshot",
+        collections: { cards: [{ id: "a", version: "2" }] },
+        partial: true,
+      }),
+    );
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ event: "space.snapshot", partial: true }),
     );
 
     const entries = { cards: [{ id: "a", version: "3", deleted: false }] };

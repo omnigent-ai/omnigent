@@ -128,7 +128,7 @@ class ReviewerChoice(BaseModel):
         max_length=REVIEWER_IDENTITY_MAX + 1,
         description=(
             f"Up to {REVIEWER_IDENTITY_MAX} identities, any of which may approve changes. "
-            "A ticket that moves into review goes to the first one. An empty list or "
+            "A ticket that moves into review goes to each of them. An empty list or "
             "null leaves approving to the owner alone."
         ),
     )
@@ -263,7 +263,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         """Rename an identity, or change its project-specific instructions or overrides.
 
         Manager or more. Agent references and owner-only overrides need the owner in
-        person, and edits to the Lead, router and Reviewer need a Manager in person.
+        person. The current router may edit protected roles' names and instructions;
+        other edits to the Lead, router and Reviewer need a Manager in person.
         """
         changes = {
             key: value

@@ -739,7 +739,7 @@ async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visib
     client_for: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Disabled accounting keeps the quiet drop and only main's startup-label writes."""
+    """Disabled accounting drops quietly without writing failure details."""
     from omnigent.server.startup_inputs import automatic_kind
     from omnigent.stores.automatic_updates import parse_automatic_expiry
 
@@ -798,6 +798,7 @@ async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visib
                 )
             ]
             assert ledger_reads == []
+            # Only the startup UPSERT and settlement cleanup.
             assert len(label_writes) == 2, label_writes
             return
         errors = [

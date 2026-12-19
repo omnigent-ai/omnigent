@@ -153,6 +153,12 @@ from omnigent.server.routes._auth_helpers import (
     require_user as _require_user,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._mac_chrome_input import (
+    is_foreign_author,
+    mark_foreign_input,
+    session_takes_only_owner_input,
+    tree_tracked,
+)
 from omnigent.server.routes._sessions.common import (
     _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
     _ALLOWED_EVENT_TYPES,
@@ -237,6 +243,7 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _is_devin_native_subagent,
     _launch_runner_on_host,
+    _managed_launch_failed,
     _native_coding_agent_for_session,
     _owns_host_runner,
     _parse_background_tasks,
@@ -349,7 +356,12 @@ from omnigent.server.session_orchestration import (
     peer_message_context,
     require_orchestration_source,
 )
-from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
+from omnigent.server.startup_inputs import (
+    StartupDispatch,
+    StartupInputContext,
+    failed_managed_launch_reason,
+    session_inputs,
+)
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
     record_subagent_activity,
@@ -1488,6 +1500,61 @@ def register_events_routes(
             )
         return user_id, conv
 
+    async def _mark_foreign_mac_chrome_input(
+        conv: Any,
+        user_id: str | None,
+        *,
+        peer_source: Any,
+        author: str | None,
+        source_reads: tuple[dict[str, Any], dict[str, Any]] | None = None,
+    ) -> None:
+        """Mark the session if this turn-starting input, posted as its owner, isn't theirs.
+
+        A person other than the owner is marked for any write by
+        :class:`ForeignSessionWriteMiddleware`. This catches what arrives with the
+        owner's identity: a runner-attributed author who isn't the owner, or a peer
+        message from a session that couldn't drive the owner's Mac Chrome itself. Only a
+        tracked tree is marked, whatever ``chrome_browser`` reads for this request.
+
+        :param conv: The session, read with all labels.
+        :param source_reads: The rows and owner grants the peer source's check already read
+            in this request, so its provenance check doesn't read them again.
+        """
+        if (peer_source is None and author is None) or not await asyncio.to_thread(
+            tree_tracked, conv, conversation_store
+        ):
+            return
+        reason: str | None = None
+        if peer_source is not None:
+            if await asyncio.to_thread(
+                is_foreign_author,
+                user_id,
+                conv,
+                multi_user=auth_provider is not None,
+                permission_store=permission_store,
+            ) or not await asyncio.to_thread(
+                session_takes_only_owner_input,
+                peer_source.id,
+                user_id,
+                multi_user=auth_provider is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                # A copy: rows this walk reads carry only the labels it needs.
+                conversation_cache=dict(source_reads[0]) if source_reads else {},
+                grant_cache=source_reads[1] if source_reads else None,
+            ):
+                reason = f"session {peer_source.id}"
+        elif author is not None and await asyncio.to_thread(
+            is_foreign_author,
+            author,
+            conv,
+            multi_user=auth_provider is not None,
+            permission_store=permission_store,
+        ):
+            reason = "someone other than its owner"
+        if reason is not None:
+            await mark_foreign_input(conversation_store, conv, reason=reason)
+
     async def _delta_run_authorization(
         request: Request | _RunnerEventContext,
         session_id: str,
@@ -1987,6 +2054,8 @@ def register_events_routes(
         peer_message = body.type == "session_message"
         factory_message_actor: str | None = None
         forwarding_source_id: str | None = None
+        # The session a peer message comes from; its agent's input reaches this one.
+        peer_source: Any = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
         # A person writing to the session, not an agent, workflow or runner.
@@ -2020,6 +2089,7 @@ def register_events_routes(
                 target_id=session_id,
                 manager_alias=manager_alias,
             )
+            peer_source = source
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
             if factory_message_actor is not None and not getattr(
                 request.state, "factory_message_project_active", False
@@ -2166,6 +2236,18 @@ def register_events_routes(
                 pass
             else:
                 created_by = body_created_by
+        if starts_turn:
+            await _mark_foreign_mac_chrome_input(
+                conv,
+                user_id,
+                peer_source=peer_source,
+                author=body_created_by,
+                source_reads=getattr(
+                    getattr(request, "state", None), "orchestration_source_reads", None
+                )
+                if peer_source is not None
+                else None,
+            )
         if body.type == "message":
             # The runtime origin is server-set provenance, used only where sender
             # context is on: stamped on what a runner posts, refused from anyone else.
@@ -2457,7 +2539,9 @@ def register_events_routes(
             # and native initialization are still checked before it is saved.
             if forwarding_cap is not None and current.labels.get("omnigent.startup") == "ready":
                 return None
-            if not await startup.accepts(current, request.app):
+            if not await startup.accepts(
+                current, request.app, _client_holds_host_offline_sends(request.headers)
+            ):
                 return None
             await refuse_forwarding_unavailable()
             if peer_message:
@@ -4211,9 +4295,11 @@ def register_events_routes(
             _managed_launch = (
                 _managed_tracker.get(session_id) if _managed_tracker is not None else None
             )
-            if _managed_launch is not None:
+            if _managed_launch is not None and not (
+                _managed_launch.settled.is_set() and conv.runner_id is not None
+            ):
                 await _await_managed_launch_for_send(
-                    _await_settled_managed_launch(_managed_launch),
+                    _await_settled_managed_launch(_managed_launch, conv, conversation_store),
                     headers=request.headers,
                 )
                 # The launch bound host_id / workspace / runner_id to
@@ -4223,6 +4309,8 @@ def register_events_routes(
                 if conv is None:
                     raise _session_not_found()
                 runner_client = await _get_runner_client(session_id, runner_router)
+            elif (reason := failed_managed_launch_reason(conv)) is not None:
+                raise _managed_launch_failed(reason)
         # Check for a wrong-replica routing miss before attempting healing or
         # dispatch. The runner tunnel is registered on the same replica as its
         # host; when the tunnel is absent here but the host is live elsewhere,

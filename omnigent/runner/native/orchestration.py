@@ -148,6 +148,7 @@ _OMNIGENT_PACKAGE_DIR = Path(__file__).resolve().parent.parent.parent
 _NATIVE_TERMINAL_START_FAILED_CODE = "native_terminal_start_failed"
 _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES = {
     ErrorCode.SESSION_AGENT_MISSING,
+    ErrorCode.SUB_AGENT_UNRESOLVED,
     ErrorCode.WORKSPACE_MISSING,
 }
 
@@ -783,6 +784,8 @@ class _CodexNativeLaunchConfig:
         ``["--config", "approval_policy=on-request"]``.
     :param model_override: Persisted model override, e.g.
         ``"gpt-5.4-mini"``.
+    :param reported_model: The model the harness last reported running, e.g.
+        ``"gpt-5.6-sol"``; ``None`` when none is recorded.
     :param external_session_id: Existing Codex thread id to resume, e.g.
         ``"thread_abc123"``.
     :param fork_source_id: SOURCE conversation id stamped on a forked
@@ -854,6 +857,7 @@ class _CodexNativeLaunchConfig:
     #: The session is a child whose replies its parent receives, so one-time user
     #: offers are left to top-level sessions.
     has_parent: bool = False
+    reported_model: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1754,6 +1758,7 @@ async def _codex_native_launch_config(
         reasoning_effort=reasoning_effort,
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
+        reported_model=_snapshot_reported_model(snapshot),
     )
 
 
@@ -2377,6 +2382,7 @@ async def _auto_create_opencode_terminal(
                     server.auth_secret,
                     xdg_data_home=server.xdg_data_home,
                     xdg_config_home=server.xdg_config_home,
+                    xdg_state_home=server.xdg_state_home,
                 ),
                 scrollback=100_000,
                 tmux_allow_passthrough=True,
@@ -2748,7 +2754,9 @@ async def _rehydrate_opencode_session_from_transcript(
         "it as history; do not re-run prior actions.]\n\n" + transcript
     )
     try:
-        await opencode_client.seed_context(opencode_session_id, text)
+        await opencode_client.seed_context(
+            opencode_session_id, text, description="Earlier conversation restored as context"
+        )
     except Exception:
         _logger.warning(
             "opencode resume: rehydration seed failed for %s", omnigent_session_id, exc_info=True
@@ -5986,9 +5994,28 @@ async def _auto_create_codex_terminal(
             # A workspace listing is not Codex's model/list, so only Codex rows seed the launch.
             _codex_catalog, _codex_catalog_was_stale = _launch_models.rows, _launch_models.stale
         if _codex_launch.model is None and _codex_launch.profile is None and _codex_catalog:
+            # A Default resume keeps its reported model while a fresh list offers it;
+            # a stale list may still name a model retired since it was cached.
+            _resumed_slug = (
+                codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
+                if launch_config.reported_model
+                and launch_config.external_session_id is not None
+                and launch_config.model_override is None
+                and unpinned_model is None
+                and not _codex_catalog_was_stale
+                else None
+            )
+            if _resumed_slug is not None:
+                _logger.info(
+                    "codex session=%s resumes on its reported model %r",
+                    session_id,
+                    _resumed_slug,
+                    extra={"session_id": session_id},
+                )
+                _codex_launch = dataclasses.replace(_codex_launch, model=_resumed_slug)
             # Same staleness rule as the claude branch: never convert a stale
             # entry's default into an explicit model pin.
-            if _codex_catalog_was_stale:
+            elif _codex_catalog_was_stale:
                 _logger.info(
                     "codex catalog for session=%s is stale; deferring the Default "
                     "launch to codex's own default model",
@@ -9541,6 +9568,12 @@ def _native_terminal_start_error_payload(
                     f"Error ID: {error_id}."
                 ),
             }
+        if lifecycle_code == ErrorCode.SUB_AGENT_UNRESOLVED:
+            return {
+                "code": ErrorCode.SUB_AGENT_UNRESOLVED,
+                "error_id": error_id,
+                "message": f"{exc} Error ID: {error_id}.",
+            }
         return {
             "code": ErrorCode.SESSION_AGENT_MISSING,
             "error_id": error_id,
@@ -9937,6 +9970,8 @@ class _ClaudeSessionLaunchMetadata:
     fork_carry_history: bool = False
     #: The session's own recorded cost, which a cold resume restores into Claude.
     resume_cost_usd: float | None = None
+    #: The model the harness last reported running; a Default resume relaunches on it.
+    reported_model: str | None = None
     #: Both routing fields come from ``routing_class_from_snapshot``, so an
     #: auto-harness session always reads as routing-enabled too. Deriving them
     #: separately was the bug: a sub-agent child of a routed parent carries the
@@ -9964,6 +9999,7 @@ def _claude_launch_metadata_from_envelope(
     session_init: RunnerSessionInitEnvelope,
 ) -> _ClaudeSessionLaunchMetadata:
     """Project Claude launch metadata without server callbacks."""
+    from omnigent.models.model_metadata import concrete_reported_model
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
@@ -9991,6 +10027,7 @@ def _claude_launch_metadata_from_envelope(
         ),
         fork_carry_history=snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=snapshot.own_cost_usd,
+        reported_model=concrete_reported_model(snapshot.reported_model),
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10063,6 +10100,7 @@ async def _load_legacy_claude_launch_metadata(
         ),
         fork_carry_history=labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
+        reported_model=_snapshot_reported_model(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10161,6 +10199,18 @@ async def _clear_session_model_override(
             session_id,
             exc_info=True,
         )
+
+
+def _snapshot_reported_model(snapshot: Mapping[str, object]) -> str | None:
+    """
+    Return the model a session snapshot says its harness last reported running.
+
+    :param snapshot: Session snapshot, e.g. ``{"reported_model": "gpt-5.6-sol"}``.
+    :returns: The model, or ``None`` when none is recorded.
+    """
+    from omnigent.models.model_metadata import concrete_reported_model
+
+    return concrete_reported_model(snapshot.get("reported_model"))
 
 
 async def _auto_create_claude_terminal(
@@ -10839,13 +10889,55 @@ async def _auto_create_claude_terminal(
                     )
                     launch_model = unpinned_launch_model
         if launch_model is None and launch_catalog:
+            # A Default resume keeps its reported model while a fresh catalog offers it.
+            resumed_model: str | None = None
+            reported_model = launch_metadata.reported_model
+            from omnigent.models.claude_model_vocabulary import (
+                LONG_CONTEXT_MARKER,
+                canonical_claude_id,
+                normalized_model_id,
+            )
+
+            if (
+                reported_model
+                and session_external_id is not None
+                and not session_model_override
+                and not launch_catalog_was_stale
+            ):
+                resumed_default = default_row(launch_catalog)
+                resumed_default_model = (
+                    str(resumed_default.get("model") or resumed_default.get("id") or "") or None
+                    if resumed_default is not None
+                    else None
+                )
+                # Claude Code reports a Claude model without [1m], so a bare Claude
+                # report of the default's model keeps the default row and its 1M
+                # window. Other models keep the marker and match exactly.
+                if (
+                    resumed_default_model
+                    and canonical_claude_id(reported_model) is not None
+                    and not reported_model.lower().endswith(LONG_CONTEXT_MARKER)
+                    and normalized_model_id(reported_model)
+                    == normalized_model_id(resumed_default_model)
+                ):
+                    resumed_model = resumed_default_model
+                else:
+                    resumed_model = claude_catalog_launch_spelling(launch_catalog, reported_model)
+            if resumed_model:
+                _logger.info(
+                    "claude session=%s resumes on its reported model %r",
+                    session_id,
+                    resumed_model,
+                    extra={"session_id": session_id},
+                )
+                launch_model = resumed_model
             # A stale entry's default is yesterday's answer: pinning it as
             # ``--model`` turns a provider-side retirement or entitlement
             # change into a hard launch failure. Launch bare instead — the
             # CLI's own default is servable by construction, and the
             # harness's ``reported_model`` records what it actually ran —
             # while the store's background re-probe converges the catalog.
-            if launch_catalog_was_stale:
+            elif launch_catalog_was_stale:
                 _logger.info(
                     "claude catalog for session=%s is stale; deferring the Default "
                     "launch to the CLI's own default model",
@@ -11250,6 +11342,18 @@ async def _auto_create_claude_terminal(
         if cancelled is not None:
             raise cancelled from seed_error
         raise
+    try:
+        from omnigent.harnesses.claude_native.mcp_controls import record_mcp_launch_context
+
+        record_mcp_launch_context(bridge_dir, cwd=launch_cwd, env=launch_env)
+    except OSError:
+        # Only the /mcp panel's enable/disable state depends on it.
+        _logger.warning(
+            "Could not record Claude's MCP launch context: session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
     _logger.info(
         "Claude terminal tmux launch requested: session=%s command=%s args_count=%d "
         "env_keys=%s cwd=%s scrollback=%d",
@@ -12823,9 +12927,8 @@ def _resolve_sub_agent_spec_entry(parent_entry: Any, sub_agent_name: str) -> Res
     parent_spec = _unwrap_resolved_spec(parent_entry)
     child_spec = _find_spec_by_name(parent_spec, sub_agent_name)
     if child_spec is None:
-        # Callers in runtime/workflow.py keep the parent spec on a lookup
-        # miss, which boots the child as a clone of the parent. Unsafe, but
-        # pre-existing and out of scope here — tracked separately.
+        # Runner callers refuse the miss (SUB_AGENT_UNRESOLVED) unless the
+        # session is a native transcript mirror that keeps its owner's spec.
         _logger.warning(
             "Sub-agent %r not found under spec %r; no workdir resolved",
             sub_agent_name,
