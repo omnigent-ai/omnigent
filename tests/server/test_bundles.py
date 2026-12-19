@@ -15,7 +15,9 @@ enforces two protections that trusted spec loading does not:
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import tarfile
 from pathlib import Path
 
@@ -550,6 +552,30 @@ def test_content_digest_follows_extraction_when_a_path_repeats() -> None:
     assert bundle_content_digest(
         _tar([("a.yaml", *v2), ("a.yaml", *v1)])
     ) != bundle_content_digest(_tar([("a.yaml", *v1), ("a.yaml", *v2)]))
+
+
+@pytest.mark.parametrize("size", [0, 257, 1024 * 1024, 1024 * 1024 + 1, 4 * 1024 * 1024 + 17])
+def test_content_digest_bounds_member_reads(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
+    from omnigent.server.bundles import bundle_content_digest
+
+    content = b"a" * size
+    if size:
+        content = content[:-4] + b"tail"
+    bundle = _tar([("asset.bin", content, 0o644)])
+    canonical = json.dumps(
+        [("asset.bin", ("f", hashlib.sha256(content).hexdigest()))], separators=(",", ":")
+    )
+    expected = hashlib.sha256(canonical.encode()).hexdigest()
+    read = tarfile.ExFileObject.read
+
+    def bounded_read(self: tarfile.ExFileObject, size: int = -1) -> bytes:
+        # Large compressed members must not be materialized in one read.
+        requested = len(content) if size < 0 else size
+        assert 0 <= requested <= 1024 * 1024, f"unbounded archive member read: {requested}"
+        return read(self, size)
+
+    monkeypatch.setattr(tarfile.ExFileObject, "read", bounded_read)
+    assert bundle_content_digest(bundle) == expected
 
 
 def test_content_digest_is_none_for_an_unreadable_bundle() -> None:
