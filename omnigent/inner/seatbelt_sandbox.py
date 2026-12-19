@@ -126,6 +126,7 @@ from pathlib import Path
 from ._cwd_scan import MaskedEntry, MaskKind, merge_scan_roots, scan_cwd_mask_entries
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
 from .sandbox import (
+    DEFAULT_CWD_ALLOW_HIDDEN,
     SandboxBackend,
     SandboxPolicy,
     _check_relative_grant_containment,
@@ -227,10 +228,9 @@ _BROAD_GRANT_PATHS: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 # Top-level cwd dotfiles allowed through by default when the spec
-# doesn't override ``cwd_allow_hidden``. Identical to the bwrap
-# default so a user who ports a spec between platforms gets the same
-# allowlist.
-_DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
+# doesn't override ``cwd_allow_hidden``. Shared with bwrap so a spec
+# ported between platforms gets the same allowlist.
+_DEFAULT_CWD_ALLOW_HIDDEN = DEFAULT_CWD_ALLOW_HIDDEN
 
 # S5 (security): per-user HOME subpaths denied by default UNLESS the
 # operator explicitly opts in via a ``read_paths`` entry at-or-under
@@ -548,6 +548,8 @@ class SeatbeltSandboxBackend(SandboxBackend):
         """
         if policy.tcp_egress and policy.tcp_egress_socket_path is None:
             raise ValueError("tcp_egress requires its parent broker before sandbox launch")
+        if policy.tcp_egress_hosts_path is not None or policy.tcp_egress_loopback_bindings:
+            raise ValueError("TCP egress loopback redirects are only supported on linux_bwrap")
         del chdir  # See docstring — Seatbelt has no --chdir analog.
         profile_path = _write_profile_to_tempfile(self._profile(argv, policy, cwd, target))
         return [_SANDBOX_EXEC_PATH, "-f", profile_path, *argv]
@@ -627,6 +629,8 @@ class SeatbeltSandboxBackend(SandboxBackend):
             :attr:`SandboxPolicy.egress_socket_path` to conditionally
             start the in-helper relay.
         """
+        if policy.tcp_egress_hosts_path is not None or policy.tcp_egress_loopback_bindings:
+            raise ValueError("TCP egress loopback redirects are only supported on linux_bwrap")
         if policy.egress_relay_port is not None and policy.egress_socket_path is not None:
             from omnigent.inner.egress.relay import start_relay
 
@@ -754,6 +758,8 @@ def _build_profile(
             "(allow process-fork)",
             "(allow process-exec*)",
             "(allow process-info* (target self))",
+            # Argument sysctls can fall back to pidinfo on other processes.
+            "(deny process-info-pidinfo (require-not (target self)))",
             "(allow signal (target self))",
             "",
             ";; Mach / IPC / sysctl baseline. Verified empirically as the",
@@ -767,31 +773,14 @@ def _build_profile(
             ";;   - iokit-open: every IOKit driver including camera,",
             ";;     microphone, GPU; helper has no use for any of them.",
             ";;",
-            ";; M3 (security note): mach-lookup and sysctl-read are",
-            ";; granted broadly. Both are read-only / lookup-only",
-            ";; surfaces with no narrowing facility usable from SBPL",
-            ";; v1 — per-service (allow mach-lookup (global-name",
-            ';; "com.apple.foo")) is SBPL v2, gated behind',
-            ";; (version 2) and a private entitlement. libSystem's",
-            ";; startup path consults ~40 Mach services (notifyd,",
-            ";; opendirectoryd, securityd, configd, ...) and",
-            ";; ~hundreds of sysctl names (kern.osversion, hw.ncpu,",
-            ";; kern.maxfilesperproc, kern.boottime, ...) on every",
-            ';; python3 -c "import sys" boot; per-service allowlist',
-            ";; would need empirical enumeration on every macOS minor",
-            ";; version or wholesale rely on Apple's reference SBPL",
-            ";; profiles (which we intentionally do NOT inherit — see",
-            ";; M1/M2 comments). Read-only sysctls and Mach service",
-            ";; lookups are not privileged enough to enable the",
-            ";; sandbox escapes that mach-priv-host-port / iokit-open",
-            ";; enable, so the trade-off is acceptable. Operators",
-            ";; needing tighter isolation should consider EXC handlers",
-            ";; or codesigning-based entitlement gating outside the",
-            ";; sandbox layer.",
+            ";; Runtime startup needs broad Mach lookup and sysctl read.",
+            ";; Credential isolation adds Keychain service denials below.",
             "(allow mach-lookup)",
             "(allow ipc-posix-shm)",
             "(allow ipc-posix-sem)",
             "(allow sysctl-read)",
+            # Include the PID suffix on modern and legacy process-argument sysctls.
+            '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
             "(allow file-ioctl)",
             # M7 (security 2026-07-15): Bun's WriteStream constructor calls fstat(2) on
             # its inherited pipe file descriptors (stdout/stderr) at startup for ANSI
@@ -1180,10 +1169,25 @@ def _build_profile(
                 f"(deny network-outbound (remote unix-socket (path-literal {_quote(canonical)})))"
             )
 
-    for source_path in policy.credential_source_paths or []:
-        quoted = _quote(str(source_path.resolve()))
-        lines.append(f"(deny file-read* file-write* (literal {quoted}))")
+    protected_sources = [path.resolve() for path in policy.credential_source_paths or []]
+    file_denials: set[Path] = set()
+    for source_path in sorted(set(protected_sources), key=lambda path: len(path.parts)):
+        if any(parent in file_denials for parent in (source_path, *source_path.parents)):
+            continue
+        file_denials.add(source_path)
+        quoted = _quote(str(source_path))
+        lines.append(f"(deny file-read* file-write* (subpath {quoted}))")
+    for source_path in protected_sources:
+        quoted = _quote(str(source_path))
         lines.append(f"(deny network-outbound (remote unix-socket (path-literal {quoted})))")
+
+    if policy.credential_source_paths is not None:
+        # Keychain reads use securityd IPC and can bypass filesystem denials.
+        # File keychains use com.apple.SecurityServer, which the regex cannot match.
+        lines.append(
+            '(deny mach-lookup (global-name "com.apple.SecurityServer") '
+            '(global-name-regex #".*(securityd|secd|keychain).*"))'
+        )
 
     return "\n".join(lines) + "\n"
 
