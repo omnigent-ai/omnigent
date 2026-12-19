@@ -21,6 +21,7 @@ import { nimbus } from "@/components/pixelAvatars/avatars/nimbus";
 import { hugo } from "@/components/pixelAvatars/avatars/hugo";
 import { orbit } from "@/components/pixelAvatars/avatars/orbit";
 import { tilda } from "@/components/pixelAvatars/avatars/tilda";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { BRAND_HARNESSES, HarnessBrandIcon } from "@/components/onboarding/harnessBrand";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { AVATAR_DISSOLVE_MS } from "./pixelAvatarDissolve";
@@ -200,6 +201,7 @@ export function HomeAvatarMarquee() {
         {AVATAR_SLOTS.map(({ id, index }) => {
           const avatar = avatars[index % avatars.length];
           const swap = swaps.find((item) => item.index === index % avatars.length);
+          const harness = BRAND_HARNESSES[index % BRAND_HARNESSES.length];
           return (
             <div key={id} className="home-avatar-slot" data-avatar-slot={index}>
               <MarqueePixelAvatar
@@ -211,10 +213,14 @@ export function HomeAvatarMarquee() {
                 animated={playing && (activity?.index === index || leaving === index) && !swap}
               />
               <span className="home-avatar-harness">
-                <HarnessBrandIcon
-                  harness={BRAND_HARNESSES[index % BRAND_HARNESSES.length]}
-                  size={14}
-                />
+                {harness === "codex" ? (
+                  <ComposerAgentIcon
+                    agent={{ name: "codex-native-ui", harness: "codex-native" }}
+                    className="size-[14px]"
+                  />
+                ) : (
+                  <HarnessBrandIcon harness={harness} size={14} />
+                )}
               </span>
             </div>
           );

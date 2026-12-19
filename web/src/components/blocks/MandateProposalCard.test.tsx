@@ -1,5 +1,5 @@
 // Guards the chat's mandate proposal card: when a fenced block becomes one, and its states.
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import type { RenderItem } from "@/lib/renderItems";
 import { BlockRenderer } from "./BlockRenderer";
 
@@ -25,6 +26,7 @@ const PROPOSED = "## Goals\nShip daily.";
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const fence = (body: string, language = "factory-mandate-proposal") =>
@@ -42,9 +44,6 @@ interface Proposal {
   text: string;
   source_session_id: string | null;
   updated_at: number;
-  // Stored fields an older server sends along with the document.
-  proposed_at?: number;
-  replaced_by?: string;
 }
 
 /** Serves the project's settings, its pending proposals and resolved outcomes. */
@@ -56,8 +55,9 @@ function serve({
   sessions = [] as (string | null)[],
   listRefused = false,
   hiddenFromFirstList = false,
-  // Proposals the server says their session has replaced; unset, it says nothing, as an
-  // older server doesn't.
+  // Proposals still listed, and read pending, though their session replaced them, as an older
+  // server keeps them or a failed cleanup leaves them; it says so. Unset, it says nothing, as
+  // the oldest servers don't. This server resolves them instead (see replaceWithNewer).
   replacedIds = undefined as string[] | undefined,
 } = {}) {
   const state = {
@@ -77,6 +77,7 @@ function serve({
     // Holds state replies, each with the proposal's state as it was when asked.
     stateGate: null as Promise<void> | null,
     listReads: 0,
+    replacedIds,
   };
   const settings = () => ({
     project_id: PROJECT_ID,
@@ -105,7 +106,9 @@ function serve({
         if (hiddenFromFirstList && state.listReads === 1)
           return json({ items: [], next_cursor: null });
         const snapshot = state.proposals.map((item) =>
-          replacedIds === undefined ? item : { ...item, replaced: replacedIds.includes(item.id) },
+          state.replacedIds === undefined
+            ? item
+            : { ...item, replaced: state.replacedIds.includes(item.id) },
         );
         if (state.listGate) await state.listGate;
         return json({ items: snapshot, next_cursor: null });
@@ -118,7 +121,14 @@ function serve({
         const listed = state.proposals.find((item) => item.id === id);
         if (verb === undefined) {
           if (listed) {
-            const asked = { id, state: "pending", text: listed.text };
+            const asked = {
+              id,
+              state: "pending",
+              text: listed.text,
+              ...(state.replacedIds === undefined
+                ? {}
+                : { replaced: state.replacedIds.includes(id!) }),
+            };
             if (state.stateGate) await state.stateGate;
             return json(asked);
           }
@@ -144,6 +154,18 @@ function serve({
   return state;
 }
 
+/** The Lead proposes again, so the server resolves the card's proposal as replaced. */
+function replaceWithNewer(server: ReturnType<typeof serve>) {
+  server.proposals = server.proposals.filter((item) => item.id !== PROPOSAL);
+  server.outcomes.set(PROPOSAL, { state: "replaced", text: PROPOSED });
+  server.proposals.push({
+    id: NEWER,
+    text: "## Goals\nShip hourly.",
+    source_session_id: SESSION,
+    updated_at: 2,
+  });
+}
+
 function renderTranscript(
   items: RenderItem[],
   {
@@ -152,7 +174,10 @@ function renderTranscript(
     owned = false,
   }: { roleSession?: boolean; factory?: boolean; owned?: boolean } = {},
 ) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // The app's own defaults, which don't re-read on focus unless a query asks to.
+  const client = new QueryClient({
+    defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+  });
   client.setQueryData(["session", SESSION], {
     projectId: PROJECT_ID,
     labels: roleSession ? { "omnigent.project_identity_id": "orchestrator" } : {},
@@ -221,6 +246,31 @@ describe("a factory-mandate-proposal block", () => {
     expect(screen.queryByRole("region", { name: "Mandate proposal" })).toBeNull();
     expect(server.requests).toEqual([]);
   });
+
+  it.each([
+    ["the project's settings", false],
+    ["the pending list", true],
+  ])(
+    "stays code while %s can't be read offline, and becomes the card back online",
+    async (_case, settingsKnown) => {
+      serve();
+      onlineManager.setOnline(false);
+      try {
+        const { view, client } = renderTranscript([proposalReply()]);
+        if (settingsKnown) {
+          const settings: unknown = await (await fetch(`${PROJECT}/factory`)).json();
+          act(() => void client.setQueryData(factoryKeys.settings(PROJECT_ID), settings));
+        }
+        await act(() => Promise.resolve());
+        expect(codeBlocks(view.container)).toHaveLength(1);
+        expect(screen.queryByRole("region", { name: "Mandate proposal" })).toBeNull();
+      } finally {
+        act(() => onlineManager.setOnline(true));
+      }
+      await screen.findByRole("region", { name: "Mandate proposal" });
+      await statusOf("Waiting for review");
+    },
+  );
 
   it("leaves an id unknown to this project as code", async () => {
     const server = serve({ pending: [] });
@@ -391,63 +441,66 @@ describe("the mandate proposal card", () => {
     expect(server.mandate).toBe("## Goals\nShip weekly.");
   });
 
-  it.each([
-    ["an older server, which doesn't say", undefined],
-    ["a server whose mark couldn't be saved", []],
-  ])("offers only Dismiss once a newer proposal replaces it, on %s", async (_case, replacedIds) => {
-    serve({ pending: [PROPOSAL, NEWER], replacedIds });
+  it("shows a proposal its session replaced as resolved, with nothing left to do", async () => {
+    const server = serve({ pending: [NEWER] });
+    server.outcomes.set(PROPOSAL, { state: "replaced", text: PROPOSED });
     renderTranscript([proposalReply()]);
     await statusOf("Replaced by a newer proposal");
-    expect(within(card()).getAllByRole("button", { name: /Dismiss|Edit|Accept/ })).toHaveLength(1);
-    expect(within(card()).getByRole("button", { name: "Dismiss" })).toBeVisible();
+    expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+    // Its text folds away, as for any resolved proposal.
+    expect(within(card()).getByRole("button", { name: "Proposed text" })).toBeVisible();
+    expect(within(card()).queryByRole("region", { name: "Proposed mandate" })).toBeNull();
   });
 
-  it("stays replaced, as the server says, once the newer proposal is accepted", async () => {
+  it("reads a replaced proposal still stored the same way, still once the newer is accepted", async () => {
     // Proposed in the same second, so no timestamp could tell them apart.
     const server = serve({ pending: [PROPOSAL, NEWER], replacedIds: [PROPOSAL] });
     server.proposals.forEach((item) => (item.updated_at = 1));
     const { client } = renderTranscript([proposalReply()]);
     await statusOf("Replaced by a newer proposal");
+    expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
     // The newer one is accepted elsewhere and leaves the list; the server still says so.
     server.proposals = server.proposals.filter((item) => item.id !== NEWER);
     await act(() =>
       client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
     );
     await statusOf("Replaced by a newer proposal");
-    expect(within(card()).queryByRole("button", { name: "Accept" })).toBeNull();
+    expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
   });
 
-  it.each([
-    ["the earlier proposal", PROPOSAL, "Replaced by a newer proposal"],
-    ["the newer one", NEWER, "Waiting for review"],
-  ])(
-    "reads an older server's stored mark and time, not its row's, for %s",
-    async (_case, id, label) => {
-      // An older server sends the stored document whole, with the row's time, which the mark on
-      // the earlier proposal moved past the newer one's.
-      const server = serve({ pending: [PROPOSAL, NEWER] });
-      const [earlier, newer] = server.proposals;
-      server.proposals = [
-        { ...earlier!, updated_at: 5, proposed_at: 1, replaced_by: NEWER },
-        { ...newer!, updated_at: 2, proposed_at: 2 },
-      ];
-      renderTranscript([proposalReply(id)]);
-      await statusOf(label);
-    },
-  );
-
-  it("doesn't take two people's proposals for one session's on an older server", async () => {
-    serve({ pending: [PROPOSAL, NEWER], sessions: [null, null] });
+  it("reads one the oldest servers list beside a newer one as replaced, though they don't say", async () => {
+    serve({ pending: [PROPOSAL, NEWER] });
     renderTranscript([proposalReply()]);
-    await statusOf("Waiting for review");
-    expect(within(card()).getByRole("button", { name: "Accept" })).toBeVisible();
+    await statusOf("Replaced by a newer proposal");
+    expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
   });
 
-  it("isn't replaced by another session's newer proposal", async () => {
-    serve({ pending: [PROPOSAL, NEWER], sessions: [SESSION, "another-role-session"] });
-    renderTranscript([proposalReply()]);
+  it("offers an older server's earlier proposal again once the newer one's card resolves it", async () => {
+    // The oldest servers list both and say nothing; accepting the newer one leaves the
+    // earlier one waiting, with no list read in between.
+    serve({ pending: [PROPOSAL, NEWER] });
+    renderTranscript([proposalReply(PROPOSAL, "t1"), proposalReply(NEWER, "t2")]);
+    const cards = () => screen.getAllByRole("region", { name: "Mandate proposal" });
+    expect(await within(cards()[0]!).findByText("· Replaced by a newer proposal")).toBeVisible();
+    expect(await within(cards()[1]!).findByText("· Waiting for review")).toBeVisible();
+    fireEvent.click(within(cards()[1]!).getByRole("button", { name: "Accept" }));
+    expect(await within(cards()[1]!).findByText("· Accepted")).toBeVisible();
+    expect(await within(cards()[0]!).findByText("· Waiting for review")).toBeVisible();
+    expect(within(cards()[0]!).getByRole("button", { name: "Accept" })).toBeEnabled();
+  });
+
+  it("offers it again once a replaced one still stored waits again", async () => {
+    // A cleanup that failed leaves it stored and unmarked: replaced only while the newer waits.
+    const server = serve({ pending: [PROPOSAL, NEWER], replacedIds: [PROPOSAL] });
+    const { client } = renderTranscript([proposalReply()]);
+    await statusOf("Replaced by a newer proposal");
+    server.proposals = server.proposals.filter((item) => item.id !== NEWER);
+    server.replacedIds = [];
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+    );
     await statusOf("Waiting for review");
-    expect(within(card()).getByRole("button", { name: "Accept" })).toBeVisible();
+    expect(within(card()).getByRole("button", { name: "Accept" })).toBeEnabled();
   });
 
   it("closes an edit once a newer proposal replaces it, and keeps the draft to copy", async () => {
@@ -458,12 +511,7 @@ describe("the mandate proposal card", () => {
     fireEvent.change(within(card()).getByRole("textbox", { name: "Edited mandate" }), {
       target: { value: "## Goals\nShip twice a day." },
     });
-    server.proposals.push({
-      id: NEWER,
-      text: "## Goals\nShip hourly.",
-      source_session_id: SESSION,
-      updated_at: 2,
-    });
+    replaceWithNewer(server);
     await act(() =>
       client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
     );
@@ -530,6 +578,31 @@ describe("the mandate proposal card", () => {
     ).toEqual([]);
   });
 
+  it.each([
+    ["another viewer accepts it", "Accepted"],
+    ["a newer proposal replaces it", "Replaced by a newer proposal"],
+  ])("shows it once the chat is back in view after %s", async (_case, label) => {
+    const server = serve();
+    renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    if (label === "Accepted") {
+      server.proposals = [];
+      server.outcomes.set(PROPOSAL, { state: "accepted", text: PROPOSED });
+    } else {
+      replaceWithNewer(server);
+    }
+    const reads = server.listReads;
+    const backInView = () => act(() => void window.dispatchEvent(new Event("visibilitychange")));
+    // While the list is fresh, coming back reads nothing.
+    backInView();
+    await act(() => Promise.resolve());
+    expect(server.listReads).toBe(reads);
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+    backInView();
+    await statusOf(label);
+    expect(server.listReads).toBe(reads + 1);
+  });
+
   it("closes an edit once the proposal is resolved elsewhere", async () => {
     const server = serve();
     const { client } = renderTranscript([proposalReply()]);
@@ -573,20 +646,27 @@ describe("the mandate proposal card", () => {
     },
   );
 
-  it("reads as no longer waiting when it leaves the list with no outcome on record", async () => {
-    const server = serve();
-    const { client } = renderTranscript([proposalReply()]);
-    await statusOf("Waiting for review");
-    // Another server resolved it without recording how.
-    server.proposals = [];
-    await act(() =>
-      client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
-    );
-    await statusOf("No longer waiting");
-    // It keeps the text it showed, folded like any resolved proposal's.
-    fireEvent.click(within(card()).getByRole("button", { name: "Proposed text" }));
-    expect(within(card()).getByText("Ship daily.")).toBeVisible();
-  });
+  it.each([
+    ["waiting", [PROPOSAL], undefined, "Waiting for review"],
+    ["replaced", [PROPOSAL, NEWER], [PROPOSAL], "Replaced by a newer proposal"],
+  ] as const)(
+    "reads as no longer waiting when, shown %s, it leaves the list with no outcome on record",
+    async (_case, pending, replacedIds, label) => {
+      const server = serve({ pending: [...pending], replacedIds: replacedIds && [...replacedIds] });
+      const { client } = renderTranscript([proposalReply()]);
+      await statusOf(label);
+      // Another server resolved it without recording how.
+      server.proposals = server.proposals.filter((item) => item.id !== PROPOSAL);
+      await act(() =>
+        client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+      );
+      await statusOf("No longer waiting");
+      expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+      // It keeps the text it showed, folded like any resolved proposal's.
+      fireEvent.click(within(card()).getByRole("button", { name: "Proposed text" }));
+      expect(within(card()).getByText("Ship daily.")).toBeVisible();
+    },
+  );
 
   it("is read-only for someone who can't accept it", async () => {
     serve({ level: LEVEL_EDIT });

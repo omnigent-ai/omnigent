@@ -115,7 +115,7 @@ import {
   useSetupPromptVisible,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
-import { FactoryTeamPanel } from "./FactoryTeamPanel";
+import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
   FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
@@ -127,6 +127,7 @@ import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
+import { useFactoryUpdatesProject } from "./useTicketActivityPush";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
@@ -204,6 +205,7 @@ export function FactoryProjectGate({
   overlayClearance?: string;
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
+  useFactoryUpdatesProject(projectId);
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
@@ -259,6 +261,7 @@ function FactoryProjectHome({
   overlayClearance?: string;
 }) {
   const viewerId = useViewerId();
+  const spacesEnabled = useSpacesEnabled();
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
     queryFn: () => readFactorySettings(projectId),
@@ -283,7 +286,12 @@ function FactoryProjectHome({
   const replaceSearchParams = useReplaceSearchParams();
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
+  // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
   const identities = useFactoryLead(projectId, requestedSessionId !== null);
+  const teamNeedsResponse = useTeamAttention(
+    projectId,
+    settings.data?.enabled ? identities.data?.data : undefined,
+  );
   useProjectLeadRequest(projectId);
   const sessionPanelIdentity =
     identities.data?.data.find(
@@ -385,7 +393,6 @@ function FactoryProjectHome({
     },
   );
   const queryClient = useQueryClient();
-  const spacesEnabled = useSpacesEnabled();
   const homeSpaceId =
     owner && spacesEnabled && settings.data?.beta_available === true
       ? (settings.data.home_space_id ?? null)
@@ -755,7 +762,14 @@ function FactoryProjectHome({
       // Covering the ticket, the tool takes Escape before a covered chat's approval can.
       coversTicket={toolCoversTicket}
       unavailableTools={unavailableTools}
-      attention={reviewerSetupNeeded ? { team: reviewerEmptyStateText(true) } : undefined}
+      attention={{
+        team: [
+          teamNeedsResponse && "Needs response",
+          reviewerSetupNeeded && reviewerEmptyStateText(true),
+        ]
+          .filter(Boolean)
+          .join(", "),
+      }}
       onLeadOpen={() => useProjectComposerStore.getState().setOpen(false)}
       renderTool={(tool) =>
         tool === "files" ? (
@@ -819,6 +833,14 @@ function FactoryProjectHome({
           enabled={settings.data.beta_available === true}
           visible={!boardHidden}
           canEdit={canEditBoard(level)}
+          // The Lead links the Home space from its own session, so no event says so: the
+          // board's clock looks again while an owner's project has none.
+          refreshSettings={
+            owner &&
+            spacesEnabled &&
+            "home_space_id" in settings.data &&
+            !settings.data.home_space_id
+          }
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard
@@ -924,7 +946,6 @@ function FactoryProjectHome({
                     key={projectId}
                     projectId={projectId}
                     permissionLevel={level}
-                    owner={owner}
                     active={summaryOpen && mainAreaVisible}
                   />
                 ) : null

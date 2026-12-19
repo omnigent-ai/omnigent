@@ -23,6 +23,7 @@ const {
   dialog,
   globalShortcut,
   ipcMain,
+  MessageChannelMain,
   nativeImage,
   nativeTheme,
   net,
@@ -96,6 +97,13 @@ const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
 const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
+const { createMacChromeHost } = require("./macChromeHost");
+const { macChromeConsentDialog } = require("./macChromeConsent");
+const { registerMacChromeAgentIpc } = require("./macChromeAgentIpc");
+const { registerMacChromeViewerIpc } = require("./macChromeViewerIpc");
+
+// The desktop's own Chrome on the Mac, for agents of the user's sessions (macChromeHost.js).
+let macChromeHost = null;
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
   addTrustedRemoteHost,
@@ -3515,6 +3523,8 @@ const MAX_SPELL_SUGGESTIONS = 5;
  *   - spelling suggestions + "Add to Dictionary" over a misspelled word
  *     (`spellcheck: true` is set on the window's webPreferences),
  *   - Copy Link Address over a link,
+ *   - Copy Image over an image (e.g. a previewed PNG — the shell menu is the
+ *     only copy affordance for it; there is no browser-native fallback),
  *   - Cut / Copy / Paste / Select All in editable fields, Copy over a
  *     text selection — each enabled per Chromium's `editFlags`.
  * Right-clicking dead space shows nothing (no popup) rather than a menu
@@ -3545,6 +3555,14 @@ function attachContextMenu(win) {
       template.push({
         label: "Copy Link Address",
         click: () => clipboard.writeText(params.linkURL),
+      });
+      template.push({ type: "separator" });
+    }
+
+    if (params.mediaType === "image" && params.hasImageContents) {
+      template.push({
+        label: "Copy Image",
+        click: () => win.webContents.copyImageAt(params.x, params.y),
       });
       template.push({ type: "separator" });
     }
@@ -4787,6 +4805,12 @@ function hardenAgentPartition(partition, win, canPrompt, getAnchorBounds) {
 // conversation's tabs share one partition, so install once per session and let
 // the registry attribute each request to its view.
 const guardedAgentSessions = new WeakSet();
+
+/** Whether an agent's page in `win` may open localhost: its in-app browser's rule, which Mac Chrome follows too. */
+function windowAllowsLocalhost(win, context) {
+  if (!win || win.isDestroyed()) return false;
+  return windows.get(win)?.browserRegistry?.allowsLocalhost(context) === true;
+}
 
 /** Enforce the agent network policy on documents, subresources, and workers. */
 function guardAgentPartitionRequests(partition, registry) {
@@ -6655,18 +6679,9 @@ function registerIpc() {
       (state.serverUrl && normalizeSavedServerUrl(state.serverUrl).replace(/\/+$/, "")) ||
       state.origin,
   });
-  registerBrowserIpc({
-    ipcMain,
-    isPinnedOriginSender,
-    getRegistryForEvent: browserRegistryForSender,
-    getWindowForEvent: (event) => BrowserWindow.fromWebContents(event.sender),
-    showsServerForEvent: (event) => {
-      const win = BrowserWindow.fromWebContents(event.sender);
-      return !!win && windowShowsServer(win);
-    },
-    routeViewForEvent: browserTabs.route, // a tab's one page, in its window
-    whileOpeningView: browserTabs.whileOpening,
-    refuseCloseForEvent: browserTabs.refuseClose,
+  // Who an agent's page may reach, and how a refused localhost preview recovers: the in-app
+  // browser's rules, which Mac Chrome follows too.
+  const browserAgentHooks = {
     getAgentContextForEvent: (event, opts) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       const sourceHostId = typeof opts?.sourceHostId === "string" ? opts.sourceHostId : null;
@@ -6830,6 +6845,55 @@ function registerIpc() {
       }
       return "Omnigent couldn't restore the Arca connection details. Retry the preview to reconnect.";
     },
+  };
+  if (process.platform === "darwin") {
+    const macChromeLog = (message) => console.log(`[omnigent] ${message}`);
+    macChromeHost = createMacChromeHost({
+      userDataPath: app.getPath("userData"),
+      showConsentDialog: macChromeConsentDialog(dialog),
+      isServerSender: isPinnedOriginSender,
+      log: macChromeLog,
+    });
+    registerMacChromeAgentIpc(macChromeHost, {
+      ipcMain,
+      BrowserWindow,
+      // Electron's own Chromium resolver and proxy settings: the same Mac network and system
+      // proxy as Mac Chrome uses, though not Chrome's own resolver or its cache.
+      resolveHost: async (hostname) => {
+        const { endpoints } = await session.defaultSession.resolveHost(hostname);
+        return endpoints.map((endpoint) => endpoint.address);
+      },
+      resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+      // The in-app browser's localhost rule and recovery, from the sender's window.
+      localhost: {
+        ...browserAgentHooks,
+        allowsLocalhost: (event, context) =>
+          windowAllowsLocalhost(BrowserWindow.fromWebContents(event.sender), context),
+      },
+      log: macChromeLog,
+    });
+    registerMacChromeViewerIpc(macChromeHost, {
+      ipcMain,
+      MessageChannelMain,
+      dialog,
+      BrowserWindow,
+      log: macChromeLog,
+    });
+  }
+  registerBrowserIpc({
+    ipcMain,
+    isPinnedOriginSender,
+    getRegistryForEvent: browserRegistryForSender,
+    getWindowForEvent: (event) => BrowserWindow.fromWebContents(event.sender),
+    showsServerForEvent: (event) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      return !!win && windowShowsServer(win);
+    },
+    routeViewForEvent: browserTabs.route, // a tab's one page, in its window
+    whileOpeningView: browserTabs.whileOpening,
+    refuseCloseForEvent: browserTabs.refuseClose,
+    // The in-app browser's agent context and localhost recovery, shared with Mac Chrome.
+    ...browserAgentHooks,
   });
 }
 
@@ -7572,7 +7636,8 @@ if (!gotLock) {
     // SIGKILL'd within 4s and `omnigent server stop` has its own exec timeout.
     (async () => {
       const cliPath = resolvedCliPath();
-      await serverManager.shutdown(cliPath);
+      // Mac Chrome exits with its pipe anyway; Browser.close first lets it flush the profile.
+      await Promise.all([serverManager.shutdown(cliPath), macChromeHost?.quitAll()]);
     })()
       .catch(() => {})
       .finally(() => {

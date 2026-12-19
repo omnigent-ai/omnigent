@@ -13,7 +13,7 @@ import posixpath
 import re
 import tarfile
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -36,13 +36,12 @@ from starlette._utils import get_route_path
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
-from starlette.routing import Match, Mount, Route
+from starlette.routing import Match, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
-from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import (
@@ -66,8 +65,6 @@ from omnigent.errors import (
     OmnigentError,
     RateLimitedError,
     WrongReplicaError,
-    is_cancelled_rpc_error,
-    is_permission_denied_rpc_error,
 )
 from omnigent.extensions import ExtensionPluginState
 from omnigent.extensions.assets import (
@@ -78,6 +75,9 @@ from omnigent.extensions.assets import (
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
+from omnigent.factory.background import OwnedProjects
+from omnigent.factory.board_scan import BoardScanDelivery
+from omnigent.factory.home_router import home_space_router_session
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -90,6 +90,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runner.chrome_browser_profile import (
@@ -144,6 +145,7 @@ from omnigent.server.feature_flags import (
     serve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.server.known_errors import known_exception_error
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
@@ -168,6 +170,7 @@ from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvi
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
+from omnigent.server.routes.chrome_browser_desktop import create_chrome_browser_desktop_router
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -231,6 +234,7 @@ from omnigent.server.session_instructions import register_session_instructions_p
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
+from omnigent.spaces.ownership import SpaceOwnership
 from omnigent.stores import (
     AgentStore,
     ArtifactStore,
@@ -361,6 +365,7 @@ class ServerInfoResponse(BaseModel):
     factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
     ticket_activity_push: bool = False
+    factory_project_updates: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -414,6 +419,8 @@ class ServerInfoResponse(BaseModel):
     project_mute: bool = True
     # Project create accepts Factory intent and validates its runtime target.
     factory_project_runtime_validation: bool = True
+    # Factory roles without their own agent or harness inherit the project mode.
+    factory_project_permission_modes: bool = True
     # GET /v1/sessions applies ``include_archived`` to ``visibility=mine`` and
     # ``shared``; older servers drop archived rows there.
     session_list_scoped_archives: bool = True
@@ -542,6 +549,9 @@ class ServerInfoResponse(BaseModel):
     # The server can have spaces shared with the caller at all (Shared with you); absent on
     # older servers, where space_sharing says it.
     space_shared_list: bool = False
+    # Space requests carry a routing key (and wrong_replica refusals name one) when the
+    # owner cache is on. Absent on older servers, where clients send no key.
+    space_routing_key: bool = False
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
@@ -580,6 +590,9 @@ class ServerInfoResponse(BaseModel):
     # Scheduled tasks accept ``max_retries`` above 0. Needs the database scheduler and
     # the ``automation_retries`` release feature; absent on older servers.
     scheduled_task_retries: bool = False
+    # Scheduled tasks accept ``policies``. Needs a policy store and the
+    # ``automation_policies`` release feature; absent on older servers.
+    scheduled_task_policies: bool = False
     # The ``overlap_mode`` values scheduled tasks accept; more than ``allow`` needs the
     # ``automation_overlap_mode`` release feature. Empty on older servers.
     scheduled_task_overlap_modes: list[str] = Field(default_factory=list)
@@ -597,6 +610,7 @@ class ServerInfoResponse(BaseModel):
     sibling_other_project_standalone: bool = False
     # ``/v1/memory`` is mounted and enabled; the runner offers the memory_* tools only then.
     memory: bool = False
+    memory_search: bool = False
     branding: BrandingInfo
     picker: PickerInfo = PickerInfo()
 
@@ -964,6 +978,35 @@ def _session_id_from_request(request: Request) -> str | None:
     return match.group(1) if match else None
 
 
+# A 422 audit row names each rejected field by its location and pydantic's built-in
+# error type, not by the rejected value. Integer indices become "*" and any part that
+# isn't identifier-shaped "?"; an identifier-shaped dictionary key is kept as sent.
+_VALIDATION_AUDIT_MAX_ERRORS = 8
+_VALIDATION_AUDIT_MAX_DEPTH = 12
+_VALIDATION_AUDIT_PART_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+def _validation_audit_part(part: object) -> str:
+    if isinstance(part, int):
+        return "*"
+    if isinstance(part, str) and _VALIDATION_AUDIT_PART_RE.fullmatch(part):
+        return part
+    return "?"
+
+
+def _validation_audit_errors(errors: Sequence[Any]) -> str:
+    """``loc.path:error_type`` for the first few validation errors, ``;``-joined."""
+    entries = []
+    for error in errors[:_VALIDATION_AUDIT_MAX_ERRORS]:
+        if not isinstance(error, Mapping):
+            continue
+        loc = error.get("loc")
+        parts = tuple(loc)[:_VALIDATION_AUDIT_MAX_DEPTH] if isinstance(loc, (list, tuple)) else ()
+        path = ".".join(_validation_audit_part(part) for part in parts) or "?"
+        entries.append(f"{path}:{_validation_audit_part(error.get('type'))}")
+    return ";".join(entries)
+
+
 def _error_audit_extra(
     request: Request,
     *,
@@ -981,7 +1024,9 @@ def _error_audit_extra(
     route = request.scope.get("route")
     operation = getattr(route, "name", None) or "unmatched"
     attributes.setdefault("method", request.method)
-    attributes.setdefault("route", getattr(route, "path", None) or "<unmatched>")
+    # Include prefixes are missing from scope["route"].path on fastapi 0.162
+    # (see _matched_route_path); the audit row keeps the full template.
+    attributes.setdefault("route", _matched_route_path(request) or "<unmatched>")
     request_id = getattr(request.state, "audit_request_id", None)
     if isinstance(request_id, str):
         attributes.setdefault("request_id", request_id)
@@ -1416,6 +1461,41 @@ class _HttpMetricsMiddleware:
             )
 
 
+def _matched_route_path(request: Request) -> str | None:
+    """The matched route's path template, include prefixes applied, or ``None``.
+
+    fastapi 0.162 serves included routers through their original route objects,
+    so for those ``scope["route"].path`` lacks the ``include_router(prefix=...)``
+    prefix; the prefix-applied view rides the request as the effective route
+    context (``scope["fastapi"]["effective_route_context"]``, set by fastapi's
+    ``_IncludedRouter._handle_selected``). Older fastapi flattened includes, so
+    there ``scope["route"].path`` already carries the prefix. Any route exposing
+    a path template counts — websocket routes included — so error audits name
+    them rather than ``<unmatched>``.
+    """
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", None)
+    if not isinstance(route_path, str):
+        return None
+    fastapi_scope = request.scope.get("fastapi")
+    effective = (
+        fastapi_scope.get("effective_route_context") if isinstance(fastapi_scope, dict) else None
+    )
+    if getattr(effective, "original_route", None) is route:
+        # Trust the prefix-applied view only when it describes this very route;
+        # read its ``path`` — the template with converters intact, e.g.
+        # ``{relative_path:path}``, so pre-routing audit rows, post-routing
+        # rows and metric labels agree — from the context's starlette copy
+        # first (plain routes and mounts under an include carry their template
+        # only there), then the context's own field.
+        return (
+            getattr(getattr(effective, "starlette_route", None), "path", None)
+            or getattr(effective, "path", None)
+            or route_path
+        )
+    return route_path
+
+
 def request_route_template_for_metrics(request: Request) -> str:
     """
     Return the low-cardinality route template for metrics attributes.
@@ -1428,10 +1508,44 @@ def request_route_template_for_metrics(request: Request) -> str:
     :returns: Route template such as ``"/v1/sessions/{session_id}"``,
         or ``"<unmatched>"`` if no matched route is available.
     """
-    route = request.scope.get("route")
-    if isinstance(route, Route | Mount):
-        return route.path
-    return _UNMATCHED_ROUTE_TEMPLATE
+    return _matched_route_path(request) or _UNMATCHED_ROUTE_TEMPLATE
+
+
+def _effective_route_views(app: FastAPI) -> Sequence[Any]:
+    """The app's routes flattened to prefix-applied views, cached between mutations.
+
+    fastapi 0.162 hides included routes behind markers, so the audit
+    middleware needs the flattened view, and rebuilding it per request is
+    too costly — hence the cache on ``app.state``. The key is an epoch plus
+    the route-list length: the length catches fastapi-native appends
+    (``add_api_route``, ``include_router``, ``mount``) with an O(1) check;
+    the epoch is the explicit invalidation every non-append route edit
+    must bump — production edits routes only inside ``create_app``, which
+    ends with a bump, and the plane filter bumps at its direct list edits.
+    On older fastapi the route list already is the effective view, so the
+    live list is returned uncached.
+    """
+    router = app.router
+    if not hasattr(router, "_get_routes_version"):
+        return router.routes
+    key = (getattr(app.state, "_route_views_epoch", 0), len(router.routes))
+    cached = getattr(app.state, "_effective_route_views", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    views = tuple(iter_effective_routes(router.routes))
+    app.state._effective_route_views = (key, views)
+    return views
+
+
+def _bump_route_views_epoch(app: FastAPI) -> None:
+    """Invalidate the cached effective-route views after a route change.
+
+    Called after direct ``routes`` list edits, and once at the end of
+    ``create_app``; code that changes a served app's routes beyond a plain
+    append must call it too, or the audit middleware keeps matching the
+    old view.
+    """
+    app.state._route_views_epoch = getattr(app.state, "_route_views_epoch", 0) + 1
 
 
 def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
@@ -1446,8 +1560,19 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     route (or ``/v1/sessions`` list) resolves to a null session id. Returns
     ``("unmatched", "<unmatched>", None)`` when nothing matches.
     """
-    for route in request.app.router.routes:
+    route_path = get_route_path(request.scope)
+    standard_route_types = (Route, APIRoute)
+    for route in _effective_route_views(request.app):
         try:
+            # Standard misses need neither a child scope nor another routed-path read.
+            # Custom route types retain their own matching behavior. Included
+            # routes arrive as prefix-applied views (see iter_effective_routes)
+            # whose wrapped type is the original route's.
+            if (
+                type(getattr(route, "route", route)) in standard_route_types
+                and route.path_regex.match(route_path) is None
+            ):
+                continue
             match, child_scope = route.matches(request.scope)
         except Exception:  # noqa: BLE001 — route matching must never fail a request
             continue
@@ -2519,6 +2644,7 @@ def create_app(
     scheduled_task_dispatch: ScheduledTaskDispatchHooks | None = None,
     scheduled_task_scheduler_config: ScheduledTaskSchedulerConfig | None = None,
     inbox_item_store: InboxItemStore | None = None,
+    sidebar_owner_filter_all_default: DeploymentGate | None = None,
     user_inbox: DeploymentGate | None = None,
     proactive_agent: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
@@ -2526,12 +2652,19 @@ def create_app(
     memory_store: MemoryStore | None = None,
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
+    space_ownership: SpaceOwnership | None = None,
+    owner_cache_single_process: bool = False,
     project_access_provider: ProjectAccessProvider | None = None,
     factory_sharing_allowed: Callable[[str | None], bool] | None = None,
+    factory_owned_projects: OwnedProjects | None = None,
+    factory_board_scan_delivery: BoardScanDelivery | None = None,
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
+    mount_factory_gateway: bool = False,
+    import_save_concurrency: int | Callable[[], int] | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2577,6 +2710,12 @@ def create_app(
     :param memory_store: Optional long-term memory backend; mounts ``/v1/memory`` when set.
     :param space_store: Where spaces are kept; mounts ``/v1/spaces`` when set. The
         routes and the ``sys_space_*`` tools also need the ``spaces`` release feature.
+    :param space_ownership: Which spaces this process owns, for the owner cache and
+        ``wrong_replica`` refusals; ``None`` owns every space (one process).
+    :param owner_cache_single_process: With ``space_ownership`` left ``None``, attests that this
+        is the only process with access to the space storage. The owner cache serves reads only
+        under such an attestation, or under a provider's own. The flag also enables push.
+        Custom providers must explicitly attest publication with writers_publish().
     :param space_access: Who may do what with a space; ``None`` gives the owner
         everything and everyone else their space grants in ``permission_store``.
     :param project_access_provider: Project access beyond ownership (levels, shares and
@@ -2592,10 +2731,30 @@ def create_app(
         and Slack channel links, called with the owner's id on each create. ``None`` allows
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
+    :param factory_owned_projects: Async batch ownership lookup for the Factory outbox,
+        board scan and deleted-project sweep. It must resolve deleted ids too. Each replica
+        polls its outbox and boards every minute and sweeps its projects every ten minutes.
+        Without it all projects are eligible and the usual election and local wakes apply.
+    :param factory_board_scan_delivery: Resolve live sessions and deliver reserved board
+        reminders. Without it the scanner and outbox use local sessions and digests.
     :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
+        invoked per request and per host connection. The callable must be cheap and
+        non-blocking (no network, database or filesystem work). Errors disable the
+        deployment setting. GET/PUT use the current gate, while connected hosts retain
+        their connection's setting until reconnecting; after a flip, the reported
+        deployment setting and save restriction can differ from what a host applies.
+    :param import_save_concurrency: Saves one local-session import runs at once, a value or
+        a callable read per request (clamped to 1..32). Takes effect only while the
+        ``import_concurrent_saves`` release feature is on; otherwise imports save one at a
+        time. ``None`` keeps them serial.
+    :param mount_factory_gateway: Mount the Factory MCP gateway (``/v1/factory/mcp``)
+        whenever Factory exists, even if Factory reads off when the app is built. For a
+        deployment that turns Factory on per request, where nothing is known at build
+        time; each call is still refused unless Factory is on for its project's owner.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -2700,6 +2859,9 @@ def create_app(
         open to ``ON`` when unset or unrecognized. Reported by
         ``GET /v1/info`` as ``sharing_mode`` so the web app can gate its
         Share controls to match.
+    :param sidebar_owner_filter_all_default: Optional override for the sidebar owner
+        default. A callable is evaluated on each /v1/info request. If omitted, use
+        the frontend feature value from the current feature provider.
     :param feature_flags: Optional immutable release-feature snapshot.
         When omitted, resolves the comma-separated ``OMNIGENT_FEATURES``
         enabled set once at application construction.
@@ -2993,10 +3155,33 @@ def create_app(
                     server_metrics, otel_publisher=server_metrics_otel
                 )
             )
+            # Ticket writes here record automation occurrences from their own request tasks, so
+            # the project plane configures triggers without a ticket listener or worker thread.
+            # A project plane without Factory has nothing to record.
+            factory = app_inst.state.factory
+            if factory is not None:
+                session_triggers.configure(
+                    scheduled_task_store
+                    if automations_enabled and automations_v2_enabled
+                    else None,
+                    # The factory holds the plane-guarded conversation store.
+                    factory.conversation_store,
+                    permission_store,
+                    factory_runtime=factory,
+                    is_enabled=lambda: app_inst.state.feature_flags.enabled(
+                        Feature.SESSION_TRIGGERS
+                    ),
+                    listen_for_tickets=False,
+                    # The session scheduler's own derivation, so both planes size the cap alike.
+                    groups_events=(
+                        scheduled_task_dispatch or ScheduledTaskDispatchHooks()
+                    ).groups_events,
+                )
             try:
                 with monitor_event_loop():
                     yield
             finally:
+                session_triggers.configure(None)
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await metrics_publish_task
@@ -3140,7 +3325,9 @@ def create_app(
             if factory_inputs is not None:
                 factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
-            app.state.factory.start_beta_retention(enabled=factory_background_open)
+            app.state.factory.start_beta_retention(
+                enabled=factory_background_open, owned_projects=factory_owned_projects
+            )
             if app.state.factory is not None
             else None
         )
@@ -3168,7 +3355,9 @@ def create_app(
                 build_on_fire,
                 build_on_missed,
                 build_run_now,
+                build_session_awaits_answer,
                 build_session_busy,
+                cleanup_deleted_watcher,
             )
 
             fire_deps = FireDeps(
@@ -3215,15 +3404,18 @@ def create_app(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
                     on_expired=dispatch_hooks.on_expired or executor.recover,
+                    on_purge=partial(cleanup_deleted_watcher, fire_deps),
                     owned_hosts=dispatch_hooks.owned_hosts,
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
                     fire_stagger=dispatch_hooks.fire_stagger,
+                    trigger_poll_policy=dispatch_hooks.trigger_poll_policy,
                     # Skipping assumes the built-in executor's continued-session delivery.
                     busy_until=(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
+                    session_awaits_answer=build_session_awaits_answer(fire_deps),
                     groups_events=dispatch_hooks.groups_events,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
@@ -3334,6 +3526,8 @@ def create_app(
                 app.state.factory,
                 deliver_factory_turn,
                 owner_scope=factory_owner_scope,
+                owned_projects=factory_owned_projects,
+                board_scan_delivery=factory_board_scan_delivery,
                 elect_scanner=lambda: (
                     host_sharded
                     and deployment_gate_enabled(
@@ -3499,6 +3693,7 @@ def create_app(
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
     app.state.host_sharded = host_sharded
+    app.state.user_settings_store = user_settings_store
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
@@ -3632,6 +3827,9 @@ def create_app(
     if project_store is not None:
         project_store.set_access_provider(app.state.project_access_provider)
     app.state.harness_install = app_harness_install
+    # Read by the import route per request.
+    app.state.import_save_concurrency = import_save_concurrency
+    app.state.sidebar_owner_filter_all_default = sidebar_owner_filter_all_default
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
     app.state.policy_modules = list(policy_modules or [])
@@ -3715,6 +3913,14 @@ def create_app(
     app.state.factory_forwarded_caps_enabled = lambda: app.state.feature_flags.enabled_for(
         Feature.FACTORY_FORWARDED_TURN_CAPS, None
     )
+    # The personal agent listing filters project agents out in SQL, but only
+    # while Factory is on for the owner whose agents it reads: resolved live
+    # and per owner, the same gate Factory's own runtime reads — never a
+    # "might be enabled" answer, which would run the listing's orphan
+    # recovery for owners Factory is off for. Recovery rides the same gate,
+    # since only a filtered listing can hide an agent whose project is
+    # already gone.
+    agent_store.set_factory_available(factory_enabled_for)
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(
@@ -3772,12 +3978,35 @@ def create_app(
         if plane == "project"
         else app.state.role_session_create
     )
+    # Wherever ticket writes are served: plans a write's events right after commit, with the
+    # outbox's settings, so a turn goes through turn_delivery without waiting for the outbox.
+    # Deployments whose outbox can't read a project's events outside a request rely on this,
+    # and in `all` the outbox settles anything the push leaves.
+    app.state.factory_push = (
+        FactoryNotifications(
+            app.state.factory,
+            deliver_factory_turn,
+            owner_scope=factory_owner_scope,
+            batch_writes_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+                "factory_digest_writes",
+            ),
+            background_enabled=lambda: deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
+            ),
+        )
+        if plane != "session" and app.state.factory is not None
+        else None
+    )
+
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
+    # Read by the Lead's home_space_set tool to check a Space before linking it.
+    app.state.space_store = space_store
     app.state.spaces_available = lambda: (
         space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
     )
@@ -3820,6 +4049,8 @@ def create_app(
     )
 
     app.state.scheduled_task_store = scheduled_task_store
+    # Read when a run's session launches another, which gets the automation's policies.
+    app.state.policy_store = policy_store
     app.state.proactive_provisioner = ProactiveProvisioner()
 
     def reseed_proactive_agent(*, only_if_overridden: bool = False) -> None:
@@ -4201,12 +4432,18 @@ def create_app(
             error_impact=exc.impact.value,
             error_phase=exc.phase.value,
         )
-        if exc.code == ErrorCode.RUNNER_UNAVAILABLE:
-            # A session state, not a fault: the user's machine is asleep or
-            # the host disconnected, and clients render it as a reconnect
-            # affordance. Through the 5xx arm every poll of an offline
-            # session added an "Internal error" plus a stack, which is what
-            # buried the real 500s.
+        # An import rejected before its stream starts (host offline, unreachable, ...)
+        # is a 4xx whose only specific signal is the import code in the body; record it
+        # too.
+        import_code = exc.fields.get("import_code")
+        if isinstance(import_code, str):
+            add_audit_attrs(import_code=import_code)
+        if exc.code in {ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.SANDBOX_STARTING}:
+            # A session state, not a fault: the user's machine is asleep, the
+            # host disconnected or the sandbox is still starting, and clients
+            # render it as a reconnect or hold affordance. Through the 5xx arm
+            # every poll of an offline session (or held resend) added an
+            # "Internal error" plus a stack, which is what buried the real 500s.
             _logger.warning(
                 "Runner unavailable: %s",
                 exc.message,
@@ -4265,10 +4502,12 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
+        # ``fields`` only add to the error object: ``code``/``message`` keep the
+        # shape every existing client parses.
         error: dict[str, Any] = (
-            _wrong_replica_error_body(request, exc)
+            {**exc.fields, **_wrong_replica_error_body(request, exc)}
             if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
+            else {**exc.fields, "code": exc.code, "message": exc.message}
         )
         if getattr(exc, "details", None):
             error["details"] = exc.details
@@ -4305,6 +4544,11 @@ def create_app(
             error_impact=ErrorImpact.BENIGN.value,
             error_phase=ErrorPhase.REQUEST.value,
         )
+        errors = exc.errors()
+        add_audit_attrs(
+            validation_error_count=str(len(errors)),
+            validation_errors=_validation_audit_errors(errors),
+        )
         return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(ConversationNotFoundError)
@@ -4326,12 +4570,14 @@ def create_app(
         :param exc: The store's not-found error.
         :returns: A 404 JSON response with the ``not_found`` code.
         """
+        not_found = known_exception_error(exc, request.url.path)
+        assert not_found is not None  # a missing conversation is always mapped
         add_audit_attrs(
-            code=str(ErrorCode.NOT_FOUND),
-            http_status="404",
-            error_category=ErrorCategory.USER.value,
-            error_impact=ErrorImpact.BENIGN.value,
-            error_phase=ErrorPhase.REQUEST.value,
+            code=str(not_found.code),
+            http_status=str(not_found.http_status),
+            error_category=not_found.category.value,
+            error_impact=not_found.impact.value,
+            error_phase=not_found.phase.value,
         )
         # Keep a trace: usually a caller referencing a deleted row, but this
         # branch would otherwise mask a server-side id-threading defect. The
@@ -4343,13 +4589,13 @@ def create_app(
             extra=_error_audit_extra(
                 request,
                 phase="not_found",
-                code=str(ErrorCode.NOT_FOUND),
-                http_status="404",
+                code=str(not_found.code),
+                http_status=str(not_found.http_status),
             ),
         )
         return JSONResponse(
-            status_code=404,
-            content={"error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."}},
+            status_code=not_found.http_status,
+            content={"error": {"code": not_found.code, "message": not_found.message}},
         )
 
     @app.exception_handler(EnvelopeCipherUnavailableError)
@@ -4357,17 +4603,10 @@ def create_app(
     async def _handle_envelope_error(
         request: Request, exc: EnvelopeCipherUnavailableError | EnvelopeDecodeError
     ) -> JSONResponse:
-        unavailable = isinstance(exc, EnvelopeCipherUnavailableError)
-        code = (
-            ErrorCode.STORAGE_UNAVAILABLE if unavailable else ErrorCode.STORED_CONTENT_UNREADABLE
-        )
-        message = (
-            "Stored content is temporarily unavailable."
-            if unavailable
-            else "Stored content could not be read."
-        )
-        response = await _handle_omnigent_error(request, OmnigentError(message, code=code))
-        if unavailable:
+        error = known_exception_error(exc, request.url.path)
+        assert error is not None  # every envelope failure is mapped
+        response = await _handle_omnigent_error(request, error)
+        if error.code == ErrorCode.STORAGE_UNAVAILABLE:
             response.headers["Retry-After"] = "1"
         return response
 
@@ -4393,23 +4632,24 @@ def create_app(
         """
         if isinstance(exc.orig, EnvelopeCipherUnavailableError | EnvelopeDecodeError):
             return await _handle_envelope_error(request, exc.orig)
-        if isinstance(exc.orig, InvalidUuidError):
+        malformed_id = known_exception_error(exc, request.url.path)
+        if malformed_id is not None:
             # A malformed id is caller-side input (a value no row can ever
             # address), not a human referencing a real-but-gone one.
             add_audit_attrs(
-                code=str(ErrorCode.NOT_FOUND),
-                http_status="404",
-                error_category=ErrorCategory.USER.value,
-                error_impact=ErrorImpact.BENIGN.value,
-                error_phase=ErrorPhase.REQUEST.value,
+                code=str(malformed_id.code),
+                http_status=str(malformed_id.http_status),
+                error_category=malformed_id.category.value,
+                error_impact=malformed_id.impact.value,
+                error_phase=malformed_id.phase.value,
             )
             # Keep a trace: a malformed id is usually a client bug, but this
             # branch would otherwise mask a server-side id-generation defect
             # as a routine 404.
             _logger.debug("Malformed id mapped to 404: %s", exc.orig)
             return JSONResponse(
-                status_code=404,
-                content={"error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."}},
+                status_code=malformed_id.http_status,
+                content={"error": {"code": malformed_id.code, "message": malformed_id.message}},
             )
         _logger.error(
             "Database error: %s",
@@ -4448,15 +4688,13 @@ def create_app(
         :param exc: The unhandled exception.
         :returns: A 500 JSON response with ``internal_error`` code.
         """
-        if is_cancelled_rpc_error(exc):
+        known = known_exception_error(exc, request.url.path)
+        if known is not None and known.code == ErrorCode.UPSTREAM_CANCELLED:
             # A peer-cancelled backing call (upstream teardown/restart) is an
             # expected, retryable condition, not a fault: attribute it as
             # transient upstream at WARNING — keeping the ERROR stream for real
             # 500s — and answer with the coded 499 via the standard handler.
-            cancelled = OmnigentError(
-                "The backing service cancelled the call; please retry.",
-                code=ErrorCode.UPSTREAM_CANCELLED,
-            )
+            cancelled = known
             _logger.warning(
                 "Upstream call cancelled by its peer: %s",
                 exc,
@@ -4473,16 +4711,11 @@ def create_app(
                 ),
             )
             return await _handle_omnigent_error(request, cancelled)
-        if is_permission_denied_rpc_error(exc):
+        if known is not None and known.code == ErrorCode.UPSTREAM_PERMISSION_DENIED:
             # An upstream PERMISSION_DENIED (e.g. a proxied workspace-hierarchy
             # 403) is an access outcome, not a fault: answer the coded 403 naming
             # the resource instead of an unhandled 500 on every client retry.
-            denied = OmnigentError(
-                f"Access to {request.url.path} was denied by a backing "
-                "service. Verify you still have access to the underlying "
-                "resource, or ask an administrator to grant it.",
-                code=ErrorCode.UPSTREAM_PERMISSION_DENIED,
-            )
+            denied = known
             _logger.warning(
                 "Upstream call denied by a backing service: %s",
                 exc,
@@ -5052,6 +5285,10 @@ def create_app(
         current_harness_install_enabled = harness_install_enabled(app.state.harness_install)
         frontend_features = app.state.feature_flags.frontend_dict()
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
+        owner_gate = app.state.sidebar_owner_filter_all_default
+        if owner_gate is not None:
+            owner_feature = Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT.value
+            frontend_features[owner_feature] = deployment_gate_enabled(owner_gate, owner_feature)
         # The flag alone doesn't mount the space routes; the web reads this to show spaces.
         frontend_features[Feature.SPACES.value] = app.state.spaces_available()
         # installable_harnesses: the exact harness ids the install route accepts
@@ -5103,6 +5340,9 @@ def create_app(
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
+                "factory_project_updates": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
@@ -5127,6 +5367,7 @@ def create_app(
                 "session_create_mute": True,
                 "project_mute": True,
                 "factory_project_runtime_validation": True,
+                "factory_project_permission_modes": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
                 "sibling_sessions": frontend_features[Feature.SIBLING_SESSIONS.value],
@@ -5168,6 +5409,8 @@ def create_app(
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
                 "space_drafts": bool(app.state.spaces_available()),
+                "space_routing_key": app.state.spaces_available()
+                and app.state.feature_flags.enabled(Feature.SPACE_OWNER_CACHE),
                 # Something can reach the viewer as shared: grants in the permission store, or
                 # a deployment's own access rules.
                 "space_shared_list": app.state.spaces_available()
@@ -5194,6 +5437,9 @@ def create_app(
                 and bool(app.state.scheduled_task_dispatch_enabled),
                 "scheduled_task_retries": automations_enabled
                 and bool(app.state.automation_retries_enabled),
+                "scheduled_task_policies": automations_enabled
+                and policy_store is not None
+                and resolved_feature_flags.enabled(Feature.AUTOMATION_POLICIES),
                 "scheduled_task_overlap_modes": [
                     mode
                     for mode, enabled in (
@@ -5212,6 +5458,7 @@ def create_app(
                 "session_archive_runner_checks": True,
                 "sibling_other_project_standalone": True,
                 "memory": app.state.memory_available(),
+                "memory_search": app.state.memory_search_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
@@ -5382,7 +5629,8 @@ def create_app(
     app.include_router(
         create_mcp_gateway_router(
             McpPolicyAdapter(conversation_store, agent_store, auth_provider, permission_store),
-            factory_enabled=app.state.factory is not None and app.state.factory.may_be_enabled(),
+            factory_enabled=app.state.factory is not None
+            and (mount_factory_gateway or app.state.factory.may_be_enabled()),
         ),
         prefix="/v1",
         tags=["mcp_gateway"],
@@ -5495,9 +5743,29 @@ def create_app(
             auth_provider=auth_provider,
             permission_store=permission_store,
             deployment_profile_setup=chrome_browser_profile_setup or configured_profile_setup(),
+            chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
         ),
         prefix="/v1",
         tags=["chrome-browser"],
+    )
+    app.include_router(
+        create_chrome_browser_desktop_router(
+            conversation_store=conversation_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ),
+        prefix="/v1",
+        tags=["chrome-browser"],
+    )
+    # Inside the auth and project middlewares added later, so identity and project
+    # shares are in place; inert while chrome_browser is off.
+    from omnigent.server.routes._mac_chrome_input import ForeignSessionWriteMiddleware
+
+    app.add_middleware(
+        ForeignSessionWriteMiddleware,
+        auth_provider=auth_provider,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
     )
     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER):
         app.include_router(
@@ -5625,12 +5893,15 @@ def create_app(
                 artifact_store=artifact_store,
                 file_store=file_store,
                 project_store=project_store,
+                policy_store=policy_store,
                 automations=app.state.automations_available,
                 liveness_lookup=_bulk_session_liveness,
             ),
             prefix="/v1",
             tags=["scheduled_tasks"],
         )
+    # Closed by the account routes when a user's sessions end; the spaces router adds to it.
+    app.state.space_socket_invalidations = []
     if space_store is not None:
         resolved_space_access = space_access or PermissionStoreSpaceAccess(
             space_store, permission_store
@@ -5642,6 +5913,14 @@ def create_app(
                 space_store, resolved_space_access, enabled=app.state.spaces_available
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
+
+        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+            # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
+            factory_runtime = getattr(app.state, "factory", None)
+            if factory_runtime is None or not app.state.spaces_available():
+                return None
+            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+
         app.include_router(
             spaces.create_spaces_router(
                 space_store,
@@ -5649,6 +5928,10 @@ def create_app(
                 conversation_store=conversation_store,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
+                space_ownership=space_ownership,
+                user_invalidations=app.state.space_socket_invalidations,
+                owner_cache_single_process=owner_cache_single_process,
+                home_router=_home_router,
             ),
             prefix="/v1",
             tags=["spaces"],
@@ -5660,6 +5943,7 @@ def create_app(
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                user_settings_store=user_settings_store,
             ),
             prefix="/v1",
             tags=["memory"],
@@ -5712,7 +5996,12 @@ def create_app(
 
     if user_settings_store is not None:
         app.include_router(
-            create_user_settings_router(user_settings_store, auth_provider),
+            create_user_settings_router(
+                user_settings_store,
+                auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            ),
             prefix="/v1",
             tags=["settings"],
         )
@@ -6916,6 +7205,7 @@ def create_app(
                     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER)
                     else None
                 ),
+                chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
             ),
             prefix="/v1",
             tags=["hosts"],
@@ -7298,29 +7588,44 @@ def create_app(
     app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
 
     if plane != "all":
-        from omnigent.planes.routes import PROJECT_SERVED_NOW, SHARED_ROUTES, route_identity
-
-        app.state.project_served_routes = tuple(
-            route for route in app.routes if route_identity(route) in PROJECT_SERVED_NOW
+        from omnigent.planes.routes import (
+            FACTORY_SETTINGS_ROUTE,
+            PROJECT_SERVED_NOW,
+            SHARED_ROUTES,
+            iter_effective_routes,
+            retain_routes,
+            route_identity,
         )
-        # Retain the existing endpoints and dependencies; only their ownership changes.
-        # FastAPI GET routes do not implicitly add HEAD, so match GET exactly.
-        project_route = "/v1/projects/{project_id}/factory"
-        app.router.routes[:] = [
+
+        # The session plane forwards project-plane requests by matching them
+        # against this inventory, so record it before this plane's own routes
+        # are narrowed (the forwarder must keep matching dropped routes).
+        app.state.project_served_routes = tuple(
             route
-            for route in app.routes
-            if (
-                (
+            for route in iter_effective_routes(app.routes)
+            if route_identity(route) in PROJECT_SERVED_NOW
+        )
+        # Retain the existing endpoints and dependencies; only their ownership
+        # changes. Route identity is used instead of path+method: fastapi 0.162
+        # serves included routers through their original (unprefixed) routes, so
+        # paths read at this level no longer carry the include prefix.
+        if plane == "project":
+            retain_routes(
+                app.router.routes,
+                lambda route: (
                     route_identity(route) in PROJECT_SERVED_NOW
                     or route_identity(route) in SHARED_ROUTES
-                )
-                if plane == "project"
-                else not (
-                    getattr(route, "path", None) == project_route
-                    and getattr(route, "methods", None) == {"GET"}
-                )
+                ),
             )
-        ]
+        else:
+            retain_routes(
+                app.router.routes,
+                lambda route: route_identity(route) != FACTORY_SETTINGS_ROUTE,
+            )
+        # The direct route edits above bump no fastapi routes-version (and
+        # pruning can even leave the nested version sums unchanged), so the
+        # audit middleware's cached route views are invalidated explicitly.
+        _bump_route_views_epoch(app)
 
     if plane == "session":
 
@@ -7337,9 +7642,14 @@ def create_app(
                 include_in_schema=False,
             ),
         )
+        # Another direct list edit the audit route cache must not miss.
+        _bump_route_views_epoch(app)
 
     install_stream_event_schemas(app)
     register_component_models(app, SESSION_CREATE_BODY_MODELS)
+    # The last route change in create_app (mounts included): the audit
+    # middleware's route-view cache is valid from here on.
+    _bump_route_views_epoch(app)
     return app
 
 
