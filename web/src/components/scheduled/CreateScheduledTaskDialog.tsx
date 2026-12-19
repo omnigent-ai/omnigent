@@ -1800,9 +1800,16 @@ function ScheduledTaskDialogContent({
   // hidden behind a replace note below the instructions.
   const scheduleInTopRow = !scheduleHidden && !isEdit && fromSession === null;
   const scheduleInAdvanced = !scheduleHidden && (isEdit || fromSession !== null);
-  const eventTriggerToSave = normalizeOmnigentEventTrigger(eventTrigger);
+  // With event triggers off, a saved trigger shows and keeps its saved events, and an edit made
+  // before the feature turned off isn't sent, so other changes still save.
+  const eventTriggerFrozen = !curationPending && !eventTriggersSupported;
+  const shownEventTrigger =
+    eventTriggerFrozen && savedEventTrigger !== null ? savedEventTrigger : eventTrigger;
+  const eventTriggerToSave = normalizeOmnigentEventTrigger(shownEventTrigger);
   const eventTriggerChanged =
-    savedEventTrigger === null || !sameOmnigentEventTrigger(eventTriggerToSave, savedEventTrigger);
+    !eventTriggerFrozen &&
+    (savedEventTrigger === null ||
+      !sameOmnigentEventTrigger(eventTriggerToSave, savedEventTrigger));
   const scheduleReason = hiddenTriggerScheduleNeedsReplacement
     ? "Use a supported schedule."
     : scheduleError;
@@ -1811,6 +1818,10 @@ function ScheduledTaskDialogContent({
     curationPending && "Loading…",
     name.trim() === "" && "Enter a name in the field at the top.",
     scheduleInTopRow && scheduleReason,
+    eventsMode &&
+      !isEdit &&
+      eventTriggerFrozen &&
+      "Event triggers are off on this server. Choose another trigger type.",
     eventsMode && eventTriggerToSave.events.length === 0 && "Pick at least one event.",
     eventsMode &&
       sandboxMode &&
@@ -2434,10 +2445,10 @@ function ScheduledTaskDialogContent({
                   {eventsMode && (
                     <div className="sm:col-span-6">
                       <OmnigentEventTriggerFields
-                        config={eventTrigger}
+                        config={shownEventTrigger}
                         continuesSession={sessionMode === "continue"}
                         disabled={curationPending || mutationPending}
-                        unavailable={!curationPending && !eventTriggersSupported}
+                        unavailable={eventTriggerFrozen}
                         onChange={setEventTrigger}
                       />
                     </div>

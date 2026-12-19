@@ -4745,9 +4745,13 @@ describe("automation trigger type", () => {
     });
 
     it("keeps a saved trigger's events fixed while the server has event triggers off", async () => {
-      render(dialog({ editingTask: eventTask }));
+      // An edit made while the feature was on isn't sent once it turns off.
+      const view = render(dialog({ editingTask: eventTask }, events));
+      fireEvent.click(screen.getByTestId("task-event-input-requested"));
+      view.rerender(dialog({ editingTask: eventTask }));
       expect(screen.getByTestId("task-event-unavailable")).toBeInTheDocument();
       expect(screen.getByTestId("task-event-turn-failed")).toBeDisabled();
+      expect(screen.getByTestId("task-event-input-requested")).not.toBeChecked();
       type("task-name-input", "Renamed");
       fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
       await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
