@@ -2,7 +2,14 @@
 // move and close panes. A key is claimed only while one of this view's terminals, or its chat
 // pane, has the keyboard, so editors and fields keep theirs; ⌘K acts on the split's focused pane.
 
-import { type RefObject, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import {
   ArrowDownIcon,
   ArrowLeftIcon,
@@ -71,6 +78,7 @@ import {
 import type { PaneCommands } from "@/shell/terminalPaneActions";
 import { togglePaneZoom, useZoomedPaneKey, zoomedPaneKey } from "@/shell/terminalPaneZoom";
 import type { SplitTarget } from "@/shell/terminalSplitTarget";
+import { usePaneKeyboardOwner } from "@/shell/usePaneKeyboardOwner";
 import { usePaneMoveAvailability } from "@/shell/usePaneMoveAvailability";
 import { showToast } from "@/components/ui/toast";
 import {
@@ -167,6 +175,8 @@ const RESIZE_ICONS: Record<TerminalPaneDirection, LucideIcon> = {
 // never show at once.
 let paletteOwner: string | null = null;
 const ownerListeners = new Set<() => void>();
+// Enabled hosts retain their pane while a reconnect removes its focused input.
+const keyboardOwners = new Set<() => string | null>();
 function setPaletteOwner(id: string | null): void {
   if (paletteOwner === id) return;
   paletteOwner = id;
@@ -219,6 +229,7 @@ export function useTerminalPaneHotkeys({
     () => paneFocus ?? domPaneFocus(target, panesRef),
     [paneFocus, target, panesRef],
   );
+  const keyboardOwner = usePaneKeyboardOwner(panesRef);
   const paneKeys = !enabled
     ? []
     : split
@@ -239,8 +250,14 @@ export function useTerminalPaneHotkeys({
   latest.current = { enabled, paneKeys, isSplit, actions, chatPane, paneName };
 
   /** Whether ``paneKey`` is still one of this enabled view's panes. */
-  const isLive = (paneKey: string) =>
-    latest.current.enabled && latest.current.paneKeys.includes(paneKey);
+  const isLive = useCallback(
+    (paneKey: string) => latest.current.enabled && latest.current.paneKeys.includes(paneKey),
+    [],
+  );
+  const liveKeyboardOwner = useCallback(() => {
+    const key = keyboardOwner();
+    return key !== null && isLive(key) ? key : null;
+  }, [keyboardOwner, isLive]);
 
   /** Run pane key ``id`` on ``paneKey``; false when it can't act now. */
   const runPaneKey = (id: PaneShortcutId, paneKey: string): boolean => {
@@ -280,6 +297,14 @@ export function useTerminalPaneHotkeys({
   runPaneKeyRef.current = runPaneKey;
 
   useEffect(() => {
+    if (!enabled) return;
+    keyboardOwners.add(liveKeyboardOwner);
+    return () => {
+      keyboardOwners.delete(liveKeyboardOwner);
+    };
+  }, [enabled, liveKeyboardOwner]);
+
+  useEffect(() => {
     const handler = (event: globalThis.KeyboardEvent): void => {
       // An IME composition owns its keys, including the one that starts it.
       if (event.isComposing || !latest.current.enabled) return;
@@ -293,12 +318,17 @@ export function useTerminalPaneHotkeys({
           (!splitNow &&
             LONE_CHAT_SPLIT_KEYS.has(id) &&
             focusOnNothing() &&
+            ![...keyboardOwners].some((owner) => owner() !== null) &&
             !isKeyOwningOverlayOpen()));
       const lent =
         chat !== null && chatHasKeyboard && CHAT_PANE_KEYS.has(id) && !composerOwns(event)
           ? chat.key
           : null;
-      const paneKey = focus.focusedPane() ?? lent;
+      // A reconnect can remove the focused input before this key arrives.
+      const paneKey =
+        focus.focusedPane() ??
+        (focusOnNothing() && !isKeyOwningOverlayOpen() ? liveKeyboardOwner() : null) ??
+        lent;
       if (paneKey === null) return;
       // A lone pane leaves ⇧⌘↩ to its terminal.
       if (id === "terminal.toggleZoom" && !splitNow) return;
@@ -312,7 +342,7 @@ export function useTerminalPaneHotkeys({
     // Capture, before the focused terminal forwards the chord to its shell.
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [focus]);
+  }, [focus, liveKeyboardOwner]);
 
   // Close (⌘W) with focus in a pane of this split closes that pane, before the tab or window.
   // The agent's pane stays and says so; anything else passes Close on.
@@ -388,7 +418,7 @@ export function useTerminalPaneHotkeys({
           focus.focus(destination.key);
         },
       }),
-    [target, focus],
+    [target, focus, isLive],
   );
   const moveAvailability = usePaneMoveAvailability({
     layout: isSplit ? split?.layout : null,
