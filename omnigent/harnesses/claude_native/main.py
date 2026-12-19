@@ -490,6 +490,7 @@ class ClaudeNativeUcodeConfig:
         equivalence information.
     :param subscription_auth: Use the selected claude.ai login without inherited
         API keys or bearer tokens. Claude still owns its model configuration.
+    :param catalog_stale: Model discovery failed and the provider models are cached.
     """
 
     env: dict[str, str]
@@ -498,6 +499,7 @@ class ClaudeNativeUcodeConfig:
     routable_models: tuple[str, ...] = ()
     model_overrides: dict[str, str] = field(default_factory=dict)
     subscription_auth: bool = False
+    catalog_stale: bool = False
 
 
 def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> bool:
@@ -1679,13 +1681,15 @@ async def claude_reprobed_launch_catalog(
 
 def claude_launch_catalog_is_stale(claude_config: ClaudeNativeUcodeConfig | None) -> bool:
     """
-    Whether this config's stored catalog is past the freshness TTL.
+    Whether model discovery failed or the stored catalog is past its freshness TTL.
 
     :param claude_config: The resolved launch config, or ``None``.
-    :returns: ``True`` when the store holds only a stale entry.
+    :returns: ``True`` when the catalog cannot be treated as fresh.
     """
     from omnigent.models import model_catalog_store
 
+    if claude_config is not None and claude_config.catalog_stale:
+        return True
     return model_catalog_store.catalog_is_stale(
         "claude-native", claude_catalog_fingerprint(claude_config)
     )
@@ -3506,6 +3510,7 @@ def _ucode_config_for_profile(
     )
     claude_models = dict(workspace_state.claude_models)
     routable_models: tuple[str, ...] = ()
+    catalog_stale = False
     if refresh_models:
         live_models: dict[str, str] | None = None
         try:
@@ -3514,6 +3519,7 @@ def _ucode_config_for_profile(
             live_models = dict(live_catalog.families)
             routable_models = live_catalog.model_ids
         except Exception as exc:
+            catalog_stale = True
             # Recoverable fallback; frames are debug-only so a TTY-mirrored
             # host console stays concise.
             _logger.warning(
@@ -3625,6 +3631,7 @@ def _ucode_config_for_profile(
         # Databricks discovery reports ids that wrap the canonical Claude id.
         # Keep that translation here; launch consumers treat ids as opaque.
         model_overrides=served_canonical_overrides(routable_models),
+        catalog_stale=catalog_stale,
     )
 
 

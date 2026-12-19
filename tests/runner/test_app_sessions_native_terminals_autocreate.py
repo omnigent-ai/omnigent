@@ -8831,6 +8831,15 @@ _GLM_1M_DEFAULT_CATALOG = [
             None,
             id="stale-listed",
         ),
+        pytest.param(
+            "discovery-failure",
+            False,
+            None,
+            "system.ai.claude-opus-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            id="discovery-failure",
+        ),
         # An unlisted model falls back, even when the catalog lists its family.
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
@@ -8864,7 +8873,7 @@ _GLM_1M_DEFAULT_CATALOG = [
     ],
 )
 async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_model(
-    catalog: list[dict[str, object]],
+    catalog: list[dict[str, object]] | str,
     stale: bool,
     pick: str | None,
     reported_model: str,
@@ -8881,6 +8890,7 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
 
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.setattr(
@@ -8892,7 +8902,65 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
         (managed_settings,),
     )
-    _seed_claude_catalog(catalog, None, stale=stale)
+    launch_config = None
+    if isinstance(catalog, str):
+        from omnigent.harnesses.claude_native.main import resolve_native_claude_config
+
+        cached_model = "system.ai.claude-opus-4-8"
+        config_home = isolate_provider_resolution(monkeypatch, tmp_path / "config")
+        (config_home / "config.yaml").write_text(
+            "providers:\n  workspace:\n    kind: databricks\n"
+            "    profile: test-profile\n    default: true\n"
+        )
+        profile_path = tmp_path / "profiles.ini"
+        profile_path.write_text(
+            "[test-profile]\nhost = https://example.com\n"
+            "token = synthetic-token\nauth_type = pat\n"
+        )
+        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(profile_path))
+        monkeypatch.setattr(
+            "omnigent.onboarding.databricks_config._DATABRICKSCFG_PATH", profile_path
+        )
+        workspace_cache = json.dumps(
+            {
+                "workspaces": {
+                    "https://example.com": {
+                        "claude_models": {"opus": cached_model},
+                        "agents": {
+                            "claude": {
+                                "model": cached_model,
+                                "base_url": "https://example.com/ai-gateway/anthropic",
+                                "auth_command": "printf synthetic-token",
+                            }
+                        },
+                    }
+                }
+            }
+        )
+        original_exists, original_read_text = Path.exists, Path.read_text
+
+        def _read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+            if path.name == "state.json":
+                return workspace_cache
+            return original_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(
+            Path, "exists", lambda path: path.name == "state.json" or original_exists(path)
+        )
+        monkeypatch.setattr(Path, "read_text", _read_text)
+        discovery_requests: list[httpx.Request] = []
+
+        def _offline(_client: httpx.Client, request: httpx.Request, **_kwargs: Any) -> None:
+            assert request.url.host == "example.com"
+            discovery_requests.append(request)
+            raise httpx.ConnectError("discovery unavailable", request=request)
+
+        monkeypatch.setattr(httpx.Client, "send", _offline)
+        launch_config = resolve_native_claude_config(spec=None)
+        assert len(discovery_requests) == 2
+        assert launch_config is not None and launch_config.model == cached_model
+        catalog = [{"id": "opus", "model": cached_model, "isDefault": True}]
+    _seed_claude_catalog(catalog, launch_config, stale=stale)
     _use_real_claude_catalog(monkeypatch, outcome=None)
     transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
     transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
@@ -8917,8 +8985,8 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
     )
 
-    async def _resolve() -> None:
-        return None
+    async def _resolve() -> Any:
+        return launch_config
 
     session_id = "1a2b3c4d5e6f47899a0b1c2d3e4f5063"
     await _auto_create_claude_terminal(

@@ -10720,9 +10720,16 @@ async def _auto_create_claude_terminal(
     # The launch model without the session's pick: the agent-spec pin, else
     # the provider's own default. Also what a pick the provider cannot serve
     # falls back to.
+    provider_default_model = claude_config.model if claude_config is not None else None
+    if (
+        session_external_id is not None
+        and claude_config is not None
+        and claude_config.catalog_stale
+    ):
+        # A resumed Default must reach the stale-catalog path without a cached pin.
+        provider_default_model = None
     unpinned_launch_model = resolve_claude_native_model_selection(
-        _claude_native_model_from_spec(agent_spec)
-        or (claude_config.model if claude_config is not None else None),
+        _claude_native_model_from_spec(agent_spec) or provider_default_model,
         claude_config,
     )
     launch_model = (
