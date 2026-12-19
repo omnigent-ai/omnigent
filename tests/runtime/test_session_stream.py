@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import logging
 import threading
+import weakref
 from collections.abc import Iterator
 from typing import Any, Literal
 
@@ -575,6 +576,41 @@ async def test_ready_event_emits_after_registration_before_snapshot() -> None:
         assert snapshot == {"type": "snapshot"}
     finally:
         await gen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_idle_subscriber_releases_snapshots_and_last_live_event() -> None:
+    """Heartbeats must not keep delivered events alive until the next publish."""
+
+    class TrackedEvent(dict[str, Any]):
+        pass
+
+    retained: weakref.WeakValueDictionary[str, TrackedEvent] = weakref.WeakValueDictionary()
+
+    def tracked_event(kind: str) -> TrackedEvent:
+        event = TrackedEvent(type=kind)
+        retained[kind] = event
+        return event
+
+    async def resources() -> list[dict[str, Any]]:
+        return [tracked_event("resource")]
+
+    stream = session_stream.subscribe(
+        "conv_snapshot",
+        heartbeat_interval_s=0.05,
+        pre_ready_snapshot=lambda: [tracked_event("replay")],
+        on_subscribed=resources,
+    )
+    async with contextlib.aclosing(stream):
+        assert await anext(stream) == {"type": "replay"}
+        assert await anext(stream) == {"type": "resource"}
+        session_stream.publish("conv_snapshot", tracked_event("live"))
+        assert await asyncio.wait_for(anext(stream), timeout=1.0) == {"type": "live"}
+        assert "replay" not in retained and "resource" not in retained
+        for _ in range(2):
+            heartbeat = await asyncio.wait_for(anext(stream), timeout=1.0)
+            assert heartbeat == {"type": "session.heartbeat"}
+            assert "live" not in retained
 
 
 @pytest.mark.asyncio
