@@ -29,6 +29,7 @@ from omnigent.factory.identity_store import (
     identity_key,
 )
 from omnigent.factory.module import gate
+from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, _live_for
 from omnigent.factory.ticket_card_status import _agent_state, _readable
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
@@ -161,22 +162,26 @@ def _include_active_sessions(
     conversations: ConversationStore | None,
     rows: list[dict[str, Any]],
 ) -> None:
-    """Attach readable, current project sessions with one bounded bulk read."""
+    """Attach readable, live project sessions with one bounded bulk read."""
     active_ids = [row["active_session_id"] for row in rows if row["active_session_id"]]
     sessions = (
-        conversations.get_conversations(active_ids, label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY,))
+        conversations.get_conversations(
+            active_ids, label_keys=(*LIVE_IDENTITY_LABEL_KEYS, LATEST_ACTIVITY_ERROR_LABEL_KEY)
+        )
         if conversations is not None and active_ids
         else {}
     )
-    eligible = [
-        session
-        for session in sessions.values()
-        if not session.archived
-        and session.parent_conversation_id is None
-        and session.project_id == caller.project.id
-    ]
-    readable = _readable(access, caller.principal_id, eligible)
     now = now_epoch()
+    eligible = []
+    for row in rows:
+        session = sessions.get(row["active_session_id"])
+        if session is None or session.parent_conversation_id is not None:
+            continue
+        # The API shows the Lead's id as "orchestrator", but its labels hold the stored id.
+        identity_id = LEAD_IDENTITY_UUID if row["is_lead"] else row["id"]
+        if _live_for(caller.project.id, identity_id, session, now):
+            eligible.append(session)
+    readable = _readable(access, caller.principal_id, eligible)
     for row in rows:
         session = sessions.get(row["active_session_id"])
         row["active_session"] = (

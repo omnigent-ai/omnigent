@@ -19,7 +19,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import notifications, project_settings
+from omnigent.factory import identity_routes, notifications, project_settings
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
@@ -31,6 +31,7 @@ from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.runtime import IDENTITY_START_TIMEOUT_SECONDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import (
     NOTIFICATION_PENDING,
@@ -54,10 +55,15 @@ from omnigent.server.routes._session_create_validation import resolve_project_se
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    LATEST_ACTIVITY_ERROR_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
@@ -133,8 +139,11 @@ async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body:
     return created.json()["id"]
 
 
-async def test_roster_sessions_are_opt_in_readable_and_batched(board: Any, db_uri: str) -> None:
-    # Project readers see prompt waits without per-session grants, batched reads, or extra labels.
+async def test_roster_sessions_are_opt_in_readable_and_batched(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Project readers see prompt waits without per-session grants, with batched reads
+    # and no extra labels.
     client, app, project_id = board
     url = _url(project_id)
     assert (await client.get(url, headers=AS_ALICE)).status_code == 200
@@ -160,6 +169,15 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(board: Any, db_ur
     conversations.set_session_live_status(role_session, "waiting")
     foreign = identities.create_identity(project_id, actor_user_id=ALICE, name="Other")
     bind(foreign.id, await _project(client, db_uri))
+    closed = identities.create_identity(project_id, actor_user_id=ALICE, name="Closed")
+    closed_session = bind(closed.id)
+    conversations.set_labels(closed_session, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    failed = identities.create_identity(project_id, actor_user_id=ALICE, name="Failed")
+    failed_session = bind(failed.id)
+    conversations.set_labels(failed_session, {LATEST_ACTIVITY_ERROR_LABEL_KEY: "error"})
+    starting = identities.create_identity(project_id, actor_user_id=ALICE, name="Starting")
+    starting_session = bind(starting.id)
+    conversations.set_labels(starting_session, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"})
 
     extra_counts = []
     for roster_size in (0, 4):
@@ -193,10 +211,32 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(board: Any, db_ur
             assert rows[LEAD]["active_session"]["id"] == lead_session
             assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
             assert rows[foreign.id]["active_session"] is None
+            assert rows[closed.id]["active_session"] is None
+            assert rows[failed.id]["active_session"]["id"] == failed_session
+            assert rows[failed.id]["active_session"]["state"] == "error"
+            assert rows[starting.id]["active_session"]["id"] == starting_session
             extra_counts.append(len(rich_sql) - len(plain_sql))
     assert extra_counts[0] > 0
     assert extra_counts[0] == extra_counts[2]
     assert extra_counts[1] == extra_counts[3]
+
+    # A start older than the timeout is no longer live, though its label still says pending.
+    stalled = identities.create_identity(project_id, actor_user_id=ALICE, name="Stalled")
+    stalled_session = bind(stalled.id)
+    conversations.set_labels(stalled_session, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"})
+    listed = await client.get(url, params={"include_sessions": True}, headers=AS_ALICE)
+    assert listed.status_code == 200, listed.text
+    listed_row = {row["id"]: row for row in listed.json()["data"]}[stalled.id]
+    assert listed_row["active_session"]["id"] == stalled_session
+    started_at = conversations.get_conversation(stalled_session).created_at
+    monkeypatch.setattr(
+        identity_routes,
+        "now_epoch",
+        lambda: started_at + IDENTITY_START_TIMEOUT_SECONDS + 1,
+    )
+    aged = await client.get(url, params={"include_sessions": True}, headers=AS_ALICE)
+    assert aged.status_code == 200, aged.text
+    assert {row["id"]: row for row in aged.json()["data"]}[stalled.id]["active_session"] is None
 
 
 @pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
