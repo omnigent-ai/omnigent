@@ -3865,7 +3865,7 @@ describe("Factory Summary navigation", () => {
         ({ method, path }) =>
           method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/session-defaults`,
       );
-    fireEvent.click(rulesSections().getByRole("link", { name: "Who approves what" }));
+    fireEvent.click(rulesSections().getByRole("link", { name: "Approvals" }));
     await screen.findByText(/Router:/);
     fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
     expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
@@ -13369,7 +13369,7 @@ describe("Rules contents", () => {
     }
     if ("denial" in row || (manager && editing === "refusal")) {
       if (manager) {
-        select("Who approves what");
+        select("Approvals");
         await within(rules).findByText("Synthetic helper");
         select("Ownership & access");
         await within(rules).findByText(/second@example.test/);
