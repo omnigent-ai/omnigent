@@ -603,7 +603,8 @@ async def deliver_turn_result(
             headers=Headers(),
             first=False,
             automatic=automatic,
-            delivery_claim=delivery_claim,
+            # A held turn isn't delivered yet, so its caller's claim stays retryable.
+            delivery_claim=None if held else delivery_claim,
         )
     except OmnigentError as exc:
         if exc.code != ErrorCode.CONFLICT:
