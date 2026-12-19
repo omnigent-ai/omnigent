@@ -9054,9 +9054,19 @@
             "title": "Factory Available",
             "type": "boolean"
           },
+          "factory_project_permission_modes": {
+            "default": true,
+            "title": "Factory Project Permission Modes",
+            "type": "boolean"
+          },
           "factory_project_runtime_validation": {
             "default": true,
             "title": "Factory Project Runtime Validation",
+            "type": "boolean"
+          },
+          "factory_project_updates": {
+            "default": false,
+            "title": "Factory Project Updates",
             "type": "boolean"
           },
           "factory_ticket_cleanup": {
@@ -9516,6 +9526,11 @@
           "space_drafts": {
             "default": false,
             "title": "Space Drafts",
+            "type": "boolean"
+          },
+          "space_routing_key": {
+            "default": false,
+            "title": "Space Routing Key",
             "type": "boolean"
           },
           "space_shared_list": {
@@ -22102,7 +22117,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 512,
+                  "maxLength": 8192,
                   "type": "string"
                 },
                 {
@@ -32305,7 +32320,7 @@
         ]
       },
       "get": {
-        "description": "One space with the caller's `permissions`.",
+        "description": "One space with the caller's `permissions`, and its `routing_key` when the\nowner cache is on.",
         "operationId": "get_space_v1_spaces__app_id__get",
         "parameters": [
           {

@@ -14,7 +14,7 @@ import {
 } from "@/lib/factoryApi";
 import { readFactorySettings } from "./useFactoryProject";
 
-export const workRuleSignOffs = [
+const workRuleSignOffs = [
   { name: "Review", label: "approved" },
   { name: "Product approval", label: "product-ok" },
   { name: "Risk approval", label: "risk-ok" },
@@ -37,11 +37,15 @@ function kindProblem(kind: Kind, existing: Kind[], isNew: boolean, bytes: number
 
 function LandingFields({
   title,
+  unified,
+  format,
   saved,
   profile,
   onChange,
 }: {
   title: string;
+  format: number;
+  unified: boolean;
   saved: FactoryLandingProfile | null | undefined;
   profile: FactoryLandingProfile | null;
   onChange: (profile: FactoryLandingProfile | null) => void;
@@ -59,7 +63,7 @@ function LandingFields({
             target.value === "unset"
               ? null
               : {
-                  requires: ["approved"],
+                  requires: format === 2 ? [] : ["approved"],
                   ...profile,
                   allowed: target.value === "allowed",
                 },
@@ -70,7 +74,7 @@ function LandingFields({
         <option value="allowed">Allowed</option>
         <option value="blocked">Blocked</option>
       </select>
-      {profile && (
+      {profile && !unified && (
         <>
           <p className="text-muted-foreground">Required sign-offs</p>
           {workRuleSignOffs.map(({ label, name }) => (
@@ -99,10 +103,12 @@ function LandingFields({
 export function FactoryWorkRulesEditor({
   projectId,
   rules,
+  unified,
   active,
 }: {
   projectId: string;
   rules: FactoryWorkRules;
+  unified: boolean;
   active: boolean;
 }) {
   const client = useQueryClient();
@@ -141,7 +147,10 @@ export function FactoryWorkRulesEditor({
         queryFn: () => readFactorySettings(projectId),
         staleTime: 0,
       });
-      if (settings.work_rules?.format === 1 && !settings.work_rules_error)
+      if (
+        (settings.work_rules?.format === 1 || settings.work_rules?.format === 2) &&
+        !settings.work_rules_error
+      )
         select(settings.work_rules, 0, settings.work_rules_fingerprint);
       setLoadState("idle");
     } catch {
@@ -248,12 +257,21 @@ export function FactoryWorkRulesEditor({
       </p>
       <div className="grid gap-3 @min-[36rem]/rules:grid-cols-2">
         <LandingFields
+          format={original.format}
+          unified={unified}
           title="Owner landing"
           saved={saved?.land?.owner}
-          profile={kind.land?.owner ?? { allowed: true, requires: ["approved"] }}
+          profile={
+            kind.land?.owner ?? {
+              allowed: true,
+              requires: original.format === 2 ? [] : ["approved"],
+            }
+          }
           onChange={(owner) => edit({ land: { ...kind.land, owner } })}
         />
         <LandingFields
+          format={original.format}
+          unified={unified}
           title="Non-owner landing"
           saved={saved?.land?.non_owner ?? null}
           profile={kind.land?.non_owner ?? null}
@@ -261,9 +279,9 @@ export function FactoryWorkRulesEditor({
         />
       </div>
       <p className="text-muted-foreground">
-        Saving stores the full set of work rules. Review (approved) is always required. Once saved,
-        owner-only filing, blocked landing and required sign-offs cannot be relaxed here. An
-        unconfigured profile blocks landing until you choose a policy.
+        {unified ? "Edit sign-offs under Approvals." : "Review (approved) is always required."} Once
+        saved, owner-only filing and blocked landing cannot be relaxed here. An unconfigured profile
+        blocks landing until you choose a policy.
       </p>
       {problem && (
         <p role="alert" className="text-destructive">
@@ -281,7 +299,13 @@ export function FactoryWorkRulesEditor({
           disabled={!changed || !!problem || save.isPending}
           onClick={() => {
             const kinds = [...original.kinds];
-            kinds[index] = kind;
+            kinds[index] =
+              original.format === 2 && !saved
+                ? {
+                    ...kind,
+                    land: { owner: { allowed: true, requires: [] }, non_owner: null, ...kind.land },
+                  }
+                : kind;
             save.mutate({ ...original, kinds });
           }}
         >

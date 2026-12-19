@@ -227,6 +227,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+    STARTUP_SETTLED_BY_LABEL,
     ConversationNotFoundError,
     muted_labels,
     runner_seen_is_fresh,
@@ -1592,7 +1593,7 @@ def _active_attach_run(deps: FireDeps, conversation_id: str) -> Any | None:
 
 async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> bool:
     """Whether *conv* is the task's sandbox session left hostless by a failed first launch."""
-    from omnigent.server.startup_inputs import STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL
+    from omnigent.server.startup_inputs import STARTUP_LABEL
 
     if task.execution_target != "managed_sandbox" or conv.host_id is not None:
         return False
@@ -3725,7 +3726,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
             if launch is not None:
                 # The first run's sandbox is still provisioning. Wait for it the way a
                 # user's message does, then read the host and workspace it bound.
-                await _await_settled_managed_launch(launch)
+                await _await_settled_managed_launch(launch, conv, deps.conversation_store)
                 conv = (
                     await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
                     or conv
@@ -4773,7 +4774,7 @@ class ClaimedRunExecutor:
     async def _inspect_managed_startup(
         self, run: ScheduledTaskRun, conv: Conversation
     ) -> RecoveryResult | None:
-        from omnigent.server.startup_inputs import STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL
+        from omnigent.server.startup_inputs import STARTUP_LABEL
 
         tracker = self._deps.managed_launches
         current = tracker.get(conv.id) if tracker is not None else None

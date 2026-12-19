@@ -401,11 +401,24 @@ function OwnerSettings({
     ({ value }) => permission?.available_permission_modes?.includes(value) ?? true,
   );
   const mode = typeof overrides.permission_mode === "string" ? overrides.permission_mode : "";
-  const needsExplicitMode = harness === "cursor-native" || harness === "devin-native";
+  const projectMode =
+    !overrides.harness &&
+    identityPermissionModes(projectConfig?.harness).find(
+      (option) => option.value === projectConfig?.permission_mode,
+    );
+  const defaultLabel =
+    !ownAgent && projectMode
+      ? `Project default · ${projectMode.label}`
+      : projectConfig?.permission_mode
+        ? "Agent / harness default"
+        : "Project / agent default";
+  const needsExplicitMode = (target: string, roleAgent: string) =>
+    (target === "cursor-native" || target === "devin-native") &&
+    (Boolean(roleAgent) || !projectMode);
   const displayedMode = harness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
-  const modeOptions = needsExplicitMode
+  const modeOptions = needsExplicitMode(harness, ownAgent)
     ? modes
-    : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
+    : [{ value: INHERIT, label: defaultLabel }, ...modes];
   const unsupportedMode =
     Boolean(displayedMode) &&
     (permission?.available_permission_modes !== undefined
@@ -446,7 +459,7 @@ function OwnerSettings({
     const comparableMode =
       nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
     if (!offered.some((option) => option.value === comparableMode)) {
-      const needsMode = nextHarness === "cursor-native" || nextHarness === "devin-native";
+      const needsMode = needsExplicitMode(nextHarness, next);
       changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
     }
     onChange(changed);
@@ -487,11 +500,11 @@ function OwnerSettings({
           This harness has no supported permission mode for Factory role sessions.
         </p>
       )}
-      {(unsupportedMode || (resolved && needsExplicitMode && !mode)) && (
+      {(unsupportedMode || (resolved && needsExplicitMode(harness, ownAgent) && !mode)) && (
         <p role="alert" className="text-destructive">
           {unsupportedMode
             ? "This permission mode is not offered for the selected harness. New sessions may be refused until it is changed."
-            : "No role permission mode is set. New sessions use the project’s settings and may be refused if those settings are unsupported."}
+            : "Choose a permission mode before starting a session on this harness."}
         </p>
       )}
       {others.length > 0 && (

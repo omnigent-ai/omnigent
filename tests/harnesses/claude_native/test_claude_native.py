@@ -5449,6 +5449,8 @@ class _FakeTerminalServer:
 
     accept_count: int = 0
     close_codes: list[int | None] = field(default_factory=list)
+    close_after: asyncio.Event | None = None
+    output_frames: tuple[bytes, ...] = ()
     release_event: asyncio.Event = field(default_factory=asyncio.Event)
     port: int = 0
 
@@ -5489,9 +5491,13 @@ async def _run_fake_ws_server(state: _FakeTerminalServer) -> Any:
         # a 1.0s probe before driving more behavior).
         with contextlib.suppress(asyncio.TimeoutError, ConnectionClosedError):
             await asyncio.wait_for(ws.recv(), timeout=1.0)
+        for frame in state.output_frames:
+            await ws.send(frame)
         if attempt < len(state.close_codes):
             code = state.close_codes[attempt]
             if code is not None:
+                if state.close_after is not None:
+                    await state.close_after.wait()
                 await ws.close(code=code, reason="bounce")
                 return
         # No scripted close → hold open until released.
@@ -5853,6 +5859,7 @@ class _AttachWSStub:
         :param output_frames: Binary terminal output frames to emit
             before blocking forever, e.g. ``[b"tail"]``.
         """
+        self.close_code: int | None = None
         self.close_calls: list[tuple[int, str]] = []
         self.sent: list[str | bytes] = []
         self._output_frames = list(output_frames or [])
@@ -5893,6 +5900,7 @@ class _AttachWSStub:
         :param reason: WebSocket close reason.
         :returns: None.
         """
+        self.close_code = code
         self.close_calls.append((code, reason))
 
 
@@ -5993,6 +6001,134 @@ async def test_attach_local_terminal_closes_ws_when_terminal_probe_reports_gone(
         if stdout_w != -1:
             os.close(stdout_w)
         os.close(stdout_r)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_code", [WS_CLOSE_TERMINAL_DETACHED, 1013])
+async def test_attach_local_terminal_drains_output_before_relay_close(close_code: int) -> None:
+    """A peer close while stdout is blocked must preserve the buffered tail and close code."""
+    probing = asyncio.Event()
+    watcher_done = asyncio.Event()
+    state = _FakeTerminalServer(
+        close_codes=[close_code], close_after=probing, output_frames=(b"x" * (512 * 1024), b"tail")
+    )
+    server = await _run_fake_ws_server(state)
+
+    async def probe() -> bool:
+        if not probing.is_set():
+            watcher = asyncio.current_task()
+            assert watcher is not None
+            watcher.add_done_callback(lambda _: watcher_done.set())
+            probing.set()
+        return False
+
+    stdin_r, stdin_w = os.pipe()
+    stdout_r, stdout_w = os.pipe()
+    attach = asyncio.create_task(
+        claude_native.attach_local_terminal(
+            f"ws://127.0.0.1:{state.port}/attach",
+            headers={},
+            stdin_fd=stdin_r,
+            stdout_fd=stdout_w,
+            terminal_gone_probe=probe,
+            terminal_gone_watch_interval_s=0.01,
+        )
+    )
+    try:
+        with os.fdopen(stdout_r, "rb") as stdout:
+            with os.fdopen(stdout_w, "wb"):
+                # The first frame fills the pipe. Leave the tail queued until the watcher exits.
+                await asyncio.wait_for(watcher_done.wait(), timeout=budget(2))
+                output = asyncio.create_task(asyncio.to_thread(stdout.read))
+                with pytest.raises(ConnectionClosedError) as closed:
+                    await asyncio.wait_for(attach, timeout=budget(2))
+                assert closed.value.rcvd is not None and closed.value.rcvd.code == close_code
+            assert await output == b"".join(state.output_frames)
+    finally:
+        attach.cancel()
+        await asyncio.gather(attach, return_exceptions=True)
+        os.close(stdin_r)
+        os.close(stdin_w)
+        probing.set()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("swallow_all_cancels", [False, True])
+async def test_attach_local_terminal_propagates_relay_close_during_offline_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    swallow_all_cancels: bool,
+) -> None:
+    """A 503 probe that consumes cancellation must not block or outlive reconnect."""
+    probing = asyncio.Event()
+    release_probe = asyncio.Event()
+    get_calls = 0
+    watcher: asyncio.Task[Any] | None = None
+    state = _FakeTerminalServer(close_codes=[1011], close_after=probing)
+    server = await _run_fake_ws_server(state)
+
+    async def offline_get(client: httpx.AsyncClient, path: str) -> httpx.Response:
+        """Model AnyIO consuming the attach cancellation during TCP connect."""
+        nonlocal get_calls, watcher
+        get_calls += 1
+        if not probing.is_set():
+            watcher = asyncio.current_task()
+            probing.set()
+            cancellations = 0
+            while not release_probe.is_set():
+                try:
+                    await release_probe.wait()
+                except asyncio.CancelledError:
+                    cancellations += 1
+                    if cancellations > 1 and not swallow_all_cancels:
+                        raise
+        return httpx.Response(503)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", offline_get)
+
+    async def probe() -> bool:
+        """Use the same terminal status check as the reconnect loop."""
+        return await claude_native._is_terminal_resource_gone(
+            base_url="http://127.0.0.1", headers={}, session_id="session", terminal_id="term"
+        )
+
+    stdin_r, stdin_w = os.pipe()
+    attach = asyncio.create_task(
+        claude_native.attach_local_terminal(
+            f"ws://127.0.0.1:{state.port}/attach",
+            headers={},
+            stdin_fd=stdin_r,
+            terminal_gone_probe=probe,
+            terminal_gone_watch_interval_s=0.01,
+        )
+    )
+    try:
+        done, _ = await asyncio.wait({attach}, timeout=budget(2))
+        assert attach in done, "relay closed but attach is still waiting for the watcher"
+        with pytest.raises(ConnectionClosedError) as closed:
+            attach.result()
+        assert closed.value.rcvd is not None and closed.value.rcvd.code == 1011
+        assert watcher is not None
+        release_probe.set()
+        await asyncio.wait({watcher}, timeout=budget(1))
+        if swallow_all_cancels:
+            assert watcher.done(), "watcher kept polling after attach returned"
+            watcher.result()
+            assert get_calls == 1
+        else:
+            assert watcher.cancelled()
+    finally:
+        release_probe.set()
+        if watcher is not None:
+            watcher.cancel()
+        attach.cancel()
+        await asyncio.gather(attach, return_exceptions=True)
+        os.close(stdin_r)
+        os.close(stdin_w)
+        probing.set()
+        server.close()
+        await server.wait_closed()
 
 
 @pytest.mark.asyncio

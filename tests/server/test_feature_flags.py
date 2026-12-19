@@ -62,7 +62,6 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "automations_v2": True,
         "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
-        "sidebar_windowed_rows": False,
         "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
         "workflows": True,
@@ -224,6 +223,8 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "-gadgets",
         "sidebar_saved_views",
         "-sidebar_saved_views",
+        "sidebar_windowed_rows",
+        "-sidebar_windowed_rows",
     ],
 )
 def test_retired_feature_is_ignored_with_warning(
@@ -670,8 +671,9 @@ def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.Monkey
     assert feature_flags.github_etag_reads_stamp() is False
 
 
-def test_import_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
+def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
     gates = {
+        Feature.KMS_ENVELOPE_WRITES: feature_flags.kms_envelope_writes_enabled,
         Feature.IMPORT_PROGRESS: feature_flags.import_progress_enabled,
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
         Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
