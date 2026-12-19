@@ -241,6 +241,24 @@ describe("macChrome — preferences", () => {
     });
   });
 
+  it("refuses a dangling Preferences or profile-directory link, not just a live one", async () => {
+    for (const [entry, name] of [
+      ["Preferences", "Default/Preferences"],
+      ["directory", "Default"],
+    ]) {
+      const owner = makeOwner(fakeChrome());
+      fs.mkdirSync(path.join(owner.paths.profile, "Default"), { recursive: true });
+      if (entry === "directory")
+        fs.rmSync(path.join(owner.paths.profile, "Default"), { recursive: true });
+      fs.symlinkSync(
+        path.join(os.tmpdir(), `mac-chrome-nowhere-${process.pid}-${entry}`),
+        path.join(owner.paths.profile, name),
+      );
+      // oxlint-disable-next-line no-await-in-loop -- one owner per case
+      await assert.rejects(owner.ensure(), { reason: "unsafe_path" }, entry);
+    }
+  });
+
   it("refuses a Preferences file that is a symlink, leaving its target alone", async () => {
     const owner = makeOwner(fakeChrome());
     const elsewhere = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-prefs-")), "p");
@@ -328,6 +346,101 @@ describe("macChrome — Local Network Access", () => {
     fs.symlinkSync(elsewhere, path.join(owner.paths.profile, "Local State"));
     await assert.rejects(owner.ensure(), { reason: "unsafe_path" });
     assert.equal(fs.readFileSync(elsewhere, "utf8"), "{}");
+  });
+});
+
+/**
+ * A launcher whose Chrome is in-process and scripted: it answers readiness, and its exit and
+ * pipe are the test's to end, in either order.
+ */
+function scriptedLauncher() {
+  const chrome = { handles: [] };
+  const launcher = () => {
+    let onMessage = () => {};
+    const closeListeners = [];
+    let exit;
+    const exited = new Promise((resolve) => {
+      exit = resolve;
+    });
+    const transport = {
+      send: (text) => {
+        const { id, method } = JSON.parse(text);
+        const result =
+          method === "Target.getTargets"
+            ? { targetInfos: [{ targetId: "T1", type: "page", url: "about:blank" }] }
+            : {};
+        setImmediate(() => onMessage(JSON.stringify({ id, result })));
+      },
+      close: () => {
+        for (const listener of closeListeners.splice(0)) listener("closed");
+      },
+      onMessage: (listener) => {
+        onMessage = listener;
+      },
+      onClose: (listener) => closeListeners.push(listener),
+    };
+    const handle = { pid: 4242, transport, exited, exit, kill: () => true };
+    chrome.handles.push(handle);
+    return handle;
+  };
+  return { chrome, launcher };
+}
+
+describe("macChrome — shutdown keeps its promises", () => {
+  it("never relaunches on, or deletes, a profile a Chrome that outlived SIGKILL still holds", async () => {
+    const fake = fakeChrome();
+    const { chrome, launcher } = scriptedLauncher();
+    const owner = makeOwner(fake, { launcher, stopGraceMs: 50, killGraceMs: 50 });
+    await owner.ensure();
+    fs.writeFileSync(path.join(owner.paths.profile, "Cookies"), "signed in");
+    // Its kills do nothing: it doesn't exit.
+    await assert.rejects(owner.stop(), { reason: "stop_failed" });
+    await assert.rejects(owner.ensure(), { reason: "stop_failed" });
+    await assert.rejects(owner.reset(), { reason: "stop_failed" });
+    assert.equal(fs.readFileSync(path.join(owner.paths.profile, "Cookies"), "utf8"), "signed in");
+    assert.equal(chrome.handles.length, 1, "nothing launched beside it");
+    // Once it has really exited, the profile is free again.
+    chrome.handles[0].exit({ code: 0, signal: null });
+    await sleep(10);
+    await owner.ensure();
+    assert.equal(chrome.handles.length, 2);
+  });
+
+  it("stays quit when a listener quits as a crashed Chrome's connection closes", async () => {
+    const fake = fakeChrome();
+    const { chrome, launcher } = scriptedLauncher();
+    const owner = makeOwner(fake, { launcher, stableRunMs: 0 });
+    const connection = await owner.ensure();
+    let quitting = null;
+    connection.once("close", () => {
+      quitting = owner.quit();
+    });
+    // A waiting caller, which the exit would otherwise relaunch Chrome for.
+    owner.nextReady();
+    // The exit arrives before the pipe's end.
+    chrome.handles[0].exit({ code: 9, signal: null });
+    await sleep(10);
+    await quitting;
+    assert.equal(owner.state, MAC_CHROME_STATES.quit);
+    await assert.rejects(owner.ensure(), { reason: "quitting" });
+    assert.equal(chrome.handles.length, 1, "no Chrome launched after the quit");
+  });
+
+  it("quits every owner, refusing new ones once quitting starts", async () => {
+    const fake = fakeChrome();
+    const registry = createMacChromeOwners({
+      userDataPath: fake.userDataPath,
+      platform: "darwin",
+      executablePath: fake.executablePath,
+    });
+    const first = registry.get({ server: SERVER, user: USER });
+    await first.ensure();
+    const quitting = registry.quitAll();
+    assert.throws(() => registry.get({ server: "https://late.example.com", user: USER }), {
+      reason: "quitting",
+    });
+    await quitting;
+    assert.equal(first.state, MAC_CHROME_STATES.quit);
   });
 });
 

@@ -182,6 +182,16 @@ function writeJson(file, value) {
   }
 }
 
+/** The entry at `file` (a link's own, not its target's), or null when there is none. */
+function entryStat(file) {
+  try {
+    return fs.lstatSync(file);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 function isRealDirectory(file) {
   try {
     const stat = fs.lstatSync(file);
@@ -197,12 +207,14 @@ function isRealDirectory(file) {
  */
 function disableNetworkPrediction(profileDir, profileDirectory) {
   const directory = path.join(profileDir, profileDirectory);
-  if (!fs.existsSync(directory)) fs.mkdirSync(directory, { mode: 0o700 });
-  if (!isRealDirectory(directory)) {
+  // The entry itself, never what it links to: a dangling link is a link, not an absence.
+  const directoryStat = entryStat(directory);
+  if (!directoryStat) fs.mkdirSync(directory, { mode: 0o700 });
+  else if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) {
     throw new MacChromeError("unsafe_path", `Refusing Chrome profile directory ${directory}`);
   }
   const file = path.join(directory, "Preferences");
-  if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) {
+  if (entryStat(file)?.isSymbolicLink()) {
     throw new MacChromeError("unsafe_path", `Refusing Chrome preferences file ${file}`);
   }
   let text = null;
@@ -445,6 +457,8 @@ class MacChrome {
     // The sign-in in progress, from `signInHeaded` until its headed Chrome ends.
     this.signIn = null;
     this.resetting = null;
+    // Set while a Chrome stopped by us hasn't exited yet; settles once it has.
+    this.lingering = null;
   }
 
   /** Whether Chrome is, or is about to be, the user's sign-in window. */
@@ -461,6 +475,8 @@ class MacChrome {
     if (this.state === MAC_CHROME_STATES.quit) {
       return Promise.reject(new MacChromeError("quitting", "Omnigent is quitting"));
     }
+    // A stopped Chrome that hasn't exited still holds the profile.
+    if (this.lingering) return Promise.reject(this.lingeringError());
     if (this.platform !== "darwin") {
       return Promise.reject(
         new MacChromeError("unsupported_platform", "Mac Chrome needs the desktop app on macOS"),
@@ -628,7 +644,9 @@ class MacChrome {
   }
 
   async resetProfile() {
+    // A stop that leaves Chrome running throws: the profile is never deleted under it.
     await this.stop("reset");
+    if (this.lingering) throw this.lingeringError();
     const { profile, log, parts } = this.paths;
     // Never through a symlink: only the real directories this owner created may go.
     let current = this.userDataPath;
@@ -803,7 +821,6 @@ class MacChrome {
       this.chrome = null;
       this.connection = null;
       this.clearIdleTimer();
-      connection.close();
       this.endSignIn(handle);
       this.state = MAC_CHROME_STATES.stopped;
       // Chrome exits 0 only when told to quit (SIGTERM, or Browser.close from elsewhere): a stop, not a crash.
@@ -822,6 +839,9 @@ class MacChrome {
         const tail = readLogTail(this.paths.log);
         this.log(`Mac Chrome ${error.message}${tail ? `\n${tail}` : ""}`);
       }
+      // Its listeners hear only now, with the state settled: one may quit, which stays quit.
+      connection.close();
+      if (this.state !== MAC_CHROME_STATES.stopped) return;
       // A caller waiting on the dying Chrome gets a new one, unless the back-off says wait.
       if (!this.waiter) return;
       const waitMs = this.backoffWaitMs();
@@ -883,19 +903,37 @@ class MacChrome {
       ),
     );
     const attempt = this.attempt;
-    await Promise.all([
-      handle ? this.terminate(handle, connection) : null,
+    const handles = [handle, launching?.handle];
+    const gone = await Promise.all([
+      handle ? this.terminate(handle, connection) : true,
       // A Chrome still starting may never answer Browser.close; signal it at once.
       launching
         ? this.terminate(launching.handle, launching.connection, { graceful: false })
-        : null,
+        : true,
     ]);
     if (attempt) await attempt;
     if (this.state !== MAC_CHROME_STATES.quit) this.state = MAC_CHROME_STATES.stopped;
     // Stopping on purpose starts the back-off over.
     this.failures = 0;
     this.failure = null;
+    const lingering = handles.filter((child, index) => child && !gone[index]);
+    if (lingering.length > 0) {
+      // It outlived SIGKILL and may still be using the profile: nothing launches on it or
+      // deletes it until it has really exited.
+      const exited = Promise.all(lingering.map((child) => child.exited)).then(() => {
+        if (this.lingering === exited) this.lingering = null;
+      });
+      this.lingering = exited;
+      if (finalState !== MAC_CHROME_STATES.quit) throw this.lingeringError();
+    }
     this.log(`Mac Chrome stopped (${reason})`);
+  }
+
+  lingeringError() {
+    return new MacChromeError(
+      "stop_failed",
+      "Chrome didn't exit when stopped; try again once it has",
+    );
   }
 
   // Browser.close lets Chrome flush cookies and Preferences; signals are the fallback.
@@ -919,23 +957,28 @@ class MacChrome {
     }
     connection?.close();
     if (!gone) this.log(`Mac Chrome pid ${handle.pid} did not exit`);
+    return gone;
   }
 }
 
 /** One Mac Chrome per (server, user), all stopped together on quit. */
 function createMacChromeOwners(options) {
   const owners = new Map();
+  let quitting = false;
   return {
     get({ server, user }) {
       const { root } = macChromePaths(options.userDataPath, { server, user });
       let owner = owners.get(root);
       if (!owner) {
+        // Closed once quitting starts, so no owner made meanwhile outlives the quit.
+        if (quitting) throw new MacChromeError("quitting", "Omnigent is quitting");
         owner = new MacChrome({ ...options, server, user });
         owners.set(root, owner);
       }
       return owner;
     },
     async quitAll() {
+      quitting = true;
       await Promise.all([...owners.values()].map((owner) => owner.quit()));
     },
   };
