@@ -13,6 +13,8 @@ on:
       - .github/workflows/duplicate-prs.test.js
       - .github/workflows/close-superseded-pr.js
       - .github/workflows/close-superseded-pr.test.js
+      - .github/workflows/close-empty-pr.js
+      - .github/workflows/close-empty-pr.test.js
   workflow_dispatch:
 
 permissions:
@@ -34,3 +36,5 @@ jobs:
         run: node .github/workflows/duplicate-prs.test.js
       - name: Run superseded-PR unit test
         run: node .github/workflows/close-superseded-pr.test.js
+      - name: Run empty-PR unit test
+        run: node .github/workflows/close-empty-pr.test.js

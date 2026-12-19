@@ -72,6 +72,7 @@
     "benchmark.yml",
     "bump-version.yml",
     "ci.yml",
+    "close-empty-pr.yml",
     "close-superseded-pr.yml",
     "code-coverage.yml",
     "demo-check-test.yml",
