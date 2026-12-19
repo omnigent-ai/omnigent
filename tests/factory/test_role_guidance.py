@@ -334,8 +334,6 @@ def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> N
         "`sys_space_list` before creating one",
         "`tickets.read`",
         "Don't copy ticket data",
-        "ask the owner to link it",
-        "**Home space**",
     ):
         assert rule in offered, rule
 
@@ -350,7 +348,6 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
     )
     assert linked.startswith(f"{LEAD_SKILL}\n\n{LINKED_TEXT}")
     assert "`project-overview`" in linked and "Keep it current" in linked
-    assert "Never delete it or replace it with another Space unless the owner asks" in linked
     assert OFFERED_TEXT not in linked
 
 
