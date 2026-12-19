@@ -1,5 +1,6 @@
 // The floating New Agent panel: the new-chat screen alone, in the desktop shell's
 // panel window. Escape and the X hide it, keeping what was typed.
+import { focusManager } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -45,6 +46,26 @@ function sayReady() {
   if (document.visibilityState === "hidden") send();
   // A frame callback runs before that frame paints; the next one runs after it has.
   else requestAnimationFrame(() => requestAnimationFrame(send));
+}
+
+/**
+ * Holds interval refetches back until the panel is shown: the shell builds it hidden, and a window
+ * it never showed still reports itself visible. Once shown, polling follows visibility again.
+ */
+function pausePollingUntilShown() {
+  // Shown and focused before this page mounted, so the shell's word was lost: nothing to hold.
+  if (document.hasFocus()) return;
+  focusManager.setFocused(false);
+  let stopShown: (() => void) | undefined;
+  const release = () => {
+    stopShown?.();
+    window.removeEventListener("focus", release);
+    focusManager.setFocused(undefined);
+  };
+  stopShown = floatingComposerBridge()?.onShown?.(release);
+  // An older shell never says it showed the panel; taking the focus stands in.
+  window.addEventListener("focus", release);
+  return release;
 }
 
 export function FloatingComposerPage() {
@@ -103,6 +124,8 @@ export function FloatingComposerPage() {
     window.addEventListener("focus", onWindowFocus);
     return () => window.removeEventListener("focus", onWindowFocus);
   }, []);
+
+  useEffect(pausePollingUntilShown, []);
 
   // Escape hides the panel, after any open picker or menu has taken its own Escape.
   useEffect(() => {
