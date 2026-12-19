@@ -23,6 +23,7 @@ import pytest
 
 from omnigent import _platform
 from omnigent.inner import _proc
+from tests.inner.conftest import ProcfsFaults
 
 
 def _spin_cmd() -> list[str]:
@@ -402,12 +403,18 @@ def test_killpg_refuses_the_broadcast_group(monkeypatch: pytest.MonkeyPatch) -> 
     assert sent == []
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc children lists")
+_LINUX_ONLY = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="/proc children lists"
+)
+
+
+@_LINUX_ONLY
 def test_walk_descendants_finds_children_of_every_thread(
     process_tree: tuple[subprocess.Popen[bytes], set[int]],
 ) -> None:
     root, descendants = process_tree
-    assert _proc._proc_children_root() is not None
+    if _proc._proc_children_root() is None:
+        pytest.skip("kernel lacks /proc/<pid>/task/<tid>/children")
 
     walked = {process.pid for process in _proc._walk_descendants(root.pid)}
 
@@ -415,41 +422,30 @@ def test_walk_descendants_finds_children_of_every_thread(
     assert walked == {root.pid, *descendants} == {root.pid, *psutil_tree}
 
 
-@pytest.mark.posix_only
-@pytest.mark.parametrize("unreadable", ["kernel", "descendant"])
+@_LINUX_ONLY
+@pytest.mark.parametrize("unreadable", ["kernel", "root", "descendant"])
 def test_walk_descendants_falls_back_to_psutil(
     process_tree: tuple[subprocess.Popen[bytes], set[int]],
-    monkeypatch: pytest.MonkeyPatch,
+    procfs_faults: ProcfsFaults,
     unreadable: str,
 ) -> None:
     root, descendants = process_tree
-    if unreadable == "kernel":
-        monkeypatch.setattr(_proc, "_proc_children_root", lambda: None)
-    else:
-        real_child_pids = _proc._proc_child_pids
-        monkeypatch.setattr(
-            _proc,
-            "_proc_child_pids",
-            lambda procfs, pid: real_child_pids(procfs, pid) if pid == root.pid else None,
-        )
+    procfs_faults.break_children_lists(unreadable, root.pid, descendants)
 
     walked = {process.pid for process in _proc._walk_descendants(root.pid)}
 
     assert walked == {root.pid, *descendants}
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc children lists")
+@_LINUX_ONLY
 def test_walk_descendants_drops_a_child_older_than_its_root(
-    monkeypatch: pytest.MonkeyPatch,
+    procfs_faults: ProcfsFaults,
 ) -> None:
     """A listed "child" that predates the root holds a reused PID, as psutil treats it."""
     root = subprocess.Popen(_spin_cmd())
     try:
-        monkeypatch.setattr(
-            _proc,
-            "_proc_child_pids",
-            lambda procfs, pid: [os.getpid()] if pid == root.pid else [],
-        )
+        children_file = f"/proc/{root.pid}/task/{root.pid}/children"
+        procfs_faults.contents[children_file] = f"{os.getpid()} ".encode()
 
         assert [process.pid for process in _proc._walk_descendants(root.pid)] == [root.pid]
     finally:

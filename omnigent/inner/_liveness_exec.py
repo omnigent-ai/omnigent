@@ -66,6 +66,8 @@ def _descendants(root: psutil.Process) -> list[psutil.Process]:
     found: list[psutil.Process] = []
     seen = {root.pid}
     pending = _child_pids(procfs, root.pid)
+    if pending is None:
+        return root.children(recursive=True)
     while pending:
         child_pid = pending.pop()
         if child_pid in seen:

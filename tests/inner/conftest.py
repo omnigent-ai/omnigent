@@ -226,7 +226,7 @@ def spawn_from_worker_thread():
     threading.Event().wait()
 worker = threading.Thread(target=spawn_from_worker_thread, daemon=True)
 worker.start()
-shell = subprocess.Popen(["sh", "-c", "sleep 60 & echo $! > " + sys.argv[2] + "; wait"])
+shell = subprocess.Popen(["sh", "-c", 'sleep 60 & echo $! > "$1"; wait', "sh", sys.argv[2]])
 pids.append(shell.pid)
 grandchild = pathlib.Path(sys.argv[2])
 while len(pids) < 2 or not grandchild.exists() or not grandchild.read_text().strip():
@@ -262,6 +262,65 @@ def process_tree(tmp_path: pathlib.Path) -> Iterator[tuple[subprocess.Popen[byte
                 process.kill()
         root.kill()
         root.wait(timeout=5)
+
+
+class ProcfsFaults:
+    """Faults for exact procfs paths, applied at ``open``/``os.listdir``/``os.path.exists``.
+
+    ``errors`` maps a path to the exception reading it raises, ``contents`` maps a
+    file to the bytes it returns, and ``missing`` lists paths that don't exist.
+    """
+
+    def __init__(self) -> None:
+        self.errors: dict[str, OSError] = {}
+        self.contents: dict[str, bytes] = {}
+        self.missing: set[str] = set()
+
+    def break_children_lists(self, kind: str, root: int, descendants: set[int]) -> None:
+        """Make the walk unusable: ``kernel`` (no children files), ``root`` or ``descendant``."""
+        if kind == "kernel":
+            own = os.getpid()
+            self.missing.add(f"/proc/{own}/task/{own}/children")
+        elif kind == "root":
+            self.errors[f"/proc/{root}/task"] = PermissionError("injected")
+        else:
+            for pid in descendants:
+                self.errors[f"/proc/{pid}/task"] = PermissionError("injected")
+
+
+@pytest.fixture
+def procfs_faults(monkeypatch: pytest.MonkeyPatch) -> Iterator[ProcfsFaults]:
+    """Inject procfs read faults; every other path reads the real filesystem."""
+    import builtins
+    import io
+
+    from omnigent.inner import _proc
+
+    faults = ProcfsFaults()
+    real_open, real_listdir, real_exists = builtins.open, os.listdir, os.path.exists
+
+    def fake_open(file: object, *args: object, **kwargs: object) -> object:
+        path = os.fspath(file) if isinstance(file, (str, os.PathLike)) else None
+        if path in faults.errors:
+            raise faults.errors[path]
+        if path in faults.contents:
+            return io.BytesIO(faults.contents[path])
+        return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+    def fake_listdir(path: str = ".") -> list[str]:
+        if os.fspath(path) in faults.errors:
+            raise faults.errors[os.fspath(path)]
+        return real_listdir(path)
+
+    def fake_exists(path: str) -> bool:
+        return os.fspath(path) not in faults.missing and real_exists(path)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(os, "listdir", fake_listdir)
+    monkeypatch.setattr(os.path, "exists", fake_exists)
+    _proc._proc_children_root.cache_clear()
+    yield faults
+    _proc._proc_children_root.cache_clear()
 
 
 def advertise_router(
