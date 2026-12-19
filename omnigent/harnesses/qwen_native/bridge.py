@@ -36,6 +36,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from datetime import UTC, datetime
@@ -764,6 +765,49 @@ def _run_tmux(socket_path: str, *args: str) -> None:
         raise RuntimeError(f"tmux command failed (rc={proc.returncode}): {detail}")
 
 
+# Per bridge dir (``str(bridge_dir)``), events-file sizes at which a Stop was sent and
+# not yet matched to a turn end. Held in memory: the interrupt and the forwarder run
+# in the runner process. Equal sizes collapse, so repeated Stops stay one entry.
+_INTERRUPTED_TURNS: dict[str, set[int]] = {}
+# Guards only the dict/set operations; never held across I/O or tmux.
+_INTERRUPTED_TURNS_LOCK = threading.Lock()
+
+
+def mark_turn_interrupted(bridge_dir: Path) -> None:
+    """Record a Stop at the events file's current end (0 when the file is missing)."""
+    try:
+        offset = events_file_path(bridge_dir).stat().st_size
+    except OSError:
+        offset = 0
+    with _INTERRUPTED_TURNS_LOCK:
+        _INTERRUPTED_TURNS.setdefault(str(bridge_dir), set()).add(offset)
+
+
+def take_turn_interrupted(bridge_dir: Path, *, record_offset: int) -> bool:
+    """Consume every Stop sent at or before the turn end that starts at *record_offset*.
+
+    :returns: ``True`` when at least one Stop belongs to that turn end.
+    """
+    key = str(bridge_dir)
+    with _INTERRUPTED_TURNS_LOCK:
+        stops = _INTERRUPTED_TURNS.get(key)
+        if not stops:
+            return False
+        hit = {stop for stop in stops if stop <= record_offset}
+        if not hit:
+            return False
+        stops -= hit
+        if not stops:
+            del _INTERRUPTED_TURNS[key]
+        return True
+
+
+def clear_turn_interrupted(bridge_dir: Path) -> None:
+    """Forget every pending Stop for *bridge_dir*, e.g. when the session is torn down."""
+    with _INTERRUPTED_TURNS_LOCK:
+        _INTERRUPTED_TURNS.pop(str(bridge_dir), None)
+
+
 def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) -> None:
     """Cancel the in-flight qwen turn by sending ``Escape`` to the pane.
 
@@ -776,6 +820,10 @@ def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT
     :raises RuntimeError: If the tmux target is not advertised or send-keys fails.
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    # Marked just before Escape and kept on a failed send (a spare mark only leaves the
+    # next turn end unconfirmed). A Stop landing mid-write of a normal turn end leaves
+    # that turn confirmed; only the turn after it is unconfirmed, which is correct.
+    mark_turn_interrupted(bridge_dir)
     # No ``-l``: tmux must interpret ``Escape`` as a key name.
     _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
 
@@ -789,6 +837,8 @@ def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) 
     :raises RuntimeError: If the tmux target is not advertised or kill-session fails.
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    # Pending Stops stay: the forwarder may still read the stopped turn's end before it
+    # is cancelled, and a relaunch clears them (``clear_qwen_bridge_state``).
     _run_tmux(info["socket_path"], "kill-session", "-t", info["tmux_target"])
 
 
