@@ -1926,17 +1926,39 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
     await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
     sessions_module._session_status_cache[session_id] = "running"
     sessions_module._session_active_response_cache[session_id] = "response-live-elsewhere"
+    lookup_started = threading.Event()
+    release_lookup = threading.Event()
+    real_lookup = store.list_conversations_by_runner_id
+
+    def lookup_after_liveness_write(lookup_runner_id: str):  # type: ignore[no-untyped-def]
+        if lookup_runner_id == runner_id:
+            lookup_started.set()
+            if not release_lookup.wait(timeout=budget(10.0)):
+                raise TimeoutError("disconnect lookup was never released")
+        return real_lookup(lookup_runner_id)
+
+    monkeypatch.setattr(store, "list_conversations_by_runner_id", lookup_after_liveness_write)
     try:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
         await communicator.wait(timeout=budget(2.0))
+        assert await asyncio.to_thread(lookup_started.wait, budget(5.0))
+        grace_task = next(
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == f"runner-disconnect-grace-{runner_id}"
+        )
         # Let this replica's own disconnect-time liveness write land first,
         # then stamp the row the way the replica now holding the tunnel does.
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(
+            asyncio.wrap_future(session_live_state.submit("drain_runner_liveness", lambda: None)),
+            timeout=budget(5.0),
+        )
         if foreign_write:
             own = session_live_state.last_liveness_stamp(runner_id)
             assert own is not None, "the hello did not record this replica's own stamp"
             store.touch_runner_liveness([runner_id], own + 1)
-        await asyncio.sleep(grace * 3)
+        release_lookup.set()
+        await asyncio.wait_for(asyncio.shield(grace_task), timeout=budget(5.0))
         cached = sessions_module._session_status_cache.get(session_id)
         if foreign_write:
             assert cached is None, (
@@ -1948,6 +1970,7 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
             # proving the foreign write, not the setup, spares the session.
             assert cached == "failed", f"expected the grace timer to fail the turn, got {cached!r}"
     finally:
+        release_lookup.set()
         sessions_module._session_status_cache.pop(session_id, None)
         sessions_module._session_active_response_cache.pop(session_id, None)
 
@@ -2538,19 +2561,16 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     }
     grace = 0.2
     hold = {"expired": 1.0, "host_flaps_expired": 1.5}.get(scenario, 30.0)
+    finite_hold = scenario in {"expired", "host_flaps_expired"}
     monkeypatch.setattr(sessions_module, "RUNNER_DISCONNECT_GRACE_S", grace)
     monkeypatch.setattr(sessions_module, "HOST_OFFLINE_HOLD_S", hold)
     monkeypatch.setattr(sessions_module, "HOST_OFFLINE_RECHECK_S", 0.05)
     _stub_connect_hook_for_pumpless_ws(ap_app, monkeypatch)
     host_checks: list[str] = []
-    first_host_check: float | None = None
     # What the host row reads: offline, back online, or unreadable.
     host_row: list[bool | None] = [scenario != "host_online"]
 
     async def scripted_host_row_offline(host_store: object, host_id: str) -> bool | None:
-        nonlocal first_host_check
-        if first_host_check is None:
-            first_host_check = asyncio.get_running_loop().time()
         host_checks.append(host_id)
         return host_row[0]
 
@@ -2582,14 +2602,16 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     host_id = "0123456789abcdef0123456789abcdef"
     hold_now = 0.0
     within_grace_recheck = asyncio.Event()
-    if local_host_return:
-        # Control hold deadlines while the tunnel and event loop keep real timers.
+    # Hold deadlines follow the scripted clock, so a slow event loop cannot expire them.
+    scripted_clock = local_host_return or finite_hold
+    if scripted_clock:
         hold_loop = SimpleNamespace(time=lambda: hold_now)
         monkeypatch.setattr(
             server_app,
             "asyncio",
             SimpleNamespace(**(vars(asyncio) | {"get_running_loop": lambda: hold_loop})),
         )
+    if local_host_return:
         registry = ap_app.state.tunnel_registry
         wait_for_runner = registry.wait_for_runner
 
@@ -2822,7 +2844,9 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             return
         if scenario.startswith("host_flaps_") or scenario == "host_back_unreadable":
             # Each brief host return must earn a fresh, uninterrupted runner grace.
-            for _ in range(1 if scenario == "host_back_unreadable" else 2):
+            for index in range(1 if scenario == "host_back_unreadable" else 2):
+                if scripted_clock:
+                    hold_now = grace * (index + 1)
                 host_row[0] = False
                 await asyncio.wait_for(_host_checked(1), timeout=budget(5.0))
                 host_row[0] = None if scenario == "host_back_unreadable" else True
@@ -2925,12 +2949,14 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             assert sessions_module._session_status_cache[session_id] == expected_status
             return
         # Expiry, or one more grace after the host returned: the turn fails.
-        timeout = budget(5.0)
-        if scenario == "host_flaps_expired":
-            # Returning hosts cannot restart or extend the original absolute hold.
-            assert first_host_check is not None
-            timeout = first_host_check + hold + 0.3 - asyncio.get_running_loop().time()
-        error = await asyncio.wait_for(_failed(), timeout=timeout)
+        if finite_hold:
+            if scenario == "host_flaps_expired":
+                # Returning hosts cannot restart or extend the original absolute hold.
+                hold_now = hold - grace
+                await asyncio.wait_for(_host_checked(2), timeout=budget(5.0))
+                assert sessions_module._session_status_cache.get(session_id) == "running"
+            hold_now = hold
+        error = await asyncio.wait_for(_failed(), timeout=budget(5.0))
         if local_host_return:
             # Settle the old turn before launch rotates its binding, keeping the cause
             # across a replacement runner's passive reconnect.
@@ -3221,3 +3247,200 @@ async def test_root_reconnect_requires_host_opt_in_before_suppressing_legacy_rec
                 session_id, recovery, replace(recovery, phase=phase)
             )
             assert not await probe(_RUNNER_ID, session_id)
+
+
+class _GatedInitTransport(httpx.AsyncBaseTransport):
+    """The runner's tunnel, except that session init gets a reply this test controls."""
+
+    def __init__(self, tunnel: WSTunnelTransport) -> None:
+        self._tunnel = tunnel
+        # ``None`` answers as a runner too old to report it; a status code fails the init.
+        self.turn_running: bool | None = True
+        self.fail_with: int | None = None
+        self.release_init: asyncio.Event | None = None
+        self.inits = 0
+
+    def connection_generation(self) -> int | None:
+        return self._tunnel.connection_generation()
+
+    async def wait_for_runner(self, timeout_s: float) -> bool:
+        return await self._tunnel.wait_for_runner(timeout_s)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method != "POST" or request.url.path != "/v1/sessions":
+            return await self._tunnel.handle_async_request(request)
+        self.inits += 1
+        if self.release_init is not None:
+            await self.release_init.wait()
+        if self.fail_with is not None:
+            return httpx.Response(self.fail_with, json={"error": "internal_error"})
+        body = json.loads(request.content)
+        reply = {"id": body["session_id"], "agent_id": body["agent_id"], "status": "idle"}
+        if self.turn_running is not None:
+            reply["turn_running"] = self.turn_running
+            reply["runtime_restarted"] = True
+        return httpx.Response(201, json=reply)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_isolated_session_status_cache")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "failure_then_clear",
+        "clear_then_failure",
+        "newer_activity",
+        "older_runner",
+        "init_fails",
+        "no_reconnect",
+    ],
+)
+async def test_an_outage_late_relay_failure_is_ordered_before_the_reconnect(
+    tunnel_three_layer_stack: _TunnelStack,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """The old relay's late failure loses to a reconnect's clear, yet still settles a lost turn.
+
+    The relay's outage check is held while the same runner reconnects. Its failure is ordered
+    as of the outage's start, so a reconnect that settles the turn wins whichever comes first,
+    and a reconnect that can't settle it (an older runner, a failed init) leaves it failed.
+    New activity on a still-running session supersedes the late failure, trigger event too.
+    """
+    import sqlalchemy as sa
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.runner.routing import RoutedRunner
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import runner_tunnel
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.scheduled import session_triggers
+    from tests._helpers.polling import poll_until_async
+
+    ap_app = tunnel_three_layer_stack.ap_app
+    failure_events: list[str] = []
+    real_notify = session_triggers.notify
+
+    def count_failures(event: str, *args: Any, **kwargs: Any) -> None:
+        if event == "turn.failed":
+            failure_events.append(event)
+        real_notify(event, *args, **kwargs)
+
+    monkeypatch.setattr(session_triggers, "notify", count_failures)
+    monkeypatch.setattr(sessions_module, "RUNNER_DISCONNECT_GRACE_S", 0.05)
+    monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 0.05)
+    response = await tunnel_three_layer_stack.ap_client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({})},
+        files={"bundle": ("agent.tar.gz", _build_harness_agent_bundle(), "application/gzip")},
+    )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["session_id"]
+    runner_id = "runner-relay-late-failure"
+    store = get_conversation_store()
+    store.replace_runner_id(session_id, runner_id)
+    store.set_session_live_status(session_id, "running")
+    sessions_module._session_status_cache[session_id] = "running"
+    transport = _GatedInitTransport(WSTunnelTransport(ap_app.state.tunnel_registry, runner_id))
+    client = httpx.AsyncClient(transport=transport, base_url="http://runner")
+    monkeypatch.setattr(
+        ap_app.state.runner_router,
+        "client_for_session_resources",
+        lambda conv_id, **_: RoutedRunner(runner_id=runner_id, client=client),
+    )
+    connected: list[Any] = []
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def record_hook(hook: Any, connection: Any) -> None:
+        await real_hook(hook, connection)
+        connected.append(connection)
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", record_hook)
+
+    # The relay's outage check reads the runner's liveness; hold that read at the driver.
+    check_started, release_check = threading.Event(), threading.Event()
+
+    def hold_liveness_read(*_args: Any) -> None:
+        if current_query_name() == "omnigent.conversation_store.get_runner_liveness":
+            check_started.set()
+            release_check.wait(timeout=budget(10.0))
+
+    engine = get_or_create_engine(store._engine.url.render_as_string(hide_password=False))
+    first = await _connect_runner_tunnel(ap_app, runner_id)
+    reconnect: ApplicationCommunicator | None = None
+    sa.event.listen(engine, "before_cursor_execute", hold_liveness_read)
+    try:
+        await _send_hello_and_wait(first, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
+        await poll_until_async(lambda: bool(connected), timeout_s=budget(5.0))
+        handle = sessions_module._runner_relay_tasks.get(session_id)
+        assert handle is not None
+        assert sessions_module._session_status_cache.get(session_id) == "running"
+
+        await first.send_input({"type": "websocket.disconnect", "code": 1006})
+        await first.wait(timeout=budget(2.0))
+        # Only the relay decides this outage; the runner-level grace timer is out of scope.
+        for task in asyncio.all_tasks():
+            if task.get_name() == f"runner-disconnect-grace-{runner_id}":
+                task.cancel()
+        assert await asyncio.to_thread(check_started.wait, budget(5.0))
+        if case != "no_reconnect":
+            older_runner = case in ("older_runner", "newer_activity")
+            transport.turn_running = None if older_runner else False
+            transport.fail_with = 500 if case == "init_fails" else None
+            transport.release_init = asyncio.Event()
+            if case != "failure_then_clear":
+                transport.release_init.set()
+            reconnect = await _connect_runner_tunnel(ap_app, runner_id)
+            await _send_hello_and_wait(
+                reconnect, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME]
+            )
+            await poll_until_async(lambda: transport.inits == 2, timeout_s=budget(5.0))
+            if case != "failure_then_clear":
+                # The reconnect's recovery finishes before the old relay's late failure.
+                await poll_until_async(lambda: len(connected) == 2, timeout_s=budget(5.0))
+        if case == "newer_activity":
+            sessions_module._publish_status(session_id, "running")
+        release_check.set()
+        await asyncio.wait_for(asyncio.shield(handle.task), timeout=budget(5.0))
+        if case == "failure_then_clear":
+            transport.release_init.set()
+            await poll_until_async(lambda: len(connected) == 2, timeout_s=budget(5.0))
+
+        settled = {
+            "failure_then_clear": "idle",
+            "clear_then_failure": "idle",
+            "newer_activity": "running",
+        }.get(case, "failed")
+        assert sessions_module._session_status_cache.get(session_id) == settled
+        # A lost turn fails once, from whichever of the relay and the reconnect saw it.
+        assert len(failure_events) == (0 if case == "newer_activity" else 1)
+        await poll_until_async(
+            lambda: (
+                (conv := store.get_conversation(session_id)) is not None
+                and conv.live_status == settled
+            ),
+            timeout_s=budget(5.0),
+        )
+        conv = store.get_conversation(session_id)
+        assert conv is not None
+        error = sessions_module._last_task_error_from_labels(conv.labels)
+        if settled != "failed":
+            assert error is None
+        else:
+            assert error is not None and error["code"] == "runner_disconnected"
+    finally:
+        release_check.set()
+        if transport.release_init is not None:
+            transport.release_init.set()
+        sa.event.remove(engine, "before_cursor_execute", hold_liveness_read)
+        if reconnect is not None:
+            with contextlib.suppress(Exception):
+                await reconnect.send_input({"type": "websocket.disconnect", "code": 1000})
+                await reconnect.wait(timeout=budget(2.0))
+        handle = sessions_module._runner_relay_tasks.pop(session_id, None)
+        if handle is not None and not handle.task.done():
+            handle.task.cancel()
+            await asyncio.gather(handle.task, return_exceptions=True)
+        await client.aclose()

@@ -36,6 +36,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.utils import (
+    get_or_create_conversation_engine,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
@@ -73,6 +74,10 @@ class SessionPullRequestLimitError(Exception):
 
 class UnreadablePullRequestsError(Exception):
     """The stored document cannot be read, so it is left unchanged."""
+
+
+class _RunNotRead(Exception):
+    """A write needs the run label, which was not read before its transaction began."""
 
 
 @dataclass(frozen=True)
@@ -335,24 +340,28 @@ def _merge_reports(
     document: _Document,
     reports: Sequence[PullRequestReport],
     requested_at: float | None,
-    run_id: str | None = None,
+    run_id_for: Callable[[], str | None],
 ) -> _Document:
-    """Merge reports; a newly added PR records ``run_id``, the run it was first seen in.
+    """Merge reports; a newly added PR records the run it was first seen in.
 
-    A run whose turn a person interrupted (``document.ended_run_id``) records none.
+    ``run_id_for`` is called only when a report adds a PR. A run whose turn a
+    person interrupted (``document.ended_run_id``) records none.
     """
-    if run_id is not None and run_id == document.ended_run_id:
-        run_id = None
     unlinked = {unlink.url for unlink in document.unlinked}
     entries = {pr.url: pr for pr in document.prs}
     for report in reports:
         if report.url in entries:
             entries[report.url] = _merge(entries[report.url], report, requested_at)
         elif report.url not in unlinked and not _add(
-            document, entries, report, run_id, run_recorded=True
+            document, entries, report, _new_pr_run_id(document, run_id_for), run_recorded=True
         ):
             _logger.debug("A session's pull request list is full; ignoring a reported PR")
     return replace(document, prs=_display_order(entries.values()))
+
+
+def _new_pr_run_id(document: _Document, run_id_for: Callable[[], str | None]) -> str | None:
+    run_id = run_id_for()
+    return None if run_id == document.ended_run_id else run_id
 
 
 def _apply_fetch(document: _Document, fetched: FetchedState, checked_at: float) -> _Document:
@@ -412,11 +421,15 @@ class _Watermarks:
 class SessionPullRequestStore:
     """SQLAlchemy-backed store of the pull requests linked to each session."""
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(
+        self, storage_location: str, conversation_storage_location: str | None = None
+    ) -> None:
         """Open the store.
 
         :param storage_location: SQLAlchemy URI of the database holding
             ``omnigent_conversation_metadata``, e.g. ``"sqlite:///omnigent.db"``.
+        :param conversation_storage_location: SQLAlchemy URI of the database holding
+            ``conversation_labels``, when it is not ``storage_location``.
         """
         self.storage_location = storage_location
         engine = get_or_create_engine(storage_location)
@@ -425,6 +438,14 @@ class SessionPullRequestStore:
         )
         self._session_immediate = make_named_managed_session_maker(
             engine, query_name_prefix="omnigent.session_pull_request_store", immediate=True
+        )
+        # Run labels live with the conversations, which may be a separate database.
+        label_uri = conversation_storage_location or storage_location
+        self._label_session = make_named_managed_session_maker(
+            engine
+            if label_uri == storage_location
+            else get_or_create_conversation_engine(label_uri),
+            query_name_prefix="omnigent.session_pull_request_store",
         )
         self._watermarks = _Watermarks()
 
@@ -456,10 +477,17 @@ class SessionPullRequestStore:
         return None if document is None else _result(document)
 
     def _update(
-        self, operation: str, conversation_id: str, change: Callable[[_Document], _Document]
+        self,
+        operation: str,
+        conversation_id: str,
+        change: Callable[[_Document], _Document],
+        *,
+        before_change: Callable[[_Document], None] | None = None,
     ) -> SessionPullRequests | None:
         """Apply ``change`` to the session's document, writing only when it changes it.
 
+        :param before_change: Called with the document read outside the write
+            transaction, before ``change`` first runs.
         :returns: The resulting PRs, or ``None`` when the session does not exist.
         :raises UnreadablePullRequestsError: The stored document cannot be read.
         """
@@ -472,6 +500,8 @@ class SessionPullRequestStore:
             current = self._load(session, conversation_id, lock=False)
         if current is None:
             return None
+        if before_change is not None:
+            before_change(current)
         if apply(current) == current:
             return _result(current)
 
@@ -523,10 +553,13 @@ class SessionPullRequestStore:
             synced=stored.synced,
         )
 
-    def read_many(self, conversation_ids: Sequence[str]) -> dict[str, SessionPullRequests]:
+    def read_many(
+        self, conversation_ids: Sequence[str], *, strict: bool = False
+    ) -> dict[str, SessionPullRequests]:
         """Return each session's linked PRs in one query, as :meth:`read` returns one session's.
 
         :param conversation_ids: Sessions to read; ones without a metadata row are absent.
+        :param strict: Raise for unreadable documents instead of returning unsynced entries.
         """
         if not conversation_ids:
             return {}
@@ -538,6 +571,8 @@ class SessionPullRequestStore:
             try:
                 result[row.id] = _result(_decode(row.pull_requests))
             except UnreadablePullRequestsError:
+                if strict:
+                    raise
                 _logger.warning("Unreadable session pull request document", exc_info=True)
                 result[row.id] = SessionPullRequests(entries=[], synced=False)
         return result
@@ -604,13 +639,27 @@ class SessionPullRequestStore:
                 accepted.append((fetch, key))
         synced_at = time.time()
 
-        # Read outside the write transaction; a report racing a new run's start may
-        # name either run, as the session's turn changes hands then too.
-        run_id = self._current_run_id(conversation_id) if unique else None
+        # The run is read once, outside the write transaction, when a report will
+        # first store a PR. A report racing a new run's start may name either run,
+        # as the session's turn changes hands then too.
+        run_ids: list[str | None] = []
+
+        def read_run_for_new_prs(document: _Document) -> None:
+            known = {pr.url for pr in document.prs} | {unlink.url for unlink in document.unlinked}
+            if not run_ids and any(report.url not in known for report in unique):
+                run_ids.append(self._current_run_id(conversation_id))
+
+        def run_id_for_new_pr() -> str | None:
+            # Only a document that changed after the outside read can add a PR here.
+            if not run_ids:
+                raise _RunNotRead()
+            return run_ids[0]
 
         def change(document: _Document) -> _Document:
             updated = (
-                _merge_reports(document, unique, requested_at, run_id) if unique else document
+                _merge_reports(document, unique, requested_at, run_id_for_new_pr)
+                if unique
+                else document
             )
             if complete and updated.synced_at is None:
                 updated = replace(updated, synced_at=synced_at)
@@ -624,7 +673,18 @@ class SessionPullRequestStore:
                     updated = _apply_fetch(updated, fetch, checked_at)
             return updated
 
-        result = self._update("apply_session_pull_request_report", conversation_id, change)
+        operation = "apply_session_pull_request_report"
+        try:
+            result = self._update(
+                operation, conversation_id, change, before_change=read_run_for_new_prs
+            )
+        except _RunNotRead:
+            # The document changed after the outside read and now adds a PR. Read the
+            # run outside the transaction and retry, so no connection opens inside it.
+            run_ids.append(self._current_run_id(conversation_id))
+            result = self._update(
+                operation, conversation_id, change, before_change=read_run_for_new_prs
+            )
         for _, key in accepted:
             self._watermarks.advance(key, checked_at)
         return result
@@ -642,7 +702,7 @@ class SessionPullRequestStore:
             SqlConversationLabel.conversation_id == conversation_id,
             SqlConversationLabel.key == SCHEDULED_TASK_RUN_LABEL_KEY,
         )
-        with self._session("get_session_current_run") as session:
+        with self._label_session("get_session_current_run") as session:
             value = session.execute(stmt.limit(1)).scalar_one_or_none()
         return value if isinstance(value, str) and value else None
 
@@ -671,7 +731,7 @@ class SessionPullRequestStore:
                 SqlConversationLabel.conversation_id == conversation_id,
                 SqlConversationLabel.key == SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX + run_id,
             )
-            with self._session("get_session_pending_run") as session:
+            with self._label_session("get_session_pending_run") as session:
                 stamped_at = session.execute(stmt.limit(1)).scalar_one_or_none()
             if stamped_at is not None and stamped_at > now_epoch() - STALE_RUN_MAX_AGE_SECONDS:
                 return False
@@ -698,7 +758,7 @@ class SessionPullRequestStore:
             SqlConversationLabel.conversation_id.in_(list(dict.fromkeys(conversation_ids))),
             SqlConversationLabel.key == SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         )
-        with self._session("list_session_initial_runs") as session:
+        with self._label_session("list_session_initial_runs") as session:
             rows = session.execute(stmt).all()
         return {
             conversation_id: value

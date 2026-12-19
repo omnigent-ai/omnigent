@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -284,6 +285,140 @@ def test_web_prompt_during_standalone_shell_gets_model_reply(
             ]
             assert len(recovered_requests) == 1, recovered_requests
             assert not [item for item in transcript if item.get("type") == "error"]
+        finally:
+            release.touch()
+            (tmp_path / "transcript.json").write_text(json.dumps(items(), indent=2))
+
+
+@pytest.mark.posix_only
+@pytest.mark.timeout(240)
+@pytest.mark.min_server_version("0.27.0")
+def test_prompt_steered_into_a_turn_interrupted_in_the_terminal_is_not_reported_lost(
+    tmp_path: Path, mock_llm_server_url: str
+) -> None:
+    """Esc in the Codex terminal cancels a steered web prompt without a false loss error."""
+    with _codex_native_session(tmp_path, mock_llm_server_url) as (
+        stack,
+        client,
+        session_id,
+        bridge,
+    ):
+
+        def items() -> list[dict[str, Any]]:
+            response = client.get(
+                f"/v1/sessions/{session_id}/items", params={"limit": 100, "order": "asc"}
+            )
+            response.raise_for_status()
+            return response.json()["data"]
+
+        def configure_reply(marker: str) -> None:
+            configure_mock_llm(mock_llm_server_url, [], match=marker)
+            set_fallback_mock_llm(mock_llm_server_url, key=marker, text=marker)
+
+        def assistant_has(marker: str) -> bool:
+            return any(
+                item.get("role") == "assistant" and marker in json.dumps(item.get("content"))
+                for item in items()
+            )
+
+        def steered_turns() -> int:
+            logs = (stack.runner_home / ".omnigent" / "logs" / "harness").glob("codex-native-*")
+            return sum(log.read_text().count("Codex native steered active turn") for log in logs)
+
+        release = stack.workspace / "release-shell"
+        try:
+            warmup = f"WARMUP_{uuid.uuid4().hex}"
+            configure_reply(warmup)
+            send_user_text(client, session_id=session_id, text=f"Reply with {warmup}")
+            poll_until(lambda: assistant_has(warmup), timeout_s=60, interval_s=0.1)
+            poll_until(
+                lambda: (
+                    (state := read_bridge_state(bridge)) is not None
+                    and state.active_turn_id is None
+                ),
+                timeout_s=60,
+                interval_s=0.1,
+            )
+
+            # The model runs a tool that blocks, so the turn stays busy and steerable.
+            started = stack.workspace / "tool-started"
+            command = (
+                f"touch {shlex.quote(str(started))}; "
+                f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.1; done"
+            )
+            busy = f"BUSY_TOOL_{uuid.uuid4().hex}"
+            # Codex versions expose either the legacy shell or the unified exec tool.
+            for tool_name, arguments in (
+                ("shell_command", {"command": command, "timeout_ms": 120000}),
+                ("exec_command", {"cmd": command, "yield_time_ms": 30000}),
+            ):
+                configure_mock_llm(
+                    mock_llm_server_url,
+                    [
+                        {
+                            "tool_calls": [
+                                {
+                                    "call_id": "busy_tool",
+                                    "name": tool_name,
+                                    "arguments": json.dumps(arguments),
+                                }
+                            ]
+                        },
+                        {"text": busy},
+                    ],
+                    key=f"busy-{tool_name}",
+                    match=busy,
+                    required_tools=[tool_name],
+                )
+            send_user_text(client, session_id=session_id, text=f"Run the busy tool {busy}")
+            poll_until(started.exists, timeout_s=60, interval_s=0.1)
+            # Codex queues the steer behind the running command until the turn samples again.
+            cancelled = f"CANCELLED_{uuid.uuid4().hex}"
+            configure_reply(cancelled)
+            send_user_text(client, session_id=session_id, text=f"Reply with {cancelled}")
+            poll_until(lambda: steered_turns() == 1, timeout_s=60, interval_s=0.1)
+
+            # The person presses Esc in the Codex terminal; Codex drops the queued steer.
+            terminal = client.get(f"/v1/sessions/{session_id}/resources/terminals").json()
+            metadata = terminal["data"][0]["metadata"]
+            subprocess.run(
+                [
+                    "tmux",
+                    "-S",
+                    metadata["tmux_socket"],
+                    "send-keys",
+                    "-t",
+                    metadata["tmux_target"],
+                    "Escape",
+                ],
+                check=True,
+                timeout=10,
+            )
+            poll_until(
+                lambda: (
+                    (state := read_bridge_state(bridge)) is not None
+                    and state.active_turn_id is None
+                ),
+                timeout_s=60,
+                interval_s=0.1,
+            )
+
+            later = f"LATER_REPLY_{uuid.uuid4().hex}"
+            configure_reply(later)
+            send_user_text(client, session_id=session_id, text=f"Reply with {later}")
+            poll_until(lambda: assistant_has(later), timeout_s=60, interval_s=0.1)
+            poll_until(
+                lambda: client.get(f"/v1/sessions/{session_id}").json()["pending_inputs"] == [],
+                timeout_s=30,
+                interval_s=0.1,
+            )
+            assert not [
+                request
+                for request in get_mock_requests(mock_llm_server_url)
+                if cancelled in json.dumps(request.get("input"))
+            ], "Codex sent the cancelled steer to the model, so the interrupt did not drop it"
+            lost = [item for item in items() if item.get("code") == "native_prompt_not_recorded"]
+            assert lost == [], lost
         finally:
             release.touch()
             (tmp_path / "transcript.json").write_text(json.dumps(items(), indent=2))
