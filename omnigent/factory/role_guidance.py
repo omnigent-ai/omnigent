@@ -312,14 +312,18 @@ If a tool refuses it, record the exact refusal and the required decision instead
    otherwise say it's queued, unverified or waiting, and why.
 
 Report each send result as it came back. `refused` means nothing was delivered.
-`unconfirmed` means it may or may not have arrived. `queued: true` means it waits until
-the session reconnects. When a role's runner has stopped but its host is connected, a
-message relaunches it, so messaging is the normal way to bring an offline role back.
+`unconfirmed` means it may or may not have arrived. `queued: true` means the server
+accepted it, not that it ran or that it waits for a reconnect. A reply can carry both
+`queued` and `rejected`, so report each rejection and its reason. When a role's runner
+has stopped but its host is connected, a message relaunches it, so messaging is the
+normal way to bring an offline role back.
 When the host itself is offline, the send fails until the host returns. Resending after
 an uncertain result can deliver the handoff twice, so read the session's history before
-you send again. If the role's session is gone or can't be revived,
-`omnigent_factory__identity_session` starts its replacement. That replacement has no
-history, so give it the full handoff. Reuse your one recurring check under
+you send again. If no current session remains for the role because it was archived,
+closed or unbound, `omnigent_factory__identity_session` starts its replacement. That
+replacement has no history, so give it the full handoff. If it returns the same session
+and that session still fails to launch, report the failure and pursue remediation within
+your authority. Reuse your one recurring check under
 **Keep work moving** below rather than a watcher for each handoff.
 
 For quick research and parallel help, follow **Helper sessions** below. Keep the ticket
