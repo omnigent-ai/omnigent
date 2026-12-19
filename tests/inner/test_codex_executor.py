@@ -4594,6 +4594,80 @@ def test_populate_codex_home_config_symlinks_plugins_cache(tmp_path: Path) -> No
     assert not (target / "plugins" / ".remote-plugin-install-staging").exists()
 
 
+@pytest.mark.parametrize("existing_catalog", [False, True])
+def test_populate_codex_home_config_shares_curated_catalog(
+    tmp_path: Path, existing_catalog: bool
+) -> None:
+    source = tmp_path / "primary"
+    source.mkdir()
+    shared_tmp = source / ".tmp"
+    if existing_catalog:
+        (shared_tmp / "plugins").mkdir(parents=True)
+        (shared_tmp / "plugins" / "old").write_text("old")
+    targets = [tmp_path / "private-one", tmp_path / "private-two"]
+    for target in targets:
+        target.mkdir()
+        (target / "rollout").mkdir()
+        (target / "rollout" / "session").write_text(target.name)
+        _populate_codex_home_config(target, source, minimal_config=False)
+        assert (target / ".tmp").is_symlink()
+
+    catalog = shared_tmp / "plugins"
+    if catalog.exists():
+        (catalog / "old").unlink()
+        catalog.rmdir()
+    catalog.mkdir()
+    (catalog / "current").write_text("current")
+    (shared_tmp / "plugins.sha").write_text("revision")
+    (shared_tmp / "plugins.sync.lock").write_text("")
+
+    for target in targets:
+        assert (target / ".tmp" / "plugins" / "current").read_text() == "current"
+        assert (target / ".tmp" / "plugins.sha").read_text() == "revision"
+        assert (target / ".tmp" / "plugins.sync.lock").samefile(shared_tmp / "plugins.sync.lock")
+        assert (target / "rollout" / "session").read_text() == target.name
+
+    (targets[0] / ".tmp").unlink()
+    assert (targets[1] / ".tmp" / "plugins" / "current").read_text() == "current"
+
+
+def test_populate_codex_home_config_preserves_private_tmp(tmp_path: Path) -> None:
+    source = tmp_path / "primary"
+    source.mkdir()
+    target = tmp_path / "private"
+    (target / ".tmp" / "plugins").mkdir(parents=True)
+    (target / ".tmp" / "plugins" / "private").write_text("private")
+
+    _populate_codex_home_config(target, source, minimal_config=False)
+
+    assert not (target / ".tmp").is_symlink()
+    assert (target / ".tmp" / "plugins" / "private").read_text() == "private"
+
+
+def test_populate_codex_home_config_skips_unwritable_shared_tmp(tmp_path: Path) -> None:
+    source = tmp_path / "primary"
+    (source / ".tmp").mkdir(parents=True)
+    target = tmp_path / "private"
+    target.mkdir()
+
+    with patch("omnigent.inner.codex_executor.os.access", return_value=False):
+        _populate_codex_home_config(target, source, minimal_config=False)
+
+    assert not (target / ".tmp").exists()
+
+
+def test_populate_codex_home_config_survives_shared_tmp_creation_error(tmp_path: Path) -> None:
+    source = tmp_path / "primary"
+    source.mkdir()
+    target = tmp_path / "private"
+    target.mkdir()
+
+    with patch.object(Path, "mkdir", side_effect=PermissionError("read only")):
+        _populate_codex_home_config(target, source, minimal_config=False)
+
+    assert not (target / ".tmp").exists()
+
+
 def test_populate_codex_home_config_minimal_mode_skips_plugins_cache(tmp_path: Path) -> None:
     """Minimal (title-sidecar) mode does not link plugins — it runs no plugins."""
     from omnigent.inner.codex_executor import _populate_codex_home_config
@@ -4609,6 +4683,8 @@ def test_populate_codex_home_config_minimal_mode_skips_plugins_cache(tmp_path: P
     _populate_codex_home_config(target, source, minimal_config=True)
 
     assert not (target / "plugins" / "cache").exists()
+    assert not (source / ".tmp").exists()
+    assert not (target / ".tmp").exists()
 
 
 def test_populate_codex_home_config_minimal_mode_keeps_only_provider_routing(
