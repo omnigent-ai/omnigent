@@ -1,5 +1,6 @@
 /** Default hook stubs and data builders for Sidebar component tests. */
 import { vi } from "vitest";
+import { fireEvent, screen } from "@testing-library/react";
 import type { Conversation, useConversations } from "@/hooks/useConversations";
 import type { SidebarListQuery } from "@/hooks/useSidebarData";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
@@ -10,6 +11,7 @@ export const setConversationMutedMock = vi.fn();
 
 export function conversationHooksMock() {
   return {
+    PROJECTS_REFETCH_INTERVAL_MS: 60_000,
     useConversations: vi.fn(),
     // Same gate as the real hook, so tests drive it through the server info.
     useAutomationsEnabled: () => {
@@ -100,4 +102,11 @@ export function conversationPage(
     isFetchingNextPage: false,
   } satisfies SidebarListQuery;
   return result as unknown as ReturnType<typeof useConversations>;
+}
+
+/** Pick an owner and dismiss both menu levels. */
+export function chooseSidebarOwners(value: "all" | "mine" | "shared") {
+  fireEvent.click(screen.getByTestId(`session-owner-${value}`));
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
 }

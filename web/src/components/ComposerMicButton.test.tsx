@@ -379,14 +379,15 @@ describe("ComposerMicButton", () => {
           ]}
           onSubmit={onSubmit}
           onReject={onReject}
-          keyboardActive
         />,
       );
+      // The viewer chose the answer, so Enter would submit it without dictation.
+      fireEvent.click(screen.getByLabelText("A"));
       render(<ComposerMicButton onTranscript={vi.fn()} onVoiceDiscard={vi.fn()} />);
       fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
       act(() => handlers.start?.({}));
 
-      fireEvent.keyDown(document.body, { key: keyName });
+      fireEvent.keyDown(screen.getByTestId("ask-user-question-section"), { key: keyName });
 
       expect(stopSpy).toHaveBeenCalledTimes(1);
       expect(onSubmit).not.toHaveBeenCalled();

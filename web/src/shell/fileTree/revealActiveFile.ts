@@ -1,4 +1,4 @@
-// Reveal Active File: what the Files tree header's focus button and its ⌘K row do
+// Reveal active file: what the Files tree header's focus button and its ⌘K row do
 // for the viewed file, and when they can. Both entry points post one request, which
 // the session's Files panel takes up once it's on screen.
 
@@ -13,9 +13,9 @@ import {
 import { activeFileTreePath } from "./activeFileTreePath";
 
 /** The header button's name, beside the tree it acts on. */
-export const REVEAL_ACTIVE_FILE_LABEL = "Reveal Active File";
+export const REVEAL_ACTIVE_FILE_LABEL = "Reveal active file";
 /** The same command's ⌘K name, which says where it reveals the file. */
-export const REVEAL_ACTIVE_FILE_PALETTE_LABEL = "Reveal Active File in Files Tree";
+export const REVEAL_ACTIVE_FILE_PALETTE_LABEL = "Reveal active file in Files tree";
 export const NO_ACTIVE_FILE_REASON = "Open a file to reveal it in the Files tree.";
 export const OUTSIDE_WORKSPACE_REASON = "The open file is outside this workspace’s Files tree.";
 export const HIDDEN_FILE_REASON = "The open file is hidden. Show hidden files to reveal it.";
@@ -28,6 +28,19 @@ export type ActiveFileRevealPlan =
 /** A path with a segment the tree hides while hidden files are off. */
 function isHiddenPath(path: string): boolean {
   return path.split("/").some((part) => part.startsWith("."));
+}
+
+/**
+ * What a Reveal says when the tree's listings left the file out, for its toast.
+ *
+ * :param file: The file asked about, e.g. ``"logs/artifact.log"``.
+ * :param showIgnored: Whether the tree lists what Git ignores.
+ */
+export function missedRevealMessage(file: string, showIgnored: boolean): string {
+  const name = file.split("/").filter(Boolean).at(-1) ?? file;
+  return showIgnored
+    ? `${name} isn’t in the Files tree. It may have moved or been deleted.`
+    : `${name} isn’t in the Files tree. Git may ignore it, and ignored files are hidden.`;
 }
 
 /**

@@ -1,6 +1,6 @@
-// The toolbar's +N −M: a button that opens the listed files' changed lines by
-// language. Choosing a language shows only its files; choosing the one shown
-// alone shows every language again.
+// The toolbar's +N −M, counting the listed files not yet viewed: a button that opens
+// every listed file's changed lines by language. Choosing a language shows only its
+// files; choosing the one shown alone shows every language again.
 
 import { CheckIcon } from "lucide-react";
 import { useId } from "react";
@@ -71,8 +71,8 @@ export function LanguageBreakdown({
   restoreFocus?: boolean;
 }) {
   const ids = useId();
-  const { totals, languages } = breakdown;
-  const fileCount = languages.reduce((sum, entry) => sum + entry.files, 0);
+  const { totals, notViewed, languages } = breakdown;
+  const someViewed = notViewed.files < totals.files;
   const changedLines = totals.additions + totals.deletions;
   const only = onlySelectedLanguage(filters);
   const unavailable = !command || command.unavailableReason !== undefined;
@@ -80,7 +80,8 @@ export function LanguageBreakdown({
     dispatchFilter(action);
     onOpenChange(false);
   };
-  const counts = `${formatCount(totals.additions)} added, ${formatCount(totals.deletions)} removed`;
+  const shown = someViewed ? notViewed : totals;
+  const counts = `${formatCount(shown.additions)} added, ${formatCount(shown.deletions)} removed${someViewed ? " in files not viewed" : ""}`;
   return (
     <Popover open={open && !unavailable} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>
@@ -94,11 +95,11 @@ export function LanguageBreakdown({
           data-testid="diff-review-line-counts"
           className="h-6 px-1.5 font-normal disabled:opacity-100 data-[state=open]:bg-accent"
         >
-          <LineCounts additions={totals.additions} deletions={totals.deletions} />
+          <LineCounts additions={shown.additions} deletions={shown.deletions} />
         </Button>
       </PopoverTrigger>
       <PopoverContent
-        align="end"
+        align="start"
         className="w-80 gap-2 p-2"
         aria-label="Changes by language"
         onCloseAutoFocus={(event) => {
@@ -106,7 +107,7 @@ export function LanguageBreakdown({
         }}
       >
         <div className="flex items-center justify-between gap-2 px-2 pt-0.5 text-xs text-muted-foreground">
-          <span>{filesLabel(fileCount)}</span>
+          <span>{filesLabel(totals.files)}</span>
           <LineCounts additions={totals.additions} deletions={totals.deletions} />
         </div>
         <div

@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type RefObject,
+} from "react";
+import { useElementWidth } from "@/hooks/useElementWidth";
 import { MOBILE_BREAKPOINT_PX as MD_BREAKPOINT } from "@/hooks/useIsMobileViewport";
 import { keepsDesktopLayout } from "@/lib/desktopAppLayout";
 import {
@@ -123,6 +131,13 @@ export function useResizablePanel(
   defaultWidthVw = 50,
   minWidthPx = MIN_WIDTH_PX,
   storageKey: PanelSizePreferenceKey = "pushPanelWidthPx",
+  bounds?: {
+    containerRef: RefObject<HTMLElement | null>;
+    minSiblingWidthPx: number;
+    maxWidthPx: number;
+    defaultWidthPx: number;
+    label: string;
+  },
 ) {
   const store = widthStore(storageKey);
   const width = useSyncExternalStore(store.subscribe, store.getSnapshot, getServerWidthSnapshot);
@@ -131,6 +146,26 @@ export function useResizablePanel(
   const dragging = useRef(false);
   const minWidthRef = useRef(minWidthPx);
   minWidthRef.current = minWidthPx;
+  const noContainer = useRef<HTMLElement | null>(null);
+  const containerWidth = useElementWidth(bounds?.containerRef ?? noContainer);
+  const maximum = bounds
+    ? Math.max(
+        0,
+        Math.min(
+          bounds.maxWidthPx,
+          Math.max(Math.min(minWidthPx, containerWidth), containerWidth - bounds.minSiblingWidthPx),
+        ),
+      )
+    : typeof window === "undefined"
+      ? Infinity
+      : window.innerWidth * MAX_WIDTH_RATIO;
+  const minimum = bounds ? Math.min(minWidthPx, maximum) : minWidthPx;
+  const clamp = (candidate: number) =>
+    bounds ? Math.max(minimum, Math.min(candidate, maximum)) : clampWidth(candidate, minWidthPx);
+  const boundsRef = useRef(bounds);
+  boundsRef.current = bounds;
+  const clampRef = useRef(clamp);
+  clampRef.current = clamp;
 
   // Track whether we're on desktop — only apply inline width there.
   const [isDesktop, setIsDesktop] = useState(
@@ -152,6 +187,8 @@ export function useResizablePanel(
   // after shrinking the browser.
   useEffect(() => {
     function onResize() {
+      // Container measurements clamp these panels without overwriting their preference.
+      if (boundsRef.current) return;
       // Re-derive the effective width from the persisted preference (not the
       // possibly-already-clamped live value) so widening the viewport restores
       // the user's larger choice instead of sticking at the prior clamp.
@@ -168,27 +205,29 @@ export function useResizablePanel(
   // When the minimum width increases (e.g. comments panel opens), ensure
   // the current shared width is at least the new minimum.
   useEffect(() => {
+    if (bounds) return;
     setWidth(storageKey, (prev) => {
       if (prev !== null && prev < minWidthPx) return clampWidth(prev, minWidthPx);
       return prev;
     });
-  }, [minWidthPx, storageKey]);
+  }, [minWidthPx, storageKey, bounds]);
 
   // Initialise from viewport on first open (or if never set), respecting the minimum.
-  const resolvedWidth = clampWidth(
-    width ?? (typeof window !== "undefined" ? window.innerWidth * (defaultWidthVw / 100) : 600),
-    minWidthPx,
+  const resolvedWidth = clamp(
+    width ??
+      bounds?.defaultWidthPx ??
+      (typeof window !== "undefined" ? window.innerWidth * (defaultWidthVw / 100) : 600),
   );
 
   const onMouseDown = useCallback(
     (e: React.MouseEvent) => {
-      if (!open || !isDesktop) return;
+      if (!open || !isDesktop || bounds) return;
       e.preventDefault();
       dragging.current = true;
       document.body.style.cursor = "col-resize";
       document.body.style.userSelect = "none";
     },
-    [open, isDesktop],
+    [open, isDesktop, bounds],
   );
 
   // Keyboard resize: left/right arrow keys adjust width by 20px.
@@ -200,20 +239,80 @@ export function useResizablePanel(
         e.preventDefault();
         setWidth(
           storageKey,
-          (prev) => clampWidth((prev ?? resolvedWidth) + step, minWidthRef.current),
+          (prev) => clampRef.current((bounds ? resolvedWidth : (prev ?? resolvedWidth)) + step),
           true,
         );
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         setWidth(
           storageKey,
-          (prev) => clampWidth((prev ?? resolvedWidth) - step, minWidthRef.current),
+          (prev) => clampRef.current((bounds ? resolvedWidth : (prev ?? resolvedWidth)) - step),
           true,
         );
+      } else if (bounds && (e.key === "Home" || e.key === "End")) {
+        e.preventDefault();
+        setWidth(storageKey, e.key === "Home" ? minimum : maximum, true);
       }
     },
-    [open, isDesktop, resolvedWidth, storageKey],
+    [open, isDesktop, resolvedWidth, storageKey, bounds, minimum, maximum],
   );
+
+  const stopPointer = useRef<(() => void) | null>(null);
+  const onPointerDown = useCallback(
+    (event: React.PointerEvent<HTMLElement>) => {
+      if (!bounds || !open || !isDesktop || event.button !== 0 || stopPointer.current) return;
+      event.preventDefault();
+      event.currentTarget.focus();
+      const pointerId = event.pointerId;
+      if (!bounds.containerRef.current) return;
+      const key = storageKey;
+      const previous = widthStore(key).current;
+      const cursor = document.body.style.cursor;
+      const userSelect = document.body.style.userSelect;
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+      const stop = (persist: boolean) => {
+        document.removeEventListener("pointermove", move, true);
+        document.removeEventListener("pointerup", release, true);
+        document.removeEventListener("pointercancel", cancel, true);
+        document.removeEventListener("lostpointercapture", cancel, true);
+        window.removeEventListener("blur", blur);
+        stopPointer.current = null;
+        if (persist) persistCurrentWidth(key);
+        else setWidthRaw(key, previous);
+        document.body.style.cursor = cursor;
+        document.body.style.userSelect = userSelect;
+      };
+      const move = (e: PointerEvent) => {
+        if (e.pointerId !== pointerId) return;
+        if (!(e.buttons & 1)) stop(true);
+        else {
+          const right = bounds.containerRef.current?.getBoundingClientRect().right;
+          if (right !== undefined) setWidthRaw(key, clampRef.current(right - e.clientX));
+        }
+      };
+      const release = (e: PointerEvent) => {
+        if (e.pointerId === pointerId) stop(true);
+      };
+      const cancel = (e: PointerEvent) => {
+        if (e.pointerId === pointerId) stop(false);
+      };
+      const blur = () => stop(false);
+      stopPointer.current = blur;
+      try {
+        event.currentTarget.setPointerCapture(pointerId);
+      } catch {
+        /* Document listeners still follow the pointer. */
+      }
+      document.addEventListener("pointermove", move, true);
+      document.addEventListener("pointerup", release, true);
+      document.addEventListener("pointercancel", cancel, true);
+      document.addEventListener("lostpointercapture", cancel, true);
+      window.addEventListener("blur", blur);
+    },
+    [bounds, open, isDesktop, storageKey],
+  );
+  useEffect(() => () => stopPointer.current?.(), [open, isDesktop, storageKey]);
 
   useEffect(() => {
     function onMouseMove(e: MouseEvent) {
@@ -258,10 +357,18 @@ export function useResizablePanel(
     /** Props to spread onto the resize handle element. */
     handleProps: {
       onMouseDown,
+      onPointerDown,
       onKeyDown,
       role: "separator" as const,
       "aria-orientation": "vertical" as const,
-      "aria-label": "Resize panel",
+      "aria-label": bounds?.label ?? "Resize panel",
+      "aria-valuemin": Math.round(minimum),
+      // Unbounded outside a window, so there is no finite maximum to report. A minimum above the
+      // window's maximum wins the clamp, so the reported maximum is raised to match it.
+      "aria-valuemax": Number.isFinite(maximum)
+        ? Math.round(Math.max(maximum, minimum))
+        : undefined,
+      "aria-valuenow": Math.round(resolvedWidth),
       tabIndex: 0,
     },
     /** Whether the resize handle should be visible (desktop only). */

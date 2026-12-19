@@ -4,8 +4,8 @@ These readers need stored-row fields only, so each ``GET /v1/sessions/{id}``
 must pass all four trim flags. A bare read makes the server build the full
 page — transcript items, liveness, usage, and on a status-cache miss a
 live-status probe of the very runner performing the read while it waits
-on the answer. ``sys_session_get_info`` projects ``status`` and so keeps
-only the live-status probe.
+on the answer. ``sys_session_get_info`` projects ``status`` and
+``runner_online`` and so keeps only the live-status and liveness lookups.
 """
 
 from __future__ import annotations
@@ -198,14 +198,37 @@ async def test_runner_owned_session_reads_pass_trim_params(
 
 
 @pytest.mark.asyncio
-async def test_session_get_info_keeps_only_the_live_status_probe() -> None:
-    """``sys_session_get_info`` reports ``status``, so only that probe stays on."""
+async def test_session_get_info_keeps_only_its_projected_lookups() -> None:
+    """``sys_session_get_info`` reports ``status`` and ``runner_online``, so only those stay on."""
     client = _RecordingClient()
 
     await tool_dispatch._session_get_info_via_rest({}, _SESSION_ID, client)
 
     assert client.get_calls == [
-        (f"/v1/sessions/{_SESSION_ID}", {**_EXPECTED_TRIM_PARAMS, "include_live_status": "true"})
+        (
+            f"/v1/sessions/{_SESSION_ID}",
+            {**_EXPECTED_TRIM_PARAMS, "include_liveness": "true", "include_live_status": "true"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_session_get_info_loads_usage_only_when_asked() -> None:
+    """``include_usage`` is the one extra part ``sys_session_get_info`` may request."""
+    client = _RecordingClient()
+
+    await tool_dispatch._session_get_info_via_rest({"include_usage": True}, _SESSION_ID, client)
+
+    assert client.get_calls == [
+        (
+            f"/v1/sessions/{_SESSION_ID}",
+            {
+                **_EXPECTED_TRIM_PARAMS,
+                "include_liveness": "true",
+                "include_usage": "true",
+                "include_live_status": "true",
+            },
+        )
     ]
 
 
