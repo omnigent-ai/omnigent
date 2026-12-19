@@ -362,6 +362,7 @@ class NativeInterruptRunner:
         logger: logging.Logger,
         subagent_work_id_for_session: SubagentWorkIdForSession | None = None,
         has_live_turn: Callable[[str], bool] | None = None,
+        turn_is_live: Callable[[str], bool] | None = None,
         cached_bridge_dir: Callable[[str], Path | None] | None = None,
     ) -> None:
         self._server_client = server_client
@@ -375,6 +376,8 @@ class NativeInterruptRunner:
         self._subagent_work_id_for_session = subagent_work_id_for_session
         # Whether the runner has an in-process turn for a session, e.g. a web message.
         self._has_live_turn = has_live_turn
+        # Whether that turn is live yet; a message still being taken in is not.
+        self._turn_is_live = turn_is_live
         # The bridge dir the runner already resolved for a session, if any.
         self._cached_bridge_dir = cached_bridge_dir
         # Sessions whose native interrupt was injected but whose turn outcome is
@@ -936,8 +939,30 @@ class NativeInterruptRunner:
             could not be read.
         """
         if self._has_live_turn is not None and self._has_live_turn(conv_id):
-            return None
+            return self._declined_for_newer_message(conv_id)
         return await self._antigravity_stop(conv_id)
+
+    def _declined_for_newer_message(self, conv_id: str) -> Response | None:
+        """
+        Leave agy to a newer message's turn instead of pressing its cancel key.
+
+        :param conv_id: Session whose stop was declined.
+        :returns: ``None`` once that turn is live, so the caller cancels it; a 503 while
+            the message is still being taken in, since nothing would stop agy then.
+        """
+        if self._turn_is_live is None or self._turn_is_live(conv_id):
+            return None
+        self._logger.warning(
+            "antigravity-native interrupt found a message still arriving for session=%s",
+            conv_id,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "antigravity_native_interrupt_failed",
+                "detail": "A new message was still arriving, so agy's turn was not stopped.",
+            },
+        )
 
     async def _antigravity_stop(
         self, conv_id: str, *, deadline: float | None = None
@@ -1000,19 +1025,24 @@ class NativeInterruptRunner:
             return None
         if self._has_live_turn is not None and self._has_live_turn(conv_id):
             # A message arrived during the lookups; its harness owns typing into agy now.
-            return None
+            return self._declined_for_newer_message(conv_id)
         verify: dict[str, float] = {}
         if deadline is not None:
             left_s = deadline - time.monotonic() - _ANTIGRAVITY_TMUX_MARGIN_S
             verify["timeout_s"] = max(0.0, min(_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S, left_s))
         has_live_turn = self._has_live_turn
+        declined: list[bool] = []
+
+        def _should_send() -> bool:
+            # A message taken in during agy's pane read owns typing into agy instead.
+            if has_live_turn is not None and has_live_turn(conv_id):
+                declined.append(True)
+                return False
+            return True
+
         try:
             stopped = await asyncio.to_thread(
-                interrupt_turn_via_tui,
-                bridge_dir,
-                # A message taken in during agy's pane read owns typing into agy instead.
-                should_send=None if has_live_turn is None else lambda: not has_live_turn(conv_id),
-                **verify,
+                interrupt_turn_via_tui, bridge_dir, should_send=_should_send, **verify
             )
         except RuntimeError as exc:
             # The server drops a failed interrupt's body, so this log is its only record.
@@ -1042,6 +1072,8 @@ class NativeInterruptRunner:
                     "covered its input box.",
                 },
             )
+        if declined:
+            return self._declined_for_newer_message(conv_id)
         return None
 
     async def _opencode_interrupt(self, conv_id: str) -> Response | None:

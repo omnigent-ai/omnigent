@@ -242,14 +242,18 @@ async def test_antigravity_interrupt_presses_cancel_then_hands_back_the_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("live", "status"), [(True, None), (False, 503)], ids=["live", "arriving"]
+)
 async def test_antigravity_interrupt_leaves_an_in_process_turn_to_its_harness(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool, status: int | None
 ) -> None:
     """
     With an in-process turn live, the runner presses no key and hands the stop on.
 
     The harness presses agy's cancel key itself, under the lock that types messages
-    into agy, so the key never lands over a steer being pasted.
+    into agy, so the key never lands over a steer being pasted. A message still being
+    taken in has no turn to cancel yet, so the stop is reported as not taken.
     """
     isolate_native_bridge_roots(tmp_path, monkeypatch)
     antigravity_bridge.write_bridge_state(
@@ -265,10 +269,13 @@ async def test_antigravity_interrupt_leaves_an_in_process_turn_to_its_harness(
     )
     client = SimpleNamespace(get=AsyncMock(side_effect=AssertionError("looked up labels")))
     runner, _ = _make_runner(
-        server_client=client, has_live_turn=lambda conv_id: conv_id == "conv_agy"
+        server_client=client,
+        has_live_turn=lambda conv_id: conv_id == "conv_agy",
+        turn_is_live=lambda _conv_id: live,
     )
 
-    assert await runner.interrupt("antigravity-native", "conv_agy") is None
+    response = await runner.interrupt("antigravity-native", "conv_agy")
+    assert (None if response is None else response.status_code) == status
 
 
 @pytest.mark.asyncio
