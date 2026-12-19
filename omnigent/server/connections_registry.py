@@ -34,6 +34,9 @@ class ConnectionProvider:
         managed-sandbox launcher whose ``owner_credential_provider`` is this
         provider (e.g. Databricks Sandboxes created and driven as their owner).
         ``None`` when the provider cannot back an owner identity.
+    :param credential_host_binder: ``(body, *, config, requested_host) -> body``
+        applied to every broker response, for a provider whose secret belongs to
+        one configurable host (GitHub). ``None`` leaves responses as resolved.
     """
 
     name: str
@@ -41,6 +44,7 @@ class ConnectionProvider:
     router_factory: Callable[..., Any]
     credential_resolver: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
     owner_identity_resolver: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
+    credential_host_binder: Callable[..., dict[str, Any]] | None = None
 
 
 def connection_providers() -> list[ConnectionProvider]:
@@ -57,7 +61,10 @@ def connection_providers() -> list[ConnectionProvider]:
         resolve_databricks_credential,
     )
     from omnigent.server.github_app_client import GitHubAppClient
-    from omnigent.server.github_identity import resolve_github_credential
+    from omnigent.server.github_identity import (
+        bind_github_credential_host,
+        resolve_github_credential,
+    )
     from omnigent.server.routes.connections_databricks import (
         create_connections_databricks_router,
     )
@@ -71,6 +78,7 @@ def connection_providers() -> list[ConnectionProvider]:
             client_factory=GitHubAppClient,
             router_factory=create_connections_github_router,
             credential_resolver=resolve_github_credential,
+            credential_host_binder=bind_github_credential_host,
         ),
         ConnectionProvider(
             name="databricks",

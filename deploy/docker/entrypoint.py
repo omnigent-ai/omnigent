@@ -444,7 +444,9 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         else:
             from omnigent.connections.github import GithubConnectionStore
 
-            github_store = GithubConnectionStore(database_url, cipher)
+            github_store = GithubConnectionStore(
+                database_url, cipher, host=github_config.github.host
+            )
 
     from omnigent.server.databricks_app import DatabricksConfig
 
