@@ -9,10 +9,10 @@ terminal's executable.
 Executable resolution lives in the runner's launch adapter
 (:func:`omnigent.runner.native.orchestration._launch_omp`):
 ``OMNIGENT_OMP_PATH`` (fallback ``omp`` on PATH). Deployments that
-need startup file rendering (e.g. the lab's models.yml from gateway
-keys, which omp cannot read from env) point ``OMNIGENT_OMP_PATH`` at
-a render-then-exec wrapper script; the core only needs the final
-binary to speak pi's RPC protocol.
+need startup file rendering (e.g. a model catalog written from
+gateway credentials, which omp cannot read from env) point
+``OMNIGENT_OMP_PATH`` at a render-then-exec wrapper script; the core
+only needs the final binary to speak pi's RPC protocol.
 
 Registry wiring: the agent row, capabilities, and provider seam all
 live in :mod:`omnigent.harness_plugins` (``OMP_NATIVE_CODING_AGENT``,

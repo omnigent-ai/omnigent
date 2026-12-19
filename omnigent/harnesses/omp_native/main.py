@@ -1,12 +1,12 @@
 """CLI entry for the native omp harness.
 
-omp sessions are launched by the runner through the terminal adapter
+``omnigent omp`` (:func:`run_omp_native`) launches the omp TUI in an
+Omnigent terminal: it ensures a local daemon + runner, creates or
+resumes the ``omp-native-ui`` session, and attaches this TTY to the
+runner-owned tmux pane. omp sessions launched from the web ride the
+same machinery through the terminal adapter
 (:func:`omnigent.runner.native.orchestration._launch_omp`), which
-spawns the omp executable inside the session terminal. There is no
-``omnigent omp`` CLI command yet; this module exists so the provider
-seam's ``run_native`` hook resolves to something honest instead of a
-dangling path. It raises with guidance if the CLI path is ever
-exercised.
+spawns the omp executable inside the session terminal.
 
 This module also materializes the built-in ``omp-native-ui`` agent spec
 (:func:`_materialize_omp_agent_spec`) so the server seeds omp as a
@@ -15,6 +15,7 @@ pi's RPC protocol, so the spec is pi's spec with omp's name and harness.
 """
 
 from __future__ import annotations
+
 import os
 import re
 import subprocess
@@ -106,13 +107,23 @@ def resolve_omp_executable(
     return resolved
 
 
+# Cache for the ``--auto-approve`` feature probe, keyed by executable path
+# and the binary's mtime: an omp upgrade changes the mtime and re-probes,
+# while repeated launches of the same binary skip the ~15s ``--help``
+# subprocess entirely. The probe is a sync subprocess call; callers on the
+# event loop must run it via ``asyncio.to_thread`` (see the launch path).
+_AUTO_APPROVE_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
+
+
 def omp_supports_auto_approve(executable: str) -> bool:
     """
     Return ``True`` when the omp CLI at *executable* lists ``--auto-approve``.
 
     omp errors hard on unknown flags, so the trust pre-accept must be
     feature-detected, not assumed. Fails open — returns ``False`` on any
-    probe error so an older omp keeps working without the flag.
+    probe error so an older omp keeps working without the flag. The result
+    is cached per executable path + mtime so the probe runs at most once
+    per binary generation.
 
     A headless runner has no TTY to answer omp's internal tool-approval
     prompts, and ``--no-ui`` only covers extension dialogs, so ``--auto-
@@ -123,6 +134,13 @@ def omp_supports_auto_approve(executable: str) -> bool:
     :param executable: Resolved path to the omp CLI.
     :returns: ``True`` iff ``omp --help`` advertises ``--auto-approve``.
     """
+    try:
+        mtime = Path(executable).stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    cached = _AUTO_APPROVE_PROBE_CACHE.get(executable)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
     try:
         proc = subprocess.run(
             [executable, "--help"],
@@ -138,23 +156,28 @@ def omp_supports_auto_approve(executable: str) -> bool:
     # flag existing) or on a longer flag name. A false positive is a hard
     # spawn error (omp rejects unknown flags), so require the exact token.
     help_text = proc.stdout or ""
-    return proc.returncode == 0 and re.search(r"--auto-approve(?![\w-])", help_text) is not None
+    supports = (
+        proc.returncode == 0 and re.search(r"--auto-approve(?![\w-])", help_text) is not None
+    )
+    _AUTO_APPROVE_PROBE_CACHE[executable] = (mtime, supports)
+    return supports
 
 
 def omp_skills_args(skills_filter: str | list[str]) -> list[str]:
     """
     Translate an agent spec's ``skills_filter`` into omp CLI tokens.
 
-    omp exposes two skill knobs: ``--no-skills`` (suppress discovery +
-    loading) and ``--skills=a,b`` (comma-separated name allowlist over the
-    discovered set). Unlike pi there is no explicit-load flag, so the
-    translation composes the two knobs:
+    omp exposes three skill knobs: ``--no-skills`` (suppress discovery +
+    loading), ``--skills=<globs>`` (comma-separated glob patterns filtering
+    the discovered set, e.g. ``git-*,docker``), and ``--skill=<path>``
+    (load one skill file/dir explicitly, repeatable; loads under
+    ``--no-skills``). The translation uses the first two:
 
     - ``"all"`` → no flags; omp auto-discovery runs.
     - ``"none"`` → ``["--no-skills"]``; discovery AND loading suppressed.
-    - ``list[str]`` → ``["--skills=a,b"]``; names omp never discovers
-      resolve to nothing, matching the SDK convention where a missing
-      skill is a no-op, not an error.
+    - ``list[str]`` → ``["--skills=a,b"]``; entries are glob patterns, so
+      a name that matches nothing simply loads no skill — a missing match
+      is a no-op, not an error, matching the SDK convention.
 
     :param skills_filter: ``"all"`` / ``"none"`` / list of skill names
         from the spec.

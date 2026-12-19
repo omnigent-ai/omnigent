@@ -25,6 +25,19 @@ from omnigent.harnesses.omp_native.main import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _clear_auto_approve_cache() -> None:
+    """Reset the feature-probe cache between tests.
+
+    The cache is keyed by executable path + mtime; without this, a probe
+    result cached by one test (same fake path, same real binary mtime)
+    would leak into the next.
+    """
+    import omnigent.harnesses.omp_native.main as omp_main
+
+    omp_main._AUTO_APPROVE_PROBE_CACHE.clear()
+
+
 def test_find_omp_cli_honors_omp_path_override() -> None:
     """``OMNIGENT_OMP_PATH`` pointing at an executable wins over PATH."""
     env = {"OMNIGENT_OMP_PATH": "/custom/bin/omp"}
@@ -73,9 +86,7 @@ def test_resolve_omp_executable_raises_harness_not_configured_when_missing(
     Mirrors the codex-native missing-CLI contract: the runner maps this code
     to an actionable 412 instead of a generic 500.
     """
-    monkeypatch.setattr(
-        "omnigent.harnesses.omp_native.main._find_omp_cli", lambda **_kw: None
-    )
+    monkeypatch.setattr("omnigent.harnesses.omp_native.main._find_omp_cli", lambda **_kw: None)
 
     with pytest.raises(OmnigentError) as exc_info:
         resolve_omp_executable(which=lambda _name: None)
@@ -144,6 +155,150 @@ def test_omp_supports_auto_approve_requires_token_boundary(
     assert omp_main.omp_supports_auto_approve("/usr/bin/omp") is False
 
 
+def test_omp_supports_auto_approve_caches_per_binary_generation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The ``--help`` probe runs at most once per executable path + mtime.
+
+    Repeated launches of the same binary must not re-spawn ``omp --help``
+    (a ~15s subprocess on the launch path); an mtime change (an omp upgrade)
+    must re-probe so a new binary's flag support is picked up.
+    """
+    import omnigent.harnesses.omp_native.main as omp_main
+
+    exe = tmp_path / "omp"
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+
+    calls: list[str] = []
+
+    class _Proc:
+        returncode = 0
+        stdout = "--auto-approve   Auto-approve all tool calls\n"
+
+    def _run(argv: list[str], **_kwargs: object) -> _Proc:
+        calls.append(argv[0])
+        return _Proc()
+
+    monkeypatch.setattr(omp_main.subprocess, "run", _run)
+
+    # First probe: runs the subprocess and caches the result.
+    assert omp_main.omp_supports_auto_approve(str(exe)) is True
+    assert len(calls) == 1
+    # Second probe, same path + mtime: served from the cache, no subprocess.
+    assert omp_main.omp_supports_auto_approve(str(exe)) is True
+    assert len(calls) == 1
+
+    # Bump the mtime (simulates an omp upgrade): the cache must re-probe.
+    import os
+
+    st = exe.stat()
+    os.utime(exe, (st.st_atime + 10, st.st_mtime + 10))
+    assert omp_main.omp_supports_auto_approve(str(exe)) is True
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_readiness_gate_raises_when_extension_never_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The omp readiness gate fails the launch when the marker never appears.
+
+    Without the gate, an omp whose bridge extension fails to load keeps
+    running in ``--auto-approve`` yolo mode with no Omnigent policy gate. The
+    gate must raise ``HARNESS_NOT_CONFIGURED`` (a client-safe 412) rather than
+    let an ungated session run.
+    """
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.runner.native.orchestration import _await_native_extension_ready
+
+    class _Instance:
+        running = True
+
+        async def is_alive(self) -> bool:
+            return True
+
+        env: dict[str, str] = {}
+
+    class _TerminalRegistry:
+        def get(self, _sid: str, _name: str, _key: str) -> _Instance:
+            return _Instance()
+
+    class _Registry:
+        # The gate probes resource_registry.terminal_registry.get(...); a None
+        # registry would skip the gate, so this test supplies a live one.
+        terminal_registry = _TerminalRegistry()
+
+    # native_input_ready reads the marker via instance.env; an empty env never
+    # finds it, so the gate must time out and raise.
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.bridge.native_input_ready", lambda *_a: False
+    )
+    with pytest.raises(OmnigentError) as exc_info:
+        await _await_native_extension_ready(
+            session_id="conv_1",
+            resource_registry=_Registry(),  # type: ignore[arg-type]
+            terminal_name="omp",
+            timeout_s=0.3,
+        )
+    assert exc_info.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+
+
+@pytest.mark.asyncio
+async def test_readiness_gate_passes_when_marker_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gate returns as soon as the extension reports ready."""
+    from omnigent.runner.native.orchestration import _await_native_extension_ready
+
+    class _Instance:
+        running = True
+
+        async def is_alive(self) -> bool:
+            return True
+
+        env: dict[str, str] = {}
+
+    class _TerminalRegistry:
+        def get(self, _sid: str, _name: str, _key: str) -> _Instance:
+            return _Instance()
+
+    class _Registry:
+        terminal_registry = _TerminalRegistry()
+
+    monkeypatch.setattr("omnigent.harnesses.pi_native.bridge.native_input_ready", lambda *_a: True)
+    # Returns without raising once the marker is present.
+    await _await_native_extension_ready(
+        session_id="conv_1",
+        resource_registry=_Registry(),  # type: ignore[arg-type]
+        terminal_name="omp",
+        timeout_s=0.3,
+    )
+
+
+@pytest.mark.asyncio
+async def test_readiness_gate_skips_when_no_terminal_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A registry without a live terminal (test doubles) is not blocked on.
+
+    Fake registries in the unit/e2e suite expose ``terminal_registry = None``;
+    the gate must return immediately so those launches stay fast and green.
+    """
+    from omnigent.runner.native.orchestration import _await_native_extension_ready
+
+    class _Registry:
+        terminal_registry = None
+
+    # No terminal registry: the gate returns without probing or raising.
+    await _await_native_extension_ready(
+        session_id="conv_1",
+        resource_registry=_Registry(),  # type: ignore[arg-type]
+        terminal_name="omp",
+        timeout_s=0.3,
+    )
+
+
 def test_omp_skills_args_translates_the_filter() -> None:
     """``skills_filter`` maps onto omp's ``--no-skills`` / ``--skills`` knobs."""
     from omnigent.harnesses.omp_native.main import omp_skills_args
@@ -180,7 +335,7 @@ def test_omp_identity_carries_the_harness_seams() -> None:
 
 def test_pi_identity_is_the_unchanged_default() -> None:
     """The launch machinery defaults to pi, so pi behavior is bit-identical."""
-    from omnigent.harnesses.pi_native.main import PI_IDENTITY, _SESSION_LABELS
+    from omnigent.harnesses.pi_native.main import _SESSION_LABELS, PI_IDENTITY
 
     assert PI_IDENTITY.agent_name == "pi-native-ui"
     assert PI_IDENTITY.terminal_name == "pi"

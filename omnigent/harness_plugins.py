@@ -343,9 +343,10 @@ _BUILTIN_NATIVE_PROVIDERS: tuple[NativeHarnessProvider, ...] = tuple(
 # live in their own modules: the terminal adapter reuses the
 # pi-native launcher with harness="omp-native" (executable resolved
 # from OMNIGENT_OMP_PATH), and the bridge/main hooks re-export or
-# honestly-raise as appropriate. Not built via
-# _builtin_native_provider because omp's CLI entry intentionally does
-# not exist yet (sessions launch through the runner).
+# implement as appropriate. Not built via _builtin_native_provider
+# because omp's hook layout differs from the shared builder's shape
+# (its CLI entry, ``omnigent omp``, lives in
+# omnigent.harnesses.omp_native.main:run_omp_native).
 _OMP_NATIVE_PROVIDER = NativeHarnessProvider(
     key="omp",
     run_native="omnigent.harnesses.omp_native.main:run_omp_native",

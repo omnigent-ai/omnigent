@@ -3014,6 +3014,7 @@ async def _auto_create_pi_terminal(
     server_client: httpx.AsyncClient | None,
     agent_spec: AgentSpec | ResolvedSpec | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    harness: str = "pi-native",
 ) -> SessionResourceView:
     """
     Auto-create a Pi terminal for a pi-native session.
@@ -3027,6 +3028,9 @@ async def _auto_create_pi_terminal(
         terminal inherits the agent's ``os_env.sandbox`` rather than falling
         back to the platform default. ``None`` only when the session has no
         spec; callers must not pass ``None`` to paper over a resolution error.
+    :param harness: The native harness identifier (``"pi-native"`` or
+        ``"omp-native"``). omp rides the same bridge; only the spawned
+        executable, terminal name, and resource role differ.
     :returns: Created terminal resource view.
     """
     await _cancel_auto_forwarder_task(session_id)
@@ -3301,7 +3305,10 @@ async def _auto_create_pi_terminal(
             omp_supports_auto_approve,
         )
 
-        if omp_supports_auto_approve(pi_command):
+        # The probe is a sync ``--help`` subprocess; keep it off the event
+        # loop (the pi path does the same for its version probe) and cached
+        # per binary generation, so repeat launches skip it entirely.
+        if await asyncio.to_thread(omp_supports_auto_approve, pi_command):
             pi_args.append("--auto-approve")
         pi_args.extend(
             omp_skills_args(
@@ -3375,6 +3382,23 @@ async def _auto_create_pi_terminal(
         session_id,
         pi_extension,
     )
+    # Readiness gate (omp only): the launch path adds ``--auto-approve``
+    # whenever the resolved omp advertises it, and omp keeps running when the
+    # bridge extension fails to load. In that state the TUI is in yolo mode
+    # with no Omnigent policy gate, so "Omnigent stays the approval authority"
+    # would be false. Require the extension's input-ready marker within a
+    # timeout after launch; if it never appears, fail the terminal with the
+    # reason instead of leaving an ungated session running. pi does not get
+    # ``--auto-approve``, so an extension failure there is a delivery hang, not
+    # a security gap, and pi's launch behavior is left untouched.
+    # (``write_extension_files`` clears a stale marker before launch, so a
+    # fresh marker always means this launch's extension armed its poller.)
+    if harness == "omp-native":
+        await _await_native_extension_ready(
+            session_id=session_id,
+            resource_registry=resource_registry,
+            terminal_name=terminal_name,
+        )
 
     if server_client is not None and ensure_comment_relay is not None:
         await ensure_comment_relay(
@@ -3435,6 +3459,67 @@ async def _auto_create_pi_terminal(
             ),
         )
     return terminal_view
+
+
+async def _await_native_extension_ready(
+    *,
+    session_id: str,
+    resource_registry: SessionResourceRegistry,
+    terminal_name: str,
+    timeout_s: float = 60.0,
+) -> None:
+    """
+    Wait for the launched native terminal's bridge extension to report ready.
+
+    The omp launch path adds ``--auto-approve`` whenever the resolved CLI
+    advertises it, and omp keeps running when its bridge extension fails to
+    load. In that state the TUI is in yolo mode with no Omnigent policy gate,
+    so a session whose extension never armed would run ungated. This gate
+    requires the extension's input-ready marker within ``timeout_s`` after
+    launch and raises ``HARNESS_NOT_CONFIGURED`` if it never appears, so the
+    terminal is marked failed with a client-safe remedy instead of silently
+    running without the approval gate.
+
+    Test and fake-registry safe: when the resource registry exposes no live
+    terminal instance (a test double, or a registry without a terminal
+    registry), the gate returns immediately rather than blocking on a marker
+    that a fake never writes. The real launch path always has a live instance.
+
+    :param session_id: Session/conversation identifier.
+    :param resource_registry: The registry that launched the terminal.
+    :param terminal_name: The launched terminal's name (``"omp"``).
+    :param timeout_s: How long to wait for the input-ready marker.
+    :raises OmnigentError: ``HARNESS_NOT_CONFIGURED`` when the extension never
+        reports ready within the timeout.
+    """
+    from omnigent.harnesses.pi_native.bridge import native_input_ready
+
+    terminal_registry = resource_registry.terminal_registry
+    if terminal_registry is None:
+        # No live terminal to probe (test double / registry without a terminal
+        # registry): nothing to gate on, so do not block.
+        return
+    instance = terminal_registry.get(session_id, terminal_name, "main")
+    if instance is None:
+        return
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while asyncio.get_running_loop().time() < deadline:
+        if not instance.running or not await instance.is_alive():
+            # The terminal exited before the extension could report ready; the
+            # normal exit path owns the diagnosis, so do not double-report.
+            return
+        if native_input_ready(session_id, instance):
+            return
+        await asyncio.sleep(0.2)
+    raise OmnigentError(
+        "The omp terminal launched but its bridge extension did not become "
+        f"ready within {timeout_s:.0f}s, so the session would run without the "
+        "Omnigent approval gate. Check that the omp install loads the "
+        "Omnigent extension (omp --version, and the extension directory in the "
+        "session's bridge folder), then retry. Setting OMNIGENT_OMP_PATH to a "
+        "known-good omp binary helps when a stale or broken install is the cause.",
+        code=ErrorCode.HARNESS_NOT_CONFIGURED,
+    )
 
 
 async def _post_pi_native_credential_warning(
@@ -12104,6 +12189,24 @@ async def _launch_pi(ctx: NativeLaunchContext) -> SessionResourceView:
         server_client=ctx.server_client,
         agent_spec=ctx.agent_spec,
         ensure_comment_relay=ctx.ensure_comment_relay,
+    )
+
+
+async def _launch_omp(ctx: NativeLaunchContext) -> SessionResourceView:
+    """Adapter: build the omp-native terminal from a launch context.
+
+    omp (oh-my-pi) rides the pi-native bridge: same extension, same
+    terminal mechanics — only the spawned executable and the harness
+    identity differ.
+    """
+    return await _auto_create_pi_terminal(
+        ctx.session_id,
+        ctx.resource_registry,
+        ctx.publish_event,
+        server_client=ctx.server_client,
+        agent_spec=ctx.agent_spec,
+        ensure_comment_relay=ctx.ensure_comment_relay,
+        harness="omp-native",
     )
 
 
