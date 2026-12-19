@@ -22,11 +22,22 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import hashlib
+import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
+
+# One bounded cleanup step per serving request: the route wrapper installs a
+# mutable box here before running the handler, and the store's piggyback
+# checks and sets it. Absent (outside a route), each outermost lock scope
+# keeps its own step.
+request_cleanup_state: ContextVar[dict | None] = ContextVar(
+    "omnigent_space_request_cleanup", default=None
+)
 
 __all__ = [
     "MAX_FILE_BYTES",
@@ -35,6 +46,7 @@ __all__ = [
     "OWNS_ANY_PAGES",
     "SPACE_ID_PATTERN",
     "BatchResult",
+    "Busy",
     "CapacityExceeded",
     "Conflict",
     "CorruptData",
@@ -92,6 +104,21 @@ class Conflict(StoreError):
         self.current_version = current_version
 
 
+class Busy(StoreError):
+    """A coordination lock was held by another writer; retry the request.
+
+    Distinct from :class:`Conflict`: the one store operation that answered busy
+    neither happened nor collided, so no caller may read it as an existing
+    file. Earlier operations of the same request may have committed.
+    """
+
+    code = "BUSY"
+
+    def __init__(self, message: str = "The space files are busy; try again") -> None:
+        super().__init__(message)
+        self.reason = "busy"
+
+
 class InvalidInput(StoreError):
     """The request is malformed, out of bounds, or names another scope.
 
@@ -130,6 +157,96 @@ class CorruptData(StoreError):
         super().__init__(message)
         self.collection = collection
         self.doc_id = doc_id
+
+
+def _user_key(user_id: str, registration: str | None = None) -> str:
+    """A user's directory key: a stable hash no file name has to be quoted for.
+
+    A JSON array keeps the parts apart whatever characters a user ID holds.
+    """
+    parts = [user_id] if registration is None else [user_id, registration]
+    material = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def _reject_nonfinite(value: str) -> None:
+    raise ValueError(f"Non-finite JSON number {value}")
+
+
+def _encode(value: dict) -> bytes:
+    """Encode one file's JSON object compactly, refusing values a file can't hold."""
+    try:
+        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise InvalidInput("Expected a finite JSON object") from exc
+    encoded = raw.encode("utf-8")
+    if len(encoded) > MAX_FILE_BYTES:
+        raise CapacityExceeded("Space file exceeds its size limit")
+    return encoded
+
+
+def _decode_stored_json(raw: bytes) -> dict:
+    """Decode one stored file's bytes, failing closed on anything but an object."""
+    if len(raw) > MAX_FILE_BYTES:
+        raise CorruptData("Space file exceeds its size limit")
+    try:
+        value = json.loads(raw, parse_constant=_reject_nonfinite)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise CorruptData("Space file is not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise CorruptData("Space file must hold a JSON object")
+    return value
+
+
+# The shape of a space's metadata file; every store keeps the same one, so tools
+# built on one store read another's spaces.
+_METADATA_KIND = "omnigent.space.v1"
+_METADATA_FILE = "space.json"
+_OWNER_SEGMENT = re.compile(r"s[0-9]{8}")
+
+
+def _space_metadata(space: Space, segment: str) -> dict:
+    """One space's metadata file content, naming the owner segment holding its marker."""
+    return {
+        "kind": _METADATA_KIND,
+        "id": space.id,
+        "owner_id": space.owner_id,
+        "name": space.name,
+        "created_at": space.created_at,
+        "owner_segment": segment,
+        "owner_registration": space.owner_registration,
+    }
+
+
+def _space_record_from_metadata(space_id: str, value: dict) -> tuple[Space, str] | None:
+    """The space and its owner segment from a metadata file's JSON object.
+
+    :raises CorruptData: When the object is not this store's metadata shape.
+    """
+    owner, name = value.get("owner_id"), value.get("name")
+    created_at = value.get("created_at")
+    segment, registration = value.get("owner_segment"), value.get("owner_registration")
+    if (
+        value.get("kind") != _METADATA_KIND
+        or value.get("id") != space_id
+        or not isinstance(owner, str)
+        or not isinstance(name, str)
+        or not isinstance(created_at, int | float)
+        or not isinstance(segment, str)
+        or _OWNER_SEGMENT.fullmatch(segment) is None
+        or not (registration is None or isinstance(registration, str))
+    ):
+        raise CorruptData("Invalid space metadata")
+    return (
+        Space(
+            id=space_id,
+            owner_id=owner,
+            name=name,
+            created_at=float(created_at),
+            owner_registration=registration,
+        ),
+        segment,
+    )
 
 
 def validate_relative_path(path: str) -> tuple[str, ...]:
@@ -183,6 +300,9 @@ class BatchResult:
 
     value: Any = None
     error: Exception | None = None
+    #: The bytes *value* was decoded from, when the store gives them (see
+    #: :meth:`SpaceFiles.read_json_raw`).
+    raw: bytes | None = None
 
 
 class SpaceFiles(ABC):
@@ -226,6 +346,14 @@ class SpaceFiles(ABC):
         :raises CorruptData: When its content is not a JSON object within
             :data:`MAX_FILE_BYTES`.
         """
+
+    def read_json_raw(self, path: str) -> tuple[dict, bytes | None]:
+        """Read one JSON object as :meth:`read_json` does, with the bytes it was decoded from.
+
+        The owner cache holds those bytes rather than encode the object again. The default has
+        no bytes to give (``None``), and the cache then reads such a file through uncached.
+        """
+        return self.read_json(path), None
 
     @abstractmethod
     def create_json(self, path: str, value: dict) -> None:
@@ -275,7 +403,8 @@ class SpaceFiles(ABC):
         results: list[BatchResult] = []
         for path in paths:
             try:
-                results.append(BatchResult(value=self.read_json(path)))
+                value, raw = self.read_json_raw(path)
+                results.append(BatchResult(value=value, raw=raw))
             except Exception as error:  # noqa: BLE001 - reported per path
                 results.append(BatchResult(error=error))
         return results
@@ -331,6 +460,9 @@ class PrefixedFiles(SpaceFiles):
     def read_json(self, path: str) -> dict:
         return self._inner.read_json(self._path(path))
 
+    def read_json_raw(self, path: str) -> tuple[dict, bytes | None]:
+        return self._inner.read_json_raw(self._path(path))
+
     def create_json(self, path: str, value: dict) -> None:
         self._inner.create_json(self._path(path), value)
 
@@ -384,6 +516,12 @@ class SpaceStore(ABC):
     Implementations are synchronous and thread-safe; the routes call them from
     worker threads. Access control is not the store's: callers authorize first.
     """
+
+    #: Whether every write this store makes checks the write fence
+    #: (:func:`~omnigent.stores.space_store.deadline.check_write_fence`) before each mutation
+    #: and right before each commit. The owner cache serves cached reads only over a store
+    #: that does, whatever the ownership provider attests; ``False`` by default.
+    runs_write_fence: bool = False
 
     def __init__(self, storage_location: str) -> None:
         """
@@ -481,7 +619,8 @@ class SpaceStore(ABC):
 
     @abstractmethod
     def rename(self, space_id: str, name: str) -> Space | None:
-        """Rename a space; ``None`` when it does not exist."""
+        """Rename a space; ``None`` when it does not exist. A rename to the name the store holds
+        changes nothing and answers the space as stored."""
 
     @abstractmethod
     def delete(self, space_id: str) -> bool:
@@ -524,3 +663,9 @@ class SpaceStore(ABC):
     @abstractmethod
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
         """Delete every file in one user's scope, as when their account is deleted."""
+
+    def close(self) -> None:  # noqa: B027 — optional hook; the default opens nothing
+        """Release what the store opened, such as pools or worker threads, at shutdown.
+
+        The default opens nothing, so there is nothing to release.
+        """

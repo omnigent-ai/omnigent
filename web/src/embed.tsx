@@ -19,10 +19,10 @@ import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 //   - follows the host color scheme by default, with per-device overrides,
 //   - owns its OWN QueryClient (react-query is bundled, not shared).
 //
-// Only React/ReactDOM, react/jsx-runtime, and react-router(-dom) are left as
-// BARE externals in the intermediate build (`vite.embed.config.ts`); the host
-// monolith's rspack resolves them to its own copies (React 18, react-router
-// 6.4.1), so the island shares the host's single React + react-router instance.
+// Only react, react-dom, react-dom/client, react/jsx-runtime, and
+// react-router(-dom) are BARE externals in the intermediate build. The host's
+// rspack resolves them to its own copies, so the island shares its React and
+// react-router instances.
 // Everything else (react-query, monaco, shiki, xterm, …) is bundled by Vite;
 // rspack then ingests the single intermediate module and emits the final chunks.
 

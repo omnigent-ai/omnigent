@@ -214,7 +214,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       return;
     }
     if (data.kind === 'event' && data.event === 'space.snapshot' && data.collections && typeof data.collections === 'object') {
-      deliverSnapshot(data.collections);
+      deliverSnapshot(data.collections, data.partial === true);
       return;
     }
     if (data.kind === 'event' && data.event === 'space.changes' && Array.isArray(data.changed)) {
@@ -449,6 +449,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return hostHidden || (typeof document !== 'undefined' && document.visibilityState === 'hidden');
   }
   var pageWasHidden = pageHidden();
+  var visibilityListeners = [];
+  function publishVisibility(visible) {
+    if (disposed) {
+      return;
+    }
+    visibilityListeners.slice().forEach(function (listener) {
+      try { listener(visible); } catch (error) { /* A failing listener can't stop the others. */ }
+    });
+  }
   function setHostHidden(hidden) {
     hostHidden = hidden;
     applyVisibility();
@@ -468,6 +477,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       actionWatches.forEach(function (watch) {
         watch.hide();
       });
+      publishVisibility(false);
       return;
     }
     // Shown: polls held while it was off screen go out, then the change feed answers at once, and
@@ -486,6 +496,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         handle.resume();
       }
     });
+    publishVisibility(true);
   }
   if (typeof document !== 'undefined' && document.addEventListener) {
     document.addEventListener('visibilitychange', applyVisibility);
@@ -846,9 +857,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   // A push snapshot names each subscribed collection's first records. A watch re-reads only when its
-  // own first page differs; until then it keeps showing what it has.
-  function deliverSnapshot(collections) {
+  // own first page differs; until then it keeps showing what it has. A partial snapshot reconciles
+  // only the collections it names, so a watch of any other collection is left as it is.
+  function deliverSnapshot(collections, partial) {
     feedWatchers.forEach(function (record) {
+      if (partial && !Object.prototype.hasOwnProperty.call(collections, record.collection)) {
+        return;
+      }
       if (record.deferred || record.pendingWhileHidden || record.differsFromSnapshot(collections[record.collection])) {
         record.deferred = false;
         record.poll();
@@ -1935,6 +1950,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     });
     stopPendingInputChipObserverIfEmpty();
     pendingInputListeners = [];
+    visibilityListeners = [];
     Array.from(watches).forEach(function (watch) {
       watch.dispose();
     });
@@ -2313,6 +2329,23 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         },
         blockedReason: function (requirement) {
           return blockedReason(context, requirement);
+        },
+        // Whether the page is on screen: false while Omnigent keeps it off screen or its tab is hidden.
+        get visible() {
+          return !pageHidden();
+        },
+        // Calls listener(visible) when that changes, never for a repeat of the same state.
+        onVisibilityChange: function (listener) {
+          if (typeof listener !== 'function') {
+            throw new OmnigentError('INVALID_ARGUMENT', 'onVisibilityChange needs a listener function');
+          }
+          visibilityListeners.push(listener);
+          return function () {
+            var index = visibilityListeners.indexOf(listener);
+            if (index !== -1) {
+              visibilityListeners.splice(index, 1);
+            }
+          };
         },
       }),
       dispose: dispose,

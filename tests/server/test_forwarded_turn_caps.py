@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 from types import SimpleNamespace
 
@@ -27,6 +28,7 @@ from omnigent.server.factory_turn_cap import (
 )
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
+    STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
 )
@@ -573,6 +575,94 @@ async def test_full_cap_rolls_back_claim_and_leaves_input_retryable(capped_input
             saved.id
         ]
         == LEVEL_EDIT
+    )
+
+
+# A committed claim cancelled before submission requeues unless Stop has settled startup.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cap", "race"),
+    [
+        (LEVEL_EDIT, None),
+        (None, None),
+        (LEVEL_EDIT, "requeue-fails"),
+        (LEVEL_EDIT, "stop-wins-the-race"),
+    ],
+    ids=["capped", "uncapped", "requeue-fails", "stop-wins-the-race"],
+)
+async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(capped_input, cap, race):
+    import sqlalchemy as sa
+    from sqlalchemy.exc import OperationalError
+
+    store, sid = capped_input
+    inputs = ManagedStartupInputs(store, None)
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Investigate."}]},
+    )
+    saved = await inputs.enqueue(
+        sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=cap
+    )
+    context = StartupInputContext(
+        _forwarded_caps_app(), Headers(), None, saved.id, factory_level_cap=cap
+    )
+    reached, release = threading.Event(), threading.Event()
+    updates: list[str] = []
+    claim_committed: list[bool] = []
+    stopped: list[bool] = []
+
+    def after_claim_commits(_conn: object) -> None:
+        if updates and not claim_committed:
+            claim_committed.append(True)
+
+    def hold_claim(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        # Another replica's Stop commits just before the requeue's transaction starts.
+        if (
+            race == "stop-wins-the-race"
+            and claim_committed
+            and not stopped
+            and _opens_conversation_write(statement)
+        ):
+            stopped.append(True)
+            store.settle_pending_inputs(sid, cancel=True)
+        # Pause the claim's own transition, so the cancel lands while its thread still runs.
+        if statement.lstrip().upper().startswith("UPDATE") and "conversation_items" in statement:
+            updates.append(statement)
+            if len(updates) == 1:
+                reached.set()
+                release.wait(30)
+            elif race == "requeue-fails":
+                raise OperationalError(statement, {}, Exception("the requeue write failed"))
+
+    db_event.listen(sa.Engine, "before_cursor_execute", hold_claim)
+    db_event.listen(sa.Engine, "commit", after_claim_commits)
+    try:
+        claim = asyncio.create_task(context.claim(store, sid))
+        assert await asyncio.to_thread(reached.wait, 30)
+        claim.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await claim
+    finally:
+        db_event.remove(sa.Engine, "before_cursor_execute", hold_claim)
+        db_event.remove(sa.Engine, "commit", after_claim_commits)
+    if race is None:
+        assert store.get_item(sid, saved.id).status == "in_progress"
+        assert await context.claim(store, sid)
+        return
+    # A failed requeue is logged, and a stop that won keeps the input: either way the cancel
+    # propagates, the input stays claimed, and no later claim can deliver it.
+    assert store.get_item(sid, saved.id).status == "incomplete"
+    assert not await context.claim(store, sid)
+    if race == "stop-wins-the-race":
+        assert stopped and store.get_labels(sid, (STARTUP_LABEL,))[STARTUP_LABEL] == "cancelled"
+
+
+def _opens_conversation_write(statement: str) -> bool:
+    """Whether *statement* starts a write transaction: SQLite's BEGIN, or a row lock elsewhere."""
+    upper = statement.upper().strip()
+    return upper == "BEGIN IMMEDIATE" or (
+        re.search(r"\bFROM CONVERSATIONS\b", upper) is not None and "FOR UPDATE" in upper
     )
 
 

@@ -12,12 +12,13 @@ import asyncio
 import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE, identity_launch_label_updates
 from omnigent.models.model_override import validate_model_override
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
@@ -29,7 +30,7 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.spec import AgentSpec
 
@@ -48,6 +49,10 @@ class ProjectCreateResolution:
     project_id: str | None = None
     project_identity_id: str | None = None
     project_identity_active_session_id: str | None = None
+    project: Project | None = None
+    factory_active: bool | None = None
+    # Server-set labels, applied after the create's reserved-label check.
+    launch_labels: dict[str, str] = dataclass_field(default_factory=dict)
 
 
 class IdentitySessionTaken(OmnigentError):
@@ -118,7 +123,7 @@ async def resolve_project_session_create(
         # Scope-derived filing must not opt into saved launch defaults.
         if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
             raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
-        return ProjectCreateResolution(body=body, project_id=project_id)
+        return ProjectCreateResolution(body=body, project_id=project_id, project=project)
 
     # Nested agents inherit filing, while the composer or MCP chooses their placement.
     config = {} if getattr(body, "sibling_source_id", None) else project.config
@@ -131,6 +136,7 @@ async def resolve_project_session_create(
     identity_id = getattr(body, "project_identity_id", None)
     identity_updates: dict[str, Any] = {}
     identity_active: str | None = None
+    factory_active = None
     if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
         if getattr(body, "parent_session_id", None) is not None:
             raise OmnigentError(
@@ -145,6 +151,7 @@ async def resolve_project_session_create(
             from_agent=from_agent,
             managed=managed,
         )
+        factory_active = True
         identity_id, identity_updates = start.identity_id, start.fields
         identity_active = start.active_session_id
         from omnigent.factory.role_launch import require_role_launch_flags
@@ -174,6 +181,8 @@ async def resolve_project_session_create(
         and saved_provider in launchable_sandbox_providers
     ):
         updates["sandbox_provider"] = saved_provider
+    # Kept out of the request's labels, which the create's reserved-label check reads.
+    launch_labels = identity_launch_label_updates(updates.pop("labels", None))
     resolved_data = body.model_dump()
     resolved_data.update(updates)
     # Re-validate project hints because config is intentionally stored as
@@ -205,6 +214,9 @@ async def resolve_project_session_create(
         project_id=project_id,
         project_identity_id=identity_id,
         project_identity_active_session_id=identity_active,
+        project=project,
+        factory_active=factory_active,
+        launch_labels=launch_labels,
     )
 
 
