@@ -12,8 +12,8 @@ import pytest
 
 from omnigent.runner import create_runner_app
 from omnigent.runner.app import ResolvedSpec
-from omnigent.runner.journal_tools import invalidate_server_workflow_flag
-from omnigent.spec.types import SkillSpec, ToolGroupsConfig
+from omnigent.runner.journal_tools import invalidate_server_features
+from omnigent.spec.types import AgentSpec, ExecutorSpec, SkillSpec, ToolGroupsConfig
 
 
 @pytest.fixture(autouse=True)
@@ -36,45 +36,6 @@ def _skill_md(name: str, description: str) -> str:
     :returns: SKILL.md file contents.
     """
     return f"---\nname: {name}\ndescription: {description}\n---\n\nbody for {name}\n"
-
-
-class _ExecutorStub:
-    """Minimal ``ExecutorSpec`` stand-in exposing ``harness_kind``."""
-
-    def __init__(self, harness: str) -> None:
-        """:param harness: The session's harness, e.g. ``"claude-sdk"``."""
-        self.harness_kind = harness
-
-
-class _SpecStub:
-    """
-    Minimal stand-in for an ``AgentSpec`` exposing only what skill
-    discovery reads: the bundled ``skills`` list, ``skills_filter``,
-    ``executor.harness_kind`` (so the runner can dispatch to the right
-    per-harness skill source), and ``tool_groups``, with the journal group
-    off so Omnigent's own skills stay out of these lists.
-
-    :param skills: Bundled skills the agent ships.
-    :param skills_filter: Host-skill filter (``"all"`` / ``"none"`` /
-        list of names).
-    :param harness: The session's harness; defaults to ``"claude-sdk"``.
-    """
-
-    def __init__(
-        self,
-        skills: list[SkillSpec],
-        skills_filter: str | list[str],
-        harness: str = "claude-sdk",
-    ) -> None:
-        """
-        :param skills: Bundled skills the agent ships.
-        :param skills_filter: Host-skill filter from the agent spec.
-        :param harness: Harness id driving per-harness skill discovery.
-        """
-        self.skills = skills
-        self.skills_filter = skills_filter
-        self.executor = _ExecutorStub(harness)
-        self.tool_groups = ToolGroupsConfig(journal=False)
 
 
 class _ServerClient:
@@ -136,22 +97,29 @@ def _make_app(
     server_client: _ServerClient | None = None,
 ):  # type: ignore[no-untyped-def]
     """
-    Build a runner app whose spec resolver returns a stub spec.
+    Build a runner app whose spec resolver returns a bundled spec.
 
     :param bundle_dir: Materialized bundle workdir (carried on the
         resolved spec entry; no longer the host-skill discovery root).
-    :param bundled: Bundled skills the stub spec exposes.
-    :param skills_filter: Host-skill filter for the stub spec.
+    :param bundled: Bundled skills the spec exposes.
+    :param skills_filter: Host-skill filter for the spec.
     :param workspace: Session workspace the fake server reports — the
         host-skill discovery root. ``None`` omits it.
     :param resolver_calls: Optional list appended to on each
         ``spec_resolver`` invocation, for asserting cache behavior.
-    :param harness: The stub spec's harness, driving per-harness skill
+    :param harness: The spec's harness, driving per-harness skill
         discovery. Defaults to ``"claude-sdk"`` (today's behavior).
     :returns: The configured FastAPI app.
     """
-    spec = _SpecStub(bundled, skills_filter, harness=harness)
-    spec.tool_groups = ToolGroupsConfig(journal=journal_enabled)
+    # The fake server has no memory, so the runner's spec has the memory group off.
+    spec = AgentSpec(
+        spec_version=1,
+        name="skills-test",
+        skills=bundled,
+        skills_filter=skills_filter,
+        executor=ExecutorSpec(config={"harness": harness}),
+        tool_groups=ToolGroupsConfig(journal=journal_enabled, memory=False),
+    )
     entry = ResolvedSpec(spec=spec, workdir=bundle_dir)
 
     async def _spec_resolver(agent_id: str, session_id: str | None) -> Any:
@@ -201,7 +169,7 @@ async def test_workflow_slash_resolution_follows_the_server_flag(
     async for client in _client(app):
         for enabled in (False, True, False):
             server.workflows_enabled = enabled
-            invalidate_server_workflow_flag(server)
+            invalidate_server_features(server)
             for name in ("workflow", "save-workflow"):
                 response = await client.post(
                     "/v1/sessions/conv_workflow/skills/resolve", json={"name": name}
@@ -212,6 +180,47 @@ async def test_workflow_slash_resolution_follows_the_server_flag(
                 )
                 if own:
                     assert "User instructions" in response.json()["meta_text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bundle_skill", ["none", "framework-link", "own"])
+async def test_a_session_skill_resolves_by_the_offer_its_invocation_carries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bundle_skill: str
+) -> None:
+    """The server's menu offers ``setup-project`` live, and each invocation carries that offer.
+
+    The same initialized session follows it off, on and off again; an older server's
+    request without the field keeps the offer the runner last saved. A native Codex
+    bundle's link to the framework skill, left from a launch that offered it, doesn't
+    outlast the offer, while a skill of the same name the agent ships itself always resolves.
+    """
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    bundle = tmp_path / "bundle"
+    target = bundle / "skills" / "setup-project"
+    target.parent.mkdir(parents=True)
+    if bundle_skill == "framework-link":
+        target.symlink_to(FRAMEWORK_SKILLS_DIR / "setup-project")
+    elif bundle_skill == "own":
+        target.mkdir()
+        (target / "SKILL.md").write_text(_skill_md("setup-project", "Our own setup"))
+    own = bundle_skill == "own"
+    harness = "claude-sdk" if bundle_skill == "none" else "codex-native"
+    app = _make_app(bundle, [], "none" if bundle_skill == "none" else "all", harness=harness)
+    path = "/v1/sessions/conv_offer/skills/resolve"
+    async for client in _client(app):
+        first = await client.post(path, json={"name": "setup-project"})
+        assert first.status_code == (200 if own else 404)
+        for offered, status in ((["setup-project"], 200), ([], 200 if own else 404)):
+            body = {"name": "setup-project", "session_skills": offered}
+            response = await client.post(path, json=body)
+            assert response.status_code == status
+            if status == 200 and not own:
+                assert "omnigent_factory__mandate_propose" in response.json()["meta_text"]
+                # An older server sends no offer, so the saved one stands.
+                kept = await client.post(path, json={"name": "setup-project"})
+                assert kept.status_code == 200
 
 
 @pytest.mark.asyncio

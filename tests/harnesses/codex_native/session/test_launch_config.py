@@ -303,8 +303,9 @@ def test_build_codex_remote_args_fresh_thread_selects_the_override_model(
     ("thread_id", "codex_cli_version"),
     [(None, None), ("thread_abc123", None), ("thread_abc123", (0, 150, 0))],
 )
+@pytest.mark.parametrize("wrapped", [False, True], ids=["codex-args", "wrapper-args"])
 @pytest.mark.parametrize(
-    ("base_args", "model_args"),
+    ("configured_args", "model_args"),
     [
         ((), ["--model", "gpt-5.6-luna"]),
         (("-c", 'model_reasoning_summary="auto"'), ["--model", "gpt-5.6-luna"]),
@@ -317,26 +318,33 @@ def test_build_codex_remote_args_fresh_thread_selects_the_override_model(
         (("-m", "wrapper", "--", "-m", "gpt-configured"), []),
     ],
 )
-def test_build_codex_remote_args_leads_with_base_args(
-    base_args: tuple[str, ...],
+def test_build_codex_remote_args_keeps_a_configured_model(
+    configured_args: tuple[str, ...],
     model_args: list[str],
+    wrapped: bool,
     thread_id: str | None,
     codex_cli_version: tuple[int, int, int] | None,
 ) -> None:
-    """Base args lead unchanged; only their ``--model`` suppresses ours (Codex rejects repeats)."""
+    """A configured ``--model``, even in wrapper args, suppresses ours; Codex rejects repeats."""
     remote_url, override = "ws://127.0.0.1:9876", 'model="gpt-5.6-luna"'
+    # A runner launch with a configured command passes every configured arg as wrapper args.
+    wrapper_args, configured_codex_args = (
+        (configured_args, ()) if wrapped else ((), configured_args)
+    )
     args = codex_native_app_server.build_codex_remote_args(
         codex_args=(),
         thread_id=thread_id,
         remote_url=remote_url,
         config_overrides=(override,),
         codex_cli_version=codex_cli_version,
-        base_args=base_args,
+        configured_codex_args=configured_codex_args,
+        wrapper_args=wrapper_args,
     )
+    head = [*configured_codex_args, "-c", override]
     if thread_id is None:
-        assert args == [*base_args, "-c", override, *model_args, "--remote", remote_url]
+        assert args == [*head, *model_args, "--remote", remote_url]
     else:
-        assert args == [*base_args, "-c", override, "resume", "--remote", remote_url, thread_id]
+        assert args == [*head, "resume", "--remote", remote_url, thread_id]
 
 
 # Pre- and post-0.154 remote resume keep or strip permission flags differently;
