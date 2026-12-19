@@ -252,14 +252,36 @@ def wait_pane(rig: Gateway1mRig, session_id: str, needle: str, *, timeout_s: flo
     return text
 
 
-def context_window_from_readout(pane: str) -> tuple[int | None, str]:
-    """Parse the window out of Claude Code's ``/context`` usage line."""
+def context_windows_in_pane(pane: str) -> list[tuple[int, str]]:
+    """Parse every window shown by Claude Code's ``/context`` usage lines, oldest first."""
+    readouts = []
     for line in pane.splitlines():
         match = _TOKENS_RE.search(line)
         if match:
             window = float(match.group(3)) * _UNITS[match.group(4).lower()]
-            return int(window), line.strip()
-    return None, ""
+            readouts.append((int(window), line.strip()))
+    return readouts
+
+
+def context_window_from_readout(pane: str) -> tuple[int | None, str]:
+    """Parse the window out of Claude Code's ``/context`` usage line."""
+    readouts = context_windows_in_pane(pane)
+    return readouts[0] if readouts else (None, "")
+
+
+def fresh_context_readout(page: Page, rig: Gateway1mRig, session_id: str) -> tuple[int, str]:
+    """Run ``/context`` again and return the readout it adds to the pane."""
+    previous = context_windows_in_pane(pane_text(rig, session_id))
+    _type_into_tui(page, "/context")
+    deadline = time.monotonic() + _CONTEXT_READOUT_TIMEOUT_S
+    pane = ""
+    while time.monotonic() < deadline:
+        pane = pane_text(rig, session_id)
+        readouts = context_windows_in_pane(pane)
+        if readouts and readouts != previous:
+            return readouts[-1]
+        time.sleep(1.0)
+    raise AssertionError(f"/context printed no new usage line:\n{pane[-2000:]}")
 
 
 def open_terminal(page: Page, rig: Gateway1mRig, session_id: str) -> None:
@@ -280,6 +302,16 @@ def send_turn(page: Page) -> None:
         timeout=_MOCK_TURN_TIMEOUT_MS
     )
     expect(page.locator(_WORKING)).to_have_count(0, timeout=_MOCK_TURN_TIMEOUT_MS)
+
+
+def pick_composer_model(page: Page, row_name: re.Pattern[str]) -> None:
+    page.get_by_test_id("view-mode-chat").click()
+    page.get_by_test_id("composer-config-gear").click()
+    page.get_by_test_id("composer-agent-edit").click()
+    menu = page.get_by_test_id("composer-agent-config-menu")
+    expect(menu).to_be_visible(timeout=15_000)
+    menu.get_by_role("menuitemcheckbox", name=row_name).first.click()
+    page.keyboard.press("Escape")
 
 
 def snapshot_context_window(rig: Gateway1mRig, session_id: str) -> int | None:
@@ -305,7 +337,7 @@ def test_claude_native_1m_capable_default_model_gets_1m_window(
     mock_llm_server_url: str,
     gateway_1m_claude_rig: Gateway1mRig,
 ) -> None:
-    """Claude Code reports a 1M window for the pinned 1M-capable Opus, and so does Omnigent."""
+    """Claude Code and Omnigent keep a 1M window for the pinned Opus, also after reselecting it."""
     rig = gateway_1m_claude_rig
     for key in ("default", _OPUS, _SONNET):
         set_fallback_mock_llm(mock_llm_server_url, key, _REPLY)
@@ -336,6 +368,21 @@ def test_claude_native_1m_capable_default_model_gets_1m_window(
         assert (omnigent_window or 0) >= _ONE_MILLION, (
             f"Claude Code reported {claude_window:,} tokens for {_OPUS}, but Omnigent's "
             f"session snapshot sizes the composer ring at context_window={omnigent_window}"
+        )
+
+        pick_composer_model(page, re.compile(r"^Opus 5"))
+        expect(page.get_by_test_id("composer-agent-config-value")).to_contain_text("Opus 5")
+        _open_terminal_view(page)
+        wait_pane(rig, session_id, "Set model to", timeout_s=30.0)
+        reselected_window, reselected_line = fresh_context_readout(page, rig, session_id)
+        assert reselected_window >= _ONE_MILLION, (
+            f"Reselecting Opus 5 in the composer picker resized the {_OPUS} session from "
+            f"{claude_window:,} to {reselected_window:,} tokens ({reselected_line!r})"
+        )
+        reselected_omnigent_window = snapshot_context_window(rig, session_id)
+        assert (reselected_omnigent_window or 0) >= _ONE_MILLION, (
+            f"After reselecting Opus 5, Omnigent's session snapshot sizes the composer ring "
+            f"at context_window={reselected_omnigent_window}"
         )
     finally:
         with contextlib.suppress(httpx.HTTPError):

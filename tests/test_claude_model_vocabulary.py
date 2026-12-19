@@ -456,6 +456,47 @@ def test_command_arg_prefers_the_picker_over_an_unrelated_pin() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "picker_values", "expected"),
+    [
+        # The custom row was probed from the unmarked config; the pane pins it marked.
+        (
+            "databricks-claude-sonnet-5",
+            ("opus", "databricks-claude-sonnet-5"),
+            "databricks-claude-sonnet-5[1m]",
+        ),
+        (
+            "databricks-claude-opus-4-8",
+            ("databricks-claude-opus-4-8",),
+            "databricks-claude-opus-4-8[1m]",
+        ),
+        # The alias already reaches the marked pin.
+        ("databricks-claude-opus-4-8", ("opus",), "opus"),
+        # A picker listing both spellings keeps them distinct models.
+        (
+            "databricks-claude-sonnet-5",
+            ("databricks-claude-sonnet-5", "databricks-claude-sonnet-5[1m]"),
+            "databricks-claude-sonnet-5",
+        ),
+        # A bare pin keeps the bare row.
+        (
+            "databricks-claude-haiku-4-5",
+            ("databricks-claude-haiku-4-5",),
+            "databricks-claude-haiku-4-5",
+        ),
+    ],
+)
+def test_command_arg_keeps_the_panes_1m_spelling_of_a_picker_row(
+    model: str, picker_values: tuple[str, ...], expected: str
+) -> None:
+    env = {
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-4-8[1m]",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "databricks-claude-haiku-4-5",
+        "ANTHROPIC_CUSTOM_MODEL_OPTION": "databricks-claude-sonnet-5[1m]",
+    }
+    assert claude_model_command_arg(model, env, picker_values=picker_values) == expected
+
+
 def test_command_arg_keeps_failing_loud_when_the_picker_is_unknown() -> None:
     """No picker rows recorded yet leaves today's pinning-only answer."""
     assert claude_model_command_arg("system.ai.glm-5-3", _PINNED_ENV, picker_values=()) is None

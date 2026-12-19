@@ -3419,15 +3419,28 @@ async def test_auto_create_claude_terminal_points_a_managed_relay_entry_at_its_b
     )
 
 
+_GATEWAY_PICKER_PINS = {
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-4-8",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "databricks-claude-haiku-4-5",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION": "databricks-claude-sonnet-5",
+}
+_LONG_CONTEXT_PICKER_PINS = {
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-4-8[1m]",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "databricks-claude-haiku-4-5",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION": "databricks-claude-sonnet-5[1m]",
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model", "provider_env", "expected_launch", "subscription_auth"),
+    ("model", "provider_env", "expected_launch", "subscription_auth", "expected_pins"),
     [
         pytest.param(
             "databricks-claude-opus-4-7",
             {"ANTHROPIC_BASE_URL": "https://gateway.example.test/anthropic"},
             "databricks-claude-opus-4-7[1m]",
             False,
+            _LONG_CONTEXT_PICKER_PINS,
             id="long-context",
         ),
         pytest.param(
@@ -3435,6 +3448,7 @@ async def test_auto_create_claude_terminal_points_a_managed_relay_entry_at_its_b
             {"ANTHROPIC_BASE_URL": "https://gateway.example.test/anthropic"},
             "databricks-claude-opus-4-7",
             True,
+            _GATEWAY_PICKER_PINS,
             id="subscription-auth-default-window",
         ),
         pytest.param(
@@ -3442,6 +3456,7 @@ async def test_auto_create_claude_terminal_points_a_managed_relay_entry_at_its_b
             {"ANTHROPIC_BASE_URL": "https://gateway.example.test/anthropic"},
             "databricks-claude-haiku-4-5",
             False,
+            _LONG_CONTEXT_PICKER_PINS,
             id="haiku-default-window",
         ),
         pytest.param(
@@ -3449,16 +3464,23 @@ async def test_auto_create_claude_terminal_points_a_managed_relay_entry_at_its_b
             {"ANTHROPIC_BASE_URL": "https://gateway.example.test/anthropic"},
             "databricks-claude-opus-4-5",
             False,
+            _LONG_CONTEXT_PICKER_PINS,
             id="older-opus-default-window",
         ),
         pytest.param(
-            "claude-opus-4-7", {}, "claude-opus-4-7", False, id="direct-api-default-endpoint"
+            "claude-opus-4-7",
+            {},
+            "claude-opus-4-7",
+            False,
+            _GATEWAY_PICKER_PINS,
+            id="direct-api-default-endpoint",
         ),
         pytest.param(
             "claude-opus-4-7",
             {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
             "claude-opus-4-7",
             False,
+            _GATEWAY_PICKER_PINS,
             id="direct-api-explicit-endpoint",
         ),
         pytest.param(
@@ -3466,6 +3488,7 @@ async def test_auto_create_claude_terminal_points_a_managed_relay_entry_at_its_b
             {"CLAUDE_CODE_USE_BEDROCK": "1"},
             "claude-opus-4-7",
             False,
+            _GATEWAY_PICKER_PINS,
             id="bedrock-default-endpoint",
         ),
         pytest.param(
@@ -3476,6 +3499,7 @@ async def test_auto_create_claude_terminal_points_a_managed_relay_entry_at_its_b
             },
             "claude-opus-4-7",
             False,
+            _GATEWAY_PICKER_PINS,
             id="bedrock-custom-endpoint",
         ),
     ],
@@ -3487,6 +3511,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
     provider_env: dict[str, str],
     expected_launch: str,
     subscription_auth: bool,
+    expected_pins: dict[str, str],
 ) -> None:
     """
     Host-spawned launches preserve the provider config and its context policy.
@@ -3527,7 +3552,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
     )
 
     ucode = ClaudeNativeUcodeConfig(
-        env=dict(provider_env),
+        env={**provider_env, **_GATEWAY_PICKER_PINS},
         api_key_helper="printf %s sk-sentinel-do-not-use",
         model=model,
         subscription_auth=subscription_auth,
@@ -3573,6 +3598,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
     # instead of loading all 200+ bridge tools into startup context.
     assert spec.env == {
         **provider_env,
+        **expected_pins,
         "CLAUDE_AGENT_SDK_CLIENT_APP": "omnigent",
         "ENABLE_TOOL_SEARCH": "true",
         "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1",
@@ -3585,6 +3611,10 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
             else {}
         ),
     }
+    # A later ``/model`` translates through the bridge's pins, so they carry the
+    # same window marker as the pane's.
+    (bridge_config,) = (tmp_path / "root").glob("*/bridge.json")
+    assert claude_native_bridge.read_model_env(bridge_config.parent) == expected_pins
     assert spec.command == "claude"
     # The gateway default model is applied (no per-session override here).
     assert "--model" in spec.args
@@ -3599,6 +3629,10 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
         "claude-sonnet-5": "databricks-claude-sonnet-5",
     }
     assert recorded_configs == {"13efa494411f3ae60211e6be5635062a": ucode}
+    assert recorded_configs["13efa494411f3ae60211e6be5635062a"].env == {
+        **provider_env,
+        **_GATEWAY_PICKER_PINS,
+    }
 
     await fake_client.aclose()
 

@@ -419,11 +419,17 @@ def claude_model_command_arg(
     """
     if not isinstance(model, str) or not model.strip():
         return None
-    picked = picker_value_for_model(model, picker_values)
-    if picked is not None:
-        return picked
+    values = tuple(picker_values)
+    picked = picker_value_for_model(model, values)
     environ = os.environ if env is None else env
     custom = environ.get(CUSTOM_MODEL_OPTION_ENV_VAR, "").strip()
+    if picked is not None:
+        # Catalog rows are probed from the unmarked config, so a row the pane
+        # pins with ``[1m]`` takes that spelling unless the picker lists it too.
+        marked = f"{picked}{LONG_CONTEXT_MARKER}"
+        if marked in {custom, *alias_pins(env).values()} and marked not in values:
+            return marked
+        return picked
     if custom and normalized_model_id(custom) == normalized_model_id(model):
         return custom
     candidate = model.strip()

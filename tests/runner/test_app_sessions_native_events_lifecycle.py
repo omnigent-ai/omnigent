@@ -1904,16 +1904,22 @@ async def test_codex_model_catalog_writeback_uses_session_provider(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize(
+    ("empty", "gateway"),
+    [(False, False), (True, False), (False, True)],
+    ids=["catalog", "empty-catalog", "gateway-1m-pins"],
+)
 async def test_claude_native_model_options_use_session_launch_catalog(
     monkeypatch: pytest.MonkeyPatch,
     empty: bool,
+    gateway: bool,
 ) -> None:
     """The session listing is the launch catalog from one cached Claude config.
 
     The harness probe's rows are served with the harness's own default
     marked, both reads agree (the second is the session cache), and the
-    launch-time config resolution is shared — the spec resolves once.
+    launch-time config resolution is shared — the spec resolves once. On a
+    gateway, a row names the ``[1m]`` model its marked terminal pin runs.
     """
     from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeUcodeConfig
     from tests.runner.conftest import REAL_CLAUDE_LAUNCH_CATALOG
@@ -1926,6 +1932,7 @@ async def test_claude_native_model_options_use_session_launch_catalog(
 
     config = ClaudeNativeUcodeConfig(
         env={
+            **({"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"} if gateway else {}),
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-4-10",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": "system.ai.claude-haiku-4-5",
         },
@@ -2007,7 +2014,9 @@ async def test_claude_native_model_options_use_session_launch_catalog(
         "models": [
             {
                 "id": "opus",
-                "model": "system.ai.claude-opus-4-10",
+                "model": "system.ai.claude-opus-4-10[1m]"
+                if gateway
+                else "system.ai.claude-opus-4-10",
                 "displayName": "Opus 4.10",
                 "isDefault": True,
             },

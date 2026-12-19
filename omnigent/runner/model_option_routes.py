@@ -302,7 +302,10 @@ def register_model_option_routes(
                     ),
                 },
             )
-        from omnigent.harnesses.claude_native.main import claude_launch_catalog
+        from omnigent.harnesses.claude_native.main import (
+            claude_launch_catalog,
+            claude_rows_with_long_context_models,
+        )
 
         rows: list[dict[str, object]] | None
         try:
@@ -326,6 +329,10 @@ def register_model_option_routes(
                     "error": "claude_native_model_options_failed",
                     "detail": "the harness model probe failed; retrying",
                 },
+            )
+        if claude_config is not None and claude_config.marks_long_context():
+            rows = claude_rows_with_long_context_models(
+                rows, claude_config.with_long_context_pins().env
             )
         rows = _with_model_configuration_source(session_id, rows)
         _claude_model_options_rows[session_id] = (
