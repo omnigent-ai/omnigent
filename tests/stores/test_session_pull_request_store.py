@@ -406,7 +406,9 @@ def test_an_unreadable_document_is_left_alone(store: SessionPullRequestStore, db
 def test_relationships_from_newer_servers_read_as_worked_on(
     store: SessionPullRequestStore, db_uri: str
 ) -> None:
-    store.apply_report(SESSION, [_report(A, relationship="created")])
+    store.apply_report(
+        SESSION, [_report(A, relationship="created"), _report(B, relationship="inferred")]
+    )
     document = json.loads(compression.decode(_stored_document(db_uri)) or "{}")
     document["prs"][0]["relationship"] = "reviewed"
     with sa.create_engine(db_uri).begin() as conn:
@@ -416,7 +418,12 @@ def test_relationships_from_newer_servers_read_as_worked_on(
             ),
             {"doc": compression.encode(json.dumps(document)), "id": bytes.fromhex(SESSION)},
         )
-    assert store.read(SESSION).entries[0].relationship == "worked_on"  # type: ignore[union-attr]
+    stored = store.read(SESSION)
+    assert stored is not None
+    assert [(pr.url, pr.relationship) for pr in stored.entries] == [
+        (A, "worked_on"),
+        (B, "inferred"),
+    ]
 
 
 async def test_deleting_the_session_drops_its_pull_requests(
