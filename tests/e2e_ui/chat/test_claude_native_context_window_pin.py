@@ -373,7 +373,10 @@ def test_claude_native_1m_capable_default_model_gets_1m_window(
         pick_composer_model(page, re.compile(r"^Opus 5"))
         expect(page.get_by_test_id("composer-agent-config-value")).to_contain_text("Opus 5")
         _open_terminal_view(page)
-        wait_pane(rig, session_id, "Set model to", timeout_s=30.0)
+        switched = wait_pane(rig, session_id, "Set model to", timeout_s=30.0)
+        assert "set model to" in switched.lower(), (
+            f"Reselecting Opus 5 never switched the pane's model:\n{switched[-1500:]}"
+        )
         reselected_window, reselected_line = fresh_context_readout(page, rig, session_id)
         assert reselected_window >= _ONE_MILLION, (
             f"Reselecting Opus 5 in the composer picker resized the {_OPUS} session from "
