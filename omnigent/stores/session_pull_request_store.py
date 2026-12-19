@@ -364,12 +364,14 @@ def _new_pr_run_id(document: _Document, run_id_for: Callable[[], str | None]) ->
     return None if run_id == document.ended_run_id else run_id
 
 
-def _apply_fetch(document: _Document, fetched: FetchedState, checked_at: float) -> _Document:
-    title = _clean_title(fetched.title)
-
+def _apply_fetches(
+    document: _Document, by_url: dict[str, FetchedState], checked_at: float
+) -> _Document:
     def refresh(entry: StoredPullRequest) -> StoredPullRequest:
-        if entry.url != fetched.url:
+        fetched = by_url.get(entry.url)
+        if fetched is None:
             return entry
+        title = _clean_title(fetched.title)
         changed = (entry.state, entry.is_draft) != (fetched.state, fetched.is_draft) or (
             title is not None and title != entry.title
         )
@@ -663,15 +665,21 @@ class SessionPullRequestStore:
             )
             if complete and updated.synced_at is None:
                 updated = replace(updated, synced_at=synced_at)
+            if not accepted:
+                return updated
+            # The first link for each URL governs the whole refresh. Recheck it on
+            # the locked read, whose links or state timestamps may have changed.
+            linked = {pr.url: pr for pr in reversed(updated.prs)}
+            matching: dict[str, FetchedState] = {}
             for fetch, _ in accepted:
-                entry = next((pr for pr in updated.prs if pr.url == fetch.url), None)
+                entry = linked.get(fetch.url)
                 if (
                     entry is not None
                     and entry.number == fetch.number
                     and (entry.state_checked_at is None or checked_at >= entry.state_checked_at)
                 ):
-                    updated = _apply_fetch(updated, fetch, checked_at)
-            return updated
+                    matching[fetch.url] = fetch
+            return _apply_fetches(updated, matching, checked_at) if matching else updated
 
         operation = "apply_session_pull_request_report"
         try:
