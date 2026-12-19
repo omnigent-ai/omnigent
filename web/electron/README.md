@@ -439,7 +439,9 @@ dismisses.
   browser, not chromeless Electron windows — with one narrow exception,
   **OAuth sign-in popups** (next bullet). Non-web schemes (`vscode://`,
   `ssh://`, …) launch an OS protocol handler with page-controlled
-  arguments, so they prompt for consent first — showing the requesting
+  arguments, so they prompt for consent first — whether the window's page
+  opens them or navigates to them (an IdP launching Okta Verify's
+  `com-okta-authenticator:` link mid-login, say) — showing the requesting
   origin and the full URL — with an optional persisted "always allow this
   scheme from this server". Beyond that, each window is
   **pinned to the one server origin the user explicitly connected it to**,

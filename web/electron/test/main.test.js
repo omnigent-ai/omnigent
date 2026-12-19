@@ -200,6 +200,7 @@ function loadNavigationHarness({
   userDefaults = null,
   // A createWorkspaceSshForwards() result to use instead of real SSH forwards.
   workspaceSshForwards = null,
+  decideWindowOpen = () => ({ kind: "ignore" }),
 } = {}) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-navigation-test-"));
   if (savedServerUrl) {
@@ -757,7 +758,7 @@ function loadNavigationHarness({
     },
     "./session-expiry": require("../src/session-expiry"),
     "./popupPolicy": {
-      decideWindowOpen: () => ({ kind: "ignore" }),
+      decideWindowOpen,
       stripCrossOriginOpenerHeaders: () => {},
       WEB_SCHEMES: new Set(),
     },
@@ -2666,6 +2667,75 @@ describe("browser permission wiring", () => {
     h.setUrl("https://foreign.example");
     assert.equal(request("fullscreen", serverUrl), false);
     assert.equal(ses.check(h.webContents, "fullscreen", serverUrl), false);
+  });
+
+  it("asks before handing the top-level page's protocol launch to the OS", async (t) => {
+    const h = loadNavigationHarness({ serverUrl: "https://server.example/omnigent" });
+    t.after(h.cleanup);
+    h.webContents.isDestroyed = () => false;
+    h.api.registerPermissions();
+    const prompts = [];
+    h.electron.dialog.showMessageBox = (parent, options) =>
+      new Promise((resolve) => {
+        const answer = (response) => resolve({ response, checkboxChecked: false });
+        options.signal.addEventListener("abort", () => answer(options.cancelId));
+        prompts.push({ parent, options, answer });
+      });
+    const launchUrl = "com-okta-authenticator:/deviceChallenge?challengeRequest=example";
+    const request = (requestingUrl, webContents = h.webContents) =>
+      new Promise((resolve) => {
+        h.electron.session.defaultSession.request(webContents, "openExternal", resolve, {
+          requestingUrl,
+          externalURL: launchUrl,
+        });
+      });
+    h.setUrl("https://idp.example/signin");
+
+    const automatic = request("https://idp.example/signin");
+    const retried = request("https://idp.example/signin");
+    assert.equal(await automatic, false);
+    assert.equal(prompts.length, 2, "each launch from the window's page shows a prompt");
+    assert.equal(prompts[0].options.signal.aborted, true);
+    assert.equal(prompts[1].parent, h.win);
+    assert.equal(prompts[1].options.defaultId, prompts[1].options.cancelId);
+    assert.equal(prompts[1].options.detail, `https://idp.example wants to open:\n\n${launchUrl}`);
+    prompts[1].answer(1);
+    assert.equal(await retried, true);
+
+    const cancelled = request("https://idp.example/signin");
+    prompts[2].answer(0);
+    assert.equal(await cancelled, false);
+
+    assert.equal(await request("https://frame.example/embed"), false);
+    const otherContents = { isDestroyed: () => false, getURL: () => "https://idp.example/signin" };
+    assert.equal(await request("https://idp.example/signin", otherContents), false);
+    assert.equal(prompts.length, 3);
+  });
+
+  it("opens a window.open protocol link only after the user allows it", async (t) => {
+    const h = loadNavigationHarness({
+      serverUrl: "https://server.example/omnigent",
+      decideWindowOpen: () => ({ kind: "protocol-consent", scheme: "vscode:" }),
+    });
+    t.after(h.cleanup);
+    let openHandler;
+    h.webContents.setWindowOpenHandler = (handler) => (openHandler = handler);
+    h.api.createWindow();
+    const opened = [];
+    h.electron.shell.openExternal = async (url) => opened.push(url);
+    const answers = [0, 1];
+    h.electron.dialog.showMessageBox = async () => ({
+      response: answers.shift(),
+      checkboxChecked: false,
+    });
+    const url = "vscode://file/example.py";
+    const openLink = () => openHandler({ url, disposition: "foreground-tab", features: "" }).action;
+    assert.equal(openLink(), "deny");
+    await new Promise(setImmediate);
+    assert.deepEqual(opened, []);
+    assert.equal(openLink(), "deny");
+    await new Promise(setImmediate);
+    assert.deepEqual(opened, [url]);
   });
 
   for (const [platform, cookieImport] of [

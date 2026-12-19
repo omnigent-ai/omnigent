@@ -979,6 +979,29 @@ function lnaPermissionGranted(requestingUrl, webContents) {
   return top === null || top === origin;
 }
 
+/**
+ * Answer Chromium's request to hand a navigation's non-web URL to the OS,
+ * e.g. an IdP page launching ``com-okta-authenticator:`` in the app window.
+ * Only a shell window's own top-level page gets the consent prompt; any
+ * other requester is denied.
+ *
+ * @param {Electron.WebContents | null} webContents
+ * @param {{requestingUrl?: string, externalURL?: string}} details
+ * @returns {Promise<boolean>} True when the URL may be opened.
+ */
+async function openExternalPermissionGranted(webContents, details) {
+  const win = webContents ? BrowserWindow.fromWebContents(webContents) : null;
+  if (!win || !windows.has(win) || win.webContents !== webContents) return false;
+  if (originOf(details.requestingUrl ?? "") !== topLevelOrigin(webContents)) return false;
+  let scheme;
+  try {
+    scheme = new URL(details.externalURL ?? "").protocol;
+  } catch {
+    return false;
+  }
+  return confirmExternalProtocol(win, details.externalURL, scheme);
+}
+
 function registerPermissions() {
   const ses = session.defaultSession;
   // Fires when the page actively requests a permission (getUserMedia, speech).
@@ -987,10 +1010,14 @@ function registerPermissions() {
   // top-level page (same origin as the webContents' main frame) — so a
   // pinned-origin iframe embedded in a hostile page, and any page reached
   // via auth redirects or links on foreign origins, gets nothing.
-  // local-network-access is the one exception with its own, wider scope.
+  // local-network-access has its own, wider scope; openExternal asks the user.
   ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
     if (LNA_PERMISSIONS.has(permission)) {
       callback(lnaPermissionGranted(details.requestingUrl, webContents));
+      return;
+    }
+    if (permission === "openExternal") {
+      void openExternalPermissionGranted(webContents, details).then(callback);
       return;
     }
     const granted =
@@ -3443,7 +3470,9 @@ function createWindow(targetUrl, opts = {}) {
     if (decision.kind === "external") {
       void shell.openExternal(url);
     } else if (decision.kind === "protocol-consent") {
-      void confirmExternalProtocol(win, url, decision.scheme);
+      void confirmExternalProtocol(win, url, decision.scheme).then((approved) => {
+        if (approved) void shell.openExternal(url);
+      });
     }
     // "ignore": unparseable URL from page content — nothing safe to open.
     return { action: "deny" };
@@ -4003,6 +4032,9 @@ async function changeCachedOAuthToken(tokenType) {
   }
 }
 
+/** @type {WeakMap<BrowserWindow, AbortController>} Each window's open protocol prompt. */
+const externalProtocolPrompts = new WeakMap();
+
 /**
  * Ask the user before handing a non-web URL to an OS protocol handler
  * (vscode://, ssh://, …). Mirrors the external-protocol prompt every browser
@@ -4017,10 +4049,14 @@ async function changeCachedOAuthToken(tokenType) {
  * trusting vscode:// links from your own server must not trust them from
  * every page this window ever visits.
  *
+ * A newer request from the same window closes its pending prompt, so a page
+ * retrying a launch doesn't stack dialogs.
+ *
  * @param {BrowserWindow} win The window whose page requested the URL.
  * @param {string} url The full URL to open, e.g. ``"vscode://file/x.py"``.
  * @param {string} scheme The URL's scheme including the colon,
  *   e.g. ``"vscode:"``.
+ * @returns {Promise<boolean>} True when the user allowed opening the URL.
  */
 async function confirmExternalProtocol(win, url, scheme) {
   const pinned = pinnedOrigin(win);
@@ -4029,10 +4065,10 @@ async function confirmExternalProtocol(win, url, scheme) {
   // prompt even for an always-allowed scheme.
   const onPinnedServer = pinned !== null && originOf(win.webContents.getURL()) === pinned;
   const allowedSchemes = loadSettings().allowed_protocols?.[pinned] ?? [];
-  if (onPinnedServer && allowedSchemes.includes(scheme)) {
-    void shell.openExternal(url);
-    return;
-  }
+  if (onPinnedServer && allowedSchemes.includes(scheme)) return true;
+  externalProtocolPrompts.get(win)?.abort();
+  const prompt = new AbortController();
+  externalProtocolPrompts.set(win, prompt);
   const requester = originOf(win.webContents.getURL());
   const { response, checkboxChecked } = await dialog.showMessageBox(win, {
     type: "warning",
@@ -4045,8 +4081,10 @@ async function confirmExternalProtocol(win, url, scheme) {
       ? `Always allow ${scheme.slice(0, -1)} links from ${new URL(pinned).host}`
       : undefined,
     checkboxChecked: false,
+    signal: prompt.signal,
   });
-  if (response !== 1) return;
+  if (externalProtocolPrompts.get(win) === prompt) externalProtocolPrompts.delete(win);
+  if (response !== 1) return false;
   if (checkboxChecked && onPinnedServer) {
     const settings = loadSettings();
     const grants = settings.allowed_protocols ?? {};
@@ -4056,7 +4094,7 @@ async function confirmExternalProtocol(win, url, scheme) {
     settings.allowed_protocols = grants;
     saveSettings(settings);
   }
-  void shell.openExternal(url);
+  return true;
 }
 
 /**
