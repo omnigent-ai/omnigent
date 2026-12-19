@@ -429,7 +429,6 @@ def runner_zygote_enabled() -> bool:
     return IS_POSIX and not (optout is not None and not env_truthy(optout))
 
 
-# The zygote a starting host process began early, until its HostProcess claims it.
 _prestarted_zygote: ZygoteManager | None = None
 
 
