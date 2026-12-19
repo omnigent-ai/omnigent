@@ -178,6 +178,11 @@ export async function openSpaceInSession(
 
 interface SpaceOpenOptions {
   fullScreen?: boolean;
+  /**
+   * Whether the open is still wanted. Once it returns false the open changes nothing more: it
+   * links nothing, picks no tab and moves no page, and resolves without an error.
+   */
+  wanted?: () => boolean;
 }
 
 // The session is remembered only when this open's own link is the one request that moved
@@ -218,15 +223,16 @@ async function openSpaceBeside(
   app: SpaceInfo,
   sessionId: string | null,
   navigate: SpaceNavigate,
-  { fullScreen = true }: SpaceOpenOptions,
+  { fullScreen = true, wanted = () => true }: SpaceOpenOptions,
   movesAtStart: number | null,
   stillWanted?: () => boolean,
 ): Promise<void> {
+  if (!wanted()) return;
   const moves = movesOf(app.id);
   if (sessionId !== null) {
     try {
       await showSpaceInSession(app.id, sessionId);
-      if (stillWanted !== undefined && !stillWanted()) return;
+      if (!wanted() || (stillWanted !== undefined && !stillWanted())) return;
       requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen });
       navigate(spaceSessionUrl(sessionId));
       if (movesAtStart !== null && moves.sent === movesAtStart + 1) {
@@ -236,6 +242,7 @@ async function openSpaceBeside(
       }
       return;
     } catch (error) {
+      if (!wanted()) return;
       if (stillWanted !== undefined || !sessionGone(error)) {
         throw error;
       }
@@ -269,8 +276,9 @@ export function openSpaceAtKnownSession(
   app: SpaceInfo,
   sessionId: string,
   navigate: SpaceNavigate,
-  { fullScreen = true }: SpaceOpenOptions = {},
+  { fullScreen = true, wanted }: SpaceOpenOptions = {},
 ): Promise<void> {
+  if (wanted !== undefined && !wanted()) return Promise.resolve();
   const remembered = lastOpenedBeside.get(app.id);
   const movesAtStart = settledMoveCount(app.id);
   requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen });
@@ -288,12 +296,19 @@ export function openSpaceAtKnownSession(
     remembered?.sessionId === sessionId && lastOpenedBeside.get(app.id) === remembered;
   return getSpaceSession(app.id)
     .then((sessionNow) => {
-      if (!stillStands()) return undefined;
+      if (!stillStands() || (wanted !== undefined && !wanted())) return undefined;
       if (sessionNow === sessionId) return showSpaceInSession(app.id, sessionId);
       lastOpenedBeside.delete(app.id);
       if (!onOpenedPage()) return undefined;
       // This answer is used as is: asking again could fail and send the viewer to New session.
-      return openSpaceBeside(app, sessionNow, navigate, { fullScreen }, movesAtStart, onOpenedPage);
+      return openSpaceBeside(
+        app,
+        sessionNow,
+        navigate,
+        { fullScreen, wanted },
+        movesAtStart,
+        onOpenedPage,
+      );
     })
     .catch(() => {
       if (stillStands()) lastOpenedBeside.delete(app.id);
