@@ -19,7 +19,16 @@ FOREIGN_INPUT_LABEL_KEY = "omnigent.chrome_browser.foreign_input"
 # was on, so every write to its tree since has been tracked. Mac Chrome needs it on the
 # tree's root; a session from before the flag was on can't prove a clean history. Forks
 # copy it from the source's root, and nothing else writes it.
-PROVENANCE_TRACKED_LABEL_KEY = "omnigent.chrome_browser.provenance_tracked"
+PROVENANCE_TRACKED_LABEL_KEY = "omnigent.chrome_browser.provenance_tracked.v2"
+# The first tracked key. Servers from before it was reserved let clients write it, so it
+# proves nothing and nothing reads it; it stays reserved so clients can't set or clear it.
+RETIRED_PROVENANCE_TRACKED_LABEL_KEY = "omnigent.chrome_browser.provenance_tracked"
+# Every key the server reserves for provenance, retired ones included.
+RESERVED_PROVENANCE_LABEL_KEYS = (
+    FOREIGN_INPUT_LABEL_KEY,
+    PROVENANCE_TRACKED_LABEL_KEY,
+    RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
+)
 
 
 def new_desktop_binding(device_id: str) -> str:

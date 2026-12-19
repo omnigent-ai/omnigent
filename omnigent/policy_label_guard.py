@@ -8,8 +8,7 @@ from collections.abc import Iterable
 
 from omnigent.chrome_browser_desktop_binding import (
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
-    FOREIGN_INPUT_LABEL_KEY,
-    PROVENANCE_TRACKED_LABEL_KEY,
+    RESERVED_PROVENANCE_LABEL_KEYS,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.session_level_cap import reject_level_cap_labels
@@ -25,7 +24,7 @@ def reject_policy_label_writes(keys: Iterable[str]) -> None:
             "session's owner sets it, through the Chrome browser's desktop binding route",
             code=ErrorCode.INVALID_INPUT,
         )
-    for key in (FOREIGN_INPUT_LABEL_KEY, PROVENANCE_TRACKED_LABEL_KEY):
+    for key in RESERVED_PROVENANCE_LABEL_KEYS:
         if key in present:
             raise OmnigentError(
                 f"label {key!r} is server-internal and cannot be set or cleared",

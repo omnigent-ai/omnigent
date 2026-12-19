@@ -12574,6 +12574,7 @@ def _reject_server_reserved_label_seed(
     from omnigent.chrome_browser_desktop_binding import (
         FOREIGN_INPUT_LABEL_KEY,
         PROVENANCE_TRACKED_LABEL_KEY,
+        RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
     )
     from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 
@@ -12594,15 +12595,16 @@ def _reject_server_reserved_label_seed(
             )
         # A /clear copies the source's labels; its new context starts without that input.
         del labels[FOREIGN_INPUT_LABEL_KEY]
-    if PROVENANCE_TRACKED_LABEL_KEY in labels:
+    for key in (PROVENANCE_TRACKED_LABEL_KEY, RETIRED_PROVENANCE_TRACKED_LABEL_KEY):
+        if key not in labels:
+            continue
         if not at_creation:
             raise OmnigentError(
-                f"label {PROVENANCE_TRACKED_LABEL_KEY!r} is server-internal"
-                " and cannot be set by clients",
+                f"label {key!r} is server-internal and cannot be set by clients",
                 code=ErrorCode.INVALID_INPUT,
             )
         # A /clear copies the source's labels; the server stamps a new session itself.
-        del labels[PROVENANCE_TRACKED_LABEL_KEY]
+        del labels[key]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:

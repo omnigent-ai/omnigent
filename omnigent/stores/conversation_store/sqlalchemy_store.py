@@ -46,6 +46,7 @@ from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.chrome_browser_desktop_binding import (
     FOREIGN_INPUT_LABEL_KEY,
     PROVENANCE_TRACKED_LABEL_KEY,
+    RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
 )
 from omnigent.db.account_authority import AccountAuthority, require_active_account
 from omnigent.db.compression import encode as compress_text
@@ -9896,6 +9897,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             # tracked stamp: it is tracked only when that root is, and marked when the root
             # is or when someone other than its owner forks it.
             source_is_root = source.root_conversation_id == source_conversation_id
+            # The retired key proves nothing; a fork doesn't carry it on.
+            fork_labels.pop(RETIRED_PROVENANCE_TRACKED_LABEL_KEY, None)
             if not source_is_root:
                 fork_labels.pop(PROVENANCE_TRACKED_LABEL_KEY, None)
             if forked_by_owner is not None:
