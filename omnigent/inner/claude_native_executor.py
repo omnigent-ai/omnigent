@@ -88,6 +88,7 @@ _MESSAGE_HOLD_S = 8 * 60.0
 _MESSAGE_HOLD_POLL_S = 1.0
 # How often a message held for the input box asks Claude Code to repaint it.
 _INPUT_BOX_REPAINT_INTERVAL_S = 10.0
+_INJECTION_WORKER_RETRY_DELAYS_S = (0.1, 0.25, 0.5, 1.0)
 
 # Both the bridge's temporary paste file and Claude's transcript need disk space.
 _MIN_DELIVERY_FREE_BYTES = 1024 * 1024
@@ -564,8 +565,10 @@ class ClaudeNativeExecutor(Executor):
             return
         yield TurnComplete(response=None)
 
-    async def _inject(self, operation: Callable[[], None]) -> None:
-        """Drain cancelled delivery workers before releasing the pane's injection lock."""
+    def _submit_injection(
+        self, operation: Callable[[], None]
+    ) -> tuple[asyncio.Future[None], threading.Event]:
+        """Fence each submission independently, including a rejected pool's queued job."""
         cancelled = threading.Event()
         admitted = threading.Event()
         with cancellable_injection(cancelled):
@@ -585,6 +588,28 @@ class ClaudeNativeExecutor(Executor):
             raise
         finally:
             admitted.set()
+        return worker, cancelled
+
+    async def _inject(self, operation: Callable[[], None]) -> None:
+        """Retry refused worker starts and drain cancellation before unlocking the pane."""
+        attempt = 0
+        while True:
+            try:
+                worker, cancelled = self._submit_injection(operation)
+                break
+            except RuntimeError as exc:
+                if str(exc) != "can't start new thread" or attempt == len(
+                    _INJECTION_WORKER_RETRY_DELAYS_S
+                ):
+                    raise
+                delay_s = _INJECTION_WORKER_RETRY_DELAYS_S[attempt]
+                attempt += 1
+                _logger.warning(
+                    "claude-native: delivery worker could not start; retrying in %.2fs",
+                    delay_s,
+                    extra={"session_id": self._request_session_id},
+                )
+                await asyncio.sleep(delay_s)
         try:
             await asyncio.shield(worker)
         except asyncio.CancelledError:
