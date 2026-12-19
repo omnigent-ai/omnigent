@@ -3173,7 +3173,7 @@ describe("Factory Summary navigation", () => {
     });
     const navigation = await screen.findByRole("navigation", { name: "Project views" });
     const rules = within(screen.getByTestId("factory-rules-content").parentElement!);
-    const rulesSections = within(rules.getByRole("navigation", { name: "Rules sections" }));
+    const rulesSections = within(rules.getByRole("navigation", { name: "Config sections" }));
     const overviewIdentitiesKey = [...factoryKeys.identities(PROJECT_ID), "rules"] as const;
     await waitFor(() =>
       expect(client.getQueryState(overviewIdentitiesKey)?.status).toBe("success"),
@@ -12771,7 +12771,7 @@ describe("Config contents", () => {
         select("Approvals");
         await within(rules).findByText("Synthetic helper");
         select("Ownership & access");
-        await within(rules).findByText(/second@example.test/);
+        await within(rules).findByText("Shared with 2 people.");
       }
       refused = true;
       if (manager)
