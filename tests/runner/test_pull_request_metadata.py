@@ -512,7 +512,10 @@ def test_the_capability_check_runs_on_its_own_thread_and_lists_nothing_until_it_
     answer_check.set()
     check.join(5)
 
-    assert metadata.capability_features() == (metadata.CAPABILITY,)
+    assert metadata.capability_features() == (
+        metadata.CAPABILITY,
+        metadata.REVALIDATE_CAPABILITY,
+    )
     assert threads == ["pull-request-metadata-check"]
     assert gh.calls == [["auth", "token", "--help"]]
 
@@ -542,7 +545,10 @@ def test_a_capability_check_gh_couldnt_answer_isnt_kept(
         if thread.name == "pull-request-metadata-check":
             thread.join(5)
 
-    assert metadata.capability_features() == (metadata.CAPABILITY,)
+    assert metadata.capability_features() == (
+        metadata.CAPABILITY,
+        metadata.REVALIDATE_CAPABILITY,
+    )
     assert len(gh.calls) == 2
 
 
@@ -550,7 +556,10 @@ def test_the_capability_is_listed_only_where_logins_can_be_named(
     gh: FakeGh, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     metadata.reset_for_tests(token_user_flag=True)
-    assert metadata.capability_features() == (metadata.CAPABILITY,)
+    assert metadata.capability_features() == (
+        metadata.CAPABILITY,
+        metadata.REVALIDATE_CAPABILITY,
+    )
 
     monkeypatch.setattr(github, "_in_sandbox", lambda: True)
     assert metadata.capability_features() == ()

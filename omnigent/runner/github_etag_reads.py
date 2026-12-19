@@ -26,7 +26,7 @@ from typing import Any, Literal
 REUSE_SECONDS = 120.0
 _KEPT_LIMIT = 256
 # More check runs than this many pages aren't probed; such a PR always reads.
-_MAX_CHECK_RUN_PAGES = 5
+MAX_CHECK_RUN_PAGES = 5
 _CHECK_RUNS_PER_PAGE = 100
 
 ProbeStatus = Literal["unchanged", "changed", "failed"]
@@ -74,7 +74,15 @@ _generation = 0
 
 _ON: ContextVar[bool] = ContextVar("github_etag_reads", default=False)
 # A full commit SHA (SHA-1 or SHA-256), the only head that goes into a probe's path.
-_COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# RFC 9110's entity-tag: an optional weak prefix, then visible ASCII but '"' between quotes.
+ENTITY_TAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e]*"')
+MAX_ETAG_LENGTH = 512
+
+
+def valid_entity_tag(etag: str) -> bool:
+    """Whether ``etag`` may go back to GitHub in an ``If-None-Match`` header."""
+    return len(etag) <= MAX_ETAG_LENGTH and ENTITY_TAG.fullmatch(etag) is not None
 
 
 def _stamp(stamp: object) -> bool | None:
@@ -260,7 +268,7 @@ def keep(
         the read kept before it, which is older.
     :param checks: Whether the read holds the head's checks; only then are they probed.
     """
-    sha = head_sha if isinstance(head_sha, str) and _COMMIT_SHA.fullmatch(head_sha) else None
+    sha = head_sha if isinstance(head_sha, str) and COMMIT_SHA.fullmatch(head_sha) else None
     with _lock:
         if read.generation != _generation:
             return
@@ -281,7 +289,7 @@ def keep(
                 endpoint: etag for endpoint, etag in etags.items() if "/commits/" not in endpoint
             }
             pages = None
-        if pages is not None and pages > _MAX_CHECK_RUN_PAGES:
+        if pages is not None and pages > MAX_CHECK_RUN_PAGES:
             _kept[read.key] = _Kept({}, _clock(), sha, pages, checks, too_many_check_runs=True)
         else:
             _kept[read.key] = _Kept(copy.deepcopy(data), _clock(), sha, pages, checks, etags)
