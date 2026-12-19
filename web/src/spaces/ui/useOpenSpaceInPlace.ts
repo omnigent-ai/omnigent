@@ -104,6 +104,15 @@ export function useOpenSpaceInPlace(): {
   const open = useCallback(
     (spaceOrId: Space | string) => {
       const spaceId = typeof spaceOrId === "string" ? spaceOrId : spaceOrId.id;
+      const token = ++latestOpen;
+      for (const listener of startListeners) listener();
+      // On a phone a space always fills the screen, so its own page's opening screen is where
+      // it renders; the menu closes as the open starts, and a row's spinner would go unseen.
+      if (current.current.isMobile) {
+        setOpeningSpace(null);
+        navigate(spaceBoardPath(spaceId), { state: IN_APP_SPACE_OPEN });
+        return;
+      }
       const startedAt = current.current.locationKey;
       // The open owns the page it started on, then each page it moves to itself. Any other move
       // ends it for good, even if Back returns to a page it owned before its answer comes.
@@ -116,11 +125,11 @@ export function useOpenSpaceInPlace(): {
           ownedKey = key;
         } else if (key !== ownedKey) {
           left = true;
+          // The open is over for this viewer: its row stops showing the wait at once.
+          if (openingSpace?.token === token) setOpeningSpace(null);
         }
       };
       pageMoveListeners.add(onPageMove);
-      const token = ++latestOpen;
-      for (const listener of startListeners) listener();
       const latest = () => token === latestOpen;
       // A viewer who went elsewhere meanwhile, or chose another space, stays with that.
       const stillHere = () =>

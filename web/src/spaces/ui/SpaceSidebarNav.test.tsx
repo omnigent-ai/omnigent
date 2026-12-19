@@ -324,11 +324,19 @@ describe("Space in the sidebar", () => {
         );
         await clickPin("KPI story");
         await waitFor(() => expect(answers.has("kpi")).toBe(true));
+        const kpi = within(screen.getByRole("list", { name: "Pinned spaces" })).getByRole("link", {
+          name: "KPI story",
+        });
+        expect(kpi).toHaveAttribute("aria-busy", "true");
         fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
         const location = screen.getByLabelText("location");
         expect(location).toHaveTextContent(/^\/c\/elsewhere$/);
+        // The open is over: its row stops showing the wait before any answer comes.
+        expect(kpi).not.toHaveAttribute("aria-busy");
+        expect(screen.queryByTestId("pinned-space-opening")).toBeNull();
         // Back returns to the page the pin was clicked on: leaving it still ended the open.
         if (goBack) fireEvent.click(screen.getByRole("button", { name: "Back" }));
+        expect(kpi).not.toHaveAttribute("aria-busy");
         expect(location).toHaveTextContent(stays);
         // Its answer names the page the viewer went to: the space still doesn't take it over.
         await act(async () => answers.get("kpi")?.("elsewhere"));
@@ -362,7 +370,9 @@ describe("Space in the sidebar", () => {
         await clickPin("KPI story");
         await waitFor(() => expect(getSpace).toHaveBeenCalledWith("kpi", expect.anything()));
         fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
+        expect(screen.queryByTestId("pinned-space-opening")).toBeNull();
         if (goBack) fireEvent.click(screen.getByRole("button", { name: "Back" }));
+        expect(screen.queryByTestId("pinned-space-opening")).toBeNull();
         await act(async () => fail(new Error("gone")));
         expect(screen.getByLabelText("location")).toHaveTextContent(stays);
       },

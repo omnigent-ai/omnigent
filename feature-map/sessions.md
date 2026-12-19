@@ -744,7 +744,8 @@ the header menu), and each place is a separate entry point.
   and fills the screen if none was chosen. Opened from the Spaces page or a pin,
   the page stays while the space's session is looked up (the row shows a
   spinner), then the session opens with the space loading in its own place: the
-  side panel, or the full-screen space area. A session whose panel shows the space
+  side panel, or the full-screen space area. On a phone, where a space fills the
+  screen, the space's own page opens at once and shows the wait. A session whose panel shows the space
   uses the mode last chosen for that space in that session, and opens it docked
   if none was. Toggling full screen in a session's panel records the choice for
   that space and that session; the Full screen button of a space beside New
