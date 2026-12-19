@@ -27,7 +27,7 @@ import secrets
 import shlex
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, ClassVar
 
@@ -443,6 +443,82 @@ class RemoteCommandResult:
     returncode: int
     stdout: str
     stderr: str
+
+
+# Exit code of the in-sandbox clone-credential step when the server confirms the
+# owner has not linked GitHub, so the image's own git credentials stay in place.
+# Kubernetes workspace prep uses the same code for the same case.
+_CLONE_CREDENTIALS_NOT_LINKED_EXIT: int = 10
+
+_GITHUB_HELPER_KEY: str = "credential.https://github.com.helper"
+
+
+@dataclass(frozen=True)
+class CloneCredentials:
+    """
+    What the in-sandbox clone step needs to fetch the owner's GitHub token.
+
+    :param server_url: The Omnigent server the sandbox reaches, e.g.
+        ``"https://omnigent.example.com"``.
+    :param host_id: The managed host's id, e.g. ``"host-1"``.
+    :param token: The host launch token; it authorizes the credential fetch.
+    :raises ValueError: When any field is empty.
+    """
+
+    server_url: str
+    host_id: str
+    token: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        """Reject empty fields: each one is required to fetch the credential."""
+        empty = [name for name in ("server_url", "host_id", "token") if not getattr(self, name)]
+        if empty:
+            raise ValueError(f"CloneCredentials fields must be non-empty: {', '.join(empty)}")
+
+
+def render_clone_credentials_command(server_url: str, host_id: str) -> str:
+    """
+    Build the in-sandbox command that wires git's per-user GitHub broker.
+
+    It runs :func:`omnigent.git_credential_github.configure_clone_credentials`
+    and checks the result the way Kubernetes workspace prep does:
+
+    - exit ``0``: the broker is git's only github.com helper;
+    - exit :data:`_CLONE_CREDENTIALS_NOT_LINKED_EXIT`: the server confirmed
+      the owner has not linked GitHub, and nothing was changed;
+    - exit ``1`` with a reason on stderr: the launch token is missing, or git
+      did not record the helper (e.g. an unwritable ``~/.gitconfig``).
+
+    ``-I`` keeps the sandbox's cwd and ``PYTHONPATH`` off the import path. The
+    caller supplies the launch token as
+    :data:`~omnigent.host.identity.HOST_TOKEN_ENV_VAR` in the environment.
+
+    :param server_url: The Omnigent server the sandbox reaches.
+    :param host_id: The managed host's id.
+    :returns: A shell command, safe to pass to :meth:`SandboxExecTransport.run`.
+    """
+    script = "\n".join(
+        [
+            "import os, subprocess, sys",
+            "from omnigent.git_credential_github import configure_clone_credentials",
+            # Without a token the library reports "not linked"; that must not
+            # fall back to the image's shared credentials.
+            f"if not (os.environ.get({HOST_TOKEN_ENV_VAR!r}) or '').strip():",
+            "    sys.exit('the launch token is missing from the environment')",
+            f"if not configure_clone_credentials({server_url!r}, {host_id!r}):",
+            f"    sys.exit({_CLONE_CREDENTIALS_NOT_LINKED_EXIT})",
+            # The library's git writes are best-effort, so read the chain back:
+            # an inherited-helper reset ("") followed by the broker, nothing else.
+            "helpers = subprocess.run(",
+            f"    ['git', 'config', '--global', '--get-all', {_GITHUB_HELPER_KEY!r}],",
+            "    capture_output=True, text=True,",
+            ").stdout.splitlines()",
+            "broker = 'omnigent.git_credential_github'",
+            "if len(helpers) != 2 or helpers[0] or broker not in helpers[1]:",
+            "    sys.exit('git did not record the GitHub credential helper')",
+        ]
+    )
+    return f"python3 -Ic {shlex.quote(script)}"
 
 
 class RemoteProcess(ABC):
@@ -1223,7 +1299,12 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
 
         :returns: The absolute in-sandbox workspace path.
         """
-        workspace = self.prepare_workspace(sandbox_id, repos=repos, on_stage=on_stage)
+        workspace = self.prepare_workspace(
+            sandbox_id,
+            repos=repos,
+            on_stage=on_stage,
+            clone_credentials=CloneCredentials(server_url, host_id, token) if repos else None,
+        )
         if on_stage is not None:
             on_stage("starting")
         if host_config is not None or self.capabilities.resume_stopped:
@@ -1255,12 +1336,19 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         *,
         repos: Sequence[RepoWorkspace] = (),
         on_stage: Callable[[str], None] | None = None,
+        clone_credentials: CloneCredentials | None = None,
     ) -> str:
         """
         Create ``<HOME>/workspace``, clone *repos* into it, and return the agent cwd.
 
         The cwd is the single clone directory when exactly one repo is cloned,
         else the workspace root parenting them all.
+
+        The clones run before ``omnigent host`` starts, so the host has not yet
+        installed git's per-user GitHub broker. With *clone_credentials*, the
+        broker is wired first (see :meth:`_wire_clone_credentials`) so a linked
+        owner's private repo clones as them. Without repos there is nothing to
+        authenticate, and the step is skipped.
         """
         if any(repo.git_clone != _sandbox_types.GitCloneOptions() for repo in repos):
             if not self.capabilities.git_clone_options:
@@ -1280,6 +1368,8 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         if repos:
             if on_stage is not None:
                 on_stage("cloning")
+            if clone_credentials is not None:
+                self._wire_clone_credentials(sandbox_id, clone_credentials)
             # Distinct URLs can derive the same repo_name (e.g. two orgs' "api");
             # disambiguate so they don't clone into one colliding directory.
             clone_dirs = []
@@ -1301,6 +1391,72 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
             # workspace root that parents them all.
             workspace = clone_dirs[0] if len(clone_dirs) == 1 else workspace
         return workspace
+
+    def _wire_clone_credentials(self, sandbox_id: str, credentials: CloneCredentials) -> None:
+        """
+        Install the owner's GitHub broker as git's github.com helper before cloning.
+
+        Runs :func:`render_clone_credentials_command` in the sandbox. An owner
+        the server confirms is not linked keeps the image's own helper (e.g. a
+        shared ``$GIT_TOKEN``). A linked owner, or an inconclusive probe, gets
+        the broker, written to ``~/.gitconfig`` with the launch token, as the
+        host's own git setup writes it. In a managed sandbox (``IS_SANDBOX=1``)
+        the host replaces or removes that helper when it starts.
+
+        Any other failure aborts the launch, as it does in Kubernetes workspace
+        prep: cloning anyway could clone a linked owner's private repo under the
+        shared identity. The launch token is redacted from errors.
+
+        :param sandbox_id: The sandbox about to clone.
+        :param credentials: Server URL, host id and launch token.
+        :raises click.ClickException: When the step fails for any reason other
+            than the owner not having linked GitHub.
+        """
+        token = credentials.token
+        try:
+            result = self.run_clone_credentials_command(sandbox_id, credentials)
+        except click.ClickException as exc:
+            # Provider errors echo the failed command, and this one carries the token.
+            exc.message = exc.message.replace(token, "[redacted]")  # type: ignore[read-only]
+            exc.args = (exc.message,)
+            raise exc from None
+        if result.returncode == _CLONE_CREDENTIALS_NOT_LINKED_EXIT:
+            _logger.info(
+                "GitHub is not linked for the owner of sandbox %s; cloning with the "
+                "image's git credentials",
+                sandbox_id,
+            )
+            return
+        if result.returncode != 0:
+            output = (result.stderr or result.stdout).strip().replace(token, "[redacted]")
+            message = (
+                "could not set up GitHub credentials for the workspace clone "
+                f"(exit {result.returncode})"
+            )
+            if output:
+                message += f": {output.splitlines()[-1]}"
+            raise click.ClickException(message)
+
+    def run_clone_credentials_command(
+        self, sandbox_id: str, credentials: CloneCredentials
+    ) -> RemoteCommandResult:
+        """
+        Run :func:`render_clone_credentials_command` with the launch token in its env.
+
+        The default prefixes the token as a shell assignment, as the host
+        launch in :meth:`start_host` does. A provider whose exec API takes env
+        vars out of band overrides this to keep the token out of argv.
+
+        :param sandbox_id: The sandbox about to clone.
+        :param credentials: Server URL, host id and launch token.
+        :returns: The command's result; a non-zero exit does not raise.
+        """
+        command = render_clone_credentials_command(credentials.server_url, credentials.host_id)
+        return self.run(
+            sandbox_id,
+            f"{HOST_TOKEN_ENV_VAR}={shlex.quote(credentials.token)} {command}",
+            check=False,
+        )
 
     def materialize_workspace(
         self,

@@ -24,6 +24,7 @@ import yaml
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.onboarding.sandboxes import base as base_module
 from omnigent.onboarding.sandboxes.base import (
+    CloneCredentials,
     RemoteCommandResult,
     SandboxGoneError,
     SandboxLauncher,
@@ -382,6 +383,134 @@ def test_start_host_clones_multiple_repos_into_sibling_dirs() -> None:
     assert (
         "git clone --branch dev --single-branch -- https://github.com/org/web /root/workspace/web"
     ) in launcher.commands
+
+
+_PRIVATE_REPO = RepoWorkspace(
+    url="https://github.com/org/private", branch=None, repo_name="private"
+)
+
+
+class _CloneCredentialsLauncher(_RecordingLauncher):
+    """Recording launcher whose clone-credential step exits with *returncode*."""
+
+    def __init__(self, returncode: int = 0, output: str = "") -> None:
+        super().__init__()
+        self._wire_result = RemoteCommandResult(returncode=returncode, stdout=output, stderr="")
+
+    def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
+        if "configure_clone_credentials" in command:
+            self.commands.append(command)
+            return self._wire_result
+        return super().run(sandbox_id, command, check=check)
+
+
+def _start_with_private_repo(launcher: SandboxLauncher) -> str:
+    return launcher.start_host(
+        "sb-1",
+        token="tok-secret-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv.example",
+        repos=[_PRIVATE_REPO],
+    )
+
+
+def test_start_host_wires_github_credentials_before_cloning() -> None:
+    """
+    The exec model clones before ``omnigent host`` starts, and the host is what
+    installs git's per-user GitHub broker. So ``start_host`` wires the broker
+    first; otherwise a linked owner's private repo clones with no credentials.
+    """
+    launcher = _CloneCredentialsLauncher()
+
+    assert _start_with_private_repo(launcher) == "/root/workspace/private"
+
+    [wire] = [c for c in launcher.commands if "configure_clone_credentials" in c]
+    [clone] = [c for c in launcher.commands if c.startswith("git clone")]
+    assert launcher.commands.index(wire) < launcher.commands.index(clone)
+    assert wire.startswith("OMNIGENT_HOST_TOKEN=tok-secret-123 python3 -Ic ")
+    assert "'https://srv.example'" in wire and "'host_abc'" in wire
+
+
+def test_start_host_without_repos_skips_github_credentials() -> None:
+    """No clone, nothing to authenticate: the host wires git itself on startup."""
+    launcher = _CloneCredentialsLauncher()
+
+    launcher.start_host(
+        "sb-1",
+        token="tok-secret-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv.example",
+    )
+
+    assert not any("configure_clone_credentials" in c for c in launcher.commands)
+
+
+def test_start_host_clones_with_image_credentials_when_github_not_linked() -> None:
+    """
+    Exit 10 means the server confirmed the owner has not linked GitHub. The
+    clone still runs, on the image's ambient helper (e.g. a shared
+    ``$GIT_TOKEN``), so shared-token deployments keep working.
+    """
+    launcher = _CloneCredentialsLauncher(returncode=10)
+
+    assert _start_with_private_repo(launcher) == "/root/workspace/private"
+    assert any(c.startswith("git clone") for c in launcher.commands)
+
+
+def test_start_host_aborts_before_cloning_when_github_wiring_fails() -> None:
+    """
+    Any other failure aborts the launch, as in Kubernetes workspace prep:
+    cloning anyway could clone a linked owner's private repo under the shared
+    identity. The error names the cause without echoing the launch token.
+    """
+    launcher = _CloneCredentialsLauncher(
+        returncode=1,
+        output="Traceback ...\nModuleNotFoundError: tok-secret-123 No module named 'omnigent'\n",
+    )
+
+    with pytest.raises(click.ClickException) as caught:
+        _start_with_private_repo(launcher)
+
+    assert "could not set up GitHub credentials" in caught.value.message
+    assert "No module named 'omnigent'" in caught.value.message
+    assert "tok-secret-123" not in caught.value.message
+    assert not any(c.startswith("git clone") for c in launcher.commands)
+    assert not launcher.backgrounded
+
+
+@pytest.mark.parametrize("error_type", [click.ClickException, SandboxGoneError])
+def test_github_wiring_provider_error_redacts_the_token(
+    error_type: type[click.ClickException],
+) -> None:
+    """A provider error echoing the wiring command keeps its type and drops the token."""
+
+    class _FailingWireLauncher(_RecordingLauncher):
+        def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
+            if "configure_clone_credentials" in command:
+                raise error_type(f"Remote command failed (exit 1): {command}")
+            return super().run(sandbox_id, command, check=check)
+
+    with pytest.raises(error_type) as caught:
+        _start_with_private_repo(_FailingWireLauncher())
+
+    assert "OMNIGENT_HOST_TOKEN=[redacted]" in caught.value.message
+    rendered = "".join(traceback.format_exception(caught.value)) + repr(caught.value)
+    assert "tok-secret-123" not in rendered
+
+
+def test_clone_credentials_repr_hides_the_token() -> None:
+    """The launch token never lands in logs through a dataclass repr."""
+    assert "tok-secret-123" not in repr(CloneCredentials("https://s", "h", "tok-secret-123"))
+
+
+@pytest.mark.parametrize("field", ["server_url", "host_id", "token"])
+def test_clone_credentials_rejects_empty_fields(field: str) -> None:
+    """Each field is needed to fetch the credential, and an empty token breaks redaction."""
+    values = {"server_url": "https://s", "host_id": "h", "token": "t"} | {field: ""}
+    with pytest.raises(ValueError, match=field):
+        CloneCredentials(**values)
 
 
 def test_materialize_workspace_override_resolves_local_checkout_without_cloning() -> None:
