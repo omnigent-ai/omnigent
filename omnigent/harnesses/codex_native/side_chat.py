@@ -109,6 +109,51 @@ def unregister_side_chat_forwarder(bridge_dir: Path, codex_client: CodexAppServe
         _side_chat_forwarders.pop(bridge_dir)
 
 
+def _side_chat_thread_id(child: _JsonObject, parent_session_id: str | None) -> str | None:
+    """The Codex thread of *child* when it is a side chat of *parent_session_id*."""
+    labels = child.get("labels", {})
+    thread_id = labels.get("omnigent.codex_native.subagent_thread_id")
+    if (
+        child.get("kind") != "sub_agent"
+        or child.get("parent_session_id") != parent_session_id
+        or labels.get("omnigent.wrapper") != "codex-native-ui-subagent"
+        or not is_side_chat_child(labels)
+        or not isinstance(thread_id, str)
+        or not thread_id
+    ):
+        return None
+    return thread_id
+
+
+async def side_chat_session_for_thread(parent_session_id: str, thread_id: str) -> str | None:
+    """
+    Return the side chat session that runs *thread_id* under *parent_session_id*.
+
+    :param parent_session_id: Parent Omnigent session id, e.g. ``"conv_parent"``.
+    :param thread_id: Codex thread that made a tool call, e.g. ``"thread_side"``.
+    :returns: The side chat's session id, or ``None`` for the parent's own
+        thread, a spawned sub-agent, or a thread no parent forwarder maps.
+    """
+    from omnigent.harnesses.claude_native.bridge import url_component
+
+    for active in list(_side_chat_forwarders.values()):
+        if active.state.parent_session_id != parent_session_id:
+            continue
+        child_session_id = active.state.session_for_child_thread(thread_id)
+        if child_session_id is not None:
+            break
+    else:
+        return None
+    child_path = f"/v1/sessions/{url_component(child_session_id)}"
+    response = await wait_out_rate_limits(
+        lambda: active.ap_client.get(child_path, params={"include_usage": "false"})
+    )
+    response.raise_for_status()
+    if _side_chat_thread_id(response.json(), parent_session_id) != thread_id:
+        return None
+    return child_session_id
+
+
 async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
     """Restore a saved side chat on its parent's existing forwarder connection."""
     from omnigent.harnesses.claude_native.bridge import url_component
@@ -135,16 +180,8 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
         )
         response.raise_for_status()
         child = response.json()
-        labels = child.get("labels", {})
-        thread_id = labels.get("omnigent.codex_native.subagent_thread_id")
-        if (
-            child.get("kind") != "sub_agent"
-            or child.get("parent_session_id") != active.state.parent_session_id
-            or labels.get("omnigent.wrapper") != "codex-native-ui-subagent"
-            or not is_side_chat_child(labels)
-            or not isinstance(thread_id, str)
-            or not thread_id
-        ):
+        thread_id = _side_chat_thread_id(child, active.state.parent_session_id)
+        if thread_id is None:
             raise SideChatValidationError(
                 "This session is not a side chat of the active Codex parent."
             )

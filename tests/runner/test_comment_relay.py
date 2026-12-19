@@ -1135,6 +1135,80 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
 
 
 @pytest.mark.asyncio
+async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
+    relay_env: _RelayEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex side chat's ``sys_session_message`` runs as the side chat, not its parent.
+
+    Side chats share the parent's relay, so the server would otherwise see the
+    parent messaging itself. Other tools and unmatched threads keep the parent.
+    """
+    from omnigent.harnesses.codex_native import forwarder, side_chat
+
+    callers: list[tuple[str, str]] = []
+
+    class CallerProbe:
+        def __init__(self, session_id: str, *_args: Any, **_kwargs: Any) -> None:
+            self.session_id = session_id
+
+        async def call_tool(self, _spec: Any, name: str, _arguments: Any) -> str:
+            callers.append((name, self.session_id))
+            return "{}"
+
+    monkeypatch.setattr("omnigent.runner.app.ProxyMcpManager", CallerProbe)
+    resp = await _launch_terminal(relay_env.client, relay_env.session_id, bridge_inject_dir=True)
+    assert resp.status_code == 200, resp.text
+    parent = relay_env.session_id
+    side_chat_row = {
+        "kind": "sub_agent",
+        "parent_session_id": parent,
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": "thread_side",
+            "omnigent.codex_native.agent_nickname": "Side chat",
+        },
+    }
+    state = forwarder._CodexForwarderState(parent_session_id=parent)
+    state.note_child_thread("thread_side", "conv_side")
+    codex_client = Mock()
+
+    async def call_from(thread_id: str | None, name: str) -> None:
+        params: dict[str, Any] = {"name": name, "arguments": {"session_id": parent}}
+        if thread_id is not None:
+            params["_meta"] = {"threadId": thread_id}
+        result = await asyncio.to_thread(bridge._call_mcp_tool, params, relay_env.bridge_dir)
+        assert "isError" not in result, result
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=side_chat_row)),
+        base_url="http://server",
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            relay_env.bridge_dir,
+            codex_client=codex_client,
+            ap_client=ap_client,
+            forwarder_state=state,
+        )
+        try:
+            for thread_id, name in (
+                ("thread_side", "sys_session_message"),
+                (None, "sys_session_message"),
+                ("thread_parent", "sys_session_message"),
+                ("thread_side", "list_comments"),
+            ):
+                await call_from(thread_id, name)
+        finally:
+            side_chat.unregister_side_chat_forwarder(relay_env.bridge_dir, codex_client)
+
+    assert callers == [
+        ("sys_session_message", "conv_side"),
+        ("sys_session_message", parent),
+        ("sys_session_message", parent),
+        ("list_comments", parent),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_terminal_launch_writes_session_id_into_tool_relay_json(
     relay_env: _RelayEnv,
 ) -> None:
