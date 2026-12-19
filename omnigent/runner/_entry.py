@@ -2357,6 +2357,10 @@ def create_app(
             run_subagent_launch_reaper(
                 mark_terminal=app.state.mark_subagent_terminal_and_wake,
                 reconcile_pending=app.state.reconcile_pending_subagent_results,
+                # Lets the sweep ask the server before it fails an expired
+                # dispatch, so a lost start acknowledgment no longer reports a
+                # live child as failed.
+                child_states=app.state.subagent_child_dispatch_states,
             ),
             name="runner-subagent-launch-reaper",
         )
