@@ -99,8 +99,9 @@ def require_owned_session(
     check uses the same label projection. With *owner_private*, *grant_page_limit*
     bounds the read of each session's grants, counting a session with more as shared.
     A *grant_cache* holds *user_id*'s owner-check grants by session within one request.
-    *checked_project_id* skips the project-input check only for the requested session when
-    its project was checked in this request. Parents and side-chat sources are checked separately.
+    *checked_project_id* names a project verified in this request not to share input with
+    others. It applies only to the requested session; parents and side-chat sources are checked
+    separately.
     """
     if label_keys is not None:
         label_keys = tuple(

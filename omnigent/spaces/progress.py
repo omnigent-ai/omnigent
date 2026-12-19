@@ -367,8 +367,8 @@ class SessionStateReader:
         :param can_take_home: The same test for a conversation already loaded with the labels
             :meth:`home_eligible` needs, on a bounded read. ``None`` falls back to
             ``can_take_actions``.
-        :param can_take_actions_with_project: The action check with a project whose input policy
-            was checked by the same request. ``None`` falls back to ``can_take_actions``.
+        :param can_take_actions_with_project: The action check with a project verified by this
+            request not to share input with others. ``None`` falls back to ``can_take_actions``.
         """
         self._store = conversation_store
         self._can_read = can_read
