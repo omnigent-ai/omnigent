@@ -223,9 +223,10 @@ class _FakeFileSystem:
 
 @dataclass
 class _LifecyclePolicy:
-    """Stands in for ``daytona.v2.SandboxLifecycle``: the stop timer's length."""
+    """Stands in for ``daytona.v2.SandboxLifecycle``: the stop and idle timer lengths."""
 
     timeout_seconds: int | None
+    idle_expiry_seconds: int | None = None
 
 
 @dataclass
@@ -285,12 +286,17 @@ class _FakeSandbox:
         self.stop_calls.append(timeout)
         self._settle("stopped")
 
-    def update_lifecycle_policy(self, *, timeout_seconds: int) -> None:
+    def update_lifecycle_policy(
+        self, *, timeout_seconds: int, idle_expiry_seconds: int | None = None
+    ) -> None:
         """Record the re-anchored lifetime timeout."""
         if self.lifecycle_raises is not None:
             raise self.lifecycle_raises
         self.lifecycle_updates.append(timeout_seconds)
-        self.lifecycle_policy = _LifecyclePolicy(timeout_seconds)
+        idle = self.lifecycle_policy.idle_expiry_seconds if self.lifecycle_policy else None
+        self.lifecycle_policy = _LifecyclePolicy(
+            timeout_seconds, idle if idle_expiry_seconds is None else idle_expiry_seconds
+        )
 
     def reset_idle_timer(self) -> None:
         """Record the idle-clock reset."""
@@ -381,7 +387,10 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
             sandbox = _FakeSandbox(f"sbx-new-{len(state.create_calls)}", state.created_state)
             policy = options.get("lifecycle_policy")
             if isinstance(policy, dict):
-                sandbox.lifecycle_policy = _LifecyclePolicy(policy["timeout_seconds"])
+                idle = policy.get("idle_expiry_seconds")
+                sandbox.lifecycle_policy = _LifecyclePolicy(
+                    policy["timeout_seconds"], idle if idle != _DISABLED else None
+                )
             state.sandboxes[sandbox.id] = sandbox
             return sandbox
 
@@ -444,6 +453,7 @@ def fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
         "DAYTONA_TARGET",
         "DAYTONA_API_URL",
         "DAYTONA_SERVER_URL",
+        "OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S",
     ):
         monkeypatch.delenv(name, raising=False)
     return _install_fake_daytona(monkeypatch)
@@ -1350,24 +1360,47 @@ def test_keep_alive_re_anchors_the_stop_timer(
     assert sandbox.idle_resets == 1
 
 
-def test_keep_alive_keeps_the_sandbox_stop_timer_after_a_config_change(
+@pytest.mark.parametrize(
+    ("created", "keepalive_interval_s", "expected"),
+    [
+        # auto_stop_minutes later raised to 60: the sandbox keeps its 20 minutes,
+        # or its 30-minute idle delete would come due before a 60-minute stop.
+        ((20, 10), None, _LifecyclePolicy(1200, 1800)),
+        # A 30-minute keepalive raises the 20-minute stop to 60 minutes, and the
+        # delete moves with it.
+        ((20, 10), "1800", _LifecyclePolicy(3600, 4200)),
+        ((20, None), "1800", _LifecyclePolicy(3600, None)),
+        # Already at least twice the interval: never shortened.
+        ((75, 10), "1800", _LifecyclePolicy(4500, 5100)),
+    ],
+    ids=["config-change", "slower-keepalive", "slower-keepalive-no-delete", "already-safe"],
+)
+def test_keep_alive_keeps_existing_sandbox_timers_consistent(
     fake_daytona: _FakeDaytonaState,
+    monkeypatch: pytest.MonkeyPatch,
+    created: tuple[int, int | None],
+    keepalive_interval_s: str | None,
+    expected: _LifecyclePolicy,
 ) -> None:
     """
-    A sandbox created with a 20-minute stop and a delete 10 minutes later keeps
-    its 20 minutes when the server's ``auto_stop_minutes`` later becomes 60.
-    Re-anchoring to 60 would leave its 30-minute idle delete due first, and
-    Daytona deletes idle sandboxes even while they run.
+    Keepalive restarts an existing sandbox's timers with the lengths it was
+    created with, whatever the server's ``auto_stop_minutes`` is now, except
+    that a stop timer the keepalive would outrun is raised to twice the
+    interval, with the delete moved by the same amount. Daytona deletes idle
+    sandboxes even while they run, so the delete must never come first.
     """
-    sandbox_id = DaytonaSandboxLauncher(auto_stop_minutes=20, auto_delete_interval=10).provision(
-        "a"
-    )
+    auto_stop_minutes, auto_delete_interval = created
+    sandbox_id = DaytonaSandboxLauncher(
+        auto_stop_minutes=auto_stop_minutes, auto_delete_interval=auto_delete_interval
+    ).provision("a")
+    if keepalive_interval_s is not None:
+        monkeypatch.setenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", keepalive_interval_s)
 
     reconfigured = DaytonaSandboxLauncher(auto_stop_minutes=60, auto_delete_interval=10)
     assert reconfigured.keep_alive(sandbox_id) is None
 
     sandbox = fake_daytona.sandboxes[sandbox_id]
-    assert sandbox.lifecycle_updates == [1200]
+    assert sandbox.lifecycle_policy == expected
     assert sandbox.idle_resets == 1
 
 
