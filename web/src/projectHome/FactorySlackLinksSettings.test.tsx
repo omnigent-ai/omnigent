@@ -74,7 +74,7 @@ describe("FactorySlackLinksSettings", () => {
       target: { value: "C0EXAMPLE" },
     });
     const privacy =
-      "Anyone who can see this project’s board can open its Lead session and read the Slack messages it receives from this channel, including who sent them. Only messages that @mention the bot, and replies in those threads, are forwarded.";
+      "Anyone who can see this project’s board can open its Lead session and read the Slack messages it receives from this channel, including who sent them. The bot forwards messages that @mention it, and replies in those threads.";
     const linkButton = screen.getByRole("button", { name: "Link channel" });
     expect(screen.getByText(privacy).closest("[role=note]")?.nextElementSibling).toContainElement(
       linkButton,

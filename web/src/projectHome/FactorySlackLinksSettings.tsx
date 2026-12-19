@@ -480,8 +480,8 @@ function EnabledSlackLinksSettings({
             <InfoIcon />
             <AlertDescription>
               Anyone who can see this project’s board can open its Lead session and read the Slack
-              messages it receives from this channel, including who sent them. Only messages that
-              @mention the bot, and replies in those threads, are forwarded.
+              messages it receives from this channel, including who sent them. The bot forwards
+              messages that @mention it, and replies in those threads.
             </AlertDescription>
           </Alert>
           <div>
