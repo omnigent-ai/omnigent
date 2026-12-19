@@ -13,6 +13,7 @@ import {
   filterConversations,
   getConversationIconKind,
   groupConversations,
+  groupSidebarFolderConversations,
   getConversationAgentType,
   customSortOrder,
   isSharedAutomationRun,
@@ -1227,5 +1228,99 @@ describe("automation runs shared with the viewer", () => {
     expect(withAutomationFolder(projects, false, false)).toBe(projects);
     const existing = [{ id: null, name: "Omnigent Automation" }];
     expect(withAutomationFolder(existing, true, false)).toBe(existing);
+  });
+});
+
+describe("groupSidebarFolderConversations", () => {
+  const folders = [
+    { id: "project_b", name: "Beta" },
+    { id: "project_a", name: "Alpha" },
+    { id: null, name: "Legacy" },
+    { id: null, name: "Omnigent Automation", placeholder: true },
+    { id: "empty", name: "Empty" },
+  ];
+  const row = (id: string, fields: Partial<Conversation> = {}): Conversation => ({
+    ...conversation(id, id, new Date(0)),
+    ...fields,
+  });
+
+  it.each([
+    ["owner@example.test", false],
+    ["owner@example.test", true],
+    [null, false],
+    [null, true],
+  ] as const)(
+    "preserves membership and order for viewer %s, shared runs %s",
+    (viewerId, shared) => {
+      const rows = [
+        row("by_id", { project_id: "project_a" }),
+        row("by_label", { labels: { omni_project: "Legacy" } }),
+        row("both", { project_id: "project_a", labels: { omni_project: "Alpha" } }),
+        row("different", { project_id: "project_b", labels: { omni_project: "Alpha" } }),
+        row("owned", { owner: "owner@example.test", labels: { omni_project: "Beta" } }),
+        row("shared", { owner: "other@example.test", project_id: "project_a" }),
+        row("run", {
+          owner: "other@example.test",
+          project_id: "project_b",
+          labels: {
+            omni_project: "Alpha",
+            "omnigent.scheduled_task_origin": "automation",
+            "omnigent.scheduled_task_initial_run": "run",
+          },
+        }),
+        row("launched", {
+          owner: "other@example.test",
+          labels: { "omnigent.scheduled_task_launch": "automation" },
+        }),
+        row("forked_run", {
+          owner: "other@example.test",
+          labels: { "omnigent.scheduled_task_origin": "automation" },
+        }),
+        row("unknown", { project_id: "missing", labels: { omni_project: "Missing" } }),
+        row("unfiled"),
+      ];
+      const grouped = groupSidebarFolderConversations(folders, rows, viewerId, shared);
+      expect(grouped).toEqual(
+        folders.map((folder) => ({
+          folder,
+          conversations: rows.filter((session) =>
+            sessionInSidebarFolder(session, folder, viewerId, shared),
+          ),
+        })),
+      );
+      for (let index = 0; index < folders.length; index += 1)
+        expect(grouped[index].folder).toBe(folders[index]);
+      for (const group of grouped)
+        for (const session of group.conversations) expect(rows).toContain(session);
+    },
+  );
+
+  it("keeps empty folders and supports an empty folder list or session window", () => {
+    expect(groupSidebarFolderConversations(folders, [], null, false)).toEqual(
+      folders.map((folder) => ({ folder, conversations: [] })),
+    );
+    expect(groupSidebarFolderConversations([], [row("session")], null, true)).toEqual([]);
+  });
+
+  it("reads membership a bounded number of times as project and session counts grow", () => {
+    const count = 1000;
+    const projects = Array.from({ length: count }, (_, index) => ({
+      id: `project_${index}`,
+      name: `Project ${index}`,
+    }));
+    let projectIdReads = 0;
+    const rows = projects.map((project, index) =>
+      Object.defineProperty(row(`session_${index}`), "project_id", {
+        get: () => {
+          projectIdReads += 1;
+          return project.id;
+        },
+      }),
+    );
+    const grouped = groupSidebarFolderConversations(projects, rows, null, true);
+    expect(grouped.map((group) => group.conversations.map((session) => session.id))).toEqual(
+      rows.map((session) => [session.id]),
+    );
+    expect(projectIdReads).toBeLessThanOrEqual(2 * count);
   });
 });
