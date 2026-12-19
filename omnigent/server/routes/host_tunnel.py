@@ -108,7 +108,9 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import (
+    DeploymentGate,
     HarnessInstallGate,
+    deployment_gate_enabled,
     harness_install_enabled,
     import_progress_enabled,
 )
@@ -196,6 +198,7 @@ def create_host_tunnel_router(
     harness_install: HarnessInstallGate = False,
     sandbox_config: ManagedSandboxDeployment | None = None,
     chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
 ) -> APIRouter:
     """Build the router hosting the ``/hosts/{id}/tunnel`` WS endpoint.
 
@@ -246,6 +249,8 @@ def create_host_tunnel_router(
     :param chrome_profile_setup: The Chrome browser profile setup sent once on
         connect to hosts advertising ``CAP_CHROME_PROFILE_SETUP``. ``None``
         sends nothing, so hosts fall back to their own environment.
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
+        resolved in each connection's request scope after its hello.
     :returns: A FastAPI router with the host tunnel endpoint.
     """
     from omnigent.server.auth import local_single_user_enabled
@@ -532,6 +537,9 @@ def create_host_tunnel_router(
                 and (
                     chrome_profile_setup.guides_sign_in
                     or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
+                )
+                and deployment_gate_enabled(
+                    chrome_browser_profile_setup_enabled, "chrome_browser_profile_setup"
                 )
             ):
                 # Queued ahead of any launch, so every runner the host spawns gets it.

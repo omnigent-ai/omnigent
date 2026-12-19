@@ -1410,7 +1410,7 @@ export function SpaceFrame({
                 const bridge = bridgeRef.current;
                 if (!bridge) return;
                 if (frame.kind === "snapshot") {
-                  bridge.deliverSnapshot(frame.collections);
+                  bridge.deliverSnapshot(frame.collections, frame.partial);
                 } else if (frame.kind === "changed") {
                   bridge.deliverChanges(Object.keys(frame.changed), false, frame.changed);
                 } else if (frame.kind === "resync") {

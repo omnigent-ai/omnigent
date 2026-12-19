@@ -1,8 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { factoryKeys } from "@/lib/factoryApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
-import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { showFactoryProject, watchTicketActivity } from "@/lib/ticketActivityUpdates";
+
+/** Set the board route before its ticket effects subscribe. */
+export function useFactoryUpdatesProject(projectId: string | null) {
+  const info = useServerInfo();
+  const enabled = info !== "loading" && info.factory_project_updates === true;
+  useLayoutEffect(() => {
+    if (!enabled || !projectId) return;
+    return showFactoryProject(projectId);
+  }, [enabled, projectId]);
+}
 
 interface PushState {
   key: string;

@@ -176,6 +176,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
+from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_worktree import CreatedWorktree
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
@@ -376,7 +377,11 @@ from omnigent.server.session_instructions import (
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
-from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+from omnigent.server.startup_inputs import (
+    ManagedStartupInputs,
+    StartupInputContext,
+    failed_managed_launch_reason,
+)
 from omnigent.spec.types import (
     AgentSpec,
     Phase,
@@ -392,6 +397,9 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
+    STARTUP_FAILURE_DETAIL_LABEL_KEYS,
+    STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
@@ -7905,6 +7913,8 @@ def _start_managed_launch_task(
     """
     # Read before the launch settles, which forgets a superseded entry.
     entry = tracker.get(session_id)
+    if entry is not None:
+        entry.move_claim = held_runner_id
     superseded_note = (
         "The message wasn't sent: the session's move to a new sandbox was cancelled "
         "before the sandbox was ready. Send it again."
@@ -8115,6 +8125,13 @@ def _start_managed_launch_task(
             await settle(await hold_to_settle(), record_failure(failed.error))
 
     launch_task = asyncio.create_task(launch_and_record_failure())
+    if entry is not None and startup is not None:
+        entry.settlement_pending = True
+
+        def settlement_done(_task: asyncio.Task[None], attempt: ManagedLaunch = entry) -> None:
+            attempt.settlement_pending = False
+
+        launch_task.add_done_callback(settlement_done)
     _managed_launch_tasks.add(launch_task)
     _unbound_managed_launch_tasks.add(launch_task)
     launch_task.add_done_callback(_managed_launch_tasks.discard)
@@ -8455,8 +8472,21 @@ class ManagedLaunchWaitTimeoutError(OmnigentError):
         self.provider_hint = provider_hint
 
 
+def _managed_launch_failed(reason: str) -> OmnigentError:
+    """Report the current unbound failure, including legacy launches without detail."""
+    return OmnigentError(
+        LAUNCH_FAILED_MESSAGE_PREFIX
+        + (f": {reason}" if reason else "; choose a sandbox to try again."),
+        code=ErrorCode.MANAGED_LAUNCH_FAILED,
+    )
+
+
 async def _await_settled_managed_launch(
-    launch: ManagedLaunch, *, timeout_s: float | None = None
+    launch: ManagedLaunch,
+    conv: Conversation | None = None,
+    conversation_store: ConversationStore | None = None,
+    *,
+    timeout_s: float | None = None,
 ) -> None:
     """
     Block until a managed launch settles, raising its failure.
@@ -8470,10 +8500,14 @@ async def _await_settled_managed_launch(
     with the provider's recovery guidance when it offers some.
 
     :param launch: The session's tracker entry.
+    :param conv: Session as read before the wait, or ``None`` for a wake-only wait.
+    :param conversation_store: Store to check for a newer binding or startup claim on
+        failure, omitted for a wake-only wait.
     :param timeout_s: The wait's budget, or ``None`` for the rendezvous budget.
     :raises ManagedLaunchWaitTimeoutError: 503 when the launch is still
         running at the timeout.
-    :raises OmnigentError: 503 when the launch failed.
+    :raises OmnigentError: 503 for a wake or superseded failure, 409 for the current
+        unbound failure, or 404 if the session was deleted.
     """
     from omnigent.server.managed_hosts import (
         MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
@@ -8498,11 +8532,30 @@ async def _await_settled_managed_launch(
         # Provider advice can outlast the launch; its settled outcome takes precedence.
         if not launch.settled.is_set():
             raise ManagedLaunchWaitTimeoutError(message, provider_hint=hint) from None
-    if launch.error is not None:
+    if launch.error is None:
+        return
+    if conv is None or conv.host_id is not None or conversation_store is None:
         raise OmnigentError(
             f"{LAUNCH_FAILED_MESSAGE_PREFIX}: {launch.error}",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
+
+    # Another replica can replace the attempt while this waiter is parked.
+    current = await asyncio.to_thread(
+        conversation_store.get_conversation,
+        conv.id,
+        label_keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS),
+    )
+    if current is None:
+        raise _session_not_found()
+    if (reason := failed_managed_launch_reason(current)) is not None:
+        raise _managed_launch_failed(reason)
+    if launch.owns_startup_failure(current):
+        raise _managed_launch_failed(launch.error)
+    raise OmnigentError(
+        "The session's sandbox changed while starting. Try again.",
+        code=ErrorCode.RUNNER_UNAVAILABLE,
+    )
 
 
 async def _get_runner_client_for_resource_access(
@@ -12171,21 +12224,16 @@ def _require_declared_subagent(
     """
     Reject a ``sub_agent_name`` the parent's spec does not declare.
 
-    ``POST /v1/sessions`` persists ``sub_agent_name`` verbatim, and no
-    downstream spec-swap site rejects an unresolvable one: each warns and
-    runs the session against the PARENT spec instead. An undeclared name
-    would therefore be stored once and answered by the parent for the
-    session's whole life, with a warning as the only sign. This gate rejects
-    it up front, before any row is persisted, mirroring normal dispatch
-    (``tool_dispatch`` rejects an undeclared ``agent``) and the
-    ``AGENTSPEC.md`` contract that unlisted names are rejected.
+    ``POST /v1/sessions`` persists ``sub_agent_name`` verbatim. The runner
+    refuses an unresolvable name with ``sub_agent_unresolved`` on every
+    turn, so this gate rejects it up front instead, before any row is
+    persisted, mirroring normal dispatch (``tool_dispatch`` rejects an
+    undeclared ``agent``) and the ``AGENTSPEC.md`` contract that unlisted
+    names are rejected.
 
-    It narrows, but does not bound, what can reach the downstream fallback.
     The check runs only when the bundle LOADS and the name is positively
     absent: with no agent cache, or on any load failure, it returns without
-    adjudicating, so a never-declared name still reaches a swap site by
-    either route. What the gate guarantees is one direction only — a name
-    this check REJECTED never gets persisted.
+    adjudicating and leaves the refusal to the runner.
 
     :param agent: The parent agent row whose bundle declares the
         sub-agents.
@@ -12204,9 +12252,8 @@ def _require_declared_subagent(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
         ).spec
     except Exception:  # noqa: BLE001
-        # Can't load the bundle -> can't prove the name is undeclared.
-        # Leave it to the runner, which warns and runs the session on the
-        # parent spec, rather than rejecting a create we cannot adjudicate.
+        # Can't load the bundle -> can't prove the name is undeclared. Leave
+        # it to the runner, which refuses an undeclared sub-agent on its turns.
         return
     if _find_spec_by_name(parent_spec, sub_agent_name) is None:
         raise OmnigentError(
@@ -12422,21 +12469,24 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        may carry its predecessor's browser-tool label and copied loop and
+        may carry its predecessor's browser-tool label and copied startup, loop and
         lifecycle attribution labels are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
         return
-    from omnigent.server.startup_inputs import SENT_AT_LABEL
-    from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
+    from omnigent.stores.conversation_store import (
+        STUCK_LABEL_KEY,
+        STUCK_NOTIFIED_LABEL_KEY,
+    )
 
-    if SENT_AT_LABEL in labels:
-        if not at_creation:
-            # The drain holds later saved inputs behind this time, so a client may not set it.
-            raise OmnigentError("Startup send time is server-owned", code=ErrorCode.INVALID_INPUT)
-        # A /clear snapshot taken from an older server still carries the key.
-        del labels[SENT_AT_LABEL]
+    for key in list(labels):
+        normalized_key = key.casefold()
+        if normalized_key == STARTUP_LABEL or normalized_key.startswith(f"{STARTUP_LABEL}."):
+            if not at_creation:
+                raise OmnigentError("Startup state is server-owned", code=ErrorCode.INVALID_INPUT)
+            # Native /clear copies its predecessor's snapshot labels.
+            del labels[key]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
@@ -14442,6 +14492,7 @@ __all__ = [
     "_load_agent_spec_for_session",
     "_load_model_options",
     "_load_model_options_from_host",
+    "_managed_launch_failed",
     "_mcp_error_response",
     "_mcp_input_required_response",
     "_mcp_ok_response",
