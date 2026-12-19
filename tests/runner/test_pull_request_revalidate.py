@@ -17,9 +17,11 @@ from typing import Any
 import pytest
 
 from omnigent.api.workspace.v1alpha1 import workspace_pb2 as pb
+from omnigent.runner import github_lookup
 from omnigent.runner import github_resource as github
 from omnigent.runner import pull_request_metadata as metadata
 from omnigent.runner import pull_request_revalidate as revalidate
+from omnigent.runner.pull_request_errors import PullRequestError
 
 PR = "https://github.com/example-org/example-repo/pull/7"
 OTHER_PR = "https://github.com/example-org/other-repo/pull/8"
@@ -64,6 +66,8 @@ class FakeGitHub:
         self.resources: dict[str, tuple[int, Any, dict[str, str]]] = {}
         self.etags: dict[str, str] = {}
         self.graphql: dict[str, tuple[str | None, str]] = {}
+        # What gh says for every GraphQL query instead, as a rate-limited account's does.
+        self.graphql_limit: tuple[int, str, str] | None = None
         self.calls: list[tuple[list[str], str | None]] = []
         self.puts = 0
         self.delay = 0.0
@@ -147,6 +151,8 @@ class FakeGitHub:
         with open(args[args.index("--input") + 1], encoding="utf-8") as payload:
             sent = json.load(payload)
         variables = sent["variables"]
+        if self.graphql_limit is not None:
+            return self.graphql_limit
         data: dict[str, Any] = {}
         index = 0
         while f"o{index}" in variables:
@@ -331,6 +337,14 @@ def test_the_web_asking_reads_ci_behind_a_304(tmp_path: Path, gh: FakeGitHub) ->
         "state": "passing",
     }
 
+    # Asked with an ETag but no head, a 304 couldn't say which head CI is for: the pull is
+    # read in full, and CI is read for the head it names.
+    headless = row(ask(tmp_path, {PR: known(gh, head_sha="", read_ci=True)}))
+
+    assert "fields" in headless["pull"]
+    assert (headless["ci"]["head_sha"], headless["ci"]["state"]) == (HEAD, "passing")
+    assert gh.requests()[-1] == (pull_endpoint(), None)
+
 
 def test_a_graphql_answer_for_another_head_is_failed_never_taken(
     tmp_path: Path, gh: FakeGitHub
@@ -376,18 +390,42 @@ def test_over_the_graphql_cap_ci_is_deferred_and_never_reads_as_unchanged(
     assert gh.graphql_calls() == 1
 
 
+_GRAPHQL_LIMITS = {
+    "http 403": (
+        1,
+        '{"message": "API rate limit exceeded for user ID 1."}',
+        "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
+    ),
+    "http 429": (1, '{"message": "Too many requests"}', "gh: Too many requests (HTTP 429)"),
+    "RATE_LIMITED": (
+        1,
+        '{"data": null, "errors": [{"type": "RATE_LIMITED", "message": "API rate limit '
+        'exceeded"}]}',
+        "gh: API rate limit exceeded",
+    ),
+}
+
+
+@pytest.mark.parametrize("limit", ["pull", *_GRAPHQL_LIMITS])
 def test_a_rate_limited_account_defers_its_ci_read(
-    tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch, limit: str
 ) -> None:
     # One request at a time, so PR's pull answers before the other's limit is hit.
     monkeypatch.setattr(
         github._config, "github_pull_request_metadata_limits", lambda: {"concurrent_requests": 1}
     )
     second = "https://github.com/example-org/example-repo/pull/8"
-    limited = {"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000"}
-    gh.put(
-        pull_endpoint(number=8), {"message": "API rate limit exceeded"}, code=403, headers=limited
-    )
+    gh.put(pull_endpoint(number=8), pull_body(url=second, number=8))
+    if limit == "pull":
+        limited = {"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000"}
+        gh.put(
+            pull_endpoint(number=8),
+            {"message": "API rate limit exceeded"},
+            code=403,
+            headers=limited,
+        )
+    else:
+        gh.graphql_limit = _GRAPHQL_LIMITS[limit]
     gh.graphql[PR] = ("SUCCESS", HEAD)
 
     answer = ask(tmp_path, {PR: known(gh, read_ci=True)}, urls=[PR, second])
@@ -399,7 +437,20 @@ def test_a_rate_limited_account_defers_its_ci_read(
         "deferred": True,
         "rate_limited": True,
     }
-    assert gh.graphql_calls() == 0
+    # The web cools the login down, and no state reads as unchanged.
+    assert answer["rate_limited"] is True
+    assert gh.graphql_calls() == (0 if limit == "pull" else 1)
+
+
+def test_a_rate_limited_graphql_answer_leaves_the_unmarked_list_stats_as_they_were(
+    tmp_path: Path, gh: FakeGitHub
+) -> None:
+    gh.graphql_limit = _GRAPHQL_LIMITS["RATE_LIMITED"]
+
+    with pytest.raises(PullRequestError) as raised:
+        github_lookup.pull_request_list_stats(str(tmp_path), pr_urls=[PR])
+
+    assert type(raised.value) is PullRequestError
 
 
 def test_validators_sent_under_another_spelling_of_the_url_are_used(

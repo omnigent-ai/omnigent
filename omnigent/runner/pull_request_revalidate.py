@@ -374,7 +374,6 @@ def _ci_reason(validators: Any, fields: dict[str, Any] | None) -> str | None:
     if fields is not None and fields["head_sha"] != (validators.head_sha or None):
         return "head_changed"
     if fields is not None and validators.base_ref and fields["base_ref"] != validators.base_ref:
-        # Which checks a base branch requires decides the rollup's state.
         return "base_changed"
     return "asked" if validators.read_ci else None
 
@@ -388,10 +387,12 @@ def _revalidate_row(call: _Call, row: _Row) -> None:
     answer |= {"login": account.login, "account": account.kind}
     read_at = metadata.next_read_at()
     endpoint = f"repos/{reference.repository}/pulls/{reference.number}"
+    # A 304 can't name the head, so CI asked for without one is read behind a full pull.
+    etag = (
+        validators.pull if validators and (validators.head_sha or not validators.read_ci) else ""
+    )
     try:
-        pull = _get(
-            call, account, endpoint, (validators.pull or None) if validators else None, _PULL_JQ
-        )
+        pull = _get(call, account, endpoint, etag or None, _PULL_JQ)
     except Deferred:
         answer |= {"status": "deferred"}
         return
@@ -439,7 +440,9 @@ def _graphql_ci(call: _Call, rows: list[_Row]) -> None:
             for row in group:
                 row.answer["ci"]["deferred"] = True
             continue
-        except RateLimited:
+        except (RateLimited, github_lookup.GraphQLRateLimited):
+            with call.lock:
+                call.rate_limited.add(account.key)
             for row in group:
                 row.answer["ci"] |= {"deferred": True, "rate_limited": True}
             continue

@@ -20,6 +20,7 @@ import json
 import time
 from typing import Any
 
+from omnigent.runner import github_rate_limit
 from omnigent.runner import github_resource as github
 from omnigent.runner.pull_request_errors import InvalidPullRequestInput, PullRequestError
 from omnigent.runner.session_prs import PullRequestRef
@@ -57,11 +58,19 @@ def _query(
 
     :param token: The account to read as; by default gh's active one.
     """
+    _, output, _ = _send(root, host, query, variables, token=token)
+    return _data(output)
+
+
+def _send(
+    root: str, host: str, query: str, variables: dict[str, Any], *, token: str | None
+) -> tuple[int | None, str, str]:
+    """Run one GraphQL query with ``gh``: its exit code, output and error output."""
     deadline = time.monotonic() + github._PR_EDIT_REQUEST_SECONDS
     if (outer := github._gh_deadline.get()) is not None:
         deadline = min(deadline, outer)
     with github._gh_deadline_scope(deadline):
-        _, output, _ = github._pr_json_write(
+        return github._pr_json_write(
             root,
             host=["--hostname", host],
             token=token,
@@ -69,6 +78,10 @@ def _query(
             endpoint="graphql",
             fields={"query": query, "variables": variables},
         )
+
+
+def _data(output: str) -> dict[str, Any]:
+    """A GraphQL answer's ``data``, partial data kept."""
     try:
         response = json.loads(output)
     except ValueError as exc:
@@ -152,6 +165,10 @@ def list_references(pr_urls: list[str]) -> list[PullRequestRef]:
 _CI_FIELDS = "commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }"
 
 
+class GraphQLRateLimited(PullRequestError):
+    """GitHub said the account is rate limited, so the query read nothing."""
+
+
 def ci_rollups(
     root: str, references: list[PullRequestRef], *, token: str | None
 ) -> dict[str, tuple[str | None, str | None]]:
@@ -160,6 +177,7 @@ def ci_rollups(
     :param references: Pull requests on one host.
     :param token: The account to read as.
     :returns: By URL, ``(state, head)``; a pull request GitHub didn't answer for is left out.
+    :raises GraphQLRateLimited: When GitHub, or the host's ``gh``, said the account is limited.
     :raises PullRequestError: When GitHub's answer can't be read.
     """
     declared: list[str] = []
@@ -174,7 +192,10 @@ def ci_rollups(
         )
         variables |= {f"o{index}": owner, f"n{index}": name, f"k{index}": reference.number}
     query = f"query({', '.join(declared)}) {{ {' '.join(parts)} }}"
-    data = _query(root, references[0].host, query, variables, token=token)
+    returncode, output, error = _send(root, references[0].host, query, variables, token=token)
+    if github_rate_limit.classify(returncode, output, error) is not None:
+        raise GraphQLRateLimited(_UNREADABLE)
+    data = _data(output)
     rollups: dict[str, tuple[str | None, str | None]] = {}
     for index, reference in enumerate(references):
         repository = data.get(f"p{index}")
