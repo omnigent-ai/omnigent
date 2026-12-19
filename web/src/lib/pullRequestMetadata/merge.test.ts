@@ -163,20 +163,13 @@ describe("a write", () => {
     expect(item.data.labels).toEqual([{ name: "bug", color: "d73a4a" }]);
   });
 
-  it("drops the ETags of the groups it touches, so no 304 confirms the state before it", () => {
+  it("drops the pull's ETag when it touches its fields, so no 304 confirms the state before it", () => {
     const item = entry();
     applyRead(item, pullAnswer(10, "Before"));
-    applyRead(item, {
-      readAt: 10,
-      data: { reviews: [{ login: "reviewer-user", state: "APPROVED" }] },
-      fields: ["reviews"],
-      validators: [{ group: "reviews", etag: 'W/"reviews-1"', readAt: 10 }],
-    });
 
     applyWrite(item, { requestedReviewers: [] }, 30);
 
     expect(item.validators.pull).toBeUndefined();
-    expect(item.validators.reviews).toBeUndefined();
     expect(applyNotModified(item, { ...PULL_ETAG, readAt: 10 }, 50)).toBe(false);
   });
 });

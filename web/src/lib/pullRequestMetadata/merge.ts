@@ -14,7 +14,7 @@ import {
   type ValidatorGroup,
 } from "./types";
 
-const GROUPS: readonly ValidatorGroup[] = ["pull", "reviews", "checks"];
+const GROUPS: readonly ValidatorGroup[] = ["pull"];
 
 /** A read's answer for one entry: the fields it covers, and the ETags its `200`s brought. */
 export interface ReadAnswer {
@@ -123,16 +123,7 @@ export function applyRead(entry: CatalogEntry, answer: ReadAnswer): boolean {
 }
 
 function sameValidators(left: GroupValidators, right: GroupValidators): boolean {
-  if (left.group !== right.group) return false;
-  if (left.group === "checks" && right.group === "checks") {
-    return (
-      left.headSha === right.headSha &&
-      left.status === right.status &&
-      left.runs.length === right.runs.length &&
-      left.runs.every((etag, index) => etag === right.runs[index])
-    );
-  }
-  return left.group !== "checks" && right.group !== "checks" && left.etag === right.etag;
+  return left.group === right.group && left.etag === right.etag;
 }
 
 /**
@@ -180,8 +171,6 @@ export function applyWrite(
       entry.validators = withoutGroup(entry.validators, group);
     }
   }
-  // A review request changes what the reviews page shows next to it.
-  if (written.includes("reviewers")) entry.validators = withoutGroup(entry.validators, "reviews");
   return true;
 }
 

@@ -18,7 +18,6 @@ export const MAX_TITLE_CHARACTERS = 512;
 export const MAX_REVIEWERS = 20;
 export const MAX_LABELS = 10;
 export const MAX_LABEL_CHARACTERS = 100;
-export const MAX_CHECK_RUN_PAGES = 5;
 export const MAX_ETAG_CHARACTERS = 512;
 
 // A GitHub login, a managed user's with `_` and its enterprise's code, or an app's `[bot]`.
@@ -147,13 +146,7 @@ function validStamp(value: unknown): value is FieldStamp {
 function validValidators(group: ValidatorGroup, value: unknown): value is GroupValidators {
   const validators = record(value);
   if (!validators || validators.group !== group || !isTime(validators.readAt)) return false;
-  if (group !== "checks") return validEntityTag(validators.etag);
-  return (
-    isString(validators.headSha) &&
-    SHA.test(validators.headSha as string) &&
-    list(validators.runs, MAX_CHECK_RUN_PAGES, validEntityTag) &&
-    (validators.status === undefined || validEntityTag(validators.status))
-  );
+  return validEntityTag(validators.etag);
 }
 
 /** Whether `data` names the pull request `pr` keys, on the reader's GitHub host. */
@@ -190,19 +183,14 @@ export function parseStoredEntry(value: unknown): CatalogEntry | null {
   if (
     !validators ||
     !Object.entries(validators).every(
-      ([group, item]) =>
-        (group === "pull" || group === "reviews" || group === "checks") &&
-        validValidators(group, item),
+      ([group, item]) => group === "pull" && validValidators(group, item),
     )
   )
     return null;
   const confirmedAt = record(entry.confirmedAt);
   if (
     !confirmedAt ||
-    !Object.entries(confirmedAt).every(
-      ([group, time]) =>
-        (group === "pull" || group === "reviews" || group === "checks") && isTime(time),
-    )
+    !Object.entries(confirmedAt).every(([group, time]) => group === "pull" && isTime(time))
   )
     return null;
   if (entry.status !== "found" && entry.status !== "missing") return null;

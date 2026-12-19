@@ -82,20 +82,23 @@ export const FIELD_KEYS: Readonly<Record<CatalogField, readonly (keyof PullReque
   refs: ["headSha", "baseSha"],
 };
 
-/** The REST groups a revalidation probes, each with its own ETags. */
-export type ValidatorGroup = "pull" | "reviews" | "checks";
+/**
+ * What a revalidation probes with an ETag: only `pulls/<n>`. CI and reviews have none: CI is
+ * read with GraphQL, reviews only by a cold fill.
+ */
+export type ValidatorGroup = "pull";
 
-/** The fields one group's `200` brings: its ETags stand for exactly these values. */
+/** The fields one group's `200` brings: its ETag stands for exactly these values. */
 export const GROUP_FIELDS: Readonly<Record<ValidatorGroup, readonly CatalogField[]>> = {
   pull: ["title", "state", "author", "reviewers", "labels", "size", "updatedAt", "refs"],
-  reviews: ["reviews"],
-  checks: ["ci"],
 };
 
-/** One group's ETags, and the host `read_at` of the `200` they came with. */
-export type GroupValidators =
-  | { group: "pull" | "reviews"; etag: string; readAt: number }
-  | { group: "checks"; headSha: string; runs: string[]; status?: string; readAt: number };
+/** One group's ETag, and the host `read_at` of the `200` it came with. */
+export interface GroupValidators {
+  group: "pull";
+  etag: string;
+  readAt: number;
+}
 
 export interface FieldStamp {
   /** The host `read_at` (epoch ms) of the read or write that set the field. */
