@@ -6793,6 +6793,25 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=has_more,
         )
 
+    def list_spawn_tree_usage_page(
+        self,
+        root_conversation_id: str,
+        *,
+        limit: int,
+        after: str | None = None,
+    ) -> PagedList[SpawnTreeUsage] | None:
+        """Page the policy-tree walk with no full rows: ids, parents and usage alone.
+
+        Same members as the tree listing, so the roll-up's sums don't change; it
+        just skips the labels and metadata each full row decodes. A subclass the
+        walk doesn't serve gets ``None`` and keeps the full listing.
+        """
+        page = self.list_spawn_tree_for_policy_page(
+            root_conversation_id, full_row_ids=frozenset(), limit=limit, after=after
+        )
+        # With no full-row ids, every member comes back as a SpawnTreeUsage.
+        return cast("PagedList[SpawnTreeUsage] | None", page)
+
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:

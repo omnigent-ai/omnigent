@@ -205,3 +205,42 @@ def test_policy_tree_page_reads_no_labels_for_light_members(tmp_path: Path, spli
                 )
                 assert "ix_conversations_root_conversation_id" in plan, plan
                 assert "TEMP B-TREE" not in plan, plan
+
+
+@_SPLIT
+def test_usage_page_holds_the_tree_listings_members_and_usage(tmp_path: Path, split: bool) -> None:
+    """The usage roll-up's read: the listing's members, archived included, a page at a time.
+
+    A subclass the walk doesn't serve declines it, so the roll-up keeps listing full rows.
+    """
+    store = _store(tmp_path, split)
+    tree = _tree(store)
+    root = tree["root"]
+    listing = store.list_conversations(
+        kind=None, root_conversation_id=root.id, include_archived=True, limit=100
+    ).data
+    rows: list[SpawnTreeUsage] = []
+    after = None
+    while True:
+        page = store.list_spawn_tree_usage_page(root.id, limit=3, after=after)
+        assert page is not None
+        rows.extend(page.data)
+        if not page.has_more:
+            break
+        after = page.last_id
+
+    assert all(isinstance(row, SpawnTreeUsage) for row in rows)
+    assert {row.id: (row.parent_conversation_id, row.session_usage) for row in rows} == {
+        c.id: (c.parent_conversation_id, c.session_usage) for c in listing
+    }
+    assert len(rows) == len(listing) == 7
+    assert tree["archived"].id in {row.id for row in rows}
+
+    class Inherits(SqlAlchemyConversationStore):
+        pass
+
+    inherits = Inherits(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'conversations.db'}" if split else None,
+    )
+    assert inherits.list_spawn_tree_usage_page(root.id, limit=100) is None
