@@ -133,6 +133,7 @@ describe("VoiceLiveClient", () => {
     expect(authenticatedFetch).toHaveBeenLastCalledWith("/v1/voice/sessions/voice", {
       method: "DELETE",
       pinnedRoutingKey: undefined,
+      retryRateLimited: true,
     });
     // Repeated close() is idempotent.
     await client.close();
@@ -285,6 +286,7 @@ describe("VoiceLiveClient", () => {
     expect(authenticatedFetch).toHaveBeenLastCalledWith("/v1/voice/sessions/voice_hang", {
       method: "DELETE",
       pinnedRoutingKey: undefined,
+      retryRateLimited: true,
     });
   });
 

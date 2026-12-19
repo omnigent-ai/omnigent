@@ -36,6 +36,7 @@ from omnigent.server.voice_live import (
 )
 from omnigent.server.voice_stt import VoiceProviderError
 from omnigent.stores.user_settings_store import UserSettingsStore
+from tests._helpers.polling import poll_until_async
 
 
 class _FixedUserAuthProvider:
@@ -1557,7 +1558,7 @@ async def test_live_pre_negotiation_ttl_extension_and_per_user_cap() -> None:
     assert s_alice.snapshot()["expires_in_s"] > 30
 
     # Wait past bob's short pre-negotiation TTL (0.08s): bob expires while alice stays active.
-    await asyncio.sleep(0.15)
+    await poll_until_async(lambda: s_bob.expired, timeout_s=5)
     with pytest.raises(VoiceProviderError) as bob_expired:
         await manager.get_session(s_bob.voice_session_id, actor_user_id="bob")
     assert bob_expired.value.code == "not_found"
@@ -2464,7 +2465,8 @@ async def test_live_connect_hydration_timeout_and_attach_time_observer() -> None
         if len(ws.sent) >= 4:
             break
         await asyncio.sleep(0.01)
-    await asyncio.sleep(0.03)
+    # The duplicate status must coalesce: no fifth frame may arrive in this quiet window.
+    await asyncio.sleep(0.03)  # custom-lint: disable=sleep-then-assert -- negative check
     assert len(ws.sent) == 4
     assert ws.sent[3]["item"]["role"] == "system"
     assert "status: running" in ws.sent[3]["item"]["content"][0]["text"]

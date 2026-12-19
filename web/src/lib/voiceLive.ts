@@ -14,6 +14,7 @@ import { isDatabricksWorkspace, isHostRoutingEnabled, resolveWebSocketUrl } from
 import { authenticatedFetch, resolveSessionHost } from "./identity";
 import { clientRoutingKey, SLICE_KEY_PARAM } from "./routingKey";
 import { getSessionHost, isHostKeyless } from "./sessionHost";
+import { closeReasonRetryAfterMs, noteRateLimited, rateLimitWaitMs } from "./throttleWindow";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 export type VoiceDelegationReceiptStatus =
@@ -205,6 +206,27 @@ export function supportsWebRtcLive(): boolean {
   );
 }
 
+/** A Live sideband socket closed by the server's rate limiter. */
+const RATE_LIMITED_CLOSE_CODE = 1013;
+
+/** Wait out the page's open rate-limit window before dialing a socket. */
+async function waitOutRateLimitWindow(signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  const waitMs = rateLimitWaitMs();
+  if (waitMs <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", cancel);
+      resolve();
+    }, waitMs);
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
 export class VoiceLiveClient {
   readonly voiceSessionId: string;
   private readonly path: string;
@@ -280,6 +302,7 @@ export class VoiceLiveClient {
       headers: { "Content-Type": "application/json" },
       signal: options.signal,
       pinnedRoutingKey: routingKey,
+      retryRateLimited: true,
       body: JSON.stringify({
         target_session_id: options.targetSessionId,
         profile: options.profile,
@@ -397,6 +420,7 @@ export class VoiceLiveClient {
       const url = this.routingKey
         ? `${eventsPath}?${SLICE_KEY_PARAM}=${encodeURIComponent(this.routingKey)}`
         : eventsPath;
+      await waitOutRateLimitWindow(transport.signal);
       const socket = new WebSocket(resolveWebSocketUrl(url, { unkeyed: this.routingKey === null }));
       ws = socket;
       const snapshotReady = new Promise<void>((resolve, reject) => {
@@ -411,6 +435,9 @@ export class VoiceLiveClient {
           drop("Timed out waiting for live voice session snapshot.");
         }, SNAPSHOT_READY_TIMEOUT_MS);
         socket.onclose = (event) => {
+          if (event.code === RATE_LIMITED_CLOSE_CODE) {
+            noteRateLimited(closeReasonRetryAfterMs(event.reason));
+          }
           if (transport.signal.aborted) return;
           drop();
           if (event.code === 1008) callbacks?.onConnectionState?.({ state: "unavailable" });
@@ -590,6 +617,7 @@ export class VoiceLiveClient {
         headers: { "Content-Type": "application/json" },
         signal: transport.signal,
         pinnedRoutingKey: this.routingKey,
+        retryRateLimited: true,
         body: JSON.stringify({ sdp: pc.localDescription?.sdp ?? offer.sdp }),
       });
       if (!response.ok) {
@@ -643,6 +671,8 @@ export class VoiceLiveClient {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       pinnedRoutingKey: this.routingKey,
+      retryRateLimited: true,
+      replaces: `${this.path}:auto_dispatch`,
       body: JSON.stringify({ auto_dispatch: autoDispatch }),
     });
     if (!res.ok) {
@@ -664,7 +694,12 @@ export class VoiceLiveClient {
   async confirmReceipt(receiptId: string): Promise<VoiceDelegationReceipt | null> {
     const res = await authenticatedFetch(
       `${this.path}/receipts/${encodeURIComponent(receiptId)}/confirm`,
-      { method: "POST", pinnedRoutingKey: this.routingKey },
+      {
+        method: "POST",
+        pinnedRoutingKey: this.routingKey,
+        retryRateLimited: true,
+        replaces: `${this.path}:receipt:${receiptId}`,
+      },
     );
     if (!res.ok) {
       throw new VoiceLiveHttpError(
@@ -680,7 +715,12 @@ export class VoiceLiveClient {
   async cancelReceipt(receiptId: string): Promise<VoiceDelegationReceipt | null> {
     const res = await authenticatedFetch(
       `${this.path}/receipts/${encodeURIComponent(receiptId)}/cancel`,
-      { method: "POST", pinnedRoutingKey: this.routingKey },
+      {
+        method: "POST",
+        pinnedRoutingKey: this.routingKey,
+        retryRateLimited: true,
+        replaces: `${this.path}:receipt:${receiptId}`,
+      },
     );
     if (!res.ok) {
       throw new VoiceLiveHttpError(
@@ -700,6 +740,7 @@ export class VoiceLiveClient {
     await authenticatedFetch(this.path, {
       method: "DELETE",
       pinnedRoutingKey: this.routingKey,
+      retryRateLimited: true,
     }).catch(() => {});
   }
 }
