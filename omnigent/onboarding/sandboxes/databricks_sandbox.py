@@ -670,14 +670,12 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             self.run(sandbox_id, self._bootstrap_command)
         # Resumable: always (re)write, so a removed host_config is cleaned up.
         config_write = render_host_config_write_command(host_config or {})
-        # The write shares the workspace exec; with repos that pays for opening the gate.
         workspace_root, host_waits = self._resolve_workspace_root(
             sandbox_id, repos, config_write=config_write
         )
         workspace = workspace_root
         dial_gate = new_host_dial_gate_path() if host_waits else None
         if dial_gate is not None:
-            # The host starts now and dials once the clones below have finished.
             launch_envs[HOST_DIAL_GATE_ENV_VAR] = dial_gate
         else:
             workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)

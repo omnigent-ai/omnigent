@@ -600,15 +600,10 @@ def _connection_refused(exc: BaseException) -> bool:
 # interpreter, so they start once it settles. The cap keeps a slow dial (a
 # credential helper, a distant server) from holding them back for long.
 _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
-# A server-launched host is sent its first runner launch as soon as it
-# registers. Discovery and warm-up wait this long for that launch to arrive, and
-# this long in all for its runner to connect, so they don't share a small sandbox's CPU.
 _FIRST_LAUNCH_ARRIVAL_WAIT_S = 2.0
 _FIRST_RUNNER_HEAD_START_MAX_S = 10.0
 _FIRST_RUNNER_HEAD_START_POLL_S = 0.05
-# How often a host started ahead of its workspace looks for the launcher's go-ahead.
 _DIAL_GATE_POLL_S = 0.05
-# A launcher silent for this long is not coming back; the host then exits.
 _DIAL_GATE_MAX_WAIT_S = 1800.0
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
@@ -1492,9 +1487,7 @@ class HostProcess:
         :param credential_setup: Set once the owner's credentials are applied (see
             :func:`_begin_owner_credential_setup`); ``None`` when nothing is pending.
         """
-        # Server requests wait for this; dialing and registering do not.
         self._credential_setup = credential_setup
-        # Set once background work has waited for the first runner, so it waits only once.
         self._first_runner_head_start_given = False
         self._dial_gate_passed = False
         self._credential_setup_wait: asyncio.Future[bool] | None = None
@@ -2277,7 +2270,6 @@ class HostProcess:
         if setup is None or setup.is_set():
             return
         if self._credential_setup_wait is None:
-            # One waiting thread however many requests arrive during setup.
             self._credential_setup_wait = asyncio.ensure_future(asyncio.to_thread(setup.wait))
         await asyncio.shield(self._credential_setup_wait)
 
@@ -2321,7 +2313,6 @@ class HostProcess:
             return self._launch_failed(
                 frame, self._credentials_rejected_error(), error_category=ErrorCategory.CONFIG
             )
-        # The harness check and the runner's environment both read the owner's credentials.
         await self._wait_for_credential_setup()
         # Refuse to spawn for a harness this machine can't actually run —
         # otherwise the runner starts, the session looks alive, and the
@@ -4650,7 +4641,6 @@ class HostProcess:
         # Discovery runs whether or not the server is reachable, so the next
         # hello can carry its result.
         self._start_capability_discovery()
-        # The model probes below read the owner's Databricks profile too.
         await self._wait_for_credential_setup()
         await self._give_first_runner_a_head_start()
         # The probes' imports take a few hundred ms; load them off the loop so
@@ -4673,7 +4663,6 @@ class HostProcess:
         """
         if self._dial_gate_passed:
             return
-        # A stat of a local path; cheap enough to make on the loop.
         if not _dial_gate_open():
             _print_host_status("Waiting for the workspace to be ready before connecting.")
             deadline = time.monotonic() + _DIAL_GATE_MAX_WAIT_S
@@ -4685,7 +4674,6 @@ class HostProcess:
                 await asyncio.sleep(_DIAL_GATE_POLL_S)
         if _dial_gate_abandoned():
             raise HostConnectError("The launcher could not prepare the workspace.")
-        # Later reconnects must not depend on a file in a temporary directory.
         self._dial_gate_passed = True
 
     async def _give_first_runner_a_head_start(self) -> None:
@@ -5840,7 +5828,6 @@ class HostProcess:
         """Collect startup metadata before registration, with bounded fallback."""
         if self._capabilities_initialized:
             return
-        # The probes read the owner's Databricks profile, and their result is kept.
         await self._wait_for_credential_setup()
         await self._give_first_runner_a_head_start()
         generation = self._capability_generation
@@ -7207,7 +7194,6 @@ class HostProcess:
             # _serve_frames so detached request tasks cannot swallow it.
             self._raise_connection_error(frame)
         if not isinstance(frame, HostLaunchRunnerFrame | HostStopRunnerFrame):
-            # A launch waits inside its lifecycle lock; a stop needs no credentials.
             await self._wait_for_credential_setup()
         if isinstance(frame, HostLaunchRunnerFrame):
             completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -7742,8 +7728,6 @@ def _set_up_owner_credentials(server_url: str, host_id: str) -> None:
     # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
     # model serving and MCP route through their Databricks Unity Gateway.
     configure_host_databricks(server_url, host_id)
-    # The launcher may still be cloning with the git configuration it found;
-    # both brokers have been asked by now, so only the writes wait for it.
     _block_until_dial_gate_opens()
     # GitHub: make the broker git's credential helper, attribute commits to the
     # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
@@ -7805,7 +7789,6 @@ def _serve_identified_host(
     from omnigent.host import crash_reporting
     from omnigent.util.server_url import display_server_url
 
-    # Overlaps the zygote's runner-graph import with the rest of startup.
     zygote = claim_prestarted_runner_zygote()
     credential_setup = _begin_owner_credential_setup(server_url, identity.host_id)
 

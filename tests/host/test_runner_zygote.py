@@ -230,7 +230,6 @@ def test_deferred_graph_keeps_the_zygote_single_threaded() -> None:
     )
     assert result.returncode == 0, result.stderr
     lines = result.stdout.strip().splitlines()
-    # The MCP SDK stays out of the graph a first fork waits for, and is preloaded after.
     assert lines == ["False", "1", "True", "True"], result.stdout
 
 

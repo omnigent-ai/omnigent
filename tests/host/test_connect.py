@@ -11555,7 +11555,6 @@ async def test_background_work_waits_for_a_launched_hosts_first_runner(
     if launch == "connects":
         marker.touch()
     await asyncio.wait_for(waiting, timeout=5)
-    # Given once: a later discovery, e.g. after a reconnect, does not wait again.
     await asyncio.wait_for(host._give_first_runner_a_head_start(), timeout=0.01)
 
 
@@ -11578,7 +11577,6 @@ async def test_host_dials_only_once_its_launcher_opens_the_gate(
     await asyncio.sleep(0.05)
     assert not waiting.done()
 
-    # Credential setup holds its git configuration writes on a thread meanwhile.
     writes_may_begin = asyncio.create_task(
         asyncio.to_thread(host_connect._block_until_dial_gate_opens)
     )
@@ -11589,7 +11587,6 @@ async def test_host_dials_only_once_its_launcher_opens_the_gate(
     await asyncio.wait_for(waiting, timeout=5)
     await asyncio.wait_for(writes_may_begin, timeout=5)
 
-    # A reconnect does not depend on the file still being in its temporary directory.
     gate.unlink()
     await asyncio.wait_for(host._wait_for_dial_gate(), timeout=0.05)
 
@@ -11616,7 +11613,6 @@ async def test_host_exits_when_its_launcher_gives_up_on_the_workspace(
     with pytest.raises(host_connect.HostConnectError, match=message):
         await asyncio.wait_for(host._wait_for_dial_gate(), timeout=5)
 
-    # The credential thread's wait ends with it.
     await asyncio.wait_for(asyncio.to_thread(host_connect._block_until_dial_gate_opens), timeout=5)
 
 

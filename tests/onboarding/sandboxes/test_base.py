@@ -395,8 +395,6 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
     assert order == sorted(order)
     assert launcher.commands[-1] == f"touch {gate}"
     assert stages == ["cloning", "starting"]
-    # The config write shares the workspace exec, so opening the gate makes four
-    # execs, as many as this launch took when the config write had its own.
     config_write = render_host_config_write_command({})
     assert launcher.commands[0].startswith(f"{config_write} >/dev/null && ")
     assert len(launcher.commands) == 4
@@ -549,10 +547,8 @@ def test_workspace_probe_reports_a_waiting_host_and_keeps_the_prepare_status(
     blocked = tmp_path / "file"
     blocked.write_text("")
     assert _run(blocked, python_exit=0).returncode != 0
-    # A failed config write fails the exec, and its output never reads as $HOME.
     assert _run(home, python_exit=0, config_write="false").returncode != 0
     assert _run(home, python_exit=0, config_write="echo noise").stdout.startswith(f"{home}\n")
-    # An empty $HOME leaves the first line empty rather than promoting the mark to it.
     assert _run("", python_exit=0).stdout == "\nhost-waits-for-workspace"
 
 
