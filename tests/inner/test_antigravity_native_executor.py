@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import httpx
 import pytest
 
 import omnigent.inner.antigravity_native_executor as executor_mod
@@ -416,52 +417,126 @@ def test_enqueue_session_message_inject_failure_returns_false(
 
 
 # ---------------------------------------------------------------------------
-# interrupt_session (real interrupt via CancelCascadeSteps)
+# interrupt_session (native foreground invocation)
 # ---------------------------------------------------------------------------
 
 
-def test_interrupt_session_cancels_and_returns_true(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("native_status", "step_status", "reassigned", "expected"),
+    [
+        ("RUNNING", "GENERATING", False, True),
+        ("IDLE", "DONE", False, False),
+        ("RUNNING", "WAITING", False, False),
+        ("RUNNING", "GENERATING", True, False),
+    ],
+)
+def test_interrupt_session_cancels_only_an_owned_running_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    native_status: str,
+    step_status: str,
+    reassigned: bool,
+    expected: bool,
 ) -> None:
-    """
-    ``interrupt_session`` resolves the port + cascade id and cancels, returning True.
-
-    A successful ``cancel_cascade_steps`` against the discovered agy means the
-    running cascade was asked to stop, so the executor reports the interrupt
-    succeeded.
-    """
     _seed_state(tmp_path)
-    seen: dict[str, object] = {}
+    calls = []
 
-    def _resolve_port(conversation_id: str) -> int | None:
-        seen["resolved_for"] = conversation_id
-        return _PORT
+    def _summary(_port: int) -> dict:
+        if reassigned:
+            write_bridge_state(
+                tmp_path,
+                AntigravityNativeBridgeState(
+                    session_id="another-session", conversation_id=_CONVERSATION_ID
+                ),
+            )
+        return {
+            "trajectorySummaries": {
+                _CONVERSATION_ID: {"status": f"CASCADE_RUN_STATUS_{native_status}"}
+            }
+        }
 
-    def _cancel(port: int, cascade_id: str) -> bool:
-        seen["cancel"] = {"port": port, "cascade_id": cascade_id}
+    monkeypatch.setattr(
+        executor_mod,
+        "resolve_language_server_port",
+        lambda cascade: _PORT if cascade == _CONVERSATION_ID else None,
+    )
+    monkeypatch.setattr(
+        executor_mod,
+        "get_trajectory_steps",
+        lambda port, cascade: [{"status": f"CORTEX_STEP_STATUS_{step_status}"}],
+    )
+    monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _summary)
+
+    def _cancel(port: int, cascade: str) -> bool:
+        calls.append((port, cascade))
         return True
 
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", _resolve_port)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is True
-    assert seen["resolved_for"] == _CONVERSATION_ID
-    assert seen["cancel"] == {"port": _PORT, "cascade_id": _CONVERSATION_ID}
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", _cancel)
+    assert asyncio.run(_executor(tmp_path).interrupt_session("main")) is expected
+    assert calls == ([(_PORT, _CONVERSATION_ID)] if expected else [])
+
+
+def test_interrupt_rejects_another_sessions_shared_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_state(tmp_path)
+    monkeypatch.setattr(
+        executor_mod,
+        "resolve_language_server_port",
+        lambda _id: pytest.fail("looked up another session's cascade"),
+    )
+    assert executor_mod.interrupt_active_cascade(tmp_path, "inactive-session") is False
+
+
+@pytest.mark.parametrize(
+    "observation", [httpx.ReadTimeout("timeout"), ValueError("invalid"), [{}]]
+)
+def test_interrupt_rejects_unreadable_native_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observation: object
+) -> None:
+    _seed_state(tmp_path)
+    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _id: _PORT)
+
+    def steps(_port: int, _id: str) -> object:
+        if isinstance(observation, Exception):
+            raise observation
+        return observation
+
+    monkeypatch.setattr(executor_mod, "get_trajectory_steps", steps)
+    monkeypatch.setattr(
+        executor_mod,
+        "cancel_cascade_invocation",
+        lambda *_: pytest.fail("cancelled without steps"),
+    )
+    assert executor_mod.interrupt_active_cascade(tmp_path, None) is False
 
 
 def test_interrupt_session_rpc_failure_returns_false(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    A failed ``cancel_cascade_steps`` makes ``interrupt_session`` return False.
+    A failed ``cancel_cascade_invocation`` makes ``interrupt_session`` return False.
 
-    ``cancel_cascade_steps`` fails open (returns False) on any RPC/transport
+    ``cancel_cascade_invocation`` fails open (returns False) on any RPC/transport
     error, and the executor must honestly relay that the interrupt did not land
     rather than claiming success.
     """
     _seed_state(tmp_path)
     monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _conv: _PORT)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", lambda _port, _cid: False)
+    monkeypatch.setattr(
+        executor_mod,
+        "get_trajectory_steps",
+        lambda _p, _c: [{"status": "CORTEX_STEP_STATUS_GENERATING"}],
+    )
+    monkeypatch.setattr(
+        executor_mod,
+        "get_all_cascade_trajectories",
+        lambda _p: {
+            "trajectorySummaries": {_CONVERSATION_ID: {"status": "CASCADE_RUN_STATUS_RUNNING"}}
+        },
+    )
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", lambda _port, _cid: False)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
 
@@ -483,7 +558,7 @@ def test_interrupt_session_no_port_returns_false(
         return True
 
     monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _conv: None)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", _cancel)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
     assert called["cancel"] is False
@@ -510,7 +585,7 @@ def test_interrupt_session_placeholder_returns_false(
         return True
 
     monkeypatch.setattr(executor_mod, "resolve_language_server_port", _resolve_port)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", _cancel)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
     assert called["cancel"] is False
@@ -531,7 +606,7 @@ def test_interrupt_session_missing_state_returns_false(
         called["cancel"] = True
         return True
 
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", _cancel)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
     assert called["cancel"] is False
