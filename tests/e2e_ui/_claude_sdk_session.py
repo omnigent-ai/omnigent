@@ -13,9 +13,14 @@ CLAUDE_SDK_TEST_MODEL = "claude-sonnet-4-20250514"
 CLAUDE_SDK_TEST_CONTEXT_WINDOW = 200_000
 
 
-def build_claude_sdk_bundle(name: str, mock_llm_server_url: str) -> bytes:
-    """Build a claude-sdk agent bundle that talks to the mock endpoint."""
-    config = {
+def build_claude_sdk_bundle(
+    name: str, mock_llm_server_url: str, *, os_env: dict[str, object] | None = None
+) -> bytes:
+    """Build a claude-sdk agent bundle that talks to the mock endpoint.
+
+    :param os_env: The spec's ``os_env`` block, which gives the agent ``sys_os_*`` tools.
+    """
+    config: dict[str, object] = {
         "name": name,
         "prompt": "You are a terse assistant. Answer in as few words as possible.",
         "executor": {
@@ -29,6 +34,8 @@ def build_claude_sdk_bundle(name: str, mock_llm_server_url: str) -> bytes:
             },
         },
     }
+    if os_env is not None:
+        config["os_env"] = os_env
     return bundle_files({f"{name}.yaml": yaml.safe_dump(config, sort_keys=False).encode()})
 
 
