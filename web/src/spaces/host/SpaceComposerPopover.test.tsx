@@ -4,7 +4,9 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { stubIOSKeyboard } from "@/test/iosKeyboard";
 import {
+  closeSpaceComposerDock,
   openSpaceComposerDock,
+  reopenSpaceComposerDock,
   resetSpaceComposerDock,
   useSpaceComposerDock,
 } from "@/lib/spaceComposerDock";
@@ -331,6 +333,119 @@ describe("the session's composer over a full screen space", () => {
     expect(sheet.style.bottom).toBe("336px");
     setKeyboardHeight(0);
     expect(sheet.style.bottom).toBe("");
+  });
+});
+
+describe("moving the composer over the space", () => {
+  // jsdom lays nothing out: the space is 1000 × 700 and the popover 576 × 200.
+  let AREA = { width: 1000, height: 700 };
+  const SIZE = { width: 576, height: 200 };
+  // The popover re-measures on its observers; a test resizes the space through them.
+  let resized: () => void = () => {};
+  beforeEach(() => {
+    AREA = { width: 1000, height: 700 };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          resized = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => AREA.width);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => AREA.height);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.dataset.testid === "space-composer-popover" ? SIZE.width : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.dataset.testid === "space-composer-popover" ? SIZE.height : 0;
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const popover = () => screen.getByTestId("space-composer-popover");
+  const at = () => ({ left: popover().style.left, top: popover().style.top });
+  const handle = () => screen.getByTestId("space-composer-drag-handle");
+  const dragFrom = (element: Element, by: { x: number; y: number }) => {
+    fireEvent.pointerDown(element, { pointerId: 1, button: 0, clientX: 300, clientY: 300 });
+    fireEvent.pointerMove(handle(), {
+      pointerId: 1,
+      clientX: 300 + by.x,
+      clientY: 300 + by.y,
+    });
+    fireEvent.pointerUp(handle(), { pointerId: 1, clientX: 300 + by.x, clientY: 300 + by.y });
+  };
+  function openByReply() {
+    fillScreen();
+    renderPopover();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    // By the selection: centered under it, kept inside the space.
+    expect(at()).toEqual({ left: "8px", top: "86px" });
+  }
+
+  it("moves by its top row, staying inside the space", () => {
+    openByReply();
+    dragFrom(handle(), { x: 120, y: 200 });
+    expect(at()).toEqual({ left: "128px", top: "286px" });
+    // Past the space's edges it stops at the margin.
+    dragFrom(handle(), { x: 5000, y: 5000 });
+    expect(at()).toEqual({
+      left: `${AREA.width - SIZE.width - 8}px`,
+      top: `${AREA.height - SIZE.height - 8}px`,
+    });
+    // The space shrinks: the moved popover is kept inside it still.
+    AREA = { width: 800, height: 500 };
+    act(() => resized());
+    expect(at()).toEqual({ left: "216px", top: "292px" });
+  });
+
+  it("moves from anywhere on its top row, but not from the row's own button", () => {
+    openByReply();
+    // The row's empty middle, between the keyboard Move control and Exit.
+    dragFrom(handle().querySelector(":scope > span")!, { x: 40, y: 40 });
+    expect(at()).toEqual({ left: "48px", top: "126px" });
+    dragFrom(screen.getByRole("button", { name: "Exit full screen, keeping the draft" }), {
+      x: 200,
+      y: 200,
+    });
+    expect(at()).toEqual({ left: "48px", top: "126px" });
+  });
+
+  it("moves with the grip's arrow keys, and goes back by the selection on a double-click", () => {
+    openByReply();
+    const grip = screen.getByRole("button", { name: "Move the reply box" });
+    fireEvent.keyDown(grip, { key: "ArrowRight" });
+    fireEvent.keyDown(grip, { key: "ArrowDown", shiftKey: true });
+    expect(at()).toEqual({ left: "24px", top: "150px" });
+    fireEvent.doubleClick(handle());
+    expect(at()).toEqual({ left: "8px", top: "86px" });
+    expect(useSpaceComposerDock.getState().moved).toBeNull();
+  });
+
+  it("keeps where it was moved when reopened, and a new Reply opens it by its selection", () => {
+    openByReply();
+    dragFrom(handle(), { x: 100, y: 100 });
+    act(() => closeSpaceComposerDock());
+    act(() => reopenSpaceComposerDock(sessionId, "g1"));
+    expect(at()).toEqual({ left: "108px", top: "186px" });
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    expect(at()).toEqual({ left: "8px", top: "86px" });
+  });
+
+  it("doesn't move on a phone, where it is a sheet", () => {
+    device.mobile = true;
+    fillScreen();
+    renderPopover();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    expect(screen.queryByRole("button", { name: "Move the reply box" })).toBeNull();
+    dragFrom(handle(), { x: 100, y: 100 });
+    expect(useSpaceComposerDock.getState().moved).toBeNull();
   });
 });
 
