@@ -22,6 +22,10 @@ import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import type { DictationSessionEvents } from "@/lib/dictation";
 import { isMacPlatform } from "@/lib/hotkeys";
+import {
+  NativeDictationUnavailableError,
+  type NativeDictationSessionEvents,
+} from "@/lib/nativeDictation";
 import { AskUserQuestionForm } from "./blocks/AskUserQuestionForm";
 import { useChatStore } from "@/store/chatStore";
 import { useRef } from "react";
@@ -51,6 +55,21 @@ vi.mock("@/lib/dictation", () => {
     DictationBusyError,
     DictationSession: {
       start: (events: DictationSessionEvents) => sessionStartMock(events),
+    },
+  };
+});
+
+// Stand-in for the iOS shell's on-device session; the bridge transport has its own tests.
+let nativeStartMock: Mock<
+  (events: NativeDictationSessionEvents, lang: string) => Promise<SessionStub>
+>;
+
+vi.mock("@/lib/nativeDictation", () => {
+  class UnavailableError extends Error {}
+  return {
+    NativeDictationUnavailableError: UnavailableError,
+    NativeDictationSession: {
+      start: (events: NativeDictationSessionEvents, lang: string) => nativeStartMock(events, lang),
     },
   };
 });
@@ -706,6 +725,49 @@ function dictationChord() {
     cancelable: true,
   });
 }
+
+describe("ComposerMicButton (iOS on-device dictation)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("omnigentNative", {
+      kind: "ios",
+      startDictation: vi.fn(),
+      stopDictation: vi.fn(),
+      cancelDictation: vi.fn(),
+      onDictation: vi.fn(() => () => {}),
+    });
+  });
+
+  it("dictates with the device's transcriber instead of Web Speech", async () => {
+    let events: NativeDictationSessionEvents | null = null;
+    nativeStartMock = vi.fn(async (received: NativeDictationSessionEvents) => {
+      events = received;
+      return { stop: sessionStopMock, cancel: sessionCancelMock };
+    });
+    const onTranscript = vi.fn();
+    const onInterim = vi.fn();
+    render(<ComposerMicButton lang="en-GB" onTranscript={onTranscript} onInterim={onInterim} />);
+    await clickMic();
+
+    expect(nativeStartMock).toHaveBeenCalledWith(expect.anything(), "en-GB");
+    expect(startSpy).not.toHaveBeenCalled();
+    act(() => events?.onPartial("hello wor"));
+    act(() => events?.onFinal("hello world"));
+    expect(onInterim).toHaveBeenCalledWith("hello wor");
+    expect(onTranscript).toHaveBeenCalledWith("hello world");
+  });
+
+  it("uses Web Speech for the same tap when the device can't transcribe the language", async () => {
+    nativeStartMock = vi.fn(async () => {
+      throw new NativeDictationUnavailableError();
+    });
+    render(<ComposerMicButton onTranscript={vi.fn()} />);
+    await clickMic();
+
+    expect(nativeStartMock).toHaveBeenCalledTimes(1);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(showToastMock).not.toHaveBeenCalled();
+  });
+});
 
 describe("ComposerMicButton (server dictation)", () => {
   it("renders the button when the server advertises dictation", () => {

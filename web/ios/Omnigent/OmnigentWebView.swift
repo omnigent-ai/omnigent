@@ -59,7 +59,9 @@ struct OmnigentWebView: UIViewRepresentable {
     contentController.add(context.coordinator, name: "omnigentNative")
     contentController.addUserScript(
       WKUserScript(
-        source: Self.nativeBridgeScript(managesWorkspace: context.coordinator.webStore != nil),
+        source: Self.nativeBridgeScript(
+          managesWorkspace: context.coordinator.webStore != nil,
+          dictation: NativeDictation.isAvailable),
         injectionTime: .atDocumentStart,
         forMainFrameOnly: true
       )
@@ -121,7 +123,7 @@ struct OmnigentWebView: UIViewRepresentable {
     coordinator.detach()
   }
 
-  static func nativeBridgeScript(managesWorkspace: Bool) -> String {
+  static func nativeBridgeScript(managesWorkspace: Bool, dictation: Bool = false) -> String {
     """
     (() => {
       if (window.omnigentNative && window.omnigentNative.kind === "ios") return;
@@ -271,6 +273,13 @@ struct OmnigentWebView: UIViewRepresentable {
           try { callback(insets); } catch {}
         }
       });
+      const dictationCallbacks = new Set();
+      defineEmit("__omnigentNativeEmitDictation", (event) => {
+        if (!event || typeof event.id !== "string" || typeof event.type !== "string") return;
+        for (const callback of dictationCallbacks) {
+          try { callback(event); } catch {}
+        }
+      });
       const sidebarDragCallbacks = new Set();
       Object.defineProperty(window, "__omnigentNativeEmitSidebarDrag", {
         configurable: false,
@@ -394,6 +403,7 @@ struct OmnigentWebView: UIViewRepresentable {
           return Promise.resolve();
         },
         \(managesWorkspace ? "signOut() { window.webkit.messageHandlers.omnigentNative.postMessage({ method: 'signOut' }); }," : "")
+        \(dictation ? dictationBridgeMethods : "")
         signOutOfServer() {
           // Native answers true once it has taken over the sign-out, false when it can't.
           const pending = new Promise((resolve) => { signOutWaiters.add(resolve); });
@@ -414,6 +424,26 @@ struct OmnigentWebView: UIViewRepresentable {
     })();
     """
   }
+
+  /// Present only where `NativeDictation` can run, so the page can detect it.
+  private static let dictationBridgeMethods = """
+    startDictation(id, lang) {
+      window.webkit.messageHandlers.omnigentNative.postMessage({
+        method: "startDictation", id: String(id), lang: typeof lang === "string" ? lang : "",
+      });
+    },
+    stopDictation(id) {
+      window.webkit.messageHandlers.omnigentNative.postMessage({ method: "stopDictation", id: String(id) });
+    },
+    cancelDictation(id) {
+      window.webkit.messageHandlers.omnigentNative.postMessage({ method: "cancelDictation", id: String(id) });
+    },
+    onDictation(callback) {
+      if (typeof callback !== "function") return () => {};
+      dictationCallbacks.add(callback);
+      return () => dictationCallbacks.delete(callback);
+    },
+    """
 
   @MainActor
   final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler,
@@ -469,6 +499,10 @@ struct OmnigentWebView: UIViewRepresentable {
     private var navigationID = UUID()
     private var lastWorkspacePageURL: URL?
     private var activationObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
+    private lazy var dictation = NativeDictation { [weak self] event in
+      self?.emitDictation(event)
+    }
     private var activationTask: Task<Void, Never>?
     private var reportedWorkspaceReady = false
 
@@ -504,6 +538,12 @@ struct OmnigentWebView: UIViewRepresentable {
           self?.checkWorkspaceSessionOnActivation()
           self?.checkOidcSessionOnActivation()
         }
+      }
+      // The microphone stops in the background, so end the take with what was heard.
+      backgroundObserver = NotificationCenter.default.addObserver(
+        forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+      ) { [weak self] _ in
+        Task { @MainActor in self?.dictation.stopCurrent() }
       }
       // In-page navigation: the SPA swapped the URL with pushState / replaceState,
       // or the user moved through history. No page is loaded, so no navigation
@@ -561,6 +601,9 @@ struct OmnigentWebView: UIViewRepresentable {
       activationTask = nil
       if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
       activationObserver = nil
+      if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
+      backgroundObserver = nil
+      dictation.cancel()
       authenticationTask?.cancel()
       workspaceBootstrap.cancel()
       let detachedWebView = webView
@@ -1388,6 +1431,15 @@ struct OmnigentWebView: UIViewRepresentable {
         parent.requestSwitchServer(urlString)
       case "openServerSetup":
         parent.openServerSetup()
+      case "startDictation":
+        guard let id = body["id"] as? String else { return }
+        dictation.start(id: id, language: body["lang"] as? String ?? "")
+      case "stopDictation":
+        guard let id = body["id"] as? String else { return }
+        dictation.stop(id: id)
+      case "cancelDictation":
+        guard let id = body["id"] as? String else { return }
+        dictation.cancel(id: id)
       case "setViewMode":
         markWorkspaceReady()
         let mode: WebViewMode = (body["mode"] as? String) == "terminal" ? .terminal : .chat
@@ -1399,6 +1451,13 @@ struct OmnigentWebView: UIViewRepresentable {
       default:
         return
       }
+    }
+
+    private func emitDictation(_ event: NativeDictation.Event) {
+      guard let data = try? JSONEncoder().encode(event),
+        let json = String(data: data, encoding: .utf8)
+      else { return }
+      webView?.evaluateJavaScript("window.__omnigentNativeEmitDictation?.(\(json));")
     }
 
     private func markWorkspaceReady() {
@@ -1457,6 +1516,8 @@ struct OmnigentWebView: UIViewRepresentable {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
       guard isCurrent(webView) else { return }
+      // The page that started a take is gone.
+      dictation.cancel()
       // Failed or cancelled provisional loads leave the old document's lock intact.
       webView.scrollView.isScrollEnabled = true
       guard webStore == nil || workspaceSession != nil else { return }
