@@ -6255,14 +6255,48 @@ def test_default_cli_process_rejects_resolution_failure_when_backend_exists(monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("permission_mode", ["auto", "bypassPermissions", "default"])
-async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
-    monkeypatch, permission_mode
+@pytest.mark.parametrize(
+    "cli_setup,expected_groups",
+    [
+        ("sandboxed", ("workspace", "web", "bash")),
+        # Native Bash runs only inside a contained CLI.
+        ("unsandboxed", ("workspace", "web")),
+        ("network-denied", ("workspace", "bash")),
+        ("egress-filtered", ("workspace", "bash")),
+        ("shell-via-os-tool", ("workspace", "web")),
+        ("config-edit-guard-off", ("workspace", "web")),
+        ("no-os-env", ()),
+        ("no-hook-support", ()),
+    ],
+)
+async def test_sdk_exposes_policy_gated_native_tools_in_the_os_environment(
+    monkeypatch, permission_mode, cli_setup, expected_groups
 ) -> None:
     from claude_agent_sdk import HookMatcher as SdkHookMatcher
 
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, PreparedClaudeCli
-    from omnigent.inner.datamodel import OSEnvSpec
+    from omnigent.inner.claude_sdk_executor import (
+        _NATIVE_BACKGROUND_SHELL_TOOLS,
+        _NATIVE_WEB_TOOLS,
+        _NATIVE_WORKSPACE_TOOLS,
+        ClaudeSDKExecutor,
+        PreparedClaudeCli,
+    )
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 
+    groups = {
+        "workspace": _NATIVE_WORKSPACE_TOOLS,
+        "web": _NATIVE_WEB_TOOLS,
+        "bash": ("Bash", *_NATIVE_BACKGROUND_SHELL_TOOLS),
+    }
+    unsandboxed = cli_setup in ("unsandboxed", "config-edit-guard-off", "no-hook-support")
+    sandbox = {
+        "unsandboxed": OSEnvSandboxSpec(type="none"),
+        "config-edit-guard-off": OSEnvSandboxSpec(type="none"),
+        "no-hook-support": OSEnvSandboxSpec(type="none"),
+        "network-denied": OSEnvSandboxSpec(allow_network=False),
+        "egress-filtered": OSEnvSandboxSpec(egress_rules=["api.example.com"]),
+    }.get(cli_setup)
+    expected_native = [name for group in expected_groups for name in groups[group]]
     captured_options = {}
 
     class _ResultMessage:
@@ -6271,13 +6305,14 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
 
     class _FakeSDK(_sdk_types(), _SDKTools):
         ResultMessage = _ResultMessage
-        HookMatcher = SdkHookMatcher
+        HookMatcher = None if cli_setup == "no-hook-support" else SdkHookMatcher
 
         class ClaudeSDKClient(_SDKClient):
             def __init__(self, options, transport=None):
                 captured_options["tools"] = options.tools
                 captured_options["allowed_tools"] = options.allowed_tools
                 captured_options["hooks"] = options.hooks
+                captured_options["settings"] = options.settings
 
             async def query(self, prompt, session_id="default"):
                 pass
@@ -6288,11 +6323,25 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
     monkeypatch.setattr(
         "omnigent.inner.claude_sdk_executor._find_system_claude", lambda: "/bin/claude"
     )
+    if cli_setup == "config-edit-guard-off":
+        monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
     monkeypatch.setattr(
         "omnigent.inner.claude_sdk_executor.prepare_claude_cli_path",
-        lambda *args, **kwargs: PreparedClaudeCli("/bin/wrapped", True, sandboxed=True),
+        lambda *args, **kwargs: PreparedClaudeCli("/bin/wrapped", True, sandboxed=not unsandboxed),
     )
-    executor = ClaudeSDKExecutor(os_env=OSEnvSpec(), permission_mode=permission_mode)
+    monkeypatch.setattr(
+        "omnigent.inner.claude_sdk_executor.prepare_tight_cli_process",
+        lambda *args, **kwargs: PreparedClaudeCli("/bin/claude", False),
+    )
+    executor = ClaudeSDKExecutor(
+        os_env=None if cli_setup == "no-os-env" else OSEnvSpec(sandbox=sandbox),
+        permission_mode=permission_mode,
+    )
+    if cli_setup == "shell-via-os-tool":
+        monkeypatch.setenv("OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED", "1")
+        executor._policy_evaluator = AsyncMock(
+            return_value=SimpleNamespace(action="POLICY_ACTION_ALLOW")
+        )
     monkeypatch.setattr("omnigent.inner.claude_sdk_executor._ensure_sdk", lambda: _FakeSDK)
     try:
         events = [
@@ -6303,12 +6352,24 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
                 "",
             )
         ]
-        assert captured_options["tools"] == ["Skill", "ToolSearch", "Bash"]
+        assert captured_options["tools"] == ["Skill", "ToolSearch", *expected_native]
+        # Native Read sits beside sys_os_read, so NotebookEdit can edit what it read.
+        assert ("Read" in expected_native) is ("NotebookEdit" in expected_native)
+        assert ("Read" in expected_native) is ("workspace" in expected_groups)
+        # Like claude-native, native file edits ask before touching Claude Code configuration.
+        settings = json.loads(captured_options["settings"] or "{}")
+        ask_rules = settings.get("permissions", {}).get("ask", [])
+        guarded = "workspace" in expected_groups and cli_setup != "config-edit-guard-off"
+        assert ("Edit(.claude/agents/**)" in ask_rules) is guarded
         expected_allowed = (
             ["mcp__omnigent__sys_ping"] if permission_mode in ("auto", "bypassPermissions") else []
         )
+        # Native tools stay under Claude's own permission rules, never pre-approved.
         assert captured_options["allowed_tools"] == expected_allowed
-        assert any(m.matcher == "Bash" for m in captured_options["hooks"]["PreToolUse"])
+        hooks = captured_options["hooks"] or {}
+        matchers = [m.matcher for m in hooks.get("PreToolUse", [])]
+        policy_matcher = "|".join(sorted(expected_native))
+        assert (policy_matcher in matchers) is bool(expected_native)
         assert isinstance(events[-1], TurnComplete)
     finally:
         await executor.close()
@@ -7844,8 +7905,18 @@ async def test_result_message_usage_none_yields_turn_complete_without_usage() ->
         ("unexpected", None, True),
     ],
 )
-async def test_bash_policy_hook_enforces_guardrails_in_bypass_mode(
-    action, approval, denied
+@pytest.mark.parametrize(
+    "tool_name,arguments",
+    [
+        ("Bash", {"command": "printf permitted"}),
+        ("Grep", {"pattern": "secret", "path": "."}),
+        ("Read", {"file_path": "/work/notes.ipynb"}),
+        ("NotebookEdit", {"notebook_path": "/work/notes.ipynb", "new_source": "x"}),
+        ("WebFetch", {"url": "https://example.com", "prompt": "Summarize"}),
+    ],
+)
+async def test_native_tool_policy_hook_enforces_guardrails_in_bypass_mode(
+    action, approval, denied, tool_name, arguments
 ) -> None:
     import claude_agent_sdk as sdk
 
@@ -7860,18 +7931,21 @@ async def test_bash_policy_hook_enforces_guardrails_in_bypass_mode(
         executor._elicitation_handler = elicit
     skill_hook = sdk.HookMatcher(matcher="Skill", hooks=[])
     options = sdk.ClaudeAgentOptions(hooks={"PreToolUse": [skill_hook]})
-    executor._install_bash_policy_hook(sdk, options)
+    executor._install_native_tool_policy_hook(
+        sdk, options, ["Bash", "Grep", "Read", "NotebookEdit", "WebFetch"]
+    )
     assert options.hooks["PreToolUse"][0] is skill_hook
-    bash_hook = options.hooks["PreToolUse"][-1]
-    assert bash_hook.matcher == "Bash"
-    assert bash_hook.timeout == executor._ASK_QUESTION_HOOK_TIMEOUT_S
+    native_hook = options.hooks["PreToolUse"][-1]
+    assert native_hook.matcher == "Bash|Grep|NotebookEdit|Read|WebFetch"
+    assert native_hook.timeout == executor._ASK_QUESTION_HOOK_TIMEOUT_S
 
-    arguments = {"command": "printf permitted"}
     # Invoke the hook without can_use_tool: bypass may never request permission.
-    output = await bash_hook.hooks[0]({"tool_input": arguments}, "bash-call", {})
+    output = await native_hook.hooks[0](
+        {"tool_name": tool_name, "tool_input": arguments}, "native-call", {}
+    )
 
     executor._policy_evaluator.assert_awaited_once_with(
-        "PHASE_TOOL_CALL", {"name": "Bash", "arguments": arguments}
+        "PHASE_TOOL_CALL", {"name": tool_name, "arguments": arguments}
     )
     if denied:
         assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -7880,7 +7954,7 @@ async def test_bash_policy_hook_enforces_guardrails_in_bypass_mode(
         # An allow decision here would override Claude's own permission gate.
         assert output == {}
     if action == "POLICY_ACTION_ASK" and approval is not None:
-        elicit.assert_awaited_once_with("Bash", arguments)
+        elicit.assert_awaited_once_with(tool_name, arguments)
     else:
         elicit.assert_not_awaited()
 
@@ -7903,10 +7977,10 @@ async def test_bash_policy_hook_preserves_permission_callback_without_double_eva
     )
     executor._elicitation_handler = AsyncMock(return_value=approved)
     options = sdk.ClaudeAgentOptions(can_use_tool=executor._can_use_tool_gate)
-    executor._install_bash_policy_hook(sdk, options)
+    executor._install_native_tool_policy_hook(sdk, options, ["Bash"])
     arguments = {"command": "printf permitted"}
     output = await options.hooks["PreToolUse"][0].hooks[0](
-        {"tool_input": arguments}, "bash-call", {}
+        {"tool_name": "Bash", "tool_input": arguments}, "bash-call", {}
     )
     assert output == {}
 
@@ -7958,11 +8032,11 @@ async def test_bash_ask_consent_only_approves_the_exact_invocation(
     )
     executor._elicitation_handler = AsyncMock(side_effect=[True, False])
     options = sdk.ClaudeAgentOptions(can_use_tool=executor._can_use_tool_gate)
-    executor._install_bash_policy_hook(sdk, options)
+    executor._install_native_tool_policy_hook(sdk, options, ["Bash"])
     arguments = {"command": "printf permitted"}
     tool_use_id = None if mismatch == "missing-id" else "bash-call"
     output = await options.hooks["PreToolUse"][0].hooks[0](
-        {"tool_input": arguments, "agent_id": "agent-a"}, tool_use_id, {}
+        {"tool_name": "Bash", "tool_input": arguments, "agent_id": "agent-a"}, tool_use_id, {}
     )
     assert output == {}
     context = SimpleNamespace(
@@ -7973,7 +8047,9 @@ async def test_bash_ask_consent_only_approves_the_exact_invocation(
         executor._policy_evaluator.return_value = SimpleNamespace(action="POLICY_ACTION_ALLOW")
         # Interleave another agent's same ID, or reuse an unused approval in a later message.
         output = await options.hooks["PreToolUse"][0].hooks[0](
-            {"tool_input": arguments, "agent_id": context.agent_id}, "bash-call", {}
+            {"tool_name": "Bash", "tool_input": arguments, "agent_id": context.agent_id},
+            "bash-call",
+            {},
         )
         assert output == {}
     if mismatch == "replayed":
@@ -8010,10 +8086,16 @@ async def test_bash_permission_callback_rechecks_policy_without_exact_hook_evalu
     )
     executor._elicitation_handler = AsyncMock(return_value=True)
     options = sdk.ClaudeAgentOptions(can_use_tool=executor._can_use_tool_gate)
-    executor._install_bash_policy_hook(sdk, options)
+    executor._install_native_tool_policy_hook(sdk, options, ["Bash"])
     if changed_input:
         output = await options.hooks["PreToolUse"][0].hooks[0](
-            {"tool_input": {"command": "printf permitted"}, "agent_id": "agent-a"}, "bash-call", {}
+            {
+                "tool_name": "Bash",
+                "tool_input": {"command": "printf permitted"},
+                "agent_id": "agent-a",
+            },
+            "bash-call",
+            {},
         )
         assert output == {}
     executor._policy_evaluator.return_value = SimpleNamespace(
@@ -8033,7 +8115,7 @@ async def test_bash_permission_callback_rechecks_policy_without_exact_hook_evalu
     executor._elicitation_handler.assert_not_awaited()
 
 
-@pytest.mark.parametrize("failure", ["payload", "arguments", "policy", "elicitation"])
+@pytest.mark.parametrize("failure", ["payload", "arguments", "tool-name", "policy", "elicitation"])
 async def test_bash_policy_hook_fails_closed(failure) -> None:
     import claude_agent_sdk as sdk
 
@@ -8046,22 +8128,46 @@ async def test_bash_policy_hook_fails_closed(failure) -> None:
     )
     executor._elicitation_handler = AsyncMock(side_effect=RuntimeError("approval unavailable"))
     options = sdk.ClaudeAgentOptions()
-    executor._install_bash_policy_hook(sdk, options)
+    executor._install_native_tool_policy_hook(sdk, options, ["Bash"])
     payload = (
-        "invalid" if failure == "payload" else {"tool_input": [] if failure == "arguments" else {}}
+        "invalid"
+        if failure == "payload"
+        else {
+            "tool_name": None if failure == "tool-name" else "Bash",
+            "tool_input": [] if failure == "arguments" else {},
+        }
     )
     output = await options.hooks["PreToolUse"][0].hooks[0](payload, None, {})
     assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
-    if failure in ("payload", "arguments"):
+    if failure in ("payload", "arguments", "tool-name"):
         executor._policy_evaluator.assert_not_awaited()
 
 
-def test_native_bash_requires_hook_support() -> None:
+async def test_native_tool_policy_hook_leaves_other_tools_to_their_own_gates() -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    executor = ClaudeSDKExecutor(permission_mode="bypassPermissions")
+    executor._policy_evaluator = AsyncMock(
+        return_value=SimpleNamespace(action="POLICY_ACTION_DENY", reason="blocked")
+    )
+    options = sdk.ClaudeAgentOptions()
+    executor._install_native_tool_policy_hook(sdk, options, ["Grep"])
+    output = await options.hooks["PreToolUse"][0].hooks[0](
+        {"tool_name": "mcp__omnigent__sys_os_read", "tool_input": {}}, "other-call", {}
+    )
+    # The dispatch path already applies policy to Omnigent tools.
+    assert output == {}
+    executor._policy_evaluator.assert_not_awaited()
+
+
+def test_native_tools_require_hook_support() -> None:
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
     executor = ClaudeSDKExecutor()
-    with pytest.raises(RuntimeError, match="Native Bash requires SDK PreToolUse hook support"):
-        executor._install_bash_policy_hook(SimpleNamespace(), SimpleNamespace())
+    with pytest.raises(RuntimeError, match="Native tools require SDK PreToolUse hook support"):
+        executor._install_native_tool_policy_hook(SimpleNamespace(), SimpleNamespace(), ["Bash"])
 
 
 class TestToolCallPolicyGate(unittest.TestCase):
