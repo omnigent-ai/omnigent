@@ -50,14 +50,16 @@ from omnigent.db.enum_codecs import (
 )
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Account, AccountToken
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.gadgets.access import workspace_registration
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
+from omnigent.spaces.access import workspace_registration
 from omnigent.stores.permission_store.sqlalchemy_store import (
     delete_deleted_account_grants,
     delete_deleted_account_workflow_grants,
@@ -71,7 +73,7 @@ _logger = logging.getLogger(__name__)
 
 
 class DeletedAccountResources(Protocol):
-    """An account's resources kept outside this database (its gadgets).
+    """An account's resources kept outside this database (its spaces).
 
     They belong to one registration of the username (see :func:`account_registration`),
     which a password change keeps and a new registration replaces, so nothing outside the
@@ -246,9 +248,9 @@ class SqlAlchemyAccountStore:
     # Owned resources deleted per transaction, and tasks read per page.
     _cleanup_batch_size = 100
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         self.storage_location = storage_location
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.account_store",
@@ -266,14 +268,14 @@ class SqlAlchemyAccountStore:
             immediate=True,
         )
         self._supports_for_update = self._engine.dialect.name != "sqlite"
-        self._gadgets: DeletedAccountResources | None = None
+        self._spaces: DeletedAccountResources | None = None
 
-    def attach_gadgets(self, gadgets: DeletedAccountResources) -> None:
-        """Delete a deleted account's gadgets too, which live outside this database.
+    def attach_spaces(self, spaces: DeletedAccountResources) -> None:
+        """Delete a deleted account's spaces too, which live outside this database.
 
-        :param gadgets: Usually :class:`omnigent.gadgets.accounts.DeletedAccountGadgets`.
+        :param spaces: Usually :class:`omnigent.spaces.accounts.DeletedAccountSpaces`.
         """
-        self._gadgets = gadgets
+        self._spaces = spaces
 
     # ── User credentials (extends rows in the `users` table) ──────
 
@@ -315,10 +317,10 @@ class SqlAlchemyAccountStore:
         self._delete_deleted_workflows(user_id)
         self._delete_deleted_inbox_items(user_id)
         try:
-            # Best effort: the new registration never reaches the deleted one's gadgets.
-            self._delete_deleted_gadgets(user_id)
+            # Best effort: the new registration never reaches the deleted one's spaces.
+            self._delete_deleted_spaces(user_id)
         except Exception:
-            _logger.exception("Gadget cleanup deferred for a deleted account")
+            _logger.exception("Space cleanup deferred for a deleted account")
 
         def write(session: Session) -> Account:
             existing = lock_account(session, user_id)
@@ -556,7 +558,7 @@ class SqlAlchemyAccountStore:
         rather than leaving authority behind. After it commits, the
         scheduled task grants the user held, those on their tasks, saved
         workflows and Inbox items are deleted in bounded batches, and then their
-        gadgets when :meth:`attach_gadgets` was called.
+        spaces when :meth:`attach_spaces` was called.
         Re-registration finishes any interrupted workflow or Inbox cleanup
         before reusing the username.
 
@@ -631,18 +633,18 @@ class SqlAlchemyAccountStore:
             except Exception:
                 _logger.exception("Inbox cleanup deferred for a deleted account")
             try:
-                self._delete_deleted_gadgets(user_id)
+                self._delete_deleted_spaces(user_id)
             except Exception:
-                _logger.exception("Gadget cleanup deferred for a deleted account")
+                _logger.exception("Space cleanup deferred for a deleted account")
         return deleted
 
-    def _delete_deleted_gadgets(self, user_id: str) -> None:
-        """Delete a tombstoned account's gadgets and shelf, which live in the gadget store.
+    def _delete_deleted_spaces(self, user_id: str) -> None:
+        """Delete a tombstoned account's spaces and shelf, which live in the space store.
 
-        Deletes only the tombstoned registration's gadgets, so a cleanup that resumes after
+        Deletes only the tombstoned registration's spaces, so a cleanup that resumes after
         the username was registered again never deletes the new account's.
         """
-        if self._gadgets is None:
+        if self._spaces is None:
             return
         with self._session("select_user_by_id") as session:
             row = session.get(SqlUser, (current_workspace_id(), user_id))
@@ -650,11 +652,11 @@ class SqlAlchemyAccountStore:
             registration = account_registration(row.created_at) if row is not None else None
         if tombstoned:
             # Noted with the workspace, so a cleanup another workspace's request resumes
-            # still deletes only this one's gadgets.
-            self._gadgets.delete_owned(user_id, workspace_registration(registration))
+            # still deletes only this one's spaces.
+            self._spaces.delete_owned(user_id, workspace_registration(registration))
         else:
             # Each registration also moves other deleted accounts' cleanups along.
-            self._gadgets.resume()
+            self._spaces.resume()
 
     def _owned_workflow_ids(
         self, session: Session, user_id: str, *, limit: int, lock: bool = False

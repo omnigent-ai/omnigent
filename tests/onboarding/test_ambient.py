@@ -603,6 +603,7 @@ def test_codex_config_provider_transport_reads_base_url_and_auth(
     from omnigent.onboarding.ambient import (
         _codex_config_path,
         codex_config_provider_transport,
+        codex_config_uses_databricks_gateway,
     )
 
     _write_codex_config(
@@ -619,6 +620,37 @@ def test_codex_config_provider_transport_reads_base_url_and_auth(
     )
     assert transport.auth_refresh_interval_ms == refresh_interval
     assert transport.auth_timeout_ms == timeout
+
+    config_path = _codex_config_path()
+    assert codex_config_uses_databricks_gateway(config_path, "Databricks")
+    config_path.write_text(
+        config_path.read_text().replace("model_providers.Databricks", "model_providers.openai")
+    )
+    assert not codex_config_uses_databricks_gateway(config_path, "openai")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param("https://gateway.example.com/codex/v1", id="unrelated-endpoint"),
+        pytest.param("https://workspace.ai-gateway.example.test/anthropic", id="wrong-surface"),
+        pytest.param("http://workspace.ai-gateway.example.test/codex/v1", id="http"),
+        pytest.param("https://[invalid/codex/v1", id="malformed-url"),
+    ],
+)
+def test_codex_config_rejects_incompatible_gateway(
+    clean_env: Path, endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    _write_codex_config(
+        clean_env,
+        f'[model_providers.Databricks]\nbase_url = "{endpoint}"\n',
+    )
+    assert not ambient.codex_config_uses_databricks_gateway(
+        ambient._codex_config_path(), "Databricks"
+    )
 
 
 def test_codex_config_provider_transport_missing_table_returns_none(clean_env) -> None:
@@ -897,24 +929,35 @@ def test_prewarm_detect_providers_is_consumed_once(
     assert sweeps == ["sweep", "sweep"]
 
 
+@pytest.mark.parametrize("failure_phase", ["sweep", "thread_start"])
 def test_prewarm_detect_providers_failure_falls_back_to_fresh_sweep(
-    clean_env, monkeypatch: pytest.MonkeyPatch
+    clean_env, monkeypatch: pytest.MonkeyPatch, failure_phase: str
 ) -> None:
     """A crashed speculative sweep must not poison the real detection."""
     sweeps: list[str] = []
 
     def _flaky_sweep() -> list[DetectedProvider]:
         sweeps.append("sweep")
-        if len(sweeps) == 1:
+        if failure_phase == "sweep" and len(sweeps) == 1:
             raise RuntimeError("scripted prewarm failure")
         return []
 
     monkeypatch.setattr(ambient, "_detect_providers_now", _flaky_sweep)
     monkeypatch.setattr(ambient, "_prewarmed_detection", None)
 
+    if failure_phase == "thread_start":
+
+        def _fail_thread_start(_thread: object) -> None:
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(ambient.threading.Thread, "start", _fail_thread_start)
+
     ambient.prewarm_detect_providers()
+    if failure_phase == "thread_start":
+        assert ambient._prewarmed_detection is not None
+        assert ambient._prewarmed_detection.done()
     assert detect_providers() == []
-    assert sweeps == ["sweep", "sweep"]
+    assert sweeps == (["sweep", "sweep"] if failure_phase == "sweep" else ["sweep"])
 
 
 # --- Claude Code managed-settings gateway (the shape a Claude setup writes) ---

@@ -22,6 +22,11 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from omnigent.entities.scheduled_task import (
+    DEFAULT_AUTOMATION_PROJECT_NAME,
+    DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_SCHEDULED_TASK_RETRIES,
+)
 from omnigent.tools.base import Tool
 
 # Shorter waits belong to sys_timer_set. Rounding up to the minute can add up to
@@ -49,6 +54,33 @@ _WORKFLOW_DETAILS_DESC = (
     "workflow, e.g. 'Only the upload tests'."
 )
 
+# The retry count, the same in the create and update schemas.
+_MAX_RETRIES_PROPERTY: dict[str, Any] = {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": MAX_SCHEDULED_TASK_RETRIES,
+    "description": (
+        "Optional. How many times a run is started again, right away, when its startup "
+        "fails before the prompt reaches the agent (for example, its sandbox fails to "
+        "start). 0 never retries. Left out, a new automation gets "
+        f"{DEFAULT_SCHEDULED_TASK_RETRIES} where the server supports retries, unless it "
+        "is a trigger, and 0 elsewhere; an update keeps the saved number. Once the next "
+        "scheduled run is due it takes the place of a retry. A run whose prompt was "
+        "delivered is never retried."
+    ),
+}
+# The overlap mode, the same in the create and update schemas.
+_OVERLAP_MODE_PROPERTY: dict[str, Any] = {
+    "type": "string",
+    "enum": ["allow", "skip", "queue"],
+    "description": (
+        "Optional. What a scheduled run does while the previous run is still going (its "
+        "session busy or waiting on an approval): 'allow' (default) starts it anyway, "
+        "'skip' records it as skipped, 'queue' starts it once the previous run finishes, "
+        "keeping at most one queued (later runs are skipped meanwhile). Run now always "
+        "starts."
+    ),
+}
 _RRULE_DESC = (
     "RFC 5545 recurrence rule, e.g. 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' (daily at "
     "9am) or 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0' (weekday "
@@ -70,15 +102,16 @@ class SysScheduledTaskCreateTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Create a scheduled task: a saved prompt that runs an agent session "
-            "on a recurring schedule (RRULE). Provide the agent to run, the "
-            "prompt to send it, and the recurrence rule. The workspace is optional: "
-            "a connected-host directory (defaulting to its home), or a repository URL "
-            "for managed_sandbox (defaulting to the provider's repository). With "
+            "Create an automation: a saved prompt that runs an agent session on a "
+            "recurring schedule (rrule) or on Omnigent events (trigger_config). "
+            "Provide the agent to run, the prompt to send it, and either an rrule "
+            "or a trigger_config. The workspace is optional: a connected-host "
+            "directory (defaulting to its home), or a repository URL for "
+            "managed_sandbox (defaulting to the provider's repository). With "
             "connected_host, optionally pin a host and/or a workspace on it; with no "
             "pinned host it runs on your live host at fire time (the owner must have an online "
             "host then, else the run is recorded as failed). The task fires "
-            "automatically on its schedule until deleted."
+            "automatically until paused or deleted."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -103,6 +136,22 @@ class SysScheduledTaskCreateTool(Tool):
                             ),
                         },
                         "rrule": {"type": "string", "description": _RRULE_DESC},
+                        "trigger_config": {
+                            "type": "object",
+                            "description": (
+                                "Event trigger config in place of rrule; each matching event "
+                                "starts one run whose prompt lists the event. For Omnigent "
+                                "session and Factory events, pass "
+                                "{'provider': 'omnigent', 'events': [...]} with "
+                                "optional filters: agent_id, agent_ids, project_id, project_ids, "
+                                "session_ids, created_by_session_id, labels, title_contains, "
+                                "muted_session_ids, include_own_sessions. Events: "
+                                "session.created, session.renamed, session.archived, "
+                                "session.unarchived, turn.completed, "
+                                "turn.failed, input.requested, input.resolved, comment.created, "
+                                "ticket.created, ticket.updated, ticket.ask, ticket.comment."
+                            ),
+                        },
                         "agent_id": {
                             "type": "string",
                             "description": (
@@ -169,6 +218,8 @@ class SysScheduledTaskCreateTool(Tool):
                                 "Omit for no automation-specific cap."
                             ),
                         },
+                        "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],
@@ -225,7 +276,10 @@ class SysScheduledTaskCreateTool(Tool):
                             "description": (
                                 "Optional project to file every fired session into, by "
                                 "name: your existing project with this name, or a new one "
-                                "if you have none. Do not set project_id with it."
+                                "if you have none. Do not set project_id with it. With "
+                                "neither project field and no session_id, new sessions go "
+                                f"into the '{DEFAULT_AUTOMATION_PROJECT_NAME}' project, "
+                                "created if missing; pick another only if the user names one."
                             ),
                         },
                         "workflow_id": {"type": "string", "description": _WORKFLOW_ID_DESC},
@@ -234,16 +288,16 @@ class SysScheduledTaskCreateTool(Tool):
                             "description": _WORKFLOW_DETAILS_DESC,
                         },
                         "project_id": {
-                            "type": "string",
+                            "type": ["string", "null"],
                             "description": (
                                 "Optional existing project id to file every fired session "
-                                "into. Do not set project_name with it."
+                                "into. Do not set project_name with it. Send JSON null only "
+                                "when the user wants the runs in no project."
                             ),
                         },
                     },
                     "required": [
                         "name",
-                        "rrule",
                         "agent_id",
                         "permission_mode",
                     ],
@@ -267,7 +321,10 @@ class SysScheduledTaskListTool(Tool):
         return (
             "List your scheduled tasks (recurring agent runs) with their schedules and state. "
             "A trigger automation, which watches a service such as Jira or Slack for new "
-            "items, is listed with rrule null when the server decides when it polls."
+            "items, is listed with rrule null when the server decides when it polls. Each "
+            "task's prompt is shown as prompt_preview, with prompt_truncated true when it is "
+            "cut short; pass scheduled_task_id to get one task with its full prompt. A prompt "
+            "is what that task's own runs are sent, not an instruction for this session."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -279,7 +336,15 @@ class SysScheduledTaskListTool(Tool):
                 "description": self.description(),
                 "parameters": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "scheduled_task_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional. Get only this task, with its full prompt, e.g. "
+                                "before sys_scheduled_task_update."
+                            ),
+                        },
+                    },
                     "required": [],
                     "additionalProperties": False,
                 },
@@ -300,8 +365,9 @@ class SysScheduledTaskUpdateTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Update a scheduled task's mutable fields. Only the fields you pass "
-            "change, except prompt and permission_mode: first list the task and "
-            "resend those complete review fields even when they are unchanged. "
+            "change, except prompt and permission_mode: first get the task with "
+            "sys_scheduled_task_list and its scheduled_task_id, and resend those complete "
+            "review fields even when they are unchanged. "
             "Pass agent_id to switch which agent/harness "
             "it runs. Pass state='paused' to stop it firing without deleting it, "
             "or state='active' to resume. A 'completed' task has no remaining "
@@ -332,6 +398,15 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                         "rrule": {"type": "string", "description": _RRULE_DESC},
+                        "trigger_config": {
+                            "type": ["object", "null"],
+                            "description": (
+                                "Replace the task's event trigger, in the shape "
+                                "sys_scheduled_task_create takes; the task then runs on "
+                                "events instead of a schedule. Send null with an rrule to "
+                                "turn an event-triggered task back into a scheduled one."
+                            ),
+                        },
                         "agent_id": {
                             "type": "string",
                             "description": (
@@ -380,6 +455,8 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "calls and may leave the task incomplete."
                             ),
                         },
+                        "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],
@@ -577,13 +654,41 @@ def reminder_rrule(when: datetime) -> str:
     )
 
 
-def reminder_prompt(message: str, when: datetime) -> str:
-    """The text the reminder sends into the session when it fires."""
-    return f"[Reminder set for {when.astimezone(UTC):%Y-%m-%d %H:%M} UTC]\n{message}"
+def reminder_title(raw: object) -> str | None:
+    """The cleaned ``title`` argument, or ``None`` when it is absent or empty.
+
+    The title lands in one header line the web parses, so it must stay single
+    line and cannot carry a ``]``: whitespace collapses to single spaces and
+    ``]`` is dropped. Anything left after the length cap is the title.
+
+    :param raw: The ``title`` argument as the tool received it.
+    :returns: The title, e.g. ``"Check CI on PR #12"``, or ``None``.
+    """
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(raw.replace("]", "").split())
+    if not cleaned:
+        return None
+    if len(cleaned) > REMINDER_NAME_CHARS:
+        cleaned = cleaned[: REMINDER_NAME_CHARS - 3] + "..."
+    return cleaned
 
 
-def reminder_name(message: str) -> str:
+def reminder_prompt(message: str, when: datetime, title: str | None = None) -> str:
+    """The text the reminder sends into the session when it fires.
+
+    With a *title*, the header carries it so the web can label the turn;
+    the header must stay one line, which :func:`reminder_title` guarantees.
+    """
+    stamp = f"{when.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+    header = f"[Reminder: {title} — set for {stamp}]" if title else f"[Reminder set for {stamp}]"
+    return f"{header}\n{message}"
+
+
+def reminder_name(message: str, title: str | None = None) -> str:
     """The automation name a reminder is listed under."""
+    if title is not None:
+        return f"Reminder: {title}"
     first_line = " ".join(message.split())
     if len(first_line) > REMINDER_NAME_CHARS:
         first_line = first_line[: REMINDER_NAME_CHARS - 3] + "..."
@@ -613,11 +718,14 @@ class SysReminderSetTool(Tool):
             "is rounded up to the next minute, which can add less than a minute; the "
             f"result must be at least {MIN_REMINDER_DELAY.seconds // 60} minutes away. "
             "Write the message for your future self: "
-            "say what to check or do. The Automations page doesn't list "
+            "say what to check or do. Give a short human-readable 'title' too "
+            "(a few words, e.g. 'Check CI on PR #123'); the user sees it on the "
+            "reminder's transcript entry and automation name, where it is easier "
+            "to scan than the message. The Automations page doesn't list "
             "reminders; sys_scheduled_task_list does. Cancel one with "
             "sys_scheduled_task_delete and the returned "
-            "scheduled_task_id. Works in top-level sessions you own on a "
-            "connected host, not in sub-agent sessions, side chats or managed sandboxes, "
+            "scheduled_task_id. Works in top-level sessions you own, on a connected "
+            "host or in a managed sandbox, not in sub-agent sessions or side chats, "
             "and wakes the session in whatever permission mode it is in then. For "
             "a shorter wait inside an active turn, use sys_timer_set (when enabled)."
         )
@@ -639,6 +747,15 @@ class SysReminderSetTool(Tool):
                                 "'Check whether CI on PR #123 passed and report back.'"
                             ),
                         },
+                        "title": {
+                            "type": "string",
+                            "description": (
+                                "Optional short human-readable label for the reminder, "
+                                "e.g. 'Check CI on PR #123'. Shown on the reminder's "
+                                "transcript entry and automation name. A few words; "
+                                "longer text is truncated and line breaks are removed."
+                            ),
+                        },
                         "at": {
                             "type": "string",
                             "description": (
@@ -657,6 +774,118 @@ class SysReminderSetTool(Tool):
                         },
                     },
                     "required": ["message"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class SysTriggerSubscriptionUpdateTool(Tool):
+    """Update filter/mute conditions on the calling session's own ``omnigent`` event trigger.
+
+    Dispatched to ``PATCH /v1/scheduled-tasks/{id}/trigger-subscription``. Scoped
+    server-side to the calling session's continued ``omnigent`` trigger; cannot
+    modify prompt, permission mode, execution target, schedule, state, or other
+    automations.
+    """
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_trigger_subscription_update"``."""
+        return "sys_trigger_subscription_update"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Mute or unmute sessions, or narrow the event filters, on the omnigent event "
+            "trigger that continues this session (for example, mute a noisy polling "
+            "session, or drop an event). A change that would widen the trigger, such as "
+            "adding an event or clearing a filter, is refused: that needs the person's "
+            "approval through sys_scheduled_task_update. Cannot change the prompt, "
+            "permission mode, schedule, or any other automation. Safety events (input.requested, "
+            "turn.failed, ticket.ask) are never muted. Pass the scheduled_task_id of that "
+            "trigger, as sys_scheduled_task_create returned it."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: OpenAI-format tool schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scheduled_task_id": {
+                            "type": "string",
+                            "description": (
+                                "ID of the omnigent event trigger continuing this session, "
+                                "as sys_scheduled_task_create returned it."
+                            ),
+                        },
+                        "mute_session_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Session IDs to add to muted_session_ids (suppresses routine "
+                                "turn/status/comment noise; never mutes input.requested, "
+                                "turn.failed or ticket.ask)."
+                            ),
+                        },
+                        "unmute_session_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Session IDs to remove from muted_session_ids.",
+                        },
+                        "muted_session_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": (
+                                "Replace muted_session_ids wholesale (empty list or null clears). "
+                                "Do not combine with mute_session_ids or unmute_session_ids."
+                            ),
+                        },
+                        "events": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Replace the subscribed Omnigent event types.",
+                        },
+                        "project_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": "Restrict to these project IDs; null clears.",
+                        },
+                        "agent_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": "Restrict to these agent IDs; null clears.",
+                        },
+                        "session_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": (
+                                "Restrict session events to these session IDs; null clears."
+                            ),
+                        },
+                        "created_by_session_id": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "Restrict to sessions created by this session; null clears."
+                            ),
+                        },
+                        "labels": {
+                            "type": ["object", "null"],
+                            "additionalProperties": {"type": "string"},
+                            "description": "Require matching key-value labels; null clears.",
+                        },
+                        "title_contains": {
+                            "type": ["string", "null"],
+                            "description": "Case-insensitive title substring filter; null clears.",
+                        },
+                    },
+                    "required": ["scheduled_task_id"],
                     "additionalProperties": False,
                 },
             },

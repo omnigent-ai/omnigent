@@ -1,4 +1,4 @@
-// One view of a review conversation and its Resolve or Unresolve: the command, the claim on
+// One view of a review conversation and its resolve or unresolve: the command, the claim on
 // ⌘K while this view was worked in last, and a call once a change started here shows in the
 // thread, so the view can fold or open and keep focus where the person was.
 

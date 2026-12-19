@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { DiffContentLoader, type DiffSourceText } from "./diffContentLoader";
+import { patchFileDiffs } from "@/lib/patchFileDiffs";
 import { computeFileDiff, createFileDiffComputer } from "./fileDiffComputation";
 
 interface Deferred {
@@ -7,19 +8,24 @@ interface Deferred {
   fresh: boolean;
   fingerprint: string;
   signal: AbortSignal;
+  ignoreWhitespace: boolean;
   resolve: (text: DiffSourceText) => void;
   reject: (error: Error) => void;
 }
 
-function harness(concurrency = 2, holdsFailure?: (cause: unknown) => boolean) {
+function harness(
+  concurrency = 2,
+  holdsFailure?: (cause: unknown) => boolean,
+  computer = createFileDiffComputer(null),
+) {
   const requests: Deferred[] = [];
   const loader = new DiffContentLoader({
     concurrency,
     holdsFailure,
-    computer: createFileDiffComputer(null),
-    fetchText: (path, { fresh, fingerprint, signal }) =>
+    computer,
+    fetchText: (path, { fresh, fingerprint, signal, ignoreWhitespace }) =>
       new Promise<DiffSourceText>((resolve, reject) => {
-        requests.push({ path, fresh, fingerprint, signal, resolve, reject });
+        requests.push({ path, fresh, fingerprint, signal, ignoreWhitespace, resolve, reject });
       }),
   });
   const settle = () =>
@@ -115,6 +121,26 @@ describe("DiffContentLoader", () => {
     await settle();
     expect(statuses()["c.ts"]).toBe("ready");
     expect(requests.map((request) => request.path)).toEqual(["c.ts", "a.ts", "b.ts"]);
+  });
+
+  it("loads the files moved ahead next, in their order, before files listed above them", async () => {
+    const { loader, requests, settle } = harness(1);
+    loader.setFiles(files("a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts"));
+    await settle();
+    // The reader scrolled to e.ts and f.ts; a.ts is already loading, and gone.ts isn't listed.
+    loader.prioritize("e.ts", "a.ts", "gone.ts", "f.ts");
+    const loadNext = async () => {
+      requests.at(-1)!.resolve({ before: "x\n", after: "y\n" });
+      await settle();
+    };
+    await loadNext();
+    await loadNext();
+    await loadNext();
+    expect(requests.map((request) => request.path)).toEqual(["a.ts", "e.ts", "f.ts", "b.ts"]);
+    // A later scroll moves its files ahead of the ones moved before.
+    loader.prioritize("d.ts");
+    await loadNext();
+    expect(requests.map((request) => request.path).slice(4)).toEqual(["d.ts"]);
   });
 
   it("reports sources that can't diff a file and fetch failures", async () => {
@@ -366,6 +392,95 @@ describe("DiffContentLoader", () => {
     expect(requests).toHaveLength(1);
     const after = loader.contents.get("a.ts");
     expect(after?.status === "ready" && after.fileDiff.hunks.length).toBe(0);
+  });
+
+  describe("a diff the source parsed from a patch", () => {
+    const patch = (ignoreWhitespace: boolean, after = "b"): DiffSourceText => {
+      const source = `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+${after}\n`;
+      return {
+        patch: source,
+        fileDiff: patchFileDiffs(source, `test:${after}`)[0]!,
+        ignoreWhitespace,
+      };
+    };
+
+    it("is shown as it came, without computing a diff", async () => {
+      const compute = vi.fn();
+      const { loader, requests, settle } = harness(2, undefined, { compute, dispose: () => {} });
+      loader.setFiles(files("a.ts"));
+      await settle();
+      const sent = patch(false);
+      requests[0]!.resolve(sent);
+      await settle();
+
+      const content = loader.contents.get("a.ts");
+      expect(content?.status === "ready" && content.fileDiff).toBe(
+        "patch" in sent ? sent.fileDiff : null,
+      );
+      expect(content?.status === "ready" && content.fileDiff.isPartial).toBe(true);
+      expect(compute).not.toHaveBeenCalled();
+      expect(requests[0]!.ignoreWhitespace).toBe(false);
+    });
+
+    it("is fetched again for the other whitespace setting, and kept when identical", async () => {
+      const { loader, requests, settle } = harness();
+      loader.setFiles(files("a.ts"));
+      await settle();
+      requests[0]!.resolve(patch(false));
+      await settle();
+      const shown = loader.contents.get("a.ts");
+
+      loader.setIgnoreWhitespace(true);
+      await settle();
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toMatchObject({ ignoreWhitespace: true, fresh: false });
+      requests[1]!.resolve(patch(true, "c"));
+      await settle();
+      const ignoring = loader.contents.get("a.ts");
+      expect(ignoring?.status === "ready" && ignoring.fileDiff.additionLines).toEqual(["c\n"]);
+      expect(ignoring).not.toBe(shown);
+
+      // A new version whose patch is unchanged keeps what's shown.
+      loader.setFiles([{ path: "a.ts", fingerprint: "2" }]);
+      await settle();
+      expect(requests[2]).toMatchObject({ ignoreWhitespace: true, fresh: true });
+      requests[2]!.resolve(patch(true, "c"));
+      await settle();
+      expect(loader.contents.get("a.ts")).toBe(ignoring);
+    });
+
+    it("shows the setting's patch when whitespace is toggled during the first load", async () => {
+      const { loader, requests, settle } = harness();
+      loader.setFiles(files("a.ts"));
+      await settle();
+      loader.setIgnoreWhitespace(true);
+      await settle();
+      // The patch for the setting just left never shows; the other setting's is asked next.
+      requests[0]!.resolve(patch(false));
+      await settle();
+      expect(loader.contents.get("a.ts")?.status).not.toBe("ready");
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toMatchObject({ ignoreWhitespace: true });
+      requests[1]!.resolve(patch(true, "c"));
+      await settle();
+      const shown = loader.contents.get("a.ts");
+      expect(shown?.status === "ready" && shown.fileDiff.additionLines).toEqual(["c\n"]);
+    });
+
+    it("gives way to text the source sends instead, diffed with the setting", async () => {
+      const { loader, requests, settle } = harness();
+      loader.setFiles(files("a.ts"));
+      await settle();
+      requests[0]!.resolve(patch(false));
+      await settle();
+      loader.setIgnoreWhitespace(true);
+      await settle();
+      // No patch for this setting, e.g. a whitespace-only change: both texts instead.
+      requests[1]!.resolve({ before: "  a\n", after: "a\n" });
+      await settle();
+      const content = loader.contents.get("a.ts");
+      expect(content?.status === "ready" && content.fileDiff.hunks.length).toBe(0);
+    });
   });
 
   it("drops a slow load that a newer one overtook", async () => {

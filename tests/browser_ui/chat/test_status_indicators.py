@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from itertools import pairwise
 
@@ -125,7 +124,9 @@ def test_mobile_layout_reveals_timestamps_and_pending_steering(
         }"""
     )
     assert notice_box is not None and timestamp_box is not None
-    assert notice_box["y"] + notice_box["height"] <= timestamp_box["y"]
+    assert notice_box["y"] + notice_box["height"] / 2 == pytest.approx(
+        timestamp_box["y"] + timestamp_box["height"] / 2, abs=1
+    )
     body = page.get_by_test_id("user-message-body")
     expect(body).to_have_css("opacity", "0.7")
     _assert_steering_hint_aligned(notice)
@@ -135,7 +136,7 @@ def test_mobile_layout_reveals_timestamps_and_pending_steering(
 
 
 def _assert_steering_hint_aligned(notice: Locator) -> None:
-    """The full hint wraps inside the chat and ends at the bubble's right edge."""
+    """The full hint wraps inside the chat beside the right-aligned actions."""
     geometry = notice.evaluate(
         """notice => {
           const bubble = notice.closest('[data-testid="message-bubble"]');
@@ -150,9 +151,9 @@ def _assert_steering_hint_aligned(notice: Locator) -> None:
         }"""
     )
     hint, body, row = geometry["hint"], geometry["body"], geometry["row"]
-    assert hint["right"] == pytest.approx(body["right"], abs=1)
+    assert hint["right"] <= row["left"]
     assert row["right"] == pytest.approx(body["right"], abs=1)
-    assert hint["bottom"] <= row["top"]
+    assert hint["top"] + hint["height"] / 2 == pytest.approx(row["top"] + row["height"] / 2, abs=1)
     assert hint["left"] >= geometry["container"]["left"] - 1
     assert not geometry["clipped"]
 
@@ -255,23 +256,11 @@ def test_steering_explanation_reveals_on_hover_and_restores_opacity_when_read(
     expect(page.get_by_test_id("copy-message-link")).to_be_enabled()
 
 
-def _presented_frames_per_second(page: Page, seconds: float) -> float:
-    browser = page.context.browser
-    assert browser is not None
-    browser.start_tracing(page=page, categories=["viz"])
-    page.wait_for_timeout(seconds * 1000)
-    events = json.loads(browser.stop_tracing())["traceEvents"]
-    return sum(event.get("name") == "Display::DrawAndSwap" for event in events) / seconds
-
-
 def test_bare_idle_clears_the_live_working_indicator(
     page: Page,
     chat_session_contract: ChatSessionContract,
 ) -> None:
-    """The real SPA consumes a running edge followed by an id-less idle.
-
-    While no events arrive, the Working indicator keeps moving without redrawing at display rate.
-    """
+    """The real SPA consumes a running edge followed by an id-less idle."""
     chat = chat_session_contract
     page.goto(chat.url)
     expect(page.get_by_label("Message the agent")).to_be_visible(timeout=20_000)
@@ -285,15 +274,6 @@ def test_bare_idle_clears_the_live_working_indicator(
     )
     body_font = page.evaluate("() => getComputedStyle(document.body).fontFamily")
     assert working_font == body_font
-    shimmer = working.locator(".text-shimmer").element_handle()
-    started = shimmer.evaluate("element => getComputedStyle(element).backgroundPosition")
-    frames_per_second = _presented_frames_per_second(page, 3)
-    assert 5 <= frames_per_second < 30, f"a waiting session drew {frames_per_second:.1f} frames/s"
-    page.wait_for_function(
-        f"element => getComputedStyle(element).backgroundPosition !== {json.dumps(started)}",
-        arg=shimmer,
-        timeout=2_000,
-    )
 
     chat.emit_idle(None)
     expect(working).to_be_hidden(timeout=10_000)

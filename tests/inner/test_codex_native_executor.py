@@ -11,6 +11,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -116,6 +117,10 @@ class _FakeCodexNativeClient:
         :returns: None.
         """
         self.closed = True
+
+    def discard_transport(self) -> None:
+        """The failed fake connection is no longer usable before cleanup/reconnect."""
+        self.connected = False
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """
@@ -384,6 +389,114 @@ def test_compact_steer_timeout_keeps_input_undelivered_and_bridge_turn(
     assert draining_client.accepted_inputs == []
     state = read_bridge_state(tmp_path)
     assert state is not None and state.active_turn_id == "turn_compact"
+
+
+@pytest.mark.parametrize("live_injection", [False, True], ids=["run-turn", "live-steer"])
+@pytest.mark.parametrize(
+    ("settlement", "after_seconds"),
+    [
+        ("completed", 70.0),
+        ("superseded", 150.0),
+        ("session_id", 75.0),
+        ("thread_id", 75.0),
+        ("socket_path", 75.0),
+        ("codex_home", 75.0),
+        ("missing", 75.0),
+        ("cancelled", 75.0),
+        ("never", 240.0),
+    ],
+)
+async def test_compact_steer_retains_input_past_one_minute(
+    draining_client,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    live_injection: bool,
+    settlement: str,
+    after_seconds: float,
+) -> None:
+    _seed_bridge(tmp_path, active_turn_id="turn_compact")
+    original = read_bridge_state(tmp_path)
+    assert original is not None
+    draining_client.delivery_errors = [_compact_steer_refusal()]
+    elapsed_seconds = 0.0
+
+    async def advance_compaction(seconds: float) -> None:
+        nonlocal elapsed_seconds
+        elapsed_seconds += seconds
+        if elapsed_seconds >= after_seconds:
+            if settlement == "cancelled":
+                raise asyncio.CancelledError
+            if settlement == "missing":
+                (tmp_path / "state.json").unlink()
+            elif settlement in {"completed", "superseded"}:
+                write_bridge_state(
+                    tmp_path,
+                    replace(
+                        original,
+                        active_turn_id=None if settlement == "completed" else "turn_new",
+                    ),
+                )
+            elif settlement != "never":
+                write_bridge_state(
+                    tmp_path, replace(original, **{settlement: "replacement"}, active_turn_id=None)
+                )
+        await asyncio.sleep(0)
+
+    # Advance only the executor's clock; the real test loop and RPC peer remain intact.
+    executor_asyncio = SimpleNamespace(**vars(asyncio))
+    executor_asyncio.sleep = advance_compaction
+    executor_asyncio.get_running_loop = lambda: SimpleNamespace(time=lambda: elapsed_seconds)
+    monkeypatch.setattr(codex_native_executor, "asyncio", executor_asyncio)
+    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+
+    async def send():
+        if live_injection:
+            return await executor.enqueue_session_message("main", "queued input")
+        return [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "queued input"}], [], ""
+            )
+        ]
+
+    if settlement == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await send()
+    else:
+        result = await send()
+        delivered = settlement in {"completed", "superseded"}
+        if live_injection:
+            assert result is delivered
+        elif delivered:
+            assert [type(event) for event in result] == [TurnComplete]
+        else:
+            [failure] = result
+            assert isinstance(failure, ExecutorError)
+            assert failure.undelivered is True
+            assert failure.preserve_session is True
+            if settlement == "never":
+                assert failure.code == "codex_compacting"
+            else:
+                assert "changed" in failure.message
+
+    assert elapsed_seconds == after_seconds
+    assert draining_client.closes == 1
+    delivered = settlement in {"completed", "superseded"}
+    assert draining_client.accepted_inputs == (
+        [[{"type": "text", "text": "queued input"}]] if delivered else []
+    )
+    assert len(draining_client.requests) == (2 if delivered else 1)
+    if settlement == "completed":
+        assert draining_client.requests[-1][0] == "turn/start"
+    elif settlement == "superseded":
+        assert draining_client.requests[-1][1]["expectedTurnId"] == "turn_new"
+    elif settlement in {"never", "cancelled"}:
+        assert read_bridge_state(tmp_path) == original
+    elif settlement == "missing":
+        assert read_bridge_state(tmp_path) is None
+    else:
+        current = read_bridge_state(tmp_path)
+        assert current is not None and getattr(current, settlement) == "replacement"
 
 
 @pytest.mark.parametrize(
@@ -722,6 +835,16 @@ _PROJECT_CONFIG_REFUSAL = (
             "provider unavailable",
             "codex_provider_changed",
         ),
+        (
+            -32600,
+            {
+                "type": "modelProviderPolicyConflict",
+                "modelProvider": "previous",
+                "requiredModelProvider": "gateway",
+            },
+            "provider not allowed",
+            "codex_provider_changed",
+        ),
         (-32600, {"type": "modelProviderMismatch"}, "provider unavailable", None),
         (
             -32600,
@@ -754,6 +877,7 @@ _PROJECT_CONFIG_REFUSAL = (
     ids=[
         "mismatch",
         "missing-provider",
+        "policy-conflict",
         "missing-detail",
         "unrelated-type",
         "internal-error",
@@ -1573,7 +1697,7 @@ def test_shell_followup_waits_for_a_model_turn(
     """An accepted shell turn must finish before ordinary input starts inference."""
     _FakeCodexNativeClient.requests = []
     _FakeCodexNativeClient.created = []
-    monkeypatch.setattr(codex_native_executor, "_SHELL_TURN_WAIT_SECONDS", 0)
+    monkeypatch.setattr(codex_native_executor, "_SHELL_TURN_WAIT_SECONDS", 0.01)
     _seed_bridge(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
@@ -1581,8 +1705,6 @@ def test_shell_followup_waits_for_a_model_turn(
         shell_observed = asyncio.Event()
 
         class _RunningShellClient(_FakeCodexNativeClient):
-            native_active_turn_id = "turn_shell"
-
             async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
                 if method == "turn/steer" and params["input"] == []:
                     shell_observed.set()
@@ -1601,6 +1723,9 @@ def test_shell_followup_waits_for_a_model_turn(
                     "",
                 )
             ]
+        queued = read_bridge_state(tmp_path)
+        assert queued is not None and queued.pending_shell_command_id is not None
+        _RunningShellClient.native_active_turn_id = "turn_shell"
         update_active_turn_id(tmp_path, "turn_shell")
         followup_executor = CodexNativeExecutor(bridge_dir=tmp_path) if restart else executor
 
@@ -1731,7 +1856,6 @@ def test_unobserved_shell_blocks_followup_after_executor_restart(
         pending = asyncio.create_task(followup())
         await asyncio.wait_for(fence_submitted.wait(), 2)
         assert not pending.done()
-        # A passive idle snapshot can precede queued shell startup; the fence cannot.
         idle_bridge = read_bridge_state(tmp_path)
         assert idle_bridge is not None and idle_bridge.active_turn_id is None
         if replacement_field is not None:

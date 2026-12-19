@@ -26,7 +26,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexMessage,
     CodexParams,
     client_for_transport,
-    codex_resume_current_model_provider,
+    codex_resume_required_model_provider,
     codex_resume_unconfigured_model_provider,
     input_too_large_limits,
     is_compaction_steer_refusal,
@@ -119,7 +119,9 @@ _CODEX_STARTUP_WAIT_MESSAGE = (
     "Codex is still starting in this session's terminal. Your message will be sent "
     "once it's ready, so you don't need to send it again."
 )
-_COMPACTION_WAIT_TIMEOUT_SECONDS = 60.0
+# Large-thread compaction can take longer than a minute. Retain refused input
+# through a bounded recovery window while still honoring cancellation and rebinds.
+_COMPACTION_WAIT_TIMEOUT_SECONDS = 240.0
 _DELIVERY_RPC_TIMEOUT_SECONDS = 30.0
 _GOAL_RPC_TIMEOUT_SECONDS = 30.0
 _DELIVERY_RECEIPT_TIMEOUT_SECONDS = 2.0
@@ -491,6 +493,9 @@ async def _read_native_delivery_receipt(
     except (TimeoutError, OSError, RuntimeError, WebSocketException):
         # A missing/unreadable receipt leaves delivery uncertain; it never permits replay.
         _logger.debug("Codex delivery receipt unavailable", exc_info=True)
+    finally:
+        # The read-only probe must not add another close wait after its deadline.
+        client.discard_transport()
     return None
 
 
@@ -561,6 +566,8 @@ async def _native_delivery_request_once(
             rpc_error_code=exc.code if isinstance(exc, CodexAppServerResponseError) else None,
         )
         if isinstance(exc, (OSError, WebSocketException)):
+            # A failed delivery connection cannot hold up the independent receipt read.
+            client.discard_transport()
             if isinstance(client_message_id, str):
                 confirmed_turn = await _read_native_delivery_receipt(
                     client,
@@ -810,8 +817,6 @@ async def _run_codex_shell_command(
     except (CodexAppServerResponseError, _CodexNativeInputUndelivered):
         clear_pending_shell_command(bridge_dir, request_id)
         raise
-    # Notifications cannot correlate a shell item with this submission. Keep
-    # the marker until a core queue fence proves prompts are safe again.
     await _wait_for_shell_completion(
         client, bridge_dir, state, wait_seconds=_SHELL_TURN_WAIT_SECONDS, require_idle=False
     )
@@ -824,11 +829,9 @@ async def _reconcile_shell_command(
     state: CodexNativeBridgeState,
     timeout_seconds: float,
 ) -> None:
-    """Probe core turn state after earlier shell operations, without adding input."""
+    """Probe the current turn without adding input or draining queued shell requests."""
     expected_turn_id = f"omnigent-shell-fence-{uuid.uuid4().hex}"
     try:
-        # Shell and steer requests share Codex's per-thread FIFO. Unlike the
-        # shell ack or thread/read, steer waits for the core operation to run.
         async with asyncio.timeout(timeout_seconds):
             await client.request(
                 "turn/steer",
@@ -858,7 +861,12 @@ async def _wait_for_shell_completion(
     wait_seconds: float | None = None,
     require_idle: bool = True,
 ) -> CodexNativeBridgeState:
-    """Retain prompts until a standalone shell turn can no longer swallow steering."""
+    """Retain prompts until a standalone shell turn can no longer swallow steering.
+
+    An idle thread can still have a queued shell command. During the bounded
+    post-submit wait, let the bridge observe a turn change before probing it.
+    A short command can start and finish between reads, advancing the revision.
+    """
     deadline = asyncio.get_running_loop().time() + (
         _SHELL_COMPLETION_WAIT_SECONDS if wait_seconds is None else wait_seconds
     )
@@ -882,9 +890,15 @@ async def _wait_for_shell_completion(
             if not require_idle:
                 return current
             raise _CodexNativeInputUndelivered(_CODEX_SHELL_WAIT_FAILURE)
-        await _reconcile_shell_command(
-            client, bridge_dir, current, min(_SHELL_RECONCILIATION_RPC_SECONDS, remaining)
+        awaiting_start = (
+            not require_idle
+            and current.pending_shell_parent_turn_id is None
+            and current.active_turn_revision == state.active_turn_revision
         )
+        if not awaiting_start:
+            await _reconcile_shell_command(
+                client, bridge_dir, current, min(_SHELL_RECONCILIATION_RPC_SECONDS, remaining)
+            )
         remaining = deadline - asyncio.get_running_loop().time()
         await asyncio.sleep(min(_SHELL_TURN_POLL_SECONDS, max(0, remaining)))
 
@@ -1501,7 +1515,7 @@ class CodexNativeExecutor(Executor):
                             undelivered = True
                             preserve_session = exc.preserve_session
                         elif (
-                            codex_resume_current_model_provider(exc) is not None
+                            codex_resume_required_model_provider(exc) is not None
                             or codex_resume_unconfigured_model_provider(exc) is not None
                         ):
                             startup_failure = _CODEX_PROVIDER_CHANGED_FAILURE

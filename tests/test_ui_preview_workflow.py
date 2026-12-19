@@ -172,15 +172,186 @@ def test_provision_recovers_undeployed_app_from_previous_run(tmp_path: Path) -> 
     assert sum(command.startswith("apps create") for command in commands) == 1
 
 
-@pytest.mark.parametrize("state", ["ACTIVE", "STARTING", "STOPPED"])
-def test_provision_preserves_existing_deployed_app(tmp_path: Path, state: str) -> None:
-    app = _app(state, active_deployment={"deployment_id": "deployed"})
+def test_provision_preserves_active_deployed_app(tmp_path: Path) -> None:
+    app = _app("ACTIVE", active_deployment={"deployment_id": "deployed"})
     result, commands, output = _run_provision(
         tmp_path, [_reply("list", [app]), _reply("get", app)]
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert output == f"url={APP_URL}\n"
     assert commands == ["apps list -o json", f"apps get {APP_NAME} -o json"]
+
+
+def test_provision_starts_stopped_deployed_app(tmp_path: Path) -> None:
+    deployed = {"active_deployment": {"deployment_id": "deployed"}}
+    result, commands, output = _run_provision(
+        tmp_path,
+        [
+            _reply("list", [_app("STOPPED", **deployed)]),
+            _reply("get", _app("STOPPED", **deployed)),
+            _reply("start", ""),
+            _reply("get", _app("STOPPED", **deployed)),
+            _reply("get", _app("STARTING", **deployed)),
+            _reply("get", _app("ACTIVE", **deployed)),
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output == f"url={APP_URL}\n"
+    assert commands == [
+        "apps list -o json",
+        f"apps get {APP_NAME} -o json",
+        f"apps start {APP_NAME} --no-wait",
+        f"apps get {APP_NAME} -o json",
+        f"apps get {APP_NAME} -o json",
+        f"apps get {APP_NAME} -o json",
+    ]
+
+
+@pytest.mark.parametrize("state", ["STARTING", "UPDATING"])
+def test_provision_waits_for_transient_deployed_app(tmp_path: Path, state: str) -> None:
+    deployed = {"active_deployment": {"deployment_id": "deployed"}}
+    result, commands, output = _run_provision(
+        tmp_path,
+        [
+            _reply("list", [_app(state, **deployed)]),
+            _reply("get", _app(state, **deployed)),
+            _reply("get", _app(state, **deployed)),
+            _reply("get", _app("ACTIVE", **deployed)),
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output == f"url={APP_URL}\n"
+    assert commands == [
+        "apps list -o json",
+        f"apps get {APP_NAME} -o json",
+        f"apps get {APP_NAME} -o json",
+        f"apps get {APP_NAME} -o json",
+    ]
+
+
+def test_provision_waits_for_stopping_deployed_app_then_starts(tmp_path: Path) -> None:
+    deployed = {"active_deployment": {"deployment_id": "deployed"}}
+    result, commands, output = _run_provision(
+        tmp_path,
+        [
+            _reply("list", [_app("STOPPING", **deployed)]),
+            _reply("get", _app("STOPPING", **deployed)),
+            _reply("get", _app("STOPPED", **deployed)),
+            _reply("start", ""),
+            _reply("get", _app("ACTIVE", **deployed)),
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output == f"url={APP_URL}\n"
+    assert commands == [
+        "apps list -o json",
+        f"apps get {APP_NAME} -o json",
+        f"apps get {APP_NAME} -o json",
+        f"apps start {APP_NAME} --no-wait",
+        f"apps get {APP_NAME} -o json",
+    ]
+
+
+def test_provision_rechecks_deployed_app_readiness_after_last_poll(tmp_path: Path) -> None:
+    deployed = {"active_deployment": {"deployment_id": "deployed"}}
+    result, commands, output = _run_provision(
+        tmp_path,
+        [
+            _reply("list", [_app("STOPPED", **deployed)]),
+            _reply("get", _app("STOPPED", **deployed)),
+            _reply("start", ""),
+            *[_reply("get", _app("STARTING", **deployed))] * 40,
+            _reply("get", _app("ACTIVE", **deployed)),
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output == f"url={APP_URL}\n"
+    assert not any(command.startswith(("apps delete", "apps create")) for command in commands)
+    assert len(commands) == 44
+
+
+@pytest.mark.parametrize(
+    ("scenario", "replies", "expected_message"),
+    [
+        (
+            "initial-error",
+            [
+                _reply("list", [_app("ERROR", active_deployment={"deployment_id": "deployed"})]),
+                _reply("get", _app("ERROR", active_deployment={"deployment_id": "deployed"})),
+            ],
+            "Existing deployed app compute did not become ACTIVE",
+        ),
+        (
+            "start-cli-error",
+            [
+                _reply("list", [_app("STOPPED", active_deployment={"deployment_id": "deployed"})]),
+                _reply("get", _app("STOPPED", active_deployment={"deployment_id": "deployed"})),
+                _reply("start", "Start denied", code=1),
+            ],
+            "Start denied",
+        ),
+        (
+            "poll-error",
+            [
+                _reply("list", [_app("STOPPED", active_deployment={"deployment_id": "deployed"})]),
+                _reply("get", _app("STOPPED", active_deployment={"deployment_id": "deployed"})),
+                _reply("start", ""),
+                _reply("get", _app("ERROR", active_deployment={"deployment_id": "deployed"})),
+            ],
+            "Existing deployed app compute did not become ACTIVE",
+        ),
+        (
+            "poll-timeout",
+            [
+                _reply("list", [_app("STOPPED", active_deployment={"deployment_id": "deployed"})]),
+                _reply("get", _app("STOPPED", active_deployment={"deployment_id": "deployed"})),
+                _reply("start", ""),
+                *[_reply("get", _app("STARTING", active_deployment={"deployment_id": "deployed"}))]
+                * 41,
+            ],
+            "Existing deployed app compute did not become ACTIVE",
+        ),
+        (
+            "stopping-timeout",
+            [
+                _reply(
+                    "list", [_app("STOPPING", active_deployment={"deployment_id": "deployed"})]
+                ),
+                _reply("get", _app("STOPPING", active_deployment={"deployment_id": "deployed"})),
+                *[_reply("get", _app("STOPPING", active_deployment={"deployment_id": "deployed"}))]
+                * 41,
+            ],
+            "Existing deployed app compute did not become ACTIVE",
+        ),
+        (
+            "identity-changed",
+            [
+                _reply("list", [_app("STOPPED", active_deployment={"deployment_id": "deployed"})]),
+                _reply("get", _app("STOPPED", active_deployment={"deployment_id": "deployed"})),
+                _reply("start", ""),
+                _reply(
+                    "get",
+                    _app(
+                        "ACTIVE", id="replacement", active_deployment={"deployment_id": "deployed"}
+                    ),
+                ),
+            ],
+            "App identity changed",
+        ),
+    ],
+    ids=lambda item: item if isinstance(item, str) else None,
+)
+def test_provision_fails_without_recreating_unhealthy_deployed_app(
+    tmp_path: Path, scenario: str, replies: list[Reply], expected_message: str
+) -> None:
+    result, commands, output = _run_provision(tmp_path, replies)
+    assert result.returncode != 0
+    assert expected_message in (result.stdout + result.stderr)
+    assert len(commands) == len(replies)
+    assert not any(command.startswith(("apps delete", "apps create")) for command in commands)
+    if scenario == "stopping-timeout":
+        assert not any(command.startswith("apps start") for command in commands)
+    assert output == ""
 
 
 @pytest.mark.parametrize("state", ["ERROR", "STOPPED"])
