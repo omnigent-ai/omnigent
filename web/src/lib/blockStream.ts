@@ -440,19 +440,27 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
       // Stream the delta as a ReasoningChunk so the renderer can paint
       // mid-flight. Mirrors the TextDelta line/threshold flush so chunks
       // land on natural breaks.
-      state.reasoningAccumulated += event.delta;
-      while (state.reasoningAccumulated.includes("\n")) {
-        const idx = state.reasoningAccumulated.indexOf("\n");
-        const line = state.reasoningAccumulated.slice(0, idx);
-        state.reasoningAccumulated = state.reasoningAccumulated.slice(idx + 1);
+      // Buffered tails have no newline; at the threshold, no flushable space remains either.
+      const mayHaveBufferedSpace = state.reasoningAccumulated.length < state.flushThreshold;
+      let delta = event.delta;
+      let newline = delta.indexOf("\n");
+      while (newline !== -1) {
+        const line = state.reasoningAccumulated + delta.slice(0, newline + 1);
+        state.reasoningAccumulated = "";
+        delta = delta.slice(newline + 1);
         yield {
           type: "reasoning_chunk",
           ctx: ctx(state),
-          text: line + "\n",
+          text: line,
         } satisfies ReasoningChunk;
         state.reasoningChunksEmitted = true;
+        newline = delta.indexOf("\n");
       }
-      if (state.reasoningAccumulated.length >= state.flushThreshold) {
+      state.reasoningAccumulated += delta;
+      if (
+        state.reasoningAccumulated.length >= state.flushThreshold &&
+        (mayHaveBufferedSpace || delta.includes(" "))
+      ) {
         const lastSpace = state.reasoningAccumulated.lastIndexOf(" ");
         if (lastSpace > 0) {
           yield {
@@ -486,21 +494,28 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
       state.pendingTools.clear();
 
       state.inText = true;
-      state.accumulated += event.delta;
       state.fullText += event.delta;
 
-      while (state.accumulated.includes("\n")) {
-        const idx = state.accumulated.indexOf("\n");
-        const line = state.accumulated.slice(0, idx);
-        state.accumulated = state.accumulated.slice(idx + 1);
+      const mayHaveBufferedSpace = state.accumulated.length < state.flushThreshold;
+      let delta = event.delta;
+      let newline = delta.indexOf("\n");
+      while (newline !== -1) {
+        const line = state.accumulated + delta.slice(0, newline + 1);
+        state.accumulated = "";
+        delta = delta.slice(newline + 1);
         yield {
           type: "text_chunk",
           ctx: ctx(state),
-          text: line + "\n",
+          text: line,
         } satisfies TextChunk;
+        newline = delta.indexOf("\n");
       }
+      state.accumulated += delta;
 
-      if (state.accumulated.length >= state.flushThreshold) {
+      if (
+        state.accumulated.length >= state.flushThreshold &&
+        (mayHaveBufferedSpace || delta.includes(" "))
+      ) {
         const lastSpace = state.accumulated.lastIndexOf(" ");
         if (lastSpace > 0) {
           yield {
