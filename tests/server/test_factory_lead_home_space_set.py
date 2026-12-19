@@ -1,12 +1,15 @@
 """The Lead's home_space_set tool: who may link a Space to the Home tab, and which Space."""
 
+import json
 import logging
 import re
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
 
@@ -15,26 +18,102 @@ from omnigent.db.db_models import SqlUser
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
+from omnigent.server.schemas import SessionEventInput
 from omnigent.spaces.access import account_space_registration
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.space_store.local import LocalSpaceStore
 from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
+    HEADERS,
     _agent_in,
+    _message,
     client_for,  # noqa: F401
 )
 from tests.server.test_factory_lead_reviewer_set import _team as _reviewer_team
-from tests.server.test_factory_tools import _call, _session_of
+from tests.server.test_factory_tools import _session_of
 
 pytestmark = pytest.mark.asyncio
+
+
+async def _with_turn(db_uri: str, session: dict[str, str]) -> dict[str, str]:
+    """*session*'s headers plus the proof of a running turn the owner opened."""
+    from tests.server.test_factory_turn_actor import _deliver_runner_events
+
+    session_id, _ = _session_of(session)
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.get_conversation(session_id)
+    assert conversation is not None
+    async with httpx.AsyncClient(
+        base_url="http://runner",
+        transport=httpx.MockTransport(lambda request: httpx.Response(202, json={"queued": True})),
+    ) as runner:
+        opening_id = await _forward_event_to_runner(
+            session_id,
+            conversation,
+            SessionEventInput(**_message("Open the turn")),
+            store,
+            runner,
+            created_by=ALICE,
+        )
+    turn_id = f"resp_{uuid.uuid4().hex}"
+    await _deliver_runner_events(
+        store,
+        session_id,
+        [
+            {
+                "type": "response.in_progress",
+                "response": {"id": turn_id, "model": "test"},
+                "persisted_item_id": opening_id,
+            }
+        ],
+    )
+    return {**session, "X-Omnigent-Turn-Id": turn_id, "X-Omnigent-Turn-Item-Id": opening_id}
+
+
+async def _call(
+    client: Any,
+    session: dict[str, str],
+    tool: str,
+    /,
+    *,
+    parse_json: bool = True,
+    **arguments: Any,
+) -> tuple[bool, Any]:
+    """Call *tool* from *session*, with its turn proof headers when it has them."""
+    session_id, token = _session_of(session)
+    proof = {k: v for k, v in session.items() if k.startswith("X-Omnigent-Turn-")}
+    response = await client.post(
+        "/v1/factory/mcp",
+        headers={
+            **HEADERS,
+            "X-Forwarded-Email": session.get("X-Forwarded-Email", ALICE),
+            "X-Omnigent-Session-Id": session_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: token,
+            **proof,
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    text = result["content"][0]["text"]
+    if result.get("isError"):
+        return True, text
+    return False, json.loads(text) if parse_json else text
 
 
 def _space(store: LocalSpaceStore, name: str = "overview") -> str:
@@ -94,6 +173,7 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
     tmp_path: Path,
 ) -> None:
     client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    lead = await _with_turn(db_uri, lead)
     # A registered owner: the Spaces are seeded under that registration, so forwarding none
     # would make them someone else's.
     with get_or_create_engine(db_uri).begin() as conn:
@@ -123,8 +203,12 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         assert reads(row) == 4, statements
         assert reads(r"FROM omnigent_conversation_metadata") == 6
         assert reads(r"FROM conversation_labels") == 6
-        # The gateway gate, the caller, the session-privacy check and the locked write.
-        assert reads(r"\bFROM projects\b") == 4
+        # The gateway gate, the caller and the locked write: authorizing reads no more.
+        assert reads(r"\bFROM projects\b") == 3
+        # One bounded read of the project's grants; session grants are read four times in
+        # all, the gateway's access checks and the capped privacy check among them.
+        assert reads(r"\bFROM project_shares\b") == 1, statements
+        assert reads(r"\bFROM session_permissions\b") == 4, statements
         # One read of the owner's account serves registration and validity.
         assert reads(r"users\.created_at.*users\.deleted_at") == 1
         assert result == {
@@ -181,9 +265,10 @@ async def test_only_the_leads_own_session_may_call(
     tmp_path: Path,
 ) -> None:
     client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    lead = await _with_turn(db_uri, lead)
     space = _space(store)
     # Another role's session in the project.
-    other = _agent_in(db_uri, project)
+    other = await _with_turn(db_uri, _agent_in(db_uri, project))
     failed, message = await _call(
         client, other, "home_space_set", parse_json=False, space_id=space
     )
@@ -198,7 +283,7 @@ async def test_only_the_leads_own_session_may_call(
     # A Lead session the Lead identity has moved on from is stale. A new session replaces it
     # (the side chat label is cleared so only the replacement is in question).
     factory.conversation_store.delete_label(source, SIDE_CHAT_SOURCE_LABEL_KEY)
-    replacement = _agent_in(db_uri, project)
+    replacement = await _with_turn(db_uri, _agent_in(db_uri, project))
     new_source, _ = _session_of(replacement)
     factory.conversation_store.set_labels(
         new_source, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
@@ -218,6 +303,7 @@ async def test_the_lead_may_call_while_another_role_routes_events(
     tmp_path: Path,
 ) -> None:
     client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    lead = await _with_turn(db_uri, lead)
     role = next(
         item.id
         for item in client._transport.app.state.factory.identities.list_identities(
@@ -232,3 +318,34 @@ async def test_the_lead_may_call_while_another_role_routes_events(
     failed, result = await _call(client, lead, "home_space_set", space_id=space)
     assert not failed, result
     assert _linked(client, project) == space
+
+
+async def test_a_session_with_more_grants_than_the_check_reads_is_refused(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read-only grants fill the check's page budget without settling it: refused, and the
+    read stops at the budget."""
+    from omnigent.factory import tools as factory_tools
+    from omnigent.server.auth import LEVEL_READ
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    lead = await _with_turn(db_uri, lead)
+    session_id, _ = _session_of(lead)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for number in range(201):
+        reader = f"reader{number:03d}@example.test"
+        permissions.ensure_user(reader)
+        permissions.grant(reader, session_id, LEVEL_READ)
+    monkeypatch.setattr(factory_tools, "_SESSION_GRANT_MAX_PAGES", 2)
+    with recorded_statements(db_uri) as statements:
+        failed, message = await _call(
+            client, lead, "home_space_set", parse_json=False, space_id=_space(store)
+        )
+    assert failed and "owner's alone" in message, message
+    assert _linked(client, project) is None
+    # The gateway's own reads plus two pages of the check.
+    assert sum("FROM session_permissions" in sql for sql in statements) <= 6, statements

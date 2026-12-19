@@ -564,32 +564,37 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ["/v1/factory/mcp", f"/v1/mcp/{FACTORY_MCP_SERVICE}"])
 @pytest.mark.parametrize(
-    "case",
-    ["editor-opened", "owner-opened", "owner-opened-shared", "cold-private", "cold-shared"],
+    ("endpoint", "case"),
+    [
+        ("/v1/factory/mcp", "owner-opened"),
+        (f"/v1/mcp/{FACTORY_MCP_SERVICE}", "owner-opened"),
+        ("/v1/factory/mcp", "no-proof"),
+        ("/v1/factory/mcp", "editor-opened-grant-revoked"),
+        ("/v1/factory/mcp", "editor-opened-grant-revoked-no-proof"),
+        ("/v1/factory/mcp", "owner-opened-shared-session"),
+    ],
 )
-async def test_the_home_space_tool_acts_for_the_author_of_the_turns_opening_input(
+async def test_the_home_space_tool_acts_only_on_proof_the_owner_opened_the_turn(
     client_for: Any,  # noqa: F811
     db_uri: str,
     tmp_path: Path,
     endpoint: str,
     case: str,
 ) -> None:
-    """A later message by the owner doesn't make an editor-opened turn the owner's call, and
-    a Lead session others can edit is refused whatever proof the call carries. Cold means the
-    call carries no turn proof (another replica), leaving the latest actor, the owner."""
+    """The tool needs the verified opening input of the turn to be the owner's. With no proof
+    (another replica, missing headers) it refuses rather than use the latest actor, the owner
+    who posted mid-turn; a turn an editor opened is refused whether or not the proof holds."""
     client, project_id, lead, spaces = await _lead_with_spaces(client_for, db_uri, tmp_path)
     session_id, _ = _session_of(lead)
     space = published_space(spaces, owner=ALICE)
-    cold = case.startswith("cold")
-    shared = case in {"owner-opened-shared", "cold-shared"}
-    author = "editor@example.com" if case in {"editor-opened", "cold-shared"} else ALICE
+    no_proof = case.endswith("no-proof")
+    editor_opened = case.startswith("editor-opened")
+    author = "editor@example.com" if editor_opened else ALICE
     permissions = SqlAlchemyPermissionStore(db_uri)
-    if author != ALICE or shared:
-        editor = "editor@example.com"
-        permissions.ensure_user(editor)
-        permissions.grant(editor, session_id, LEVEL_EDIT)
+    if editor_opened or case == "owner-opened-shared-session":
+        permissions.ensure_user("editor@example.com")
+        permissions.grant("editor@example.com", session_id, LEVEL_EDIT)
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.get_conversation(session_id)
     assert conversation is not None
@@ -626,13 +631,15 @@ async def test_the_home_space_tool_acts_for_the_author_of_the_turns_opening_inpu
             runner,
             created_by=ALICE,
         )
+    if "grant-revoked" in case:
+        permissions.revoke("editor@example.com", session_id)
     called = await client.post(
         endpoint,
         headers={
             **lead,
             "X-Omnigent-Session-Id": session_id,
-            **({} if cold else {"X-Omnigent-Turn-Id": runtime_id}),
-            **({} if cold else {"X-Omnigent-Turn-Item-Id": opening_id}),
+            **({} if no_proof else {"X-Omnigent-Turn-Id": runtime_id}),
+            **({} if no_proof else {"X-Omnigent-Turn-Item-Id": opening_id}),
         },
         json={
             "jsonrpc": "2.0",
@@ -645,7 +652,7 @@ async def test_the_home_space_tool_acts_for_the_author_of_the_turns_opening_inpu
     result = called.json()["result"]
     stored = client._transport.app.state.factory.project(project_id)
     linked = factory_settings(stored.config).get("home_space_id")
-    if case in {"owner-opened", "cold-private"}:
+    if case == "owner-opened":
         assert not result.get("isError"), result
         assert linked == space
     else:

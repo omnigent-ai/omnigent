@@ -51,7 +51,7 @@ from omnigent.factory.identity_store import (
     identity_key,
 )
 from omnigent.factory.intake import FileTicket, file_ticket
-from omnigent.factory.notifications import tool_turn
+from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY, tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.router_source import require_router_source
 from omnigent.factory.runtime import collect_ticket_writes
@@ -315,6 +315,8 @@ class _Call:
     caller: FactoryCaller
     conversation: Conversation
     request: Request | None
+    #: The author of the turn's opening input, when the gateway verified it.
+    opener: str | None = None
 
 
 _Run = Callable[[_Call, Any], Awaitable[Any]]
@@ -503,37 +505,44 @@ async def _set_reviewers(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     return await to_thread_joined(choose)
 
 
-def _require_owner_private_session(
-    call: _Call, source: Conversation, project: Project, permission_store: Any
-) -> None:
-    """Refuse unless the Lead's session is the owner's alone: nobody else holds a grant on
-    it and its project doesn't share input, so the turn's actor can only be the owner. The
-    same rule Spaces tools apply to an agent's call. Fails closed when it can't be answered."""
-    from omnigent.server.auth import RESERVED_USER_LOCAL
-    from omnigent.server.session_orchestration import require_owned_session
+#: Most grant pages of the Lead's session the privacy check reads before it refuses.
+_SESSION_GRANT_MAX_PAGES = 10
+
+
+def _require_owner_private_session(call: _Call, source: Conversation, project: Project) -> None:
+    """Refuse unless nobody but the owner can add input to the Lead's session. Reads a
+    bounded number of grant pages and refuses when they don't settle it, when the cursor
+    stalls, or when the check can't be answered."""
+    from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL
 
     refusal = OmnigentError(
         "The Home space is linked only from a Lead session that is the owner's alone",
         code=ErrorCode.FORBIDDEN,
     )
     owner = project.user_id
-    conversations = call.factory.conversation_store
-    if owner is None or conversations is None:
+    if owner is None or call.request is None:
         raise refusal
+    permission_store = getattr(call.request.app.state, "permission_store", None)
     if permission_store is None or owner == RESERVED_USER_LOCAL:
         return  # a server without per-user sharing has no other principal
     try:
-        require_owned_session(
-            source.id,
-            owner,
-            conversations,
-            permission_store,
-            private=True,
-            owner_private=True,
-            conversation_cache={source.id: source},
-        )
+        cursor: str | None = None
+        for _ in range(_SESSION_GRANT_MAX_PAGES):
+            grants, next_cursor = permission_store.list_for_session(
+                source.id, after_user_id=cursor
+            )
+            if any(grant.user_id != owner and grant.level >= LEVEL_EDIT for grant in grants):
+                raise refusal
+            if next_cursor is None:
+                return
+            if next_cursor == cursor:
+                raise refusal
+            cursor = next_cursor
+    except OmnigentError:
+        raise
     except Exception as exc:
         raise refusal from exc
+    raise refusal
 
 
 async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -546,6 +555,12 @@ async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     request = call.request
     if request is None:
         raise refusal
+    if call.opener is None or call.opener != call.caller.project.user_id:
+        raise OmnigentError(
+            "The Home space can only be linked from a turn the owner opened, and this call "
+            "can't show that. Ask the owner to link it from the project's ⋯ menu → Home space.",
+            code=ErrorCode.FORBIDDEN,
+        )
 
     def link() -> dict[str, Any]:
         source, project = require_router_source(
@@ -561,8 +576,7 @@ async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             conversation=call.conversation,
         )
         state = request.app.state
-        permission_store = getattr(state, "permission_store", None)
-        _require_owner_private_session(call, source, project, permission_store)
+        _require_owner_private_session(call, source, project)
         spaces_on = bool(getattr(state, "spaces_available", lambda: False)())
         space_store = getattr(state, "space_store", None)
         registration = None
@@ -1119,7 +1133,10 @@ class FactoryTools:
             owner = getattr(request.state, "factory_credential_owner", None) if request else None
             caller = await to_thread_joined(self._caller, conversation, actor, owner)
             assert tool.run is not None
-            payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
+            opener = (actor or {}).get(OPENER_PROOF_ACTOR_KEY)
+            payload = await tool.run(
+                _Call(self._factory, caller, conversation, request, opener), parsed
+            )
         except OmnigentError as exc:
             return _error(exc.message)
         except Exception:

@@ -339,6 +339,11 @@ class McpPolicyAdapter:
                     == (turn_id, item_id)
                 ):
                     actor = {**(actor or {}), "run_as": item.created_by}
+                    if params["name"] == "home_space_set":
+                        # This tool acts only on proof of who opened the turn.
+                        from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY
+
+                        actor[OPENER_PROOF_ACTOR_KEY] = item.created_by
 
         async def execute(
             arguments: dict[str, Any], execution_actor: dict[str, str] | None
