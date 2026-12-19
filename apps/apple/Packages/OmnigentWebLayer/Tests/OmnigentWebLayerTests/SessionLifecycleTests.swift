@@ -114,6 +114,20 @@ final class FakeHost {
 @MainActor
 @Suite("Session lifecycle against a fake host", .serialized)
 struct SessionLifecycleTests {
+  @Test func requiredProxyRejectsAnOlderHostBeforeBrowserStartup() async throws {
+    let host = try FakeHost(script: "exec /bin/sleep 30") {
+      $0.loopbackProxy = .init(port: 12345, password: "test")
+    }
+    defer { host.cleanUp() }
+    host.session.start()
+    let ack = try WireDecoder(host.session.helloAck().bytes)
+    #expect(ack.u64(.proxyPort) == 12345)
+    #expect(ack.string(.proxyPassword) == "test")
+    host.session.handle(try host.hello(minor: 8))
+    #expect(await host.eventually { host.session.state != .launching })
+    #expect(host.session.state == .failed(.handshakeFailed("The host does not support the required browser proxy.")))
+  }
+
   @Test func aHostThatExitsFailsTheLaunch() async throws {
     let host = try FakeHost(script: "exit 7")
     defer { host.cleanUp() }
