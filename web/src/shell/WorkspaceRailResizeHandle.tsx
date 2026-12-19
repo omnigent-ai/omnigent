@@ -15,6 +15,11 @@ export function workspaceRailHandleProps(
   return {
     ...handleProps,
     onMouseDown: undefined,
+    onPointerDown: undefined,
+    onPointerMove: undefined,
+    onPointerUp: undefined,
+    onPointerCancel: undefined,
+    onLostPointerCapture: undefined,
     onKeyDown: undefined,
     "aria-disabled": true,
     tabIndex: -1,
