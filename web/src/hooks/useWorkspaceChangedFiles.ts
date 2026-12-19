@@ -33,6 +33,7 @@ import { apiErrorFromResponse } from "@/lib/apiError";
 import { authenticatedFetch } from "@/lib/identity";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
+import { refreshWorkspaceChangedFiles } from "@/lib/workspaceChangedFilesRefresh";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
 
@@ -355,7 +356,7 @@ export function useWorkspaceChangedFiles(
     enabled: queryEnabled,
   });
   const sessionActive = useSessionActive(conversationId);
-  useTrailingInvalidate(conversationId, sessionActive, "workspace-changed-files");
+  useTrailingInvalidate(conversationId, sessionActive, refreshWorkspaceChangedFiles);
   return useQuery({
     queryKey: ["workspace-changed-files", conversationId],
     queryFn: ({ signal }) => fetchWorkspaceChangedFiles(conversationId!, signal),
