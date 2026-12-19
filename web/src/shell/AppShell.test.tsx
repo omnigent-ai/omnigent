@@ -2,7 +2,6 @@ vi.mock("@/lib/fetchSessionHostId", () => ({
   fetchSessionHostId: vi.fn().mockResolvedValue("local-host"),
 }));
 import type { ReactNode } from "react";
-import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 // Counts renders of ⌘K's Mark all as read and Resume sandbox, which render nothing themselves.
@@ -36,6 +35,7 @@ import type * as ResumeSandboxCommandModule from "@/shell/resumeSandboxCommand";
 import type * as ClaudeTerminalDraftModule from "@/lib/claudeTerminalDraft";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type { TerminalInfo } from "@/lib/terminals";
+import type * as UsePullRequestsModule from "@/hooks/usePullRequests";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseSessionModule from "@/hooks/useSession";
 import type * as UseHostsModule from "@/hooks/useHosts";
@@ -45,14 +45,17 @@ import type * as UseWorkspaceModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as RunnerHealthModule from "@/hooks/RunnerHealthProvider";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+import { sessionSpacesKey } from "@/spaces/ui/spaceQueries";
 import { getSpaceShelf, getSessionSpaces, listSpaces } from "@/spaces/api/spaceApi";
 import {
   SPACE_FULL_SCREEN_PARAM,
+  rememberSpaceFullScreenInSession,
   spaceCoversConversation,
   resetSpaceRailRequests,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
+import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
 import { spaceFixture } from "@/spaces/ui/testUtils";
 import { IN_APP_SPACE_OPEN } from "@/spaces/ui/spaceNavigation";
 import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
@@ -141,7 +144,9 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
 // loading here (tab visible, matching the Files gate's no-flash default) so
 // no network-backed query fires. Tab visibility itself is covered in
 // AppShell.pullRequestTabVisibility.test.tsx.
-vi.mock("@/hooks/usePullRequests", () => ({
+vi.mock("@/hooks/usePullRequests", async (importOriginal) => ({
+  // The tabs sidebar reads the rest of this module, so only the one hook is replaced.
+  ...(await importOriginal<typeof UsePullRequestsModule>()),
   usePullRequestInfo: vi.fn(() => ({ data: undefined, isLoading: true })),
 }));
 
@@ -175,6 +180,8 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => {
     ...actual,
     forkSession: vi.fn(),
     getSessionSlim: vi.fn(actual.getSessionSlim),
+    // The approval POST; the store's own submission logic runs for real.
+    approve: vi.fn(),
   };
 });
 
@@ -352,11 +359,18 @@ const shellRunner = vi.hoisted(() => ({
   asked: [] as string[],
   held: null as Promise<void> | null,
 }));
+// Answers the requests for a session's spaces list while set; the real fetch serves the rest.
+const sessionSpacesFetch = vi.hoisted(() => ({
+  answer: null as null | ((url: string) => Promise<Response>),
+}));
 vi.mock("@/lib/identity", async (importOriginal) => {
   const actual = await importOriginal<typeof IdentityModule>();
   return {
     ...actual,
     authenticatedFetch: async (url: string, init?: RequestInit) => {
+      if (sessionSpacesFetch.answer !== null && url.includes("/spaces/sessions/")) {
+        return sessionSpacesFetch.answer(url);
+      }
       const shell = /\/resources\/terminals\/([^/]+)\/shell$/.exec(url);
       if (!shell) return actual.authenticatedFetch(url, init);
       shellRunner.asked.push(decodeURIComponent(shell[1]));
@@ -392,7 +406,7 @@ vi.mock("./TerminalsPanel", () => ({
 
 import { PROJECT_LABEL_KEY, useConversations, useProjects } from "@/hooks/useConversations";
 import { factoryKeys } from "@/lib/factoryApi";
-import { projectByIdKey } from "@/lib/projectsApi";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import {
   useCreateTerminal,
   useTerminals,
@@ -426,7 +440,8 @@ const useHostsMock = vi.mocked(useHosts);
 
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { Agent } from "@/hooks/useAgents";
-import { forkSession, getSessionSlim } from "@/lib/sessionsApi";
+import { approve, forkSession, getSessionSlim } from "@/lib/sessionsApi";
+import type { AnyBlock } from "@/lib/blocks";
 import type { Session, SessionStatus } from "@/lib/types";
 import type { Conversation } from "@/hooks/useConversations";
 import { toast } from "sonner";
@@ -440,7 +455,6 @@ import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 const handOffClaudeDraftMock = vi.mocked(handOffClaudeDraft);
 
 import { AppShell } from "./AppShell";
-import { setSplitBesideChat, setSplitOnScreen } from "./chatPaneToolbarHost";
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { useForkDialog } from "./ForkDialogContext";
 import { bindConversationForTest, useChatStore } from "@/store/chatStore";
@@ -619,6 +633,15 @@ function RailFirstFrameProbe({
   return <SessionNavButton to={to} />;
 }
 
+function SwitchTo({ to }: { to: string }) {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate(to)}>
+      switch to {to}
+    </button>
+  );
+}
+
 function SessionNavButton({ to }: { to: string }) {
   const navigate = useNavigate();
   return (
@@ -725,6 +748,7 @@ function renderShell(
     sessionNavTo?: string;
     dirtyFileViewer?: boolean;
     sandboxAutoWake?: boolean | null;
+    sessionContent?: ReactNode;
     seedQueryClient?: (client: QueryClient) => void;
   } = {},
 ) {
@@ -752,6 +776,7 @@ function renderShell(
             <TerminalFirstViewProbe />
             <ForkDialogProbe />
             <NavProbe />
+            {options.sessionContent}
             {options.sessionNavTo && <SessionNavButton to={options.sessionNavTo} />}
             {options.dirtyFileViewer && <DirtyFileViewerProbe />}
             {options.sandboxAutoWake !== undefined && (
@@ -1049,19 +1074,71 @@ describe("AppShell header", () => {
     expect(getSessionSlimMock).not.toHaveBeenCalledWith("conv_manager");
   });
 
-  it.each([1, 3, 4])(
-    "renders authorized Factory data and cache updates for an off-window Lead (access=%s)",
-    async (permissionLevel) => {
+  it("does not read an off-window ordinary session's shared project", async () => {
+    const projectId = "a".repeat(32);
+    const project = {
+      id: projectId,
+      name: "Shared launch plan",
+      shared: true,
+      owner_id: "casey.morgan@example.test",
+    };
+    const originalFetch = globalThis.fetch;
+    const projectReads: string[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.origin)
+        .pathname;
+      if (path !== `/v1/projects/${projectId}`) return originalFetch(input, init);
+      projectReads.push(path);
+      return Promise.resolve(Response.json(project));
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    mockConversations([]);
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "shared_session",
+        title: "Shared review",
+        projectId,
+        permissionLevel: 1,
+        labels: {},
+        parentSessionId: null,
+        items: [],
+        pendingElicitations: [],
+      } as unknown as Session,
+      isLoading: false,
+      error: null,
+    });
+    const shell = renderShell("/c/shared_session", serverInfo({ factory_available: true }));
+    await act(async () => {});
+    expect(shell.queryClient.getQueryData(projectByIdKey(projectId))).toBeUndefined();
+    expect(projectReads).toEqual([]);
+    expect(screen.queryByText(project.name)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { permissionLevel: 1, role: "Lead" },
+    { permissionLevel: 3, role: "Lead" },
+    { permissionLevel: 4, role: "Lead" },
+    { permissionLevel: 4, role: "Designer" },
+    { permissionLevel: 1, role: "Designer" },
+    { permissionLevel: 1, role: "Designer", projectCached: false },
+    { permissionLevel: 1, role: "Designer", projectCached: false, factoryCached: false },
+  ])(
+    "renders authorized Factory data and cache updates for an off-window $role (access=$permissionLevel)",
+    async ({ permissionLevel, role, projectCached = true, factoryCached = true }) => {
       const projectId = "0123456789abcdef0123456789abcdef";
       let projectName = "Example Factory";
       const projectReads: string[] = [];
-      if (permissionLevel === 3) {
+      const factoryReads: string[] = [];
+      {
         const originalFetch = globalThis.fetch;
         vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
           const path = new URL(
             input instanceof Request ? input.url : String(input),
             location.origin,
           ).pathname;
+          if (path.startsWith(`/v1/projects/${projectId}/factory`)) factoryReads.push(path);
           if (path !== `/v1/projects/${projectId}`) return originalFetch(input, init);
           projectReads.push(path);
           return Promise.resolve(Response.json({ id: projectId, name: projectName, config: {} }));
@@ -1089,13 +1166,16 @@ describe("AppShell header", () => {
       mockConversations([]);
       useSessionMock.mockReturnValue({
         session: {
-          id: "lead-session",
-          title: "Lead",
+          id: "role-session",
+          title: role,
+          agentName: "codex-native-ui",
+          harness: "codex-native",
           projectId,
           permissionLevel,
           labels: {
             [PROJECT_LABEL_KEY]: "Old Factory",
-            "omnigent.project_identity_id": "00000000000000000000000000000001",
+            "omnigent.project_identity_id":
+              role === "Lead" ? "00000000000000000000000000000001" : "designer",
           },
           parentSessionId: null,
           items: [],
@@ -1104,14 +1184,22 @@ describe("AppShell header", () => {
         isLoading: false,
         error: null,
       });
-      const shell = renderShell("/c/lead-session", serverInfo({ factory_available: true }), {
+      const shell = renderShell("/c/role-session", serverInfo({ factory_available: true }), {
         rerenderable: true,
+        sessionContent: role === "Lead" && <FactorySessionIdentity sessionId="role-session" />,
         seedQueryClient: (client) => {
+          if (!factoryCached) return;
           client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
           client.setQueryData(factoryKeys.identities(projectId), {
-            data: [{ id: "orchestrator", name: "Lead" }],
+            data: [
+              {
+                id: role === "Lead" ? "orchestrator" : "designer",
+                name: role,
+                is_lead: role === "Lead",
+              },
+            ],
           });
-          if (permissionLevel === 1)
+          if (permissionLevel === 1 && projectCached)
             client.setQueryData(projectByIdKey(projectId), {
               id: projectId,
               name: projectName,
@@ -1120,16 +1208,38 @@ describe("AppShell header", () => {
         },
       });
       const breadcrumb = screen.getByRole("navigation", { name: "Conversation" });
+      if (!projectCached) {
+        await act(async () => {});
+        expect(within(breadcrumb).queryByRole("link", { name: /^Project:/ })).toBeNull();
+        expect(breadcrumb).toHaveTextContent(role);
+        expect(projectReads).toHaveLength(0);
+        expect(factoryReads).toHaveLength(0);
+        return;
+      }
       await waitFor(() =>
         expect(within(breadcrumb).getByText("Example Factory")).toBeInTheDocument(),
       );
-      if (permissionLevel === 3) expect(projectReads).toHaveLength(1);
+      expect(projectReads).toHaveLength(permissionLevel === 3 ? 1 : 0);
+      if (role === "Lead") {
+        const header = breadcrumb.closest("header")!;
+        const headerPortrait = within(header).getByRole("img", { name: "Lead agent" });
+        expect(headerPortrait.parentElement).toHaveClass("max-md:hidden");
+        const portraits = screen.getAllByRole("img", { name: "Lead agent" });
+        expect(portraits).toHaveLength(2);
+        const transcriptPortrait = portraits.find((portrait) => !header.contains(portrait))!;
+        expect(transcriptPortrait.parentElement).toHaveClass("md:hidden");
+        expect(transcriptPortrait.parentElement).not.toHaveClass("hidden");
+        expect(transcriptPortrait.parentElement).not.toHaveClass("max-md:hidden");
+        for (const portrait of portraits)
+          expect(portrait.querySelector('[data-harness-icon="codex"]')).not.toBeNull();
+      } else expect(screen.queryByRole("img", { name: "Designer agent" })).toBeNull();
       if (permissionLevel === 4)
         expect(within(breadcrumb).getByTestId("project-icon")).toHaveTextContent("🚀");
-      else expect(screen.getByLabelText(`Project: ${projectName}`)).toHaveClass("opacity-100");
-      expect(breadcrumb).toHaveTextContent("Example Factory/Lead");
+      expect(breadcrumb).toHaveTextContent(`Example Factory/${role}`);
       expect(screen.queryByTestId("header-project-tag")).not.toBeInTheDocument();
-      expect(within(breadcrumb).getByText("Example Factory").closest("button, a")).toBeNull();
+      expect(
+        within(breadcrumb).getByRole("link", { name: `Project: ${projectName}` }),
+      ).toHaveAttribute("href", `/projects/Example%20Factory?projectId=${projectId}`);
 
       projectName = "Renamed Factory";
       if (permissionLevel !== 4)
@@ -1141,7 +1251,9 @@ describe("AppShell header", () => {
           }),
         );
       fireEvent.click(screen.getByTestId("rerender-shell"));
-      expect(within(breadcrumb).getByText(projectName)).toBeInTheDocument();
+      expect(
+        within(breadcrumb).getByRole("link", { name: `Project: ${projectName}` }),
+      ).toHaveAttribute("href", `/projects/Renamed%20Factory?projectId=${projectId}`);
       expect(within(breadcrumb).queryByText("Old Factory")).not.toBeInTheDocument();
       if (permissionLevel !== 4) {
         const originalFetch = globalThis.fetch;
@@ -1154,7 +1266,13 @@ describe("AppShell header", () => {
           vi.stubGlobal("fetch", originalFetch);
         });
         await act(() =>
-          shell.queryClient.invalidateQueries({ queryKey: projectByIdKey(projectId) }),
+          shell.queryClient
+            .fetchQuery({
+              queryKey: projectByIdKey(projectId),
+              queryFn: () => getProject(projectId),
+              staleTime: 0,
+            })
+            .catch(() => undefined),
         );
         await waitFor(() =>
           expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument(),
@@ -1180,6 +1298,7 @@ describe("AppShell header", () => {
     ["ordinary-session", "ordinary", 200],
     ["unfiled-row-stale-snapshot", "unfiled", 200],
     ["moved-row-stale-snapshot", "moved", 200],
+    ["different-session-snapshot", "mismatched", 200],
   ])("does not reveal a Factory for %s", async (scenario, deniedResource, status) => {
     const projectId = `project-${scenario}`;
     mockConversations(
@@ -1203,7 +1322,7 @@ describe("AppShell header", () => {
     );
     useSessionMock.mockReturnValue({
       session: {
-        id: "shared-session",
+        id: deniedResource === "mismatched" ? "previous-session" : "shared-session",
         title: "Lead",
         projectId,
         permissionLevel: 1,
@@ -1235,7 +1354,10 @@ describe("AppShell header", () => {
       if (resource === "factory") return Promise.resolve(Response.json({ enabled: true }));
       if (resource === "identities")
         return Promise.resolve(
-          Response.json({ data: [{ id: "orchestrator", name: "Lead" }], next_cursor: null }),
+          Response.json({
+            data: [{ id: "orchestrator", name: "Lead", is_lead: true }],
+            next_cursor: null,
+          }),
         );
       return Promise.resolve(Response.json({ id: projectId, name: "Private Factory", config: {} }));
     });
@@ -1246,7 +1368,7 @@ describe("AppShell header", () => {
       "/c/shared-session",
       serverInfo({ factory_available: deniedResource !== "off" }),
     );
-    if (!["off", "ordinary", "unfiled", "moved"].includes(deniedResource)) {
+    if (!["off", "ordinary", "unfiled", "moved", "mismatched"].includes(deniedResource)) {
       const resourceKeys = {
         factory: factoryKeys.settings(projectId),
         identities: factoryKeys.identities(projectId),
@@ -1258,6 +1380,7 @@ describe("AppShell header", () => {
     expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent("Lead");
     expect(screen.queryByText("Private Factory")).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/^Project:/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "Lead agent" })).not.toBeInTheDocument();
   });
 
   it.each([
@@ -1462,9 +1585,7 @@ describe("AppShell header", () => {
     expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
   });
 
-  describe("the chat pane's strip with floating panes", () => {
-    const FLOATING = serverInfo({ features: { floating_panes: true } });
-
+  describe("the Chat/Terminal switch of a terminal-first session", () => {
     /** A window `width` px wide, as every min- and max-width query reads it (rem is 16px). */
     function windowWidth(width: number) {
       const baseMatchMedia = window.matchMedia;
@@ -1490,163 +1611,17 @@ describe("AppShell header", () => {
       });
     }
 
-    const strip = () => screen.queryByRole("group", { name: "Chat pane" });
     const viewSwitch = () =>
       screen.getByRole("group", { name: "Switch between chat and terminal" });
 
-    // 1000px floats the cards below the desktop layout's width, where the header has no switch.
-    it.each([1440, 1000])(
-      "moves the Chat/Terminal switch from the header into the chat's card at %ipx",
-      async (width) => {
-        windowWidth(width);
-        terminalFirstSession();
-        renderShell("/c/conv_terminal", FLOATING);
-
-        expect(await screen.findByRole("group", { name: "Chat pane" })).toBeInTheDocument();
-        expect(strip()).toContainElement(viewSwitch());
-        expect(viewSwitch()).toHaveAttribute("data-variant", "pane");
-        expect(document.querySelector("header")).not.toContainElement(viewSwitch());
-        const main = document.querySelector("main[data-session-id]")!;
-        expect(main).toHaveAttribute("data-chat-pane-strip", "");
-        expect(main.firstElementChild).toBe(strip());
-        // Over the chat it floats with no band, so the transcript scrolls up under it.
-        expect(main).toHaveAttribute("data-chat-pane-strip-over-chat", "");
-        expect(strip()).toHaveAttribute("data-over-chat", "");
-      },
-    );
-
-    it.each([1440, 1000])(
-      "keeps the row and its switch over the Terminal view at %ipx",
-      async (width) => {
-        windowWidth(width);
-        terminalFirstSession();
-        renderShell("/c/conv_terminal?view=terminal", FLOATING);
-
-        expect(screen.getByTestId("view-probe")).toHaveAttribute("data-view", "terminal");
-        expect(await screen.findByRole("group", { name: "Chat pane" })).toContainElement(
-          viewSwitch(),
-        );
-        // The terminal starts below the row rather than under it.
-        expect(strip()).not.toHaveAttribute("data-over-chat");
-        expect(document.querySelector("main[data-session-id]")).not.toHaveAttribute(
-          "data-chat-pane-strip-over-chat",
-        );
-      },
-    );
-
-    it("drops the row while a split floats beside the chat as its own cards, and brings it back", async () => {
+    it("stays in the header in the desktop layout, with no row of the chat's own", () => {
       windowWidth(1440);
       terminalFirstSession();
-      renderShell(
-        "/c/conv_terminal",
-        serverInfo({ features: { floating_panes: true, workspace_sidebar_v2: true } }),
-      );
-      const column = () => document.querySelector("[data-main-view]");
+      renderShell("/c/conv_terminal");
 
-      expect(await screen.findByRole("group", { name: "Chat pane" })).toBeInTheDocument();
-      expect(column()).toHaveAttribute("data-main-view", "chat");
-      act(() => setSplitOnScreen("conv_terminal", true));
-      expect(strip()).toBeNull();
-      expect(column()).toHaveAttribute("data-main-view", "terminal");
-      act(() => setSplitOnScreen("conv_terminal", false));
-      expect(screen.getByRole("group", { name: "Chat pane" })).toContainElement(viewSwitch());
-      expect(column()).toHaveAttribute("data-main-view", "chat");
-    });
-
-    it("gives the chat back its card and row when its split leaves the screen but stays saved", async () => {
-      windowWidth(1440);
-      terminalFirstSession();
-      renderShell(
-        "/c/conv_terminal",
-        serverInfo({ features: { floating_panes: true, workspace_sidebar_v2: true } }),
-      );
-      const column = () => document.querySelector("[data-main-view]");
-      expect(await screen.findByRole("group", { name: "Chat pane" })).toBeInTheDocument();
-      act(() => {
-        setSplitBesideChat("conv_terminal", true);
-        setSplitOnScreen("conv_terminal", true);
-      });
-      expect(strip()).toBeNull();
-
-      // The panes view hides, as when the agent's terminal goes, and its split stays saved.
-      act(() => setSplitOnScreen("conv_terminal", false));
-      expect(column()).toHaveAttribute("data-main-view", "chat");
-      expect(screen.getByRole("group", { name: "Chat pane" })).toContainElement(viewSwitch());
-      act(() => setSplitBesideChat("conv_terminal", false));
-    });
-
-    // 1000px floats the cards but is below the desktop layout, so there is no panes view.
-    it("keeps the chat's card and row when a split is published but the panes view isn't shown", async () => {
-      windowWidth(1000);
-      terminalFirstSession();
-      renderShell(
-        "/c/conv_terminal",
-        serverInfo({ features: { floating_panes: true, workspace_sidebar_v2: true } }),
-      );
-      const column = () => document.querySelector("[data-main-view]");
-
-      expect(await screen.findByRole("group", { name: "Chat pane" })).toBeInTheDocument();
-      act(() => setSplitOnScreen("conv_terminal", true));
-      expect(screen.getByRole("group", { name: "Chat pane" })).toContainElement(viewSwitch());
-      expect(column()).toHaveAttribute("data-main-view", "chat");
-      act(() => setSplitOnScreen("conv_terminal", false));
-    });
-
-    it.each([
-      ["without floating panes", undefined, 1440, { "omnigent.ui": "terminal" }],
-      ["below 48rem", FLOATING, 700, { "omnigent.ui": "terminal" }],
-      ["in a chat-first session", FLOATING, 1440, {}],
-    ] as const)("adds no row %s", (_case, info, width, sessionLabels) => {
-      const labels: Record<string, string> = { ...sessionLabels };
-      windowWidth(width);
-      terminalFirstSession(labels);
-      renderShell("/c/conv_terminal", info);
-
-      expect(strip()).toBeNull();
-      expect(document.querySelector("main[data-session-id]")).not.toHaveAttribute(
-        "data-chat-pane-strip",
-      );
-      // The header keeps the switch in the desktop layout; narrower, its ⋯ menu offers the views.
-      if (labels["omnigent.ui"] === "terminal" && width >= 1181) {
-        expect(document.querySelector("header")).toContainElement(viewSwitch());
-        expect(viewSwitch()).toHaveAttribute("data-variant", "header");
-      }
-      if (width < 1181) {
-        expect(
-          screen.queryByRole("group", { name: "Switch between chat and terminal" }),
-        ).toBeNull();
-      }
-    });
-
-    it("adds no row while the session is still being created, as there's no switch yet", () => {
-      windowWidth(1440);
-      mockConversations([
-        { id: "temp:new", permission_level: null, labels: { "omnigent.ui": "terminal" } },
-      ]);
-      renderShell("/c/temp:new", FLOATING);
-
-      expect(strip()).toBeNull();
-      expect(document.querySelector("main[data-session-id]")).not.toHaveAttribute(
-        "data-chat-pane-strip",
-      );
-    });
-
-    it("takes the switch out of the header's Tab order and puts it first in the chat's", async () => {
-      windowWidth(1440);
-      terminalFirstSession();
-      renderShell("/c/conv_terminal", FLOATING);
-      const chatSegment = await screen.findByRole("button", { name: "Chat view" });
-      const terminalSegment = screen.getByRole("button", { name: /^Terminal / });
-
-      // Back from the switch is the header; on past it is the chat page's own controls.
-      chatSegment.focus();
-      await userEvent.tab({ shift: true });
-      expect(document.querySelector("header")).toContainElement(
-        document.activeElement as HTMLElement,
-      );
-      terminalSegment.focus();
-      await userEvent.tab();
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Chat" }));
+      expect(screen.queryByRole("group", { name: "Chat pane" })).toBeNull();
+      expect(document.querySelector("header")).toContainElement(viewSwitch());
+      expect(viewSwitch()).toHaveAttribute("data-variant", "header");
     });
   });
 
@@ -3141,10 +3116,14 @@ describe("Workspace rail maximize", () => {
   });
 });
 
-/** Pins intended behavior: in-app space opens preserve sidebar state; fresh links collapse it. */
+/** Pins intended behavior: opening a space or going full screen never changes the sidebar. */
 describe("space full screen contract", () => {
   const BOARD = spaceFixture({ id: "board", name: "Board" });
   const SPACES_ON = serverInfo({ features: { spaces: true } });
+  // The tabs sidebar's own toolbar, whose Full screen button calls the shell's toggle directly.
+  const TABS_SIDEBAR_SPACES_ON = serverInfo({
+    features: { spaces: true, workspace_sidebar_v2: true },
+  });
 
   beforeEach(() => {
     mockConversations([{ id: "conv_abc", permission_level: null }]);
@@ -3168,10 +3147,10 @@ describe("space full screen contract", () => {
     );
   }
 
-  function renderSession(entry: string, content: ReactNode = null) {
+  function renderSession(entry: string, content: ReactNode = null, info: ServerInfo = SPACES_ON) {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <CapabilitiesProvider info={SPACES_ON}>
+      <CapabilitiesProvider info={info}>
         {shellTree(
           qc,
           entry,
@@ -3197,16 +3176,20 @@ describe("space full screen contract", () => {
   }
 
   it.each([
-    ["with the sidebar open", true],
-    ["with the sidebar collapsed", false],
+    { panel: "the classic side panel", info: SPACES_ON, open: true },
+    { panel: "the classic side panel", info: SPACES_ON, open: false },
+    { panel: "the tabs sidebar", info: TABS_SIDEBAR_SPACES_ON, open: true },
+    { panel: "the tabs sidebar", info: TABS_SIDEBAR_SPACES_ON, open: false },
   ])(
-    "leaves the sidebar as it was for a space opened from inside Omnigent, %s",
-    async (_case, open) => {
-      renderSession("/c/conv_abc", <OpenSpace state={IN_APP_SPACE_OPEN} />);
+    "leaves the sidebar as it was for a space opened from inside Omnigent in $panel, with the sidebar open: $open",
+    async ({ info, open }) => {
+      renderSession("/c/conv_abc", <OpenSpace state={IN_APP_SPACE_OPEN} />, info);
       if (open) fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
       expect(sidebar()).toHaveAttribute("data-open", String(open));
 
       fireEvent.click(screen.getByRole("button", { name: "open space" }));
+      // The tabs sidebar renders no Workspace region until its lazy host loads.
+      await act(() => vi.dynamicImportSettled());
 
       await expectSpaceFullScreen();
       expect(sidebar()).toHaveAttribute("data-open", String(open));
@@ -3214,9 +3197,13 @@ describe("space full screen contract", () => {
       fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
       await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
       expect(sidebar()).toHaveAttribute("data-open", String(open));
-      // Clicking Full screen from the right sidebar re-enters full screen and keeps the sidebar as-is.
+      // The panel's Full screen button enters full screen again, keeping the sidebar as it is.
       fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
       await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+      // And leaves it again, with the sidebar still as it was.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+      await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
       expect(sidebar()).toHaveAttribute("data-open", String(open));
     },
   );
@@ -3278,6 +3265,123 @@ describe("space full screen contract", () => {
     expect(useSpaceRailRequest.getState().requested).toBeNull();
   });
 
+  it("opens a session whose panel shows the space in that session's own remembered mode", async () => {
+    mockConversations([
+      { id: "conv_abc", permission_level: null },
+      { id: "conv_xyz", permission_level: null },
+    ]);
+    // conv_xyz's panel was left on the space, docked; conv_abc's space was left full screen.
+    writeSessionWorkspaceState("conv_xyz", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    writeSessionWorkspaceState("conv_abc", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    function Switch({ to }: { to: string }) {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate(to)}>
+          switch to {to}
+        </button>
+      );
+    }
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={SPACES_ON}>
+        {shellTree(
+          qc,
+          "/c/conv_abc",
+          <Route
+            path="c/:conversationId"
+            element={
+              <>
+                <Switch to="/c/conv_xyz" />
+                <Switch to="/c/conv_abc" />
+              </>
+            }
+          />,
+        )}
+      </CapabilitiesProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+    // conv_abc's space opens docked; the viewer makes it full screen, then docked, then full again.
+    expect(rail()).not.toHaveClass("md:absolute");
+    fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
+    await expectSpaceFullScreen();
+    fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+    await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+    fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
+    await expectSpaceFullScreen();
+
+    fireEvent.click(screen.getByRole("button", { name: "switch to /c/conv_xyz" }));
+    await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+    expect(sidebar()).toHaveAttribute("data-open", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "switch to /c/conv_abc" }));
+    await expectSpaceFullScreen();
+    expect(sidebar()).toHaveAttribute("data-open", "true");
+  });
+
+  it("keeps a session's saved space tab through a failed load of its spaces, then applies its remembered full screen", async () => {
+    mockConversations([
+      { id: "conv_abc", permission_level: null },
+      { id: "conv_xyz", permission_level: null },
+    ]);
+    writeSessionWorkspaceState("conv_xyz", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+      open: true,
+    });
+    rememberSpaceFullScreenInSession("conv_xyz", "board", true);
+    // The real list request runs. conv_xyz's first answer fails; after that the server is back.
+    const actual = await vi.importActual<typeof SpaceApiModule>("@/spaces/api/spaceApi");
+    vi.mocked(getSessionSpaces).mockImplementation(actual.getSessionSpaces);
+    let serverBack = false;
+    let failedLoads = 0;
+    sessionSpacesFetch.answer = async (url: string) => {
+      const answer = (body: unknown, status: number) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+      if (!url.includes("/spaces/sessions/conv_xyz")) return answer({ items: [BOARD] }, 200);
+      if (serverBack) return answer({ items: [BOARD] }, 200);
+      failedLoads += 1;
+      return answer({ message: "Spaces are unavailable." }, 500);
+    };
+    onTestFinished(() => {
+      sessionSpacesFetch.answer = null;
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={SPACES_ON}>
+        {shellTree(
+          qc,
+          "/c/conv_abc",
+          <Route path="c/:conversationId" element={<SwitchTo to="/c/conv_xyz" />} />,
+        )}
+      </CapabilitiesProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "switch to /c/conv_xyz" }));
+    await waitFor(() =>
+      expect(qc.getQueryState(sessionSpacesKey("conv_xyz"))?.status).toBe("error"),
+    );
+    expect(failedLoads).toBeGreaterThan(0);
+    // The failed load is no evidence the space is gone: the panel keeps the saved tab.
+    expect(readSessionWorkspaceState("conv_xyz").rightRailTab).toBe("space");
+    expect(rail()).not.toHaveClass("md:absolute");
+
+    serverBack = true;
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: sessionSpacesKey("conv_xyz") });
+    });
+    await expectSpaceFullScreen();
+    expect(readSessionWorkspaceState("conv_xyz").rightRailTab).toBe("space");
+  });
+
   describe("opened from a fresh link", () => {
     beforeEach(() => {
       // A desktop window, where the sidebar starts open.
@@ -3289,26 +3393,16 @@ describe("space full screen contract", () => {
       onTestFinished(() => matchMedia.mockRestore());
     });
 
-    it("fills the screen with the sidebar collapsed for a page load of the space's URL", async () => {
+    it("fills the screen for a page load of the space's URL and leaves the sidebar open", async () => {
       renderSession("/c/conv_abc?space=board");
 
       await expectSpaceFullScreen();
-      expect(sidebar()).toHaveAttribute("data-open", "false");
-
-      // Exiting full screen leaves the sidebar collapsed instead of reopening it.
-      fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
-      await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
-      expect(sidebar()).toHaveAttribute("data-open", "false");
-    });
-
-    it("fills the screen with the sidebar collapsed when the space link page hands a fresh load on", async () => {
-      renderSession("/c/conv_abc", <OpenSpace state={{ keepSidebar: false }} />);
       expect(sidebar()).toHaveAttribute("data-open", "true");
 
-      fireEvent.click(screen.getByRole("button", { name: "open space" }));
-
-      await expectSpaceFullScreen();
-      expect(sidebar()).toHaveAttribute("data-open", "false");
+      // Exiting full screen leaves the sidebar as it is.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+      await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+      expect(sidebar()).toHaveAttribute("data-open", "true");
     });
   });
 });
@@ -8497,5 +8591,105 @@ describe("desktop recent-session switcher", () => {
       expect.stringContaining("Newer session"),
       expect.stringContaining("Older session"),
     ]);
+  });
+});
+
+describe("AppShell approve hotkey", () => {
+  const sessions: Record<string, Session> = {
+    conv_hotkey: sessionSnapshot({ id: "conv_hotkey" }),
+    conv_claude_child: sessionSnapshot({
+      id: "conv_claude_child",
+      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+    }),
+    conv_closed_child: sessionSnapshot({
+      id: "conv_closed_child",
+      labels: { "omnigent.closed": "true" },
+    }),
+    conv_read_grant: sessionSnapshot({ id: "conv_read_grant", permissionLevel: 1 }),
+  };
+
+  /** The chat store as a chat page leaves it: bound to the session, with its prompt pending. */
+  function openChatWithPendingPrompt(sessionId: string) {
+    vi.mocked(approve).mockClear();
+    onTestFinished(() => {
+      useChatStore.setState({ conversationId: null, blocks: [] });
+    });
+    mockConversations([]);
+    useSessionMock.mockImplementation((id) => ({
+      session: (id && sessions[id]) || null,
+      isLoading: false,
+      error: null,
+    }));
+    act(() => {
+      useChatStore.setState({
+        conversationId: sessionId,
+        blocks: [
+          {
+            type: "elicitation",
+            elicitationId: "elic_hotkey",
+            status: "pending",
+            requestedSchema: {},
+          },
+        ] as unknown as AnyBlock[],
+      });
+    });
+  }
+
+  it.each([
+    ["an editor's session", true, "conv_hotkey"],
+    ["a Claude Code sub-agent", false, "conv_claude_child"],
+    ["a closed sub-agent", false, "conv_closed_child"],
+    ["a read-only grant", false, "conv_read_grant"],
+  ])("Ctrl+Enter in %s answers the pending approval: %s", (_case, answers, sessionId) => {
+    // WHY: the shell decides whether the hotkey may answer the open session's prompt.
+    openChatWithPendingPrompt(sessionId);
+    renderShell(`/c/${sessionId}`);
+
+    fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+    if (answers)
+      expect(approve).toHaveBeenCalledWith(sessionId, "elic_hotkey", { action: "accept" });
+    else expect(approve).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["takes input", "conv_hotkey", true],
+    ["is a Claude Code sub-agent", "conv_claude_child", false],
+  ])(
+    "Ctrl+Enter waits for a session without a sidebar row to load, then answers if it %s",
+    (_case, sessionId, answersOnceLoaded) => {
+      // WHY: a sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+      openChatWithPendingPrompt(sessionId);
+      useSessionMock.mockImplementation(() => ({ session: null, isLoading: true, error: null }));
+      renderShell(`/c/${sessionId}`, undefined, { rerenderable: true });
+
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+      expect(approve).not.toHaveBeenCalled();
+
+      useSessionMock.mockImplementation((id) => ({
+        session: (id && sessions[id]) || null,
+        isLoading: false,
+        error: null,
+      }));
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+      if (answersOnceLoaded)
+        expect(approve).toHaveBeenCalledWith(sessionId, "elic_hotkey", { action: "accept" });
+      else expect(approve).not.toHaveBeenCalled();
+    },
+  );
+
+  it("answers nothing on Inbox after leaving a read-only chat with a pending prompt", () => {
+    // WHY: the store keeps the left chat's prompt, and Inbox has no session to check it against.
+    openChatWithPendingPrompt("conv_claude_child");
+    renderShell("/c/conv_claude_child", undefined, { sessionNavTo: "/inbox" });
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("url-pathname")).toHaveTextContent("/inbox");
+
+    fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+    expect(approve).not.toHaveBeenCalled();
+    expect(useChatStore.getState().blocks).toMatchObject([{ status: "pending" }]);
   });
 });
