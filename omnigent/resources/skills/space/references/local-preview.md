@@ -118,7 +118,7 @@ A JSON object. Every field is optional; defaults in brackets.
   Counts and pages come from the items, newest created first like the server, at most 50 a page. Also
   `ticketsAvailable` (defaults to true when `tickets` is present), `ticketProjectsAvailable`,
   `ticketConsent: "denied"` (reads fail `PERMISSION_DENIED`) and `hidden: true` (the space starts off
-  screen). `references/project-overview-page.html` runs against this.
+  screen).
 - `sessions`, `pendingInput`: arrays the session calls return. Shapes as in `sdk.md`.
 
 Use made-up values only: never the person's real records, and never anything copied from a

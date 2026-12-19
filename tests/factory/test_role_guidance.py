@@ -329,13 +329,21 @@ def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> N
     assert for_session(LEAD, router_id=None, spaces_on=True, project_shared=True) == base
     offered = for_session(LEAD, router_id=None, spaces_on=True, project_shared=False)
     assert offered == f"{LEAD_SKILL}\n\n{OFFERED_TEXT}\n\n{DEFAULT_HELPERS}"
-    assert "`references/project-overview-page.html`" in offered
-    assert "references/project-overview-page.html" not in LINKED_TEXT
     # What the Lead must do, checked apart from the helper that writes it.
     for rule in (
         "`sys_space_list` before creating one",
-        "`tickets.read`",
-        "Don't copy ticket data",
+        "unique to this project and its mandate",
+        "not another view of tickets",
+        "metric dashboard",
+        "timeline of milestones or runs",
+        "workflow tree",
+        "Space records (collections)",
+        "`tickets.read` only if the page genuinely needs ticket data",
+        "don't copy ticket data into records",
+        "without waiting for the owner to ask",
+        "shared illustrated empty state",
+        "First explain that Home is a page you build and keep current for this project",
+        "then say what will appear and that the owner can ask you to change it",
         "ask the owner to link it",
         "**Home space**",
     ):
@@ -353,6 +361,8 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
     assert linked.startswith(f"{LEAD_SKILL}\n\n{LINKED_TEXT}")
     assert "`project-overview`" in linked and "Keep it current" in linked
     assert "Never delete it or replace it with another Space unless the owner asks" in linked
+    assert "Keep both the page and its data current yourself" in linked
+    assert "whenever the project makes progress, without waiting for the owner to ask" in linked
     assert OFFERED_TEXT not in linked
 
 

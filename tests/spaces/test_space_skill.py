@@ -19,7 +19,6 @@ SKILL_DIR = FRAMEWORK_SKILLS_DIR / "space"
 SKILL = SKILL_DIR / "SKILL.md"
 SDK_REFERENCE = SKILL_DIR / "references" / "sdk.md"
 EXAMPLE_PAGE = SKILL_DIR / "references" / "example-page.html"
-STARTER_PAGE = SKILL_DIR / "references" / "project-overview-page.html"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SDK_TYPES = REPO_ROOT / "web" / "src" / "spaces" / "sdk" / "omnigentSdkTypes.ts"
 SPACE_PROTOCOL = SDK_TYPES.with_name("spaceProtocol.ts")
@@ -403,12 +402,23 @@ def test_the_design_reference_documents_exactly_the_kit_classes_and_tokens() -> 
     assert kit_tokens - documented_tokens == set(), "declared but not documented"
 
 
-@pytest.mark.parametrize(
-    "page_path", [EXAMPLE_PAGE, STARTER_PAGE], ids=["example page", "starter page"]
-)
-def test_the_reference_pages_use_only_kit_classes_on_an_omni_page_body(page_path: Path) -> None:
+def test_design_reference_has_a_theme_aware_illustrated_home_empty_state() -> None:
+    text = DESIGN_REFERENCE.read_text()
+    section = text.split("## Illustrated empty state\n", 1)[1].split("## Example\n", 1)[0]
+    assert "Whenever there is nothing to show yet" in section
+    assert '<section class="omni-empty" aria-labelledby="empty-title">' in section
+    assert '<svg ' in section and 'aria-hidden="true"' in section
+    assert 'stroke="currentColor"' in section and "var(--omni-surface)" in section
+    assert '<h2 id="empty-title"' in section
+    assert section.index("This is your project's Home") < section.index("Results will appear")
+    assert "Your Lead builds this page" in section
+    assert "keeps it up to date" in section
+    assert "Ask the Lead in chat to change what it shows" in section
+
+
+def test_the_example_page_uses_only_kit_classes_on_an_omni_page_body() -> None:
     classes = set(_KIT_CLASS.findall(_kit_stylesheet()))
-    page = page_path.read_text()
+    page = EXAMPLE_PAGE.read_text()
     assert '<body class="omni-page">' in page
     # Class names in HTML attributes, in `className =` assignments and in `class:` properties.
     used = set(

@@ -1,9 +1,0 @@
-{
-  "_note": "A project with no tickets, for the starter page's first-run state.",
-  "app": {"id": "preview-overview", "name": "Sample overview"},
-  "capabilities": ["tickets.read"],
-  "tickets": {
-    "stages": [{"id": "open", "name": "Open"}, {"id": "in_progress", "name": "Working"}, {"id": "done", "name": "Done", "outcome": "done"}],
-    "items": []
-  }
-}

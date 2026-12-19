@@ -32,9 +32,6 @@ HAND_WRITTEN = {
     "palette.json",
     "example-seed.json",
     "example-steps.json",
-    "starter-seed.json",
-    "starter-empty-seed.json",
-    "starter-steps.json",
 }
 GENERATED = {"sdk_runtime.js", "design_kit.css", "frame_contract.json"}
 
@@ -102,7 +99,6 @@ def test_load_skill_lists_every_hand_written_driver_file() -> None:
     expected = {f"scripts/{name}" for name in HAND_WRITTEN}
     assert expected <= listed, expected - listed
     assert "scripts/preview.py" in listed
-    assert "references/project-overview-page.html" in listed
 
 
 def test_the_palette_covers_exactly_the_theme_tokens_the_host_sends() -> None:
@@ -1004,7 +1000,26 @@ def test_the_driver_contains_a_space_that_navigates_its_frame_out(tmp_path: Path
 
 
 def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Path) -> None:
-    seed = json.loads((SCRIPTS_DIR / "starter-seed.json").read_text())
+    seed = {
+        "capabilities": ["tickets.read"],
+        "tickets": {
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "in_progress", "name": "Working"},
+                {"id": "review", "name": "Review"},
+                {"id": "done", "name": "Done", "outcome": "done"},
+            ],
+            "items": [
+                {"stageId": "open", "title": "First open"},
+                {"stageId": "open", "title": "Second open"},
+                {"stageId": "in_progress", "title": "First run"},
+                {"stageId": "in_progress", "title": "Second run"},
+                {"stageId": "review", "title": "Review"},
+                {"stageId": "done", "title": "First completed"},
+                {"stageId": "done", "title": "Second completed"},
+            ],
+        },
+    }
     node_steps = [
         {"request": {"method": "tickets.v1.summary"}},
         {

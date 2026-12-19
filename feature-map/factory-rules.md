@@ -113,7 +113,7 @@ it, and asks the owner to link it through **⋯ → Home space**. Once `home_spa
 the Lead keeps that Space current and doesn't replace it unless the owner asks. A shared
 project gets no Home space guidance from the Lead.
 
-The Lead starts that Space from the `space` skill's starter page (`references/project-overview-page.html`) and adapts its sections to the project. The page shows stage counts and ticket sections, and reads one page per stage, the newest 50 tickets. A section whose stage has more says that only the newest 50 per stage are checked and the Board has the rest, and its count shows a `+`. Each refresh is one read: if the page is hidden during it, the result is dropped, the last board stays, and a new read starts when the page is shown. Tests: `tests/spaces/test_project_overview_page.py` runs the page against the real SDK runtime and the preview host, and `tests/factory/test_role_guidance.py` covers the pointer.
+The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 
 ## Driving it with the repro environment
 
