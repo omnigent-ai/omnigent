@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import httpx
 import pytest
 
+from omnigent.harnesses.claude_native import forwarder
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
 from omnigent.harnesses.claude_native.forwarder import (
     forward_claude_transcript_to_session,
 )
+from omnigent.runner import pr_observer
+from omnigent.runner.session_prs import SessionPrRegistry
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_item_request,
     _get_recorded_request,
@@ -263,3 +268,52 @@ async def test_forwarder_posts_web_injected_terminal_transcript_items(tmp_path: 
         "agent": "claude-native-ui",
         "content": [{"type": "output_text", "text": "owned by executor"}],
     }
+
+
+@pytest.mark.asyncio
+async def test_a_background_shell_calls_pr_is_recorded_when_its_notice_is_forwarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude notes in the transcript that a background call ended; the PR it opened counts."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    url = "https://github.com/example/one/pull/42"
+    output = tmp_path / "job-1.output"
+    output.write_text(f"{url}\n")
+    notice = (
+        "<task-notification>\n<task-id>job-1</task-id>\n<tool-use-id>tool_bg</tool-use-id>\n"
+        f"<output-file>{output}</output-file>\n<status>completed</status>\n"
+        '<summary>Background command "Open the PR" completed (exit code 0)</summary>\n'
+        "</task-notification>"
+    )
+    transcript_path = tmp_path / "session.jsonl"
+    record = {"type": "user", "uuid": "notice", "message": {"role": "user", "content": notice}}
+    transcript_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(pr_observer, "_lookup_pool", pool)
+        pr_observer.observe_hook(
+            "conv_abc",
+            {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh pr create --fill"},
+                "tool_response": {"stdout": "", "interrupted": False, "backgroundTaskId": "job-1"},
+                "tool_use_id": "tool_bg",
+            },
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(202, json={})),
+            base_url="http://test",
+        ) as client:
+            await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=tmp_path / "bridge",
+                agent_name="claude-native-ui",
+                state=forwarder.TranscriptForwardState(
+                    transcript_path=transcript_path, line_cursor=0, byte_offset=0
+                ),
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=forwarder._ForwardDedupeState(),
+            )
+        pool.submit(lambda: None).result(timeout=5)
+    assert [entry.url for entry in SessionPrRegistry("conv_abc").list()] == [url]
