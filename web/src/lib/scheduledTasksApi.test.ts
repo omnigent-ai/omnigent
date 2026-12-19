@@ -598,11 +598,15 @@ describe("updateScheduledTask", () => {
     expect(init.method).toBe("PATCH");
     expect(JSON.parse(init.body)).toEqual({ state: "paused" });
     expect(updated.state).toBe("paused");
-    // An event trigger takes no rrule.
+    // An event trigger takes no rrule, and comes back on the task.
     const trigger = { provider: "omnigent" as const, events: ["turn.failed"] };
-    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
-    await updateScheduledTask("st_1", { triggerConfig: trigger, rrule: "FREQ=DAILY" });
+    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, trigger_config: trigger }));
+    const triggered = await updateScheduledTask("st_1", {
+      triggerConfig: trigger,
+      rrule: "FREQ=DAILY",
+    });
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ trigger_config: trigger });
+    expect(triggered.triggerConfig).toEqual(trigger);
   });
 
   it.each([

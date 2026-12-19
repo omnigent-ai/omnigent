@@ -4743,11 +4743,20 @@ describe("automation trigger type", () => {
       expect(input.rrule).toBeUndefined();
     });
 
-    it("keeps a saved trigger's events fixed while the server has event triggers off", () => {
+    it("keeps a saved trigger's events fixed while the server has event triggers off", async () => {
       render(dialog({ editingTask: eventTask }));
       expect(screen.getByTestId("task-event-unavailable")).toBeInTheDocument();
       expect(screen.getByTestId("task-event-turn-failed")).toBeDisabled();
-      expect(screen.getByTestId("create-scheduled-task-submit")).toBeEnabled();
+      type("task-name-input", "Renamed");
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.name).toBe("Renamed");
+      // The server checks a saved trigger again when any of these is sent.
+      for (const field of ["triggerConfig", "sessionMode", "executionTarget"]) {
+        expect(input).not.toHaveProperty(field);
+      }
+      expect(input.rrule).toBeUndefined();
     });
 
     it("saves changed events with the filters and events the form doesn't show", async () => {
