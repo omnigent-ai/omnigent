@@ -4212,8 +4212,8 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("features", "stamp"),
-    [(None, None), ("", True), ("-github_read_budget", False)],
-    ids=["outside-a-server", "default-on", "off"],
+    [(None, None), ("", True), ("-github_read_budget", False), ("github_etag_reads", True)],
+    ids=["outside-a-server", "default-on", "off", "etag-reads-on"],
 )
 async def test_the_server_stamps_its_read_budget_on_every_github_request(
     pr_client: httpx.AsyncClient,
@@ -4230,15 +4230,23 @@ async def test_the_server_stamps_its_read_budget_on_every_github_request(
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
     path = f"/v1/sessions/{_PR_SESSION}/resources/github"
 
+    # github_etag_reads is off unless turned on, and stamped beside the budget.
+    etag_reads = None if features is None else features == "github_etag_reads"
     for read in (path, f"{path}/changes"):
         assert (await pr_client.get(read)).status_code == 200
         assert (runner.get_params[-1] or {}).get("github_read_budget") is stamp
+        assert (runner.get_params[-1] or {}).get("github_etag_reads") is etag_reads
 
     # A write's stamp also goes in the runner's query, where the runner reads it.
     labels = {"pr_url": _FIRST_PR, "add": ["bug"], "remove": []}
     await pr_client.post(f"{path}/prs", json={"url": _FIRST_PR, "action": "attach"})
     assert (await pr_client.post(f"{path}/labels", json=labels)).status_code == 200
-    expected = "" if stamp is None else f"?github_read_budget={str(stamp).lower()}"
+    expected = (
+        ""
+        if stamp is None
+        else f"?github_read_budget={str(stamp).lower()}"
+        f"&github_etag_reads={str(etag_reads).lower()}"
+    )
     assert runner.post_json_calls[-1][0] == f"{path}/labels{expected}"
 
 
@@ -13073,7 +13081,7 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
 ) -> None:
     """A web-typed command drains its entry whether Claude records it plugin-qualified or bare.
 
-    The older entry still waits for its own mirror.
+    The command keeps its web author, and the older entry still waits for its own mirror.
     """
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes.sessions import _persist_external_conversation_item
@@ -13084,7 +13092,9 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
     conv = store.get_conversation(sid)
     assert conv is not None
     older = pending_inputs.record(sid, [{"type": "input_text", "text": "still on its way"}])
-    pending_inputs.record(sid, [{"type": "input_text", "text": typed}])
+    pending_inputs.record(
+        sid, [{"type": "input_text", "text": typed}], created_by="bob@example.com"
+    )
     body = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -13106,9 +13116,11 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
             conv,
             body,
             store,  # type: ignore[arg-type]
+            created_by="owner@example.com",
         )
 
         assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert store.appended_items[0].created_by == "bob@example.com"
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [older]
     finally:
         pending_inputs.reset_for_tests()
@@ -13193,6 +13205,7 @@ async def test_claude_native_plugin_slash_command_leaves_a_different_queued_comm
     """Trying the bare name never settles an entry with other arguments or another command.
 
     The receipt says so: it names no entry, so clients leave their bubbles alone.
+    A command typed in the terminal takes the forwarding user as its author.
     """
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes.sessions import _persist_external_conversation_item
@@ -13204,7 +13217,9 @@ async def test_claude_native_plugin_slash_command_leaves_a_different_queued_comm
     sid = "64a784c3aa907d1774f44313546947c6"
     conv = store.get_conversation(sid)
     assert conv is not None
-    other = pending_inputs.record(sid, [{"type": "input_text", "text": typed}])
+    other = pending_inputs.record(
+        sid, [{"type": "input_text", "text": typed}], created_by="alice@example.com"
+    )
     body = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -13226,10 +13241,13 @@ async def test_claude_native_plugin_slash_command_leaves_a_different_queued_comm
             conv,
             body,
             store,  # type: ignore[arg-type]
+            created_by="bob@example.com",
         )
 
         assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert store.appended_items[0].created_by == "bob@example.com"
         assert [event["cleared_pending_id"] for event in published] == [None]
+        assert [event["item"].get("created_by") for event in published] == ["bob@example.com"]
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [other]
     finally:
         pending_inputs.reset_for_tests()

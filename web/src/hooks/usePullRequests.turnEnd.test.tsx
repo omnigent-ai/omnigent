@@ -29,6 +29,10 @@ vi.mock("@/lib/capabilities", async (importOriginal) => ({
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { githubPollFocus, UNFOCUSED_POLL_PAUSE_MS } from "@/lib/githubPollFocus";
 import { IDLE_POLL_AFTER_MS } from "@/lib/githubPollIdle";
+import {
+  type PullRequestRefreshChoice,
+  pullRequestRefreshPreference,
+} from "@/lib/pullRequestRefreshPreference";
 import { useChatStore } from "@/store/chatStore";
 import {
   usePullRequestInfo,
@@ -88,6 +92,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   budget.on = false;
+  window.localStorage.clear();
   githubPollFocus.resetForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -312,36 +317,69 @@ describe("the open PR's poll with the read budget", () => {
     },
   );
 
-  it.each([
-    [false, 6],
-    [true, 2],
-  ])("with the flag %s, a tracking host's open PR reads %i times a minute", async (on, reads) => {
+  it.each<[boolean, PullRequestRefreshChoice | undefined, number]>([
+    [false, undefined, 6],
+    [true, undefined, 2],
+    [true, "standard", 2],
+    [true, "faster", 6],
+    [false, "faster", 6],
+  ])(
+    "with the flag %s and refresh %s, a tracking host's open PR reads %i times a minute",
+    async (on, choice, reads) => {
+      vi.useFakeTimers();
+      budget.on = on;
+      if (choice) pullRequestRefreshPreference.write(choice);
+      stubChatStore("conv_live", "idle");
+      fetchMock.mockResolvedValue(pullRequestInfoResponse({ tracking_available: true }));
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={client}>
+          <Probe id="conv_live" poll />
+        </QueryClientProvider>,
+      );
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      fetchMock.mockClear();
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+
+      // Off: every 10 s, as before. On: every 30 s by default, or every 10 s with Faster.
+      expect(fetchMock).toHaveBeenCalledTimes(reads);
+    },
+  );
+
+  it("takes a change of the refresh choice at once, without a reload", async () => {
     vi.useFakeTimers();
-    budget.on = on;
+    budget.on = true;
     stubChatStore("conv_live", "idle");
-    fetchMock.mockResolvedValue(pullRequestInfoResponse({ tracking_available: true }));
+    const readsAt: number[] = [];
+    fetchMock.mockImplementation(async () => {
+      readsAt.push(Date.now());
+      return pullRequestInfoResponse({ tracking_available: true });
+    });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = Date.now();
     render(
       <QueryClientProvider client={client}>
         <Probe id="conv_live" poll />
       </QueryClientProvider>,
     );
-    await act(() => vi.advanceTimersByTimeAsync(0));
-    fetchMock.mockClear();
     await act(() => vi.advanceTimersByTimeAsync(60_000));
+    act(() => void pullRequestRefreshPreference.write("faster"));
+    await act(() => vi.advanceTimersByTimeAsync(50_000));
 
-    // Off: every 10 s, as before. On: every 30 s.
-    expect(fetchMock).toHaveBeenCalledTimes(reads);
+    // Standard reads at 0, 30 and 60 s; chosen then, Faster reads next at 70 s, not 90 s.
+    expect(readsAt.map((at) => (at - start) / 1000)).toEqual([0, 30, 60, 70, 80, 90, 100, 110]);
   });
 
-  it.each([
-    [false, 18],
-    [true, 0],
+  it.each<[boolean, PullRequestRefreshChoice, number]>([
+    [false, "standard", 18],
+    [true, "standard", 0],
+    [true, "faster", 0],
   ])(
-    "with the flag %s, an open PR in a window unfocused past 2 min reads %i times in 3 min",
-    async (on, reads) => {
+    "with the flag %s and refresh %s, an open PR in a window unfocused past 2 min reads %i times in 3 min",
+    async (on, choice, reads) => {
       vi.useFakeTimers();
       budget.on = on;
+      pullRequestRefreshPreference.write(choice);
       vi.spyOn(document, "hasFocus").mockReturnValue(false);
       stubChatStore("conv_live", "idle");
       fetchMock.mockResolvedValue(pullRequestInfoResponse({ tracking_available: true }));

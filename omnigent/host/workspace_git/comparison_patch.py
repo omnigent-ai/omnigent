@@ -107,9 +107,9 @@ class _Splitter:
     received: int = 0
     # Files the page holds from its earlier batches; a page always holds at least one.
     earlier_files: int = 0
-    # Changed files outside the batch a pathspec of it also matches, as `x` matches `x/y`:
+    # Headers of files outside the batch a pathspec of it also matches, as `x` matches `x/y`:
     # their blocks are dropped here, and their own batch sends them if they're listed.
-    descendants: frozenset[bytes] = frozenset()
+    descendant_headers: frozenset[bytes] = frozenset()
     # Files sent too large without asking Git, as a blob in them is past the read limit.
     oversized: frozenset[str] = frozenset()
     files: list[FilePatch] = field(default_factory=list)
@@ -179,7 +179,7 @@ class _Splitter:
             return
         self._end_file()
         self._dropping = False
-        if any(line == expected_header(path) for path in self.descendants):
+        if line in self.descendant_headers:
             self._dropping = True  # another batch's file, matched by a folder's old name
             return
         # Files Git wrote nothing for, e.g. a whitespace change with -w, come back empty.
@@ -390,6 +390,7 @@ async def read_comparison_patch(
         for batch in argument_batches(selected, ARGUMENT_BUDGET_BYTES):
             beneath = matched_beneath(batch)
             asked = {path.encode() for path in batch}
+            descendants = {name for names in beneath.values() for name in names} - asked
             oversized = await _oversized(repository, batch, beneath, objects, deadline)
             splitter = _Splitter(
                 batch,
@@ -398,7 +399,7 @@ async def read_comparison_patch(
                 page_used,
                 received,
                 len(files),
-                frozenset(name for names in beneath.values() for name in names) - asked,
+                frozenset(expected_header(name) for name in descendants),
                 oversized,
             )
             pathspecs = [path for path in batch if path not in oversized]

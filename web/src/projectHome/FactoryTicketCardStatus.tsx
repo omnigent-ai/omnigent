@@ -50,6 +50,7 @@ export function CardStatusProvider({
   enabled,
   visible,
   canEdit = false,
+  refreshSettings = false,
   children,
 }: {
   projectId: string;
@@ -57,6 +58,8 @@ export function CardStatusProvider({
   visible: boolean;
   /** The viewer's board edit permission; a viewer who can't edit can't post a Wake comment. */
   canEdit?: boolean;
+  /** Also re-read the project's settings on each refresh, for a change made by an agent. */
+  refreshSettings?: boolean;
   children: ReactNode;
 }) {
   const client = useQueryClient();
@@ -81,6 +84,12 @@ export function CardStatusProvider({
           },
           { cancelRefetch: false },
         );
+        if (refreshSettings) {
+          void client.refetchQueries(
+            { queryKey: factoryKeys.settings(projectId), type: "active" },
+            { cancelRefetch: false },
+          );
+        }
       }
     };
     tick();
@@ -90,7 +99,7 @@ export function CardStatusProvider({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [client, projectId, enabled, visible]);
+  }, [client, projectId, enabled, visible, refreshSettings]);
   const value = useMemo(
     () => ({ enabled, viewerId, projectId, canEdit }),
     [enabled, viewerId, projectId, canEdit],

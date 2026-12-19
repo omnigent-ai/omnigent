@@ -64,9 +64,10 @@ const SHOWN: SettingsAvailability = {
   integrationProviders: { github: true, databricks: true },
   projectKanban: true,
   sessionTitleInstructions: true,
-  floatingPanes: true,
   proactiveAgent: true,
+  memory: true,
   pullRequestsV2: true,
+  githubReadBudget: true,
 };
 const HIDDEN: SettingsAvailability = {
   notificationSettings: false,
@@ -83,9 +84,10 @@ const HIDDEN: SettingsAvailability = {
   integrationProviders: { github: false, databricks: false },
   projectKanban: false,
   sessionTitleInstructions: false,
-  floatingPanes: false,
   proactiveAgent: false,
+  memory: false,
   pullRequestsV2: false,
+  githubReadBudget: false,
 };
 
 const targets = settingsSearchTargets(
@@ -280,17 +282,29 @@ describe("availability", () => {
     ]);
   });
 
+  it("offers managed memory in search only when available", () => {
+    const sections = [{ id: "managed-memory", label: "Managed memory" }] as const;
+    const offered = (availability: SettingsAvailability) =>
+      searchSettings(
+        "managed memory",
+        settingsSearchTargets(SETTINGS_ENTRIES, sections, availability),
+      ).map((result) => result.target.key);
+    expect(offered(SHOWN)).toContain("managed-memory");
+    expect(offered(HIDDEN)).not.toContain("managed-memory");
+  });
+
   // The rows the page renders only where the build or server offers them, each by its own
   // gate: turning off only that gate hides it, and turning on only that gate shows it.
   it.each([
     ["browser-agent-tools", "inAppBrowser"],
     ["open-in-desktop-app", "desktopAppHandoff"],
     ["project-kanban-board", "projectKanban"],
+    ["project-kanban-nested-cards", "projectKanban"],
     ["session-title-instructions", "sessionTitleInstructions"],
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
-    ["pane-corners", "floatingPanes"],
     ["pull-request-open-destination", "pullRequestsV2"],
+    ["pull-request-refresh", "githubReadBudget"],
     ["default-browser", "chromeBrowser"],
   ] as const)("offers the catalog's %s only where %s is on", (id, gate) => {
     const offered = (availability: SettingsAvailability) =>
@@ -300,6 +314,17 @@ describe("availability", () => {
     expect(offered({ ...HIDDEN, [gate]: true })).toContain(id);
   });
 });
+
+it.each(["pull request refresh", "faster", "api budget"])(
+  "finds the open pull request's refresh by %s",
+  (query) => {
+    const found = searchSettings(
+      query,
+      settingsSearchTargets(SETTINGS_ENTRIES, SECTIONS, SHOWN),
+    ).map((result) => result.target.key);
+    expect(found).toContain("pull-request-refresh");
+  },
+);
 
 // With the Chrome browser, Default browser replaces the in-app switch, which otherwise stays as is.
 it("offers the in-app links switch only where the Chrome browser isn't offered", () => {

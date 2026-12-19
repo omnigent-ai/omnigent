@@ -183,6 +183,18 @@ def _to_entity(row: SqlSessionPermission) -> SessionPermission:
     )
 
 
+def _session_grant_level_probe(user_id: str, conversation_id: str) -> ColumnElement[int]:
+    return (
+        select(SqlSessionPermission.level)
+        .where(
+            SqlSessionPermission.workspace_id == current_workspace_id(),
+            SqlSessionPermission.user_id == user_id,
+            SqlSessionPermission.conversation_id == conversation_id,
+        )
+        .scalar_subquery()
+    )
+
+
 def _upsert_grant(
     dialect: str,
     model: (type[SqlSessionPermission] | type[SqlScheduledTaskShare] | type[SqlWorkflowShare]),
@@ -1159,6 +1171,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
         }
         return {user_id: name for user_id, name in found.items() if name is not None}
 
+    def account_registration_state(self, user_id: str) -> tuple[str | None, bool]:
+        """One primary-key read for the registration and whether the account is gone.
+
+        Same answers as the three batch reads it replaces: a deleted row is gone with no
+        registration; a live row the request didn't authenticate as (its generation differs
+        from the captured one) names none and is gone; otherwise the row's own registration.
+        """
+        with self._session("read_account_registration_state") as session:
+            row = session.execute(
+                select(SqlUser.created_at, SqlUser.deleted_at, SqlUser.account_generation).where(
+                    SqlUser.workspace_id == current_workspace_id(), SqlUser.id == user_id
+                )
+            ).one_or_none()
+        if row is None:
+            return None, False
+        if row.deleted_at is not None:
+            return None, True
+        generation = account_generation(user_id)
+        if generation is not None and row.account_generation != generation:
+            return None, True
+        return account_registration(row.created_at), False
+
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""
         with self._session("select_user_exists") as session:
@@ -1262,13 +1296,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
         else:
             # Scalar probes preserve database collation semantics for principal ids.
             probes = [
-                select(SqlSessionPermission.level)
-                .where(
-                    SqlSessionPermission.workspace_id == current_workspace_id(),
-                    SqlSessionPermission.user_id == principal,
-                    SqlSessionPermission.conversation_id == conversation_id,
-                )
-                .scalar_subquery()
+                _session_grant_level_probe(principal, conversation_id)
                 for principal in (user_id, RESERVED_USER_PUBLIC)
             ]
             with self._session("get_permission_level") as session:
@@ -1389,27 +1417,29 @@ class SqlAlchemyPermissionStore(PermissionStore):
             # below are being fetched makes this result unstorable, so a write
             # committed mid-read can't be undone by a stale positive.
             generation = self._resolve_cache_generation_now()
-        # One session = one connection checkout + transaction. Against a
-        # remote DB (Lakebase) this is the round-trip that matters; the three
-        # primary-key reads below pipeline on the same connection rather than
-        # paying three separate checkout/BEGIN/COMMIT cycles (which is what
-        # calling is_admin + check_access + get_permission_level separately
-        # did — see the GET /v1/sessions/{id} snapshot path).
+        # Scalar primary-key probes share one round trip without loading account
+        # payloads or comparing database principal ids in Python.
+        admin_probe = (
+            select(SqlUser.is_admin)
+            .where(
+                SqlUser.workspace_id == workspace_id,
+                SqlUser.id == user_id,
+                SqlUser.deleted_at.is_(None),
+            )
+            .scalar_subquery()
+        )
         with self._session("resolve_access") as session:
-            user_row = session.get(SqlUser, (workspace_id, user_id))
-            user_grant = session.get(
-                SqlSessionPermission, (workspace_id, user_id, conversation_id)
-            )
-            public_grant = session.get(
-                SqlSessionPermission,
-                (workspace_id, RESERVED_USER_PUBLIC, conversation_id),
-            )
+            is_admin, user_level, public_level = session.execute(
+                select(
+                    admin_probe,
+                    _session_grant_level_probe(user_id, conversation_id),
+                    _session_grant_level_probe(RESERVED_USER_PUBLIC, conversation_id),
+                )
+            ).one()
             access = ResolvedAccess(
-                is_admin=user_row is not None
-                and user_row.deleted_at is None
-                and user_row.is_admin,
-                user_grant_level=user_grant.level if user_grant is not None else None,
-                public_grant_level=public_grant.level if public_grant is not None else None,
+                is_admin=bool(is_admin),
+                user_grant_level=user_level,
+                public_grant_level=public_level,
             )
         # Cache only a positive standing: a no-access result is left uncached so
         # a freshly granted user is authorized on their next request, not after

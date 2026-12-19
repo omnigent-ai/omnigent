@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import itertools
 import json
 import math
+import os
+import time
 import weakref
 from collections.abc import Callable
+from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
@@ -19,6 +23,7 @@ from fastapi import (
 )
 from fastapi.responses import Response
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
@@ -29,7 +34,8 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
-from omnigent.runner.routing import RunnerRouter
+from omnigent.policies.types import EvaluationContext
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_session
 from omnigent.runtime import (
     get_agent_cache,
     get_caps,
@@ -83,6 +89,7 @@ from omnigent.server.routes._sessions.common import (
     set_server_runner_router,
 )
 from omnigent.server.routes._sessions.helpers import (
+    CWD_PLACED_TOOLS,
     _allow_all_edits_eligible,
     _allow_auto_mode_eligible,
     _allow_remember_eligible,
@@ -121,6 +128,175 @@ from omnigent.stores.policy_store import PolicyStore
 #: a card's glyph and name from the ``<vendor>_native_`` prefix.
 _NATIVE_POLICY_VENDORS: dict[str, str] = {"antigravity": "agy"}
 
+# Configuration paths covered by the Claude-native edit guard.
+_CLAUDE_CONFIG_EDIT_DIRS = frozenset({"agents", "skills", "commands", "hooks", "output-styles"})
+_CLAUDE_MCP_SERVER_FILES = frozenset({".mcp.json", ".claude.json"})
+# A config-edit card waits this long, then resolves to a deny. The usual day-long wait
+# ends in Claude's TUI prompt, which an unattended run never answers.
+_CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S = 600.0
+_UNANSWERED_CONFIG_EDIT_DENIAL = (
+    "Editing Claude Code configuration needs a person's approval, and nobody answered "
+    "within 10 minutes. The file was not changed."
+)
+# Each config-edit card's deadline (``time.monotonic()``), by session and then elicitation
+# id, set when the id first parks. The hook re-POSTs the same id after every held poll
+# (330 s) and a gateway cuts an idle poll at 300 s, so a per-POST timeout restarts on each
+# retry and never fires. Lookups are keyed; expiration is bounded and incremental (see
+# :func:`_config_edit_card_deadline`), so no request scans the workspace's retained cards.
+_config_edit_card_deadlines: WorkspaceScopedCache[str, dict[str, float]] = WorkspaceScopedCache()
+# Retained deadlines per session. At the cap that session's new card denies at once instead
+# of evicting, because eviction could hand a still-retrying card a fresh deadline.
+_MAX_CONFIG_EDIT_CARD_DEADLINES = 64
+# Sessions with retained deadlines per workspace. At the cap a new session's card still
+# parks with the whole timeout but isn't retained, so other sessions never lose capacity.
+_MAX_CONFIG_EDIT_DEADLINE_SESSIONS = 1024
+# Oldest retained entries examined per insert; every deadline is its insert time plus the
+# same timeout, so insertion order tracks deadline order and the first non-stale entry
+# means the rest are newer.
+_CONFIG_EDIT_DEADLINE_CHECKS_PER_INSERT = 8
+# asyncio may end a wait up to its clock resolution before the timeout.
+_CONFIG_EDIT_DEADLINE_SLACK_S = 0.05
+
+
+def _drop_stale_config_edit_deadlines(cards: dict[str, float], stale_before: float) -> None:
+    """Drop up to the per-insert budget of ``cards``' oldest deadlines before ``stale_before``."""
+    for oldest in list(itertools.islice(cards, _CONFIG_EDIT_DEADLINE_CHECKS_PER_INSERT)):
+        if cards[oldest] >= stale_before:
+            break
+        del cards[oldest]
+
+
+def _drop_stale_config_edit_sessions(stale_before: float) -> None:
+    """Drop up to the per-insert budget of the oldest sessions with no live deadline left."""
+    oldest_sessions = itertools.islice(
+        _config_edit_card_deadlines, _CONFIG_EDIT_DEADLINE_CHECKS_PER_INSERT
+    )
+    for oldest in list(oldest_sessions):
+        cards = _config_edit_card_deadlines[oldest]
+        # The newest deadline is last; a session is stale once its newest one is.
+        if cards and cards[next(reversed(cards))] >= stale_before:
+            break
+        del _config_edit_card_deadlines[oldest]
+
+
+def _config_edit_card_deadline(session_id: str, elicitation_id: str | None) -> float:
+    """
+    The ``time.monotonic()`` deadline of a config-edit card, started on its first park.
+
+    Only this key's own entry is read. On a miss, at most
+    :data:`_CONFIG_EDIT_DEADLINE_CHECKS_PER_INSERT` of the session's oldest retained
+    entries are checked for staleness — a card whose deadline is older than the hook's
+    day-long retry budget has no caller left, and entries past their 10-minute deadline
+    are deliberately kept so a late retry is still denied at once rather than handed a
+    fresh window. Capacity is per session: at :data:`_MAX_CONFIG_EDIT_CARD_DEADLINES`
+    that session's new card fails closed with an already-passed deadline, and another
+    session is unaffected. When :data:`_MAX_CONFIG_EDIT_DEADLINE_SESSIONS` sessions are
+    retained, a new session's card gets the whole timeout without being retained.
+
+    :param session_id: Session the prompt is for, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The hook's stable per-prompt id, e.g.
+        ``"elicit_claude_0f3a..."``; ``None`` (no id to re-attach by) gives this POST
+        the whole timeout.
+    :returns: When the card resolves to a deny; a value at or before ``now`` denies at once.
+    """
+    from omnigent.server.routes import sessions as _sf
+
+    now = time.monotonic()
+    deadline = now + _CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S
+    if elicitation_id is None:
+        return deadline
+    cards = _config_edit_card_deadlines.get(session_id)
+    if cards is not None:
+        cached = cards.get(elicitation_id)
+        if cached is not None:
+            return cached
+    # A hook gives up within its day-long budget, so an older deadline has no caller left.
+    stale_before = now - _sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S
+    if cards is None:
+        _drop_stale_config_edit_sessions(stale_before)
+        if len(_config_edit_card_deadlines) >= _MAX_CONFIG_EDIT_DEADLINE_SESSIONS:
+            return deadline
+        cards = {}
+        _config_edit_card_deadlines[session_id] = cards
+    _drop_stale_config_edit_deadlines(cards, stale_before)
+    if len(cards) >= _MAX_CONFIG_EDIT_CARD_DEADLINES:
+        # Cap pressure denies this session's card now; evicting could reset a retained clock.
+        return now
+    cards[elicitation_id] = deadline
+    return deadline
+
+
+def _forget_config_edit_card_deadline(session_id: str, elicitation_id: str) -> None:
+    """Drop an answered card's deadline, and its session's entry once that is empty."""
+    cards = _config_edit_card_deadlines.get(session_id)
+    if cards is None:
+        return
+    cards.pop(elicitation_id, None)
+    if not cards:
+        _config_edit_card_deadlines.pop(session_id, None)
+
+
+def _unanswered_config_edit_denial() -> Response:
+    """The PermissionRequest hook response that denies an unanswered config edit."""
+    denial = {"behavior": "deny", "message": _UNANSWERED_CONFIG_EDIT_DENIAL}
+    return Response(
+        content=json.dumps(
+            {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": denial}}
+        ),
+        media_type="application/json",
+    )
+
+
+def _is_claude_config_edit(tool_name: str, tool_input: dict[str, Any] | None) -> bool:
+    """
+    Whether a Claude permission prompt is an edit to Claude Code configuration.
+
+    Matches the launch settings' ``ask`` rules by path shape: the server can't
+    see the runner's home or ``CLAUDE_CONFIG_DIR``.
+
+    :param tool_name: The gated tool, e.g. ``"Write"``.
+    :param tool_input: Its input, e.g. ``{"file_path": "/repo/.claude/skills/a/SKILL.md"}``.
+    :returns: ``True`` for a file under ``.claude/{agents,skills,commands,hooks,output-styles}``
+        or ``.agents/skills``, a ``.claude/settings*.json``, ``.mcp.json`` or ``.claude.json``.
+    """
+    if tool_name not in _CLAUDE_NATIVE_EDIT_TOOLS or not isinstance(tool_input, dict):
+        return False
+    path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    if not isinstance(path, str) or not path:
+        return False
+    parts = PurePosixPath(path.replace("\\", "/")).parts
+    # A dot-only path (".", "./") has no parts and names no file, so it is not an edit
+    # to guarded configuration; it must not raise either.
+    if parts and parts[-1] in _CLAUDE_MCP_SERVER_FILES:
+        return True
+    for index in range(len(parts) - 1):
+        directory, child = parts[index], parts[index + 1]
+        is_last = index + 2 == len(parts)
+        if directory == ".claude" and (
+            (child in _CLAUDE_CONFIG_EDIT_DIRS and not is_last)
+            or (child.startswith("settings") and child.endswith(".json") and is_last)
+        ):
+            return True
+        if directory == ".agents" and child == "skills" and not is_last:
+            return True
+    return False
+
+
+def _guarded_claude_config_edit(tool_name: str, tool_input: dict[str, Any] | None) -> bool:
+    """
+    Whether a Claude prompt is a config edit whose card times out to a deny.
+
+    Off when ``OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED`` is ``"0"``, the guard's
+    kill switch.
+
+    :param tool_name: The gated tool, e.g. ``"Edit"``.
+    :param tool_input: Its input.
+    :returns: ``True`` for a config edit while the guard is on.
+    """
+    if os.environ.get("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "1") == "0":
+        return False
+    return _is_claude_config_edit(tool_name, tool_input)
+
 
 # Serializes same-session policy-engine builds: each build seeds declared label initial
 # values with a read-then-write that can overwrite a value an evaluation already updated.
@@ -147,6 +323,30 @@ def _policy_engine_build_lock(session_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _policy_engine_build_locks[session_id] = lock
     return lock
+
+
+def needs_default_cwd(ctx: EvaluationContext) -> bool:
+    """Whether *ctx* is an apply_patch or write_text_file call that forwarded no cwd."""
+    return (
+        ctx.phase == Phase.TOOL_CALL
+        and ctx.tool_name in CWD_PLACED_TOOLS
+        and isinstance(ctx.content, dict)
+        and "cwd" not in ctx.content
+    )
+
+
+def default_tool_call_cwd(ctx: EvaluationContext, workspace: str | None) -> None:
+    """Give an apply_patch or write_text_file call with no forwarded cwd a recorded workspace.
+
+    A runner or hook too old to forward its cwd still lets worktree_guard place
+    absolute apply_patch and ACP paths. Other tool calls are left alone.
+
+    :param ctx: The evaluation context; its content dict is updated in place.
+    :param workspace: The recorded workspace, e.g. ``"/work/repo"``.
+    """
+    if needs_default_cwd(ctx) and isinstance(workspace, str) and workspace:
+        assert isinstance(ctx.content, dict)
+        ctx.content["cwd"] = workspace
 
 
 async def _build_policy_engine_serialized[T](
@@ -554,11 +754,19 @@ def register_hooks_routes(
             content_preview=f"{tool_name}({preview_str})",
             **extras,
         )
+        config_edit = is_claude and _guarded_claude_config_edit(tool_name, tool_input)
+        timeout_s = _sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S
+        config_edit_deadline = math.inf
+        if config_edit:
+            config_edit_deadline = _config_edit_card_deadline(session_id, elicitation_id)
+            timeout_s = config_edit_deadline - time.monotonic()
+            if timeout_s <= 0:
+                return _unanswered_config_edit_denial()
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
             params=params,
-            timeout_s=_sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S,
+            timeout_s=timeout_s,
             conversation_store=conversation_store,
             # Client-minted stable id so a retry re-parks the same elicitation.
             elicitation_id=elicitation_id,
@@ -570,6 +778,15 @@ def register_hooks_routes(
             tool_name=tool_name,
             tool_input=tool_input if isinstance(tool_input, dict) else None,
         )
+        if config_edit and result is not None and elicitation_id is not None:
+            _forget_config_edit_card_deadline(session_id, elicitation_id)
+        if (
+            config_edit
+            and result is None
+            and time.monotonic() + _CONFIG_EDIT_DEADLINE_SLACK_S >= config_edit_deadline
+        ):
+            # Keep the deadline so a retry after timeout is denied too.
+            return _unanswered_config_edit_denial()
         if result is None:
             # Disconnect or timeout. Either way Claude is no
             # longer waiting on this response; empty 2xx → Claude
@@ -1207,6 +1424,19 @@ def register_hooks_routes(
         ctx = _build_evaluation_context(
             phase, data, event, actor=_build_actor(turn_actor or user_id)
         )
+        # A sub-agent or side chat records no workspace of its own, so its routing host's is used.
+        if needs_default_cwd(ctx):
+            workspace = conv.workspace
+            if not workspace:
+                # Only the routing labels are needed to walk to the host's session.
+                host = await asyncio.to_thread(
+                    routing_host_session,
+                    conv,
+                    conversation_store,
+                    label_keys=ROUTING_LABEL_KEYS,
+                )
+                workspace = host.workspace if host is not None else None
+            default_tool_call_cwd(ctx, workspace)
         result = await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes)
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
@@ -1826,7 +2056,11 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline" and native_delivery is None:
+        if (
+            result.action == "decline"
+            and native_delivery is None
+            and policy_name != "codex_native_hook_review"
+        ):
             # Explicit user decline: interrupt the native harness before
             # returning the decline so the abort signal arrives first.
             await _forward_session_change_to_runner(

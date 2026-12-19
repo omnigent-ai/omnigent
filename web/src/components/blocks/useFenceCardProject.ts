@@ -61,9 +61,11 @@ export function useFenceCardProject() {
     settings,
     projectName: ownName ?? (shared.isError ? null : (shared.data ?? null)),
     owner: ownName !== undefined,
+    // Each read counts only while a request is out (`isLoading`), so one paused while the
+    // browser is offline leaves the block as code rather than loading.
     loading:
       (featureOn && sessionLoading) ||
-      (projectId !== null && settings.isPending) ||
+      (projectId !== null && settings.isLoading) ||
       (projectsEnabled && projects.isLoading) ||
       (sharedEnabled && shared.isLoading),
   };

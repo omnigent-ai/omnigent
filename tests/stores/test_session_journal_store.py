@@ -1045,6 +1045,86 @@ def test_run_boundary_batches_fit_d1_parameter_budget(journal: SessionJournalSto
     assert 1 <= len(parameter_counts) <= 3
 
 
+@pytest.mark.parametrize("batch_size", [None, 2])
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_first_workflow_runs_batch_each_sessions_first_plan(
+    journal: SessionJournalStore,
+    conversations: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int | None,
+    encrypted: bool,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from tests._helpers.statements import recorded_statements
+
+    if batch_size is not None:
+        monkeypatch.setattr(session_journal_store, "_RUN_BOUNDARY_BATCH_SIZE", batch_size)
+    if encrypted:
+        journal = _SealedJournal(journal.storage_location)
+    first = journal.append(
+        SESSION, "plan", _plan("first"), idempotency_key="first", workflow_id=WORKFLOW
+    ).entry
+    journal.append(
+        SESSION, "plan", _plan("later"), idempotency_key="later", workflow_id=OTHER_WORKFLOW
+    )
+    journal.append(OTHER, "plan", _plan("unsaved"), idempotency_key="unsaved")
+    journal.append(OTHER, "plan", _plan("saved"), idempotency_key="saved", workflow_id=WORKFLOW)
+    notes_only, empty, noted = (f"{number:032x}" for number in (6, 7, 8))
+    for session_id in (notes_only, empty, noted):
+        conversations.create_conversation(conversation_id=session_id)
+    _note(journal, "notes-only", session=notes_only)
+    _note(journal, "before-plan", session=noted)
+    after_note = journal.append(
+        noted, "plan", _plan("after-note"), idempotency_key="plan", workflow_id=OTHER_WORKFLOW
+    ).entry
+    session_ids = [SESSION, OTHER, MISSING, notes_only, empty, noted, SESSION]
+    engine = get_or_create_engine(journal.storage_location)
+    if encrypted:
+        journal.calls.clear()
+    with recorded_statements(engines=[engine]) as statements:
+        found = journal.first_workflow_runs(session_ids)
+    assert found == {SESSION: first, noted: after_note}
+    reads = [statement for statement in statements if "FROM session_journal_entries" in statement]
+    capacity = journal._run_boundary_batch_size
+    assert len(reads) == (len(set(session_ids)) + capacity - 1) // capacity
+    if encrypted:
+        assert journal.calls == [("decrypt", 2)]
+
+    assert journal.first_workflow_runs([SESSION]) == {SESSION: first}
+    assert journal.first_workflow_runs([OTHER]) == {}
+    with workspace_scope(current_workspace_id() + 1):
+        assert journal.first_workflow_runs(session_ids) == {}
+    with recorded_statements(engines=[engine]) as statements:
+        assert journal.first_workflow_runs([]) == {}
+    assert statements == []
+
+
+def test_first_workflow_run_batches_fit_d1_parameter_budget(
+    journal: SessionJournalStore, conversations: SqlAlchemyConversationStore
+) -> None:
+    session_ids = [f"{number:032x}" for number in range(20, 41)]
+    for session_id in session_ids:
+        conversations.create_conversation(conversation_id=session_id)
+    first = journal.append(
+        session_ids[-1], "plan", _plan("build"), idempotency_key="plan", workflow_id=WORKFLOW
+    ).entry
+    journal._dialect = "cloudflare_d1"
+    parameter_counts: list[int] = []
+
+    def enforce_parameter_budget(_connection, _cursor, statement, parameters, *_args):
+        if "FROM session_journal_entries" in statement:
+            parameter_counts.append(len(parameters))
+            assert len(parameters) <= 100
+
+    engine = get_or_create_engine(journal.storage_location)
+    sa.event.listen(engine, "before_cursor_execute", enforce_parameter_budget)
+    try:
+        assert journal.first_workflow_runs(session_ids) == {session_ids[-1]: first}
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", enforce_parameter_budget)
+    assert len(parameter_counts) == 3
+
+
 @pytest.mark.parametrize("continuation_kind", ["plan", "status", "note"])
 @pytest.mark.parametrize("encrypted", [False, True])
 def test_an_automation_runs_start_plan_is_its_first(
