@@ -31,7 +31,6 @@ from omnigent.host.identity_env import (
 )
 
 ACTIVATION_DIR_ENV_VAR = "OMNIGENT_ACTIVATION_DIR"
-# Falsy (e.g. "0") makes a spare Pod start its host cold instead of keeping a standby.
 HOST_STANDBY_ENV_VAR = "OMNIGENT_WARM_HOST_STANDBY"
 POD_UID_ENV_VAR = "OMNIGENT_POD_UID"
 _DEFAULT_ACTIVATION_DIR = "/run/omnigent-activation"
@@ -290,7 +289,6 @@ def prepare() -> int:
     return 128 + signals.signum if signals.signum is not None else 0
 
 
-# Imported by a standby on top of the CLI: what a host loads before its first hello.
 _HOST_PRELOAD_MODULES = (
     "omnigent.host.connect",
     "omnigent.host.crash_reporting",
@@ -330,7 +328,6 @@ def _standby_enabled() -> bool:
 
 def _adopt_login_environment() -> None:
     """Take the environment a login shell gives the host on the cold path."""
-    # A profile may print to stdout; only what follows the marker is the environment.
     marker = b"\0omnigent-login-environment\0"
     output = subprocess.run(
         ["bash", "-lc", "printf '\\0omnigent-login-environment\\0'; exec env -0"],
@@ -355,12 +352,10 @@ def _preload_host() -> None:
 
     from omnigent.host.runner_zygote import prestart_runner_zygote
 
-    # First, so the zygote's own imports overlap the ones below.
     prestart_runner_zygote()
     import omnigent.cli  # noqa: F401
 
     for name in _HOST_PRELOAD_MODULES:
-        # A module missing here only loads later, when the host first needs it.
         with contextlib.suppress(ImportError):
             importlib.import_module(name)
 
@@ -378,7 +373,6 @@ def _serve_as_standby(handoff_fd: int, ready_fd: int) -> int:
     with os.fdopen(handoff_fd, "rb") as stream:
         raw = stream.read(_MAX_ACTIVATION_BYTES + 1)
     if not raw:
-        # The Pod stopped, or started its host cold, without using this standby.
         return 0
     handoff = json.loads(raw)
     os.environ.update(handoff["environment"])
@@ -420,7 +414,6 @@ def _standby_loaded(standby: _Standby, signals: _Signals) -> bool:
     while signals.signum is None:
         readable, _, _ = select.select([standby.ready_fd], [], [], _HANDOFF_POLL_INTERVAL)
         if readable:
-            # End of file without the ready byte means the standby exited.
             return os.read(standby.ready_fd, 1) != b""
     return False
 
@@ -481,7 +474,6 @@ def _reap_until_host_exits(host_pid: int, signals: _Signals) -> int:
 
 def host() -> int:
     """Start the ordinary managed host only after this assignment is prepared."""
-    # Forked before this process has threads or signal handlers of its own.
     standby = _start_standby()
     # Imported while the Pod is still spare, not between preparation and exec.
     from omnigent.onboarding.sandboxes.kubernetes import _render_host_command

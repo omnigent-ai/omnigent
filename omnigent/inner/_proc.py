@@ -246,7 +246,6 @@ def _walk_descendants(pid: int) -> list[psutil.Process]:
     return procs
 
 
-# When a process that idled as a standby was put to work; ``None`` for any other.
 _process_age_origin: float | None = None
 
 
