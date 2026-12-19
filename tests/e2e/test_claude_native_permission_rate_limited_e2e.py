@@ -24,6 +24,7 @@ Run with::
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -61,6 +62,7 @@ pytestmark = [
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _HOOK = re.compile(r"/v1/sessions/[0-9a-f]{32}/hooks/permission-request")
 _LIMIT_S = 20.0
+_RETRY_AFTER_S = 5
 _CONNECTION_HEADERS = re.compile(
     rb"^(connection|keep-alive):[^\r\n]*\r\n", re.IGNORECASE | re.MULTILINE
 )
@@ -98,7 +100,14 @@ def _claude_stub(tui: Path) -> str:
     )
 
 
-def _rate_limited_response(retry_after_s: int) -> bytes:
+def _refusal_response(status: int, retry_after_s: int) -> bytes:
+    if status == 503:
+        return (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            + f"retry-after: {retry_after_s}\r\n".encode()
+            + b"content-length: 0\r\n"
+            + b"connection: close\r\n\r\n"
+        )
     body = json.dumps(
         {
             "error": {
@@ -119,12 +128,13 @@ def _rate_limited_response(retry_after_s: int) -> bytes:
 
 
 class _HookDoor:
-    """Forward TCP to the server; answer the permission hook's POST with 429 while armed."""
+    """Forward TCP to the server; refuse the permission hook's POST (429 or 503) while armed."""
 
     def __init__(self, backend_port: int) -> None:
         self._backend = ("127.0.0.1", backend_port)
         self._until = 0.0
         self._retry_after_s = 5
+        self._status = 429
         self._lock = threading.Lock()
         # (when, refused) for every permission hook POST.
         self.hook_posts: list[tuple[float, bool]] = []
@@ -142,10 +152,11 @@ class _HookDoor:
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
-    def limit(self, seconds: float, *, retry_after_s: int) -> None:
+    def limit(self, seconds: float, *, retry_after_s: int, status: int = 429) -> None:
         with self._lock:
             self._until = time.monotonic() + seconds
             self._retry_after_s = retry_after_s
+            self._status = status
 
     def lift(self) -> None:
         with self._lock:
@@ -166,17 +177,18 @@ class _HookDoor:
             with self._lock:
                 refused = now < self._until
                 retry_after_s = self._retry_after_s
+                status = self._status
                 self.hook_posts.append((now, refused))
             if refused:
                 with contextlib.suppress(OSError):
                     # Read the rest of the body first: closing with unread bytes sends a
-                    # reset, and the hook would see a transport error, not the 429.
+                    # reset, and the hook would see a transport error, not the refusal.
                     _, _, body = head.partition(b"\r\n\r\n")
                     length = _CONTENT_LENGTH.search(head)
                     remaining = int(length.group(1)) - len(body) if length else 0
                     while remaining > 0 and (chunk := client.recv(min(65536, remaining))):
                         remaining -= len(chunk)
-                    client.sendall(_rate_limited_response(retry_after_s))
+                    client.sendall(_refusal_response(status, retry_after_s))
                     client.shutdown(socket.SHUT_WR)
                 client.close()
                 return
@@ -237,7 +249,9 @@ class _Session:
         resp.raise_for_status()
         return list(resp.json().get("pending_elicitations") or [])
 
-    def permission_prompt(self, tool_name: str, *, limit_s: float | None) -> dict[str, Any]:
+    def permission_prompt(
+        self, tool_name: str, *, limit_s: float | None, status: int = 429
+    ) -> dict[str, Any]:
         """Run the hook as Claude Code does for *tool_name*; answer its card when it shows."""
         tool_input, answer = _PROMPTS[tool_name]
         payload = {
@@ -251,7 +265,7 @@ class _Session:
         }
         started = time.monotonic()
         if limit_s is not None:
-            self.door.limit(limit_s, retry_after_s=5)
+            self.door.limit(limit_s, retry_after_s=_RETRY_AFTER_S, status=status)
         with tempfile.TemporaryFile("w+") as stdin:
             stdin.write(json.dumps(payload))
             stdin.seek(0)
@@ -398,4 +412,25 @@ def test_a_rate_limited_permission_prompt_shows_its_card_after_the_limit(
     )
     assert limited["card_at_s"] >= _LIMIT_S - 1, (
         f"the card showed while the limit was still up: {limited}"
+    )
+
+
+@pytest.mark.timeout(420)
+def test_a_503_retry_after_on_the_permission_prompt_is_waited_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 503's ``Retry-After`` is a floor on the hook's re-POST, as a 429's is."""
+    with _claude_session(tmp_path, monkeypatch) as session:
+        unavailable = session.permission_prompt("Bash", limit_s=_LIMIT_S, status=503)
+    print(f"503 Retry-After: {unavailable}")
+    refused = [at for at, was_refused in unavailable["hook_posts"] if was_refused]
+    assert refused, f"the hook's request never met the 503: {unavailable}"
+    # Each 503 told the hook to come back in 5 s; the posts' times are rounded to 0.1 s.
+    gaps = [round(later - earlier, 1) for earlier, later in itertools.pairwise(refused)]
+    assert len(refused) >= 2 and min(gaps) >= _RETRY_AFTER_S - 0.1, (
+        f"the hook re-POSTed sooner than the 503's Retry-After of {_RETRY_AFTER_S} s "
+        f"(gaps {gaps} s): {unavailable}"
+    )
+    assert unavailable["card_at_s"] is not None and unavailable["behavior"] == "allow", (
+        f"the hook gave up instead of showing the card once the 503s stopped: {unavailable}"
     )
