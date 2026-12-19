@@ -1355,8 +1355,6 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         # One round trip resolves $HOME and creates the workspace; an empty
         # $HOME creates nothing and is reported below.
         command = _PREPARE_WORKSPACE_COMMAND
-        # A subshell each, so a step's `exit`, `cd` or `||` stays its own; output
-        # goes to stderr, where a failure's detail is read from.
         steps = [f"( {step}\n) >&2" for step in before]
         if config_write is not None:
             steps.append(f"{config_write} >/dev/null")

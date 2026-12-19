@@ -358,7 +358,6 @@ def _stdout(text: str) -> dict[str, Any]:
 def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
     api = _FakeApi()
     api.exec_results = [
-        # One exec: stop any previous host, bearer, bootstrap, host config, $HOME.
         _stdout("/home/u"),
         _stdout("launched\n"),  # detached host launch
     ]
@@ -390,7 +389,6 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
     ]
     positions = [script.index(step) for step in steps]
     assert positions == sorted(positions)
-    # The bearer rides in the request body, and only on the exec that writes it.
     assert prepare["body"]["envs"] == {"OMNIGENT_PROXY_BEARER_VALUE": "launcher-token"}
     launch = calls[-1]["body"]
     assert "setsid nohup" in launch["args"][1] and "omnigent host --server" in launch["args"][1]
@@ -449,7 +447,6 @@ def test_prepare_exec_runs_its_steps_in_order_and_stops_at_a_failure(tmp_path: P
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     previous_host = subprocess.Popen(["sleep", "60"])
-    # Reports the step's own subshell, the wrapper around the exec, and the previous host.
     (bin_dir / "pgrep").write_text(
         '#!/bin/sh\nps -o ppid= -p "$PPID"; '
         f"cat {tmp_path}/wrapper.pid; echo {previous_host.pid}\n"
@@ -478,7 +475,6 @@ def test_prepare_exec_runs_its_steps_in_order_and_stops_at_a_failure(tmp_path: P
             check=False,
         )
 
-    # The bootstrap sees no bearer, and its own `cd`, output and `exit 0` stay its own.
     try:
         done = _prepare(
             'echo "bootstrap:${OMNIGENT_PROXY_BEARER_VALUE:-unset}" >> "$HOME/steps"; '
