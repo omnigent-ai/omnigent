@@ -300,10 +300,11 @@ function PopoverFrame({
       {/* A phone has no Open session menu over the space: the composer's host, permission and
       harness controls show in the sheet instead. */}
       {isMobile && <SheetControls sessionId={sessionId} />}
-      {/* On a desktop the top row moves the popover, so the space under it can be read. A
-      double-click puts it back by the selection. */}
+      {/* On a desktop the whole top row moves the popover, so the space under it can be read.
+      A double-click puts it back by the selection. */}
       <div
         data-testid="space-composer-drag-handle"
+        title={isMobile ? undefined : "Drag to move · double-click puts it back"}
         onPointerDown={startDrag}
         onPointerMove={continueDrag}
         onPointerUp={endDrag}
@@ -319,14 +320,15 @@ function PopoverFrame({
           !isMobile && "cursor-grab touch-none select-none active:cursor-grabbing",
         )}
       >
+        {/* The row is the handle; this shows only on keyboard focus, for the arrow keys. */}
         {!isMobile && (
           <button
             type="button"
             data-composer-grip
             aria-label="Move the reply box"
-            title="Drag to move · arrow keys move it · double-click puts it back"
+            title="Arrow keys move it · double-click puts it back"
             onKeyDown={moveByKey}
-            className="-ml-1 flex h-5 w-6 shrink-0 cursor-grab items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none active:cursor-grabbing"
+            className="sr-only shrink-0 items-center justify-center rounded-sm text-muted-foreground focus-visible:not-sr-only focus-visible:-ml-1 focus-visible:flex focus-visible:h-5 focus-visible:w-6 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
           >
             <GripHorizontalIcon aria-hidden className="size-3.5" />
           </button>

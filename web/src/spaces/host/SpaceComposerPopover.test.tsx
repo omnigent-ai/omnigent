@@ -390,9 +390,10 @@ describe("moving the composer over the space", () => {
     expect(at()).toEqual({ left: "216px", top: "292px" });
   });
 
-  it("moves by its grip too, but not from the row's other controls", () => {
+  it("moves from anywhere on its top row, but not from the row's own button", () => {
     openByReply();
-    dragFrom(screen.getByRole("button", { name: "Move the reply box" }), { x: 40, y: 40 });
+    // The row's empty middle, between the keyboard Move control and Exit.
+    dragFrom(handle().querySelector(":scope > span")!, { x: 40, y: 40 });
     expect(at()).toEqual({ left: "48px", top: "126px" });
     dragFrom(screen.getByRole("button", { name: "Exit full screen, keeping the draft" }), {
       x: 200,
