@@ -74,6 +74,8 @@ _GITHUB_STEP_FILES = frozenset(
     {"GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "GITHUB_PATH"}
 )
 _OUTPUT_TAIL_LINES = 40
+# Test output is written by the code under test, so the report keeps only a bounded tail.
+_OUTPUT_TAIL_CHARS = 4_000
 _KILL_GRACE_S = 5.0
 _WEB_PREFIX = "web/"
 _TMP_JSON_PLACEHOLDER = "<tmp_json>"
@@ -534,9 +536,9 @@ def classify(counts: Counts, returncode: int, *, allow_skips: bool) -> tuple[str
 # ---------------------------------------------------------------------------
 
 
-def _tail(text: str, lines: int = _OUTPUT_TAIL_LINES) -> str:
-    """Return the last ``lines`` lines of ``text``."""
-    return "\n".join(text.splitlines()[-lines:])
+def _tail(text: str, lines: int = _OUTPUT_TAIL_LINES, chars: int = _OUTPUT_TAIL_CHARS) -> str:
+    """Return the last ``lines`` lines of ``text``, cut to their last ``chars`` characters."""
+    return "\n".join(text.splitlines()[-lines:])[-chars:]
 
 
 def _terminate_group(process: subprocess.Popen[str]) -> None:

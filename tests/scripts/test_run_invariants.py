@@ -520,6 +520,18 @@ def test_run_suite_once_db_reports_product_failure_with_output_tail(tmp_path: Pa
     assert "FAILED tests/invariants/test_x.py::test_y" in result.output_tail
 
 
+def test_run_suite_once_bounds_the_output_tail_in_characters(tmp_path: Path) -> None:
+    # Test output comes from the code under test, so a long line must not grow the report.
+    summary = "1 failed, 3 passed in 0.5s"
+    executor = FakeExecutor(returncode=1, output="x" * 100_000 + "\n" + summary + "\n")
+    result = run_invariants.run_suite_once(
+        DB, repo_root=_repo_with_suites(tmp_path), executor=executor
+    )
+    assert result.status == "product_failed"
+    assert len(result.output_tail) <= 4_000
+    assert result.output_tail.endswith(summary)
+
+
 @pytest.mark.parametrize(
     ("executor", "reason_fragment"),
     [

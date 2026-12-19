@@ -85,6 +85,7 @@ jobs:
           python3 - <<'PYTHON'
           import json
           import os
+          import secrets
           from pathlib import Path
 
           try:
@@ -115,7 +116,11 @@ jobs:
                   lines.append(f"| {suite['name']} | {suite['status']} | {tests} | {seconds} |")
                   if suite["status"] != "passed":
                       print(f"::error::{suite['name']} {suite['status']}: {suite['reason']}")
+                      # The tail is printed by the code under test: no workflow command in it runs.
+                      token = secrets.token_hex(16)
+                      print(f"::stop-commands::{token}")
                       print(suite["output_tail"])
+                      print(f"::{token}::")
           text = "\n".join(lines) + "\n"
           print(text)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:

@@ -139,6 +139,43 @@ def test_summary_tables_each_suite_and_flags_failures(tmp_path: Path) -> None:
     assert "ERROR: usage" in log
 
 
+def test_summary_fences_the_output_tail_from_workflow_commands(tmp_path: Path) -> None:
+    # The tail is printed by the code under test; a `::` line in it must not run as a command.
+    tail = "::error file=x.py::injected\n::stop-commands::guess\n::guess::\n::add-mask::y"
+    report = run_invariants.build_report(
+        [
+            run_invariants.SuiteReport(
+                suite=run_invariants.SUITES["db"],
+                commands=[],
+                runs=[
+                    run_invariants.RunResult(
+                        status=run_invariants.STATUS_PRODUCT_FAILED,
+                        reason="1 test(s) failed",
+                        duration_s=1.0,
+                        returncode=1,
+                        output_tail=tail,
+                    )
+                ],
+            )
+        ],
+        suite_arg="all",
+        selection_source="explicit",
+        changed_paths=None,
+        wall_s=1.0,
+    )
+
+    summary, log = _summarize(tmp_path, report)
+
+    lines = log.splitlines()
+    stop = next(i for i, line in enumerate(lines) if line.startswith("::stop-commands::"))
+    token = lines[stop].removeprefix("::stop-commands::")
+    assert len(token) >= 32 and token not in tail
+    resume = lines.index(f"::{token}::")
+    assert lines[stop + 1 : resume] == tail.splitlines()
+    assert lines.index("::error::db product_failed: 1 test(s) failed") < stop
+    assert "injected" not in summary
+
+
 def test_summary_shows_the_outcomes_that_failed_a_suite(tmp_path: Path) -> None:
     counts = run_invariants.Counts(passed=1, xfailed=1, deselected=1, total=3)
     status, reason = run_invariants.classify(counts, 0, allow_skips=False)
