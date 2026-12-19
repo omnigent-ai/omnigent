@@ -942,7 +942,6 @@ class TestConstructor(unittest.TestCase):
         self.assertEqual(executor._permission_mode, "auto")
         self.assertIsNone(executor._tool_executor)
         self.assertEqual(executor._clients, {})
-        self.assertEqual(executor._crashed_sessions, {})
         self.assertFalse(executor._gateway)
         # _extra_env carries Tool Search plus the default RetryPolicy's CLI env.
         self.assertEqual(
@@ -3497,10 +3496,8 @@ class TestStreamEventStreaming(unittest.TestCase):
             # leakage. It was dropped because bare mode also kills
             # CLAUDE.md auto-discovery, plugin sync, and skill loading —
             # which the spec's ``skills:`` field is the proper knob for.
-            self.assertEqual(
-                query_calls[0]["extra_args"],
-                {"no-session-persistence": None, "replay-user-messages": None},
-            )
+            # An unsandboxed CLI persists its session so a new client can resume it.
+            self.assertEqual(query_calls[0]["extra_args"], {"replay-user-messages": None})
             # Skill remains available for configured skills; ToolSearch
             # keeps large MCP definitions deferred until they are needed.
             self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch"])
@@ -3769,31 +3766,57 @@ class TestStreamEventStreaming(unittest.TestCase):
         _run(_t())
 
     @pytest.mark.usefixtures("scripted_sdk_cli")
-    def test_crashed_session_refuses_future_turns(self):
+    def test_crashed_session_recovers_on_a_fresh_client(self):
+        """After a CLI crash, the next turn launches a new client that replays history."""
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
+        created = []
+
+        class _ResultMessage:
+            def __init__(self, session_id, result):
+                self.session_id = session_id
+                self.result = result
+
         class _FakeSDK(_sdk_types()):
+            ResultMessage = _ResultMessage
+
             class ClaudeSDKClient(_SDKClient):
+                def __init__(self, options, transport=None):
+                    super().__init__(options, transport)
+                    self.prompts = []
+                    created.append(self)
+
                 async def query(self, prompt, session_id="default"):
-                    raise RuntimeError("claude subprocess crashed")
+                    self.prompts.append(prompt)
+                    if len(created) == 1:
+                        raise RuntimeError("claude subprocess crashed")
 
                 async def receive_response(self):
-                    if False:
-                        yield None
+                    yield _ResultMessage("claude-session-b", "recovered")
 
         async def _t():
             executor = ClaudeSDKExecutor()
-            messages = [{"role": "user", "content": "hello", "session_id": "session-a"}]
+            first = [{"role": "user", "content": "first question", "session_id": "session-a"}]
+            second = [
+                *first,
+                {"role": "assistant", "content": "partial answer", "session_id": "session-a"},
+                {"role": "user", "content": "second question", "session_id": "session-a"},
+            ]
             with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
-                first_events = [e async for e in executor.run_turn(messages, [], "")]
-                second_events = [e async for e in executor.run_turn(messages, [], "")]
+                first_events = [e async for e in executor.run_turn(first, [], "")]
+                self.assertEqual(executor._clients, {})
+                second_events = [e async for e in executor.run_turn(second, [], "")]
 
-            self.assertIsInstance(first_events[0], ExecutorError)
-            self.assertIn("claude subprocess crashed", first_events[0].message)
-            self.assertIsInstance(second_events[0], ExecutorError)
-            self.assertIn("cannot continue in this Session", second_events[0].message)
-            self.assertIn("claude subprocess crashed", second_events[0].message)
-            self.assertIn("session-a", executor._crashed_sessions)
+            self.assertIsInstance(first_events[-1], ExecutorError)
+            self.assertIn("claude subprocess crashed", first_events[-1].message)
+            self.assertFalse(any(isinstance(e, ExecutorError) for e in second_events))
+            self.assertIsInstance(second_events[-1], TurnComplete)
+            self.assertEqual(second_events[-1].response, "recovered")
+            self.assertEqual(len(created), 2)
+            self.assertIs(executor._clients["session-a"].client, created[1])
+            (replayed,) = created[1].prompts
+            for text in ("first question", "partial answer", "second question"):
+                self.assertIn(text, replayed)
 
         _run(_t())
 
@@ -3845,10 +3868,9 @@ class TestStreamEventStreaming(unittest.TestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await turn
 
-                # Evicted without a crash mark so the next turn rebuilds
+                # Evicted so the next turn rebuilds
                 # a fresh client.
                 self.assertEqual(executor._clients, {})
-                self.assertNotIn("session-a", executor._crashed_sessions)
 
                 events = [e async for e in executor.run_turn(messages, [], "")]
 
@@ -4859,10 +4881,8 @@ async def test_retired_turn_cannot_close_or_crash_its_replacement(
                 assert not original_path.exists() and forced.count(original.client) == 1
                 if handover == "current":
                     assert not executor._clients
-                    assert ("session" in executor._crashed_sessions) == (outcome == "error")
                 else:
                     assert executor._clients.get("session") is successor
-                    assert "session" not in executor._crashed_sessions
                     assert successor.runtime_connection.id != original.runtime_connection.id
                     successor_relay.close.assert_not_called()
                     assert successor_path.exists() and successor.client not in forced
@@ -8861,7 +8881,163 @@ async def test_terminated_cli_client_is_evicted_and_turn_recovers() -> None:
     assert "first answer" in prompt
     assert "second question" in prompt
 
-    assert "sess-1" not in executor._crashed_sessions
+
+def _resume_scenario_sdk(crash_on: str | None = None):
+    """Scripted SDK whose clients report Claude session ``claude-sess-1``."""
+    from claude_agent_sdk.types import HookMatcher, ResultMessage
+
+    created = []
+
+    class SDK(_sdk_types()):
+        class ClaudeSDKClient(_SDKClient):
+            def __init__(self, options, transport=None):
+                super().__init__(options, transport)
+                self.prompts = []
+                created.append(self)
+
+            async def query(self, prompt, session_id="default"):
+                self.prompts.append(prompt)
+                if prompt == crash_on:
+                    raise RuntimeError("claude subprocess crashed")
+
+            async def receive_response(self):
+                yield ResultMessage(
+                    subtype="success",
+                    session_id="claude-sess-1",
+                    result="ok",
+                    total_cost_usd=0,
+                    duration_ms=1,
+                    duration_api_ms=1,
+                    is_error=False,
+                    num_turns=1,
+                    usage={"input_tokens": 1},
+                )
+
+    SDK.ResultMessage = ResultMessage
+    SDK.HookMatcher = HookMatcher
+    SDK.created = created
+    return SDK
+
+
+def _resume_workspace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Isolate Claude's transcripts and Omnigent's data dir; return the session cwd."""
+    from omnigent.harnesses.claude_native.main import _claude_project_dir_for_cwd
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "omnigent-data"))
+    cwd = (tmp_path / "work").resolve()
+    cwd.mkdir()
+    transcript = _claude_project_dir_for_cwd(cwd) / "claude-sess-1.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text('{"type": "user"}\n')
+    return cwd
+
+
+def _session_messages(*turns: tuple[str, str]) -> list[dict]:
+    return [{"role": role, "content": text, "session_id": "sess-r"} for role, text in turns]
+
+
+_FIRST_TURN = (("user", "first question"),)
+_SECOND_TURN = (*_FIRST_TURN, ("assistant", "first answer"), ("user", "second question"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    "second_turn,expect_resume",
+    [
+        pytest.param(_SECOND_TURN, True, id="history-extends-record"),
+        pytest.param(
+            (("user", "edited question"), *_SECOND_TURN[1:]), False, id="earlier-message-edited"
+        ),
+        pytest.param(
+            (*_SECOND_TURN[:2], ("user", "elsewhere"), ("assistant", "reply"), _SECOND_TURN[-1]),
+            False,
+            id="turn-ran-elsewhere",
+        ),
+        pytest.param(_FIRST_TURN, False, id="no-new-input"),
+    ],
+)
+async def test_new_client_resumes_claude_session_only_when_history_matches(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    second_turn: tuple[tuple[str, str], ...],
+    expect_resume: bool,
+) -> None:
+    """A restarted executor resumes the recorded Claude session or replays history."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    cwd = _resume_workspace(monkeypatch, tmp_path)
+    sdk = _resume_scenario_sdk()
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=sdk):
+        first = ClaudeSDKExecutor(cwd=str(cwd))
+        events = [e async for e in first.run_turn(_session_messages(*_FIRST_TURN), [], "")]
+        assert isinstance(events[-1], TurnComplete)
+        # A runner restart: a new executor with no live client.
+        restarted = ClaudeSDKExecutor(cwd=str(cwd))
+        events = [e async for e in restarted.run_turn(_session_messages(*second_turn), [], "")]
+
+    assert isinstance(events[-1], TurnComplete)
+    initial, rebuilt = sdk.created
+    assert initial.options.resume is None
+    assert "no-session-persistence" not in rebuilt.options.extra_args
+    if expect_resume:
+        assert rebuilt.options.resume == "claude-sess-1"
+        assert rebuilt.prompts == ["second question"]
+    else:
+        assert rebuilt.options.resume is None
+        assert rebuilt.prompts == [
+            ClaudeSDKExecutor._build_prompt(_session_messages(*second_turn), resume_session=False)
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    "failure", ["crashed-turn", "resumed-turn-crashed", "missing-transcript", "sandboxed-cli"]
+)
+async def test_new_client_replays_history_when_claude_session_is_unusable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str
+) -> None:
+    """A crash, a lost transcript or a sandboxed CLI falls back to history replay."""
+    from omnigent.harnesses.claude_native.main import _claude_project_dir_for_cwd
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, PreparedClaudeCli
+
+    cwd = _resume_workspace(monkeypatch, tmp_path)
+    crashes = failure in ("crashed-turn", "resumed-turn-crashed")
+    sdk = _resume_scenario_sdk(crash_on="second question" if crashes else None)
+    # The crashed turn left no reply, so without clearing the record this would match it.
+    third_turn = (*_SECOND_TURN, ("user", "third question"))
+
+    def executor() -> ClaudeSDKExecutor:
+        created = ClaudeSDKExecutor(cwd=str(cwd))
+        if failure == "sandboxed-cli":
+            created._prepared_cli = PreparedClaudeCli(
+                cli_path=None, enable_native_tools=False, sandboxed=True
+            )
+        return created
+
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=sdk):
+        first = executor()
+        [e async for e in first.run_turn(_session_messages(*_FIRST_TURN), [], "")]
+        if failure == "missing-transcript":
+            (_claude_project_dir_for_cwd(cwd) / "claude-sess-1.jsonl").unlink()
+        restarted = executor()
+        if crashes:
+            crashing = first if failure == "crashed-turn" else restarted
+            events = [e async for e in crashing.run_turn(_session_messages(*_SECOND_TURN), [], "")]
+            assert isinstance(events[-1], ExecutorError)
+            resumed = failure == "resumed-turn-crashed"
+            assert (sdk.created[-1].options.resume == "claude-sess-1") == resumed
+        latest = third_turn if crashes else _SECOND_TURN
+        events = [e async for e in restarted.run_turn(_session_messages(*latest), [], "")]
+
+    assert isinstance(events[-1], TurnComplete)
+    rebuilt = sdk.created[-1]
+    assert rebuilt.options.resume is None
+    assert "Conversation so far:" in rebuilt.prompts[0]
+    persisted = "no-session-persistence" not in rebuilt.options.extra_args
+    assert persisted == (failure != "sandboxed-cli")
 
 
 @pytest.mark.asyncio
