@@ -252,7 +252,11 @@ def _pinned_temp_parent() -> Path | None:
 # trusted parent (`/tmp`) is shared; everything under
 # `_BRIDGE_ROOT_PARENT` must be owned by the current uid and not be a
 # symlink — see :func:`_ensure_secure_dir`.
-_TRUSTED_PARENT = Path(tempfile.gettempdir())
+# Windows ``tempfile.gettempdir()`` can return an 8.3 short path (e.g.
+# ``ADMINI~1`` or ``RUNNER~1``) while callers pass the resolved long path.
+_TRUSTED_PARENT = (
+    Path(tempfile.gettempdir()).resolve() if IS_WINDOWS else Path(tempfile.gettempdir())
+)
 _BRIDGE_ROOT_PARENT = _TRUSTED_PARENT / f"omnigent-{stable_user_id()}"
 _BRIDGE_ROOT = _BRIDGE_ROOT_PARENT / "claude-native"
 # Markers for permission hooks parked on a verdict, keyed by SESSION id: the

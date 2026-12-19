@@ -127,6 +127,7 @@ import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
+import { useFactoryUpdatesProject } from "./useTicketActivityPush";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
@@ -204,6 +205,7 @@ export function FactoryProjectGate({
   overlayClearance?: string;
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
+  useFactoryUpdatesProject(projectId);
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
