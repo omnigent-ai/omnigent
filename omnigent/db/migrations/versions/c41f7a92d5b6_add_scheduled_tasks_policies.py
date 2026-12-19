@@ -34,14 +34,13 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.mysql import VARBINARY
 
+from omnigent.db.dialects import is_cloudflare_d1, is_sqlite_family
+
 revision: str = "c41f7a92d5b6"
 down_revision: str | None = "b06f7f99c355"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 
-# Dialects that store a value of any size in any column.
-_D1 = "cloudflare_d1"
-_SQLITE_FAMILY = frozenset({"sqlite", _D1})
 _TABLE = "scheduled_tasks"
 _COLUMN = "policies"
 _MAX_STORED_BYTES = 8_191
@@ -58,7 +57,7 @@ def upgrade() -> None:
     """Add policies to scheduled_tasks, leaving every existing task without any."""
     if _has_column():
         return
-    if op.get_bind().dialect.name in _SQLITE_FAMILY:
+    if is_sqlite_family(op.get_bind()):
         # Appended in place, with its CHECK, so the table is not rebuilt.
         op.execute(
             f"ALTER TABLE {_TABLE} ADD COLUMN {_COLUMN} BLOB CONSTRAINT {_SIZE_CHECK} "
@@ -78,15 +77,15 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Remove policies from scheduled_tasks, except on D1, which keeps the column."""
     bind = op.get_bind()
-    if bind.dialect.name == _D1 or not _has_column():
+    if is_cloudflare_d1(bind) or not _has_column():
         return
-    if bind.dialect.name == "sqlite" and not getattr(
+    if is_sqlite_family(bind) and not getattr(
         bind.connection.driver_connection, "in_transaction", False
     ):
         # Keep the batch table rebuild and the version stamp in one transaction.
         bind.exec_driver_sql("BEGIN")
     with op.batch_alter_table(_TABLE) as batch:
-        if bind.dialect.name in _SQLITE_FAMILY:
+        if is_sqlite_family(bind):
             # The rebuilt table would otherwise keep the CHECK on the dropped column.
             batch.drop_constraint(_SIZE_CHECK, type_="check")
         batch.drop_column(_COLUMN)
