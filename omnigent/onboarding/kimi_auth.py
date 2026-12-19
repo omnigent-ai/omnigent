@@ -2,27 +2,22 @@
 
 The ``kimi`` CLI authenticates against Moonshot AI's backend two ways:
 
-- ``kimi login`` runs an interactive OAuth device flow. This grants
-  **membership** benefits and writes ``$KIMI_CODE_HOME/credentials/kimi-code.json``
-  (default ``~/.kimi-code/credentials/kimi-code.json``) — present exactly when
-  an interactive login has completed.
+- For membership accounts, ``kimi login`` runs an OAuth device flow. It stores
+  credentials under ``$KIMI_CODE_HOME/credentials``. Older versions use
+  ``kimi-code.json``. Kimi Code 2.x uses ``kimi-code-env-<hash>.json``.
 - **Pay-per-use / API-platform** users cannot use ``kimi login``: the Kimi Code
   coding endpoint rejects OAuth credentials without an active membership. They
   authenticate instead by configuring a Kimi provider with an ``api_key`` (or an
   ``env.KIMI_API_KEY``) in ``$KIMI_CODE_HOME/config.toml``. When such a provider
   exists, ``kimi`` authenticates without an interactive login.
 
-Detection is subprocess-free and reads only local state (verified live against
-kimi CLI v0.29.1): a non-empty credential file, or a Kimi provider with an API
-key in the config. Like
-:func:`omnigent.onboarding.gemini_auth.gemini_login_detected`, it cannot detect
-server-side revocation — its only job is to reject the "no usable credential"
-case so the readiness layer can distinguish a configured kimi from an
-installed-but-unconfigured one without spawning a subprocess.
+Detection checks local state without running the CLI. A non-empty login file or
+configured API key counts. This cannot detect server-side revocation.
 """
 
 from __future__ import annotations
 
+import stat
 import tomllib
 from pathlib import Path
 from urllib.parse import urlparse
@@ -58,14 +53,17 @@ def _kimi_config_path() -> Path:
 
 
 def _kimi_credentials_path() -> Path:
-    """Return the credential file ``kimi login`` writes on a completed sign-in.
-
-    ``$KIMI_CODE_HOME/credentials/kimi-code.json`` (default
-    ``~/.kimi-code/credentials/kimi-code.json``), resolved at call time via
-    :func:`~omnigent.harnesses.kimi_native.credentials.resolve_user_kimi_home` so it
-    honors ``$KIMI_CODE_HOME`` — matching where kimi actually stores auth.
-    """
+    """Return the legacy credential path in the user's Kimi Code home."""
     return resolve_user_kimi_home() / "credentials" / "kimi-code.json"
+
+
+def _nonempty_credential_file(path: Path) -> bool:
+    """Check a credential path without reading its contents."""
+    try:
+        metadata = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(metadata.st_mode) and metadata.st_size > 0
 
 
 def _host_is_kimi(base_url: object) -> bool:
@@ -182,25 +180,26 @@ def kimi_api_key_configured(config_path: Path | None = None) -> bool:
 
 
 def kimi_login_detected(creds_path: Path | None = None) -> bool:
-    """Return whether ``kimi`` has a completed interactive login on this machine.
+    """Return whether a Kimi Code login file is non-empty.
 
-    Subprocess-free file check: ``kimi login`` writes its credential to
-    :func:`_kimi_credentials_path` (honoring ``$KIMI_CODE_HOME``), so a present,
-    non-empty file is treated as a completed OAuth sign-in. This cannot detect
-    server-side revocation — it only rejects the "no-credential / file-empty"
-    case.
+    Check the legacy ``kimi-code.json`` and the Kimi Code 2.x scoped
+    ``kimi-code-env-<hash>.json`` files without reading them.
 
-    :param creds_path: A specific credential file to check; ``None`` uses
-        ``$KIMI_CODE_HOME/credentials/kimi-code.json``.
-    :returns: ``True`` when the credential file exists and is non-empty;
-        ``False`` when it is missing, empty, or unreadable.
+    :param creds_path: Check only this file when supplied. Otherwise, check both
+        filename forms in the Kimi Code home.
+    :returns: ``True`` for a non-empty regular file. ``False`` otherwise.
     """
-    path = creds_path if creds_path is not None else _kimi_credentials_path()
+    if creds_path is not None:
+        return _nonempty_credential_file(creds_path)
+    legacy_path = _kimi_credentials_path()
+    if _nonempty_credential_file(legacy_path):
+        return True
     try:
-        return path.is_file() and path.stat().st_size > 0
+        return any(
+            _nonempty_credential_file(candidate)
+            for candidate in legacy_path.parent.glob("kimi-code-env-?*.json")
+        )
     except OSError:
-        # A stat/permission error on the credential path is treated as "no
-        # usable credential" rather than crashing the readiness refresh.
         return False
 
 
@@ -209,19 +208,12 @@ def kimi_auth_configured(
     creds_path: Path | None = None,
     config_path: Path | None = None,
 ) -> bool:
-    """Return whether ``kimi`` has any usable credential on this machine.
+    """Return whether Kimi Code has a login file or configured API key.
 
-    Combines the interactive-login credential check with the API-key config
-    check: either a non-empty ``kimi-code.json`` from ``kimi login`` (membership
-    OAuth) or a configured Kimi API-key provider (pay-per-use) counts as
-    configured. Used by the readiness layer so API-platform users are not
-    wrongly reported as unconfigured just because they never ran ``kimi login``.
-
-    :param creds_path: A specific credential file to check; ``None`` uses
-        ``$KIMI_CODE_HOME/credentials/kimi-code.json``.
-    :param config_path: A specific config file to check; ``None`` uses
+    :param creds_path: Check only this login file when supplied. Otherwise, use
+        the Kimi Code home.
+    :param config_path: Check this config file when supplied. Otherwise, use
         ``$KIMI_CODE_HOME/config.toml``.
-    :returns: ``True`` when an interactive-login credential exists or a Kimi
-        API key is configured; ``False`` when neither is present.
+    :returns: ``True`` if a login file or API key is configured.
     """
     return kimi_login_detected(creds_path) or kimi_api_key_configured(config_path)

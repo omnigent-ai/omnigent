@@ -1,15 +1,16 @@
 """Tests for :mod:`omnigent.onboarding.kimi_auth`.
 
-``kimi login`` writes ``~/.kimi-code/credentials/kimi-code.json`` (verified
-against kimi CLI v0.29.1). Detection is a subprocess-free file check: a present,
-non-empty file is a completed login; a missing or empty file is not. Pay-per-use
-users authenticate instead by configuring a Kimi provider with ``api_key`` or
-``env.KIMI_API_KEY`` in ``~/.kimi-code/config.toml``.
+Older Kimi Code writes ``kimi-code.json`` under ``~/.kimi-code/credentials``.
+Kimi Code 2.x writes a scoped ``kimi-code-env-<hash>.json`` there. Detection
+checks file size without reading credentials. API key users configure a provider
+in ``~/.kimi-code/config.toml``.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+
+import pytest
 
 from omnigent.onboarding import kimi_auth as ka
 
@@ -40,22 +41,53 @@ def test_credential_directory_not_detected(tmp_path: Path) -> None:
     assert ka.kimi_login_detected(creds) is False
 
 
-def test_default_path_respects_kimi_code_home(monkeypatch, tmp_path: Path) -> None:
-    """With no argument, detection resolves the credential via ``$KIMI_CODE_HOME``.
-
-    Point ``KIMI_CODE_HOME`` at a tmp dir so the check is deterministic, never
-    depends on the developer's real credential file, and confirms the login path
-    honors the same home override as the config-key path.
-    """
+@pytest.mark.parametrize(
+    "filename",
+    ["kimi-code.json", "kimi-code-env-a.json", "kimi-code-env-0123456789abcdef.json"],
+)
+def test_default_path_respects_kimi_code_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, filename: str
+) -> None:
+    """The home override detects legacy and scoped logins without an API key."""
     fake_home = tmp_path / "custom-kimi-home"
-    fake_creds = fake_home / "credentials" / "kimi-code.json"
+    fake_creds = fake_home / "credentials" / filename
     fake_creds.parent.mkdir(parents=True, exist_ok=True)
-    fake_creds.write_text('{"access_token": "sk-xyz"}', encoding="utf-8")
+    fake_creds.write_text("credential", encoding="utf-8")
+    _write_config(
+        fake_home / "config.toml",
+        '[providers."managed:kimi-code"]\ntype = "kimi"\n[providers."managed:kimi-code".oauth]\n',
+    )
     monkeypatch.setenv("KIMI_CODE_HOME", str(fake_home))
     assert ka.kimi_login_detected() is True
+    assert ka.kimi_auth_configured() is True
 
     fake_creds.unlink()
     assert ka.kimi_login_detected() is False
+    assert ka.kimi_auth_configured() is False
+
+
+def test_scoped_login_skips_empty_and_unrelated_entries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    for filename in (
+        "kimi-code-env-.json",
+        "kimi-code-env-abc.txt",
+        "other-env-abc.json",
+    ):
+        (credentials / filename).write_text("credential", encoding="utf-8")
+    (credentials / "kimi-code-env-empty.json").touch()
+    (credentials / "kimi-code-env-directory.json").mkdir()
+    legacy_path = credentials / "kimi-code.json"
+    legacy_path.touch()
+    monkeypatch.setenv("KIMI_CODE_HOME", str(tmp_path))
+
+    assert ka.kimi_login_detected() is False
+
+    (credentials / "kimi-code-env-valid.json").write_text("credential", encoding="utf-8")
+    assert ka.kimi_login_detected() is True
+    assert ka.kimi_login_detected(legacy_path) is False
 
 
 def _write_config(path: Path, text: str) -> None:
