@@ -609,7 +609,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         _EF.ANTHROPIC,
         _MF.CLAUDE,
         _AU.OMNIGENT_CREDENTIAL,
-        subagents=False,
+        # Claude Code's Agent spawns are mirrored as child sessions by
+        # omnigent.inner.claude_sdk_executor._AgentSpawnMirror.
+        subagents=True,
         interrupt=True,
         streaming=True,
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
