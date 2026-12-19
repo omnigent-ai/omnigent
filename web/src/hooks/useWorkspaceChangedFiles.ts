@@ -240,6 +240,33 @@ export function useRunnerOfflineRetry(allowed: boolean) {
 }
 
 /**
+ * Stop a session's workspace reads and their retries while nothing can serve them.
+ *
+ * A retry chain keeps the `retry` callback of the observer that started it. On a cold
+ * load the shell mounts the workspace hooks while the session snapshot is still loading,
+ * then remounts them, so the chain is left on a callback that stopped hearing liveness
+ * and retries an offline runner's 503 for minutes. Once {@link useWorkspaceServeable}
+ * says the workspace can't be served, cancel those reads; cancelling restores each
+ * query's last settled state, and it reads again once the gate opens.
+ */
+export function useCancelUnserveableWorkspaceReads(sessionId: string | undefined): void {
+  const queryClient = useQueryClient();
+  const unserveable = useWorkspaceServeable(sessionId) === false;
+  useEffect(() => {
+    if (!unserveable || !sessionId) return;
+    for (const prefix of WORKSPACE_READ_PREFIXES) {
+      void queryClient.cancelQueries({ queryKey: [prefix, sessionId] });
+    }
+  }, [queryClient, sessionId, unserveable]);
+}
+
+const WORKSPACE_READ_PREFIXES = [
+  "workspace-environment",
+  "workspace-changed-files",
+  "workspace-all-files",
+] as const;
+
+/**
  * Whether the session's resumable managed sandbox is asleep (`host_asleep`):
  * neither its runner nor its host can serve the workspace until a message
  * wakes it.

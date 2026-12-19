@@ -2,6 +2,7 @@ import type * as TerminalsModule from "@/hooks/useTerminals";
 import { cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  useCancelUnserveableWorkspaceReads,
   useWorkspaceEnvironment,
   useWorkspaceChangedFiles,
 } from "@/hooks/useWorkspaceChangedFiles";
@@ -9,6 +10,7 @@ import { useTerminals } from "@/hooks/useTerminals";
 import { useWorkspaceResources } from "./useWorkspaceResources";
 
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
+  useCancelUnserveableWorkspaceReads: vi.fn(),
   useWorkspaceEnvironment: vi.fn(() => ({ data: { available: true, root: "/workspace" } })),
   useWorkspaceChangedFiles: vi.fn(() => ({ data: { data: [{ path: "notes.md" }] } })),
 }));
@@ -31,6 +33,7 @@ it.each([
   );
   expect(useWorkspaceEnvironment).toHaveBeenLastCalledWith("first", { enabled: browse });
   expect(useWorkspaceChangedFiles).toHaveBeenLastCalledWith("first", { enabled: browse });
+  expect(useCancelUnserveableWorkspaceReads).toHaveBeenLastCalledWith(browse ? "first" : undefined);
   expect(result.current.showFilesPanel).toBe(browse);
   expect(result.current.changedCount).toBe(1);
   expect(result.current.isChangedPath("notes.md")).toBe(true);

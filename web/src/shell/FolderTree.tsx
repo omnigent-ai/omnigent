@@ -433,6 +433,7 @@ function FolderTreeInner({
   changedFiles,
   sort,
   runnerWentOffline = false,
+  workspaceOffline = false,
   searchQuery = "",
   searchResults,
   isSearching = false,
@@ -463,6 +464,8 @@ function FolderTreeInner({
    * that just hasn't started, which falls through to the empty state.
    */
   runnerWentOffline?: boolean;
+  /** Liveness says nothing can serve the workspace, so its reads are off. */
+  workspaceOffline?: boolean;
   /** Active search query; when non-empty the component renders a flat results list. */
   searchQuery?: string;
   /** Matching files returned by the server-side search endpoint. */
@@ -847,6 +850,8 @@ function FolderTreeInner({
     );
   }
 
+  // Say why nothing is listed rather than "Loading…" or "No files".
+  if (files === undefined && workspaceOffline) return <RunnerAsleepHint />;
   if (isLoading) {
     return <p className="px-2 py-1 text-muted-foreground text-sm">Loading…</p>;
   }

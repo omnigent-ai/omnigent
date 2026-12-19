@@ -45,6 +45,22 @@ describe("FlatFileList runner-offline state", () => {
     expect(screen.queryByText(/failed to load/i)).not.toBeInTheDocument();
   });
 
+  it("shows the asleep hint, not loading, while nothing can serve the workspace", () => {
+    // Liveness says the runner and host are offline, so the reads are off and
+    // nothing has loaded: say why instead of "Loading…" or an empty list.
+    renderList({ isLoading: true, workspaceOffline: true });
+
+    expect(screen.getByText(/agent is asleep/i)).toBeInTheDocument();
+    expect(screen.queryByText(/loading…/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps listing what already loaded while nothing can serve the workspace", () => {
+    renderList({ files: [], workspaceOffline: true });
+
+    expect(screen.getByText(/no workspace changes yet/i)).toBeInTheDocument();
+    expect(screen.queryByText(/agent is asleep/i)).not.toBeInTheDocument();
+  });
+
   it("shows the empty state (not the asleep hint) for a new session that hasn't started", () => {
     // A brand-new session also 503s while its runner connects, but it never
     // went "failed" — runnerWentOffline is false, so it must read as the
