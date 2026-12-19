@@ -157,7 +157,6 @@ class InProcessTicketWrites:
     ) -> Receipt | TicketWriteError:
         from omnigent.factory import intake, tickets
         from omnigent.factory.access import agent_caller, not_found
-        from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
         from omnigent.factory.runtime import (
             _TICKET_WRITE_CHANGES,
             COORDINATION_LABEL_KEYS,
@@ -240,12 +239,10 @@ class InProcessTicketWrites:
                 # Enrichment can fail with an ordinary refusal after publication.
                 if len(changes) > previous_changes or isinstance(exc, TimeoutError):
                     return self._unknown()
-                if isinstance(exc, BetaRateLimitError):
-                    return TicketWriteError(
-                        code="rate_limited", message=str(exc), retry_after=exc.retry_after_seconds
-                    )
-                if isinstance(exc, BetaCapError):
-                    return TicketWriteError(code="conflict", message=str(exc))
+                limit_error = intake.ticket_write_limit_error(exc)
+                if limit_error is not None:
+                    code, message, retry_after = limit_error
+                    return TicketWriteError(code=code, message=message, retry_after=retry_after)
                 if isinstance(exc, ValidationError):
                     return TicketWriteError(code="invalid", message="Invalid ticket write")
                 if isinstance(exc, OmnigentError):
