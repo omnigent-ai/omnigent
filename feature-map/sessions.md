@@ -173,12 +173,7 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. With beta availability, **Summary → KPIs** lets
-  Viewers read project values, server target results and daily values for the
-  last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
-  from zero; collection limits are shown and permission refusals hide cached
-  values. A lifetime-history limit has its own visible refusal and hides cached
-  metrics (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
+  place of session Kanban.
   With beta availability, **Summary → Pull requests** lets
   Viewers read recorded merged PRs and separate commit line counts; Editors can
   rebuild the PR list. A changed or unproven snapshot requires an explicit reload,
@@ -270,8 +265,6 @@ the header menu), and each place is a separate entry point.
   Human Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
-  With beta available, a selected role other than the Lead also shows its own KPI
-  values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
@@ -903,28 +896,11 @@ the header menu), and each place is a separate entry point.
   Choose **Summary → Insights** when available to view recorded activity and its UTC
   date range. Choose **Board** to return to tickets. Service errors offer
   **Retry insights**; denied reads hide cached data and explain how to reload.
-  Choose **Summary → KPIs** when available, then use **Window** to select the
-  last 7 or 30 completed UTC days. Expand **Daily values** for the daily series.
-  A history-too-large notice means the project's lifetime history exceeds the
-  calculation limit; selecting a shorter window cannot resolve it.
   Choose **Summary → Pull requests** when available to read recorded merged PRs and
   separate commit reports. Use **Load more PRs** or **Load more commit reports**
   for later pages; retry the affected list after a service error. Editors can
   choose **Rebuild PR list**. If the snapshot changes, choose **Reload PR list**
   to restart; denied reads hide cached data and explain how to reload.
-  In **Summary → KPIs**, choose **KPI definitions** to read the project's targets. The owner
-  uses **Add KPIs** or **Edit KPIs** to define up to six targets, then **Save KPIs**;
-  a KPI that is not measured yet needs a reason and may omit its target. Shared
-  Viewers and Managers can read definitions without edit controls. Refused saves
-  show the server's explanation and keep the draft. After a competing edit,
-  **Discard draft and reload** starts from the current definitions; a failed
-  reload keeps the draft. Service errors offer **Retry KPIs**. Unreadable saved
-  definitions are preserved. An unreadable-save refusal keeps the draft and asks
-  you to copy changes before discarding and reloading the saved definitions.
-  Closing and reopening the dialog in the same project
-  keeps the draft; **Cancel** discards it. To clear all definitions, use
-  **Remove KPI** for every row, then **Save KPIs**; the editor warns that saving
-  will clear the current KPI definitions.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked

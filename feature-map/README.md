@@ -120,7 +120,7 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Factory Rules navigation](./factory-rules.md) covers the Factory-only Rules shell,
   stable views and existing dialog shortcuts. **Rules → Ticket kinds → Edit work rules**
   is owner-only. Once saved, tighter rules cannot be undone.
-- [Factory project Summary](./factory-summary.md) covers KPI values, activity
+- [Factory project Summary](./factory-summary.md) covers spend allocations, activity
   insights and recorded PR metrics under one project view.
 
 - [Automation failure visibility](./automation-failures.md) covers failed-run card
