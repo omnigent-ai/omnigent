@@ -1416,6 +1416,27 @@ async def test_a_shell_past_the_id_cap_keeps_the_count_above_zero(tmp_path: Path
     assert counts == [33, 1, 0]
 
 
+async def test_a_retried_batch_does_not_double_count_shells_past_the_id_cap(
+    tmp_path: Path,
+) -> None:
+    """Re-reading a batch after a failed POST counts the shells past the cap only once."""
+    starts = b"".join(
+        _shell_call_bytes(f"call-{index}")
+        + _shell_result_bytes(f"call-{index}", f"bg_{index:08x}")
+        for index in range(34)
+    )
+    events_file_path(tmp_path).write_bytes(starts + _turn_bytes("a"))
+    client = _FailingFirstPostClient("external_session_status")
+    state = fwd._ForwardState(offset=0, seen_uuids=[])
+
+    with pytest.raises(httpx.ConnectError):
+        await _poll_forwarder(client, tmp_path, state)
+    await _poll_forwarder(client, tmp_path, state)
+
+    assert [status.get("background_task_count") for status in _status_bodies(client)] == [34]
+    assert fwd._read_state(tmp_path).background_shells.untracked == 2
+
+
 async def test_truncating_the_event_file_resets_the_running_shell_count(tmp_path: Path) -> None:
     """A truncated event file is a new Qwen process, so its old shell count is dropped."""
     events = events_file_path(tmp_path)
