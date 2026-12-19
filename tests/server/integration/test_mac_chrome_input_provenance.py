@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from omnigent.chrome_browser_desktop_binding import (
     FOREIGN_INPUT_LABEL_KEY,
     PROVENANCE_TRACKED_LABEL_KEY,
+    RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
     new_desktop_binding,
 )
 from omnigent.errors import OmnigentError
@@ -1009,3 +1010,148 @@ async def test_a_client_cannot_set_or_clear_the_tracked_stamp(
 
     with pytest.raises(OmnigentError):
         reject_policy_label_writes([PROVENANCE_TRACKED_LABEL_KEY])
+
+
+def _labels(db_uri: str, session_id: str) -> dict[str, str]:
+    return SqlAlchemyConversationStore(db_uri).get_labels(
+        session_id, (PROVENANCE_TRACKED_LABEL_KEY, RETIRED_PROVENANCE_TRACKED_LABEL_KEY)
+    )
+
+
+async def test_a_session_stamped_only_under_the_retired_key_stays_off_mac_chrome(
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """Older servers let clients write the first key, so it proves nothing."""
+    _source, target, _captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    store.delete_label(target["id"], PROVENANCE_TRACKED_LABEL_KEY)
+    store.set_labels(target["id"], {RETIRED_PROVENANCE_TRACKED_LABEL_KEY: "1"})
+
+    runner = _bind_runner(db_uri, target["id"])
+    assert not await _mac_chrome_offered(auth_client, db_uri, target["id"], runner)
+
+
+async def test_a_new_session_is_stamped_under_the_current_key_and_stays_eligible(
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    _source, target, _captured = peers
+
+    assert _labels(db_uri, target["id"]) == {PROVENANCE_TRACKED_LABEL_KEY: "1"}
+    runner = _bind_runner(db_uri, target["id"])
+    assert await _mac_chrome_offered(auth_client, db_uri, target["id"], runner)
+
+
+async def test_the_owners_fork_of_a_stamped_root_keeps_the_current_key_only(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    _source, target, _captured = peers
+    # A first-key label left from before stays behind.
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        target["id"], {RETIRED_PROVENANCE_TRACKED_LABEL_KEY: "1"}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
+    ) as person:
+        forked = await person.post(f"/v1/sessions/{target['id']}/fork", json={}, headers=_ALICE)
+    assert forked.status_code == 201, forked.text
+    fork = forked.json()["id"]
+
+    assert _labels(db_uri, fork) == {PROVENANCE_TRACKED_LABEL_KEY: "1"}
+    assert not _marked(db_uri, fork)
+    runner = _bind_runner(db_uri, fork)
+    assert await _mac_chrome_offered(auth_client, db_uri, fork, runner)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        PROVENANCE_TRACKED_LABEL_KEY,
+        RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
+        # Anything under the prefix, e.g. a later key, in any letter case.
+        "omnigent.chrome_browser.provenance_tracked.v3",
+        "Omnigent.Chrome_Browser.Provenance_Tracked.V2",
+    ],
+)
+async def test_a_client_can_set_or_clear_no_chrome_browser_label(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+    key: str,
+) -> None:
+    import json
+
+    from omnigent.policy_label_guard import reject_policy_label_writes
+    from omnigent.server.feature_flags import FeatureFlags
+    from tests.server.helpers import build_agent_bundle, create_test_agent
+    from tests.server.routes.test_imports import _seed_claude_agent
+
+    _source, target, _captured = peers
+    _seed_claude_agent(db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(target["id"], {RETIRED_PROVENANCE_TRACKED_LABEL_KEY: "1"})
+    keys = (PROVENANCE_TRACKED_LABEL_KEY, RETIRED_PROVENANCE_TRACKED_LABEL_KEY, key)
+    before = store.get_labels(target["id"], keys)
+    for value in ("1", ""):
+        patched = await auth_client.patch(
+            f"/v1/sessions/{target['id']}", json={"labels": {key: value}}, headers=_ALICE
+        )
+        assert patched.status_code == 400, patched.text
+    assert store.get_labels(target["id"], keys) == before
+
+    # Seeded at creation while the flag is off, through each create path and an import.
+    flags = auth_app.state.feature_flags
+    auth_app.state.feature_flags = FeatureFlags()
+    try:
+        agent = await create_test_agent(auth_client, "seeded", user="alice")
+        created_json = await auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": agent["id"], "labels": {key: "1"}},
+            headers=_ALICE,
+        )
+        created_bundle = await auth_client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"labels": {key: "1"}})},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle(name="a"), "application/gzip")},
+            headers=_ALICE,
+        )
+        imported = await auth_client.post(
+            "/v1/imports",
+            json={
+                "source": "claude",
+                "external_session_id": f"ext-{key}",
+                "items": [
+                    {
+                        "type": "message",
+                        "response_id": "r1",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "hi"}],
+                        },
+                    }
+                ],
+                "labels": {key: "1"},
+            },
+            headers=_ALICE,
+        )
+    finally:
+        auth_app.state.feature_flags = flags
+    assert created_json.status_code == 201, created_json.text
+    assert created_bundle.status_code == 201, created_bundle.text
+    assert imported.status_code < 300, imported.text
+    for session in (
+        created_json.json()["id"],
+        created_bundle.json()["session_id"],
+        imported.json()["session_id"],
+    ):
+        assert store.get_labels(session, keys) == {}
+
+    with pytest.raises(OmnigentError):
+        reject_policy_label_writes([key])
