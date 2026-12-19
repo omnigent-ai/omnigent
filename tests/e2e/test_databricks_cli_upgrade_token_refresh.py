@@ -23,6 +23,7 @@ import httpx
 import pytest
 import yaml
 
+from omnigent.native.native_policy_hook import _EVALUATE_POLICY_RETRY_BUDGET_S
 from tests._helpers.live_server import find_free_port
 from tests._helpers.session import bundle_files, post_session_bundle
 
@@ -42,7 +43,8 @@ _PYTHONPATH = os.pathsep.join(
 
 _HEALTH_TIMEOUT_S = 120.0
 _POLL_S = 0.5
-_HOOK_TIMEOUT_S = 180.0
+# A hook that fails closed may first spend its whole retry budget.
+_HOOK_TIMEOUT_S = _EVALUATE_POLICY_RETRY_BUDGET_S + 60.0
 
 _EXTERNAL_SID = "11111111-2222-4333-8444-555566667777"
 
