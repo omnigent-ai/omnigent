@@ -34,7 +34,9 @@ import {
 // The message posted to the session, the side panel and composer requests, and the requests to
 // the space routes are the observables, so only those transports are replaced.
 const sendUserMessage = vi.fn((_sessionId: string, _text: string) => Promise.resolve({}));
-const queueSpaceComposerQuote = vi.fn((_sessionId: string, _kind: string, _text: string) => {});
+const queueSpaceComposerQuote = vi.fn(
+  (_sessionId: string, _kind: string, _text: string, _destination?: string) => {},
+);
 const requestSpaceRailTab = vi.fn(
   (_sessionId: string, _key: string, _options?: { maximize?: boolean }) => {},
 );
@@ -48,8 +50,8 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   sendUserMessage: (sessionId: string, text: string) => sendUserMessage(sessionId, text),
 }));
 vi.mock("@/lib/spaceComposerQuotes", () => ({
-  queueSpaceComposerQuote: (sessionId: string, kind: string, text: string) =>
-    queueSpaceComposerQuote(sessionId, kind, text),
+  queueSpaceComposerQuote: (...args: [string, string, string, string?]) =>
+    queueSpaceComposerQuote(...args),
 }));
 vi.mock("@/lib/spaceRailTabs", () => ({
   SPACE_FULL_SCREEN_PARAM: "space",
@@ -923,9 +925,17 @@ describe("space session", () => {
           replyInPlace: true,
         });
 
-        expect(queueSpaceComposerQuote).toHaveBeenCalledWith("s_1", "reply", "Card A");
+        // For the composer this page opens, not the session page's.
+        expect(queueSpaceComposerQuote).toHaveBeenCalledWith(
+          "s_1",
+          "reply",
+          "Card A",
+          "session_panel",
+        );
         // The session shows the space too, as a Reply from the space's page leaves it.
-        expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(1);
+        await waitFor(() =>
+          expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(1),
+        );
         expect(navigate).not.toHaveBeenCalled();
         expect(requestSpaceRailTab).not.toHaveBeenCalled();
         expect(useSpaceComposerDock.getState()).toMatchObject({
@@ -936,6 +946,54 @@ describe("space session", () => {
         });
       },
     );
+
+    it("opens the composer without waiting on the link, and nothing once the page has gone", async () => {
+      let answerLink: () => void = () => {};
+      let answerLookup: () => void = () => {};
+      server.use(
+        rest.get(
+          `${API}/app-1/session`,
+          (_req, res, ctx) =>
+            new Promise<MockResult>((resolve) => {
+              answerLookup = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
+            }),
+        ),
+        rest.put(
+          `${API}/app-1/sessions/:sessionId`,
+          (_req, res, ctx) =>
+            new Promise<MockResult>((resolve) => {
+              answerLink = () => resolve(res(ctx.json({ items: [] })));
+            }),
+        ),
+      );
+      let shown = true;
+      const replied = quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, rect, {
+        replyInPlace: true,
+        wanted: () => shown,
+      });
+      await fakeServer.waitForRequest("get", `${API}/app-1/session`);
+      answerLookup();
+      await replied;
+      // Open while its link is still on the way.
+      expect(useSpaceComposerDock.getState().open).toBe(true);
+      answerLink();
+
+      // A second Reply whose page goes while the space's session is looked up opens nothing.
+      act(() => resetSpaceComposerDock());
+      queueSpaceComposerQuote.mockClear();
+      const late = quoteInSpaceSession(EDITOR, "reply", "Card B", navigate, undefined, rect, {
+        replyInPlace: true,
+        wanted: () => shown,
+      });
+      await waitFor(() =>
+        expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(2),
+      );
+      shown = false;
+      answerLookup();
+      await late;
+      expect(useSpaceComposerDock.getState().open).toBe(false);
+      expect(queueSpaceComposerQuote).not.toHaveBeenCalled();
+    });
 
     it("still opens the session for Ask in side chat", async () => {
       serveSession("s_1");

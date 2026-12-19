@@ -28,6 +28,7 @@ import {
   type SpaceComposerScrollBudget,
   useSpaceComposerDock,
 } from "@/lib/spaceComposerDock";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { Link } from "@/lib/routing";
 import { exitSpaceRailFullScreen, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { cn } from "@/lib/utils";
@@ -220,6 +221,7 @@ function PopoverFrame({
   const keyboardInset = useIOSNativeKeyboardInset(isMobile);
   const parked = useConversationEntryState(sessionId).failedUploads.length > 0;
   const frameRef = useRef<HTMLDivElement>(null);
+  const composingRef = useRef(false);
   const [area, setArea] = useState({ width: 0, height: 0 });
   const [size, setSize] = useState({ width: WIDTH, height: 0 });
   // Caps for the composer's scrolling regions, so a tall draft keeps Send in view.
@@ -318,9 +320,17 @@ function PopoverFrame({
       aria-label="Reply"
       data-testid="space-composer-popover"
       data-composer-budget={!isMobile && budget ? "" : undefined}
+      onCompositionStart={() => {
+        composingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        composingRef.current = false;
+      }}
       onKeyDown={(event) => {
         // The composer closes it on Escape itself; this covers the popover's own buttons.
         if (event.key !== "Escape" || event.defaultPrevented) return;
+        // An Escape that cancels IME composition stays with the input method.
+        if (isImeCompositionKeyEvent(event, composingRef.current)) return;
         event.preventDefault();
         closeSpaceComposerDock();
       }}

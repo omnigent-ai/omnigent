@@ -504,6 +504,21 @@ describe("a session's composer over a space shown outside any session", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("leaves an Escape that cancels IME composition to the input method", () => {
+    renderHosted();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    const control = screen.getByRole("button", { name: `Send to ${sessionId}` });
+    fireEvent.keyDown(control, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(control, { key: "Escape", keyCode: 229 });
+    // Composing, as the input method reports it to the popover.
+    fireEvent.compositionStart(control);
+    fireEvent.keyDown(control, { key: "Escape" });
+    expect(screen.getByTestId("space-composer-popover")).toBeInTheDocument();
+    fireEvent.compositionEnd(control);
+    fireEvent.keyDown(control, { key: "Escape" });
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+  });
+
   it("closes when the page showing the space goes", async () => {
     const view = renderHosted();
     act(() => openSpaceComposerDock(sessionId, "g1", anchor));

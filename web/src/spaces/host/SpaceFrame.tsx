@@ -611,6 +611,13 @@ export function SpaceFrame({
   onStartedRef.current = onStarted;
   // Aborted when the frame is parked, and replaced for the next time it shows.
   const leavingRef = useRef(new AbortController());
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Errors this mount reports to the server, checked and throttled. A new mount gets a new
   // reporter (see the effect below); a preview reports nothing.
@@ -792,6 +799,9 @@ export function SpaceFrame({
         return;
       }
       const current = latestRef.current.app;
+      // Leaving the page (parked, or gone) ends what a Reply would open over it.
+      const leaving = leavingRef.current;
+      const wanted = () => mountedRef.current && !leaving.signal.aborted;
       void quoteInSpaceSession(
         current,
         kind,
@@ -799,7 +809,7 @@ export function SpaceFrame({
         goTo,
         latestRef.current.sessionId,
         selection.rect,
-        { replyInPlace: latestRef.current.hostedComposer !== undefined },
+        { replyInPlace: latestRef.current.hostedComposer !== undefined, wanted },
       ).catch(() => undefined);
     },
     [goTo, selection],

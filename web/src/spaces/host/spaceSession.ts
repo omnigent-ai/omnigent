@@ -748,12 +748,15 @@ export async function quoteInSpaceSession(
   anchor: SpaceSelectionRect | null = null,
   {
     replyInPlace = false,
+    wanted = () => true,
   }: {
     /**
      * The page shows the space outside a session (a project's Home): a Reply keeps the page and
      * opens the space session's composer over the space.
      */
     replyInPlace?: boolean;
+    /** Whether that page still shows the space; once it doesn't, the Reply opens nothing. */
+    wanted?: () => boolean;
   } = {},
 ): Promise<void> {
   if (railSessionId !== undefined) {
@@ -768,15 +771,18 @@ export async function quoteInSpaceSession(
     return;
   }
   const sessionId = app.permissions.publish ? await getSpaceSession(app.id) : null;
+  if (sessionId !== null && kind === "reply" && replyInPlace) {
+    if (!wanted()) return;
+    // The quote is for the composer this page opens, not the session page's.
+    queueSpaceComposerQuote(sessionId, kind, quote, "session_panel");
+    openSpaceComposerDock(sessionId, app.id, anchor);
+    // The session shows the space too, as a Reply from its own page leaves it; sending doesn't
+    // wait for that link.
+    void showSpaceInSession(app.id, sessionId).catch(() => undefined);
+    return;
+  }
   if (sessionId !== null) {
     queueSpaceComposerQuote(sessionId, kind, quote);
-    if (kind === "reply" && replyInPlace) {
-      // The session shows the space too, as a Reply from its own page leaves it; the composer
-      // opens here whether or not that link worked, since sending doesn't need it.
-      await showSpaceInSession(app.id, sessionId).catch(() => undefined);
-      openSpaceComposerDock(sessionId, app.id, anchor);
-      return;
-    }
     if (kind === "reply") {
       // From the space's own page: it opens full screen beside its space session, with that
       // session's composer next to where the selection was.

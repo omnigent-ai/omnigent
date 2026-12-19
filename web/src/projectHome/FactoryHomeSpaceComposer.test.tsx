@@ -31,8 +31,10 @@ describe("the space session's composer on a project's Home", () => {
   it("shows the session's composer alone, and adds a Reply's quote to its draft", () => {
     const onSent = vi.fn();
     sessionEntry({ loadingConversation: false });
-    queueSpaceComposerQuote("conv_7", "reply", "Revenue rose 12%");
-    queueSpaceComposerQuote("conv_other", "reply", "Not for this session");
+    queueSpaceComposerQuote("conv_7", "reply", "Revenue rose 12%", "session_panel");
+    queueSpaceComposerQuote("conv_other", "reply", "Not for this session", "session_panel");
+    // A quote for the session page is that page's.
+    queueSpaceComposerQuote("conv_7", "reply", "For the session page");
     render(<FactoryHomeSpaceComposer sessionId="conv_7" onSent={onSent} />);
 
     expect(screen.getByTestId("session-composer")).toBeInTheDocument();
@@ -43,7 +45,7 @@ describe("the space session's composer on a project's Home", () => {
     expect(useChatStore.getState().sideChatComposers.conv_other).toBeUndefined();
 
     // A later Reply while it shows joins the same draft.
-    act(() => queueSpaceComposerQuote("conv_7", "reply", "Churn fell"));
+    act(() => queueSpaceComposerQuote("conv_7", "reply", "Churn fell", "session_panel"));
     expect(
       useChatStore.getState().sideChatComposers.conv_7?.quotes?.map((quote) => quote.text),
     ).toEqual(["Revenue rose 12%", "Churn fell"]);
@@ -51,7 +53,7 @@ describe("the space session's composer on a project's Home", () => {
 
   it("waits for the session to load and bring back an unsent message, then quotes after it", () => {
     sessionEntry({ loadingConversation: true });
-    queueSpaceComposerQuote("conv_7", "reply", "Revenue rose 12%");
+    queueSpaceComposerQuote("conv_7", "reply", "Revenue rose 12%", "session_panel");
     render(<FactoryHomeSpaceComposer sessionId="conv_7" onSent={vi.fn()} />);
     expect(useChatStore.getState().sideChatComposers.conv_7).toBeUndefined();
 

@@ -21,18 +21,22 @@ export function FactoryHomeSpaceComposer({
 }) {
   // Re-render as the session loads, so a quote waiting for it is tried again.
   useConversationEntryState(sessionId);
-  useSpaceComposerQuotes(sessionId, (quote) => {
-    // The session's snapshot can bring back a message that never went out; the composer restores
-    // it into an empty draft first, so the quote goes after it rather than replacing it.
-    const entry = conversationRegistry.peek(sessionId)?.getState();
-    if (!entry || entry.loadingConversation || entry.failedSendDraft) return false;
-    useChatStore.getState().updateSideChatComposer(sessionId, (current) => ({
-      ...current,
-      ...appendReplyQuote(current, quote.text),
-      autoFocus: true,
-    }));
-    return true;
-  });
+  useSpaceComposerQuotes(
+    sessionId,
+    (quote) => {
+      // The session's snapshot can bring back a message that never went out; the composer restores
+      // it into an empty draft first, so the quote goes after it rather than replacing it.
+      const entry = conversationRegistry.peek(sessionId)?.getState();
+      if (!entry || entry.loadingConversation || entry.failedSendDraft) return false;
+      useChatStore.getState().updateSideChatComposer(sessionId, (current) => ({
+        ...current,
+        ...appendReplyQuote(current, quote.text),
+        autoFocus: true,
+      }));
+      return true;
+    },
+    "session_panel",
+  );
   return (
     <RenderErrorBoundary name="chat" resetKey={sessionId}>
       <FullSessionChat sessionId={sessionId} composerOnly evenComposerPadding onSent={onSent} />
