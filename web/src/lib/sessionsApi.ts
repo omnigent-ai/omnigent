@@ -2404,3 +2404,21 @@ export async function approve(
     await readJsonOrThrow<{ queued: boolean; item_id?: string }>(res),
   );
 }
+
+/**
+ * The verdict a no-longer-pending elicitation was resolved with:
+ * `GET /v1/sessions/{id}/elicitations/{eid}` reads `"resolved"` plus the
+ * first `action` the server saw. `null` while it is still pending, or when
+ * the server doesn't know the verdict. Rejects when the read itself fails.
+ */
+export async function getElicitationResolvedAction(
+  sessionId: string,
+  elicitationId: string,
+): Promise<string | null> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/` +
+      `${encodeURIComponent(elicitationId)}`,
+  );
+  const body = await readJsonOrThrow<{ status?: string; action?: string }>(res);
+  return body.status === "resolved" ? (body.action ?? null) : null;
+}
