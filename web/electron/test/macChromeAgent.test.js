@@ -973,7 +973,8 @@ describe("macChrome agent IPC — leases, users and availability", () => {
 
 describe("macChrome agent — localhost, by the in-app browser's rule", () => {
   // main.js's hooks, stubbed: the session's host is this Mac ("mac"), an SSH host the user
-  // allowed ("devbox"), or another machine ("elsewhere").
+  // allowed ("devbox"), a remote host the user trusts ("remote"), or another machine
+  // ("elsewhere").
   function localhostHooks({ allowPreview = false } = {}) {
     const calls = [];
     return {
@@ -982,9 +983,12 @@ describe("macChrome agent — localhost, by the in-app browser's rule", () => {
         sourceHostId: opts?.sourceHostId ?? null,
         ...(opts?.sourceHostId === "mac" ? { hostIsThisMachine: true } : {}),
         ...(opts?.sourceHostId === "devbox" ? { hostIsSshPreview: true } : {}),
+        ...(opts?.sourceHostId === "remote" ? { hostIsTrustedRemotePreview: true } : {}),
       }),
       allowsLocalhost: (_event, context) =>
-        context.hostIsThisMachine === true || context.hostIsSshPreview === true,
+        context.hostIsThisMachine === true ||
+        context.hostIsSshPreview === true ||
+        context.hostIsTrustedRemotePreview === true,
       recoverAgentNavigationForEvent: async () => {
         calls.push("recover");
         return false;
@@ -1007,20 +1011,23 @@ describe("macChrome agent — localhost, by the in-app browser's rule", () => {
     sourceHostId,
   });
 
-  it("opens this Mac's localhost, and an allowed SSH host's forwarded one", async () => {
+  it("opens this Mac's localhost, and an allowed SSH or trusted host's forwarded one", async () => {
     const { agent, allow } = setup({ localhost: localhostHooks() });
     await allow("s1");
     await allow("s2");
-    for (const [sessionId, host] of [
-      ["s1", "mac"],
-      ["s2", "devbox"],
+    await allow("s3");
+    for (const [sessionId, host, markers] of [
+      ["s1", "mac", { hostIsThisMachine: true }],
+      // As the in-app browser reports it, so the relay doesn't remember it as a managed host.
+      ["s2", "devbox", { sshPreviewHost: true }],
+      ["s3", "remote", { trustedRemotePreviewHost: true }],
     ]) {
       // oxlint-disable-next-line no-await-in-loop -- one session at a time
       const opened = await agent(sessionId, "navigate", {
         url: "http://localhost:3000/",
         hostOptions: hostOptions(host),
       });
-      assert.deepEqual(opened, { ok: true }, host);
+      assert.deepEqual(opened, { ok: true, ...markers }, host);
       // oxlint-disable-next-line no-await-in-loop -- one session at a time
       const snapshot = await agent(sessionId, "perform", {
         action: "snapshot",
@@ -1102,7 +1109,7 @@ describe("macChrome agent — localhost, by the in-app browser's rule", () => {
         url: "http://localhost:3000/",
         hostOptions: hostOptions("devbox"),
       }),
-      { ok: true },
+      { ok: true, sshPreviewHost: true },
     );
     const [browser] = browsers;
     const tab = [...browser.targets.values()].find((p) => p.url === "http://localhost:3000/");
@@ -1198,7 +1205,7 @@ describe("macChrome agent — localhost, by the in-app browser's rule", () => {
         url: "http://localhost:3000/",
         hostOptions: hostOptions("mac"),
       }),
-      { ok: true },
+      { ok: true, hostIsThisMachine: true },
     );
     const moved = await agent("s1", "perform", {
       action: "snapshot",

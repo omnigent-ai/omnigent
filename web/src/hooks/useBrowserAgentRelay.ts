@@ -664,6 +664,11 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
         const [id, action, args, , hostId, rememberedHostId, sourceIsManagedHost] = call;
         // Main decides from the session's host where localhost is allowed, as for the in-app browser.
         const macHostId = hostId ?? (await fetchSessionHostId(id, { queryClient }));
+        // As embedded: nothing runs once the relay's context is gone.
+        if (cancelled) return { ok: false, error: "browser relay context changed" };
+        // Turned off while the host was looked up: an advanced action doesn't run.
+        const offSince = actions?.macChromeToolsOffError(action, args) ?? null;
+        if (offSince) return { ok: false, error: offSince };
         const { result, unavailable } = await runOnMacChrome(mac, id, action, args, {
           actionId: evt.actionId,
           claimToken,

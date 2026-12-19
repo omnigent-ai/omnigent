@@ -30,6 +30,7 @@ import type { BrowserActionRequestEvent } from "@/lib/events";
 import { useBrowserAgentRelay } from "./useBrowserAgentRelay";
 import { onEmbeddedFallback, onMacChromeAction } from "@/lib/macChrome";
 import { AGENT_ACTION_EXPIRED_ERROR } from "@/components/BrowserPane/agentTools/deadline";
+import { writeBrowserAgentToolsEnabled } from "@/components/BrowserPane/agentTools/preferences";
 import { fetchSessionHostId } from "@/lib/fetchSessionHostId";
 import legacyActions from "../../electron/test/fixtures/browserActions-v0.18.json";
 
@@ -417,16 +418,50 @@ describe("useBrowserAgentRelay — action dispatch", () => {
   });
 
   it.each([
-    { name: "recovery", response: { ok: true }, remembersHost: true },
-    { name: "SSH", response: { ok: true, sshPreviewHost: true }, remembersHost: false },
+    { name: "recovery", response: { ok: true }, remembersHost: true, onMacChrome: false },
+    {
+      name: "SSH",
+      response: { ok: true, sshPreviewHost: true },
+      remembersHost: false,
+      onMacChrome: false,
+    },
     {
       name: "trusted remote",
       response: { ok: true, trustedRemotePreviewHost: true },
       remembersHost: false,
+      onMacChrome: false,
     },
-  ])("isolates preview identity: $name", async ({ response, remembersHost }) => {
+    // Main's Mac Chrome navigation reports the session's host as the in-app browser does.
+    {
+      name: "recovery, on Mac Chrome",
+      response: { ok: true },
+      remembersHost: true,
+      onMacChrome: true,
+    },
+    {
+      name: "SSH, on Mac Chrome",
+      response: { ok: true, sshPreviewHost: true },
+      remembersHost: false,
+      onMacChrome: true,
+    },
+    {
+      name: "trusted remote, on Mac Chrome",
+      response: { ok: true, trustedRemotePreviewHost: true },
+      remembersHost: false,
+      onMacChrome: true,
+    },
+  ])("isolates preview identity: $name", async ({ response, remembersHost, onMacChrome }) => {
+    // The Mac Chrome suite's device: this desktop's id is read once per page.
+    const device = "mac-11111111-2222-3333-4444-555555555555";
+    const macChrome = {
+      version: 1,
+      deviceId: vi.fn().mockResolvedValue(device),
+      consent: vi.fn().mockResolvedValue(true),
+      agent: vi.fn().mockResolvedValue(response),
+    };
     const bridge = installBridge({
       browserOpenOrNavigate: vi.fn().mockResolvedValue(response),
+      ...(onMacChrome ? { macChrome } : {}),
     });
     const client = new QueryClient();
     client.setQueryData(
@@ -449,10 +484,27 @@ describe("useBrowserAgentRelay — action dispatch", () => {
     });
 
     const storageBefore = { ...localStorage };
-    await runAction(actionEvent("navigate", { url: "http://localhost:5173" }), {
-      client,
-      source: "conv_background_A",
-    });
+    const navigate = actionEvent("navigate", { url: "http://localhost:5173" });
+    await runAction(
+      onMacChrome ? { ...navigate, macChromeEligible: true, boundDevice: device } : navigate,
+      { client, source: "conv_background_A" },
+    );
+    if (onMacChrome) {
+      expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+      expect(macChrome.agent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          op: "navigate",
+          hostOptions: expect.objectContaining({
+            rememberedHostId: "remembered-host-a",
+            sourceIsManagedHost: true,
+          }),
+        }),
+      );
+      // Only a navigation from neither preview host remembers the session's host.
+      if (remembersHost) expect({ ...localStorage }).not.toEqual(storageBefore);
+      else expect({ ...localStorage }).toEqual(storageBefore);
+      return;
+    }
 
     expect(bridge.browserOpenOrNavigate).toHaveBeenCalledWith(
       "conv_background_A",
@@ -1261,6 +1313,30 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     });
   });
 
+  it("does not run on the Mac's Chrome once the relay unmounts during its host lookup", async () => {
+    const { macChrome } = installMacChrome(true);
+    authenticatedFetch.mockResolvedValue(WON);
+    let resolve!: (source: unknown) => void;
+    getSessionSlim.mockImplementation(
+      () =>
+        new Promise((r) => {
+          resolve = r;
+        }),
+    );
+    const hook = renderRelay();
+    emitBrowserActionRequest(macEvent("snapshot", {}, DEVICE), CONV);
+    await vi.waitFor(() => expect(getSessionSlim).toHaveBeenCalledWith(CONV));
+    hook.unmount();
+    resolve({ id: CONV, hostId: "devbox-host", parentSessionId: null });
+    await vi.waitFor(() =>
+      expect(postedResult().result).toEqual({
+        ok: false,
+        error: "browser relay context changed",
+      }),
+    );
+    expect(macChrome.agent).not.toHaveBeenCalled();
+  });
+
   it("asks for consent only once it holds the action", async () => {
     const { macChrome } = installMacChrome(null, { ok: true, result: '{"title":"T"}' });
     authenticatedFetch
@@ -1539,6 +1615,40 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     const { result } = postedResult() as { result: { ok: boolean; error?: string } };
     expect(result.ok).toBe(false);
     expect(result.error).toBeTruthy();
+  });
+
+  it("runs no advanced action on the Mac's Chrome when the switch goes off during its host lookup", async () => {
+    writeBrowserAgentToolsEnabled(true);
+    const { macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    const answers: ((source: unknown) => void)[] = [];
+    getSessionSlim.mockImplementationOnce(async (id: string) => ({
+      id,
+      hostId: null,
+      parentSessionId: null,
+      labels: { "omnigent.browser_agent_tools": "on" },
+    }));
+    getSessionSlim.mockImplementation(
+      () =>
+        new Promise((r) => {
+          answers.push(r);
+        }),
+    );
+    // A session of its own, so neither its tools label nor its host is cached yet.
+    const session = "conv_switched_off";
+    renderRelay();
+    emitBrowserActionRequest(macEvent("press_key", { key: "Enter" }, DEVICE), session);
+    await vi.waitFor(() => expect(answers.length).toBeGreaterThan(0));
+    writeBrowserAgentToolsEnabled(false);
+    for (const answer of answers.splice(0))
+      answer({ id: session, hostId: null, parentSessionId: null });
+    await vi.waitFor(() => expect(postedResult().result).toMatchObject({ ok: false }));
+    expect((postedResult().result as { error: string }).error).toContain(
+      "browser_press_key is turned off",
+    );
+    expect(macChrome.agent).not.toHaveBeenCalled();
   });
 
   it("runs the action in the embedded browser when Chrome can't run on this Mac", async () => {

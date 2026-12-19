@@ -330,10 +330,19 @@ export async function macChromeToolsError(
   args: Record<string, unknown>,
   deadlineAt: number,
 ): Promise<string | null> {
-  return (
-    browserAgentToolsOffError(action, args) ??
-    (await advancedToolsNotInSessionError(sessionId, action, args, deadlineAt))
-  );
+  const offError = browserAgentToolsOffError(action, args);
+  if (offError) return offError;
+  const notOffered = await advancedToolsNotInSessionError(sessionId, action, args, deadlineAt);
+  // Turned off while the session's tools were read: an advanced action doesn't run.
+  return notOffered ?? browserAgentToolsOffError(action, args);
+}
+
+/** The window's advanced-tools switch alone, read again just before a Mac Chrome action runs. */
+export function macChromeToolsOffError(
+  action: string,
+  args: Record<string, unknown>,
+): string | null {
+  return browserAgentToolsOffError(action, args);
 }
 
 /**

@@ -90,6 +90,13 @@ function registerMacChromeAgentIpc(
       },
       sourceHostId: typeof context.sourceHostId === "string" ? context.sourceHostId : null,
       hostLocal: hasHostLocalAccess(context),
+      // What a successful in-app navigation reports of its host (browserIpc.js): the relay
+      // remembers a managed host only when the session's host is neither of the previews.
+      hostMarkers: {
+        ...(context.hostIsThisMachine === true ? { hostIsThisMachine: true } : {}),
+        ...(context.hostIsSshPreview ? { sshPreviewHost: true } : {}),
+        ...(context.hostIsTrustedRemotePreview ? { trustedRemotePreviewHost: true } : {}),
+      },
     };
   }
 
@@ -106,11 +113,10 @@ function registerMacChromeAgentIpc(
     deadlineAt,
     hostOptions,
   ) {
-    let result = await agent.navigate(sessionId, url, {
-      deadlineAt,
-      policy: localhostPolicy(event, hostOptions),
-    });
-    if (result.ok || result.localhostBlocked !== true) return result;
+    const policy = localhostPolicy(event, hostOptions);
+    let result = await agent.navigate(sessionId, url, { deadlineAt, policy });
+    if (result.ok) return { ...result, ...policy.hostMarkers };
+    if (result.localhostBlocked !== true) return result;
     let recovered;
     let recoveryRequested = false;
     try {
@@ -157,11 +163,9 @@ function registerMacChromeAgentIpc(
       };
     }
     if (recovered) {
-      result = await agent.navigate(sessionId, url, {
-        deadlineAt,
-        policy: localhostPolicy(event, hostOptions),
-      });
-      if (result.ok) return result;
+      const recoveredPolicy = localhostPolicy(event, hostOptions);
+      result = await agent.navigate(sessionId, url, { deadlineAt, policy: recoveredPolicy });
+      if (result.ok) return { ...result, ...recoveredPolicy.hostMarkers };
     }
     const hint = localhost.getAgentNavigationHintForEvent?.(
       event,
