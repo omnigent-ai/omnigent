@@ -796,6 +796,31 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                 f"Could not attach to Daytona sandbox '{sandbox_id}': {exc}"
             ) from exc
 
+    def prepare_connect(self, sandbox_id: str) -> None:
+        """
+        Start a sandbox its lifetime timer stopped and restart the timer.
+
+        ``connect`` runs commands in the sandbox (the host-name edit, then
+        ``omnigent host``), which Daytona refuses while it is stopped.
+        Reconnecting a CLI sandbox also gives it another full lifetime.
+
+        :param sandbox_id: The sandbox ``connect`` targets.
+        :raises click.ClickException: When the sandbox does not exist or
+            cannot be started.
+        """
+        # _resolve runs first and owns the missing-SDK preflight, so the
+        # function-local import below can only succeed.
+        handle = self._resolve(sandbox_id, refresh=True)
+        from daytona import v2
+
+        try:
+            self._start_existing(handle, sandbox_id)
+        except v2.DaytonaError as exc:
+            raise click.ClickException(
+                f"Could not start Daytona sandbox '{sandbox_id}': {exc}"
+            ) from exc
+        self.keep_alive(sandbox_id)
+
     def resume(self, sandbox_id: str) -> None:
         """Start a stopped sandbox without replacing its filesystem."""
         _ensure_sdk()
@@ -927,32 +952,24 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         the local terminal until it exits; Ctrl-C stops the remote
         process and re-raises.
 
-        A sandbox stopped by its lifetime timer is started first, and the
-        timer is re-anchored, so reconnecting a CLI sandbox gives it another
-        full lifetime. The PTY sets ``TERM=xterm-256color``, which native
-        harnesses that spawn tmux need.
+        ``connect`` starts a stopped sandbox first, through
+        :meth:`prepare_connect`. The PTY sets ``TERM=xterm-256color``, which
+        native harnesses that spawn tmux need.
 
         :param sandbox_id: Target sandbox.
         :param command: Shell command to execute remotely, e.g.
             ``"omnigent host --server https://…"``.
         :returns: The remote command's exit code.
-        :raises click.ClickException: When the sandbox cannot be started,
-            the PTY cannot be opened, or it ends without an exit code.
+        :raises click.ClickException: When the PTY cannot be opened or it
+            ends without an exit code.
         :raises KeyboardInterrupt: Re-raised after stopping the remote
             process when the user detaches with Ctrl-C.
         """
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
-        handle = self._resolve(sandbox_id, refresh=True)
+        handle = self._resolve(sandbox_id)
         from daytona import v2
 
-        try:
-            self._start_existing(handle, sandbox_id)
-        except v2.DaytonaError as exc:
-            raise click.ClickException(
-                f"Could not start Daytona sandbox '{sandbox_id}': {exc}"
-            ) from exc
-        self.keep_alive(sandbox_id)
         try:
             # A fresh name per call lets connect be re-run after a detach.
             connection = handle.pty.attach(

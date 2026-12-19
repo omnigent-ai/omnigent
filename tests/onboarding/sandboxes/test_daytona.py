@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -174,9 +174,15 @@ class _FakePty:
 
 
 class _FakeProcess:
-    """Recorder for the sandbox ``process`` namespace."""
+    """
+    Recorder for the sandbox ``process`` namespace.
 
-    def __init__(self) -> None:
+    :param is_running: Reports whether the sandbox is started; Daytona
+        refuses process calls otherwise.
+    """
+
+    def __init__(self, is_running: Callable[[], bool]) -> None:
+        self._is_running = is_running
         self.run_calls: list[str] = []
         # Results handed back by successive run() calls, in order; an empty
         # queue yields a default success.
@@ -185,6 +191,8 @@ class _FakeProcess:
 
     def run(self, command: str) -> _ProcessResult:
         """Record the call and pop the next canned result."""
+        if not self._is_running():
+            raise _FakeDaytonaError("SANDBOX_NOT_RUNNING: sandbox not running")
         self.run_calls.append(command)
         if self.run_raises is not None:
             raise self.run_raises
@@ -240,7 +248,7 @@ class _FakeSandbox:
         self.id = sandbox_id
         self.state = state
         self.error: str | None = None
-        self.process = _FakeProcess()
+        self.process = _FakeProcess(lambda: self.state == "started")
         self.fs = _FakeFileSystem()
         self.pty = _FakePty()
         # States successive transitions settle in, front-first; empty settles
@@ -1468,23 +1476,37 @@ def test_exec_foreground_runs_command_over_pty(
     assert pty.connection.close_calls == 2
 
 
-def test_exec_foreground_starts_a_stopped_cli_sandbox_and_re_anchors_it(
+def test_named_reconnect_starts_a_stopped_cli_sandbox_before_editing_it(
     fake_daytona: _FakeDaytonaState,
 ) -> None:
     """
-    A CLI sandbox stops when its 24-hour lifetime runs out; reconnecting
-    starts it and gives it another full lifetime.
+    A CLI sandbox stops when its 24-hour lifetime runs out, and Daytona
+    refuses commands while it is stopped. ``connect --host-name`` starts it
+    before the host-name edit, gives it another full lifetime, and
+    registers the same sandbox under the requested name.
     """
+    from omnigent.onboarding.sandboxes.bootstrap import connect_sandbox_host
+
     launcher = DaytonaSandboxLauncher()
     sandbox_id = launcher.provision("a")
     sandbox = fake_daytona.sandboxes[sandbox_id]
     sandbox.state = "stopped"
 
-    assert launcher.exec_foreground(sandbox_id, "omnigent host --server u") == 0
+    connect_sandbox_host(
+        DaytonaSandboxLauncher(),
+        sandbox_id,
+        server_url="https://server.example.com",
+        host_name="dev-box",
+    )
 
     assert sandbox.start_calls == [900.0]
-    assert sandbox.lifecycle_updates == [86400]
-    assert len(sandbox.pty.attach_calls) == 1
+    assert sandbox.lifecycle_policy == _LifecyclePolicy(86400)
+    [name_edit] = sandbox.process.run_calls
+    assert "dev-box" in name_edit
+    [attach] = sandbox.pty.attach_calls
+    assert attach.command == "omnigent host --server https://server.example.com"
+    assert list(fake_daytona.sandboxes) == [sandbox_id]
+    assert fake_daytona.create_calls[1:] == []
 
 
 def test_exec_foreground_stops_remote_on_interrupt(fake_daytona: _FakeDaytonaState) -> None:
