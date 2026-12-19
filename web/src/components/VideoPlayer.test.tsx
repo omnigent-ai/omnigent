@@ -16,14 +16,17 @@ import {
   downloadWorkspaceFile,
   fetchWorkspaceVideoBlob,
   useFileContent,
+  usesDirectFileDownload,
   workspaceFileMediaUrl,
 } from "@/hooks/useFileContent";
 
-vi.mock("@/hooks/useFileContent", () => ({
+vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
+  ...(await importOriginal()),
   fetchWorkspaceVideoBlob: vi.fn(),
   downloadWorkspaceFile: vi.fn(),
   useFileContent: vi.fn(),
   workspaceFileMediaUrl: vi.fn(),
+  usesDirectFileDownload: vi.fn(),
 }));
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 import { VideoTooLargeError } from "@/lib/videoFetch";
@@ -37,6 +40,7 @@ const revokeUrl = vi.fn();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(usesDirectFileDownload).mockReturnValue(false);
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
   vi.mocked(parseVideoChapters).mockResolvedValue([]);
@@ -58,6 +62,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  delete window.__OMNIGENT_BASE_PATH__;
 });
 
 const props = { conversationId: "sess_1", path: "demo.webm", title: "Feature demo" };
@@ -266,6 +271,32 @@ describe("VideoPlayer", () => {
     expect(container.querySelector("video")).toHaveAttribute("src", "/api/demo.webm?download=true");
     expect(fetchBlob).not.toHaveBeenCalled();
     expect(createUrl).not.toHaveBeenCalled();
+  });
+
+  it("streams the base-prefixed download URL on Play in a standalone browser, without a blob", () => {
+    // Standalone browsers stream the uncapped download URL; the server answers byte ranges.
+    vi.mocked(usesDirectFileDownload).mockReturnValue(true);
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    const { container, rerender, unmount } = render(<VideoPlayer {...props} path="my clip.webm" />);
+    expect(container.querySelector("video")).toBeNull();
+    expect(fetchBlob).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Play video: Feature demo" }));
+    const video = container.querySelector("video")!;
+    expect(video).toHaveAttribute(
+      "src",
+      "/proxy/6767/v1/sessions/sess_1/resources/environments/default/filesystem/my%20clip.webm?download=true",
+    );
+    expect(video).toHaveAttribute("controls");
+    expect(video).not.toHaveAttribute("autoplay");
+    fireEvent.loadedData(video);
+    expect(video.play).toHaveBeenCalledOnce();
+
+    rerender(<VideoPlayer {...props} path="other.webm" />);
+    expect(video.pause).toHaveBeenCalledOnce();
+    expect(fetchBlob).not.toHaveBeenCalled();
+    expect(createUrl).not.toHaveBeenCalled();
+    unmount();
   });
 
   it("keeps download available when loading fails and can retry", async () => {
