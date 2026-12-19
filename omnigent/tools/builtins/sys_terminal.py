@@ -38,6 +38,7 @@ from typing import Any
 from omnigent.harness_aliases import is_claude_sdk_harness_name
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.terminal import TerminalInstance
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.spec.types import AgentSpec
 from omnigent.terminals import TerminalRegistry
 from omnigent.tools.base import Tool, ToolContext
@@ -696,6 +697,9 @@ class SysTerminalLaunchTool(Tool):
                     # precedence flows through parent_os_env.
                     cwd_override=validated.cwd_override,
                     sandbox_override=validated.sandbox_override,
+                    program_notifications=resolve_feature_flags().enabled(
+                        Feature.TERMINAL_NOTIFICATIONS
+                    ),
                 )
             )
         except (RuntimeError, OSError, ValueError) as exc:

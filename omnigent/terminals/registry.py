@@ -57,6 +57,10 @@ from omnigent.inner.terminal import (
     build_terminal_os_env_spec,
     create_terminal_instance,
 )
+from omnigent.terminals.program_notifications import (
+    NotificationSource,
+    ProgramNotificationForwarder,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -241,6 +245,9 @@ class TerminalRegistry:
         self.model_access_resolver: (
             Callable[[str, Path], Awaitable[ClaudeModelAccess | None]] | None
         ) = None
+        # Forwards notifications from terminals launched with
+        # ``program_notifications``; the runner installs it.
+        self.notification_forwarder: ProgramNotificationForwarder | None = None
 
     def conversation_link_for_id(self, conversation_id: str) -> str:
         """
@@ -267,6 +274,7 @@ class TerminalRegistry:
         cwd_override: str | None = None,
         sandbox_override: str | None = None,
         program_status_app: str | None = None,
+        program_notifications: bool = False,
         prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
         model_access_factory: Callable[[], ClaudeModelAccess | None] | None = None,
     ) -> TerminalInstance:
@@ -281,6 +289,8 @@ class TerminalRegistry:
         was created.
 
         :param program_status_app: Opt-in runtime PTY relay application identity.
+        :param program_notifications: Whether the pane's OSC 9 / OSC 777
+            notifications are forwarded through :attr:`notification_forwarder`.
         :param prepare_terminal: Framework preparation after filesystem creation,
             once per new instance, before its process starts.
         :param conversation_id: The owning conversation id, e.g.
@@ -394,6 +404,7 @@ class TerminalRegistry:
         stage = "terminal_model_access"
         try:
             created.instance.program_status_app = program_status_app
+            created.instance.program_notifications = program_notifications
             created.instance.lifecycle_trace.transfer_session(conversation_id)
             policy = created.instance.sandbox_policy
             if policy is not None and policy.active:
@@ -501,6 +512,13 @@ class TerminalRegistry:
                     terminal_name,
                     session_key,
                     conversation_id,
+                )
+        else:
+            spool = created.instance.notification_spool
+            forwarder = self.notification_forwarder
+            if spool is not None and forwarder is not None:
+                forwarder.watch(
+                    NotificationSource(conversation_id, terminal_name, session_key), spool
                 )
         return winning_instance
 
@@ -683,6 +701,15 @@ class TerminalRegistry:
 
             lock = self._instance_locks.pop(source_lock_key, None)
             self._instance_locks[target_lock_key] = lock or threading.Lock()
+        forwarder = self.notification_forwarder
+        if forwarder is not None and instance.notification_spool is not None:
+            forwarder.unwatch(
+                NotificationSource(source_conversation_id, terminal_name, session_key)
+            )
+            forwarder.watch(
+                NotificationSource(target_conversation_id, terminal_name, session_key),
+                instance.notification_spool,
+            )
         return True
 
     async def close(
@@ -733,6 +760,10 @@ class TerminalRegistry:
             self._instance_locks.pop((conversation_id, terminal_name, session_key), None)
         if instance is None:
             return False
+        if self.notification_forwarder is not None:
+            self.notification_forwarder.unwatch(
+                NotificationSource(conversation_id, terminal_name, session_key)
+            )
         try:
             await asyncio.wait_for(instance.close(), timeout=_CLOSE_TIMEOUT_S)
         except TimeoutError:
@@ -774,6 +805,8 @@ class TerminalRegistry:
                     self._instance_locks.pop((conversation_id, name, sess), None)
         if not slot:
             return
+        if self.notification_forwarder is not None:
+            self.notification_forwarder.unwatch_conversation(conversation_id)
         for (name, key), instance in slot.items():
             try:
                 await asyncio.wait_for(instance.close(), timeout=_CLOSE_TIMEOUT_S)
@@ -808,6 +841,8 @@ class TerminalRegistry:
             # AP-shutdown clears all instance locks too — every
             # conversation's terminals are being torn down.
             self._instance_locks.clear()
+        if self.notification_forwarder is not None:
+            self.notification_forwarder.stop()
         for conversation_id, slot in slots:
             for (name, key), instance in slot.items():
                 try:

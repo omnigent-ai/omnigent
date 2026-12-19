@@ -2444,6 +2444,46 @@ async def test_oversized_launch_script_is_private_and_removed_on_failure(
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.parametrize("program_status_app", [None, "claude-code"])
+@pytest.mark.asyncio
+async def test_program_notifications_reach_the_spool_real_tmux(
+    tmp_path: Path, short_tmp_parent: Path, program_status_app: str | None
+) -> None:
+    """A pane's OSC 777, wrapped for tmux's passthrough, lands in the terminal's spool."""
+    from omnigent.terminals.program_notifications import drain_notifications
+    from omnigent.terminals.program_status import ProgramNotification
+
+    instance = TerminalInstance(
+        name="bash",
+        session_key="s1",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command="sh",
+        args=[
+            "-c",
+            "printf '\\033Ptmux;\\033\\033]777;notify;Round;Pick a variant\\007\\033\\\\'; "
+            "sleep 30",
+        ],
+        program_status_app=program_status_app,
+        program_notifications=True,
+    )
+    try:
+        await instance.launch(cwd=tmp_path)
+        assert instance.notification_spool == tmp_path / "program-notifications.jsonl"
+        assert (instance.program_status is not None) == (program_status_app is not None)
+        for _ in range(250):
+            notifications = drain_notifications(instance.notification_spool)
+            if notifications:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("notification never reached the spool")
+        assert notifications == [ProgramNotification("Pick a variant", "Round")]
+    finally:
+        await instance.close()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
 @pytest.mark.parametrize("exit_status", [0, 255, -15, -9])
 @pytest.mark.parametrize(
     ("program_status_app", "close_stdio"),

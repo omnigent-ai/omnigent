@@ -54,6 +54,7 @@ class Feature(StrEnum):
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
     CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
+    TERMINAL_NOTIFICATIONS = "terminal_notifications"
     WORKSPACE_CONTENT_SEARCH = "workspace_content_search"
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
@@ -479,6 +480,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.33.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_NOTIFICATIONS,
+        description=(
+            "Turn OSC 9 and OSC 777 notifications from programs in named terminals and "
+            "shell tabs into Inbox items"
+        ),
+        owner="runner",
+        review_by_release="0.34.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.WORKSPACE_CONTENT_SEARCH,

@@ -498,6 +498,54 @@ async def test_launch_get_close_round_trip(
     assert reg_with_tmux.get("conv_a", "bash", "s1") is None
 
 
+class _RecordingForwarder:
+    """Records what the registry asks the notification forwarder to do."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object]] = []
+
+    def watch(self, source: object, spool: Path) -> None:
+        self.calls.append(("watch", (source, spool)))
+
+    def unwatch(self, source: object) -> None:
+        self.calls.append(("unwatch", source))
+
+    def unwatch_conversation(self, conversation_id: str) -> None:
+        self.calls.append(("unwatch_conversation", conversation_id))
+
+    def stop(self) -> None:
+        self.calls.append(("stop", None))
+
+
+@pytestmark_tmux
+async def test_notifying_terminals_are_watched_until_closed(
+    reg_with_tmux: TerminalRegistry,
+    bash_spec: TerminalEnvSpec,
+    cleanup: None,
+) -> None:
+    from omnigent.terminals.program_notifications import NotificationSource
+
+    del cleanup
+    forwarder = _RecordingForwarder()
+    reg_with_tmux.notification_forwarder = forwarder  # type: ignore[assignment]
+    quiet = await reg_with_tmux.launch("conv_a", "bash", "quiet", bash_spec)
+    notifying = await reg_with_tmux.launch(
+        "conv_a", "bash", "s1", bash_spec, program_notifications=True
+    )
+    assert quiet.notification_spool is None
+    source = NotificationSource("conv_a", "bash", "s1")
+    assert forwarder.calls == [("watch", (source, notifying.notification_spool))]
+
+    await reg_with_tmux.close("conv_a", "bash", "s1")
+    await reg_with_tmux.cleanup_conversation("conv_a")
+    await reg_with_tmux.shutdown()
+    assert forwarder.calls[1:] == [
+        ("unwatch", source),
+        ("unwatch_conversation", "conv_a"),
+        ("stop", None),
+    ]
+
+
 @pytestmark_tmux
 async def test_launch_idempotent_returns_existing_instance(
     reg_with_tmux: TerminalRegistry,

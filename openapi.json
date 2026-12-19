@@ -16963,6 +16963,48 @@
         "title": "TerminalCommandSubmission",
         "type": "object"
       },
+      "TerminalNotificationRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/inbox/terminal-notifications`.\n\nA runner sends it when a program in one of the session's named terminals\nraises an OSC 9 or OSC 777 notification.",
+        "properties": {
+          "body": {
+            "default": "",
+            "maxLength": 2000,
+            "title": "Body",
+            "type": "string"
+          },
+          "terminal": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Terminal",
+            "type": "string"
+          },
+          "terminal_session": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Terminal Session",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "required": [
+          "terminal",
+          "terminal_session"
+        ],
+        "title": "TerminalNotificationRequest",
+        "type": "object"
+      },
       "TerminalShellState": {
         "description": "Whether a session terminal runs anything besides its login shell.\n\nOnly what a close confirmation needs: never a pid, an argument or another process.",
         "properties": {
@@ -22066,6 +22108,50 @@
           }
         },
         "summary": "Update Inbox Item",
+        "tags": [
+          "inbox_items"
+        ]
+      }
+    },
+    "/v1/inbox/terminal-notifications": {
+      "post": {
+        "description": "Show a terminal program's notification as an Inbox card for its terminal.\n\nThe server owns the card, so the session's agent needs no Inbox tool group\nand the session's cap never refuses it. Each terminal keeps one unread\ncard: a notification while it is unread is a duplicate, and one after it\nwas read or resolved replaces it.",
+        "operationId": "create_terminal_notification_v1_inbox_terminal_notifications_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TerminalNotificationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Terminal Notification V1 Inbox Terminal Notifications Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Terminal Notification",
         "tags": [
           "inbox_items"
         ]

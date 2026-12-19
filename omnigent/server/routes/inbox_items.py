@@ -34,6 +34,7 @@ from omnigent.server.inbox_dedupe import (
     find_duplicate,
     log_post_decision,
     normalize_topic,
+    server_card_key,
 )
 from omnigent.server.inbox_media import MAX_MEDIA_BLOCKS, InboxMediaBlock, stored_media
 from omnigent.server.routes._agent_origin import require_agent_origin
@@ -60,6 +61,10 @@ UNREAD_COUNT_LIMIT = 100
 # Unread items one mark-read call reads, so each call is one bounded transaction.
 MARK_READ_BATCH_LIMIT = 100
 _POST_ACTION = "Inbox posts"
+# Every terminal notification card shares one topic; its terminal link tells them apart.
+TERMINAL_NOTIFICATION_TOPIC = "terminal-notification"
+# Characters that would make a program's text render as Markdown instead of as written.
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!<>|~])")
 _ITEM_ID = re.compile(r"[0-9a-f]{32}")
 _CURSOR = re.compile(r"([0-9]{1,19}):([0-9a-f]{32})")
 # Largest value a signed 64-bit (BIGINT) timestamp column holds.
@@ -134,6 +139,26 @@ class CreateInboxItemRequest(BaseModel):
     media: list[InboxMediaBlock] = Field(default_factory=list, max_length=MAX_MEDIA_BLOCKS)
     topic: str = Field(min_length=1, max_length=100)
     expires_at: int | None = Field(default=None, gt=0, le=MAX_EPOCH)
+
+
+class TerminalNotificationRequest(BaseModel):
+    """Body for ``POST /v1/inbox/terminal-notifications``.
+
+    A runner sends it when a program in one of the session's named terminals
+    raises an OSC 9 or OSC 777 notification.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    terminal: str = Field(min_length=1, max_length=200)
+    terminal_session: str = Field(min_length=1, max_length=200)
+    title: str | None = Field(default=None, max_length=200)
+    body: str = Field(default="", max_length=2000)
+
+
+def _plain_markdown(text: str) -> str:
+    """Escape *text* so the Inbox shows a program's words as written."""
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", text)
 
 
 class UpdateInboxItemRequest(BaseModel):
@@ -347,6 +372,100 @@ def create_inbox_items_router(
                 ),
             )
         return {"item": _item_json(item), "duplicate": False}
+
+    @router.post("/inbox/terminal-notifications")
+    async def create_terminal_notification(
+        request: Request, body: TerminalNotificationRequest
+    ) -> dict[str, Any]:
+        """Show a terminal program's notification as an Inbox card for its terminal.
+
+        The server owns the card, so the session's agent needs no Inbox tool group
+        and the session's cap never refuses it. Each terminal keeps one unread
+        card: a notification while it is unread is a duplicate, and one after it
+        was read or resolved replaces it.
+        """
+        owner = _owner(request)
+        source_session_id = await asyncio.to_thread(
+            lambda: require_agent_origin(
+                request,
+                action=_POST_ACTION,
+                owner=owner,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                required=True,
+            )
+        )
+        assert source_session_id is not None
+        conversation = await asyncio.to_thread(
+            conversation_store.get_conversation, source_session_id
+        )
+        if conversation is None or not conversation.agent_id:
+            raise OmnigentError(
+                "Terminal notifications require the session's agent", code=ErrorCode.FORBIDDEN
+            )
+        link = {
+            "type": "terminal",
+            "ref": source_session_id,
+            "terminal": body.terminal,
+            "terminal_session": body.terminal_session,
+        }
+        try:
+            primary_link = canonical_link(link)
+        except InvalidLinkError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        inputs = DedupeInputs(
+            kind="info", primary_link=primary_link, topic=TERMINAL_NOTIFICATION_TOPIC
+        )
+        key = server_card_key(inputs)
+        existing = await asyncio.to_thread(store.get_by_dedupe_key, owner, key)
+        if existing is not None and existing.status == "unread":
+            return {"item": _item_json(existing), "duplicate": True}
+        label = f"{body.terminal} · {body.terminal_session}"
+        text = body.body.strip()
+        new_item = NewInboxItem(
+            user_id=owner,
+            source_session_id=source_session_id,
+            agent_id=conversation.agent_id,
+            kind="info",
+            title=(body.title or "").strip() or label,
+            body_md=_plain_markdown(text) if text else f"{_plain_markdown(label)} needs you.",
+            links=[{**link, "label": label}],
+            actions=[],
+            media=[],
+            primary_link=primary_link,
+            topic=TERMINAL_NOTIFICATION_TOPIC,
+            dedupe_key=key,
+        )
+        try:
+            created = await asyncio.to_thread(
+                lambda: store.create_with_result(
+                    new_item, retire_item_id=existing.id if existing is not None else None
+                )
+            )
+        except DuplicateInboxItemError:
+            # A concurrent notification for the same terminal won the insert.
+            winner = await asyncio.to_thread(store.get_by_dedupe_key, owner, key)
+            if winner is None:
+                raise
+            return {"item": _item_json(winner), "duplicate": True}
+        except InboxItemTooLargeError as exc:
+            raise OmnigentError(
+                f"The notification is too large to store ({_STORED_SIZE_LIMIT})",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
+        with contextlib.suppress(Exception):
+            _logger.info(
+                "Terminal notification posted",
+                extra=debug_event(
+                    "inbox_terminal_notification_posted",
+                    user_id=owner,
+                    session_id=source_session_id,
+                    item_id=created.item.id,
+                    replaced_read_item=existing is not None,
+                ),
+            )
+        return {"item": _item_json(created.item), "duplicate": False}
 
     @router.get("/inbox/items")
     async def list_inbox_items(

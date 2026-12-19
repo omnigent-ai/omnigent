@@ -110,6 +110,10 @@ vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
   useSessionHostOnline: () => true,
 }));
 
+// Covered by its own tests; here it would start a real Inbox poll.
+vi.mock("@/hooks/useTerminalNotificationAlerts", () => ({
+  useTerminalNotificationAlerts: () => {},
+}));
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   // Keep the real module (PROJECT_LABEL_KEY, the mutation hooks) — only the
   // list/projects queries the header + sidebar read are replaced. useProjects
