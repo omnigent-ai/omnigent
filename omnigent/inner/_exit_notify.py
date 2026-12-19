@@ -84,11 +84,22 @@ class ExitNotifier:
     def open(cls, pid: int) -> ExitNotifier | None:
         """Arm a notifier for *pid*, or return ``None`` when none is available.
 
+        Never raises ``OSError``: when no notifier can be set up (the platform
+        has none, a sandbox refuses the call, no descriptor is left), callers
+        get ``None`` and keep their timed polling.
+
         :param pid: The process to watch; it need not be a child of this one.
-        :returns: A notifier, or ``None`` if this platform (or a sandbox that
-            refuses the syscall) offers no exit notification. A process that
-            is already gone gives a notifier that has already fired.
+        :returns: A notifier, or ``None``. A process that is already gone gives
+            a notifier that has already fired.
         """
+        try:
+            return cls._open(pid)
+        except OSError:
+            return None
+
+    @classmethod
+    def _open(cls, pid: int) -> ExitNotifier | None:
+        """Body of :meth:`open`; any ``OSError`` means no notifier."""
         if sys.platform.startswith("linux"):
             try:
                 return cls(_pidfd_open(pid))
@@ -96,25 +107,25 @@ class ExitNotifier:
                 return cls._already_exited()
             except OSError:
                 pass  # ENOSYS on an old kernel, EPERM under seccomp: try the next one
-        if hasattr(select, "kqueue"):
-            # pyrefly: ignore[missing-attribute]  # macOS and BSD only
-            queue = select.kqueue()
-            try:
-                # pyrefly: ignore[missing-attribute]
-                event = select.kevent(
-                    pid,
-                    select.KQ_FILTER_PROC,  # pyrefly: ignore[missing-attribute]
-                    select.KQ_EV_ADD | select.KQ_EV_ONESHOT,  # pyrefly: ignore[missing-attribute]
-                    select.KQ_NOTE_EXIT,  # pyrefly: ignore[missing-attribute]
-                )
-                queue.control([event], 0)
-            except ProcessLookupError:
-                return cls(queue.fileno(), kqueue=queue, fired=True)
-            except OSError:
-                queue.close()
-                return None
-            return cls(queue.fileno(), kqueue=queue)
-        return None
+        if not hasattr(select, "kqueue"):
+            return None
+        # pyrefly: ignore[missing-attribute]  # macOS and BSD only
+        queue = select.kqueue()
+        try:
+            # pyrefly: ignore[missing-attribute]
+            event = select.kevent(
+                pid,
+                select.KQ_FILTER_PROC,  # pyrefly: ignore[missing-attribute]
+                select.KQ_EV_ADD | select.KQ_EV_ONESHOT,  # pyrefly: ignore[missing-attribute]
+                select.KQ_NOTE_EXIT,  # pyrefly: ignore[missing-attribute]
+            )
+            queue.control([event], 0)
+        except ProcessLookupError:
+            return cls(queue.fileno(), kqueue=queue, fired=True)
+        except BaseException:
+            queue.close()
+            raise
+        return cls(queue.fileno(), kqueue=queue)
 
     @classmethod
     def _already_exited(cls) -> ExitNotifier:

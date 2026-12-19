@@ -38,6 +38,7 @@ from omnigent.host.runner_zygote import (
     ZygoteUnavailable,
 )
 from omnigent.inner import _proc
+from omnigent.inner._exit_notify import ExitNotifier
 from omnigent.runner import _zygote
 from omnigent.runner._zygote import (
     _ZYGOTE_TEST_CHILD_EXIT_ENV_VAR,
@@ -673,6 +674,10 @@ def test_live_runner_poll_does_not_wait_for_control_lock(
     holding the control lock cannot stall it. Its exit is still reported with
     the real code, from the zygote.
     """
+    probe = ExitNotifier.open(os.getpid())
+    if probe is None:
+        pytest.skip("no exit notification on this platform; poll() keeps asking the zygote")
+    probe.close()
     proc = manager.fork_runner(_sleep_env(30), str(tmp_path / "runner.log"), str(tmp_path))
     try:
         assert proc.poll() is None  # confirms the pid with the zygote

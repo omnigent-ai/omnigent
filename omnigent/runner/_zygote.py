@@ -536,10 +536,7 @@ class _ZygoteServer:
 
         Runs on every select wake and every ``poll``, so it asks the kernel
         only for children that have actually exited (``waitpid(-1)``): one
-        syscall when none has, however many children are live. Checking each
-        live pid in turn instead cost O(children) per call, and with every
-        session polling, O(sessions²) per second on the thread that serves
-        forks.
+        syscall when none has, however many children are live.
 
         Orphaned pids (a dropped runner's harness children) are reaped to avoid
         zombies but their exit code is discarded rather than stored, since no

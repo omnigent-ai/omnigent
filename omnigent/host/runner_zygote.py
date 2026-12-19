@@ -89,10 +89,9 @@ class ZygoteRunnerProc:
         )
         self.returncode: int | None = None
         self._poll_lock = threading.Lock()
-        # Lets poll() answer "still running" without the zygote round trip,
-        # which takes the manager-wide lock that launches also need. Armed
-        # before the first poll, and trusted only once that poll has confirmed
-        # the pid is still this runner (not a process that reused the number).
+        # Lets poll() answer "still running" without the control lock launches
+        # need. Trusted only after a zygote poll confirms the pid is still this
+        # runner (armed first, so a reused pid can never be what it watches).
         self._exit = ExitNotifier.open(pid)
         self._exit_confirmed = False
         if self._exit is not None:
