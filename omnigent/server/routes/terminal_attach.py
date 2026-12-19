@@ -180,7 +180,6 @@ def create_terminal_attach_router(
         set_current_user_id(user_id)
         if not read_only and conversation_store is not None:
             await _mark_writable_attach_by_non_owner(
-                websocket,
                 session_id,
                 user_id,
                 auth_provider=auth_provider,
@@ -432,7 +431,6 @@ async def _authorize_terminal_attach(
 
 
 async def _mark_writable_attach_by_non_owner(
-    websocket: WebSocket,
     session_id: str,
     user_id: str | None,
     *,
@@ -440,20 +438,24 @@ async def _mark_writable_attach_by_non_owner(
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
 ) -> None:
-    """Anyone but the owner typing into a session's terminal reaches its agent."""
-    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+    """Anyone but the owner typing into a session's terminal reaches its agent. Marks a
+    tracked tree whatever ``chrome_browser`` reads for this attach.
+    """
     from omnigent.server.routes._mac_chrome_input import (
+        PROVENANCE_LABEL_KEYS,
         is_foreign_author,
-        mac_chrome_on,
         mark_foreign_input,
+        tree_tracked,
     )
 
-    if not mac_chrome_on(websocket):
-        return
     conversation = await asyncio.to_thread(
-        conversation_store.get_conversation, session_id, label_keys=(FOREIGN_INPUT_LABEL_KEY,)
+        conversation_store.get_conversation, session_id, label_keys=PROVENANCE_LABEL_KEYS
     )
-    if conversation is not None and await asyncio.to_thread(
+    if conversation is None or not await asyncio.to_thread(
+        tree_tracked, conversation, conversation_store
+    ):
+        return
+    if await asyncio.to_thread(
         is_foreign_author,
         user_id,
         conversation,

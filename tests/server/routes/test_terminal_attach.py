@@ -120,7 +120,10 @@ class _StubConversationStore:
     def __init__(self) -> None:
         self._conversations: dict[str, Conversation] = {}
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
+        del label_keys  # Rows keep every label, as an unprojected read would.
         return self._conversations.get(conversation_id)
 
     def add(self, conversation_id: str, **fields: Any) -> None:

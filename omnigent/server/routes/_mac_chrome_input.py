@@ -16,12 +16,12 @@ nobody else can post into. Two rules decide that, and both must hold:
   isn't itself eligible; writable terminal input from anyone but the owner; a session
   launched by one that isn't; and a child created by one, or by someone else.
 
-Marks are written only while ``chrome_browser`` is on, so the off path adds no reads or
-writes. Input taken while it was off isn't remembered, so Mac Chrome also needs the tree's
-root to carry :data:`PROVENANCE_TRACKED_LABEL_KEY`, stamped when a top-level session is
-created with the flag on: sessions from before the flag was turned on never qualify. Once
-the flag has been turned off it must not be turned back on, since sessions stamped before
-then took untracked input while it was off.
+Mac Chrome also needs the tree's root to carry :data:`PROVENANCE_TRACKED_LABEL_KEY`, stamped
+when a top-level session is created with ``chrome_browser`` on, so sessions from before the
+flag was turned on never qualify. Marks follow that stamp, not the flag: a tracked tree
+records others' input whatever ``chrome_browser`` reads for the writer (off, ramped per user,
+or failing closed), so turning the flag off and on again leaves nothing unrecorded. An
+untracked tree can never drive Mac Chrome, so it marks nothing.
 """
 
 from __future__ import annotations
@@ -110,10 +110,25 @@ def provenance_clean(
     :param rows: The session and the rows its input comes through, read with
         :data:`PROVENANCE_LABEL_KEYS`.
     """
-    if any_foreign_input(rows):
-        return False
+    return not any_foreign_input(rows) and tree_tracked(session, conversation_store, rows)
+
+
+def tree_tracked(
+    session: Conversation,
+    conversation_store: ConversationStore,
+    rows: Mapping[str, Conversation | None] | None = None,
+) -> bool:
+    """Whether *session*'s tree's root carries the tracked stamp. Only such a tree can drive
+    Mac Chrome, and others' input to it is marked whether or not ``chrome_browser`` is on.
+
+    The stamp never changes after creation. Blocking when the root is neither *session* nor
+    among *rows*: it reads the root's stamp.
+
+    :param session: Read with all labels or with :data:`PROVENANCE_TRACKED_LABEL_KEY`.
+    :param rows: Rows this request already read, the same way.
+    """
     root_id = session.root_conversation_id
-    root = session if root_id == session.id else rows.get(root_id)
+    root = session if root_id == session.id else (rows or {}).get(root_id)
     labels = (
         root.labels
         if root is not None
@@ -207,7 +222,6 @@ def is_foreign_author(
 
 
 async def launched_session_labels(
-    connection: _ServedBy,
     source: Conversation,
     owner: str | None,
     *,
@@ -215,13 +229,12 @@ async def launched_session_labels(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
 ) -> dict[str, str]:
-    """The mark for a session *source*'s agent starts, when others can steer that agent.
+    """The mark for a session *source*'s agent starts in a tracked tree, when others can
+    steer that agent.
 
     :returns: ``{FOREIGN_INPUT_LABEL_KEY: "1"}`` for a source that couldn't drive the owner's
-        Mac Chrome itself, else ``{}``; always ``{}`` while ``chrome_browser`` is off.
+        Mac Chrome itself, else ``{}``.
     """
-    if not mac_chrome_on(connection):
-        return {}
     if await asyncio.to_thread(
         session_takes_only_owner_input,
         source.id,
@@ -236,7 +249,6 @@ async def launched_session_labels(
 
 
 async def foreign_child_labels(
-    connection: _ServedBy,
     parent: Conversation,
     creator: str | None,
     launched: dict[str, str],
@@ -245,14 +257,13 @@ async def foreign_child_labels(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
 ) -> dict[str, str]:
-    """The mark for a child of *parent*, marking *parent*'s tree too when it's foreign.
+    """The mark for a child of *parent* in a tracked tree, marking that tree too when the
+    child is foreign.
 
     Foreign: its launching agent is (*launched* says so), or someone other than the tree's
     owner creates it. Child creation isn't a write to the parent's own routes, so the
     session write middleware doesn't see it.
     """
-    if not mac_chrome_on(connection):
-        return launched
     foreign = bool(launched) or await asyncio.to_thread(
         is_foreign_author,
         creator,
@@ -267,7 +278,11 @@ async def foreign_child_labels(
 
 
 async def mark_foreign_input(
-    conversation_store: ConversationStore, session: Conversation, *, reason: str
+    conversation_store: ConversationStore,
+    session: Conversation,
+    *,
+    reason: str,
+    root_labels: Mapping[str, str] | None = None,
 ) -> None:
     """Record for good that someone other than the owner reached the session's agent.
 
@@ -277,13 +292,17 @@ async def mark_foreign_input(
 
     :param session: The session as the caller read it; its labels say whether it's marked
         when they were read with the mark.
+    :param root_labels: The root's labels as the caller read them with the mark, if it did.
     """
     targets: list[str] = []
     root = session.root_conversation_id
-    if root != session.id and not foreign_input_marked(
-        await asyncio.to_thread(conversation_store.get_labels, root, (FOREIGN_INPUT_LABEL_KEY,))
-    ):
-        targets.append(root)
+    if root != session.id:
+        if root_labels is None:
+            root_labels = await asyncio.to_thread(
+                conversation_store.get_labels, root, (FOREIGN_INPUT_LABEL_KEY,)
+            )
+        if not foreign_input_marked(root_labels):
+            targets.append(root)
     # The root first: a marked session then always has a marked root, so a later write
     # that finds the session marked has nothing left to do.
     if not foreign_input_marked(session.labels):
@@ -332,7 +351,9 @@ class ForeignSessionWriteMiddleware:
     isn't the root owner, admins included, marks the session before the route runs, so
     its runner can't act on that input first. Callers without edit access, who the route
     will refuse, mark nothing. The owner's own writes, the runner's event posts among
-    them, cost a cached comparison and no query. Inert while ``chrome_browser`` is off.
+    them, cost a cached comparison and no query. It runs whatever ``chrome_browser`` reads
+    for the caller, since the target tree's stamp decides; a session in an untracked tree
+    costs one read of its row (and its root's stamp) per replica, then none.
     """
 
     def __init__(
@@ -356,6 +377,10 @@ class ForeignSessionWriteMiddleware:
         self._marked: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
             lambda: cachetools.LRUCache(maxsize=4096)
         )
+        # Sessions in untracked trees, which mark nothing; the stamp never changes.
+        self._untracked: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
+            lambda: cachetools.LRUCache(maxsize=4096)
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (
@@ -368,9 +393,8 @@ class ForeignSessionWriteMiddleware:
         ):
             # Collection routes such as ``/v1/sessions/orchestrated`` name no session.
             session_id = parse_uuid(match["session_id"])
-            request = Request(scope)
-            if session_id is not None and mac_chrome_on(request):
-                await self._mark_if_foreign(request, session_id)
+            if session_id is not None:
+                await self._mark_if_foreign(Request(scope), session_id)
         await self._app(scope, receive, send)
 
     async def _mark_if_foreign(self, request: Request, session_id: str) -> None:
@@ -381,18 +405,33 @@ class ForeignSessionWriteMiddleware:
             return
         if user_id is None or user_id == RESERVED_USER_LOCAL:
             return
-        if (session_id, user_id) in self._owners or session_id in self._marked:
+        if (
+            (session_id, user_id) in self._owners
+            or session_id in self._marked
+            or session_id in self._untracked
+        ):
             return
         session = await asyncio.to_thread(
             self._conversations.get_conversation,
             session_id,
-            label_keys=(FOREIGN_INPUT_LABEL_KEY,),
+            label_keys=PROVENANCE_LABEL_KEYS,
         )
         if session is None:
             return
         # Marking writes the root before the session, so nothing is left to mark.
         if foreign_input_marked(session.labels):
             self._marked[session_id] = True
+            return
+        root_id = session.root_conversation_id
+        root_labels = (
+            session.labels
+            if root_id == session_id
+            else await asyncio.to_thread(
+                self._conversations.get_labels, root_id, PROVENANCE_LABEL_KEYS
+            )
+        )
+        if not root_labels or PROVENANCE_TRACKED_LABEL_KEY not in root_labels:
+            self._untracked[session_id] = True
             return
         # The caller's own grant on the root, by primary key: an owner's writes, the
         # runner's event posts among them, are theirs.
@@ -413,5 +452,10 @@ class ForeignSessionWriteMiddleware:
             self._conversations,
             session,
         ):
-            await mark_foreign_input(self._conversations, session, reason=f"a write by {user_id}")
+            await mark_foreign_input(
+                self._conversations,
+                session,
+                reason=f"a write by {user_id}",
+                root_labels=root_labels,
+            )
             self._marked[session_id] = True

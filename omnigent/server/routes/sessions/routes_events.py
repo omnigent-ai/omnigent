@@ -155,9 +155,9 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._mac_chrome_input import (
     is_foreign_author,
-    mac_chrome_on,
     mark_foreign_input,
     session_takes_only_owner_input,
+    tree_tracked,
 )
 from omnigent.server.routes._sessions.common import (
     _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
@@ -1513,11 +1513,17 @@ def register_events_routes(
         A person other than the owner is marked for any write by
         :class:`ForeignSessionWriteMiddleware`. This catches what arrives with the
         owner's identity: a runner-attributed author who isn't the owner, or a peer
-        message from a session that couldn't drive the owner's Mac Chrome itself.
+        message from a session that couldn't drive the owner's Mac Chrome itself. Only a
+        tracked tree is marked, whatever ``chrome_browser`` reads for this request.
 
+        :param conv: The session, read with all labels.
         :param source_reads: The rows and owner grants the peer source's check already read
             in this request, so its provenance check doesn't read them again.
         """
+        if (peer_source is None and author is None) or not await asyncio.to_thread(
+            tree_tracked, conv, conversation_store
+        ):
+            return
         reason: str | None = None
         if peer_source is not None:
             if await asyncio.to_thread(
@@ -2230,7 +2236,7 @@ def register_events_routes(
                 pass
             else:
                 created_by = body_created_by
-        if starts_turn and mac_chrome_on(request):
+        if starts_turn:
             await _mark_foreign_mac_chrome_input(
                 conv,
                 user_id,

@@ -628,9 +628,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.26.0",
     ),
-    # Once turned off, chrome_browser must not be turned back on: input taken while it is
-    # off isn't tracked, so Mac Chrome would trust sessions stamped before. Sessions from
-    # before it was first turned on use the embedded browser.
+    # Sessions created while chrome_browser is on are stamped, and only they can use Mac
+    # Chrome. Others' input to a stamped tree is marked whether or not the flag is on, so it
+    # can be turned off and on again; sessions from before it was on use the embedded browser.
     FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
         description="Show a Chrome running on the session's host live in the workspace",

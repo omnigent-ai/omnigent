@@ -175,7 +175,7 @@ from omnigent.server.routes._errors import (
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
-from omnigent.server.routes._mac_chrome_input import mac_chrome_on, stamp_provenance_tracking
+from omnigent.server.routes._mac_chrome_input import stamp_provenance_tracking, tree_tracked
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
@@ -7033,10 +7033,11 @@ def register_core_routes(
                     _delete_stored_session_bundle_after_failure, artifact_store, clone_location
                 )
 
-        # Mac Chrome provenance, read only while it's tracked: a fork by anyone but the
-        # source tree's owner holds another person's input.
+        # Mac Chrome provenance, read only for a tracked source tree, whatever
+        # ``chrome_browser`` reads for this request: a fork by anyone but the source tree's
+        # owner holds another person's input.
         forked_by_owner: bool | None = None
-        if mac_chrome_on(request):
+        if await asyncio.to_thread(tree_tracked, source, conversation_store):
             forked_by_owner = await asyncio.to_thread(
                 _is_session_owner,
                 user_id,

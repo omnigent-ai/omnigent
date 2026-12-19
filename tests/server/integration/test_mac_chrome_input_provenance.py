@@ -92,7 +92,8 @@ async def test_a_peer_messages_provenance_check_reuses_the_sources_reads(
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
     db_uri: str,
 ) -> None:
-    """With the flag on, checking the source adds only its bounded grant page."""
+    """For a tracked target, checking the source adds only its bounded grant page, whatever
+    ``chrome_browser`` reads; an untracked target checks nothing."""
     import dataclasses
     from collections import Counter
 
@@ -129,11 +130,15 @@ async def test_a_peer_messages_provenance_check_reuses_the_sources_reads(
             if not is_write_statement(statement) and not statement.startswith("PRAGMA")
         )
 
-    off, on = await reads(False), await reads(True)
+    tracked_on, tracked_off = await reads(True), await reads(False)
+    SqlAlchemyConversationStore(db_uri).delete_label(target["id"], PROVENANCE_TRACKED_LABEL_KEY)
+    untracked_on, untracked_off = await reads(True), await reads(False)
     # The target's owner check and the source's one bounded grant page; the source's rows
     # and owner grant come from its orchestration check.
-    assert on - off == Counter({"grant by key": 1, "grant page": 1})
-    assert not off - on
+    for tracked, untracked in ((tracked_on, untracked_on), (tracked_off, untracked_off)):
+        assert tracked - untracked == Counter({"grant by key": 1, "grant page": 1})
+        assert not untracked - tracked
+    assert not _marked(db_uri, target["id"])
 
 
 @pytest.mark.parametrize("source_shared", [False, True])
@@ -477,13 +482,10 @@ async def test_a_write_by_the_owner_or_someone_without_edit_access_marks_nothing
 
 @pytest.mark.parametrize("source_shared", [False, True])
 async def test_a_session_launched_by_an_agent_others_can_steer_is_marked(
-    auth_app: FastAPI,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
     db_uri: str,
     source_shared: bool,
 ) -> None:
-    from types import SimpleNamespace
-
     from omnigent.server.routes._mac_chrome_input import launched_session_labels
 
     source_row, _target, _captured = peers
@@ -497,7 +499,6 @@ async def test_a_session_launched_by_an_agent_others_can_steer_is_marked(
 
     # What session creation stamps on a session this source's agent starts.
     labels = await launched_session_labels(
-        SimpleNamespace(app=auth_app),
         source,
         "alice",
         multi_user=True,
@@ -508,15 +509,15 @@ async def test_a_session_launched_by_an_agent_others_can_steer_is_marked(
     assert labels == ({FOREIGN_INPUT_LABEL_KEY: "1"} if source_shared else {})
 
 
+@pytest.mark.parametrize("tracked", [True, False])
 @pytest.mark.parametrize("attacher", ["alice", "admin"])
 async def test_typing_into_a_terminal_marks_the_session_unless_the_owner_does(
-    auth_app: FastAPI,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
     db_uri: str,
     attacher: str,
+    tracked: bool,
 ) -> None:
-    from types import SimpleNamespace
-
+    """An untracked tree can't drive Mac Chrome, so it's never marked."""
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.server.routes.terminal_attach import _mark_writable_attach_by_non_owner
 
@@ -524,10 +525,13 @@ async def test_typing_into_a_terminal_marks_the_session_unless_the_owner_does(
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("admin")
     permissions.set_admin("admin", True)
+    if not tracked:
+        SqlAlchemyConversationStore(db_uri).delete_label(
+            target["id"], PROVENANCE_TRACKED_LABEL_KEY
+        )
 
     # What a writable attach does once authorized (an admin passes that as owner level).
     await _mark_writable_attach_by_non_owner(
-        SimpleNamespace(app=auth_app),
         target["id"],
         attacher,
         auth_provider=UnifiedAuthProvider(source="header"),
@@ -535,33 +539,59 @@ async def test_typing_into_a_terminal_marks_the_session_unless_the_owner_does(
         conversation_store=SqlAlchemyConversationStore(db_uri),
     )
 
-    assert _marked(db_uri, target["id"]) is (attacher != "alice")
+    assert _marked(db_uri, target["id"]) is (attacher != "alice" and tracked)
 
 
-async def test_with_chrome_browser_off_nothing_is_marked(
+async def test_a_tracked_tree_is_marked_whatever_the_writers_flag_reads(
     auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
     db_uri: str,
 ) -> None:
+    """On, off, an editor's write and a reader's fork, the editor removed, then on again.
+
+    The flag reading off for these writers stands for it being turned off, ramped per user,
+    or failing closed; the session was stamped while it was on, so their input still counts.
+    """
     from omnigent.server.feature_flags import FeatureFlags
 
     _source, target, _captured = peers
+    assert _tracked(db_uri, target["id"])
     permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user("admin")
-    permissions.set_admin("admin", True)
+    for user in ("editor", "reader"):
+        permissions.ensure_user(user)
+    permissions.grant("editor", target["id"], LEVEL_EDIT)
+    permissions.grant("reader", target["id"], LEVEL_READ)
+    flags = auth_app.state.feature_flags
     auth_app.state.feature_flags = FeatureFlags()
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
-    ) as person:
-        posted = await person.post(
-            f"/v1/sessions/{target['id']}/events",
-            json=_MESSAGE,
-            headers={"X-Forwarded-Email": "admin"},
-        )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
+        ) as person:
+            posted = await person.post(
+                f"/v1/sessions/{target['id']}/events",
+                json=_MESSAGE,
+                headers={"X-Forwarded-Email": "editor"},
+            )
+            forked = await person.post(
+                f"/v1/sessions/{target['id']}/fork",
+                json={},
+                headers={"X-Forwarded-Email": "reader"},
+            )
+    finally:
+        auth_app.state.feature_flags = flags
     assert posted.status_code < 300, posted.text
+    assert forked.status_code == 201, forked.text
+    permissions.revoke("editor", target["id"])
+    permissions.revoke("reader", target["id"])
 
-    assert not _marked(db_uri, target["id"])
+    assert _marked(db_uri, target["id"])
+    runner = _bind_runner(db_uri, target["id"])
+    assert not await _mac_chrome_offered(auth_client, db_uri, target["id"], runner)
+    # The reader's fork is theirs, but its history is alice's.
+    fork_id = forked.json()["id"]
+    assert _tracked(db_uri, fork_id)
+    assert _marked(db_uri, fork_id)
 
 
 async def test_the_write_middleware_reads_little_and_writes_a_mark_once(
@@ -685,6 +715,41 @@ async def test_an_editors_write_reads_its_grant_once(
     assert await write() == (0, 0)
 
 
+@pytest.mark.parametrize("chrome_browser", [True, False])
+async def test_a_write_to_an_untracked_session_reads_its_row_once_and_marks_nothing(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+    chrome_browser: bool,
+) -> None:
+    """It can never drive Mac Chrome, so there's nothing to record, flag on or off."""
+    from omnigent.server.feature_flags import FeatureFlags
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    _source, target, _captured = peers
+    SqlAlchemyConversationStore(db_uri).delete_label(target["id"], PROVENANCE_TRACKED_LABEL_KEY)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("editor")
+    permissions.grant("editor", target["id"], LEVEL_EDIT)
+    if not chrome_browser:
+        auth_app.state.feature_flags = FeatureFlags()
+    middleware = _foreign_write_middleware(db_uri)
+    events = f"/v1/sessions/{target['id']}/events"
+
+    async def write() -> list[str]:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            await middleware(_session_write_scope(auth_app, events, "editor"), None, None)
+        return [statement for statement in statements if not statement.startswith("PRAGMA")]
+
+    # The session row with its stamp and mark; no grant, and nothing written.
+    first = await write()
+    assert sum(1 for statement in first if statement.startswith("SELECT conversations.")) == 1
+    assert not any("session_permissions" in statement for statement in first), first
+    assert not any(is_write_statement(statement) for statement in first), first
+    assert await write() == []
+    assert not _marked(db_uri, target["id"])
+
+
 async def test_the_owner_cache_is_kept_per_workspace(
     auth_app: FastAPI,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
@@ -698,6 +763,7 @@ async def test_the_owner_cache_is_kept_per_workspace(
     permissions = SqlAlchemyPermissionStore(db_uri)
     with workspace_scope(7):
         conversations.create_conversation(conversation_id=target["id"])
+        conversations.set_labels(target["id"], {PROVENANCE_TRACKED_LABEL_KEY: "1"})
         for user in ("bob", "alice"):
             permissions.ensure_user(user)
         permissions.grant("bob", target["id"], LEVEL_OWNER)
@@ -713,28 +779,57 @@ async def test_the_owner_cache_is_kept_per_workspace(
     assert not _marked(db_uri, target["id"])
 
 
-async def test_with_chrome_browser_off_a_fork_reads_and_marks_nothing_extra(
+async def test_a_fork_of_an_untracked_tree_checks_no_owner_and_marks_nothing(
     auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.server.feature_flags import FeatureFlags
+    from tests.server.integration.test_sessions_permissions import _create_session_as
 
     _source, target, _captured = peers
+    flags = auth_app.state.feature_flags
+    auth_app.state.feature_flags = FeatureFlags()
+    try:
+        untracked = await _create_session_as(auth_client, "", "alice")
+    finally:
+        auth_app.state.feature_flags = flags
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("reader")
-    permissions.grant("reader", target["id"], LEVEL_READ)
-    auth_app.state.feature_flags = FeatureFlags()
+    for session in (untracked, target):
+        permissions.grant("reader", session["id"], LEVEL_READ)
+    # Records whether the route looked up the forker's ownership (a grant read only a
+    # tracked source needs) for the store's provenance labels.
+    owner_checks: list[bool | None] = []
+    fork_conversation = SqlAlchemyConversationStore.fork_conversation
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
-    ) as person:
-        forked = await person.post(
-            f"/v1/sessions/{target['id']}/fork", json={}, headers={"X-Forwarded-Email": "reader"}
-        )
-    assert forked.status_code == 201, forked.text
+    def recorded(self: Any, *args: Any, **kwargs: Any) -> Any:
+        owner_checks.append(kwargs.get("forked_by_owner"))
+        return fork_conversation(self, *args, **kwargs)
 
-    assert not _marked(db_uri, forked.json()["id"])
+    monkeypatch.setattr(SqlAlchemyConversationStore, "fork_conversation", recorded)
+
+    async def fork(source_id: str) -> str:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
+        ) as person:
+            forked = await person.post(
+                f"/v1/sessions/{source_id}/fork",
+                json={},
+                headers={"X-Forwarded-Email": "reader"},
+            )
+        assert forked.status_code == 201, forked.text
+        return str(forked.json()["id"])
+
+    untracked_fork = await fork(untracked["id"])
+    assert owner_checks == [None]
+    assert not _marked(db_uri, untracked_fork)
+    assert not _tracked(db_uri, untracked_fork)
+    tracked_fork = await fork(target["id"])
+    assert owner_checks == [None, False]
+    assert _marked(db_uri, tracked_fork)
 
 
 async def test_a_client_cannot_clear_the_mark(
