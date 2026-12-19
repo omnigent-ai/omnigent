@@ -3505,10 +3505,14 @@ def create_runner_app(
             session_id=session_id,
             agent_id=agent_id,
         )
-        from omnigent.runner.chrome_browser_agent_routing import apply_host_chrome_answer
+        from omnigent.runner.chrome_browser_agent_routing import (
+            apply_host_chrome_answer,
+            record_chrome_browser_answer,
+        )
 
         # Validated: an off answer stops the watches and any action still setting up.
         await apply_host_chrome_answer(server_client, envelope.chrome_browser_agent_tools)
+        record_chrome_browser_answer(server_client, envelope.chrome_browser)
         return context
 
     async def _resolve_session_fs_registry(
@@ -9132,12 +9136,19 @@ def create_runner_app(
                     body["authorized_native_shell_command"] = authorized_command
         body_type = body.get("type") if isinstance(body, dict) else None
         if isinstance(body, dict):
-            from omnigent.runner.chrome_browser_agent_routing import apply_host_chrome_answer
-            from omnigent.tools.browser_agent_tools import HOST_CHROME_AGENT_TOOLS_TURN_KEY
+            from omnigent.runner.chrome_browser_agent_routing import (
+                apply_host_chrome_answer,
+                record_chrome_browser_answer,
+            )
+            from omnigent.tools.browser_agent_tools import (
+                CHROME_BROWSER_TURN_KEY,
+                HOST_CHROME_AGENT_TOOLS_TURN_KEY,
+            )
 
             await apply_host_chrome_answer(
                 server_client, body.get(HOST_CHROME_AGENT_TOOLS_TURN_KEY)
             )
+            record_chrome_browser_answer(server_client, body.get(CHROME_BROWSER_TURN_KEY))
         _logger.info(
             "post_session_events: conv=%s type=%s active=%s buffer_len=%d content_types=%s "
             "model_override=%s",
