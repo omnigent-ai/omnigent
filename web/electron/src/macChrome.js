@@ -739,13 +739,17 @@ class MacChrome {
       // A stop or quit during the launch terminates this Chrome without waiting for it.
       this.launching = { handle, connection };
       await this.awaitReady(handle, connection);
+      // Its pipe may close with the last reply, before anything watches it: never hand it out.
+      if (connection.closed) {
+        throw new MacChromeError("launch_failed", "Chrome closed its DevTools pipe as it started");
+      }
       if (generation !== this.launchGeneration) {
-        await this.terminate(handle, connection);
+        await this.end(handle, connection);
         return;
       }
     } catch (caught) {
       if (this.launching?.handle === handle) this.launching = null;
-      if (handle) await this.terminate(handle, connection);
+      if (handle) await this.end(handle, connection);
       if (generation !== this.launchGeneration) return;
       const tail = handle ? readLogTail(this.paths.log) : "";
       const error =
@@ -918,15 +922,28 @@ class MacChrome {
     this.failure = null;
     const lingering = handles.filter((child, index) => child && !gone[index]);
     if (lingering.length > 0) {
-      // It outlived SIGKILL and may still be using the profile: nothing launches on it or
-      // deletes it until it has really exited.
-      const exited = Promise.all(lingering.map((child) => child.exited)).then(() => {
-        if (this.lingering === exited) this.lingering = null;
-      });
-      this.lingering = exited;
+      this.holdUntilExited(lingering);
       if (finalState !== MAC_CHROME_STATES.quit) throw this.lingeringError();
     }
     this.log(`Mac Chrome stopped (${reason})`);
+  }
+
+  /**
+   * Chromes that outlived SIGKILL may still be using the profile: nothing launches on it or
+   * deletes it until they have really exited.
+   */
+  holdUntilExited(children) {
+    const exited = Promise.all([this.lingering, ...children.map((child) => child.exited)]).then(
+      () => {
+        if (this.lingering === exited) this.lingering = null;
+      },
+    );
+    this.lingering = exited;
+  }
+
+  /** Terminate a Chrome this owner no longer hands out, holding the profile if it won't exit. */
+  async end(handle, connection) {
+    if (!(await this.terminate(handle, connection))) this.holdUntilExited([handle]);
   }
 
   lingeringError() {

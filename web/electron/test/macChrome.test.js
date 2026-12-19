@@ -353,9 +353,12 @@ describe("macChrome — Local Network Access", () => {
  * A launcher whose Chrome is in-process and scripted: it answers readiness, and its exit and
  * pipe are the test's to end, in either order.
  */
-function scriptedLauncher() {
+function scriptedLauncher(script = () => ({})) {
   const chrome = { handles: [] };
   const launcher = () => {
+    // Per launch: `hangReadiness` answers nothing, `closeAfterReady` closes the pipe with its
+    // last readiness reply, `killExits` exits when killed (else kills do nothing).
+    const { hangReadiness, closeAfterReady, killExits } = script(chrome.handles.length);
     let onMessage = () => {};
     const closeListeners = [];
     let exit;
@@ -365,11 +368,15 @@ function scriptedLauncher() {
     const transport = {
       send: (text) => {
         const { id, method } = JSON.parse(text);
+        if (hangReadiness) return;
         const result =
           method === "Target.getTargets"
             ? { targetInfos: [{ targetId: "T1", type: "page", url: "about:blank" }] }
             : {};
-        setImmediate(() => onMessage(JSON.stringify({ id, result })));
+        setImmediate(() => {
+          onMessage(JSON.stringify({ id, result }));
+          if (closeAfterReady && method === "Target.getTargets") transport.close();
+        });
       },
       close: () => {
         for (const listener of closeListeners.splice(0)) listener("closed");
@@ -379,7 +386,16 @@ function scriptedLauncher() {
       },
       onClose: (listener) => closeListeners.push(listener),
     };
-    const handle = { pid: 4242, transport, exited, exit, kill: () => true };
+    const handle = {
+      pid: 4242,
+      transport,
+      exited,
+      exit,
+      kill: () => {
+        if (killExits) exit({ code: null, signal: "SIGKILL" });
+        return true;
+      },
+    };
     chrome.handles.push(handle);
     return handle;
   };
@@ -403,6 +419,48 @@ describe("macChrome — shutdown keeps its promises", () => {
     chrome.handles[0].exit({ code: 0, signal: null });
     await sleep(10);
     await owner.ensure();
+    assert.equal(chrome.handles.length, 2);
+  });
+
+  it("holds the profile for a Chrome that failed to start and won't exit", async () => {
+    const fake = fakeChrome();
+    const { chrome, launcher } = scriptedLauncher((n) => ({ hangReadiness: n === 0 }));
+    const owner = makeOwner(fake, {
+      launcher,
+      launchTimeoutMs: 50,
+      stopGraceMs: 50,
+      killGraceMs: 50,
+    });
+    await assert.rejects(owner.ensure(), { reason: "launch_failed" });
+    fs.writeFileSync(path.join(owner.paths.profile, "Cookies"), "signed in");
+    await sleep(100);
+    // It outlived its kills: nothing deletes the profile or launches beside it.
+    await assert.rejects(owner.reset(), { reason: "stop_failed" });
+    await assert.rejects(owner.ensure(), { reason: "stop_failed" });
+    assert.equal(fs.readFileSync(path.join(owner.paths.profile, "Cookies"), "utf8"), "signed in");
+    assert.equal(chrome.handles.length, 1);
+    chrome.handles[0].exit({ code: null, signal: "SIGKILL" });
+    await sleep(10);
+    await owner.ensure();
+    assert.equal(chrome.handles.length, 2, "a new Chrome once it really exited");
+  });
+
+  it("never hands out a connection whose pipe closed with its last readiness reply", async () => {
+    const fake = fakeChrome();
+    const { chrome, launcher } = scriptedLauncher((n) => ({
+      closeAfterReady: n === 0,
+      killExits: true,
+    }));
+    const owner = makeOwner(fake, { launcher, stopGraceMs: 50, killGraceMs: 50 });
+    await assert.rejects(owner.ensure(), {
+      reason: "launch_failed",
+      message: /closed its DevTools pipe/,
+    });
+    assert.notEqual(owner.state, MAC_CHROME_STATES.running);
+    await sleep(60);
+    // Later callers aren't stranded: the next launch is a working one.
+    const connection = await owner.ensure();
+    assert.equal(connection.closed, false);
     assert.equal(chrome.handles.length, 2);
   });
 
