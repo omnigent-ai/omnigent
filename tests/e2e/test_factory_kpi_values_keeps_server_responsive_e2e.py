@@ -11,7 +11,8 @@ The server is real, on SQLite, with the factory on, and nothing is slowed. Throu
 the API the test seeds a 1,500-ticket board, moves a third of the tickets through
 review to done (some sent back once first) and sets ticket KPIs. A first KPI read
 checks every ticket's history was readable. A comment then moves the board on, so
-the timed reads start cold: sixteen KPI reads go out together while an
+the timed reads start cold: four rounds of sixteen KPI reads go out together, each
+round after a new comment, while an
 out-of-process probe, another person browsing the board, GETs the board's first
 50-card ticket page every 25 ms. Every probe call that overlaps the reads must
 answer within the limit, every read must finish within its own limit, and every
@@ -29,6 +30,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import repeat
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +50,9 @@ TICKETS = 1_500
 SHIPPED_EVERY = 3
 REWORKED_EVERY = 5
 READERS = 16
+# Each round is one cold burst of READERS reads. The reads now finish in about half a second,
+# so one burst alone leaves the probe too short a window to sample; rounds lengthen it.
+TIMED_ROUNDS = 4
 SEED_WORKERS = 8
 KPIS = [
     {"name": name, "metric": metric, "direction": direction, "target": target, "why": "Pace"}
@@ -60,7 +65,7 @@ KPIS = [
 # A 50-card ticket page answers in tens of milliseconds while the reads run. Replaying the
 # board's history one ticket at a time holds it for over a second.
 _MAX_PROBE_LATENCY_S = 0.5
-# Sixteen overlapping Summary reads finish in a few seconds. One history read per ticket,
+# Overlapping Summary reads finish in about half a second now. One history read per ticket,
 # repeated for every reader, takes far longer.
 _MAX_READ_S = 8.0
 _MIN_PROBE_CALLS = 5
@@ -139,9 +144,8 @@ def test_concurrent_kpi_reads_on_a_large_board_keep_other_requests_fast(tmp_path
                     json={"text": "One more note before the Summary opens."},
                 )
             )
-        start_together = threading.Barrier(READERS)
 
-        def read_values(_: int) -> tuple[httpx.Response, float]:
+        def read_values(start_together: threading.Barrier, _: int) -> tuple[httpx.Response, float]:
             with httpx.Client(base_url=base, timeout=300, trust_env=False) as own:
                 start_together.wait()
                 began = time.monotonic()
@@ -150,13 +154,29 @@ def test_concurrent_kpi_reads_on_a_large_board_keep_other_requests_fast(tmp_path
 
         # The probe sends only the path; the default ticket page holds 50 cards.
         board = f"{base}/v1/projects/{project_id}/tickets"
-        with out_of_process_probe(board, tmp_path / "board-probe.jsonl") as samples:
+        reads: list[tuple[httpx.Response, float]] = []
+        with (
+            out_of_process_probe(board, tmp_path / "board-probe.jsonl") as samples,
+            httpx.Client(base_url=base, timeout=120, trust_env=False) as poster,
+        ):
             started = time.monotonic()
-            with ThreadPoolExecutor(READERS) as pool:
-                reads = list(pool.map(read_values, range(READERS)))
+            for round_index in range(TIMED_ROUNDS):
+                if round_index:
+                    # Each round starts cold, as the first did: a new event moves the history on.
+                    _ok(
+                        poster.post(
+                            f"/v1/projects/{project_id}/tickets/{ids[round_index + 1]}/comments",
+                            json={"text": f"Note {round_index} before the Summary opens."},
+                        )
+                    )
+                start_together = threading.Barrier(READERS)
+                with ThreadPoolExecutor(READERS) as pool:
+                    reads.extend(
+                        pool.map(read_values, repeat(start_together, READERS), range(READERS))
+                    )
             ended = time.monotonic()
         window = ProbeWindow(
-            "another person's board page while sixteen KPI Summary reads run",
+            "another person's board page while KPI Summary reads run",
             started,
             ended,
             tuple(s for s in samples if s.started <= ended and s.finished >= started),
@@ -182,7 +202,8 @@ def test_concurrent_kpi_reads_on_a_large_board_keep_other_requests_fast(tmp_path
     slowest = max(took for _, took in reads)
     if slowest > _MAX_READ_S:
         problems.append(
-            f"the slowest of {READERS} KPI reads took {slowest:.1f}s (limit {_MAX_READ_S}s)"
+            f"the slowest of {READERS * TIMED_ROUNDS} KPI reads took {slowest:.1f}s "
+            f"(limit {_MAX_READ_S}s)"
         )
     try:
         assert_responsive(window, max_latency_s=_MAX_PROBE_LATENCY_S, min_samples=_MIN_PROBE_CALLS)
