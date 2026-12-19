@@ -13,12 +13,13 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlConversationItem, SqlConversationLabel, workspace_scope
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     STARTUP_LABEL,
+    DeliveryClaim,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.statements import recorded_statements
@@ -33,6 +34,39 @@ def _input(message="saved prompt", **kwargs):
         data=MessageData(role="user", content=[{"type": "input_text", "text": message}]),
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("conversation_db_uri", ["shared", "separate"], indirect=True)
+@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize("superseded", [False, True])
+def test_append_delivery_claim(db_uri, conversation_db_uri, complete, superseded):
+    store = SqlAlchemyConversationStore(db_uri, conversation_db_uri)
+    worker = store.create_conversation()
+    router = store.create_conversation()
+    item = _input()
+    pin = f"{item.stable_id}:{router.id}"
+    current = f"{item.stable_id}:replacement" if superseded else pin
+    label_key = "example.delivery"
+    store.set_labels(worker.id, {label_key: current})
+    claim = DeliveryClaim(worker.id, label_key, pin, item.stable_id, complete=complete)
+
+    if superseded:
+        with pytest.raises(OmnigentError, match="Delivery claim changed") as error:
+            store.append(router.id, [item], delivery_claim=claim)
+        assert error.value.code == ErrorCode.CONFLICT
+        assert store.get_item(router.id, item.stable_id) is None
+        assert store.get_labels(worker.id, (label_key,)) == {label_key: current}
+        return
+
+    assert store.append(router.id, [item], delivery_claim=claim)[0].id == item.stable_id
+    assert store.get_labels(worker.id, (label_key,)) == {
+        label_key: item.stable_id if complete else pin
+    }
+    if not complete:
+        completed = DeliveryClaim(worker.id, label_key, pin, item.stable_id)
+        assert store.append(router.id, [item], delivery_claim=completed)[0].deduplicated
+        assert store.get_labels(worker.id, (label_key,)) == {label_key: item.stable_id}
+    assert len(store.list_pending_inputs(router.id)) == 1
 
 
 def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):

@@ -151,6 +151,7 @@ def _failed_receipt_write(
         "router-closed",
         "stale-cleanup",
         "destination-race",
+        "destination-race-asleep-router",
         "lost-claim",
         "progress",
         "stopped",
@@ -206,7 +207,14 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
         )
     )
-    if scenario == "asleep-router":
+    sleeping_router = scenario in {"asleep-router", "destination-race-asleep-router"}
+    wake_starts: list[str] = []
+    if scenario == "destination-race-asleep-router":
+        monkeypatch.setattr(
+            "omnigent.server.startup_inputs.start_session_wake",
+            lambda conv, *_args, **_kwargs: wake_starts.append(conv.id),
+        )
+    if sleeping_router:
         # A router with a host and no live runner holds its notice for the host.
         delivery_features = (Feature.FACTORY, Feature.HOST_SAVED_INPUT_SCAN)
         app.state.feature_flags = FeatureFlags(
@@ -241,6 +249,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                 "query-budget",
                 "batch-budget",
                 "destination-race",
+                "destination-race-asleep-router",
                 "lost-claim",
                 "stale-cleanup",
                 "asleep-router",
@@ -257,14 +266,13 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     agent_id=uuid.uuid4().hex,
                     runner_id=f"router-{workspace}",
                     labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
-                    host_id="f" * 32 if scenario == "asleep-router" else None,
-                    workspace="/workspace" if scenario == "asleep-router" else None,
+                    host_id="f" * 32 if sleeping_router else None,
+                    workspace="/workspace" if sleeping_router else None,
                 )
-                if scenario not in {
+                if not sleeping_router and scenario not in {
                     "router-replaced-empty",
                     "router-archived",
                     "router-closed",
-                    "asleep-router",
                 }:
                     stores.touch_runner_liveness([router.runner_id], int(time.time()))
                 factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, router.id)
@@ -400,7 +408,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
         if scenario == "late-stop-write":
             # Stop on the clock boundary, after the checker read but before its label write.
             stop_on_clock.update(workspaces)
-        if scenario in {"destination-race", "lost-claim"}:
+        if scenario in {"destination-race", "destination-race-asleep-router", "lost-claim"}:
             # Fence a real in-flight save against a router change on another replica.
             with _paused_check_read(db_uri) as (entered, release):
                 first = asyncio.create_task(check.check_once())
@@ -433,13 +441,14 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                         clock=clock,
                         running_sessions=running_session_ids,
                     )
-                    if scenario == "destination-race":
+                    if scenario != "lost-claim":
                         await second.check_once()
                 finally:
                     release.set()
                     await asyncio.wait_for(first, 10)
             with workspace_scope(0):
                 assert stores.get_item(router_id, receipt) is None
+                assert wake_starts == []
                 if scenario == "lost-claim":
                     assert stores.get_item(replacement.id, receipt) is None
                     assert (

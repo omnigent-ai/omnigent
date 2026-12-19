@@ -12,7 +12,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Literal, NamedTuple
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -604,7 +604,11 @@ async def deliver_turn_result(
             first=False,
             automatic=automatic,
             # A held turn isn't delivered yet, so its caller's claim stays retryable.
-            delivery_claim=None if held else delivery_claim,
+            delivery_claim=(
+                replace(delivery_claim, complete=False)
+                if held and delivery_claim is not None
+                else delivery_claim
+            ),
         )
     except OmnigentError as exc:
         if exc.code != ErrorCode.CONFLICT:
