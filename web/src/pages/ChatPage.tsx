@@ -424,6 +424,7 @@ import {
   RUN_IN_BACKGROUND_KEY_OWNER,
   useRunInBackgroundPaletteCommand,
 } from "@/components/chat/runInBackground";
+import { RunInBackgroundButton } from "@/components/chat/RunInBackgroundButton";
 
 /**
  * Whether the deployment has smart routing at all. `"loading"` (the `/v1/info`
@@ -5797,6 +5798,9 @@ function ComposerImpl(
                   />
                 </div>
               </MobileHeaderControlPortal>
+              {runInBackgroundAvailable && composerSessionId !== null && (
+                <RunInBackgroundButton sessionId={composerSessionId} className="size-8 md:size-7" />
+              )}
               <ComposerMicButton
                 className="size-8 md:size-7"
                 enableHotkey

@@ -630,8 +630,15 @@
       --composer-compact-end: 56px;
     }
 
-    &:has([data-composer-action="send"]):has([data-composer-action="microphone"]) {
+    &:has([data-composer-action="send"]):has([data-composer-action="microphone"]),
+    &:has([data-composer-action="send"]):has([data-composer-action="run-in-background"]) {
       --composer-compact-end: 104px;
+    }
+
+    &:has([data-composer-action="send"]):has([data-composer-action="microphone"]):has(
+        [data-composer-action="run-in-background"]
+      ) {
+      --composer-compact-end: 152px;
     }
 
     > [data-composer-input-area] {
@@ -666,6 +673,7 @@
       [data-composer-action-group="right"]
         > :not(
           [data-composer-action="microphone"],
+          [data-composer-action="run-in-background"],
           [data-composer-action="send"],
           :has([data-composer-action="microphone"], [data-composer-action="send"])
         ) {
@@ -676,6 +684,7 @@
     [data-composer-action]:is(
       [data-composer-action="add"],
       [data-composer-action="microphone"],
+      [data-composer-action="run-in-background"],
       [data-composer-action="send"],
       [data-composer-action="permission"]
     ) {
@@ -748,6 +757,7 @@
       [data-composer-action-group="right"]
         > :not(
           [data-composer-action="microphone"],
+          [data-composer-action="run-in-background"],
           [data-composer-action="send"],
           :has([data-composer-action="microphone"], [data-composer-action="send"])
         ) {

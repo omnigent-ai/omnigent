@@ -2,10 +2,11 @@
 
 The real ``claude`` CLI runs in the session terminal with the mock LLM scripting
 a foreground ``Bash`` call that would block the turn. From the chat view the user
-either presses Ctrl+B in the composer or picks Run in background from the
-QuickPick ⌘K palette. The runner presses Ctrl+B in Claude Code's TUI, the command
-keeps running as a background task, and the turn finishes while the composer's
-tally counts the task.
+presses Ctrl+B in the composer, picks Run in background from the QuickPick ⌘K
+palette, or taps the composer's Run in background button on a phone-sized touch
+screen. The runner presses Ctrl+B in Claude Code's TUI, the
+command keeps running as a background task, and the turn finishes while the
+composer's tally counts the task.
 """
 
 from __future__ import annotations
@@ -36,6 +37,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 _TURN_TIMEOUT_MS = 150_000
+# Playwright's "iPhone 13" viewport, below the app's mobile breakpoint.
+_PHONE_VIEWPORT = {"width": 390, "height": 664}
 
 
 @pytest.fixture
@@ -55,6 +58,13 @@ def bash_claude_session(
         yield session
 
 
+def _select_phone_view(page: Page, view: str) -> None:
+    page.get_by_role("button", name="Conversation actions").tap()
+    item = page.get_by_test_id(f"view-mode-menu-{view}")
+    expect(item).to_be_visible(timeout=120_000)
+    item.tap()
+
+
 def _press_ctrl_b(page: Page) -> None:
     page.get_by_placeholder("Send a message…").click()
     page.keyboard.press("Control+b")
@@ -64,6 +74,35 @@ def _press_ctrl_b(page: Page) -> None:
 @pytest.mark.timeout(400)
 @pytest.mark.parametrize("trigger", ["ctrl_b", "palette"])
 def test_running_command_moves_to_background_from_chat(
+    request: pytest.FixtureRequest,
+    bash_claude_session: tuple[str, str],
+    mock_llm_server_url: str,
+    tmp_path: Path,
+    trigger: str,
+) -> None:
+    _background_running_command(
+        request, bash_claude_session, mock_llm_server_url, tmp_path, trigger
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.timeout(400)
+@pytest.mark.browser_context_args(
+    viewport=_PHONE_VIEWPORT,
+    record_video_size=_PHONE_VIEWPORT,
+    has_touch=True,
+    is_mobile=True,
+)
+def test_running_command_moves_to_background_from_phone_composer(
+    request: pytest.FixtureRequest,
+    bash_claude_session: tuple[str, str],
+    mock_llm_server_url: str,
+    tmp_path: Path,
+) -> None:
+    _background_running_command(request, bash_claude_session, mock_llm_server_url, tmp_path, "tap")
+
+
+def _background_running_command(
     request: pytest.FixtureRequest,
     bash_claude_session: tuple[str, str],
     mock_llm_server_url: str,
@@ -92,9 +131,15 @@ def test_running_command_moves_to_background_from_chat(
         # The session's own ⌘K commands are listed by the QuickPick palette.
         enable_quick_pick_palette(page)
     page.goto(f"{base_url}/c/{session_id}")
-    _open_terminal_view(page)
-    _wait_terminal_connected(page)
-    _ensure_chat_view(page)
+    if trigger == "tap":
+        # A phone switches views from the conversation menu instead of the header toggle.
+        _select_phone_view(page, "terminal")
+        _wait_terminal_connected(page)
+        _select_phone_view(page, "chat")
+    else:
+        _open_terminal_view(page)
+        _wait_terminal_connected(page)
+        _ensure_chat_view(page)
     _send(page, f"{marker}: run the long build")
 
     # The foreground command holds the turn open.
@@ -102,22 +147,37 @@ def test_running_command_moves_to_background_from_chat(
     interrupt = page.get_by_role("button", name="Interrupt")
     expect(interrupt).to_be_visible(timeout=30_000)
     # Claude Code takes its background key once it offers it under the running command.
+    # A phone-width pane wraps the hint across lines.
     poll_until(
-        lambda: "to run in background" in _pane_text(base_url, session_id),
+        lambda: "to run in background" in " ".join(_pane_text(base_url, session_id).split()),
         timeout_s=30,
     )
     hold_for_recording(page, 2_000)
 
     if trigger == "ctrl_b":
         _press_ctrl_b(page)
-    else:
+    elif trigger == "palette":
         run_palette_command(page, "Run in background", "Run in background", closes=True)
+    elif trigger == "tap":
+        # With the keyboard down, the phone composer is compact and still offers the button.
+        page.get_by_test_id("message-bubble").first.tap()
+        expect(page.locator("[data-mobile-composer]")).to_have_attribute(
+            "data-mobile-composer", "collapsed"
+        )
+        button = page.get_by_role("button", name="Run in background")
+        expect(button).to_be_visible()
+        hold_for_recording(page, 1_500)
+        button.tap()
+    else:
+        raise ValueError(f"unknown trigger: {trigger}")
 
     # Claude Code detaches the command, the turn ends, and the tally counts the task.
     expect(page.get_by_text("Done. The build keeps running in the background.")).to_be_visible(
         timeout=_TURN_TIMEOUT_MS
     )
     expect(interrupt).to_have_count(0, timeout=30_000)
+    # Nothing is left to background once the turn is idle.
+    expect(page.get_by_role("button", name="Run in background")).to_have_count(0)
     pill = page.get_by_test_id("background-task-pill")
     expect(pill).to_have_attribute("aria-label", "1 background task still running", timeout=30_000)
     pill.click()
