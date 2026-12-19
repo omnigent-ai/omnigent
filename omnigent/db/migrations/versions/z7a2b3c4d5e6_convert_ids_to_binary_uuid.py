@@ -115,7 +115,7 @@ def _id_to_bytes(value: object) -> bytes:
     if _BARE_HEX_RE.match(bare):
         return bytes.fromhex(bare)
     # md5 is a stable remap for non-uuid junk, not a security primitive.
-    return hashlib.md5(text_value.encode()).digest()
+    return hashlib.md5(text_value.encode(), usedforsecurity=False).digest()
 
 
 def _bytes_to_id(value: object) -> str:
