@@ -423,7 +423,11 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
 
     on = _home_space_provider(runtime, spaces_on=True).current_instructions(lead)
     assert on is not None and on.count(HOME_SPACE_HEADING) == 1
-    assert 'overview", so you can tell it' in on and "ask the owner to link it" in on
+    assert 'overview", so you can tell it' in on
+    # The Lead links it itself, replies briefly, and falls back to the menu only on refusal.
+    assert "link it yourself with `omnigent_factory__home_space_set`" in on
+    assert "one short sentence" in on and "ask the owner to link it" not in on
+    assert "If the tool refuses, tell the owner in one sentence" in on
 
     runtime.settings.update(
         project_id, actor_user_id=owner_id, changes={"home_space_id": "project-overview"}
@@ -431,6 +435,9 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
     linked = _home_space_provider(runtime, spaces_on=True).current_instructions(lead)
     assert linked is not None and "`project-overview`" in linked
     assert "Keep it current" in linked and 'overview", so you can tell it' not in linked
+    assert "Prefer that to replacing it" in linked
+    assert "only when the owner asks or you rebuild the page" in linked
+    assert "Never delete it" in linked
 
 
 def test_a_shared_project_gets_no_home_space_text_from_the_lead(

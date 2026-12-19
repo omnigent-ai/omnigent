@@ -175,6 +175,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         auth_provider: UnifiedAuthProvider | None = None,
         account_store: Any = None,
         mount_factory_gateway: bool = False,
+        space_store: Any = None,
     ) -> httpx.AsyncClient:
         """A server with *features*. Without *authenticated*, it has no sign-in, like a
         local server for one person."""
@@ -208,6 +209,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
             plane=plane,
             mount_factory_gateway=mount_factory_gateway,
+            space_store=space_store,
         )
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         clients.append(client)
@@ -7548,8 +7550,10 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     with recorded_statements(db_uri) as statements:
         moved = await move(off, solo_role, other_id)
     assert moved.status_code == 200, moved.text
-    # An exact real-route SQL budget: the off path reads no session owner.
-    assert len(statements) == 70, statements
+    # An exact real-route SQL budget: the off path reads no session owner. Five are the
+    # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
+    # fresh app, which it then remembers.
+    assert len(statements) == 75, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

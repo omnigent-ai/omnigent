@@ -596,7 +596,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   While a space fills the screen beside a session, **Reply** keeps it there:
   the session's own composer opens in a popover next to the selection (a sheet
   along the bottom on a phone) with the quote added, and each later Reply moves
-  it to the new selection and adds a quote card. It is the session page's
+  it to the new selection and adds a quote card. On a desktop a drag anywhere
+  on its top row (or the arrow keys, from a Move control that shows on keyboard
+  focus) moves it inside the space, to read what's under it; it stays there
+  when reopened, and a double-click on that row or a new Reply puts it back by
+  the selection. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
   the session's. Its host, permission and harness controls show in the Open
   session menu (in the sheet itself on a phone); `/permissions` and

@@ -866,54 +866,55 @@ describe("a role's session settings", () => {
     await within(dialog).findByTestId("factory-team-saved");
   });
 
-  it("offers Codex modes after changing Cost control or Model under Smart Routing", async () => {
-    const routed = identity({
-      agent_id: "ag_codex",
-      session_overrides: { cost_control: "on", permission_mode: "plan" },
-      saved_permission_mode: "plan",
-      effective_harness: null,
-      effective_permission_mode: null,
-      available_permission_modes: [],
-    });
-    const recorded = serve({
-      owned: true,
-      identities: [
-        LEAD,
-        { ...routed, id: "planner", name: "Planner" },
-        { ...routed, id: "editor", name: "Editor" },
-      ],
-    });
-    renderHome();
-    const dialog = await openTeam({ unfold: false });
+  it.each([
+    { setting: "Cost control", role: "Planner", settings: { cost_control: "off" } },
+    { setting: "Model", role: "Editor", settings: { cost_control: "on", model: "new-model" } },
+  ])(
+    "offers Codex modes after changing $setting under Smart Routing",
+    async ({ setting, role, settings }) => {
+      const routed = identity({
+        agent_id: "ag_codex",
+        session_overrides: { cost_control: "on", permission_mode: "plan" },
+        saved_permission_mode: "plan",
+        effective_harness: null,
+        effective_permission_mode: null,
+        available_permission_modes: [],
+      });
+      const recorded = serve({
+        owned: true,
+        identities: [
+          LEAD,
+          { ...routed, id: "planner", name: "Planner" },
+          { ...routed, id: "editor", name: "Editor" },
+        ],
+      });
+      renderHome();
+      const dialog = await openTeam({ unfold: false });
 
-    async function saveCodexMode(settings: Record<string, string>) {
-      const priorWrites = writes(recorded).length;
-      expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeEnabled();
+      pick(dialog, role);
+      await enabledSelect(dialog, "Agent");
+      expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+      if (setting === "Cost control") {
+        await pickOption(dialog, "Cost control", "Off");
+      } else {
+        fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+          target: { value: "new-model" },
+        });
+      }
+
+      expect(await enabledSelect(dialog, "Permission mode")).toBeEnabled();
       expect(dialog).toHaveTextContent('permission_mode: "plan"');
       expect(dialog).not.toHaveTextContent("Effective permission mode: Unavailable");
       expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
       await pickOption(dialog, "Permission mode", "Read Only");
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       await within(dialog).findByTestId("factory-team-saved");
-      expect(writes(recorded)).toHaveLength(priorWrites + 1);
-      expect(JSON.parse(writes(recorded)[priorWrites].body!)).toEqual({
+      expect(writes(recorded)).toHaveLength(1);
+      expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
         session_overrides: { ...settings, permission_mode: "read-only" },
       });
-    }
-
-    pick(dialog, "Planner");
-    await enabledSelect(dialog, "Agent");
-    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
-    await pickOption(dialog, "Cost control", "Off");
-    await saveCodexMode({ cost_control: "off" });
-
-    pick(dialog, "Editor");
-    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
-    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
-      target: { value: "new-model" },
-    });
-    await saveCodexMode({ cost_control: "on", model: "new-model" });
-  });
+    },
+  );
 
   describe("owner permission mode choices", () => {
     const incompatible = {

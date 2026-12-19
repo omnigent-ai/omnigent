@@ -131,6 +131,7 @@ import {
 import { parentIdFromLabels } from "@/lib/sessionHost";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import {
+  appendReplyDraft,
   appendReplyQuote,
   removeReplyQuote,
   restoreReplyDraft,
@@ -336,6 +337,9 @@ export function SideChatPane({
   evenComposerPadding = false,
   transcriptTopInset,
   gridComposer,
+  composerOnly = false,
+  onSent,
+  onSubmission,
 }: {
   childId: string;
   selectionParentId?: string;
@@ -355,6 +359,12 @@ export function SideChatPane({
    * the session's shared draft (tags, review comments) as the full-screen composer does.
    */
   gridComposer?: GridComposerSlots;
+  /** Only the composer, for a popover that replies to the session without its transcript. */
+  composerOnly?: boolean;
+  /** Called after the composer sends or queues a message. */
+  onSent?: () => void;
+  /** Told the stable id of each message the composer sends now. */
+  onSubmission?: (stableId: string) => void;
 }) {
   const pending = isPendingSideChat(childId);
   // A grid cell edits its own composer entry, apart from a sub-agent tab of the same id.
@@ -599,7 +609,8 @@ export function SideChatPane({
   const followSentMessage = useCallback(() => {
     followTail.current = true;
     bottomRef.current?.scrollIntoView({ block: "end" });
-  }, []);
+    onSent?.();
+  }, [onSent]);
 
   const loadFailed = !pending && conversationLoadError !== null && bubbles.length === 0;
   const isEmpty =
@@ -641,6 +652,46 @@ export function SideChatPane({
       }));
     }
   };
+
+  const composerBlock = (!fullSession || !readOnly) && (
+    <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
+      {readOnly ? (
+        <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
+          This side chat has ended and can’t be continued.
+        </p>
+      ) : (
+        <SideChatComposer
+          paneRef={paneRef}
+          fullSession={fullSession}
+          childId={childId}
+          harness={sessionHarness}
+          pendingHarness={pendingHarness}
+          session={session}
+          settingsSession={pending ? draftSource : session}
+          agentId={boundAgentId}
+          responseId={activeResponse?.responseId}
+          interruptReady={interruptReady}
+          busy={showsWorking}
+          pending={pending}
+          starting={starting}
+          onStart={onStart ? startSideChat : undefined}
+          onSend={followSentMessage}
+          onSubmission={onSubmission}
+          gridComposer={gridComposer}
+        />
+      )}
+    </div>
+  );
+
+  if (composerOnly) {
+    return (
+      <SideChatScopes childId={childId}>
+        <div ref={paneRef} className="flex min-h-0 flex-col" data-side-chat-pane="">
+          {composerBlock}
+        </div>
+      </SideChatScopes>
+    );
+  }
 
   return (
     <SideChatScopes childId={childId}>
@@ -787,34 +838,7 @@ export function SideChatPane({
               }}
             />
           )}
-        {(!fullSession || !readOnly) && (
-          <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
-            {readOnly ? (
-              <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
-                This side chat has ended and can’t be continued.
-              </p>
-            ) : (
-              <SideChatComposer
-                paneRef={paneRef}
-                fullSession={fullSession}
-                childId={childId}
-                harness={sessionHarness}
-                pendingHarness={pendingHarness}
-                session={session}
-                settingsSession={pending ? draftSource : session}
-                agentId={boundAgentId}
-                responseId={activeResponse?.responseId}
-                interruptReady={interruptReady}
-                busy={showsWorking}
-                pending={pending}
-                starting={starting}
-                onStart={onStart ? startSideChat : undefined}
-                onSend={followSentMessage}
-                gridComposer={gridComposer}
-              />
-            )}
-          </div>
-        )}
+        {composerBlock}
       </div>
     </SideChatScopes>
   );
@@ -982,6 +1006,7 @@ function SideChatComposer({
   starting,
   onStart,
   onSend,
+  onSubmission,
   gridComposer,
 }: {
   /** The side chat around this composer: typing there after a click comes here. */
@@ -1001,6 +1026,8 @@ function SideChatComposer({
   onStart?: (text: string) => Promise<void>;
   /** Called when a live tab sends or queues a follow-up. */
   onSend: () => void;
+  /** Told the stable id of each message sent now (not queued). */
+  onSubmission?: (stableId: string) => void;
   gridComposer?: GridComposerSlots;
 }) {
   const send = useChatStore((s) => s.send);
@@ -1056,23 +1083,34 @@ function SideChatComposer({
     if (!fullSession || !failedSendDraft) return;
     const current =
       useChatStore.getState().sideChatComposers[composerKey] ?? EMPTY_SIDE_CHAT_COMPOSER;
+    const quotes = current.quotes ?? [];
+    // Quotes added since (a Reply while the send was out) aren't newer typing: they stay after it.
+    const typed = quotes.some((quote) => quote.before.trim() !== "");
     const failed = takeFailedSendDraft(
       childId,
-      !!(current.text.trim() || current.files.length || current.quotes?.length),
+      !!(current.text.trim() || current.files.length || typed),
     );
     if (!failed) return;
     const { accepted, errors } = validateAttachments(failed.files, attachmentPolicy);
     errors.forEach((message) => toast.error(message));
     // A grid cell restores its tags as tokens, as its edit-and-resend does.
     const recalled = gridCell ? recallGridDraft(failed.text) : null;
-    updateComposer(composerKey, () => ({ text: recalled?.text ?? failed.text, files: accepted }));
+    const restoredText = recalled?.text ?? failed.text;
+    const merged =
+      quotes.length > 0
+        ? appendReplyDraft({ quotes: [], text: restoredText }, { quotes, text: "" })
+        : null;
+    updateComposer(composerKey, () => ({ ...(merged ?? { text: restoredText }), files: accepted }));
     if (recalled) setSessionMentions(childId, recalled.mentions);
     // Track the displayed draft for delivery; filtered files require a fresh send ID.
     const entry = conversationRegistry.peek(childId)!;
     const restored = entry.getState().restoredSendDraft;
+    const beforeQuotes = merged
+      ? { restored: merged.quotes[0].before, original: quotes[0].before }
+      : undefined;
     if (restored)
       entry.setState({
-        restoredSendDraft: { ...restored, files: accepted, replyDraft: undefined },
+        restoredSendDraft: { ...restored, files: accepted, replyDraft: undefined, beforeQuotes },
         pendingRetryStableId: errors.length > 0 ? null : entry.getState().pendingRetryStableId,
       });
   }, [
@@ -1092,14 +1130,36 @@ function SideChatComposer({
     const current =
       useChatStore.getState().sideChatComposers[composerKey] ?? EMPTY_SIDE_CHAT_COMPOSER;
     entry!.setState({ restoredSendDraft: null });
-    if (current.quotes?.length) return;
     // A grid cell shows the restored text with its tags as tokens, as it restored it.
     const shown = gridCell ? { ...restored, text: recallGridDraft(restored.text).text } : restored;
+    const [first, ...rest] = current.quotes ?? [];
+    if (first) {
+      // Restored ahead of quotes added since, unchanged: only that part goes, the quotes stay.
+      const placed = restored.beforeQuotes;
+      const sameFiles =
+        current.files.length === restored.files.length &&
+        current.files.every((file) => restored.files.includes(file));
+      if (placed && sameFiles && first.before === placed.restored)
+        updateComposer(composerKey, (draft) => ({
+          ...draft,
+          files: [],
+          quotes: [{ ...first, before: placed.original }, ...rest],
+        }));
+      return;
+    }
     if (
       restoredSendDraftUnchanged(shown, restored.stableId, current.text, current.files, undefined)
     )
       clearComposer(composerKey);
-  }, [fullSession, childId, composerKey, restoredSendDraft, clearComposer, gridCell]);
+  }, [
+    fullSession,
+    childId,
+    composerKey,
+    restoredSendDraft,
+    clearComposer,
+    updateComposer,
+    gridCell,
+  ]);
   const setText = useCallback(
     (next: string) => updateComposer(composerKey, (current) => ({ ...current, text: next })),
     [composerKey, updateComposer],
@@ -1543,6 +1603,7 @@ function SideChatComposer({
     void send(message, agentId, outgoing, {
       pinnedConversationId: childId,
       ...(composed.replyDraft ? { replyDraft: composed.replyDraft } : {}),
+      ...(onSubmission ? { onStableId: onSubmission } : {}),
     }).finally(refreshLabels);
   };
 
