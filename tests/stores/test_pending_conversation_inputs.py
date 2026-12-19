@@ -189,7 +189,11 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri, conver
 
 
 @pytest.mark.parametrize("status", ["in_progress", "failed"])
-def test_factory_receipt_queries_are_absent_from_ordinary_inputs(db_uri, status):
+def test_factory_receipt_queries_are_absent_from_ordinary_inputs(db_uri, status, monkeypatch):
+    # Keep updated_at unchanged so a second boundary cannot add an ORM flush.
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: 1_800_000_000
+    )
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.create_conversation()
     query_counts = []

@@ -32,6 +32,7 @@ from omnigent.planes.api import (
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
 from omnigent.stores.factory_delivery import FactoryDeliveryDeferred, FactoryDeliveryRefused
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 _logger = logging.getLogger(__name__)
 
@@ -127,15 +128,17 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             if inputs is None:
                 return _error(503, "retry", "Turn delivery is unavailable")
             try:
+                label_keys = body.label_keys
+                if label_keys is not None:
+                    label_keys = tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
                 conv = await asyncio.to_thread(
-                    inputs.conversations.get_conversation, session_id, label_keys=body.label_keys
+                    inputs.conversations.get_conversation, session_id, label_keys=label_keys
                 )
-                if (
-                    conv is None
-                    or conv.archived
-                    or conv.agent_id is None
-                    or conv.project_id != body.project_id
-                ):
+                if conv is None or conv.archived or is_session_closed(conv.labels, conv.title):
+                    return _error(
+                        404, "gone", "Session cannot accept this turn", delivery_refused=True
+                    )
+                if conv.agent_id is None or conv.project_id != body.project_id:
                     return _error(404, "gone", "Session cannot accept this turn")
                 factory = getattr(session_app.state, "factory", None)
                 # The runtime resolves this project's owner, including shared-session policy.

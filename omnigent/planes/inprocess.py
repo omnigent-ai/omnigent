@@ -37,7 +37,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
 from omnigent.stores.factory_delivery import FactoryDeliveryDeferred, FactoryDeliveryRefused
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 _logger = logging.getLogger(__name__)
 
@@ -116,10 +116,15 @@ class InProcessTurnDelivery:
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
             return None
+        label_keys = request.label_keys
+        if label_keys is not None:
+            label_keys = tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
         conv = await asyncio.to_thread(
-            self._inputs.conversations.get_conversation, session_id, label_keys=request.label_keys
+            self._inputs.conversations.get_conversation, session_id, label_keys=label_keys
         )
-        if conv is None or conv.project_id != request.project_id:
+        if conv is None or conv.archived or is_session_closed(conv.labels, conv.title):
+            return False
+        if conv.project_id != request.project_id:
             return None
         try:
             return await deliver_turn(

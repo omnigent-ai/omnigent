@@ -5497,6 +5497,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if label_change is not None and items[0].stable_id not in deduped_by_id:
                     self._apply_label_change(session, conversation_id, label_change)
                 if all(item.stable_id in deduped_by_id for item in items):
+                    # Verified retries need no claim transition: the input is already saved.
                     # Pure duplicate re-post: nothing inserts, so leave
                     # ``updated_at`` and the position counter untouched — a
                     # retry must not make an old conversation look active.
@@ -5509,7 +5510,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ]
 
             if delivery_claim is not None:
-                # Lock order: destination conversation, then worker receipt label.
+                # Lock order: destination conversation, then per-conversation claim label.
                 # Re-pinning locks only the label; it never locks the destination.
                 changed = cast(
                     "CursorResult[Any]",

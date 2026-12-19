@@ -77,10 +77,11 @@ FIXTURE_HASHES = {
         ("offline", None, 503, 0),
         ("stored-decode", None, 503, 0),
         ("other-project", None, 404, 0),
-        ("archived", None, 404, 0),
+        ("archived", False, 404, 0),
+        ("closed", False, 404, 0),
         ("no-agent", None, 404, 0),
         ("other-workspace", None, 404, 0),
-        ("missing", None, 404, 0),
+        ("missing", False, 404, 0),
     ],
 )
 async def test_delivery_acceptance_grid(
@@ -103,6 +104,8 @@ async def test_delivery_acceptance_grid(
         )
         if target == "archived":
             store.update_conversation(conv.id, archived=True)
+        if target == "closed":
+            store.set_labels(conv.id, {"omnigent.closed": "true"})
         if target in {"remote", "claim", "lost-claim"} or target.startswith("collision-"):
             store.touch_runner_liveness(["plane-runner"], int(time.time()))
         if target == "stored-decode":
@@ -118,7 +121,7 @@ async def test_delivery_acceptance_grid(
         app.state.session_inputs = inputs
         app.state.tunnel_registry = (
             {"plane-runner": object()}
-            if target in ("local", "other-project", "archived", "no-agent")
+            if target in ("local", "other-project", "archived", "closed", "no-agent")
             else {}
         )
         SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
@@ -130,6 +133,7 @@ async def test_delivery_acceptance_grid(
             text="A saved turn",
             user_id=None,
             automatic="ticket_update",
+            label_keys=() if target == "closed" else None,
         )
         source = None
         pin = f"{request.stable_id}:{conv.id}"
@@ -159,6 +163,9 @@ async def test_delivery_acceptance_grid(
                     token=TOKEN,
                     transport=httpx.ASGITransport(app=internal, raise_app_exceptions=False),
                 )
+                if target == "other-workspace":
+                    # HTTP resolves the session inside the requested workspace.
+                    expected = False
             else:
                 delivery = InProcessTurnDelivery(app, inputs)
             if form == "inprocess" and target == "stored-decode":
@@ -237,7 +244,12 @@ async def test_delivery_acceptance_grid(
                         response.json()["code"]
                         == {404: "gone", 422: "invalid", 503: "retry"}[status]
                     )
-                    if status == 422:
+                    if status == 422 or target in {
+                        "archived",
+                        "closed",
+                        "missing",
+                        "other-workspace",
+                    }:
                         assert response.json()["delivery_refused"] is True
             pending = store.list_pending_inputs(conv.id)
             assert len(pending) == pending_count

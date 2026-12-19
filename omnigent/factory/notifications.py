@@ -1422,11 +1422,9 @@ class FactoryNotifications:
         route = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
         current = route.get("current")
         if current:
-            tier = await asyncio.to_thread(self._route_deliveries, project, current)
-            if tier is None:
-                return None
+            # Resume the reservation before resolving its unfinished recipients.
             plan = _Plan(
-                [tier],
+                [[]],
                 automatic=current["automatic"],
                 relay=current["relay"],
                 hold=current["hold"],
@@ -1446,7 +1444,7 @@ class FactoryNotifications:
             return event, NOTIFICATION_SKIPPED
         tiers = iter(plan.tiers)
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
-            if not tier:
+            if not tier and not current:
                 continue
             proposed = {
                 "deliveries": [
@@ -1471,13 +1469,23 @@ class FactoryNotifications:
             current = route.get("current")
             if not current:
                 continue
-            frozen_tier = await asyncio.to_thread(self._route_deliveries, project, current, tier)
-            if frozen_tier is None:
-                return None
-            tier = frozen_tier
-            if event.kind == "comment" and event.actor.session_id is None and tier:
+            known = route.get("done", {})
+            tier, outcomes = await asyncio.to_thread(
+                self._route_deliveries, project, current, known, tier
+            )
+            taken = {
+                item["session"]
+                for item in current["deliveries"]
+                if known.get(item["session"]) is True
+            }
+            if event.kind == "comment" and event.actor.session_id is None and (tier or taken):
                 # Claim router comments too, so a concurrent pair cannot also own them.
-                workers = [delivery.session.id for delivery in tier if delivery.worker]
+                workers = [
+                    item["session"]
+                    for item in current["deliveries"]
+                    if item["worker"]
+                    and outcomes.get(item["session"], known.get(item["session"])) is not False
+                ]
                 claimed_state = (
                     NOTIFICATION_HANDOFF_PENDING if workers else NOTIFICATION_ROUTER_PENDING
                 )
@@ -1490,21 +1498,14 @@ class FactoryNotifications:
                 if not handoff_started:
                     return None
                 event = replace(event, notification_state=claimed_state)
-            taken: list[_Delivery] = []
-            outcomes: dict[str, bool] = {}
             pending = False
             for delivery in tier:
                 if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
                     return None
                 stable_id = delivery_id(event, delivery.session.id)
-                known = route.get("done", {}).get(delivery.session.id)
-                if known is not None:
-                    if known:
-                        taken.append(delivery)
-                    continue
                 if stable_id in self._held_deliveries:
                     # Accepted on an earlier pass while the event was held.
-                    taken.append(delivery)
+                    taken.add(delivery.session.id)
                     continue
                 attempt = asyncio.create_task(
                     self._deliver(
@@ -1548,7 +1549,7 @@ class FactoryNotifications:
                 else:
                     outcomes[delivery.session.id] = accepted
                     if accepted:
-                        taken.append(delivery)
+                        taken.add(delivery.session.id)
                         if current["relay"]:
                             self._record_relay(event)
                         if current["hold"]:
@@ -1572,7 +1573,9 @@ class FactoryNotifications:
                 return None
             if taken:
                 person = event.kind == "comment" and event.actor.session_id is None
-                worker = person and any(delivery.worker for delivery in taken)
+                worker = person and any(
+                    item["worker"] and item["session"] in taken for item in current["deliveries"]
+                )
                 return event, NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
         done = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {}).get("done", {})
         if any(done.values()) and not plan.hold:
@@ -1580,19 +1583,27 @@ class FactoryNotifications:
         return None
 
     def _route_deliveries(
-        self, project: Project, route: dict[str, Any], proposed: list[_Delivery] | None = None
-    ) -> list[_Delivery] | None:
+        self,
+        project: Project,
+        route: dict[str, Any],
+        done: dict[str, bool],
+        proposed: list[_Delivery] | None = None,
+    ) -> tuple[list[_Delivery], dict[str, bool]]:
         """Resolve frozen recipients without consulting their current roles or routing."""
         sessions = {delivery.session.id: delivery.session for delivery in proposed or []}
         deliveries = []
+        outcomes = {}
         for item in route["deliveries"]:
+            if item["session"] in done:
+                continue
             session = sessions.get(item["session"]) or self._runtime.project_session(
                 project, item["session"]
             )
             if session is None:
-                return None
-            deliveries.append(_Delivery(session, item["text"], item["worker"]))
-        return deliveries
+                outcomes[item["session"]] = False
+            else:
+                deliveries.append(_Delivery(session, item["text"], item["worker"]))
+        return deliveries, outcomes
 
     async def _expired_handoff(
         self, project: Project, event: TicketEvent | PendingNotification

@@ -3362,7 +3362,9 @@ async def test_outbox_lease_race_and_live_off_handover(board: _Board, db_uri: st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interruption", ["none", "route-move", "native-skip"])
+@pytest.mark.parametrize(
+    "interruption", ["none", "route-move", "native-skip", "closed-recipient", "done-recipient"]
+)
 async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
     board: _Board, interruption: str
 ) -> None:
@@ -3381,6 +3383,7 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
         state=SimpleNamespace(host_sharded=True, feature_flags=board.flags, tunnel_registry={})
     )
     delivery = InProcessTurnDelivery(app, inputs)
+    lost_ack = interruption in {"route-move", "native-skip"}
     acknowledgements = 0
     first_saved, release_ack = asyncio.Event(), asyncio.Event()
 
@@ -3398,7 +3401,7 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
             ),
         )
         acknowledgements += 1
-        if interruption != "none" and acknowledgements == 1:
+        if lost_ack and acknowledgements == 1:
             first_saved.set()
             await release_ack.wait()
             return None
@@ -3407,7 +3410,41 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
     current = FactoryNotifications(board.factory, deliver, elect_scanner=lambda: True)
     legacy = FactoryNotifications(board.factory, deliver)
     try:
-        if interruption != "none":
+        live = None
+        if interruption in {"closed-recipient", "done-recipient"}:
+            live = board.conversations.create_conversation(
+                project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="outbox-runner"
+            ).id
+            board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
+            [event] = [
+                event
+                for event in board.factory.tickets.list_events(project.id, ticket).items
+                if event.kind == "comment"
+            ]
+            route = {
+                "deliveries": [
+                    {"session": session_id, "text": "Frozen turn", "worker": False}
+                    for session_id in (lead, live)
+                ],
+                "automatic": "ticket_update",
+                "relay": False,
+                "hold": False,
+            }
+            event = board.factory.tickets.reserve_notification_route(event, route)
+            assert event is not None
+            if interruption == "done-recipient":
+                assert await deliver(
+                    board.conversations.get_conversation(lead),
+                    "Frozen turn",
+                    actor=TurnActor(OWNER),
+                    stable_id=delivery_id(event, lead),
+                    automatic="ticket_update",
+                )
+                assert board.factory.tickets.record_notification_route_outcomes(
+                    event, route, {lead: True}, pending=True
+                )
+            board.conversations.set_labels(lead, {"omnigent.closed": "true"})
+        if lost_ack:
             first_owner = asyncio.create_task(current._run_owned_pass())
             try:
                 await asyncio.wait_for(first_saved.wait(), budget(5))
@@ -3453,10 +3490,17 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
         else:
             await asyncio.gather(current._run_owned_pass(), legacy.run_pass())
         await legacy.run_pass()
-        if interruption != "none":
+        if lost_ack:
             assert acknowledgements == 2
         pending = board.conversations.list_pending_inputs(lead)
-        if interruption == "native-skip":
+        if live is not None:
+            assert len(board.conversations.list_pending_inputs(live)) == 1
+            assert len(pending) == (1 if interruption == "done-recipient" else 0)
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+            settled = board.factory.tickets.notification_event(event)
+            done = settled.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]["done"]
+            assert done == {lead: interruption == "done-recipient", live: True}
+        elif interruption == "native-skip":
             assert pending == []
             assert len(board.conversations.list_items(lead).data) == 2
         else:
