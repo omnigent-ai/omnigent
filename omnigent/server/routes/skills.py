@@ -39,6 +39,9 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store import PermissionStore
 
 _SKILLS_TIMEOUT_S = 15.0
+_BUNDLE_UNREADABLE_WARNING = (
+    "Some agent skills may be missing: the host could not read this session's agent bundle"
+)
 _logger = logging.getLogger(__name__)
 
 
@@ -167,6 +170,13 @@ def create_skills_router(
             and triggers_available is not None
             and triggers_available()
         )
+        # The skills a feature offers this session alone, e.g. a Factory Lead's
+        # ``setup-project``. An older host's runner doesn't keep them, so it lists none.
+        session_skills = (
+            sorted(await asyncio.to_thread(current_session_skills, conv))
+            if conv is not None and CAP_SESSION_SKILLS in conn.hello.capabilities
+            else []
+        )
         result = await request_host_skills(
             host_registry=host_registry,
             host_conn=conn,
@@ -179,15 +189,10 @@ def create_skills_router(
             skills_filter=spec.skills_filter if spec is not None else "all",
             workflows_enabled=workflows_enabled,
             session_triggers_enabled=session_triggers_enabled,
-            # The skills a feature offers this session alone, e.g. a Factory Lead's
-            # ``setup-project``. An older host's runner doesn't keep them, so it lists none.
-            session_skills=(
-                sorted(await asyncio.to_thread(current_session_skills, conv))
-                if conv is not None and CAP_SESSION_SKILLS in conn.hello.capabilities
-                else []
-            ),
+            session_skills=session_skills,
         )
         requested_session_id = session_id
+        fallback_warnings: list[str] = []
         if (
             session_agent is not None
             and result.status == "failed"
@@ -206,6 +211,7 @@ def create_skills_router(
                 )
                 harness_kind = spec.executor.harness_kind
                 requested_session_id = None
+                fallback_warnings.append(_BUNDLE_UNREADABLE_WARNING)
                 result = await request_host_skills(
                     host_registry=host_registry,
                     host_conn=conn,
@@ -259,13 +265,14 @@ def create_skills_router(
                 framework_spec,
                 workflows_enabled=workflows_enabled,
                 session_triggers_enabled=session_triggers_enabled,
+                session_skills=frozenset(session_skills),
             )
             skills += [
                 SkillSummary(name=skill.name, description=skill.description)
                 for skill in bundled
                 if skill.user_invocable and skill.name not in listed
             ]
-        return SkillsResponse(skills=skills, warnings=result.warnings)
+        return SkillsResponse(skills=skills, warnings=[*result.warnings, *fallback_warnings])
 
     return router
 
@@ -287,7 +294,7 @@ async def _load_session_spec(
         loaded = await asyncio.to_thread(
             agent_cache.load, agent.id, agent.bundle_location, expand_env=agent.operator_authored
         )
-    except Exception:  # noqa: BLE001
+    except Exception:
         # The fallback is best effort: any failure keeps the host's error instead of a 500.
         _logger.warning("could not load agent %s for skill discovery", agent.id, exc_info=True)
         return None

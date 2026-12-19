@@ -219,6 +219,8 @@ async def test_session_catalog_survives_failed_host_bundle_read(
     app, _, conn, conv, agent, _ = skills_app
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    conn.hello.capabilities = [CAP_SESSION_SKILLS]
+    monkeypatch.setattr(session_instructions, "_providers", [_OffersSetupProject(conv.id)])
     workspace = tmp_path / "workspace"
     (workspace / ".claude" / "skills" / "repo-skill").mkdir(parents=True)
     (workspace / ".claude" / "skills" / "repo-skill" / "SKILL.md").write_text(
@@ -245,7 +247,7 @@ async def test_session_catalog_survives_failed_host_bundle_read(
         params, headers = {"session_id": conv.id}, {"x-test-user": "editor"}
         healthy = asyncio.create_task(client.get("/v1/skills", params=params, headers=headers))
         answer_from_host(await _next_skills_frame(conn), bundle)
-        expected = (await healthy).json()["skills"]
+        expected = (await healthy).json()
 
         redirected = asyncio.create_task(client.get("/v1/skills", params=params, headers=headers))
         login_redirect = httpx.Response(
@@ -275,8 +277,18 @@ async def test_session_catalog_survives_failed_host_bundle_read(
         ["repo-skill"] if conv.sub_agent_name else "all",
     )
     assert response.status_code == 200
-    assert [skill["name"] for skill in expected] == [bundled_skill, "repo-skill"]
-    assert response.json()["skills"] == expected
+    assert [skill["name"] for skill in expected["skills"]] == [
+        bundled_skill,
+        "repo-skill",
+        "setup-project",
+    ]
+    assert expected["warnings"] == []
+    assert response.json() == {
+        "skills": expected["skills"],
+        "warnings": [
+            "Some agent skills may be missing: the host could not read this session's agent bundle"
+        ],
+    }
     assert conn.outbound_queue.empty()
     assert not conn.pending_skills
 
