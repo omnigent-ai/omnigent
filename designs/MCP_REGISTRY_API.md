@@ -89,8 +89,13 @@ Example catalog entry:
 ```
 
 `auth` is `none`, `bearer`, `oauth`, `github` or `databricks`. `connected` means a
-connection record exists (or auth is unnecessary), not that all tool calls will
-succeed. The test endpoint lists tools; it does not prove invocation permissions.
+connection record exists and is not marked signed out (or auth is unnecessary), not
+that all tool calls will succeed. With the default-off `mcp_grant_status_check`
+feature flag on, the catalog also refreshes an OAuth grant whose access token has
+expired, waiting at most 5 seconds; a refresh still running after that keeps the
+stored state. With the flag off, the catalog reads stored metadata only: no grant
+is decrypted and no provider is contacted. The test endpoint lists tools; it does
+not prove invocation permissions.
 No URLs, access tokens or refresh tokens are returned. Bearer tokens must be
 nonempty, at most 16,000 characters and contain no whitespace.
 
@@ -204,7 +209,27 @@ TEXT limit of 65,535 bytes, checked before writing. Other databases retain their
 existing capacity. Failed updates retain the previous grant.
 OAuth connection failures return to the UI as sign-in errors, with the storage-limit
 diagnosis in the server log. A refresh response that omits a refresh token or returns
-null keeps the existing refresh token.
+null keeps the existing refresh token. Only a refresh the provider refuses with an
+explicit `invalid_grant` error (HTTP 400 or 401) signs the account out: the grant
+row is kept with a `signed_out_at` marker in its metadata, so the account shows as
+disconnected until the user signs in again, while an older replica's unconditional
+refresh write or a reconnect clears the marker. Other failures, including a bare
+400 or 401 with no `invalid_grant` body, keep the grant connected. When the MCP
+server returns HTTP 401 for an unexpired access token, the registry refreshes it once
+without retrying the call, and concurrent rejections of the same token share that
+refresh.
+
+Server replicas share each refresh too. Before refreshing, a replica writes a
+`refresh_claim` (a random id and an expiry 60 seconds out) into the grant's metadata
+with a write that succeeds only while the metadata is what it read, so exactly one
+replica claims it. Every connect and refresh save also writes a fresh `grant_id`,
+so a reconnect's metadata never equals the grant it replaced and a stale claim
+cannot land on it. The claimant saves the new tokens, or the signed-out marker for
+a refused grant, and clears the claim with the same kind of write, shielded from
+caller cancellation so a rotated refresh token is not lost. Other replicas re-read
+the grant's metadata every half second, for up to 25 seconds, decrypting only once
+the claim clears. A failed refresh clears its claim; a crashed replica's claim
+expires. One token exchange is bounded at 30 seconds overall, inside the claim.
 
 ## Sessions the server creates
 
