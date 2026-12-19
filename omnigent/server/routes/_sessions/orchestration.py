@@ -6945,6 +6945,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     conversation_store: ConversationStore,
     request: Any = None,
     unattended: bool = False,
+    before_wake: Callable[[], Awaitable[None]] | None = None,
     launch_wait_s: float | None = None,
 ) -> bool:
     """
@@ -6963,6 +6964,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param request: The client request that triggered the wake, or ``None``.
     :param unattended: Whether no user is waiting on the wake; see
         :func:`_maybe_relaunch_managed_sandbox`.
+    :param before_wake: Awaited once a wake is needed, before any tunnel is torn
+        down; it can refuse the wake by raising.
     :param launch_wait_s: How long to wait for the wake before raising 503, or ``None``
         for the rendezvous budget. The wake keeps running after the wait ends.
     :returns: ``True`` when a managed wake ran and settled.
@@ -7007,6 +7010,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         and not runner_tunnel_stale
     ):
         return False
+    if before_wake is not None:
+        await before_wake()
 
     if host_registry is not None:
         host_registry.deregister(conv.host_id)
@@ -7049,6 +7054,7 @@ async def ensure_runner_connected(
     raise_host_refusal: bool = False,
     request: Any = None,
     unattended: bool = False,
+    agent: Agent | None = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Bring a wakeable session's runner online for out-of-band resource access.
@@ -7114,6 +7120,18 @@ async def ensure_runner_connected(
     )
     if runner_client is not None:
         return runner_client, conv
+
+    if request is not None:
+        from omnigent.server.routes._sessions.helpers import require_session_harness_admitted
+
+        # Waking or relaunching the runner can start the session's harness (a native
+        # session's runner opens its CLI on start), so a request admits it first. A
+        # live runner above stays reachable for resource access.
+        await require_session_harness_admitted(
+            request,
+            conv,
+            agent=agent if agent is not None and agent.id == conv.agent_id else None,
+        )
 
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
@@ -7319,6 +7337,8 @@ async def _recover_side_chat_runner_via_source(
     user_id: str | None,
     permission_store: PermissionStore | None,
     raise_host_refusal: bool = False,
+    source: Conversation | None = None,
+    source_agent: Agent | None = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Rebind a side chat whose shared runner is gone to its source's live runner.
@@ -7330,7 +7350,9 @@ async def _recover_side_chat_runner_via_source(
     preserved. The caller must initialize the side chat on the returned
     runner. Recovery requires edit access to the source and, like an explicit
     runner attach, ownership when acquiring a runner. A native side chat may
-    reuse its existing live runner without acquiring it again.
+    reuse its existing live runner without acquiring it again. *source* is the
+    source session when the caller already read it in this request; it seeds
+    the first attempt, and later attempts still read it fresh.
     """
     source_id = _side_chat_source_id(side_chat)
     if source_id is None:
@@ -7338,7 +7360,8 @@ async def _recover_side_chat_runner_via_source(
     if request is not None:
         await require_session_scope(request, source_id)
     native_side_chat = _is_codex_native_subagent(side_chat)
-    source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+    if source is None or source.id != source_id:
+        source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
     if source is None:
         return None, side_chat
     if not await _may_edit_side_chat_source(
@@ -7350,6 +7373,9 @@ async def _recover_side_chat_runner_via_source(
     ):
         return None, side_chat
     original_source_runner_id = source.runner_id
+    seeded_source_agent = (
+        source_agent if source_agent is not None and source_agent.id == source.agent_id else None
+    )
     for _ in range(_SIDE_CHAT_RECOVERY_ATTEMPTS):
         # Checked per attempt: a retry's fresh source row can name another host.
         if (
@@ -7370,6 +7396,16 @@ async def _recover_side_chat_runner_via_source(
             source_client = await _get_runner_client(source_id, runner_router, conversation=source)
         reuse_existing = source_client is not None
         if not reuse_existing:
+            if request is not None:
+                from omnigent.server.routes._sessions.helpers import (
+                    require_session_harness_admitted,
+                )
+
+                # Recovery may relaunch the source's runner, so the source itself is
+                # admitted: an allowed side chat cannot start a disallowed source.
+                await require_session_harness_admitted(request, source, agent=seeded_source_agent)
+                # Later attempts read the source again, so the seed applies once.
+                seeded_source_agent = None
             source_client, source = await ensure_runner_connected(
                 session_id=source_id,
                 conv=source,
@@ -9395,6 +9431,138 @@ async def _record_turn_actor(
         )
 
 
+async def _route_auto_message(
+    session_id: str,
+    conv: Conversation,
+    body: SessionEventInput,
+    runner_client: httpx.AsyncClient,
+    *,
+    allowed_harnesses: frozenset[str],
+    host_store: HostStore | None,
+    fallback_harness: str | None,
+) -> tuple[str | None, str | None, dict[str, Any] | None, str | None]:
+    """Route an ``auto`` session's text message and admit the harness it picks.
+
+    Makes the routing provider call, so callers run it only once the message is
+    their own: after a startup-input claim, or on the non-claiming path.
+    """
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.server.server_config import require_harness_in_allowlist
+    from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES, route_session_harness
+
+    auto_candidates = tuple(
+        h for h in _AUTO_ROUTING_HARNESSES if (canonicalize_harness(h) or h) in allowed_harnesses
+    )
+    auto_backed = _gateway_backed(await _session_routing_host(conv, host_store), auto_candidates)
+    result = await route_session_harness(
+        _extract_user_text_for_routing(body),
+        session_id=session_id,
+        catalog_session_id=conv.parent_conversation_id,
+        harness_candidates=auto_candidates,
+        runner_client=runner_client,
+        gateway_backed=auto_backed,
+        allow_static_fallback=auto_backed,
+    )
+    chosen = result[0]
+    if chosen is not None:
+        require_harness_in_allowlist(allowed_harnesses, chosen)
+    else:
+        require_harness_in_allowlist(allowed_harnesses, fallback_harness)
+    return result
+
+
+async def _preflight_auto_harness(
+    session_id: str,
+    conv: Conversation,
+    body: SessionEventInput,
+    runner_client: httpx.AsyncClient,
+    *,
+    allowed_harnesses: frozenset[str],
+    host_store: HostStore | None = None,
+    known_fallback_harness: str | None = None,
+    route: bool = True,
+) -> tuple[
+    Conversation,
+    tuple[str | None, str | None, dict[str, Any] | None, str | None] | None,
+    bool,
+    str | None,
+]:
+    """Validate an unresolved ``auto`` session's first message against *allowed_harnesses*.
+
+    The read-only checks run before persisting input or claiming a startup input,
+    so a disallowed fallback fails cleanly without mutating history or leaving a
+    queued startup input stuck in ``incomplete``. Routing calls out to the provider,
+    so a caller that claims a startup input passes ``route=False`` and runs
+    :func:`_route_auto_message` after its claim succeeds. Also returns the declared
+    fallback harness it resolved, so later checks in the same dispatch don't resolve
+    it again.
+    """
+    import dataclasses
+
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.server.server_config import require_harness_in_allowlist
+    from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+    auto_candidates = tuple(
+        h for h in _AUTO_ROUTING_HARNESSES if (canonicalize_harness(h) or h) in allowed_harnesses
+    )
+    if not auto_candidates:
+        raise OmnigentError(
+            "No harness allowed on this server is available for auto harness selection",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    fallback_harness = (
+        known_fallback_harness
+        if known_fallback_harness is not None
+        else await asyncio.to_thread(
+            _resolve_harness, dataclasses.replace(conv, harness_override=None)
+        )
+    )
+    if _extract_user_text_for_routing(body):
+        if not route:
+            return conv, None, False, fallback_harness
+        result = await _route_auto_message(
+            session_id,
+            conv,
+            body,
+            runner_client,
+            allowed_harnesses=allowed_harnesses,
+            host_store=host_store,
+            fallback_harness=fallback_harness,
+        )
+        return conv, result, True, fallback_harness
+
+    # Image-only or other textless first message skips routing and runs on the
+    # agent's concrete declared harness; keep preflight read-only so an unclaimed
+    # startup input never mutates persisted routing state before claim succeeds.
+    require_harness_in_allowlist(allowed_harnesses, fallback_harness)
+    return conv, None, False, fallback_harness
+
+
+def _allowed_child_routing_candidates(
+    child_harness: str | None, allowed_harnesses: frozenset[str]
+) -> tuple[str, ...]:
+    """The harnesses a routed child turn may land on under the allowlist.
+
+    A pinned child is offered only its own harness; an unpinned one any native
+    auto-routing harness. Either set is narrowed to *allowed_harnesses*.
+
+    :raises OmnigentError: ``INVALID_INPUT`` (HTTP 400) when none is allowed.
+    """
+    from omnigent.server.server_config import _normalize_harness_id
+    from omnigent.server.smart_routing import AUTO_NATIVE_ROUTING_HARNESSES
+
+    pinned = child_harness is not None and child_harness != "auto"
+    base = (child_harness,) if pinned else AUTO_NATIVE_ROUTING_HARNESSES
+    candidates = tuple(h for h in base if _normalize_harness_id(h) in allowed_harnesses)
+    if not candidates:
+        raise OmnigentError(
+            "No harness allowed on this server is available for child harness routing",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return candidates
+
+
 async def _forward_event_to_runner(
     session_id: str,
     conv: Conversation,
@@ -9410,6 +9578,12 @@ async def _forward_event_to_runner(
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
     sender_context: bool = False,
+    allowed_harnesses: frozenset[str] | None = None,
+    prefetched_auto_result: (
+        tuple[str | None, str | None, dict[str, Any] | None, str | None] | None
+    ) = None,
+    prefetched_auto_ran: bool = False,
+    validated_declared_harness: str | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9469,6 +9643,67 @@ async def _forward_event_to_runner(
                 conversation_store.append, session_id, [replacement]
             )
         return persisted
+
+    # Pre-resolve and validate unresolved auto-harness messages BEFORE persisting
+    # the user message so a rejected turn never leaves an orphaned item in history
+    # and image-only (no-text) messages cannot bypass an active allowlist.
+    _prefetched_auto_result = prefetched_auto_result
+    _prefetched_auto_ran = prefetched_auto_ran
+    # The session's declared harness (ignoring an ``auto`` override), as the
+    # dispatch already resolved and validated it; reused below instead of
+    # resolving the same conversation again.
+    _declared_harness = validated_declared_harness
+    if (
+        not _prefetched_auto_ran
+        and conv.harness_override == "auto"
+        and body.type == "message"
+        and allowed_harnesses is not None
+    ):
+        (
+            conv,
+            _prefetched_auto_result,
+            _prefetched_auto_ran,
+            _declared_harness,
+        ) = await _preflight_auto_harness(
+            session_id,
+            conv,
+            body,
+            runner_client,
+            allowed_harnesses=allowed_harnesses,
+            host_store=host_store,
+            known_fallback_harness=_declared_harness,
+        )
+
+    # Under an allowlist, a child turn its parent routes needs an allowed candidate
+    # harness. Refuse one without any before the message is saved, so the refused
+    # turn leaves nothing behind. The reads here are reused by the routing below.
+    _child_routing_prechecked = (
+        allowed_harnesses is not None
+        and body.type == "message"
+        and conv.parent_conversation_id is not None
+        and conv.harness_override != "auto"
+        and not conv.labels.get(ROUTING_DECISION_LABEL_KEY)
+        and bool(_extract_user_text_for_routing(body))
+    )
+    _prechecked_parent: Conversation | None = None
+    _prechecked_child_harness: str | None = None
+    if _child_routing_prechecked:
+        assert allowed_harnesses is not None and conv.parent_conversation_id is not None
+        _prechecked_parent = await asyncio.to_thread(
+            conversation_store.get_conversation, conv.parent_conversation_id
+        )
+        # Dispatch already resolved and admitted this harness off the loop.
+        _prechecked_child_harness = (
+            _declared_harness
+            if _declared_harness is not None
+            else await asyncio.to_thread(_resolve_harness, conv)
+        )
+        if (
+            _prechecked_parent is not None
+            and subagent_routing_enabled(_prechecked_parent.subagent_routing_override)
+            and _prechecked_child_harness != "genie"
+        ):
+            _allowed_child_routing_candidates(_prechecked_child_harness, allowed_harnesses)
 
     # Run controls wait for routing and a fresh guard before entering replayable history.
     persisted_items = await persist_input() if body.workflow_run_id is None else None
@@ -9619,30 +9854,70 @@ async def _forward_event_to_runner(
     # The resolved harness, read back at card-emission time below.
     _auto_harness: str | None = None
     if conv.harness_override == "auto" and body.type == "message":
+        import dataclasses
+
+        from omnigent.harness_aliases import canonicalize_harness
+        from omnigent.server.server_config import require_harness_in_allowlist
         from omnigent.server.smart_routing import (
             _AUTO_ROUTING_HARNESSES,
             route_session_harness,
         )
 
+        _auto_candidates = (
+            _AUTO_ROUTING_HARNESSES
+            if allowed_harnesses is None
+            else tuple(
+                h
+                for h in _AUTO_ROUTING_HARNESSES
+                if (canonicalize_harness(h) or h) in allowed_harnesses
+            )
+        )
+        if allowed_harnesses is not None and not _auto_candidates:
+            raise OmnigentError(
+                "No harness allowed on this server is available for auto harness selection",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
         _auto_text = _extract_user_text_for_routing(body)
         if _auto_text:
             _auto_resolved_this_turn = True
-            # The router may land this session on any auto-routing harness, so
-            # every one of them must be gateway-backed for the workspace router
-            # to serve the pick; otherwise the built-in judge does.
-            _auto_backed = _gateway_backed(
-                await _session_routing_host(conv, host_store), _AUTO_ROUTING_HARNESSES
-            )
-            # For a forced-auto child, route against the parent's catalog (full
-            # spawnable-worker map) rather than the child's leaf "self" catalog.
-            _auto_harness, _auto_model, _auto_verdict, _auto_error = await route_session_harness(
-                _auto_text,
-                session_id=session_id,
-                catalog_session_id=conv.parent_conversation_id,
-                runner_client=runner_client,
-                gateway_backed=_auto_backed,
-                allow_static_fallback=_auto_backed,
-            )
+            if _prefetched_auto_ran and _prefetched_auto_result is not None:
+                _auto_harness, _auto_model, _auto_verdict, _auto_error = _prefetched_auto_result
+            else:
+                # The router may land this session on any auto-routing harness, so
+                # every one of them must be gateway-backed for the workspace router
+                # to serve the pick; otherwise the built-in judge does.
+                _auto_backed = _gateway_backed(
+                    await _session_routing_host(conv, host_store), _auto_candidates
+                )
+                # For a forced-auto child, route against the parent's catalog (full
+                # spawnable-worker map) rather than the child's leaf "self" catalog.
+                (
+                    _auto_harness,
+                    _auto_model,
+                    _auto_verdict,
+                    _auto_error,
+                ) = await route_session_harness(
+                    _auto_text,
+                    session_id=session_id,
+                    catalog_session_id=conv.parent_conversation_id,
+                    harness_candidates=_auto_candidates if allowed_harnesses is not None else None,
+                    runner_client=runner_client,
+                    gateway_backed=_auto_backed,
+                    allow_static_fallback=_auto_backed,
+                )
+            if allowed_harnesses is not None:
+                if _auto_harness is not None:
+                    require_harness_in_allowlist(allowed_harnesses, _auto_harness)
+                else:
+                    fallback_harness = (
+                        _declared_harness
+                        if _declared_harness is not None
+                        else await asyncio.to_thread(
+                            _resolve_harness, dataclasses.replace(conv, harness_override=None)
+                        )
+                    )
+                    require_harness_in_allowlist(allowed_harnesses, fallback_harness)
             try:
                 # Always clear the "auto" sentinel even when routing
                 # returned no harness (unavailable/failed) so the branch
@@ -9690,8 +9965,12 @@ async def _forward_event_to_runner(
     _parent_routing_on = False
     _parent_conv: Conversation | None = None
     if conv.parent_conversation_id is not None:
-        _parent_conv = await asyncio.to_thread(
-            conversation_store.get_conversation, conv.parent_conversation_id
+        _parent_conv = (
+            _prechecked_parent
+            if _child_routing_prechecked
+            else await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id
+            )
         )
         _parent_routing_on = _parent_conv is not None and subagent_routing_enabled(
             _parent_conv.subagent_routing_override
@@ -9700,7 +9979,9 @@ async def _forward_event_to_runner(
     _routing_enabled = (
         (conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None)
         or _parent_routing_on
-    ) and _resolve_harness(conv) != "genie"
+    ) and (
+        _prechecked_child_harness if _child_routing_prechecked else _resolve_harness(conv)
+    ) != "genie"
     _routed_model: str | None = None
     _routed_harness: str | None = None
     _verdict: dict[str, Any] | None = None
@@ -9761,7 +10042,11 @@ async def _forward_event_to_runner(
                 # brain's claude family and a claude worker the codex family;
                 # under an auto parent it dropped the restriction entirely, so
                 # a pi child could be handed a codex verdict it then ran pi on.
-                _child_harness = _resolve_harness(conv)
+                _child_harness = (
+                    _prechecked_child_harness
+                    if _child_routing_prechecked
+                    else _resolve_harness(conv)
+                )
                 _child_pinned = _child_harness is not None and _child_harness != "auto"
                 _child_family = harness_family(_child_harness) if _child_pinned else None
                 # A single-harness candidate set is the honest offer for a
@@ -9770,11 +10055,21 @@ async def _forward_event_to_runner(
                 # offered SDK ``codex``), and it cannot narrow a harness whose
                 # family is unknown at all.
                 _child_candidates = (_child_harness,) if _child_pinned else None
+                if allowed_harnesses is not None:
+                    _child_candidates = _allowed_child_routing_candidates(
+                        _child_harness, allowed_harnesses
+                    )
                 # Which harnesses the pick may land on decides whose gateway
                 # backing must hold: a cross-harness child can go either way, a
                 # pinned one only where it already runs.
                 _child_gateway_harnesses = (
-                    (_child_harness or "",) if _child_pinned else AUTO_NATIVE_ROUTING_HARNESSES
+                    (_child_harness or "",)
+                    if _child_pinned
+                    else (
+                        _child_candidates
+                        if _child_candidates is not None
+                        else AUTO_NATIVE_ROUTING_HARNESSES
+                    )
                 )
                 _child_host = await _session_routing_host(conv, host_store)
                 if _child_host is None and _parent_conv is not None:
@@ -9794,6 +10089,10 @@ async def _forward_event_to_runner(
                     gateway_backed=_child_backed,
                     allow_static_fallback=_child_backed,
                 )
+                if allowed_harnesses is not None and _routed_harness is not None:
+                    from omnigent.server.server_config import require_harness_in_allowlist
+
+                    require_harness_in_allowlist(allowed_harnesses, _routed_harness)
                 if _routed_model is not None:
                     effective_runner_override = _routed_model
                 try:
@@ -9896,7 +10195,32 @@ async def _forward_event_to_runner(
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
     # this turn (conv is not refreshed, so we use the in-flight value).
-    _effective_harness = _routed_harness or conv.harness_override
+    # Under an allowlist, forward the validated auto pick even if persisting it failed;
+    # unrestricted servers keep relying on the persisted column.
+    _effective_harness = (
+        (_auto_harness if allowed_harnesses is not None else None)
+        or _routed_harness
+        or conv.harness_override
+    )
+    if allowed_harnesses is not None:
+        import dataclasses
+
+        from omnigent.server.server_config import require_harness_in_allowlist
+
+        if _effective_harness is not None and _effective_harness != "auto":
+            _final_harness: str | None = _effective_harness
+        elif _declared_harness is not None:
+            _final_harness = _declared_harness
+        else:
+            _final_harness = await asyncio.to_thread(
+                _resolve_harness,
+                dataclasses.replace(conv, harness_override=None)
+                if conv.harness_override == "auto"
+                else conv,
+            )
+        require_harness_in_allowlist(allowed_harnesses, _final_harness)
+        # Caller data must not pick the runner's harness; only the validated choice may.
+        runner_body.pop("harness_override", None)
     if _effective_harness is not None and _effective_harness != "auto":
         runner_body["harness_override"] = _effective_harness
 
@@ -10354,6 +10678,9 @@ def _codex_side_chat_runner_error(resp: httpx.Response) -> OmnigentError:
     )
 
 
+_UNSET_ALLOWED_HARNESSES: Any = object()
+
+
 async def _dispatch_session_event_to_runner_impl(
     session_id: str,
     conv: Conversation,
@@ -10377,6 +10704,10 @@ async def _dispatch_session_event_to_runner_impl(
     native_terminal: _NativeTerminalCheck | None = None,
     factory: FactoryRuntime | None = None,
     sender_context: bool = False,
+    allowed_harnesses: Any = _UNSET_ALLOWED_HARNESSES,
+    app_state: Any | None = None,
+    validated_declared_harness: str | None = None,
+    agent: Agent | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10455,11 +10786,41 @@ async def _dispatch_session_event_to_runner_impl(
     :param native_terminal: The caller's per-request native-terminal check, so
         a message whose session it already resolved is not resolved again.
         ``None`` resolves it here.
+    :param agent: The conversation's agent row when the caller already holds it, so an
+        active allowlist resolves the declared harness without reading the row again.
     :returns: A :class:`_SessionEventDispatchResult` carrying the
         persisted item id (non-native) or the pending-input id
         (claude-native message bypass).
     """
+    from omnigent.server.server_config import (
+        require_harness_in_allowlist,
+        require_wrapper_label_allowed,
+        resolve_allowed_harnesses_from_state,
+    )
     from omnigent.server.session_journal import require_current_workflow_run
+
+    effective_allowed_harnesses: frozenset[str] | None = (
+        resolve_allowed_harnesses_from_state(app_state)
+        if allowed_harnesses is _UNSET_ALLOWED_HARNESSES
+        else allowed_harnesses
+    )
+    # The session's declared harness (ignoring an ``auto`` override), resolved once
+    # per dispatch or passed in by a caller that already admitted it. An ``auto``
+    # session's declared harness is checked too: native terminals and runner
+    # initialization launch it before routing runs.
+    if effective_allowed_harnesses is not None:
+        import dataclasses
+
+        require_wrapper_label_allowed(effective_allowed_harnesses, conv.labels)
+        if validated_declared_harness is None:
+            validated_declared_harness = await asyncio.to_thread(
+                _resolve_harness,
+                dataclasses.replace(conv, harness_override=None)
+                if conv.harness_override == "auto"
+                else conv,
+                agent=agent,
+            )
+        require_harness_in_allowlist(effective_allowed_harnesses, validated_declared_harness)
 
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
@@ -10844,10 +11205,56 @@ async def _dispatch_session_event_to_runner_impl(
                     decision_id=_native_decision_id,
                 )
         return _SessionEventDispatchResult(item_id=None, pending_id=pending_id)
+    prefetched_auto_result: (
+        tuple[str | None, str | None, dict[str, Any] | None, str | None] | None
+    ) = None
+    prefetched_auto_ran = False
+    routes_auto_message = False
+    if (
+        conv.harness_override == "auto"
+        and body.type == "message"
+        and effective_allowed_harnesses is not None
+    ):
+        # Read-only admission before the claim; routing waits until this attempt wins it.
+        (
+            conv,
+            _,
+            _,
+            validated_declared_harness,
+        ) = await _preflight_auto_harness(
+            session_id,
+            conv,
+            body,
+            runner_client,
+            allowed_harnesses=effective_allowed_harnesses,
+            host_store=host_store,
+            known_fallback_harness=validated_declared_harness,
+            route=False,
+        )
+        routes_auto_message = bool(_extract_user_text_for_routing(body))
     if startup_input is not None and not await startup_input.claim(
         conversation_store, session_id, conversation=conv
     ):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+    if routes_auto_message and effective_allowed_harnesses is not None:
+        try:
+            prefetched_auto_result = await _route_auto_message(
+                session_id,
+                conv,
+                body,
+                runner_client,
+                allowed_harnesses=effective_allowed_harnesses,
+                host_store=host_store,
+                fallback_harness=validated_declared_harness,
+            )
+        except BaseException:
+            # Routing or its allowlist check failed after the claim: put the input back
+            # so it fails or waits as if never claimed, and surface the original error.
+            if startup_input is not None:
+                with contextlib.suppress(Exception):
+                    await startup_input.release(conversation_store, session_id)
+            raise
+        prefetched_auto_ran = True
     item_id = await _forward_event_to_runner(
         session_id,
         conv,
@@ -10863,6 +11270,10 @@ async def _dispatch_session_event_to_runner_impl(
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         sender_context=sender_context,
+        allowed_harnesses=effective_allowed_harnesses,
+        prefetched_auto_result=prefetched_auto_result,
+        prefetched_auto_ran=prefetched_auto_ran,
+        validated_declared_harness=validated_declared_harness,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -13329,6 +13740,7 @@ async def _wake_parent_for_blocked_child(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     agent_store: AgentStore | None = None,
+    app_state: Any | None = None,
 ) -> bool:
     """
     Deliver a parent-wake notice when a sub-agent blocks on an approval.
@@ -13397,6 +13809,12 @@ async def _wake_parent_for_blocked_child(
         if agent_store is not None and parent_conv.agent_id
         else None
     )
+    from omnigent.server.server_config import resolve_allowed_harnesses_from_state
+
+    wake_allowed = resolve_allowed_harnesses_from_state(app_state)
+    wake_policy_kwargs: dict[str, Any] = (
+        {"allowed_harnesses": wake_allowed} if wake_allowed is not None else {}
+    )
     try:
         # None args: a system notice carries no agent/files/artifacts; the runner
         # recomputes has_mcp_servers from the parent's cached spec.
@@ -13413,6 +13831,8 @@ async def _wake_parent_for_blocked_child(
             agent_revision=mcp_selection_revision(parent_agent.bundle_location, parent_conv.labels)
             if parent_agent is not None
             else None,
+            agent=parent_agent,
+            **wake_policy_kwargs,
         )
     except (httpx.HTTPError, OmnigentError):
         _logger.warning(
@@ -13429,6 +13849,7 @@ def configure_subagent_block_notifier(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     agent_store: AgentStore | None = None,
+    app_state: Any | None = None,
 ) -> Callable[[], None]:
     """
     Install the parent-wake notifier on the elicitation publish path.
@@ -13474,6 +13895,7 @@ def configure_subagent_block_notifier(
             conversation_store=conversation_store,
             runner_router=runner_router,
             agent_store=agent_store,
+            app_state=app_state,
         )
 
     notifier = SubagentBlockNotifier(
@@ -13939,6 +14361,37 @@ async def _routing_host_for_create(
     )
 
 
+def _create_resolved_harness(
+    agent: Agent,
+    harness_override: str | None,
+    agent_cache: AgentCache | None,
+) -> str | None:
+    """Resolve the harness a create will run on, before any row exists.
+
+    Uses the same resolver as the create path. The spec is loaded only when no
+    override decides the harness.
+
+    :param agent: The bound agent row.
+    :param harness_override: The request's raw ``harness_override``, if any.
+    :param agent_cache: Cache for loading the agent's parsed spec.
+    :returns: The canonical harness id, or ``None`` when it cannot be resolved.
+    """
+    spec = None
+    if not harness_override and agent_cache is not None:
+        try:
+            spec = agent_cache.load(
+                agent.id, agent.bundle_location, expand_env=agent.operator_authored
+            ).spec
+        except (KeyError, AttributeError, ValueError, ImportError, OSError):
+            # An unloadable spec just means "harness unknown"; the create's own
+            # validation reports it.
+            _logger.debug(
+                "create-time routing: agent %r failed to load", agent.name, exc_info=True
+            )
+            return None
+    return resolve_launch_harness(agent, harness_override, spec)
+
+
 def _fixed_native_routing_harness(
     body: SessionCreateInput,
     harness: str | None,
@@ -14100,6 +14553,10 @@ async def _resolve_native_smart_routing(
     :raises HTTPException: 404 if ``host_id`` is unknown, 403 if it belongs
         to another user.
     """
+    from omnigent.server.server_config import (
+        filter_allowed_harnesses,
+        resolve_allowed_harnesses,
+    )
     from omnigent.server.smart_routing import (
         AUTO_NATIVE_ROUTING_HARNESSES,
         models_in_family,
@@ -14107,17 +14564,27 @@ async def _resolve_native_smart_routing(
     )
 
     host = await _routing_host_for_create(body, request, user_id)
+    allowed_native_harnesses = filter_allowed_harnesses(request, AUTO_NATIVE_ROUTING_HARNESSES)
+    if resolve_allowed_harnesses(request) is not None and not allowed_native_harnesses:
+        return (
+            None,
+            None,
+            None,
+            "No native harness allowed on this server is available for auto routing.",
+        )
     # Both arms must be gateway-backed before the WORKSPACE router may choose
     # between them: an arm off the gateway cannot run its picks, and the pick is
     # made after the create commits, so there is no safe half-menu. That only
     # ends the create when the built-in judge is unavailable too — it names
     # models from each arm's own pre-launch catalog, which every arm can run.
-    ungatewayed = _ungatewayed_native_harnesses(host, AUTO_NATIVE_ROUTING_HARNESSES)
+    ungatewayed = _ungatewayed_native_harnesses(host, allowed_native_harnesses)
     if ungatewayed and not _oss_routing_available():
         return None, None, None, _ungatewayed_auto_routing_error(ungatewayed)
     backed = not ungatewayed
-    installed = _installed_native_harnesses(host)
+    installed = filter_allowed_harnesses(request, _installed_native_harnesses(host))
     if not installed:
+        if resolve_allowed_harnesses(request) is not None:
+            return None, None, None, "No installed native harness is allowed on this server."
         return None, None, None, _no_native_candidate_error(host)
 
     # Choosing BETWEEN native panes belongs to the workspace router: its menu is
@@ -15039,6 +15506,19 @@ async def _create_session_from_existing_agent(
         harness_override = None
     elif _force_auto_for_child or _spec_auto_brain or body.harness_override == "auto":
         await asyncio.to_thread(_validated_harness_override_executor_type, agent)
+        from omnigent.server.server_config import (
+            filter_allowed_harnesses,
+            resolve_allowed_harnesses,
+        )
+        from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+        if resolve_allowed_harnesses(request) is not None and not filter_allowed_harnesses(
+            request, _AUTO_ROUTING_HARNESSES
+        ):
+            raise OmnigentError(
+                "No harness allowed on this server is available for auto harness selection",
+                code=ErrorCode.INVALID_INPUT,
+            )
         harness_override = selected_harness = "auto"
         # Ignore any orchestrator-supplied model; routing picks it. (The spec
         # opt-in never reaches here with a client model, so none is dropped.)
@@ -15104,6 +15584,35 @@ async def _create_session_from_existing_agent(
             await asyncio.to_thread(
                 _validate_acp_spec_models, selection_spec, model_override, harness_override
             )
+
+    from omnigent.server.server_config import (
+        effective_spec_harness,
+        require_harness_in_allowlist,
+        require_wrapper_label_allowed,
+        resolve_allowed_harnesses,
+    )
+
+    allowed_create = resolve_allowed_harnesses(request)
+    if allowed_create is not None:
+        require_wrapper_label_allowed(allowed_create, body.labels)
+        native_for_create = native_coding_agent_for_agent_name(agent.name)
+        if native_for_create is not None:
+            require_wrapper_label_allowed(allowed_create, native_for_create.presentation_labels)
+        elif (
+            body.sub_agent_name
+            and selection_spec is not None
+            and (_subagent_labels := _native_subagent_wrapper_labels_from_spec(selection_spec))
+        ):
+            require_wrapper_label_allowed(allowed_create, _subagent_labels)
+        # An ``auto`` session launches its declared harness until routing picks one.
+        effective_harness = (
+            harness_override
+            if harness_override is not None and harness_override != "auto"
+            else effective_spec_harness(selection_spec, root_spec)
+            if selection_spec is not None
+            else None
+        )
+        require_harness_in_allowlist(allowed_create, effective_harness)
 
     # Inherit runner affinity from the parent session so the child
     # is assigned to the same runner (sub-agent co-location).
@@ -15599,6 +16108,9 @@ async def _create_session_from_existing_agent(
         if repl_labels:
             initial_labels.update(repl_labels)
 
+    if allowed_create is not None:
+        require_wrapper_label_allowed(allowed_create, initial_labels)
+
     if harness_override == "auto" or _native_smart_routing:
         from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
 
@@ -15949,6 +16461,12 @@ async def _create_session_from_existing_agent(
                     event=item,
                     enabled=background_session_titles_enabled(request.headers),
                 )
+                from omnigent.server.server_config import resolve_allowed_harnesses
+
+                kickoff_allowed = resolve_allowed_harnesses(request)
+                kickoff_policy_kwargs: dict[str, Any] = (
+                    {"allowed_harnesses": kickoff_allowed} if kickoff_allowed is not None else {}
+                )
                 # Joined, so the dispatched item lands before an undo after a cancellation.
                 await await_joined(
                     _dispatch_session_event_to_runner(
@@ -15971,6 +16489,8 @@ async def _create_session_from_existing_agent(
                             agent.bundle_location, target.labels
                         ),
                         factory=factory,
+                        agent=agent,
+                        **kickoff_policy_kwargs,
                     )
                 )
                 if pending_background_title is not None:

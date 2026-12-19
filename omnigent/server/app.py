@@ -13,7 +13,7 @@ import posixpath
 import re
 import tarfile
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -227,6 +227,7 @@ from omnigent.server.seeded_agents import (
 from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
+    resolve_allowed_harnesses_from_state,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
@@ -2633,6 +2634,7 @@ def create_app(
     base_path: str | None = None,
     host_sharded: bool = False,
     *,
+    allowed_harnesses: Iterable[str] | Callable[[], Iterable[str] | None] | None = None,
     plane: str = "all",
     automations: bool | Callable[[], bool] | None = None,
     default_agents_seeded: bool = False,
@@ -2896,6 +2898,11 @@ def create_app(
         :func:`~omnigent.server.server_config.parse_filesystem_attachment_policy`).
         A callable is evaluated per request. ``None`` uses the server config
         key of the same name, read at startup.
+    :param allowed_harnesses: Optional harness allowlist enforced on session
+        creation, fork, import, and auto-harness resolution. ``None`` reads
+        ``allowed_harnesses`` from ``server_config`` (unrestricted when absent).
+        An empty iterable fails closed and permits no harnesses. A callable is
+        evaluated per request and fails closed on error.
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
@@ -3071,6 +3078,8 @@ def create_app(
         file_store=file_store,
         agent_store=agent_store,
         agent_cache=agent_cache,
+        # Read per recovery, so the restore path sees the same allowlist as requests.
+        allowed_harnesses=lambda: resolve_allowed_harnesses_from_state(app.state),
     )
     user_settings_store = open_user_settings_store(conversation_store)
     background_title_coordinator = BackgroundSessionTitleCoordinator(
@@ -3218,6 +3227,7 @@ def create_app(
             conversation_store,
             runner_router,
             agent_store=agent_store,
+            app_state=app.state,
         )
 
         from omnigent.runner.resource_registry import (
@@ -4324,7 +4334,11 @@ def create_app(
         return read_sibling_session_destinations_override() or SiblingSessionDestinations.ANY_HOST
 
     app.state.sibling_session_destinations = _resolve_sibling_session_destinations
-    from omnigent.server.server_config import parse_filesystem_attachment_policy
+    from omnigent.server.server_config import (
+        ALLOWED_HARNESSES_KEY,
+        parse_allowed_harnesses,
+        parse_filesystem_attachment_policy,
+    )
 
     if callable(filesystem_attachment_allowed_extensions):
         _allowed_extensions = filesystem_attachment_allowed_extensions
@@ -4341,6 +4355,25 @@ def create_app(
             else filesystem_attachment_allowed_extensions
         )
         app.state.filesystem_attachment_policy = lambda: _static_policy
+
+    if callable(allowed_harnesses):
+        _allowed_harnesses_fn = allowed_harnesses
+
+        def _resolve_allowed_harnesses() -> frozenset[str] | None:
+            try:
+                return parse_allowed_harnesses(_allowed_harnesses_fn())
+            except Exception:
+                _logger.exception("allowed_harnesses callable failed; failing closed")
+                return frozenset()
+
+        app.state.allowed_harnesses = _resolve_allowed_harnesses
+    else:
+        _static_allowed_harnesses = parse_allowed_harnesses(
+            resolved_server_config.get(ALLOWED_HARNESSES_KEY)
+            if allowed_harnesses is None
+            else allowed_harnesses
+        )
+        app.state.allowed_harnesses = lambda: _static_allowed_harnesses
     # Tracks in-flight background managed-host launches (POST
     # /v1/sessions returns before the sandbox exists) so a message
     # racing the provision can rendezvous instead of failing with
@@ -6262,6 +6295,7 @@ def create_app(
         The interrupted input may already have executed, so only the user's next
         message starts new work. Stop and newer bindings retain ownership.
         """
+        from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
         from omnigent.server.routes.sessions import (
             _intentional_stop_sessions,
             _last_task_error_from_labels,
@@ -6294,6 +6328,16 @@ def create_app(
                     or last_error["code"] != "runner_interrupted"
                     or tunnel_registry.get(fresh.runner_id) is not None
                 ):
+                    continue
+                # A relaunch starts the session's harness, so the allowlist admits it first.
+                refusal = await _host_launch_harness_refusal(fresh, app.state)
+                if refusal is not None:
+                    _logger.warning(
+                        "Not relaunching session=%s after its host returned: %s",
+                        conv.id,
+                        refusal.message,
+                        extra={"session_id": conv.id},
+                    )
                     continue
                 await _launch_runner_on_host(conv, conversation_store, host_registry, host_conn)
             except Exception:  # a failed relaunch keeps the interruption visible
@@ -6939,7 +6983,25 @@ def create_app(
                                 init_trigger="runner_connect",
                             ),
                         )
+                    loaded_agent = None
                     if initialize_runtime:
+                        # Admit before any runtime launch; a refused root stays down.
+                        try:
+                            loaded_agent = await runner_session_initializer.admit_harness(
+                                conv, store_slots=store_slots
+                            )
+                        except OmnigentError as refusal:
+                            _logger.warning(
+                                "Skipped runtime recovery for session %s: %s",
+                                conv.id,
+                                refusal.message,
+                                extra=debug_event(
+                                    "runner_session_init_refused",
+                                    runner_generation=connection.generation,
+                                    init_trigger="runner_connect",
+                                ),
+                            )
+                            return
                         recovery = (
                             await asyncio.to_thread(
                                 conversation_store.get_session_recovery, conv.id
@@ -6958,6 +7020,7 @@ def create_app(
                             store_slots=store_slots,
                             trigger="runner_connect",
                             suppress_recovery_turn=recovery is not None,
+                            loaded_agent=loaded_agent,
                         )
                         # A removed agent was already logged as expected.
                         if is_session_agent_removed(response):

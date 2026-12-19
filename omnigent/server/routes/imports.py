@@ -1138,6 +1138,7 @@ def create_imports_router(
         archived: bool = False,
         replace_conversation_id: str | None = None,
         request_headers: Mapping[str, str] | None = None,
+        request: Request | None = None,
     ) -> tuple[str, str | None]:
         """Create the conversation, append items, stamp import labels, grant owner.
 
@@ -1162,6 +1163,14 @@ def create_imports_router(
                 f"Unsupported import source: {source}",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if request is not None:
+            from omnigent.server.server_config import (
+                require_harness_allowed,
+                resolve_allowed_harnesses,
+            )
+
+            if resolve_allowed_harnesses(request) is not None:
+                require_harness_allowed(request, getattr(native_agent, "harness", None))
         agent_id = builtin_agent_id(native_agent.agent_name)
         if await asyncio.to_thread(agent_store.get, agent_id) is None:
             raise OmnigentError(
@@ -1374,6 +1383,7 @@ def create_imports_router(
             archived=body.archived,
             replace_conversation_id=existing.id if existing is not None else None,
             request_headers=request.headers,
+            request=request,
         )
         response.status_code = 201
         return ImportSessionResponse(
@@ -1392,17 +1402,34 @@ def create_imports_router(
         response body when host infra is missing, the caller doesn't own the
         host, or it isn't connected.
         """
+        user_id = require_user(request, auth_provider)
         if host_registry is None or host_store is None:
             raise OmnigentError(
                 "host-mediated import is not available on this server",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        user_id = require_user(request, auth_provider)
         # name the target host on the
         # audit row so a pre-stream rejection says which machine it was.
         add_audit_attrs(host_id=body.host_id)
         # Owns-host check + live connection, mirroring the runner-launch path.
         host = resolve_host_owner(user_id=user_id, host_id=body.host_id, host_store=host_store)
+        if body.source != "all":
+            from omnigent.server.server_config import require_harness_allowed
+
+            require_harness_allowed(request, f"{body.source}-native")
+        else:
+            from omnigent.server.server_config import (
+                filter_allowed_harnesses,
+                resolve_allowed_harnesses,
+            )
+
+            if resolve_allowed_harnesses(request) is not None and not filter_allowed_harnesses(
+                request, (f"{source}-native" for source in get_args(ImportSource))
+            ):
+                raise OmnigentError(
+                    "No import source harness is allowed on this server",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         host_conn = host_registry.get(body.host_id)
         if host_conn is None:
             # A live host absent from THIS replica is a wrong-replica landing, not
@@ -1455,6 +1482,7 @@ def create_imports_router(
         *,
         host: object | None = None,
         ping_interval_s: float | None = None,
+        request: Request | None = None,
         concurrency: int = 1,
     ) -> AsyncIterator[ImportedSessionRef | ImportProgress]:
         """Import the host's requested sessions, up to ``concurrency`` saves at once.
@@ -1630,6 +1658,7 @@ def create_imports_router(
                         host_id=body.host_id,
                         archived=session.get("archived") is True,
                         request_headers=request_headers,
+                        request=request,
                     )
                 except OmnigentError as exc:
                     # A create that lost the dedup race collides on the deterministic
@@ -1964,6 +1993,7 @@ def create_imports_router(
                 project_id,
                 host=host,
                 ping_interval_s=_ping_interval_s(request),
+                request=request,
             ):
                 # Progress is for the stream only; this response carries the final tally.
                 if isinstance(ref, ImportedSessionRef):
@@ -2057,6 +2087,7 @@ def create_imports_router(
                     project_id,
                     host=host,
                     ping_interval_s=ping_interval_s,
+                    request=request,
                     concurrency=concurrency,
                 ):
                     if isinstance(event, ImportProgress):

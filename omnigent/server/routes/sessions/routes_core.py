@@ -258,6 +258,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_cost_control_mode_override,
     _validated_subagent_routing_override,
     reconcile_orphaned_running_status,
+    require_session_harness_admitted,
     tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
@@ -3006,6 +3007,14 @@ def register_core_routes(
             enforce_handler_allowlist=True,
             validate_policy_params=True,
         )
+        from omnigent.server.server_config import (
+            require_harness_allowed,
+            require_wrapper_label_allowed,
+            resolve_allowed_harnesses,
+        )
+
+        require_harness_allowed(request, _spec_harness(spec))
+        require_wrapper_label_allowed(resolve_allowed_harnesses(request), parsed_metadata.labels)
 
         if parsed_metadata.mcp_registry_services:
             from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec
@@ -5041,6 +5050,27 @@ def register_core_routes(
             raise OmnigentError(
                 f"invalid terminal_launch_args: {exc}", code=ErrorCode.INVALID_INPUT
             ) from exc
+        if body.labels:
+            from omnigent.server.server_config import (
+                require_wrapper_label_allowed,
+                resolve_allowed_harnesses,
+            )
+
+            require_wrapper_label_allowed(resolve_allowed_harnesses(request), body.labels)
+        # Binding a runner initializes the session on it, and a live model change can
+        # wake a sleeping native session; both launch the session's harness. Admit
+        # them against the deployment's allowlist before anything is written.
+        # Clearing the runner and metadata-only edits stay available.
+        launches_harness = (bool(body.runner_id and body.runner_id.strip())) or (
+            not body.silent and body.model_override is not None
+        )
+        # The agent row admission reads is handed to the response snapshot below,
+        # so the PATCH reads it once.
+        launch_agent: Agent | None = None
+        if launches_harness and pre_write_conv is not None:
+            launch_agent = await require_session_harness_admitted(
+                request, pre_write_conv, agent_store=agent_store, agent_cache=agent_cache
+            )
         # An agent in a Factory project never switches any session to a mode that skips
         # approval. Its project is read only for an edit that asks for one.
         if set_launch_args:
@@ -5385,6 +5415,7 @@ def register_core_routes(
                 agent_store,
                 agent_cache,
                 conversation=access.conversation,
+                agent=launch_agent,
                 liveness_lookup=liveness_lookup,
                 include_items=False,
                 include_live_status=False,
@@ -6226,6 +6257,7 @@ def register_core_routes(
             agent_store,
             agent_cache,
             conversation=access.conversation,
+            agent=launch_agent,
             liveness_lookup=liveness_lookup,
             include_items=False,
             include_usage=include_usage,
@@ -6583,6 +6615,50 @@ def register_core_routes(
             copy_model_settings = source_agent is not None and await asyncio.to_thread(
                 _same_provider_family, source_agent, base_agent
             )
+
+        from omnigent.server.server_config import (
+            filter_allowed_harnesses,
+            require_harness_allowed,
+            require_wrapper_label_allowed,
+            resolve_allowed_harnesses,
+        )
+
+        allowed_fork = resolve_allowed_harnesses(request)
+        if allowed_fork is not None:
+            if not switching_agent:
+                require_wrapper_label_allowed(allowed_fork, source.labels)
+            else:
+                from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+
+                target_native = native_coding_agent_for_agent_name(base_agent.name)
+                if target_native is not None:
+                    require_wrapper_label_allowed(allowed_fork, target_native.presentation_labels)
+            fork_harness_override = source.harness_override if copy_model_settings else None
+            if fork_harness_override == "auto":
+                from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+                if not filter_allowed_harnesses(request, _AUTO_ROUTING_HARNESSES):
+                    raise OmnigentError(
+                        "No harness allowed on this server is available for auto harness selection",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+            from omnigent.runtime import get_agent_cache
+            from omnigent.server.routes._sessions.orchestration import (
+                _create_resolved_harness,
+            )
+
+            # An ``auto`` fork launches its declared harness until routing picks one.
+            fork_harness = (
+                (continuation_harness if continuation_harness != "auto" else None)
+                or (fork_harness_override if fork_harness_override != "auto" else None)
+                or await asyncio.to_thread(
+                    _create_resolved_harness,
+                    base_agent,
+                    None,
+                    agent_cache or get_agent_cache(),
+                )
+            )
+            require_harness_allowed(request, fork_harness)
 
         if role_target_spec is not None and copy_model_settings:
             from omnigent.factory.agent_rules import require_spec_keeps_approval
@@ -7292,6 +7368,11 @@ def register_core_routes(
                 "sandbox, or it needs resuming on a machine.",
                 code=ErrorCode.CONFLICT,
             )
+        # The session may predate the server's harness allowlist, so admit its
+        # declared harness before the sandbox is claimed or provisioned.
+        await require_session_harness_admitted(
+            request, conv, agent_store=agent_store, agent_cache=agent_cache
+        )
         previous_host_id, previous_workspace = conv.host_id, conv.workspace
         host_store = getattr(request.app.state, "host_store", None)
         managed_launches = getattr(request.app.state, "managed_launches", None)

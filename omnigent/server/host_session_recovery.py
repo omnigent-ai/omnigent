@@ -493,6 +493,17 @@ class HostSessionRecoverer:
                 conv, recovery, "Automatic session recovery exhausted its retry budget."
             )
             return
+        from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
+
+        # A recovery launch starts the session's harness; a refused one stops for good,
+        # while one whose harness can't be read yet waits for the next pass.
+        refusal = await _host_launch_harness_refusal(conv, getattr(self.app, "state", None))
+        if refusal is not None:
+            if not refusal.unresolved:
+                await self._fail(
+                    conv, recovery, f"Automatic session recovery stopped: {refusal.message}"
+                )
+            return
         attempt = replace(
             recovery,
             phase="launching",
@@ -621,6 +632,17 @@ class HostSessionRecoverer:
             or fresh.pending_elicitation_count
             or fresh.live_status == "waiting"
         ):
+            return
+        # Admit before claiming dispatch: an online launch continues without the
+        # request-time check that a fresh launch passes through.
+        from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
+
+        refusal = await _host_launch_harness_refusal(fresh, getattr(self.app, "state", None))
+        if refusal is not None:
+            if not refusal.unresolved:
+                await self._fail(
+                    conv, attempt, f"Automatic session recovery stopped: {refusal.message}"
+                )
             return
         dispatch = replace(attempt, phase="dispatching", runner_id=conv.runner_id)
         if not await asyncio.to_thread(

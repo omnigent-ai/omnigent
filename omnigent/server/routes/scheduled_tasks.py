@@ -1105,6 +1105,69 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
     )
 
 
+async def _require_scheduled_request_harness_allowed(
+    request: Request,
+    agent: Agent | None,
+    agent_cache: Any,
+    *,
+    harness_override: str | None = None,
+    conversation: Conversation | None = None,
+) -> None:
+    """Enforce the request's ``allowed_harnesses`` policy for a scheduled task."""
+    from omnigent.server.routes._sessions.helpers import _resolve_harness
+    from omnigent.server.routes._sessions.orchestration import _create_resolved_harness
+    from omnigent.server.server_config import (
+        _normalize_harness_id,
+        require_harness_in_allowlist,
+        require_wrapper_label_allowed,
+        resolve_allowed_harnesses,
+    )
+
+    allowed = resolve_allowed_harnesses(request)
+    if allowed is None:
+        return
+    if conversation is not None:
+        # A native wrapper label picks the runtime ahead of the resolved harness.
+        require_wrapper_label_allowed(allowed, getattr(conversation, "labels", None))
+    effective_override = (
+        getattr(conversation, "harness_override", None)
+        if conversation is not None and harness_override is None
+        else harness_override
+    )
+    routes_auto = effective_override == "auto"
+    if routes_auto:
+        from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+        if not any(_normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES):
+            raise OmnigentError(
+                "No harness allowed on this server is available for auto harness selection",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        # Runner initialization launches the declared harness before routing runs,
+        # so it must be allowed too.
+        effective_override = None
+    resolved: str | None = None
+    if conversation is not None and getattr(conversation, "agent_id", None) is not None:
+        import dataclasses
+
+        resolved = await asyncio.to_thread(
+            _resolve_harness,
+            dataclasses.replace(conversation, harness_override=None)
+            if routes_auto
+            else conversation,
+            agent=agent,
+        )
+    if resolved is None:
+        resolved = (
+            await asyncio.to_thread(
+                _create_resolved_harness, agent, effective_override, agent_cache
+            )
+            if agent is not None
+            else effective_override
+        )
+    require_harness_in_allowlist(allowed, resolved)
+
+
 def create_scheduled_tasks_router(
     store: ScheduledTaskStore,
     *,
@@ -1186,6 +1249,7 @@ def create_scheduled_tasks_router(
         reasoning_effort: str | None,
         execution_target: str = "connected_host",
         project: Project | None,
+        continued_session_id: str | None = None,
         joins_session_sandbox: bool = False,
     ) -> tuple[Agent, str | None, str | None, str | None]:
         """Validate inputs that scheduled tasks persist into future sessions.
@@ -1214,6 +1278,11 @@ def create_scheduled_tasks_router(
             permission_store=permission_store,
             conversation_store=conversation_store,
         )
+        from omnigent.server.server_config import resolve_allowed_harnesses
+
+        if resolve_allowed_harnesses(request) is not None and continued_session_id is None:
+            # A continued session's harness is checked after it is loaded, so its row is read once.
+            await _require_scheduled_request_harness_allowed(request, agent, agent_cache)
         validated_model, validated_effort = validate_session_model_metadata(
             model_override=model_override,
             reasoning_effort=reasoning_effort,
@@ -2181,6 +2250,7 @@ def create_scheduled_tasks_router(
             reasoning_effort=body.reasoning_effort,
             execution_target=execution_target,
             project=project,
+            continued_session_id=body.session_id,
             joins_session_sandbox=joined_sandbox is not None,
         )
         if body.source_session_id is None and body.session_id is None:
@@ -2217,6 +2287,12 @@ def create_scheduled_tasks_router(
                         owner,
                         cloned_task_id=cloned_from.id if cloned_from is not None else None,
                     )
+                    if body.session_id is None:
+                        # Source-copy runs pass copy_model_settings=False, discarding
+                        # source.harness_override; enforce the task agent's own harness.
+                        await _require_scheduled_request_harness_allowed(
+                            request, agent, agent_cache, harness_override=None
+                        )
                     await _validate_task_harness(
                         agent,
                         permission_mode,
@@ -2246,6 +2322,9 @@ def create_scheduled_tasks_router(
                             session_id=body.session_id,
                             kind=body.kind,
                         ),
+                    )
+                    await _require_scheduled_request_harness_allowed(
+                        request, bound, agent_cache, conversation=picked
                     )
                     await _validate_task_harness(
                         agent,
@@ -3257,6 +3336,8 @@ def create_scheduled_tasks_router(
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        from omnigent.server.server_config import resolve_allowed_harnesses
+
         validate_placement = (
             agent_changed
             or bool({"workspace", "host_id", "execution_target"}.intersection(fields))
@@ -3306,6 +3387,7 @@ def create_scheduled_tasks_router(
                     reasoning_effort=fields.get("reasoning_effort", existing.reasoning_effort),
                     execution_target=target_execution,
                     project=project,
+                    continued_session_id=fields.get("session_id", existing.session_id),
                     joins_session_sandbox=keeps_session_sandbox,
                 )
                 if switching_to_managed and not keeps_session_sandbox:
@@ -3322,6 +3404,19 @@ def create_scheduled_tasks_router(
             for name in _SESSION_BOUND_FIELDS
         ):
             fields["session_id"] = None
+        if (
+            "session_id" in fields
+            and fields["session_id"] is None
+            and existing.session_id is not None
+            and resolve_allowed_harnesses(request) is not None
+        ):
+            # Validation above skipped the target agent while the old session was still bound.
+            cleared_agent = (
+                agent
+                if agent is not None and agent.id == target_agent_id
+                else await asyncio.to_thread(agent_store.get, target_agent_id)
+            )
+            await _require_scheduled_request_harness_allowed(request, cleared_agent, agent_cache)
         # The task as this update leaves it, for checks against the session it continues.
         continuing = replace(
             existing,
@@ -3343,6 +3438,19 @@ def create_scheduled_tasks_router(
         picked = None
         if fields.get("session_id") is not None:
             picked = await _require_continuable(request, continuing)
+            if resolve_allowed_harnesses(request) is not None:
+                # Reuses the validated agent row when the task keeps the same agent.
+                picked_agent = (
+                    agent
+                    if agent is not None and agent.id == continuing.agent_id
+                    else await asyncio.to_thread(agent_store.get, continuing.agent_id)
+                )
+                await _require_scheduled_request_harness_allowed(
+                    request,
+                    picked_agent,
+                    agent_cache,
+                    conversation=picked,
+                )
             _require_mcp_services_fit_session(
                 request, picked, fields.get("mcp_services", existing.mcp_services)
             )

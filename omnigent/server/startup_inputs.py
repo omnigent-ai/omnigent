@@ -447,6 +447,18 @@ class StartupInputContext:
             created_at=self.input_created_at,
         )
 
+    async def release(self, store: ConversationStore, session_id: str) -> None:
+        """Release a claim whose input was never sent, so it fails as if never claimed.
+
+        A stop that already settled the input wins: a stopped input is never requeued,
+        and its submitted state is left as the claim set it.
+        """
+        try:
+            await self._requeue_unless_stopped(store, session_id)
+        except _StartupStopped:
+            return
+        self.submitted = False
+
 
 StartupDispatch = Callable[
     [StartupInputContext, str, SessionEventInput], Coroutine[Any, Any, dict[str, bool | str]]
@@ -1535,8 +1547,21 @@ class ManagedStartupInputs:
         if state == "pending" and conv.runner_id is None:
             # The launch bound this host on a replica without its tunnel, so it
             # could not start the runner; start it here.
+            from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
             from omnigent.server.routes.sessions import _launch_runner_on_host
 
+            # Starting the runner starts the session's harness: the allowlist admits it first.
+            refusal = await _host_launch_harness_refusal(conv, getattr(app, "state", None))
+            if refusal is not None:
+                if refusal.unresolved:
+                    # The harness couldn't be read this time; the next scan retries.
+                    return False
+                # Settle the startup as failed, so later scans skip it instead of
+                # refusing and reporting it again.
+                message = f"The agent could not start on the sandbox: {refusal.message[:1000]}"
+                await self.record_launch_failure(session_id, message)
+                await self._report_failure(session_id, "launch_harness_not_allowed", message)
+                return False
             attempt = await _launch_runner_on_host(
                 conv, self.conversations, self.hosts, connection
             )
