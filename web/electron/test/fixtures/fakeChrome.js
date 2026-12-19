@@ -8,6 +8,10 @@
 const fs = require("node:fs");
 const net = require("node:net");
 
+// `node --test` with no file list runs everything under test/; only a test that launches this
+// stand-in sets the config, so a bare run of it has nothing to do.
+if (!process.env.FAKE_CHROME_CONFIG) process.exit(0);
+
 const config = JSON.parse(fs.readFileSync(process.env.FAKE_CHROME_CONFIG, "utf8"));
 const launches = config.record ? readRecord().length : 0;
 const behaviour = { ...config, ...(config.perLaunch?.[launches] ?? {}) };
