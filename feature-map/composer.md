@@ -103,8 +103,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   list the deployment's curated models when there are any, else the models the
   agent itself offers, available after its first successful turn.
 - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
-  Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
-  change (the pill keeps the applied level).
+  Pi, Devin, and ACP agents that offer a reasoning-level setting). States: available,
+  unavailable placeholder, max/ultra levels, refused change (the pill keeps the
+  applied level). An ACP agent's levels come from the agent itself, available after
+  its first successful turn; an agent with no such setting shows no effort control.
 - `side-chat-settings`: the side-chat model/effort pill uses the same catalog
   and capability rules. Draft selections apply when the child is created;
   live selections update that child's session. A live Claude picker follows

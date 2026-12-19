@@ -303,7 +303,9 @@ class ModelOptionsReported(ExecutorEvent):
     """The models the agent itself offers in this session, for the model picker.
 
     :param models: One row per model, ``{"id", "displayName", "isDefault"}``;
-        ``isDefault`` marks the model a reset returns to.
+        ``isDefault`` marks the model a reset returns to. A row may also carry
+        ``supportedReasoningEfforts`` (``[{"reasoningEffort": str}]``) and
+        ``defaultReasoningEffort`` when the agent offers a reasoning-effort selector.
     """
 
     models: list[dict[str, object]]
