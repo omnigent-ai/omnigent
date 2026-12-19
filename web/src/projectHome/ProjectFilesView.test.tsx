@@ -88,7 +88,7 @@ function stubIntersectionObservers() {
 }
 
 describe("Factory files", () => {
-  it("uses the shared empty state for an empty folder", async () => {
+  it("uses the shared empty state", async () => {
     await serve();
     mount(
       <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />,
@@ -97,6 +97,26 @@ describe("Factory files", () => {
     );
     expect(await screen.findByText("This folder is empty.")).toBeInTheDocument();
   });
+
+  it.each(["files", "folders"])(
+    "does not call a folder empty while more %s remain to load",
+    async (source) => {
+      const state = await serve();
+      state.onRequest = ({ url }) => {
+        if (url.pathname.endsWith(`/${source}`))
+          return json(page(source === "files" ? [state.file] : [], "older"));
+        return undefined;
+      };
+      const client = mount(
+        <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />,
+        undefined,
+        ["/?folder=design%2Fresearch"],
+      );
+      await screen.findByRole("button", { name: `Load more ${source}` });
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(screen.queryByText("This folder is empty.")).toBeNull();
+    },
+  );
 
   it("bounds automatic loading and preserves a fallback after a sparse page", async () => {
     const observer = stubIntersectionObservers();

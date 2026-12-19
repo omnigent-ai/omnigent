@@ -1,7 +1,7 @@
 /*
- * Styles for the vendored file tree (see README.md). Every rule is scoped under
- * [data-file-tree]. Hosts theme the tree by setting the --trees-*-override
- * custom properties on the root element.
+ * Styles for the vendored file tree (see README.md). Tree rules use [data-file-tree];
+ * shared theme tokens also apply to [data-workspace-file-list]. Hosts set the
+ * --trees-*-override custom properties on the root element.
  */
 
 [data-file-tree],
