@@ -469,8 +469,6 @@ struct OmnigentWebView: UIViewRepresentable {
     private var navigationID = UUID()
     private var lastWorkspacePageURL: URL?
     private var activationObserver: NSObjectProtocol?
-    /// After workspace sign-in, the page stays covered until it reports its theme:
-    /// the workspace page paints light before Omnigent applies a dark theme.
     private var coversUntilThemed = false
     private var uncoverTask: Task<Void, Never>?
     private var activationTask: Task<Void, Never>?
@@ -2112,7 +2110,6 @@ final class ThemeController: ObservableObject {
   private let defaults: UserDefaults
   private static let sourceKey = "themeSource"
 
-  /// Starts from the theme the page last set, so a launch paints it before the page loads.
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
     source = defaults.string(forKey: Self.sourceKey).flatMap(ThemeSource.init(rawValue:)) ?? .system
