@@ -43,6 +43,7 @@ _STATE_FILE = "state.json"
 # the tmux/TUI section at the end of this module). Written by the runner after
 # the agy terminal launches; read by the executor's first-turn bootstrap.
 _TMUX_FILE = "tmux.json"
+_LAUNCH_ID_FILE = "launch.json"
 _BRIDGE_ROOT = native_bridge_common.native_bridge_data_dir() / "antigravity-native"
 _ORPHAN_RETENTION_SECONDS = 7 * 24 * 60 * 60
 
@@ -1603,13 +1604,14 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     reason: a new launch opens a new pane (and, after a host restart, a new
     socket), so the executor must not bootstrap the first turn against the prior
     run's pane. The new launch re-advertises its pane via
-    :func:`write_tmux_target`. A trust menu noted in the prior run is dropped too.
+    :func:`write_tmux_target`. A trust menu noted in the prior run is dropped too,
+    and so is the prior launch's id.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :returns: None.
     """
     with _STATE_UPDATE_LOCK:
-        for runtime_file in (_STATE_FILE, _TMUX_FILE, _TRUST_PENDING_FILE):
+        for runtime_file in (_STATE_FILE, _TMUX_FILE, _TRUST_PENDING_FILE, _LAUNCH_ID_FILE):
             with contextlib.suppress(FileNotFoundError):
                 (bridge_dir / runtime_file).unlink()
 
@@ -1886,8 +1888,8 @@ def write_tmux_target(
     The runner calls this after launching the agy terminal so the executor can
     shell out to ``tmux send-keys`` against the same private socket to bootstrap
     the first web turn (see :func:`inject_user_message_via_tui`). Written
-    atomically next to ``state.json``, with a fresh ``launch_id`` that ties a noted
-    trust menu to this launch (pids repeat across container restarts).
+    atomically next to ``state.json``, with the launch's id from
+    :func:`mint_agy_launch_id`, minted here when the launch has none.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: Absolute path to the terminal's private tmux socket.
@@ -1900,7 +1902,7 @@ def write_tmux_target(
         "socket_path": str(socket_path),
         "tmux_target": tmux_target,
         "updated_at": time.time(),
-        "launch_id": secrets.token_hex(16),
+        "launch_id": _agy_launch_id(bridge_dir) or mint_agy_launch_id(bridge_dir),
     }
     if pid is not None:
         payload["pid"] = pid
@@ -1949,16 +1951,35 @@ def _read_tmux_file(bridge_dir: Path) -> dict[str, object] | None:
     return data if isinstance(data, dict) else None
 
 
-def _agy_launch_id(bridge_dir: Path) -> str | None:
+def mint_agy_launch_id(bridge_dir: Path) -> str:
     """
-    Return the ``launch_id`` :func:`write_tmux_target` gave the running agy launch.
+    Give a new agy launch a fresh id, replacing any earlier launch's.
+
+    Called before the agy terminal starts, so the terminal watcher can tie a trust
+    menu it sees during cold start to this launch (pids repeat across container
+    restarts).
 
     :param bridge_dir: Native Antigravity bridge directory.
-    :returns: The id, or ``None`` when ``tmux.json`` is missing, unusable, or written
-        by a build that did not add one.
+    :returns: The new id, e.g. ``"9f2c…"`` (32 hex characters).
+    :raises OSError: When the id cannot be written.
     """
-    data = _read_tmux_file(bridge_dir)
-    launch_id = None if data is None else data.get("launch_id")
+    launch_id = secrets.token_hex(16)
+    _write_private_json(bridge_dir / _LAUNCH_ID_FILE, {"launch_id": launch_id})
+    return launch_id
+
+
+def _agy_launch_id(bridge_dir: Path) -> str | None:
+    """
+    Return the id :func:`mint_agy_launch_id` gave the running agy launch.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :returns: The id, or ``None`` when ``launch.json`` is missing or unusable.
+    """
+    try:
+        data = json.loads((bridge_dir / _LAUNCH_ID_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    launch_id = data.get("launch_id") if isinstance(data, dict) else None
     return launch_id if isinstance(launch_id, str) and launch_id else None
 
 
