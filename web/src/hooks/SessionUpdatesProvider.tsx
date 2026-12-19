@@ -33,6 +33,7 @@ import {
   useState,
 } from "react";
 import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
@@ -575,6 +576,14 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             predicate: (query) => scope.has(query.queryHash) && query.meta?.snapshot !== true,
           }),
     );
+    // Unlike query intervals, stream frames keep arriving in background tabs.
+    const syncActivityPause = () =>
+      reconciler.setActivityPaused(
+        reducedUiPollingEnabled() && document.visibilityState === "hidden",
+      );
+    syncActivityPause();
+    document.addEventListener("visibilitychange", syncActivityPause);
+    const unsubscribePolling = subscribeServerInfo(syncActivityPause);
 
     // See commentsFingerprintsRef: invalidate `["comments", id]` (prefix —
     // covers the per-file variants too) when a session's fingerprint moves.
@@ -815,6 +824,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       unsubscribeMutations();
       unsubscribeMuteRecheck();
       unsubscribeCache();
+      unsubscribePolling();
+      document.removeEventListener("visibilitychange", syncActivityPause);
       reconciler.dispose();
       if (watchTimer !== null) clearTimeout(watchTimer);
       sessionUpdatesSocket.stop();
