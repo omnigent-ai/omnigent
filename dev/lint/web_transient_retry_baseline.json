@@ -11,7 +11,7 @@
   "web/src/hooks/useAgents.ts": 3,
   "web/src/hooks/useAutomationInbox.ts": 1,
   "web/src/hooks/useBranchPullRequest.ts": 1,
-  "web/src/hooks/useBrowserAgentRelay.ts": 2,
+  "web/src/hooks/useBrowserAgentRelay.ts": 1,
   "web/src/hooks/useChildSessions.ts": 1,
   "web/src/hooks/useCommentInbox.ts": 1,
   "web/src/hooks/useComments.ts": 5,
