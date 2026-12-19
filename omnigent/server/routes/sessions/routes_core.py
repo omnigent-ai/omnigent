@@ -239,6 +239,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_sandbox_status,
     _publish_session_superseded,
     _publish_terminal_pending,
+    _read_state_entry,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _remove_session_worktree_best_effort,
@@ -926,6 +927,9 @@ class _SessionBatchExtras:
     pending_counts: dict[str, int]
     pending_revisions: dict[str, int]
     pull_requests: dict[str, tuple[SessionPullRequestSummary | None, bool]]
+    # Each row's (last_seen, unread, revision) read as one tuple on the loop, so the
+    # worker never pairs a baseline from before a concurrent write with its revision.
+    read_states: dict[str, tuple[int | None, bool, int | None]]
 
 
 def _json_bytes(content: Any) -> bytes:
@@ -4004,6 +4008,9 @@ def register_core_routes(
                     pull_requests=_pull_requests_from_summaries(
                         batch.pull_request_summaries, batch.conversations
                     ),
+                    read_states={
+                        conv.id: _read_state_entry(user_id, conv.id) for conv in list_batch
+                    },
                 )
             )
             # Settle orphaned running/waiting rows only after stale heartbeats
@@ -4041,12 +4048,8 @@ def register_core_routes(
             )
 
         def _render_page() -> bytes:
-            # Build and encode each row in this worker hop, after reconciliation
-            # so each settled row reads its new status straight from the
-            # (now-updated) cache. Each row's item and dict die as soon as it is
-            # encoded, so a 1,000-row page never holds 1,000 models and dicts
-            # at once for the garbage collector to scan, and none of it runs
-            # on the event loop.
+            # Built after reconciliation, off the loop; each row is encoded
+            # immediately so a full page of models never lives at once.
             rows: list[bytes] = []
             for batch, extras in zip(reads.batches, batch_extras, strict=True):
                 for conv in batch.conversations:
@@ -4070,6 +4073,7 @@ def register_core_routes(
                         pull_request=pull_request,
                         pull_requests_synced=pull_requests_synced,
                         project_level=batch.project_levels.get(conv.id),
+                        viewer_read_state=extras.read_states[conv.id],
                     )
                     item.family = family_info.get(item.id)
                     if (

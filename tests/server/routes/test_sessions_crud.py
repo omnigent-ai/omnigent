@@ -392,6 +392,46 @@ async def test_list_sessions_renders_json_ready_rows_without_reencoding(
     assert encoded == []
 
 
+async def test_list_sessions_read_state_row_is_one_snapshot_under_concurrent_write(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read-state write mid-render never splits a row's baseline from its revision."""
+    from omnigent.server.routes.sessions import routes_core
+
+    agent_id = generate_agent_id()
+    SqlAlchemyAgentStore(db_uri).create(
+        agent_id, name="read-state-agent", bundle_location="test:///bundle"
+    )
+    conv = SqlAlchemyConversationStore(db_uri).create_conversation(agent_id=agent_id)
+    marked = await client.put(
+        f"/v1/sessions/{conv.id}/read-state", json={"last_seen": 100, "unread": True}
+    )
+    assert marked.status_code == 204, marked.text
+    old_revision = int(marked.headers["X-Omnigent-Read-State-Revision"])
+
+    real_build = routes_core._build_session_list_item
+    writes: list[int] = []
+
+    def build_while_read_state_changes(*args: Any, **kwargs: Any) -> Any:
+        # The page's rows are built in a worker thread; a PUT lands mid-render.
+        if not writes:
+            writes.append(sessions_module._set_read_state(None, conv.id, 200, False))
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(routes_core, "_build_session_list_item", build_while_read_state_changes)
+    response = await client.get("/v1/sessions")
+    assert response.status_code == 200, response.text
+    assert writes and writes[0] > old_revision
+    row = next(item for item in response.json()["data"] if item["id"] == conv.id)
+    assert (
+        row["viewer_last_seen"],
+        row["viewer_unread"],
+        row["viewer_read_state_revision"],
+    ) == (100, True, old_revision)
+
+
 _SIDEBAR_LIST_PARAMS = {"order": "desc", "sort_by": "updated_at", "visibility": "mine"}
 
 
