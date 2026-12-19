@@ -1022,6 +1022,11 @@ export class PullRequestMetadataScheduler {
     };
   }
 
+  /** A marked answer came back unstamped: its host rolled back, so the session reads as before. */
+  hostRolledBack(sessionId: string): void {
+    this.disableHost(sessionId);
+  }
+
   private disableHost(sessionId: string): void {
     const host = this.host(sessionId);
     if (host.disabled) return;

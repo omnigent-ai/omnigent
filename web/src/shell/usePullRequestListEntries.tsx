@@ -1060,11 +1060,20 @@ export function usePullRequestListEntries(
       warning={confirming.hint}
       // Offline, unlinked, or in another session: it shows its outcome but can't confirm.
       unavailable={confirmingEntry?.mergeUnavailable ?? true}
-      onMerged={() =>
+      onMerged={() => {
         setMergeRequested(
           mergeRequestKey(confirming.conversationId, confirming.url, confirming.headSha),
-        )
-      }
+        );
+        // The answer can't say merged rather than queued: the catalog reads the PR again.
+        if (metadata && confirming.conversationId === conversationId)
+          void metadata.scheduler.refresh([
+            {
+              sessionId: conversationId,
+              githubHost: new URL(confirming.url).hostname.toLowerCase(),
+              url: confirming.url,
+            },
+          ]);
+      }}
       onClose={() => setConfirming(undefined)}
     />
   );
