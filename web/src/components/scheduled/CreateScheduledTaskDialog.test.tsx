@@ -4671,15 +4671,11 @@ describe("automation trigger type", () => {
       return options;
     }
 
-    it("is offered only by a server that runs automations on events", async () => {
+    it("creates an automation that runs on the picked events, without a schedule", async () => {
+      // Offered only with the server's session_triggers feature on.
       const { unmount } = render(dialog());
       expect(await triggerTypeOptions()).not.toContain("Omnigent events");
       unmount();
-      render(dialog({}, events));
-      expect(await triggerTypeOptions()).toContain("Omnigent events");
-    });
-
-    it("creates an automation that runs on the picked events, without a schedule", async () => {
       render(dialog({}, events));
       await choose("Omnigent events");
       expect(screen.queryByTestId("schedule-preset-trigger")).not.toBeInTheDocument();

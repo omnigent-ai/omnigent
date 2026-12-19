@@ -148,16 +148,6 @@ describe("getScheduledTask", () => {
     const current = await getScheduledTask("st_1");
     expect([older.maxRetries, current.maxRetries]).toEqual([0, 2]);
     expect([older.overlapMode, current.overlapMode]).toEqual(["allow", "skip"]);
-    // Neither has an event trigger, nor does one with another provider's.
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({ ...TASK_WIRE, trigger_config: { provider: "other", events: [] } }),
-    );
-    const otherProvider = await getScheduledTask("st_1");
-    expect([older, current, otherProvider].map((task) => task.triggerConfig)).toEqual([
-      null,
-      null,
-      null,
-    ]);
   });
 
   it("GETs /v1/scheduled-tasks/{id} and encodes the id", async () => {

@@ -28,6 +28,7 @@ describe("omnigent event triggers", () => {
     expect(describeOmnigentEventTrigger(config)).toBe("Runs on Turn failed, turn.someday");
     expect(omnigentEventTriggerFromWire(null)).toBeNull();
     expect(omnigentEventTriggerFromWire({ provider: "omnigent" })).toBeNull();
+    expect(omnigentEventTriggerFromWire({ provider: "other", events: ["turn.failed"] })).toBeNull();
   });
 
   it("saves events in list order, without an empty title or an unset own-sessions flag", () => {

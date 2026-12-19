@@ -1815,7 +1815,9 @@ function ScheduledTaskDialogContent({
     eventsMode &&
       sandboxMode &&
       sessionMode === "new" &&
-      "On a sandbox, an event trigger continues one session. Set Session continuity under Advanced settings.",
+      (workflowNeedsNewSessions
+        ? "On a sandbox, an event trigger continues one session, and a workflow runs in a new one. Remove the workflow or run on a host."
+        : "On a sandbox, an event trigger continues one session. Set Session continuity under Advanced settings."),
     missingInstructions &&
       (trigger === null
         ? "Add instructions."
