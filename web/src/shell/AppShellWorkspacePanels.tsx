@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { ContentSearchPanel } from "./ContentSearchPanel";
@@ -9,6 +10,8 @@ import { InlineTerminalsSection } from "./InlineTerminalsSection";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
 import { PullRequestPanel } from "./PullRequestPanel";
 import { SubagentsPanel } from "./SubagentsPanel";
+import { TasksPanel } from "./TasksPanel";
+import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TerminalsPanel } from "./TerminalsPanel";
 
 export interface AppShellWorkspacePanelsProps {
@@ -38,8 +41,10 @@ export interface AppShellWorkspacePanelsProps {
   openTerminalsPanel: (key: string) => void;
   githubPanelOpen: boolean;
   setGithubPanelOpen: (open: boolean) => void;
+  tasksPanelOpen: boolean;
+  setTasksPanelOpen: (open: boolean) => void;
   mobileViewport: boolean;
-  railTabsAvailable: { readonly "content-search": boolean };
+  railTabsAvailable: { readonly "content-search": boolean; readonly tasks: boolean };
   contentSearchPanelOpen: boolean;
   setContentSearchPanelOpen: (open: boolean) => void;
   openContentSearchResult: (path: string, options?: OpenFileOptions) => void;
@@ -51,7 +56,7 @@ export interface AppShellWorkspacePanelsProps {
  * chat+workspace group: the desktop push panels and the mobile drawers for
  * rail tabs that have no push panel of their own.
  */
-export function AppShellWorkspacePanels({
+export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
   conversationId,
   terminalFirst,
   panelOpen,
@@ -78,6 +83,8 @@ export function AppShellWorkspacePanels({
   openTerminalsPanel,
   githubPanelOpen,
   setGithubPanelOpen,
+  tasksPanelOpen,
+  setTasksPanelOpen,
   mobileViewport,
   railTabsAvailable,
   contentSearchPanelOpen,
@@ -166,6 +173,28 @@ export function AppShellWorkspacePanels({
           </RenderErrorBoundary>
         </MobilePanelDrawer>
       )}
+      {conversationId && mobileViewport && railTabsAvailable.tasks && (
+        <MobilePanelDrawer
+          open={tasksPanelOpen}
+          title="Tasks"
+          onClose={() => setTasksPanelOpen(false)}
+          testId="tasks-panel-drawer"
+        >
+          <RenderErrorBoundary name="tasks" resetKey={conversationId}>
+            <TasksPanel
+              conversationId={conversationId}
+              active={tasksPanelOpen}
+              // Close the drawer so the workflow dialog opens over the chat.
+              onStartWorkflow={() => setTasksPanelOpen(false)}
+              // And so the chat a task's click scrolls to shows.
+              onShowInChat={() => setTasksPanelOpen(false)}
+              renderWorkflowRuns={(workflowId) => (
+                <SessionDescendantRuns sessionId={conversationId} workflowId={workflowId} />
+              )}
+            />
+          </RenderErrorBoundary>
+        </MobilePanelDrawer>
+      )}
       {conversationId && mobileViewport && railTabsAvailable["content-search"] && (
         <MobilePanelDrawer
           open={contentSearchPanelOpen}
@@ -183,4 +212,4 @@ export function AppShellWorkspacePanels({
       <div ref={setMobileFileTarget} className="md:hidden" />
     </>
   );
-}
+});
