@@ -125,9 +125,9 @@ class _DeleteCursorBetweenPages:
 
     Delegates every call to the real store; the first paged
     ``list_spawn_tree_usage_page`` read (the usage roll-up's read) triggers a
-    real ``delete_conversation`` of that page's cursor row *after* the page is
-    read and *before* the caller requests the next one — the concurrent user
-    delete, made deterministic.
+    real ``delete_conversation`` of that page's last leaf member *after* the
+    page is read and *before* the caller requests the next one — the
+    concurrent user delete, made deterministic.
     """
 
     def __init__(self, inner: SqlAlchemyConversationStore) -> None:
@@ -140,8 +140,12 @@ class _DeleteCursorBetweenPages:
     def list_spawn_tree_usage_page(self, *args: Any, **kwargs: Any) -> Any:
         page = self._inner.list_spawn_tree_usage_page(*args, **kwargs)
         if self.deleted_id is None and page.has_more and page.last_id is not None:
-            self.deleted_id = page.last_id
-            assert asyncio.run(self._inner.delete_conversation(self.deleted_id))
+            # A leaf child: deleting the root would take its unread children with it.
+            leaf = next(
+                row.id for row in reversed(page.data) if row.parent_conversation_id is not None
+            )
+            self.deleted_id = leaf
+            assert asyncio.run(self._inner.delete_conversation(leaf))
         return page
 
 
