@@ -210,7 +210,11 @@ from omnigent.server.managed_hosts import (
     read_managed_repo_workspaces,
     stop_archived_session_sandbox,
 )
-from omnigent.server.message_sender import session_sender_context
+from omnigent.server.message_sender import (
+    initial_sender,
+    runner_message_content,
+    session_sender_context,
+)
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -9409,6 +9413,7 @@ async def _forward_event_to_runner(
     host_store: HostStore | None = None,
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
+    notice_sender: str | None = None,
     sender_context: bool = False,
 ) -> str:
     """
@@ -9911,11 +9916,14 @@ async def _forward_event_to_runner(
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
-    if sender_context and body.type == "message" and isinstance(runner_body.get("content"), list):
-        from omnigent.server.message_sender import runner_message_content
-
+    if (
+        notice_sender
+        and sender_context
+        and body.type == "message"
+        and isinstance(runner_body.get("content"), list)
+    ):
         runner_body["content"] = runner_message_content(
-            runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
+            runner_body["content"], notice_sender, _effective_harness or _resolve_harness(conv)
         )
     forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
     if persisted_items[0].id not in forwarded_ids:
@@ -10376,7 +10384,9 @@ async def _dispatch_session_event_to_runner_impl(
     startup_input: StartupInputContext | None = None,
     native_terminal: _NativeTerminalCheck | None = None,
     factory: FactoryRuntime | None = None,
+    notice_sender: str | None = None,
     sender_context: bool = False,
+    sdk_sender_context: bool | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10764,6 +10774,7 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
+                # Native sender handling stays on its existing prompt-hook path.
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
                 native_shell_authorized=native_shell_authorized,
@@ -10862,7 +10873,8 @@ async def _dispatch_session_event_to_runner_impl(
         host_store=host_store,
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
-        sender_context=sender_context,
+        notice_sender=notice_sender,
+        sender_context=sender_context if sdk_sender_context is None else sdk_sender_context,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -13410,6 +13422,7 @@ async def _wake_parent_for_blocked_child(
             file_store=None,
             artifact_store=None,
             runner_router=runner_router,
+            notice_sender="system",
             agent_revision=mcp_selection_revision(parent_agent.bundle_location, parent_conv.labels)
             if parent_agent is not None
             else None,
@@ -15941,6 +15954,7 @@ async def _create_session_from_existing_agent(
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
+            notice_sender = initial_sender(request, user_id, created_by)
             sender_context = await session_sender_context(request.app, target)
             for item in items:
                 pending_background_title = prepare_background_session_title(
@@ -15961,6 +15975,7 @@ async def _create_session_from_existing_agent(
                         file_store=file_store,
                         artifact_store=artifact_store,
                         created_by=_attribution_user(user_id),
+                        notice_sender=notice_sender,
                         sender_context=sender_context,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),

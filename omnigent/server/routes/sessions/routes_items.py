@@ -19,7 +19,6 @@ from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.entities.pagination import PagedList
 from omnigent.errors import StaleCursorError
-from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
@@ -40,7 +39,6 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.message_sender import runner_message_content, session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import SessionAccess, require_access_and_level_sync
 from omnigent.server.routes._auth_helpers import (
@@ -62,7 +60,7 @@ from omnigent.server.routes._sessions.common import (
     get_server_runner_router,
     set_server_runner_router,
 )
-from omnigent.server.routes._sessions.helpers import SessionLiveness, _resolve_harness
+from omnigent.server.routes._sessions.helpers import SessionLiveness
 from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _child_session_summaries_from_conversations,
@@ -230,9 +228,8 @@ def register_items_routes(
         before = before or None
         user_id = _get_user_id(request, auth_provider)
 
-        def _read_page() -> tuple[Conversation, PagedList[ConversationItem]]:
-            # Keep the access check and page on one checkout. Sender context
-            # uses project and harness metadata, not the session's labels.
+        def _read_page() -> PagedList[ConversationItem]:
+            # Keep the access check and page on one checkout.
             with shared_read_scope():
                 access = require_access_and_level_sync(
                     user_id,
@@ -247,7 +244,7 @@ def register_items_routes(
                 )
                 if conv is None:
                     raise _session_not_found()
-                return conv, conversation_store.list_items(
+                return conversation_store.list_items(
                     session_id,
                     limit=limit,
                     after=after,
@@ -256,24 +253,9 @@ def register_items_routes(
                     type=type,
                 )
 
-        conv, page = await asyncio.to_thread(_read_page)
+        page = await asyncio.to_thread(_read_page)
+        # Stored authorship cannot distinguish a person from a session acting for them.
         data = [m.to_api_dict() for m in page.data]
-        if await session_sender_context(request.app, conv):
-            harness = canonicalize_harness(
-                await asyncio.to_thread(
-                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-                )
-            )
-            # Only SDK replay reads this; native transcripts replay what was typed.
-            if harness not in {None, "auto"} and not is_native_harness(harness):
-                for item in data:
-                    content = item.get("content", [])
-                    if item.get("type") != "message" or item.get("role") != "user":
-                        continue
-                    # The same rendering as live delivery: the sender beside the text.
-                    rendered = runner_message_content(content, item.get("created_by"), harness)
-                    if rendered != content:
-                        item["agent_content"] = rendered
         payload = PaginatedList(
             data=data,
             first_id=page.first_id,

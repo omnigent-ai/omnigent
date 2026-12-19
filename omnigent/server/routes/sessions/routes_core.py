@@ -135,7 +135,7 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
-from omnigent.server.message_sender import session_sender_context
+from omnigent.server.message_sender import initial_sender, session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import check_session_access, project_session_levels
 from omnigent.server.proactive_agent import (
@@ -1060,6 +1060,7 @@ def register_core_routes(
         user_id: str | None,
         *,
         first: bool = True,
+        source: Conversation | None = None,
     ) -> None:
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
@@ -1112,7 +1113,12 @@ def register_core_routes(
                 }
             )
         await startup.enqueue(
-            session_id, event, user_id=user_id, headers=request.headers, first=first
+            session_id,
+            event,
+            user_id=user_id,
+            headers=request.headers,
+            first=first,
+            notice_sender=initial_sender(request, user_id, source),
         )
         if not first:
             await startup.deliver_pending(request.app, session_id)
@@ -2652,7 +2658,9 @@ def register_core_routes(
                         conversation_store=conversation_store,
                         policy_store=getattr(request.app.state, "policy_store", None),
                     )
-                await _accept_initial_input(request, resp.id, body.initial_input, user_id)
+                await _accept_initial_input(
+                    request, resp.id, body.initial_input, user_id, source=source
+                )
                 if (
                     role_session is None
                     and conv is not None
@@ -2706,7 +2714,7 @@ def register_core_routes(
 
         except IdentitySessionTaken as taken:
             await _accept_initial_input(
-                request, taken.winner_id, body.initial_input, user_id, first=False
+                request, taken.winner_id, body.initial_input, user_id, first=False, source=source
             )
             if propagate_identity_race:
                 from omnigent.factory.runtime import IdentitySessionLive

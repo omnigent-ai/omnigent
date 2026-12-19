@@ -292,6 +292,7 @@ class StartupInputContext:
     input_created_at: int | None = None
     factory_level_cap: int | None = None
     factory_source_session_id: str | None = None
+    notice_sender: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
 
@@ -582,6 +583,7 @@ async def deliver_turn_result(
             headers=Headers(),
             first=False,
             automatic=automatic,
+            notice_sender="system (board event)" if automatic == "ticket_update" else "system",
             delivery_claim=delivery_claim,
         )
     except OmnigentError as exc:
@@ -727,6 +729,7 @@ class ManagedStartupInputs:
         automatic: str | None = None,
         factory_level_cap: int | None = None,
         factory_source_session_id: str | None = None,
+        notice_sender: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
@@ -772,6 +775,7 @@ class ManagedStartupInputs:
                     automatic=automatic,
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
+                    notice_sender=notice_sender,
                 )
             }
         )
@@ -1635,6 +1639,7 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                notice_sender=options.notice_sender if options else None,
             )
             event = SessionEventInput(
                 type=item.type,
@@ -1905,6 +1910,7 @@ class ManagedStartupInputs:
                         user_id=user_id,
                         headers=Headers(),
                         first=False,
+                        notice_sender="system",
                         delivery_claim=DeliveryClaim(
                             session_id, EXPIRED_AUTOMATIC_LABEL, raw, input_id
                         ),

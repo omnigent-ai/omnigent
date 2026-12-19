@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
+from omnigent.entities import Conversation
+from omnigent.factory.mentions import person_display_name
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.inner.native_attachments import framework_text_notice_block
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender_notice
+from omnigent.server.routes._auth_helpers import attribution_user
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 # Harnesses whose executors read framework notices: OpenAI Agents as system
 # context, the Claude SDK and Claude Code through their prompt-hook context.
@@ -18,6 +24,41 @@ def _notice_harness(harness: str | None) -> str | None:
     """The harness name in the spelling the sets here use, e.g. ``claude_sdk`` → ``claude-sdk``."""
     canonical = canonicalize_harness(harness)
     return canonical.replace("_", "-") if canonical else None
+
+
+def person_sender(user_id: str | None) -> str | None:
+    """Use the board mention name alongside the authenticated sign-in."""
+    actor = attribution_user(user_id)
+    return f"{person_display_name(actor)} ({actor})" if actor else None
+
+
+def session_sender(session_id: str, labels: Mapping[str, str], *, slack: bool = False) -> str:
+    """Describe a verified source session without granting its authority."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    if slack:
+        return f"Slack via manager session {session_id} (see forwarded sender facts)"
+    role = labels.get(PROJECT_IDENTITY_LABEL_KEY) or "none"
+    principal = person_sender(labels.get(_TURN_ACTOR_LABEL)) or "unknown"
+    return f"session {session_id}, role {role}, acts for {principal}"
+
+
+def initial_sender(request: Any, user_id: str | None, source: Conversation | None) -> str | None:
+    """Only a verified orchestration source can name a runner's initial input."""
+    if source is not None:
+        return session_sender(source.id, source.labels)
+    if request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or request.headers.get(
+        ORCHESTRATION_SOURCE_HEADER
+    ):
+        return None
+    return person_sender(user_id)
+
+
+def parent_sender(parent: Conversation | None, runner_id: str | None) -> str | None:
+    """Name a parent only after its runner binding matches the caller."""
+    if runner_id and parent is not None and parent.runner_id == runner_id:
+        return session_sender(parent.id, parent.labels)
+    return None
 
 
 def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> bool:
