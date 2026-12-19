@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
@@ -37,6 +37,7 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy.dialects.sqlite.base import SQLiteDialect
 from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
@@ -100,6 +101,7 @@ from omnigent.db.utils import (
     is_postgresql_family,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
     shared_read_scope,
@@ -368,6 +370,11 @@ def _like_contains_pattern(query: str) -> str:
 # read size (row payloads vary) while the default 100-row page stays the
 # single statement it always was.
 _LIST_ITEMS_MAX_ROWS_PER_STATEMENT = 200
+
+# Bounds for ``list_child_conversation_ids_by_parent`` behind ``bounded_store_reads``:
+# each UNION ALL batch reads at most 20 * 500 = 10,000 rows (<= 10,001).
+_CHILD_IDS_UNION_PARENTS = 20
+_CHILD_IDS_MAX_ROWS_PER_STATEMENT = 500
 
 # Max stable ids bound per idempotency-probe statement; each can match a full row.
 _APPEND_STABLE_ID_PROBE_BATCH = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
@@ -1610,6 +1617,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._conv_engine,
             query_name_prefix="omnigent.conversation_store",
         )
+        self._conv_unshared_session = make_named_managed_session_maker(
+            self._conv_engine,
+            query_name_prefix="omnigent.conversation_store",
+            reuse_shared_reads=False,
+        )
         self._conv_session_immediate = make_named_managed_session_maker(
             self._conv_engine,
             query_name_prefix="omnigent.conversation_store",
@@ -2492,12 +2504,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not parent_conversation_ids:
             return {}
+        if bounded_store_reads_enabled():
+            # Release any ambient shared_read_scope() checkout on _conv_engine first so
+            # independent per-page transactions never require two concurrent pool slots
+            # (e.g. pool_size=1, max_overflow=0) while still bounding transaction lifetime.
+            release_shared_read_session(self._conv_engine)
+            return self._child_conversation_ids_by_parent_paged(
+                lambda: self._conv_unshared_session("list_child_conversation_ids_by_parent"),
+                parent_conversation_ids,
+            )
         with self._conv_session("list_child_conversation_ids_by_parent") as ap_sess:
             return self._child_conversation_ids_by_parent(ap_sess, parent_conversation_ids)
 
     def _child_conversation_ids_by_parent(
         self, ap_sess: Session, parent_conversation_ids: list[str]
     ) -> dict[str, list[str]]:
+        if bounded_store_reads_enabled():
+            return self._child_conversation_ids_by_parent_paged(
+                lambda: nullcontext(ap_sess), parent_conversation_ids
+            )
         unique_ids = list(dict.fromkeys(parent_conversation_ids))
         result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
         if not unique_ids:
@@ -2516,6 +2541,129 @@ class SqlAlchemyConversationStore(ConversationStore):
         for parent_id, child_id in rows:
             if parent_id is not None:
                 result[parent_id].append(child_id)
+        return result
+
+    def _child_conversation_ids_by_parent_paged(
+        self,
+        open_session: Callable[[], AbstractContextManager[Session]],
+        parent_conversation_ids: list[str],
+    ) -> dict[str, list[str]]:
+        """
+        Bounded equivalent of :meth:`_child_conversation_ids_by_parent`.
+
+        Reads ``idx_conversations_parent`` in bounded ``UNION ALL`` equality-seek
+        batches (at most ``_CHILD_IDS_UNION_PARENTS * _CHILD_IDS_MAX_ROWS_PER_STATEMENT``
+        = 10,000 rows per statement) and continues any full parent via ``keyset_after``
+        on ``(created_at DESC, id DESC)`` across all dialects, matching
+        :meth:`list_child_conversation_ids_page` without a SQLite temp B-tree.
+        Each batch and continuation page runs in its own session from *open_session*
+        (short-lived ``READ COMMITTED`` reads for ``list_child_conversation_ids_by_parent``,
+        or the caller's transaction when invoked from subtree deletion).
+        """
+        unique_ids = list(dict.fromkeys(parent_conversation_ids))
+        result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
+        if not unique_ids:
+            return result
+        # Canonicalize and deduplicate DB-equivalent spellings (bare hex, dashed UUIDs,
+        # legacy conv_-prefixed IDs) before constructing SQL branches, while mapping each
+        # canonical ID back to every original caller key in ``result``.
+        canonical_ids: list[str] = []
+        keys_by_canonical: dict[str, list[str]] = {}
+        for parent_id in unique_ids:
+            try:
+                canonical = uuid_to_bytes(parent_id).hex()
+            except ValueError:
+                canonical = parent_id
+            if canonical not in keys_by_canonical:
+                canonical_ids.append(canonical)
+                keys_by_canonical[canonical] = []
+            keys_by_canonical[canonical].append(parent_id)
+        workspace_id = current_workspace_id()
+        dialect = self._conv_engine.dialect
+        dialect_name = dialect.name
+        is_sqlite_family = isinstance(dialect, SQLiteDialect) or dialect_name == "cloudflare_d1"
+        newest_first = (desc(SqlConversation.created_at), desc(SqlConversation.id))
+        page_rows = _CHILD_IDS_MAX_ROWS_PER_STATEMENT
+        union_parents = _CHILD_IDS_UNION_PARENTS
+        for start in range(0, len(canonical_ids), union_parents):
+            batch_ids = canonical_ids[start : start + union_parents]
+            branches = [
+                select(
+                    SqlConversation.parent_conversation_id,
+                    SqlConversation.created_at,
+                    SqlConversation.id,
+                )
+                .with_hint(
+                    SqlConversation,
+                    "FORCE INDEX (idx_conversations_parent)",
+                    dialect_name="mysql",
+                )
+                .where(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.parent_conversation_id == parent_id,
+                )
+                .order_by(*newest_first)
+                .limit(page_rows)
+                for parent_id in batch_ids
+            ]
+            with open_session() as ap_sess:
+                if len(branches) == 1:
+                    batch_rows = list(ap_sess.execute(branches[0]).all())
+                elif is_sqlite_family:
+                    # SQLite and Cloudflare D1 reject parenthesized per-branch ORDER BY/LIMIT
+                    # inside UNION ALL; wrapping each branch in a subquery keeps one statement
+                    # (and <= 20 * 4 = 80 binds <= D1's 100-bind ceiling).
+                    batch_rows = list(
+                        ap_sess.execute(
+                            union_all(*(select(branch.subquery()) for branch in branches))
+                        ).all()
+                    )
+                else:
+                    batch_rows = list(ap_sess.execute(union_all(*branches)).all())
+            first_page_by_parent: dict[str, list[tuple[int, str]]] = {}
+            for parent_id, created_at, child_id in batch_rows:
+                if parent_id is None:
+                    continue
+                first_page_by_parent.setdefault(parent_id, []).append((created_at, child_id))
+            for canonical_id in batch_ids:
+                parent_rows = first_page_by_parent.get(canonical_id)
+                if not parent_rows:
+                    continue
+                # Branch-local ORDER BY selects page membership, not compound arrival order.
+                parent_rows.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                children = [child_id for _, child_id in parent_rows]
+                if len(parent_rows) >= page_rows:
+                    created_at, child_id = parent_rows[-1]
+                    while True:
+                        with open_session() as ap_sess:
+                            tail = list(
+                                ap_sess.execute(
+                                    select(SqlConversation.created_at, SqlConversation.id)
+                                    .with_hint(
+                                        SqlConversation,
+                                        "FORCE INDEX (idx_conversations_parent)",
+                                        dialect_name="mysql",
+                                    )
+                                    .where(
+                                        SqlConversation.workspace_id == workspace_id,
+                                        SqlConversation.parent_conversation_id == canonical_id,
+                                        keyset_after(
+                                            dialect_name,
+                                            (SqlConversation.created_at, SqlConversation.id),
+                                            (created_at, child_id),
+                                            descending=True,
+                                        ),
+                                    )
+                                    .order_by(*newest_first)
+                                    .limit(page_rows)
+                                ).all()
+                            )
+                        children.extend(row[1] for row in tail)
+                        if len(tail) < page_rows:
+                            break
+                        created_at, child_id = tail[-1][0], tail[-1][1]
+                for orig_key in keys_by_canonical[canonical_id]:
+                    result[orig_key].extend(children)
         return result
 
     def list_child_conversation_ids_page(

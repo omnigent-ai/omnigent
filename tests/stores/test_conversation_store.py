@@ -65,6 +65,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
 
 _SEARCHER = "searcher@example.com"
@@ -4427,6 +4428,313 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     assert conversation_store.list_child_conversation_ids_page(child_a1.id) == [
         (nested.id, nested.created_at)
     ]
+
+
+def test_bounded_list_child_conversation_ids_by_parent_pages_and_chunks(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bounded child lookup uses UNION ALL equality seeks and keyset pagination on index order."""
+    from omnigent.db.db_models import SqlConversation, workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    parents = [conversation_store.create_conversation() for _ in range(9)]
+    # Varied child counts: 0, 1, 4 (exact page), 11 (multi-page tail with timestamp ties), etc.
+    counts = [0, 1, 4, 11, 0, 5, 2, 0, 7]
+    children_rows: list[SqlConversation] = []
+    expected_by_parent: dict[str, list[tuple[int, str]]] = {p.id: [] for p in parents}
+    for p_idx, (parent, child_count) in enumerate(zip(parents, counts, strict=True)):
+        for c_idx in range(child_count):
+            cid = uuid.uuid4().hex
+            # Force timestamp ties across page boundaries on the heavy parent.
+            stamp = 1_700_000_000 + (c_idx // 3 if p_idx == 3 else c_idx)
+            expected_by_parent[parent.id].append((stamp, cid))
+            children_rows.append(
+                SqlConversation(
+                    workspace_id=0,
+                    id=cid,
+                    root_conversation_id=parent.id,
+                    parent_conversation_id=parent.id,
+                    created_at=stamp,
+                    updated_at=stamp,
+                    title="",
+                    next_position=0,
+                    archived=False,
+                )
+            )
+    # Grandchild and another workspace's child under same parent id must never leak.
+    grandchild_parent = children_rows[0].id
+    children_rows.append(
+        SqlConversation(
+            workspace_id=0,
+            id=uuid.uuid4().hex,
+            root_conversation_id=parents[1].id,
+            parent_conversation_id=grandchild_parent,
+            created_at=1_700_000_500,
+            updated_at=1_700_000_500,
+            title="",
+            next_position=0,
+            archived=False,
+        )
+    )
+    with Session(conversation_store._conv_engine) as sess, sess.begin():
+        sess.add_all(children_rows)
+    with workspace_scope(7):
+        other_ws_parent = conversation_store.create_conversation()
+        conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=other_ws_parent.id
+        )
+
+    # Production defaults must stay within the 10,001-row bound and D1's 100-bind limit.
+    assert (
+        store_mod._CHILD_IDS_UNION_PARENTS * store_mod._CHILD_IDS_MAX_ROWS_PER_STATEMENT <= 10_001
+    )
+    assert store_mod._CHILD_IDS_UNION_PARENTS * 4 <= store_mod._D1_MAX_BOUND_PARAMETERS
+
+    monkeypatch.setattr(store_mod, "_CHILD_IDS_UNION_PARENTS", 4)
+    monkeypatch.setattr(store_mod, "_CHILD_IDS_MAX_ROWS_PER_STATEMENT", 4)
+
+    missing_id = uuid.uuid4().hex
+    query_ids = [p.id for p in parents] + [missing_id, parents[3].id, other_ws_parent.id]
+    dialect_name = conversation_store._conv_engine.dialect.name
+
+    def _extract_limits(sql: str, params: Any) -> list[int]:
+        if isinstance(params, dict):
+            return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+        values: list[int] = []
+        for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+            if match.group(1) is not None:
+                values.append(int(match.group(1)))
+            elif match.group(2) is not None:
+                values.append(int(params[sql[: match.start()].count("?")]))
+            else:
+                values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+        return values
+
+    @contextmanager
+    def _capture_sql_with_params() -> Iterator[list[tuple[str, Any]]]:
+        captured: list[tuple[str, Any]] = []
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            captured.append((stmt, params))
+
+        event.listen(conversation_store._conv_engine, "before_cursor_execute", _on_exec)
+        try:
+            yield captured
+        finally:
+            event.remove(conversation_store._conv_engine, "before_cursor_execute", _on_exec)
+
+    from omnigent.db.utils import shared_read_scope
+
+    with serving_features(set()) as active:
+        with _capture_sql_with_params() as off_stmts:
+            off_result = conversation_store.list_child_conversation_ids_by_parent(query_ids)
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        txn_events: list[str] = []
+
+        def _on_begin(_conn: Any) -> None:
+            txn_events.append("begin")
+
+        def _on_end(_conn: Any) -> None:
+            txn_events.append("end")
+
+        # Exercise inside an active shared_read_scope() (matching routes_core._read_page) and
+        # observe real DB transaction boundaries rather than counting session-factory calls.
+        with shared_read_scope():
+            # Warm the ambient shared-read transaction first so any reuse or concurrent
+            # checkout is directly visible in the event sequence.
+            assert conversation_store.get_conversation(parents[0].id) is not None
+            event.listen(conversation_store._conv_engine, "begin", _on_begin)
+            event.listen(conversation_store._conv_engine, "rollback", _on_end)
+            event.listen(conversation_store._conv_engine, "commit", _on_end)
+            try:
+                with _capture_sql_with_params() as on_stmts:
+                    on_result = conversation_store.list_child_conversation_ids_by_parent(query_ids)
+            finally:
+                event.remove(conversation_store._conv_engine, "begin", _on_begin)
+                event.remove(conversation_store._conv_engine, "rollback", _on_end)
+                event.remove(conversation_store._conv_engine, "commit", _on_end)
+            # Subsequent reads in the same shared_read_scope() lazily reopen a shared session.
+            assert conversation_store.get_conversation(parents[0].id) is not None
+
+        expected_ordered = {
+            pid: [cid for _, cid in sorted(entries, reverse=True)]
+            for pid, entries in expected_by_parent.items()
+        }
+        expected_ordered[missing_id] = []
+        expected_ordered[other_ws_parent.id] = []
+        assert on_result == expected_ordered
+        assert list(on_result) == list(dict.fromkeys(query_ids))
+        assert [len(on_result[p.id]) for p in parents] == counts
+        if dialect_name != "sqlite":
+            assert on_result == off_result
+        else:
+            # On SQLite, legacy ties on rowid while bounded aligns with
+            # list_child_conversation_ids_page on (created_at DESC, id DESC).
+            for pid in expected_ordered:
+                assert sorted(on_result[pid]) == sorted(off_result[pid])
+
+        # Ambient shared checkout ends first, then 3 first-page batches + 5 continuation tails
+        # each run in their own strictly sequential transaction (never two concurrent checkouts).
+        assert txn_events == ["end"] + ["begin", "end"] * 8
+
+        # Multiple equivalent spellings of one heavy parent (11 children crossing continuation
+        # boundaries) must deduplicate into one SQL branch with no duplicate children.
+        heavy_id = parents[3].id
+        alias_keys = [str(uuid.UUID(heavy_id)), heavy_id, f"conv_{heavy_id}"]
+        with _capture_sql_with_params() as alias_stmts:
+            alias_res = conversation_store.list_child_conversation_ids_by_parent(alias_keys)
+        assert list(alias_res) == alias_keys
+        for key in alias_keys:
+            assert alias_res[key] == expected_ordered[heavy_id]
+        alias_selects = [s for s, _ in alias_stmts if "FROM conversations" in s]
+        # 1 single-parent first page + 2 continuation pages (4 + 4 + 3 = 11), zero UNION ALL.
+        assert len(alias_selects) == 3
+        assert not any("UNION ALL" in s for s in alias_selects)
+
+        # Prove supplied-session reuse across BOTH first page and continuation via >4 uncommitted
+        # children visible only inside ap_sess, then roll back and confirm none persisted.
+        uncommitted_entries = [(1_700_000_990 + idx, uuid.uuid4().hex) for idx in range(5)]
+        with Session(conversation_store._conv_engine) as supplied_sess:
+            supplied_sess.add_all(
+                [
+                    SqlConversation(
+                        workspace_id=0,
+                        id=cid,
+                        root_conversation_id=parents[0].id,
+                        parent_conversation_id=parents[0].id,
+                        created_at=stamp,
+                        updated_at=stamp,
+                        title="",
+                        next_position=0,
+                        archived=False,
+                    )
+                    for stamp, cid in uncommitted_entries
+                ]
+            )
+            supplied_sess.flush()
+            in_tx = conversation_store._child_conversation_ids_by_parent(
+                supplied_sess, [parents[0].id]
+            )
+            assert in_tx[parents[0].id] == [
+                cid for _, cid in sorted(uncommitted_entries, reverse=True)
+            ]
+            supplied_sess.rollback()
+        assert conversation_store.list_child_conversation_ids_by_parent([parents[0].id]) == {
+            parents[0].id: []
+        }
+
+        # Cascade deletion via canonical, dashed, and legacy conv_-prefixed root IDs must delete
+        # the entire subtree (root, child, and grandchild) without leaving descendants orphaned.
+        assert asyncio.run(conversation_store.delete_conversation(parents[1].id)) is True
+        assert conversation_store.get_conversation(grandchild_parent) is None
+        for fmt in (lambda cid: str(uuid.UUID(cid)), lambda cid: f"conv_{cid}"):
+            sub_root = conversation_store.create_conversation()
+            sub_child = conversation_store.create_conversation(
+                kind="sub_agent", parent_conversation_id=sub_root.id
+            )
+            sub_grand = conversation_store.create_conversation(
+                kind="sub_agent", parent_conversation_id=sub_child.id
+            )
+            assert asyncio.run(conversation_store.delete_conversation(fmt(sub_root.id))) is True
+            assert conversation_store.get_conversation(sub_root.id) is None
+            assert conversation_store.get_conversation(sub_child.id) is None
+            assert conversation_store.get_conversation(sub_grand.id) is None
+
+        # Cover Cloudflare D1 dialect path on SQLite across multiple parents + continuation.
+        if dialect_name == "sqlite":
+            with monkeypatch.context() as d1_mp:
+                d1_mp.setattr(conversation_store._conv_engine.dialect, "name", "cloudflare_d1")
+                with _capture_sql_with_params() as d1_stmts:
+                    d1_res = conversation_store.list_child_conversation_ids_by_parent(
+                        [parents[2].id, parents[3].id, parents[5].id]
+                    )
+            assert d1_res[parents[2].id] == expected_ordered[parents[2].id]
+            assert d1_res[parents[3].id] == expected_ordered[parents[3].id]
+            assert d1_res[parents[5].id] == expected_ordered[parents[5].id]
+            d1_selects = [(s, p) for s, p in d1_stmts if "FROM conversations" in s]
+            assert any("UNION ALL" in s for s, _ in d1_selects)
+            assert all(len(p) <= store_mod._D1_MAX_BOUND_PARAMETERS for _, p in d1_selects)
+
+        # Finite-pool regression: pool_size=1, max_overflow=0 inside a warmed shared_read_scope()
+        # must complete pagination without pool TimeoutError and allow subsequent scoped reads.
+        from sqlalchemy import create_engine as sa_create_engine
+        from sqlalchemy.pool import QueuePool
+
+        from omnigent.db.utils import make_named_managed_session_maker
+
+        finite_db = tmp_path / "finite_pool.db"
+        finite_store = SqlAlchemyConversationStore(f"sqlite:///{finite_db}")
+        finite_engine = sa_create_engine(
+            f"sqlite:///{finite_db}",
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=1,
+        )
+        try:
+            finite_store._engine = finite_engine
+            finite_store._conv_engine = finite_engine
+            finite_store._session = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.conversation_store"
+            )
+            finite_store._conv_session = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.conversation_store"
+            )
+            finite_store._conv_unshared_session = make_named_managed_session_maker(
+                finite_engine,
+                query_name_prefix="omnigent.conversation_store",
+                reuse_shared_reads=False,
+            )
+            finite_store._conv_session_immediate = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.conversation_store", immediate=True
+            )
+            fp = finite_store.create_conversation()
+            f_children = [
+                finite_store.create_conversation(kind="sub_agent", parent_conversation_id=fp.id)
+                for _ in range(6)
+            ]
+            with shared_read_scope():
+                assert finite_store.get_conversation(fp.id) is not None
+                f_res = finite_store.list_child_conversation_ids_by_parent([fp.id])
+                assert sorted(f_res[fp.id]) == sorted(c.id for c in f_children)
+                assert finite_store.get_conversation(fp.id) is not None
+        finally:
+            finite_engine.dispose()
+
+    off_selects = [s for s, _ in off_stmts if "FROM conversations" in s]
+    assert len(off_selects) == 1 and "LIMIT" not in off_selects[0]
+
+    on_selects = [(s, p) for s, p in on_stmts if "FROM conversations" in s]
+    # 3 UNION ALL first-page batches + 5 continuation tails = 8 bounded statements on all dialects.
+    assert len(on_selects) == 8
+    union_stmts = [s for s, _ in on_selects if "UNION ALL" in s]
+    assert len(union_stmts) == 3
+    assert all(s.count("UNION ALL") + 1 <= 4 for s in union_stmts)
+    for stmt, params in on_selects:
+        assert "parent_conversation_id IN" not in stmt
+        assert "rowid" not in stmt.lower()
+        assert "ORDER BY conversations.created_at DESC, conversations.id DESC" in stmt
+        limits = _extract_limits(stmt, params)
+        assert limits and all(1 <= val <= 4 for val in limits)
+        assert sum(limits) <= 4 * 4
+        if dialect_name == "mysql":
+            assert "FORCE INDEX (idx_conversations_parent)" in stmt
+
+    if dialect_name == "sqlite":
+        with conversation_store._conv_engine.connect() as conn:
+            for stmt, params in on_selects:
+                plan = "\n".join(
+                    str(row[-1])
+                    for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + stmt, params).all()
+                )
+                assert "idx_conversations_parent" in plan, plan
+                assert "TEMP B-TREE" not in plan.upper(), plan
 
 
 def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
