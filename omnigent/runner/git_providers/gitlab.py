@@ -673,9 +673,15 @@ class GitLabPullRequests:
         raise ValueError("Merging GitLab merge requests from Omnigent is not supported yet.")
 
     def merge(
-        self, root: str, reference: PullRequestRef, *, merge_method: str, expected_head: str
+        self,
+        root: str,
+        reference: PullRequestRef,
+        *,
+        merge_method: str,
+        expected_head: str,
+        bypass_rules: bool = False,
     ) -> dict[str, Any]:
-        del root, reference, merge_method, expected_head
+        del root, reference, merge_method, expected_head, bypass_rules
         raise ValueError("Merging GitLab merge requests from Omnigent is not supported yet.")
 
     def disable_auto_merge(self, root: str, reference: PullRequestRef) -> dict[str, Any]:

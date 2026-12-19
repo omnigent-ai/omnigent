@@ -1272,6 +1272,7 @@ class AzureDevOpsPullRequests:
         *,
         merge_method: str,  # noqa: ARG002 - merging is unsupported
         expected_head: str,  # noqa: ARG002 - merging is unsupported
+        bypass_rules: bool = False,  # noqa: ARG002 - merging is unsupported
     ) -> dict[str, Any]:
         """Reject the request: merging Azure DevOps pull requests is not supported.
 

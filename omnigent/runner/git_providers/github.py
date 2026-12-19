@@ -312,13 +312,23 @@ class GitHubPullRequests:
         return github_resource._merge_options(root, reference)
 
     def merge(
-        self, root: str, reference: PullRequestRef, *, merge_method: str, expected_head: str
+        self,
+        root: str,
+        reference: PullRequestRef,
+        *,
+        merge_method: str,
+        expected_head: str,
+        bypass_rules: bool = False,
     ) -> dict[str, Any]:
-        """Merge the PR with ``gh pr merge --match-head-commit``."""
+        """Merge the PR with ``gh pr merge --match-head-commit``, ``--admin`` to bypass rules."""
         from omnigent.runner import github_resource
 
         return github_resource._merge_pr(
-            root, reference, merge_method=merge_method, expected_head=expected_head
+            root,
+            reference,
+            merge_method=merge_method,
+            expected_head=expected_head,
+            bypass_rules=bypass_rules,
         )
 
     def merge_as(
@@ -329,6 +339,7 @@ class GitHubPullRequests:
         merge_method: str,
         expected_head: str,
         account: str,
+        bypass_rules: bool = False,
     ) -> dict[str, Any]:
         """Merge with ``gh pr merge --match-head-commit`` as ``account``."""
         from omnigent.runner import github_resource
@@ -339,6 +350,7 @@ class GitHubPullRequests:
             merge_method=merge_method,
             expected_head=expected_head,
             account=account,
+            bypass_rules=bypass_rules,
         )
 
     def disable_auto_merge(self, root: str, reference: PullRequestRef) -> dict[str, Any]:
