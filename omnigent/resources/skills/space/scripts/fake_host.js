@@ -8,8 +8,6 @@
   // Keys come from callers (collection names, idempotency keys, action names), so the maps have no
   // prototype: a key such as "constructor" is an ordinary entry, not an inherited property.
   var PAGE_LIMIT = 100;
-  // Tickets come 50 at most per page, as from the server.
-  var TICKET_PAGE_LIMIT = 50;
   function table() {
     return Object.create(null);
   }
@@ -42,10 +40,6 @@
     documentCounter: 0,
     hidden: false,
     ticketConsent: 'granted',
-    holdNext: null,
-    pendingByMethod: table(),
-    counted: table(), // request id -> method, while it counts as pending
-    peakByMethod: table(),
   };
 
   function now() {
@@ -408,7 +402,8 @@
     }
     var matching = items.filter(function (item) { return !params.stageId || item.stageId === params.stageId; });
     var start = params.cursor ? Number(params.cursor) : 0;
-    var limit = Math.min(params.limit || TICKET_PAGE_LIMIT, TICKET_PAGE_LIMIT);
+    var limits = state.contract.bootstrapConfig.limits;
+    var limit = Math.min(params.limit == null ? limits.defaultTicketListLimit : params.limit, limits.maxTicketListLimit);
     var next = start + limit < matching.length ? String(start + limit) : null;
     var page = matching.slice(start, start + limit).map(function (item) {
       var out = clone(item);
@@ -469,14 +464,6 @@
     }
   }
 
-  // A request stops counting as pending exactly once: when it is answered or when it is cancelled.
-  function settle(id) {
-    var method = state.counted[id];
-    if (method === undefined) return;
-    delete state.counted[id];
-    state.pendingByMethod[method] -= 1;
-  }
-
   function run(message) {
     if (state.cancelled[message.id]) return;
     var outcome = dispatch(message);
@@ -487,7 +474,6 @@
       code: outcome.failed ? outcome.error.code : null,
     });
     if (state.cancelled[message.id]) return;
-    settle(message.id);
     reply(message.id, outcome);
   }
 
@@ -496,21 +482,11 @@
     if (!message || message.v !== 1) return;
     if (message.kind === 'cancel') {
       state.cancelled[message.id] = true;
-      settle(message.id);
       state.held = state.held.filter(function (item) { return item.id !== message.id; });
       return;
     }
     if (message.kind !== 'request') return;
     state.received.push({ at: now(), method: message.method });
-    state.counted[message.id] = message.method;
-    state.pendingByMethod[message.method] = (state.pendingByMethod[message.method] || 0) + 1;
-    state.peakByMethod[message.method] = Math.max(
-      state.peakByMethod[message.method] || 0, state.pendingByMethod[message.method]);
-    if (state.holdNext && state.holdNext.method === message.method && state.holdNext.count > 0) {
-      state.holdNext.count -= 1;
-      state.held.push(message);
-      return;
-    }
     if (state.hold) {
       state.held.push(message);
       return;
@@ -598,10 +574,6 @@
       if (settings.ticketConsent === 'granted' || settings.ticketConsent === 'denied') {
         state.ticketConsent = settings.ticketConsent;
       }
-      if (settings.holdNext) {
-        // Holds the next `count` requests of `method` until release(); others are answered at once.
-        state.holdNext = { method: settings.holdNext.method, count: settings.holdNext.count };
-      }
       if (typeof settings.hold === 'boolean') {
         state.hold = settings.hold;
         if (!state.hold) window.OmnigentPreviewHost.release();
@@ -633,8 +605,6 @@
     reports: function () { return clone(state.reports); },
     navigations: function () { return clone(state.navigations); },
     received: function () { return clone(state.received); },
-    // The most requests of `method` that were unanswered at once.
-    peakPending: function (method) { return state.peakByMethod[method] || 0; },
     state: function () {
       var out = {};
       Object.keys(state.collections).forEach(function (name) {

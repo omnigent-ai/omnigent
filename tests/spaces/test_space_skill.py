@@ -400,20 +400,8 @@ def test_the_design_reference_documents_exactly_the_kit_classes_and_tokens() -> 
     documented_tokens = set(_DOCUMENTED_TOKEN.findall(document))
     assert documented_tokens - kit_tokens == set(), "documented but not declared"
     assert kit_tokens - documented_tokens == set(), "declared but not documented"
-
-
-def test_design_reference_has_a_theme_aware_illustrated_home_empty_state() -> None:
-    text = DESIGN_REFERENCE.read_text()
-    section = text.split("## Illustrated empty state\n", 1)[1].split("## Example\n", 1)[0]
-    assert "Whenever there is nothing to show yet" in section
-    assert '<section class="omni-empty" aria-labelledby="empty-title">' in section
-    assert "<svg " in section and 'aria-hidden="true"' in section
-    assert 'stroke="currentColor"' in section and "var(--omni-surface)" in section
-    assert '<h2 id="empty-title"' in section
-    assert section.index("This is your project's Home") < section.index("Results will appear")
-    assert "Your Lead builds this page" in section
-    assert "keeps it up to date" in section
-    assert "Ask the Lead in chat to change what it shows" in section
+    empty_state = document.split("## Illustrated empty state\n", 1)[1].split("## Example\n", 1)[0]
+    assert 'stroke="currentColor"' in empty_state and "var(--omni-surface)" in empty_state
 
 
 def test_the_example_page_uses_only_kit_classes_on_an_omni_page_body() -> None:

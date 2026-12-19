@@ -680,13 +680,15 @@ def test_template_literals_reject_what_they_cannot_reproduce(raw: str, message: 
         assets._template_literal("export const NAME = `" + raw + "`;\n", "NAME", "source.ts")
 
 
-def _hold_scenario(tmp_path: Path, steps: list[dict], seed: dict | None = None) -> dict:
+def _hold_scenario(
+    tmp_path: Path, steps: list[dict], seed: dict | None = None, contract: dict | None = None
+) -> dict:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is needed to run the stand-in host harness")
     scenario = {
         "scriptsDir": str(SCRIPTS_DIR),
-        "contract": _contract(),
+        "contract": contract if contract is not None else _contract(),
         "seed": seed or SEED,
         "context": _context(seed or SEED),
         "failures": [],
@@ -1017,7 +1019,8 @@ def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Pat
                 {"stageId": "review", "title": "Review"},
                 {"stageId": "done", "title": "First completed"},
                 {"stageId": "done", "title": "Second completed"},
-            ],
+            ]
+            + [{"stageId": "in_progress", "title": f"Run {number:02}"} for number in range(3, 21)],
         },
     }
     node_steps = [
@@ -1034,6 +1037,8 @@ def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Pat
                 "params": {"stageId": "in_progress", "limit": 1, "cursor": "1"},
             }
         },
+        {"request": {"method": "tickets.v1.list"}},
+        {"request": {"method": "tickets.v1.list", "params": {"cursor": "20"}}},
         {"control": "hidden", "hidden": True},
         {"request": {"method": "tickets.v1.summary"}},
         {"control": "hidden", "hidden": False},
@@ -1041,14 +1046,38 @@ def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Pat
     ]
     outcome = _hold_scenario(tmp_path, node_steps, seed)
     assert outcome["init"]["ticketsAvailable"] is True
-    summary, page, next_page, refused, shown = outcome["responses"]
+    summary, page, next_page, default_page, continuation, refused, shown = outcome["responses"]
     counts = {stage["id"]: stage["count"] for stage in summary["result"]["stages"]}
-    assert counts == {"open": 2, "in_progress": 2, "review": 1, "done": 2}
+    assert counts == {"open": 2, "in_progress": 20, "review": 1, "done": 2}
     assert len(page["result"]["items"]) == 1 and page["result"]["nextCursor"] == "1"
-    # The cursor leads to the next ticket with no repeat, and then to the end.
     first, second = page["result"]["items"][0], next_page["result"]["items"][0]
-    assert first["id"] != second["id"] and first["title"] != second["title"]
-    assert len(next_page["result"]["items"]) == 1 and next_page["result"]["nextCursor"] is None
+    assert (first["stageId"], first["title"]) == ("in_progress", "First run")
+    assert (second["stageId"], second["title"]) == ("in_progress", "Second run")
+    assert first["id"] != second["id"]
+    assert next_page["result"]["nextCursor"] == "2"
+    assert len(default_page["result"]["items"]) == 20
+    assert default_page["result"]["nextCursor"] == "20"
+    assert len(continuation["result"]["items"]) == 5
+    assert continuation["result"]["nextCursor"] is None
+    items = default_page["result"]["items"] + continuation["result"]["items"]
+    assert [(item["stageId"], item["title"]) for item in items] == [
+        (item["stageId"], item["title"]) for item in seed["tickets"]["items"]
+    ]
     assert refused["error"]["code"] == "UNAVAILABLE"
     assert shown["result"]["stages"]
     assert any(event.get("event") == "ui.visibility" for event in outcome["events"])
+
+    # Exercise the same generated contract with different limits: neither is a host constant.
+    contract = _contract()
+    contract["bootstrapConfig"]["limits"].update(defaultTicketListLimit=7, maxTicketListLimit=10)
+    limited = _hold_scenario(
+        tmp_path,
+        [
+            {"request": {"method": "tickets.v1.list"}},
+            {"request": {"method": "tickets.v1.list", "params": {"limit": 11}}},
+        ],
+        seed,
+        contract,
+    )["responses"]
+    assert [len(response["result"]["items"]) for response in limited] == [7, 10]
+    assert [response["result"]["nextCursor"] for response in limited] == ["7", "10"]
