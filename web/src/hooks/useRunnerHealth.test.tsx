@@ -145,6 +145,28 @@ it("starts default-on polling after the boot info request fails", async () => {
 });
 
 describe("useRunnerHealth", () => {
+  const bound = { runner_online: false, host_online: true, host_version: "1.2.3" };
+  it.each([
+    ["runner status", { ...bound, runner_online: true }],
+    ["host status", { ...bound, host_online: false }],
+    ["host version", { ...bound, host_version: "1.2.4" }],
+    ["missing session", undefined],
+  ] as const)("publishes a new map for a %s change", async (_, next) => {
+    vi.useFakeTimers();
+    fetchMock
+      .mockResolvedValueOnce(mockHealth({ conv_a: bound, conv_b: bound }))
+      .mockResolvedValueOnce(
+        mockHealth(next ? { conv_a: bound, conv_b: next } : { conv_a: bound }),
+      );
+    const { result } = renderHook(() => useRunnerHealth([input("conv_a"), input("conv_b")]));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const previous = result.current;
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(result.current).not.toBe(previous);
+    expect(result.current.get("conv_a")).toEqual(bound);
+    expect(result.current.get("conv_b")).toEqual(next);
+  });
+
   it.each(["success", "failure"] as const)(
     "keeps the %s poll cadence when equivalent session inputs are rebuilt",
     async (outcome) => {
@@ -365,24 +387,30 @@ describe("useRunnerHealth", () => {
     expect(heard).toHaveBeenCalledOnce();
   });
 
-  it("tells listeners which polls the poll interval ran", async () => {
+  it("reports each scheduled or explicit poll without replacing unchanged liveness", async () => {
     vi.useFakeTimers();
     try {
       const heard = vi.fn();
       listenToPolls(heard);
-      fetchMock.mockResolvedValue(
-        mockHealth({ conv_a: { runner_online: false, host_online: false } }),
-      );
+      fetchMock
+        .mockResolvedValueOnce(mockHealth({ conv_a: { runner_online: false } }))
+        .mockResolvedValue(
+          mockHealth({ conv_a: { runner_online: false, host_online: null, host_version: null } }),
+        );
       const sessions = [input("conv_a")];
-      renderHook(() => useRunnerHealth(sessions));
+      const { result } = renderHook(() => useRunnerHealth(sessions));
       const scheduledFlags = () => heard.mock.calls.map(([, scheduled]) => scheduled);
       await act(() => vi.advanceTimersByTimeAsync(0));
+      const initial = result.current;
+      expect(initial.get("conv_a")?.runner_online).toBe(false);
       act(() => refreshRunnerHealth());
       await act(() => vi.advanceTimersByTimeAsync(0));
       expect(scheduledFlags()).toEqual([false, false]);
+      expect(result.current).toBe(initial);
 
       await act(() => vi.advanceTimersByTimeAsync(10_000));
       expect(scheduledFlags()).toEqual([false, false, true]);
+      expect(result.current).toBe(initial);
     } finally {
       vi.useRealTimers();
     }

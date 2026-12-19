@@ -83,6 +83,25 @@ interface BatchHealthResponse {
   >;
 }
 
+function sameLiveness(
+  previous: ReadonlyMap<string, SessionLiveness>,
+  next: ReadonlyMap<string, SessionLiveness>,
+): boolean {
+  if (previous.size !== next.size) return false;
+  for (const [id, current] of next) {
+    const prior = previous.get(id);
+    if (
+      !prior ||
+      prior.runner_online !== current.runner_online ||
+      prior.host_online !== current.host_online ||
+      prior.host_version !== current.host_version
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Poll `GET /health` for the given (fallback) sessions and return a map
  * of session id → {@link SessionLiveness}.
@@ -160,7 +179,8 @@ export function useRunnerHealth(
                 });
               }
             }
-            setStatusMap(next);
+            // Avoid rebuilding the sidebar's merged maps, but still report every poll to reconnects.
+            setStatusMap((previous) => (sameLiveness(previous, next) ? previous : next));
             success = true;
             notifyPollListeners(next, scheduled);
           }
