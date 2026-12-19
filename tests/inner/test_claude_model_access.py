@@ -99,6 +99,27 @@ def test_reconstructs_only_model_headers(header: str, client_header: str) -> Non
     assert "parent-only-key" not in repr(access)
 
 
+@pytest.mark.parametrize(
+    ("worker_value", "expected"),
+    [("sess-1", "sess-1"), ("bad value", None), ("x" * 129, None), ("", None)],
+)
+def test_session_id_header_survives_only_when_well_formed(
+    worker_value: str, expected: str | None
+) -> None:
+    access = ClaudeModelAccess("https://model.test/gateway", "authorization", lambda: "key")
+    request = _request(
+        access,
+        headers=[
+            ("Authorization", f"Bearer {access.placeholder}"),
+            ("Content-Type", "application/json"),
+            ("Omnigent-Session-Id", worker_value),
+            ("X-Untrusted", "arbitrary"),
+        ],
+    )
+    assert request.header("Omnigent-Session-Id") == expected
+    assert request.header("X-Untrusted") is None
+
+
 @pytest.mark.parametrize("gateway", [True, False])
 @pytest.mark.parametrize(
     ("base_url", "coding_agent_mode"),
