@@ -7312,11 +7312,32 @@ async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error
         assert "failure_id" not in record.attributes
 
 
+class _SavedInput:
+    """A saved input's delivery context: claimed, with the echo token saved on its row."""
+
+    notice_token = "c" * 32
+
+    async def claim(self, *_args: object, **_kwargs: object) -> bool:
+        return True
+
+    async def factory_cap_enabled(self, *_args: object, **_kwargs: object) -> bool:
+        return False
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent_revision", [None, "bundle.zip:mcp:selection-v2"])
+@pytest.mark.parametrize(
+    ("agent_revision", "startup_input"),
+    [
+        (None, None),
+        ("bundle.zip:mcp:selection-v2", None),
+        # The queued entry names the saved row's token, which survives a server restart.
+        (None, _SavedInput()),
+    ],
+)
 async def test_kiro_native_dispatch_forwards_without_persisting(
     caplog: pytest.LogCaptureFixture,
     agent_revision: str | None,
+    startup_input: _SavedInput | None,
 ) -> None:
     """Kiro web-chat input is mirrored by Kiro's session forwarder."""
     from omnigent.runtime import pending_inputs
@@ -7349,11 +7370,14 @@ async def test_kiro_native_dispatch_forwards_without_persisting(
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
+            startup_input=startup_input,  # type: ignore[arg-type]
         )
 
         assert result.item_id is None
         assert result.pending_id is not None
         assert result.pending_id.startswith("pending_")
+        token = pending_inputs.notice_token_for(conv.id, result.pending_id)
+        assert (token == _SavedInput.notice_token) == (startup_input is not None)
         assert [call[0] for call in client.post_json_calls] == [
             "/v1/sessions/823dbd1aab969b5a813fac59bb977a77/resources/terminals",
             "/v1/sessions/823dbd1aab969b5a813fac59bb977a77/events",

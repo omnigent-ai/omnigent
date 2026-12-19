@@ -10711,6 +10711,7 @@ async def _dispatch_session_event_to_runner_impl(
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
                 origin=message_origin,
+                notice_token=startup_input.notice_token if startup_input is not None else None,
             )
             if queues_message
             else None

@@ -1,9 +1,11 @@
 """Guards prompt-channel updates from runner turn to persisted transcript echo."""
 
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
+from starlette.datastructures import Headers
 
 from omnigent.entities.conversation import Conversation
 from omnigent.runner import create_runner_app
@@ -13,11 +15,14 @@ from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runner.session_instructions_refresh import refresh_only
 from omnigent.runtime import pending_inputs
 from omnigent.runtime import project_instructions_notice as notice
+from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.orchestration import (
     _build_native_terminal_message_event,
     _persist_external_conversation_item,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import ManagedStartupInputs, restore_pending_inputs
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.native_bridge import isolate_native_bridge_roots
@@ -25,6 +30,7 @@ from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _
 from tests.server.helpers import register_test_runner
 
 IMAGE = {"type": "input_image", "image_url": "data:image/png;base64,eA=="}
+TEXT = {"type": "input_text", "text": "Ship it."}
 
 
 def echo(text: str) -> SessionEventInput:
@@ -379,3 +385,44 @@ async def test_a_dead_tokens_block_is_still_stripped(
         assert store.get_item(session_id, item_id).data.content[0]["text"] == "Ship it."
     kept = {target} if end in {"unissued", "runner-gone"} else set()
     assert set(pending_inputs.pending_ids(session_id)) == kept | ({other_id} if other else set())
+
+
+async def test_a_restored_input_keeps_its_token_so_its_echo_settles_it(stack: Any) -> None:
+    _, conversation, _, store = stack
+    session_id = conversation.id
+    service = ManagedStartupInputs(store, HostRegistry())
+    message = SessionEventInput(type="message", data={"role": "user", "content": [TEXT]})
+    saved = await service.enqueue(
+        session_id, message, user_id=None, headers=Headers(), first=False
+    )
+    token = saved.data.startup_options.notice_token
+    issued: list[str | None] = []
+
+    async def dispatch(context: Any, sid: str, event: SessionEventInput) -> dict[str, Any]:
+        assert await context.claim(store, sid)
+        issued.append(context.notice_token)
+        return {"queued": True, "pending_id": "pending"}
+
+    service.dispatch = dispatch
+    await service._deliver(Mock(), session_id, saved)
+    for watch in service._receipt_watches.values():
+        watch.cancel()
+    assert token and issued == [token]
+
+    # A server restart rebuilds the queued entry from the saved row, keeping its token.
+    pending_inputs.reset_for_tests()
+    await restore_pending_inputs(store, session_id)
+    pending_id = pending_inputs.pending_id_for_stable_id(session_id, saved.id)
+    assert pending_inputs.notice_token_for(session_id, pending_id) == token
+    # The original, harness-drifted echo settles its row; a posted token is never kept.
+    body = echo(notice.instructions_update_block("New.", "d" * 32, token) + "\n\nShip it!")
+    body.data["item_data"]["startup_options"] = {"notice_token": "e" * 32}
+    item_id = await _persist_external_conversation_item(
+        session_id, conversation, body, store, enabled=False
+    )
+    settled = store.get_item(session_id, saved.id)
+    assert item_id == saved.id and settled.response_id != PENDING_INPUT_RESPONSE_ID
+    assert settled.data.content[0]["text"] == "Ship it!"
+    assert store.list_pending_inputs(session_id) == []
+    listed = [item.model_dump_json() for item in store.list_items(session_id).data]
+    assert listed and not [dump for dump in listed if token in dump or "e" * 32 in dump]

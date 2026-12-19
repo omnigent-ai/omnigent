@@ -351,7 +351,7 @@ class _Entry:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     # Named by a project-instructions block the runner leads this input with; never logged.
-    notice_token: str | None = field(default_factory=lambda: secrets.token_hex(16))
+    notice_token: str | None = field(default_factory=lambda: new_notice_token())
     retired: bool = False
     delivery_held_at: float | None = None
     # Comparable text per normalizer, so an echo doesn't renormalize every queued entry.
@@ -446,6 +446,11 @@ def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
     return f"pending_{identifier.hex}"
 
 
+def new_notice_token() -> str:
+    """Mint the echo token a project-instructions block names for one input."""
+    return secrets.token_hex(16)
+
+
 def record(
     conversation_id: str,
     content: list[dict[str, Any]],
@@ -454,6 +459,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     origin: str | None = None,
+    notice_token: str | None = None,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -480,6 +486,8 @@ def record(
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run, kept so the committed item carries it. A malformed
         one is dropped, as on a stored message.
+    :param notice_token: The echo token a saved input was issued, kept across a
+        server restart; ``None`` mints a new one.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -505,6 +513,7 @@ def record(
             origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
+            notice_token=notice_token or new_notice_token(),
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry

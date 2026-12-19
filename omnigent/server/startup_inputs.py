@@ -262,6 +262,8 @@ async def restore_pending_inputs(
                 created_by=item.created_by,
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
+                # The original echo names the token issued before the restart.
+                notice_token=options.notice_token if options else None,
             )
             # A receipt can settle this input after the list read and clear its
             # cache entry before record recreates it. Recheck after recording.
@@ -292,6 +294,8 @@ class StartupInputContext:
     input_created_at: int | None = None
     factory_level_cap: int | None = None
     factory_source_session_id: str | None = None
+    #: The echo token saved with the input, so its queued entry names it after a restart.
+    notice_token: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
 
@@ -772,6 +776,7 @@ class ManagedStartupInputs:
                     automatic=automatic,
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
+                    notice_token=pending_inputs.new_notice_token(),
                 )
             }
         )
@@ -1635,6 +1640,7 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                notice_token=options.notice_token if options else None,
             )
             event = SessionEventInput(
                 type=item.type,
