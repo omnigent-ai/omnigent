@@ -17,9 +17,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError
 from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlConversationItem
+from omnigent.db.enum_codecs import encode_item_status, encode_item_type
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import (
     CompactionData,
@@ -65,6 +67,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
 
 _SEARCHER = "searcher@example.com"
@@ -2501,31 +2504,42 @@ def test_list_items_cursor_scoped_to_conversation(
             conversation_store.list_items(conv.id, after=items[1].id)
 
 
-def _captured_item_statement_limits(store: SqlAlchemyConversationStore, run) -> list[int]:
+def _captured_item_statements(
+    store: SqlAlchemyConversationStore, run
+) -> list[tuple[str, int | None]]:
     """
-    Capture the LIMIT value of every ``conversation_items`` SELECT that
-    ``run()`` sends to the database.
+    Capture the compiled SQL and LIMIT value (``None`` when unlimited) of every
+    ``conversation_items`` SELECT that ``run()`` sends to the database.
 
     Values are read from the statement objects at the engine boundary — the
     same place a backend sees them — so the assertion holds for exactly what
     each SQL statement asked for, not what the store returned.
     """
-    limits: list[int] = []
+    captured: list[tuple[str, int | None]] = []
 
     def _before(conn, clauseelement, multiparams, params, execution_options):
-        limit_clause = getattr(clauseelement, "_limit_clause", None)
-        if limit_clause is None:
+        sql = str(
+            clauseelement.compile(dialect=store._conv_engine.dialect)
+            if hasattr(clauseelement, "compile")
+            else clauseelement
+        )
+        if "FROM conversation_items" not in sql or not sql.lstrip().upper().startswith("SELECT"):
             return
-        value = getattr(limit_clause, "value", None)
-        if isinstance(value, int) and "conversation_items" in str(clauseelement):
-            limits.append(value)
+        limit_clause = getattr(clauseelement, "_limit_clause", None)
+        value = getattr(limit_clause, "value", None) if limit_clause is not None else None
+        captured.append((sql, value if isinstance(value, int) else None))
 
     event.listen(store._conv_engine, "before_execute", _before)
     try:
         run()
     finally:
         event.remove(store._conv_engine, "before_execute", _before)
-    return limits
+    return captured
+
+
+def _captured_item_statement_limits(store: SqlAlchemyConversationStore, run) -> list[int]:
+    """Capture the LIMIT value of every limited ``conversation_items`` SELECT."""
+    return [lim for _, lim in _captured_item_statements(store, run) if lim is not None]
 
 
 def _append_n_messages(conversation_store: SqlAlchemyConversationStore, conv_id: str, n: int):
@@ -2650,6 +2664,282 @@ def test_list_items_small_page_stays_single_statement(
     assert "search_text" not in projection
     assert "workspace_id" not in projection
     assert "conversation_id" not in projection
+
+
+def test_bounded_list_items_filters_pending_in_python_and_matches_legacy(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Bounded list_items skips pending rows in Python over <=200-row chunks and bounds cursors."""
+    from omnigent.server.feature_flags import Feature
+
+    conv = conversation_store.create_conversation()
+    payload = conversation_store._encode_item_data(
+        '{"role":"user","content":[{"type":"input_text","text":"m"}]}'
+    )
+    reasoning_payload = conversation_store._encode_item_data(
+        json.dumps(ReasoningData(agent="test", summary=[]).model_dump(exclude_none=True))
+    )
+    msg_type = encode_item_type("message")
+    rsn_type = encode_item_type("reasoning")
+    status_done = encode_item_status("completed")
+    status_prog = encode_item_status("in_progress")
+
+    # Mix 240 ordinary items (messages + reasoning) with pending runs at head, middle (130 in a
+    # row, exceeding MAX_PENDING_INPUTS), and tail.
+    rows: list[SqlConversationItem] = []
+    ordinary_ids: list[str] = []
+    pending_ids: list[str] = []
+    pos = 0
+
+    def add_row(
+        *,
+        pending: bool,
+        is_reasoning: bool = False,
+        response_id_override: str | None = None,
+    ) -> str:
+        nonlocal pos
+        item_id = uuid.uuid4().hex
+        rows.append(
+            SqlConversationItem(
+                workspace_id=0,
+                conversation_id=conv.id,
+                id=item_id,
+                created_at=1_700_000_000 + pos,
+                response_id=(
+                    response_id_override
+                    if response_id_override is not None
+                    else (PENDING_INPUT_RESPONSE_ID if pending else f"resp_{pos // 10}")
+                ),
+                status=status_prog if pending else status_done,
+                position=pos,
+                type=rsn_type if is_reasoning else msg_type,
+                data=reasoning_payload if is_reasoning else payload,
+                search_text="",
+            )
+        )
+        pos += 1
+        if response_id_override is None:
+            (pending_ids if pending else ordinary_ids).append(item_id)
+        return item_id
+
+    for _ in range(15):
+        add_row(pending=True)
+    # Imported case-variant response_id: excluded by legacy SQL on case-insensitive MySQL,
+    # kept on case-sensitive SQLite/PostgreSQL. Bounded reads must match the active dialect.
+    case_variant_id = add_row(
+        pending=False, response_id_override=PENDING_INPUT_RESPONSE_ID.upper()
+    )
+    for idx in range(120):
+        add_row(pending=False, is_reasoning=(idx % 5 == 0))
+    for _ in range(130):
+        add_row(pending=True)
+    for idx in range(120):
+        add_row(pending=False, is_reasoning=(idx % 7 == 0))
+    for _ in range(25):
+        add_row(pending=True)
+
+    with Session(conversation_store._conv_engine) as session, session.begin():
+        session.add_all(rows)
+
+    with serving_features(set()) as active:
+        cases: list[dict[str, Any]] = [
+            {"limit": 1, "order": "asc"},
+            {"limit": 1, "order": "desc"},
+            {"limit": 20, "order": "asc"},
+            {"limit": 20, "order": "desc"},
+            {"limit": 199, "order": "asc"},
+            {"limit": 200, "order": "asc"},
+            {"limit": 201, "order": "asc"},
+            {"limit": 240, "order": "asc"},
+            {"limit": 500, "order": "desc"},
+            {"limit": 50, "order": "asc", "type": "message"},
+            {"limit": 50, "order": "desc", "type": "reasoning"},
+            {"limit": 60, "order": "asc", "after": ordinary_ids[100]},
+            {"limit": 60, "order": "desc", "after": ordinary_ids[140]},
+            {"limit": 40, "order": "asc", "after": pending_ids[50]},
+            {"limit": 40, "order": "asc", "before": ordinary_ids[150]},
+            {"limit": 40, "order": "asc", "after": ordinary_ids[10], "before": ordinary_ids[200]},
+            {"limit": 40, "order": "asc", "before_position": 200},
+        ]
+        for kwargs in cases:
+            active.discard(Feature.BOUNDED_STORE_READS)
+            expected = conversation_store.list_items(conv.id, **kwargs)
+            active.add(Feature.BOUNDED_STORE_READS)
+            actual = conversation_store.list_items(conv.id, **kwargs)
+            assert actual == expected, kwargs
+
+        # Confirm case-variant parity exercised the active backend's collation.
+        active.add(Feature.BOUNDED_STORE_READS)
+        all_bounded_ids = {
+            item.id for item in conversation_store.list_items(conv.id, limit=500).data
+        }
+        if conversation_store._conv_engine.dialect.name == "mysql":
+            assert case_variant_id not in all_bounded_ids
+        else:
+            assert case_variant_id in all_bounded_ids
+
+        with pytest.raises(StaleCursorError):
+            conversation_store.list_items(conv.id, after=uuid.uuid4().hex)
+
+        # Verify SQL shape with flag OFF vs ON (flag OFF keeps 2-query budget with unlimited
+        # legacy cursor lookup; flag ON bounds every SELECT, data LIMIT <= 200, cursor LIMIT == 2,
+        # != absent from WHERE, and MySQL FORCE INDEX hints).
+        active.discard(Feature.BOUNDED_STORE_READS)
+        off_captured = _captured_item_statements(
+            conversation_store,
+            lambda: conversation_store.list_items(conv.id, limit=25, after=ordinary_ids[5]),
+        )
+        assert len(off_captured) == 2
+        off_cursors = [
+            (s, lim) for s, lim in off_captured if "SELECT conversation_items.position" in s
+        ]
+        off_chunks = [
+            (s, lim) for s, lim in off_captured if "ORDER BY conversation_items.position" in s
+        ]
+        assert len(off_cursors) == 1 and off_cursors[0][1] is None
+        assert len(off_chunks) == 1 and off_chunks[0][1] == 26
+        assert "response_id !=" in off_chunks[0][0].split("WHERE", 1)[1]
+        assert not any("FORCE INDEX" in s for s, _ in off_captured)
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        captured = _captured_item_statements(
+            conversation_store,
+            lambda: conversation_store.list_items(
+                conv.id, limit=250, after=ordinary_ids[5], type="message"
+            ),
+        )
+
+        assert captured and all(lim is not None for _, lim in captured), captured
+        chunk_entries = [
+            (s, lim) for s, lim in captured if "ORDER BY conversation_items.position" in s
+        ]
+        cursor_entries = [
+            (s, lim) for s, lim in captured if "SELECT conversation_items.position" in s
+        ]
+        assert len(chunk_entries) + len(cursor_entries) == len(captured)
+        assert chunk_entries
+        assert all(lim is not None and lim <= 200 for _, lim in chunk_entries)
+        assert all("response_id !=" not in s.split("WHERE", 1)[1] for s, _ in chunk_entries)
+        assert len(cursor_entries) == 1 and cursor_entries[0][1] == 2
+        if conversation_store._conv_engine.dialect.name == "mysql":
+            assert all(
+                "FORCE INDEX (ix_conversation_items_conv_type_position)" in s
+                for s, _ in chunk_entries
+            )
+            assert "FORCE INDEX (PRIMARY)" in cursor_entries[0][0]
+            with recorded_statements(engines=[conversation_store._conv_engine]) as untyped_stmts:
+                conversation_store.list_items(conv.id, limit=10)
+            untyped_chunks = [
+                s for s in untyped_stmts if "ORDER BY conversation_items.position" in s
+            ]
+            assert untyped_chunks and all(
+                "FORCE INDEX (ix_conversation_items_conversation_id_position)" in s
+                for s in untyped_chunks
+            )
+
+
+def test_bounded_list_items_cursor_raises_on_duplicate_id_and_handles_pending_only(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIMIT 2 preserves MultipleResultsFound, pending-only stays empty, refills cap raw rows."""
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    assert store_mod._LIST_ITEMS_MAX_RAW_ROWS_PER_CALL <= 10_001
+
+    empty = conversation_store.create_conversation()
+    pending_only = conversation_store.create_conversation()
+    dup_conv = conversation_store.create_conversation()
+    over_budget = conversation_store.create_conversation()
+    payload = conversation_store._encode_item_data(
+        '{"role":"user","content":[{"type":"input_text","text":"x"}]}'
+    )
+    dup_id = uuid.uuid4().hex
+    # On MySQL's case-insensitive collation, uppercase PENDING_INPUT bypasses append's exact-match
+    # cap yet is hidden by the DB visibility projection; seed > MAX_PENDING_INPUTS such rows
+    # followed by visible rows to verify the aggregate raw-row refill budget fails explicitly.
+    hidden_response_id = (
+        PENDING_INPUT_RESPONSE_ID.upper()
+        if conversation_store._conv_engine.dialect.name == "mysql"
+        else PENDING_INPUT_RESPONSE_ID
+    )
+    with Session(conversation_store._conv_engine) as session, session.begin():
+        session.add_all(
+            [
+                SqlConversationItem(
+                    workspace_id=0,
+                    conversation_id=pending_only.id,
+                    id=uuid.uuid4().hex,
+                    created_at=1_700_000_000 + idx,
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    status=encode_item_status("in_progress"),
+                    position=idx,
+                    type=encode_item_type("message"),
+                    data=payload,
+                    search_text="",
+                )
+                for idx in range(5)
+            ]
+            + [
+                SqlConversationItem(
+                    workspace_id=0,
+                    conversation_id=dup_conv.id,
+                    id=dup_id,
+                    created_at=1_700_000_000 + idx,
+                    response_id="resp_dup",
+                    status=encode_item_status("completed"),
+                    position=idx,
+                    type=encode_item_type("message"),
+                    data=payload,
+                    search_text="",
+                )
+                for idx in range(2)
+            ]
+            + [
+                SqlConversationItem(
+                    workspace_id=0,
+                    conversation_id=over_budget.id,
+                    id=uuid.uuid4().hex,
+                    created_at=1_700_000_000 + idx,
+                    response_id=hidden_response_id if idx < 150 else "resp_visible",
+                    status=encode_item_status("completed"),
+                    position=idx,
+                    type=encode_item_type("message"),
+                    data=payload,
+                    search_text="",
+                )
+                for idx in range(165)
+            ]
+        )
+
+    with serving_features({Feature.BOUNDED_STORE_READS}):
+        for cid in (empty.id, pending_only.id):
+            page = conversation_store.list_items(cid, limit=10)
+            assert page.data == [] and page.first_id is None and page.last_id is None
+            assert page.has_more is False
+        with pytest.raises(MultipleResultsFound):
+            conversation_store.list_items(dup_conv.id, after=dup_id)
+
+        monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_ROWS_PER_STATEMENT", 40)
+        monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_RAW_ROWS_PER_CALL", 120)
+        budget_captured: list[tuple[str, int | None]] = []
+
+        def _run_over_budget() -> None:
+            with pytest.raises(OmnigentError) as exc_info:
+                conversation_store.list_items(over_budget.id, limit=10)
+            assert exc_info.value.code == ErrorCode.CONFLICT
+
+        budget_captured = _captured_item_statements(conversation_store, _run_over_budget)
+        limits = [lim for _, lim in budget_captured if lim is not None]
+        assert len(limits) == len(budget_captured) and len(limits) <= 5
+        assert sum(limits) <= 120
+
+        # When the budget covers the hidden run plus target + sentinel, the page succeeds cleanly.
+        monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_RAW_ROWS_PER_CALL", 165)
+        ok_page = conversation_store.list_items(over_budget.id, limit=10)
+        assert len(ok_page.data) == 10 and ok_page.has_more is True
 
 
 # ── Conversation ID / response ID lookups ────────────
