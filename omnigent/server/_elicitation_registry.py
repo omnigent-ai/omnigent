@@ -12,8 +12,10 @@ resolving another's parked Future.
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar, overload
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.schemas import ElicitationResult
@@ -110,11 +112,92 @@ class _PreResolvedHarnessElicitation:
     expired_on_runner_crash: bool = False
 
 
+_Default = TypeVar("_Default")
+_MISSING = object()
+
+
+class _ParkedHarnessElicitations(WorkspaceScopedCache[str, _ParkedHarnessElicitation]):
+    """Index parked prompts by session as well as by id, within each workspace."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._by_session: WorkspaceScopedCache[str, dict[str, _ParkedHarnessElicitation]] = (
+            WorkspaceScopedCache()
+        )
+        self._index_lock = threading.RLock()
+
+    def __setitem__(self, key: str, value: _ParkedHarnessElicitation) -> None:
+        with self._index_lock:
+            previous = super().get(key)
+            moved = previous is not None and previous.session_id != value.session_id
+            if previous is not None and moved:
+                self._remove_from_session(key, previous)
+            super().__setitem__(key, value)
+            if moved:
+                # Replacing an id keeps its original position among matching prompts.
+                self._by_session[value.session_id] = {
+                    entry_id: entry
+                    for entry_id, entry in super().items()
+                    if entry.session_id == value.session_id
+                }
+            else:
+                self._by_session.setdefault(value.session_id, {})[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        self.pop(key)
+
+    def _remove_from_session(self, key: str, value: _ParkedHarnessElicitation) -> None:
+        entries = self._by_session[value.session_id]
+        del entries[key]
+        if not entries:
+            del self._by_session[value.session_id]
+
+    def setdefault(
+        self, key: str, default: _ParkedHarnessElicitation
+    ) -> _ParkedHarnessElicitation:
+        with self._index_lock:
+            current = super().get(key)
+            if current is not None:
+                return current
+            self[key] = default
+            return default
+
+    def update(self, other: Mapping[str, _ParkedHarnessElicitation]) -> None:
+        entries = list(other.items())
+        with self._index_lock:
+            for key, value in entries:
+                self[key] = value
+
+    @overload
+    def pop(self, key: str) -> _ParkedHarnessElicitation: ...
+
+    @overload
+    def pop(self, key: str, default: _Default) -> _ParkedHarnessElicitation | _Default: ...
+
+    def pop(self, key: str, default: Any = _MISSING) -> Any:
+        with self._index_lock:
+            previous = super().get(key)
+            result = super().pop(key) if default is _MISSING else super().pop(key, default)
+            if previous is not None:
+                self._remove_from_session(key, previous)
+            return result
+
+    def clear(self) -> None:
+        """Reset every workspace, as the other elicitation registries do."""
+        with self._index_lock:
+            super().clear()
+            self._by_session.clear()
+
+    def for_session(self, session_id: str) -> list[_ParkedHarnessElicitation]:
+        """Snapshot only this session's prompts, in registration order."""
+        with self._index_lock:
+            entries = self._by_session.get(session_id)
+            return list(entries.values()) if entries is not None else []
+
+
 # Maps ``elicitation_id`` to its parked-elicitation state. Populated
 # while a harness hook long-poll is parked; popped when it returns.
-_harness_parked_elicitations: WorkspaceScopedCache[str, _ParkedHarnessElicitation] = (
-    WorkspaceScopedCache()
-)
+_harness_parked_elicitations = _ParkedHarnessElicitations()
 
 # Maps deterministic ``elicitation_id`` values to the session that
 # resolved them before the harness hook registered its parked wait. The
