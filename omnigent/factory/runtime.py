@@ -352,6 +352,29 @@ class _ProjectReader:
 IDENTITY_START_TIMEOUT_SECONDS = 300
 
 
+def _session_ended(project_id: str, identity_id: str, session: Conversation) -> bool:
+    """Whether *session* is archived or closed, left the project, or lost its identity label."""
+    return (
+        session.archived
+        or is_session_closed(session.labels, session.title)
+        or session.project_id != project_id
+        or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
+    )
+
+
+def _start_lapsed(session: Conversation, now: int) -> bool:
+    """Whether the identity start behind *session* was abandoned or timed out."""
+    pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
+    return pending == "abandoned" or (
+        pending == "1" and now - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
+    )
+
+
+def _live_for(project_id: str, identity_id: str, session: Conversation, now: int) -> bool:
+    """The read-only rule: whether *session* still works as *identity_id* in *project_id*."""
+    return not _session_ended(project_id, identity_id, session) and not _start_lapsed(session, now)
+
+
 class FactoryRuntime:
     """Factory's gates and stores for one server.
 
@@ -1297,12 +1320,7 @@ class FactoryRuntime:
         if session is None or session.id != identity.active_session_id:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
-        if (
-            session.archived
-            or is_session_closed(session.labels, session.title)
-            or session.project_id != project.id
-            or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
-        ):
+        if _session_ended(project.id, identity.id, session):
             if (
                 not read_only
                 and pending == "1"
@@ -1315,9 +1333,7 @@ class FactoryRuntime:
                     code=ErrorCode.CONFLICT,
                 )
             return None
-        if pending == "abandoned" or (
-            pending == "1" and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
-        ):
+        if _start_lapsed(session, now_epoch()):
             if read_only:
                 return None
             if pending == "abandoned" or self._sessions.replace_label_if(
