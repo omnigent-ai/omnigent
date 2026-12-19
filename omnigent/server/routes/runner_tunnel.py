@@ -891,6 +891,8 @@ async def _sender_loop(ws: WebSocket, session: RunnerSession) -> None:
                 # A body chunk: compressing it takes the loop briefly, so let other
                 # work run before the next one rather than send a large body at once.
                 await asyncio.sleep(0)
+            elif isinstance(data, bytes):
+                await session.diagnostics.send(ws.send_bytes, data)
             else:
                 await session.diagnostics.send(ws.send_text, data, app_ping_ts=frame.app_ping_ts)
         except RuntimeError:
@@ -900,6 +902,9 @@ async def _sender_loop(ws: WebSocket, session: RunnerSession) -> None:
                 _logger.debug("Runner %s send raced a concurrent close", session.runner_id)
                 return
             raise
+        finally:
+            if frame.on_sent is not None:
+                frame.on_sent()
 
 
 async def _receive_tunnel_text(ws: WebSocket, runner_id: str) -> str | None:
