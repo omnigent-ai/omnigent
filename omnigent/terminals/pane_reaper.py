@@ -66,9 +66,9 @@ BACKGROUND_SHELL_PANE_HOLD_S = 24 * 60 * 60.0
 # ROLE is a native harness (so a user terminal that merely shares the name is not
 # reaped — see ``create_runner_app``).
 #
-# "kimi" is deliberately absent: kimi records no resumable chat id, so a reaped
-# pane cannot be re-created with its context — the next turn would silently
-# start a fresh TUI. Keep kimi panes alive until the session is torn down.
+# "kimi" and "muse" are deliberately absent: neither records a resumable chat
+# id, so a reaped pane cannot be re-created with its context — the next turn
+# would silently start a fresh TUI. Keep those panes alive until session teardown.
 NATIVE_PANE_TERMINAL_NAMES: frozenset[str] = frozenset(
     {
         "claude",
