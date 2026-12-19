@@ -78,6 +78,12 @@ async def _call_public(executor: Any) -> dict[str, Any]:
 
 async def _call_wire(executor: Any) -> dict[str, Any]:
     """Call the tool the way the CLI does: an ``mcp_message`` routed through ``Query``."""
+    [result] = await _wire_results(executor, count=1)
+    return result
+
+
+async def _wire_results(executor: Any, *, count: int) -> list[dict[str, Any]]:
+    """Call the tool *count* times over one CLI connection to the SDK server."""
     query = Query(
         transport=object(),  # type: ignore[arg-type]  # never used by this path
         is_streaming_mode=True,
@@ -101,21 +107,25 @@ async def _call_wire(executor: Any) -> dict[str, Any]:
         await query._handle_sdk_mcp_request(
             "omnigent", {"jsonrpc": "2.0", "method": "notifications/initialized"}
         )
-        response = await query._handle_sdk_mcp_request(
-            "omnigent",
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "any_tool", "arguments": {}},
-            },
-        )
+        responses = [
+            await query._handle_sdk_mcp_request(
+                "omnigent",
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "tools/call",
+                    "params": {"name": "any_tool", "arguments": {}},
+                },
+            )
+            for request_id in range(2, 2 + count)
+        ]
     finally:
         # 0.2.173 and later keep one bridge per server; 0.2.121 has none.
         for bridge in getattr(query, "_sdk_mcp_bridges", {}).values():
             await bridge.aclose()
-    assert response is not None and "result" in response, response
-    return response["result"]
+    for response in responses:
+        assert response is not None and "result" in response, response
+    return [response["result"] for response in responses]
 
 
 _CALLS = pytest.mark.parametrize("call", [_call_public, _call_wire], ids=["public", "wire"])
@@ -146,6 +156,48 @@ async def test_tool_exception_is_flagged(call: Any) -> None:
     out = await call(executor)
     assert out.get("isError") is True
     assert "boom" in out["content"][0]["text"]
+
+
+async def test_cancellation_inside_a_tool_keeps_the_server_serving() -> None:
+    """A tool's own cancelled await fails that call only.
+
+    Escaping the handler, the ``CancelledError`` ends the SDK server's session
+    (``SdkMcpBridge``, 0.2.173 and later), and every later call is answered
+    "SDK MCP server 'omnigent' stopped: its run() returned".
+    """
+    calls = 0
+
+    async def executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise asyncio.CancelledError
+        return {"stdout": "ok"}
+
+    first, second = await _wire_results(executor, count=2)
+    assert first.get("isError") is True
+    assert "cancelled" in first["content"][0]["text"]
+    assert second.get("isError") in (False, None)
+    assert calls == 2
+
+
+async def test_cancelling_the_call_still_cancels_the_tool() -> None:
+    started = asyncio.Event()
+
+    async def executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    handler = _server(executor).request_handlers[CallToolRequest]
+    request = CallToolRequest(
+        method="tools/call", params=CallToolRequestParams(name="any_tool", arguments={})
+    )
+    call = asyncio.create_task(handler(request))
+    await started.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
 
 
 @_CALLS
