@@ -25,10 +25,13 @@ from omnigent.db.account_authority import account_authority_scope, current_accou
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+from omnigent.server import session_wake
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY, REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.permissions import project_session_levels
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
@@ -415,22 +418,30 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         )
     )
     first, second = "a" * 32, "b" * 32
-    # A server without the session's runner saves nothing.
+    # A server without the session's runner saves nothing, but a host-bound turn is held for its
+    # host, which the saved turn's delivery then waits on.
     assert (
         await deliver_turn(elsewhere, inputs, session, "One", user_id=None, stable_id=first)
         is None
     )
-    assert conversations.list_pending_inputs(session.id) == []
+    held = [] if host_id is None else [first]
+    assert [item.id for item in conversations.list_pending_inputs(session.id)] == held
     try:
         if recovery == "reconnect":
             hosts = HostStore(db_uri)
             elsewhere.state.host_store = hosts
             elsewhere.state.host_sharded = True
             elsewhere.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
-            # Nothing live still leaves the turn with its caller.
+            # Nothing live holds a host-bound turn for its host, and retries without a second save.
             assert (
                 await deliver_turn(
-                    elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                    elsewhere,
+                    inputs,
+                    session,
+                    "Remote",
+                    user_id=None,
+                    stable_id="9" * 32,
+                    automatic="ticket_update",
                 )
                 is None
             )
@@ -442,7 +453,13 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             with recorded_statements(db_uri) as single_server_statements:
                 assert (
                     await deliver_turn(
-                        elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                        elsewhere,
+                        inputs,
+                        session,
+                        "Remote",
+                        user_id=None,
+                        stable_id="9" * 32,
+                        automatic="ticket_update",
                     )
                     is None
                 )
@@ -451,6 +468,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             )
             elsewhere.state.host_sharded = True
             elsewhere.state.feature_flags = FeatureFlags()
+            pending_before_off = conversations.list_pending_inputs(session.id)
             with recorded_statements(db_uri) as off_statements:
                 assert (
                     await deliver_turn(
@@ -458,9 +476,9 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                     )
                     is None
                 )
-            # Flag off keeps the existing saved-input lookup, without liveness reads.
+            # Flag off keeps the existing saved-input lookup, without liveness reads or a new save.
             assert not any("runner_last_seen" in sql or "hosts" in sql for sql in off_statements)
-            assert conversations.get_item(session.id, "9" * 32) is None
+            assert conversations.list_pending_inputs(session.id) == pending_before_off
             elsewhere.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
             for _ in range(2):
                 assert await deliver_turn(
@@ -472,7 +490,9 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                     stable_id="9" * 32,
                     automatic="ticket_update",
                 )
-            [saved] = conversations.list_pending_inputs(session.id)
+            pending = conversations.list_pending_inputs(session.id)
+            assert [item.id for item in pending] == [*held, "9" * 32]
+            saved = pending[-1]
             assert saved.id == "9" * 32
             assert saved.data.startup_options.automatic == "ticket_update"
             # A different service instance on the tunnel owner recovers the saved input.
@@ -480,7 +500,10 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             receiver.dispatch = dispatch
             try:
                 receiver.runner_changed(here, RUNNER)
-                await poll_until_async(lambda: sent == ["Remote"], timeout_s=DELIVERY_TIMEOUT_S)
+                await poll_until_async(
+                    lambda: sent == ["One"] * len(held) + ["Remote"],
+                    timeout_s=DELIVERY_TIMEOUT_S,
+                )
                 await _settled(receiver, session.id, sent)
                 assert conversations.list_pending_inputs(session.id) == []
             finally:
@@ -636,8 +659,9 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             await poll_until_async(lambda: not inputs._deliveries, timeout_s=DELIVERY_TIMEOUT_S)
         await _settled(inputs, session.id, sent)
         with _input_wait(inputs, session.id, sent):
+            # A reconnect delivers a host-bound "One" before the list is cleared.
             assert sent == [
-                "One",
+                *([] if host_id is not None and recovery == "reconnect" else ["One"]),
                 "Two",
                 "After Stop",
                 "Submitted",
@@ -649,6 +673,102 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             assert [(item.id, item.status) for item in pending] == (
                 [("3" * 32, "failed")] if recovery == "restart-no-receipt" else []
             )
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flags",
+    [frozenset({Feature.HOST_SAVED_INPUT_SCAN, Feature.SAVED_MESSAGE_DELIVERY}), frozenset()],
+    ids=["flags-on", "flags-off"],
+)
+async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_connects(
+    db_uri: str,
+    flags: frozenset[Feature],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(
+        agent_id=uuid.uuid4().hex,
+        runner_id=RUNNER,
+        host_id="e" * 32,
+        workspace="/workspace",
+    )
+    # An unrelated label the wake must not load, so the re-read stays bounded to its keys.
+    conversations.set_labels(
+        session.id, {REQUESTED_HOST_ID_LABEL_KEY: "e" * 32, "example.unrelated": "x"}
+    )
+    # A projection without labels, as stuck-tool notices deliver it. Its caller copy carries an
+    # MCP selection the wake must keep, and a repo label the store no longer has, which it drops.
+    projected = conversations.get_conversation(session.id, label_keys=())
+    caller = replace(
+        projected,
+        labels={MCP_SELECTION_PREFIX + "example": "1", MANAGED_REPO_LABEL_KEY: "stale-repo"},
+    )
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    sent: list[str] = []
+
+    async def dispatch(
+        context: StartupInputContext, session_id: str, event: SessionEventInput
+    ) -> dict[str, bool | str]:
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    inputs.dispatch = dispatch
+    # The sleeping role has no runner in this server's tunnel registry until it comes back.
+    asleep = SimpleNamespace(
+        state=SimpleNamespace(tunnel_registry={}, feature_flags=FeatureFlags(flags))
+    )
+    connected = asyncio.Event()
+    wakes: list[str] = []
+    wake_labels: list[dict[str, str]] = []
+
+    async def wake(**kwargs: Any) -> tuple[object, Any]:
+        # The sandbox provider's resume stands in for the runner start; it finishes once connected.
+        wakes.append(kwargs["session_id"])
+        wake_labels.append(kwargs["conv"].labels)
+        await connected.wait()
+        return object(), kwargs["conv"]
+
+    monkeypatch.setattr("omnigent.server.routes.sessions.ensure_runner_connected", wake)
+    turn = "a" * 32
+    try:
+        assert (
+            await deliver_turn(asleep, inputs, caller, "Asleep", user_id=None, stable_id=turn)
+            is None
+        )
+        await poll_until_async(lambda: wakes == [session.id], timeout_s=DELIVERY_TIMEOUT_S)
+        # The wake reads the stored row, so the requested-host label reaches recovery,
+        # while the re-read loads only the wake's labels. The caller's MCP selection is kept,
+        # and a wake label only the caller had is not revived.
+        assert wake_labels[0].get(REQUESTED_HOST_ID_LABEL_KEY) == "e" * 32
+        assert wake_labels[0].get(MCP_SELECTION_PREFIX + "example") == "1"
+        assert MANAGED_REPO_LABEL_KEY not in wake_labels[0]
+        assert "example.unrelated" not in wake_labels[0]
+        # A retry while the wake runs holds the turn again without a second wake or a second save.
+        assert (
+            await deliver_turn(asleep, inputs, session, "Asleep", user_id=None, stable_id=turn)
+            is None
+        )
+        assert [item.id for item in conversations.list_pending_inputs(session.id)] == [turn]
+        assert wakes == [session.id]
+        assert sent == []
+        connected.set()
+        await poll_until_async(
+            lambda: session_wake.wake_starts.get(session.id) is None,
+            timeout_s=DELIVERY_TIMEOUT_S,
+        )
+        assert wakes == [session.id]
+        # The runner registers with the tunnel; the held turn is delivered exactly once.
+        asleep.state.tunnel_registry[RUNNER] = object()
+        inputs.runner_changed(asleep, RUNNER)
+        await deliver_turn(asleep, inputs, session, "Asleep", user_id=None, stable_id=turn)
+        await poll_until_async(lambda: sent == ["Asleep"], timeout_s=DELIVERY_TIMEOUT_S)
+        await _settled(inputs, session.id, sent)
+        assert sent == ["Asleep"]
+        assert conversations.list_pending_inputs(session.id) == []
     finally:
         await inputs.shutdown()
 

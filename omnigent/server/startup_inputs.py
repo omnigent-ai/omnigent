@@ -12,7 +12,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Literal, NamedTuple
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -46,6 +46,7 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
 )
 from omnigent.server.schemas import ErrorDetail, SessionEventInput, SessionStartupInput
+from omnigent.server.session_wake import start_session_wake
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
@@ -519,6 +520,17 @@ async def deliver_turn(
     return True if isinstance(result, str) else result
 
 
+def _wake_held_turn(app: Any, inputs: ManagedStartupInputs, conv: Conversation) -> None:
+    """Start a background wake for a turn held for its sleeping host, deduped per session."""
+    start_session_wake(
+        conv,
+        app.state,
+        inputs.conversations,
+        getattr(app.state, "runner_router", None),
+        failure_message="Could not start session %s on a wake",
+    )
+
+
 async def deliver_turn_result(
     app: Any,
     inputs: ManagedStartupInputs,
@@ -540,6 +552,7 @@ async def deliver_turn_result(
     :returns: The accepted state, False to drop, or None to retry later.
     """
     local = inputs.drains_here(app, conv)
+    held = False
     if not local:
         if conv.archived or conv.agent_id is None:
             return False
@@ -547,25 +560,33 @@ async def deliver_turn_result(
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
             return "delivering"
         flags = getattr(app.state, "feature_flags", None)
-        if not (
-            getattr(app.state, "host_sharded", False)
-            and flags is not None
-            and factory_may_be_enabled(flags)
-        ):
-            return None
         host_store = getattr(app.state, "host_store", None)
-        remote = False
-        if conv.host_id and inputs.hosts.get(conv.host_id) is None and host_store is not None:
-            remote = await asyncio.to_thread(host_store.is_online, conv.host_id)
-        if not remote and conv.runner_id:
-            liveness = await asyncio.to_thread(inputs.conversations.get_runner_liveness, conv.id)
-            remote = (
-                liveness is not None
-                and liveness[0] == conv.runner_id
-                and runner_seen_is_fresh(liveness[1])
-            )
-        if not remote:
+        sharded = getattr(app.state, "host_sharded", False)
+        if sharded and not (flags is not None and factory_may_be_enabled(flags)):
+            # Another replica may hold the host and this one can't tell: retry, as before.
             return None
+        remote = False
+        # Only a sharded deployment has other replicas that could hold the turn's host or runner.
+        if sharded:
+            if conv.host_id and inputs.hosts.get(conv.host_id) is None and host_store is not None:
+                remote = await asyncio.to_thread(host_store.is_online, conv.host_id)
+            if not remote and conv.runner_id:
+                liveness = await asyncio.to_thread(
+                    inputs.conversations.get_runner_liveness, conv.id
+                )
+                remote = (
+                    liveness is not None
+                    and liveness[0] == conv.runner_id
+                    and runner_seen_is_fresh(liveness[1])
+                )
+        if not remote:
+            if conv.host_id is None:
+                return None
+            if saved is not None:
+                # Held by an earlier attempt: wait for the host without saving it again.
+                _wake_held_turn(app, inputs, conv)
+                return None
+            held = True
     event = SessionEventInput(
         type="message",
         data={
@@ -582,7 +603,12 @@ async def deliver_turn_result(
             headers=Headers(),
             first=False,
             automatic=automatic,
-            delivery_claim=delivery_claim,
+            # A held turn isn't delivered yet, so its caller's claim stays retryable.
+            delivery_claim=(
+                replace(delivery_claim, complete=False)
+                if held and delivery_claim is not None
+                else delivery_claim
+            ),
         )
     except OmnigentError as exc:
         if exc.code != ErrorCode.CONFLICT:
@@ -591,6 +617,10 @@ async def deliver_turn_result(
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is None:
             return None
+    if held:
+        # Pending until the saved turn is delivered: the retry returns "delivering" then.
+        _wake_held_turn(app, inputs, conv)
+        return None
     if not local:
         return "saved"
     started = await inputs.deliver_pending(
