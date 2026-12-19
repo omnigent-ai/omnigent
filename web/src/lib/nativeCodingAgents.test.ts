@@ -6,6 +6,7 @@ import {
   UI_MODE_LABEL_KEY,
   UI_MODE_TERMINAL_VALUE,
   WRAPPER_LABEL_KEY,
+  hostCatalogModelHarness,
   isFullySupportedNativeCodingAgent,
   isNativePolicyName,
   isNativeTerminalSession,
@@ -81,7 +82,7 @@ describe("nativeCodingAgentForHarness", () => {
   // latter would emit `--permission-mode <mode>`, a flag agy does not accept.
   it("gives antigravity-native the skipPermissions capability, not permissionMode", () => {
     const agy = nativeCodingAgentForHarness("antigravity-native");
-    expect(agy?.capabilities).toEqual(["skipPermissions"]);
+    expect(agy?.capabilities).toEqual(["skipPermissions", "hostModels"]);
     expect(
       nativeAgentHasCapability({ name: "antigravity-native-ui", harness: null }, "skipPermissions"),
     ).toBe(true);
@@ -288,5 +289,17 @@ describe("isNativePolicyName", () => {
     // `<vendor>_native_` shape counts as provenance.
     expect(isNativePolicyName("codex_review_gate")).toBe(false);
     expect(isNativePolicyName("")).toBe(false);
+  });
+});
+
+describe("hostCatalogModelHarness", () => {
+  it.each([
+    [{ name: "antigravity-native-ui", harness: null }, "antigravity-native"],
+    [{ name: "grok", harness: "grok", acpModelPicker: true }, "grok"],
+    [{ name: "jcode", harness: "jcode" }, null],
+    [{ name: "claude-native-ui", harness: "claude-native" }, null],
+    [null, null],
+  ])("resolves %o to %s", (agent, expected) => {
+    expect(hostCatalogModelHarness(agent)).toBe(expected);
   });
 });
