@@ -1,7 +1,7 @@
 // Project headers preserve permission, navigation and search behavior across Factory states.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -119,9 +119,22 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("ProjectHomeTitle", () => {
+  function TitleSubject({ showActions }: { showActions: boolean }) {
+    const location = useLocation();
+    if (!location.pathname.startsWith("/projects/")) return null;
+    return (
+      <>
+        <ProjectHomeTitle projectName={decodeURIComponent(location.pathname.split("/").at(-1)!)} />
+        {showActions && <ProjectHomeHeaderActions projectName="Payments" />}
+      </>
+    );
+  }
   function ProjectIdentity() {
     const { projectId } = useFactoryProject("Payments");
     return <output data-testid="resolved-project">{projectId}</output>;
@@ -131,7 +144,15 @@ describe("ProjectHomeTitle", () => {
     sharedLevel,
     factoryAvailable = false,
     loading = false,
-  }: { sharedLevel?: number; factoryAvailable?: boolean; loading?: boolean } = {}) {
+    showActions = false,
+    destination,
+  }: {
+    sharedLevel?: number;
+    factoryAvailable?: boolean;
+    loading?: boolean;
+    showActions?: boolean;
+    destination?: string;
+  } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(["projects"], mocks.projects);
     if (sharedLevel !== undefined) {
@@ -156,7 +177,8 @@ describe("ProjectHomeTitle", () => {
         >
           <MemoryRouter initialEntries={["/projects/Payments"]}>
             <TooltipProvider>
-              <ProjectHomeTitle projectName="Payments" />
+              <TitleSubject showActions={showActions} />
+              {destination && <Link to={destination}>Navigate elsewhere</Link>}
             </TooltipProvider>
             <LocationProbe />
             <ProjectIdentity />
@@ -166,6 +188,178 @@ describe("ProjectHomeTitle", () => {
     );
     return client;
   }
+
+  function serveProject({
+    renameError = false,
+    leadSession = null,
+    level = 4,
+  }: { renameError?: boolean; leadSession?: string | null; level?: number } = {}) {
+    const state = { name: "Payments", renameGate: null as Promise<void> | null };
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/v1/projects/project-1" && init?.method === "PATCH") {
+        if (state.renameGate) await state.renameGate;
+        if (renameError)
+          return Response.json({ error: { message: "Name is already in use" } }, { status: 409 });
+        state.name = (JSON.parse(String(init.body)) as { name: string }).name;
+        return Response.json({ id: "project-1", name: state.name });
+      }
+      if (url.pathname === "/v1/sessions") return Response.json({ data: [], has_more: false });
+      if (url.pathname === "/v1/projects/project-1/factory")
+        return Response.json({ permission_level: level, stages: { stages: [] } });
+      if (url.pathname === "/v1/projects/project-1/identities")
+        return Response.json({
+          data: [
+            { id: "lead", name: "Coordinator", is_lead: true, active_session_id: leadSession },
+          ],
+          next_cursor: null,
+        });
+      return Response.json({}, { status: 404 });
+    });
+    return state;
+  }
+
+  it.each(["enter", "blur"])("renames an owned project from its title on %s", async (via) => {
+    const state = serveProject();
+    renderTitle();
+    const title = screen.getByRole("button", { name: "Payments" });
+    fireEvent.click(title);
+    const input = screen.getByRole("textbox", { name: "Project name" }) as HTMLInputElement;
+    expect(input).toHaveFocus();
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, "Payments".length]);
+    fireEvent.change(input, { target: { value: "  Billing & Payments  " } });
+    if (via === "enter") fireEvent.keyDown(input, { key: "Enter" });
+    else fireEvent.blur(input);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Billing & Payments" })).toBeInTheDocument(),
+    );
+    expect(state.name).toBe("Billing & Payments");
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "/projects/Billing%20%26%20Payments",
+      ),
+    );
+    if (via === "enter") {
+      const savedTitle = screen.getByRole("button", { name: "Billing & Payments" });
+      expect(savedTitle).toBeEnabled();
+      expect(savedTitle).toHaveFocus();
+    }
+  });
+
+  it.each([
+    ["/projects/Reports?tab=summary", "/projects/Reports?tab=summary"],
+    ["/c/another-session", "/c/another-session"],
+    ["/projects/Payments?tab=summary", "/projects/Billing?tab=summary"],
+    ["/projects/Payments?projectId=other-project", "/projects/Payments?projectId=other-project"],
+  ])(
+    "keeps the current destination when a pending rename settles (%s)",
+    async (destination, expected) => {
+      const state = serveProject();
+      let finishRename!: () => void;
+      state.renameGate = new Promise<void>((resolve) => {
+        finishRename = resolve;
+      });
+      renderTitle({ destination });
+      fireEvent.click(screen.getByRole("button", { name: "Payments" }));
+      const input = screen.getByRole("textbox", { name: "Project name" });
+      fireEvent.change(input, { target: { value: "Billing" } });
+      fireEvent.blur(input);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Payments" })).toBeDisabled());
+      fireEvent.click(screen.getByRole("link", { name: "Navigate elsewhere" }));
+      await waitFor(() => expect(screen.getByTestId("location").textContent).toBe(destination));
+      await act(async () => finishRename());
+      await waitFor(() => expect(state.name).toBe("Billing"));
+      await waitFor(() => expect(screen.getByTestId("location").textContent).toBe(expected));
+    },
+  );
+
+  it("cancels a title edit with Escape and ignores an empty name", async () => {
+    const state = serveProject();
+    renderTitle();
+    fireEvent.click(screen.getByRole("button", { name: "Payments" }));
+    let input = screen.getByRole("textbox", { name: "Project name" });
+    fireEvent.change(input, { target: { value: "Discarded" } });
+    await act(async () => fireEvent.keyDown(input, { key: "Escape" }));
+    expect(screen.queryByRole("textbox", { name: "Project name" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "Payments" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Payments" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Payments" }));
+    input = screen.getByRole("textbox", { name: "Project name" });
+    fireEvent.change(input, { target: { value: "   " } });
+    await act(async () => fireEvent.blur(input));
+    expect(screen.getByRole("heading", { name: "Payments" })).toBeInTheDocument();
+    expect(state.name).toBe("Payments");
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+  });
+
+  it("keeps the saved title and shows the server error after a refused rename", async () => {
+    serveProject({ renameError: true });
+    renderTitle();
+    fireEvent.click(screen.getByRole("button", { name: "Payments" }));
+    const input = screen.getByRole("textbox", { name: "Project name" });
+    fireEvent.change(input, { target: { value: "Billing" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Name is already in use");
+    expect(screen.getByRole("button", { name: "Payments" })).toHaveFocus();
+    expect(screen.getByRole("heading", { name: "Payments" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+  });
+
+  it.each([false, true])(
+    "keeps a Viewer’s desktop actions without a primary Lead chat (owned: %s)",
+    async (owned) => {
+      serveProject({ leadSession: "session-lead", level: 1 });
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      if (!owned) mocks.projects = [];
+      renderTitle({
+        factoryAvailable: true,
+        showActions: true,
+        sharedLevel: owned ? undefined : 1,
+      });
+      if (owned) {
+        const newSession = await screen.findByRole("button", { name: "New session" });
+        fireEvent.click(newSession);
+        expect(useProjectComposerStore.getState().open).toBe(true);
+      } else {
+        expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+      }
+      expect(screen.queryByRole("button", { name: "Chat with Coordinator" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+    },
+  );
+
+  it.each(["session-lead", null])(
+    "prioritizes the desktop Lead action only with a session (%s)",
+    async (leadSession) => {
+      serveProject({ leadSession });
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      renderTitle({ factoryAvailable: true, showActions: true });
+      const newTicket = await screen.findByRole("button", { name: "New ticket" });
+      if (leadSession) {
+        const chat = await screen.findByRole("button", { name: "Chat with Coordinator" });
+        expect(chat).toHaveAttribute("data-variant", "default");
+        expect(newTicket).toHaveAttribute("data-variant", "outline");
+        fireEvent.click(chat);
+        await waitFor(() =>
+          expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead"),
+        );
+        render(
+          <section data-project-session-panel="">
+            <button type="button">Close chat</button>
+            <textarea aria-label="Lead message" />
+          </section>,
+        );
+        fireEvent.click(chat);
+        expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead");
+        expect(screen.getByRole("textbox", { name: "Lead message" })).toHaveFocus();
+      } else {
+        expect(screen.queryByRole("button", { name: "Chat with Coordinator" })).toBeNull();
+        expect(newTicket).toHaveAttribute("data-variant", "default");
+      }
+    },
+  );
 
   it.each([false, true])("opens owner settings and actions (Factory: %s)", (factoryFeature) => {
     mocks.factoryFeature = factoryFeature;
@@ -199,6 +393,10 @@ describe("ProjectHomeTitle", () => {
     mocks.actions.mute = { muted: false, disabled: false, toggle };
     const client = renderTitle({ sharedLevel: level, factoryAvailable: true });
     expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Payments" })).toBeNull();
+    fireEvent.click(screen.getByRole("heading", { name: "Payments" }));
+    fireEvent.keyDown(screen.getByRole("heading", { name: "Payments" }), { key: "Enter" });
+    expect(screen.queryByRole("textbox", { name: "Project name" })).toBeNull();
     expect(screen.getByRole("button", { name: "Change project icon" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Remove project icon" })).toBeDisabled();
     await act(async () => {
