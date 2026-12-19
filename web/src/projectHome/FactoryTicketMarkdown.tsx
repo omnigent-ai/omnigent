@@ -10,7 +10,11 @@ import {
   type ReactNode,
   type ComponentProps,
 } from "react";
-import { parsePullRequestRefHref } from "@/components/ai-elements/pullRequestRefs";
+import {
+  parsePullRequestRefHref,
+  splitPullRequestRefs,
+  type PullRequestRef,
+} from "@/components/ai-elements/pullRequestRefs";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { ticketPullRequestParts } from "./TicketPullRequestLink";
 import { parseMarkdownIntoBlocks } from "streamdown";
@@ -81,6 +85,41 @@ function TicketFileLinks({
   return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
 }
 
+function useTicketPullRequestReferences(linkedPullRequests?: LoadedTicketPullRequests) {
+  return useMemo(() => {
+    if (!linkedPullRequests) return undefined;
+    const byReference = new Map<string, string | null>();
+    if (!linkedPullRequests.complete) return byReference;
+    for (const url of linkedPullRequests.urls) {
+      const parsed = parseHttpUrl(url);
+      const parts = parsed && ticketPullRequestParts(parsed);
+      if (!parts) continue;
+      const keys = [parts.number];
+      if (parts.repository) {
+        keys.push(`${parts.repository.toLowerCase()}#${parts.number}`);
+        keys.push(`pr-${parts.number}`);
+      }
+      for (const key of keys) {
+        const previous = byReference.get(key);
+        byReference.set(key, previous === undefined || previous === url ? url : null);
+      }
+    }
+    return byReference;
+  }, [linkedPullRequests]);
+}
+
+function ticketPullRequestReferenceUrl(
+  reference: PullRequestRef,
+  pullRequests: ReadonlyMap<string, string | null> | undefined,
+) {
+  const key = reference.repo
+    ? `${reference.repo.toLowerCase()}#${reference.number}`
+    : reference.afterWord
+      ? `pr-${reference.number}`
+      : reference.number;
+  return pullRequests?.get(key);
+}
+
 const TicketPullRequestsContext = createContext<ReadonlyMap<string, string | null> | undefined>(
   undefined,
 );
@@ -102,12 +141,7 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
   const pullRequests = useContext(TicketPullRequestsContext);
   const reference = pullRequests && parsePullRequestRefHref(props.href);
   if (reference) {
-    const key = reference.repo
-      ? `${reference.repo.toLowerCase()}#${reference.number}`
-      : reference.afterWord
-        ? `pr-${reference.number}`
-        : reference.number;
-    const url = pullRequests?.get(key);
+    const url = ticketPullRequestReferenceUrl(reference, pullRequests);
     return url ? (
       <MarkdownLink
         {...props}
@@ -162,26 +196,7 @@ export function TicketMarkdown({
   linkedPullRequests?: LoadedTicketPullRequests;
   incompleteAt?: number;
 }) {
-  const pullRequests = useMemo(() => {
-    if (!linkedPullRequests) return undefined;
-    const byReference = new Map<string, string | null>();
-    if (!linkedPullRequests.complete) return byReference;
-    for (const url of linkedPullRequests.urls) {
-      const parsed = parseHttpUrl(url);
-      const parts = parsed && ticketPullRequestParts(parsed);
-      if (!parts) continue;
-      const keys = [parts.number];
-      if (parts.repository) {
-        keys.push(`${parts.repository.toLowerCase()}#${parts.number}`);
-        keys.push(`pr-${parts.number}`);
-      }
-      for (const key of keys) {
-        const previous = byReference.get(key);
-        byReference.set(key, previous === undefined || previous === url ? url : null);
-      }
-    }
-    return byReference;
-  }, [linkedPullRequests]);
+  const pullRequests = useTicketPullRequestReferences(linkedPullRequests);
   return (
     <TicketPullRequestsContext.Provider value={pullRequests}>
       <TicketMediaProjectContext.Provider value={projectId}>
@@ -322,8 +337,10 @@ export function FoldedTicketMarkdown({
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
+  const pullRequests = useTicketPullRequestReferences(linkedPullRequests);
   const excerpt = useMemo(() => markdownExcerpt(children), [children]);
   const shown = !expanded && excerpt ? excerpt : { text: children, markdown: true };
+  let previewOffset = 0;
   return (
     <div className="flex flex-col items-start gap-1">
       <div id={contentId} className="w-full min-w-0">
@@ -341,7 +358,26 @@ export function FoldedTicketMarkdown({
             {shown.text}
           </TicketMarkdown>
         ) : (
-          <p className={cn("text-sm wrap-anywhere", className)}>{shown.text}</p>
+          <TicketPullRequestsContext.Provider value={pullRequests}>
+            <p className={cn("text-sm wrap-anywhere", className)}>
+              {pullRequests?.size
+                ? splitPullRequestRefs(shown.text, null, { allowRepositoryPaths: true }).map(
+                    (node) => {
+                      const text = node.value ?? node.children?.[0]?.value;
+                      previewOffset += text?.length ?? 0;
+                      const reference = parsePullRequestRefHref(node.url);
+                      return reference && ticketPullRequestReferenceUrl(reference, pullRequests) ? (
+                        <TicketMarkdownLink key={previewOffset} href={node.url}>
+                          {text}
+                        </TicketMarkdownLink>
+                      ) : (
+                        text
+                      );
+                    },
+                  )
+                : shown.text}
+            </p>
+          </TicketPullRequestsContext.Provider>
         )}
       </div>
       {excerpt && (
