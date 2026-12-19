@@ -6103,7 +6103,11 @@ describe("Set up my project", () => {
       await waitFor(() =>
         expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again."),
       );
-      expect(screen.getByRole("button", { name: /Set up my project/ })).toBeEnabled();
+      // The click also opens the Lead's chat, which shows the prompt only over an empty
+      // transcript it has read; closed, the board's prompt offers another try.
+      const panel = await screen.findByTestId("project-session-panel");
+      fireEvent.click(within(panel).getByRole("button", { name: "Close panel" }));
+      expect(await screen.findByRole("button", { name: /Set up my project/ })).toBeEnabled();
       // A failed read never falls back to sending the command as text.
       expect(send).not.toHaveBeenCalled();
       expect(sendSlashCommand).not.toHaveBeenCalled();
