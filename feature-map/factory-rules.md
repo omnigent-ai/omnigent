@@ -115,7 +115,7 @@ page load, and Not now (closing the prompt) refuses that call and asks again on 
 
 When Spaces are on and the project has no other editors (no Edit or Manage grant to
 another user), the Lead offers a "<project name> overview" Space for the Home tab. It builds the
-Space when none is linked, declares `tickets.read` so the Space reads tickets live, publishes
+Space when none is linked, declares `tickets.read` only if the page needs ticket data, publishes
 it, and links it itself with `home_space_set`, then tells the owner in one sentence that the
 overview is on the Home tab. The tool is the Lead's own session only (whichever role routes
 events), for the project's owner: the Space must be the owner's, published and not a template,
@@ -125,6 +125,8 @@ with another of the owner's Spaces only when the owner asks or it rebuilds the p
 Space; it never deletes it. An open board without a Home space re-reads the project's settings
 on its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about
 30 seconds without a reload. A shared project gets no Home space guidance from the Lead.
+
+The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 
 ## Driving it with the repro environment
 
