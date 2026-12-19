@@ -6,10 +6,15 @@ import asyncio
 import random
 import string
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 
 from omnigent.db import current_query_name
 from omnigent.db.compression import EncryptedTextPayload, decode, encode_encrypted
@@ -594,6 +599,45 @@ def test_a_competing_fork_leaves_another_attempts_staged_journal(
     assert _count(db_uri, "session_journal_entries", MISSING) == int(state != "reserved")
     assert _count(db_uri, "session_journal_heads", MISSING) == int(state != "orphaned")
     assert {c.id for c in conversations.list_conversations().data} == {SESSION, OTHER}
+
+
+class _SerializationFailure(Exception):
+    """Synthetic CockroachDB serialization failure."""
+
+    sqlstate = "40001"
+
+
+class _RetryOnceMaker:
+    """Wrap a real maker and fail its first commit with a retryable conflict."""
+
+    def __init__(self, delegate: Any) -> None:
+        self.engine = MagicMock()
+        self.engine.dialect.name = "cockroachdb"
+        self.query_name_prefix = delegate.query_name_prefix
+        self._delegate = delegate
+        self.attempts = 0
+
+    @contextmanager
+    def __call__(self, query_name: str) -> Iterator[Session]:
+        with self._delegate(query_name) as session:
+            yield session
+            self.attempts += 1
+            if self.attempts == 1:
+                raise DBAPIError("commit", {}, _SerializationFailure(), False)
+
+
+def test_reserving_a_fork_journal_retries_a_serialization_conflict(
+    conversations: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    retrying = _RetryOnceMaker(conversations._session_immediate)
+
+    reserve_fork_journal(retrying, MISSING)
+
+    assert retrying.attempts == 2
+    assert _count(db_uri, "session_journal_heads", MISSING) == 1
+    # A reservation that already exists is still refused, not retried.
+    with pytest.raises(sa.exc.IntegrityError):
+        reserve_fork_journal(conversations._session_immediate, MISSING)
 
 
 def test_a_side_chat_or_an_empty_fork_starts_with_no_journal(
