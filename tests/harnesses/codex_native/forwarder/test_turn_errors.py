@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.harnesses import codex_egress
 from omnigent.harnesses.codex_egress import detect_certificate_failure
 from omnigent.harnesses.codex_native import forwarder as fwd
 from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
@@ -1618,6 +1619,118 @@ async def test_handle_event_fails_retrying_turn_on_launcher_certificate_failure(
         if body["type"] == "external_session_status"
     ]
     assert status_posts == ["failed"]
+
+
+async def _forward_to_reconnecting_turn(
+    bridge_dir: Path, events: list[dict]
+) -> tuple[_RecordingClient, _InterruptRecordingCodexClient]:
+    """Forward *events* for the active ``turn_123``, with child thread ``thread_child`` known."""
+    client = _RecordingClient()
+    codex_client = _InterruptRecordingCodexClient()
+    _seed_active_turn(bridge_dir, "turn_123")
+    forwarder_state = fwd._CodexForwarderState(
+        parent_session_id="conv_x",
+        codex_client=codex_client,  # type: ignore[arg-type]
+        model="gpt-5",
+    )
+    forwarder_state.note_child_thread("thread_child", "conv_child")
+    usage_coalescer = fwd._SessionUsageCoalescer(client, "conv_x")  # type: ignore[arg-type]
+    delta_coalescer = fwd._OutputTextDeltaCoalescer(client, "conv_x")  # type: ignore[arg-type]
+    for event in events:
+        await fwd._handle_event(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=bridge_dir,
+            event=event,
+            usage_coalescer=usage_coalescer,
+            elicitation_tracker=fwd._CodexElicitationTaskTracker(),
+            delta_coalescer=delta_coalescer,
+            expected_thread_id="thread_123",
+            codex_client=codex_client,  # type: ignore[arg-type]
+            forwarder_state=forwarder_state,
+        )
+    return client, codex_client
+
+
+_CHILD_THREAD_DELTA = {
+    "method": "item/agentMessage/delta",
+    "params": {
+        "threadId": "thread_child",
+        "turnId": "turn_child",
+        "itemId": "msg_child",
+        "delta": "Hel",
+    },
+}
+_PREVIOUS_TURN_DELTA = {
+    "method": "item/agentMessage/delta",
+    "params": {
+        "threadId": "thread_123",
+        "turnId": "turn_previous",
+        "itemId": "msg_0",
+        "delta": "late",
+    },
+}
+_THREAD_STATUS = {
+    "method": "thread/status/changed",
+    "params": {"threadId": "thread_123", "status": {"type": "active", "activeFlags": []}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "between_retries",
+    [[], [_CHILD_THREAD_DELTA], [_PREVIOUS_TURN_DELTA], [_THREAD_STATUS]],
+    ids=["only-retries", "child-output", "stale-previous-turn", "thread-status"],
+)
+async def test_handle_event_fails_turn_that_only_reconnects_past_stall_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, between_retries: list[dict]
+) -> None:
+    """A turn that only reconnects fails after the stall timeout, whatever other events arrive."""
+    monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
+    retry = {"method": "error", "params": _connection_retry_params()}
+
+    client, codex_client = await _forward_to_reconnecting_turn(
+        tmp_path, [retry, *between_retries, retry]
+    )
+
+    assert codex_client.requests == [
+        ("turn/interrupt", {"threadId": "thread_123", "turnId": "turn_123"})
+    ]
+    status_posts = [
+        body for _url, body in client.posts if body["type"] == "external_session_status"
+    ]
+    assert [body["data"]["status"] for body in status_posts] == ["failed"]
+    output = status_posts[0]["data"]["output"]
+    assert output.startswith("Codex could not connect to its model endpoint for gpt-5")
+    assert "Connection failed: error sending request" in output
+    assert "egress" in output
+    state = read_bridge_state(tmp_path)
+    assert state is not None and state.active_turn_id is None
+
+
+@pytest.mark.asyncio
+async def test_handle_event_progress_between_reconnects_restarts_stall_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An event from the model shows the endpoint answered, so the next reconnect starts over."""
+    monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
+    retry = {"method": "error", "params": _connection_retry_params()}
+    delta = {
+        "method": "item/agentMessage/delta",
+        "params": {
+            "threadId": "thread_123",
+            "turnId": "turn_123",
+            "itemId": "msg_1",
+            "delta": "Hel",
+        },
+    }
+
+    client, codex_client = await _forward_to_reconnecting_turn(tmp_path, [retry, delta, retry])
+
+    assert codex_client.requests == []
+    assert all(body["data"].get("status") != "failed" for _url, body in client.posts)
+    state = read_bridge_state(tmp_path)
+    assert state is not None and state.active_turn_id == "turn_123"
 
 
 @pytest.mark.asyncio
