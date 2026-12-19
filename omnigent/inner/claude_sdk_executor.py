@@ -81,6 +81,12 @@ from omnigent.models.claude_model_vocabulary import (
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.server.exit_plan_mode import (
+    ENTER_PLAN_MODE_TOOL,
+    EXIT_PLAN_MODE_TOOL,
+    plan_approval_mode,
+    rejection_feedback,
+)
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
 from omnigent.telemetry.surface import harness_client_surface
@@ -281,6 +287,9 @@ AskQuestionHandler: TypeAlias = Callable[
     [ToolArgs],
     Awaitable[dict[str, Any] | str],
 ]
+
+# Adapter bridge: shows ExitPlanMode as the plan review card and returns its verdict.
+PlanReviewHandler: TypeAlias = Callable[[ToolArgs], Awaitable[ElicitationResult]]
 
 # Adapter bridge: reports a scheduled tool retry as
 # ``(tool_name, attempt, max_attempts, delay_seconds, error_code, message)``.
@@ -1652,6 +1661,23 @@ _OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
 # CLI asks no consent for them.
 _OMNIGENT_TOOLS_PREAPPROVED_MODES = ("auto", "bypassPermissions")
 
+# Native tool exposed only to write Claude Code's plan file in plan mode.
+_PLAN_FILE_WRITE_TOOL = "Write"
+_PLAN_FILE_WRITE_DENIAL = (
+    "Write only saves your plan file while in plan mode. "
+    "Use mcp__omnigent__sys_os_write for any other file."
+)
+
+
+def _is_plan_file_path(file_path: str) -> bool:
+    """Whether *file_path* looks like a Claude Code plan file (``.../plans/<name>.md``).
+
+    :param file_path: The ``Write`` target, e.g. ``"/home/me/.claude/plans/tidy-otter.md"``.
+    :returns: True for a Markdown file directly inside a ``plans`` directory.
+    """
+    path = pathlib.PurePath(file_path)
+    return path.suffix == ".md" and path.parent.name == "plans" and ".." not in path.parts
+
 
 class _RelayConsents:
     """Omnigent tool calls the CLI's permission gate approved, each honoured once.
@@ -2952,6 +2978,8 @@ class ClaudeSDKExecutor(Executor):
         self._form_elicitation_handler: FormElicitationHandler | None = None
         # AskUserQuestion bridge installed by ExecutorAdapter; None until wired.
         self._ask_question_handler: AskQuestionHandler | None = None
+        # ExitPlanMode plan-review bridge installed by ExecutorAdapter; None until wired.
+        self._plan_review_handler: PlanReviewHandler | None = None
         # Retry-status bridge installed by ExecutorAdapter; None until wired.
         self._tool_retry_notifier: ToolRetryNotifier | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
@@ -4244,13 +4272,22 @@ class ClaudeSDKExecutor(Executor):
         definitions can be discovered on demand. ``AskUserQuestion`` is added
         only when :meth:`_ask_user_question_enabled` — the tool would hang
         headless without the PreToolUse intercept, so it's never exposed
-        without the bridge that answers it. OS-environment operations route
+        without the bridge that answers it. ``EnterPlanMode`` and
+        ``ExitPlanMode`` come with the plan review bridge, without which a
+        plan could never be approved; Claude Code rejects ``ExitPlanMode``
+        outside plan mode before asking permission. ``Write`` comes with them,
+        guarded to the plan file (see :meth:`_install_plan_file_write_guard`),
+        because the plan card reads the plan from there. OS-environment operations route
         through Omnigent ``sys_os_*`` MCP tools, not the SDK's native
         Bash/Read/Edit/Write.
         """
         tools = ["Skill", "ToolSearch"]
         if self._ask_user_question_enabled(sdk):
             tools.append("AskUserQuestion")
+        if self._plan_review_handler is not None:
+            tools.extend((ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL))
+            if getattr(sdk, "HookMatcher", None) is not None:
+                tools.append(_PLAN_FILE_WRITE_TOOL)
         return tools
 
     # The SDK awaits hook callbacks with no cap, so this is the human-answer
@@ -4439,6 +4476,65 @@ class ClaudeSDKExecutor(Executor):
 
             options.can_use_tool = can_use_tool
 
+    def _install_plan_file_write_guard(
+        self,
+        sdk: _ClaudeSDK,
+        options: Any,  # type: ignore[explicit-any]  # ClaudeAgentOptions
+    ) -> None:
+        """Limit native ``Write`` to Claude Code's plan file while in plan mode.
+
+        Claude Code writes the plan there and reads it back into the
+        ``ExitPlanMode`` input the plan card shows. Every other write goes
+        through ``sys_os_write``, so this hook denies ``Write`` outside plan
+        mode or outside a ``plans/*.md`` path, and :meth:`_can_use_tool_gate`
+        denies the prompt plan mode raises for any file but the plan file.
+        """
+        hook_matcher = getattr(sdk, "HookMatcher")  # noqa: B009
+
+        def _deny(reason: str) -> dict[str, Any]:  # type: ignore[explicit-any]  # HookJSONOutput
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
+
+        async def guard_write(
+            payload: object, _tool_use_id: str | None, _context: object
+        ) -> dict[str, Any]:  # type: ignore[explicit-any]  # HookJSONOutput
+            tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
+            file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(tool_input, dict)
+                or payload.get("permission_mode") != "plan"
+                or not isinstance(file_path, str)
+                or not _is_plan_file_path(file_path)
+            ):
+                return _deny(_PLAN_FILE_WRITE_DENIAL)
+            try:
+                result = await self._evaluate_tool_call_policy(_PLAN_FILE_WRITE_TOOL, tool_input)
+            except Exception:
+                logger.exception("Plan file write policy check failed; denying the call")
+                return _deny("Omnigent could not check this write against policy.")
+            if getattr(result, "behavior", None) == "deny":
+                return _deny(getattr(result, "message", "") or _PLAN_FILE_WRITE_DENIAL)
+            # Claude Code's plan mode still allows only the plan file itself.
+            return {}
+
+        hooks = dict(getattr(options, "hooks", None) or {})
+        entries = list(hooks.get("PreToolUse") or [])
+        entries.append(
+            hook_matcher(
+                matcher=_PLAN_FILE_WRITE_TOOL,
+                timeout=self._ASK_QUESTION_HOOK_TIMEOUT_S,
+                hooks=[guard_write],
+            )
+        )
+        hooks["PreToolUse"] = entries
+        options.hooks = hooks
+
     async def _can_use_tool_for_permission(
         self,
         tool_name: str,
@@ -4603,11 +4699,69 @@ class ClaudeSDKExecutor(Executor):
         :param perm_ctx: :class:`claude_agent_sdk.ToolPermissionContext`.
         :returns: A :class:`~claude_agent_sdk.PermissionResult`.
         """
+        if tool_name == _PLAN_FILE_WRITE_TOOL and self._plan_review_handler is not None:
+            from claude_agent_sdk import PermissionResultDeny
+
+            # Plan mode asks only for files other than the plan file.
+            return PermissionResultDeny(message=_PLAN_FILE_WRITE_DENIAL)
         policy_result = await self._evaluate_tool_call_policy(tool_name, tool_input)
+        if tool_name == EXIT_PLAN_MODE_TOOL and self._plan_review_handler is not None:
+            from claude_agent_sdk import PermissionResultDeny
+
+            # A policy ASK approval is not the user's plan review, so only a deny counts.
+            if isinstance(policy_result, PermissionResultDeny):
+                return policy_result
+            return await self._review_plan(tool_input)
         if policy_result is not None:
             # Hard DENY from policy — block before execution.
             return policy_result
         return await self._can_use_tool_for_permission(tool_name, tool_input, perm_ctx)
+
+    async def _review_plan(self, tool_input: ToolArgs) -> object:
+        """
+        Show an ``ExitPlanMode`` call as the plan review card and apply its verdict.
+
+        Approval leaves plan mode for the mode the user picked (``auto`` or the
+        prompting ``default``), as the claude-native card does. Rejection keeps
+        plan mode and hands any typed feedback to the model as the denial reason.
+
+        :param tool_input: The ExitPlanMode input, e.g. ``{"plan": "# Plan"}``.
+        :returns: :class:`claude_agent_sdk.PermissionResultAllow` carrying a
+            session ``setMode`` update, or :class:`claude_agent_sdk.PermissionResultDeny`.
+        """
+        from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny, PermissionUpdate
+
+        handler = self._plan_review_handler
+        if handler is None:
+            return PermissionResultDeny(message="Plan review is unavailable via Omnigent.")
+        try:
+            result = await handler(tool_input)
+        except Exception:
+            logger.exception("ExitPlanMode plan review failed; denying the call")
+            return PermissionResultDeny(
+                message="The plan review card failed to open. Present the plan in plain text."
+            )
+        if result.action == "accept":
+            mode = plan_approval_mode(result.content)
+            # Later clients start in the approved mode, and gates keyed on it follow.
+            self._permission_mode = mode
+            return PermissionResultAllow(
+                # Claude Code exits plan mode only when the approval carries the plan.
+                updated_input=dict(tool_input),
+                updated_permissions=[
+                    PermissionUpdate(type="setMode", mode=mode, destination="session")
+                ],
+            )
+        if result.action == "decline":
+            feedback = rejection_feedback(result.content)
+            if feedback is not None:
+                return PermissionResultDeny(message=feedback)
+            return PermissionResultDeny(
+                message="The user rejected the plan. Stay in plan mode and ask what to change."
+            )
+        return PermissionResultDeny(
+            message="The plan was not reviewed. Stay in plan mode and present it again."
+        )
 
     async def run_turn(
         self,
@@ -4948,6 +5102,7 @@ class ClaudeSDKExecutor(Executor):
         if (
             getattr(self, "_policy_evaluator", None) is not None
             or self._elicitation_handler is not None
+            or self._plan_review_handler is not None
         ):
             options.can_use_tool = self._can_use_tool_gate
 
@@ -4957,6 +5112,8 @@ class ClaudeSDKExecutor(Executor):
         self._install_ask_user_question_hook(sdk, options)
         if "Bash" in base_tools:
             self._install_bash_policy_hook(sdk, options)
+        if _PLAN_FILE_WRITE_TOOL in base_tools:
+            self._install_plan_file_write_guard(sdk, options)
 
         # Log the full configuration for debugging
         logger.info(
@@ -5361,6 +5518,12 @@ class ClaudeSDKExecutor(Executor):
                                     if result_block.is_error and not error:
                                         status = ToolCallStatus.ERROR
                                         error = "tool error"
+                                    if (
+                                        tool_name == ENTER_PLAN_MODE_TOOL
+                                        and status != ToolCallStatus.ERROR
+                                    ):
+                                        # A client rebuilt later resumes in plan mode.
+                                        self._permission_mode = "plan"
                                     yield ToolCallComplete(
                                         name=tool_name,
                                         status=status,

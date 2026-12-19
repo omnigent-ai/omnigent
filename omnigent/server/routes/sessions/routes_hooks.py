@@ -64,6 +64,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
+from omnigent.server.exit_plan_mode import exit_plan_mode_extra, rejection_feedback
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -719,13 +720,9 @@ def register_hooks_routes(
         # filtering: every field the hook carried natively reaches
         # the UI. An empty/absent input stamps nothing, leaving the
         # binary-card fallback.
-        if (
-            is_claude
-            and tool_name == "ExitPlanMode"
-            and isinstance(tool_input, dict)
-            and tool_input
-        ):
-            extras["exit_plan_mode"] = tool_input
+        plan_extra = exit_plan_mode_extra(tool_input)
+        if is_claude and tool_name == "ExitPlanMode" and plan_extra is not None:
+            extras["exit_plan_mode"] = plan_extra
         # The full input lets the UI show an edit as a diff; content_preview is truncated.
         if (
             is_claude
@@ -802,10 +799,9 @@ def register_hooks_routes(
         # reason, so for a rejected plan Claude stays in plan mode
         # and revises toward the feedback instead of guessing why
         # the plan was refused.
-        if behavior == "deny" and isinstance(result.content, dict):
-            feedback = result.content.get("feedback")
-            if isinstance(feedback, str) and feedback.strip():
-                decision["message"] = feedback
+        feedback = rejection_feedback(result.content) if behavior == "deny" else None
+        if feedback is not None:
+            decision["message"] = feedback
         if not is_claude:
             # These bridges consume the verdict without Claude's input/permission updates.
             return Response(
