@@ -15,7 +15,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast
 
-import cachetools
 import httpx
 from fastapi import (
     APIRouter,
@@ -356,6 +355,7 @@ from omnigent.server.session_orchestration import (
     peer_message_context,
     require_orchestration_source,
 )
+from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
 from omnigent.server.startup_inputs import (
     StartupDispatch,
     StartupInputContext,
@@ -417,26 +417,6 @@ _RetryFlight = tuple[str, str | None]
 _retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str, bool | str]]] = (
     WorkspaceScopedCache()
 )
-# One background start per Lead that a Slack forward found without a connected runner.
-_forward_starts: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
-# Each Lead's failed starts in a row and when the next may run, as unattended relaunches back off.
-# Bounded like this module's other per-session caches; an evicted Lead just starts again.
-_forward_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=2048)
-)
-# The clock those backoffs run on.
-_forward_clock = time.monotonic
-
-
-def _forward_start_due(session_id: str) -> bool:
-    """Whether a forward may start this Lead now: no start of it is running or backing off."""
-    running = _forward_starts.get(session_id)
-    if running is not None and not running.done():
-        return False
-    failed = _forward_start_failures.get(session_id)
-    return failed is None or _forward_clock() >= failed[1]
-
-
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
 # already on the SSE-event logger), so the envelope is suppressed for them.
@@ -630,72 +610,6 @@ def _evict_retry_recovery_task(
         _retry_recovery_tasks.pop(flight, None)
     if not completed_task.cancelled():
         completed_task.exception()
-
-
-def _start_lead_for_forward(
-    conv: Conversation,
-    app_state: Any,
-    conversation_store: ConversationStore,
-    runner_router: RunnerRouter | None,
-    request: Request,
-) -> None:
-    """Start a Lead without a connected runner the way a person's message would, in the
-    background, or leave a start already running. The forward is refused meanwhile, so
-    the watcher's next poll delivers it once the Lead is up. *request* keeps the wake on
-    the route the forward came by."""
-    if not _forward_start_due(conv.id):
-        return
-    failed = _forward_start_failures.get(conv.id)
-
-    async def start() -> None:
-        started = False
-        try:
-            host_registry = getattr(app_state, "host_registry", None)
-            host_conn = (
-                host_registry.get(conv.host_id)
-                if host_registry is not None and conv.host_id is not None
-                else None
-            )
-            if host_registry is not None and host_conn is not None and conv.runner_id is not None:
-                # Relaunch only a runner its host says is gone. One that's alive, signing in,
-                # or not reported on may still be coming, and is never replaced.
-                status = await _query_host_runner_status(host_conn, host_registry, conv.runner_id)
-                if status not in ("dead", "unknown"):
-                    return
-            runner_client, _ = await ensure_runner_connected(
-                session_id=conv.id,
-                conv=conv,
-                app_state=app_state,
-                conversation_store=conversation_store,
-                runner_router=runner_router,
-                request=request,
-                unattended=True,
-            )
-            started = runner_client is not None
-        except Exception as error:
-            if isinstance(error, OmnigentError) and error.code == ErrorCode.WRONG_REPLICA:
-                return  # Another replica starts it; this one hasn't failed.
-            _logger.info(
-                "Could not start Lead session %s for a Slack request", conv.id, exc_info=True
-            )
-        if started:
-            _forward_start_failures.pop(conv.id, None)
-        else:
-            from omnigent.server.managed_hosts import unattended_relaunch_backoff_s
-
-            # A runner that keeps exiting isn't relaunched on every poll.
-            failures = (failed[0] if failed is not None else 0) + 1
-            retry_at = _forward_clock() + unattended_relaunch_backoff_s(failures)
-            _forward_start_failures[conv.id] = (failures, retry_at)
-
-    task = asyncio.create_task(start(), name=f"forward-start-{conv.id}")
-    _forward_starts[conv.id] = task
-
-    def forget(done: asyncio.Task[None]) -> None:
-        if _forward_starts.get(conv.id) is done:
-            _forward_starts.pop(conv.id, None)
-
-    task.add_done_callback(forget)
 
 
 async def _raise_if_runner_on_another_replica(
@@ -4228,23 +4142,24 @@ def register_events_routes(
                     host is not None
                     and host.host_id == conv.host_id
                     and _deployment_is_sharded()
-                    and _forward_start_due(conv.id)
+                    and wake_due(conv.id)
                 ):
                     # A start must run where the host's tunnel lands: re-address the forward first.
                     await _raise_if_managed_wake_misses_host_tunnel(
                         conv=conv, host=host, request=request, app_state=request.app.state
                     )
-                _start_lead_for_forward(
+                start_session_wake(
                     conv,
                     request.app.state,
                     conversation_store,
                     runner_router,
-                    cast(Request, request),
+                    request=cast(Request, request),
+                    failure_message="Could not start Lead session %s for a Slack request",
                 )
                 await refuse_forwarding_unavailable()
             # The Lead is reachable again, however it came up: an older failed start no longer
             # holds back the next one.
-            _forward_start_failures.pop(conv.id, None)
+            wake_start_failures.pop(conv.id, None)
             # A connected Lead this server hasn't set up since restarting is set up below.
         start_fire_stage("runner_start", session_id=session_id)
         # Whether the runner was initially unavailable or was woken below. In

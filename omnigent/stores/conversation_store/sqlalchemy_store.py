@@ -5405,7 +5405,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationLabel.key == delivery_claim.label_key,
                             SqlConversationLabel.value == delivery_claim.expected,
                         )
-                        .values(value=delivery_claim.completed, updated_at=now_epoch())
+                        .values(
+                            value=(
+                                delivery_claim.completed
+                                if delivery_claim.complete
+                                else delivery_claim.expected
+                            ),
+                            updated_at=now_epoch(),
+                        )
                     ),
                 )
                 if changed.rowcount == 0:
