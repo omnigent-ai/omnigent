@@ -751,6 +751,43 @@ async def test_no_tui_keystroke_when_nothing_delivered() -> None:
     assert inject_tui.calls == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verdict", "allow"),
+    [
+        ({"action": "accept"}, True),
+        ({"action": "accept", "_meta": {"persist": "session"}}, True),
+        ({"action": "decline"}, False),
+        ({"action": "cancel"}, False),
+    ],
+    ids=["approve", "persist-approve", "deny", "cancel"],
+)
+async def test_a_cascade_without_a_pane_settles_every_verdict_over_rpc(
+    verdict: dict[str, Any], allow: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A sub-agent cascade has no menu to save a rule in, so its card offers none."""
+    pending = _pending_permission(step_index=2, persist_pattern="ls")
+    waiting = _permission_step(step_index=2, persist_pattern="ls")
+    request, calls = _elicitation_returner(ElicitationResult.model_validate(verdict))
+    deliver = _DeliverRecorder()
+
+    await bridge_interaction(
+        _CASCADE,
+        pending,
+        port=52548,
+        get_steps=_steps_returner([waiting]),
+        request_elicitation=request,
+        deliver=deliver,
+        inject_tui=None,
+    )
+
+    assert "always_allow_pattern" not in calls[0][1].model_dump()
+    assert [(call["step_index"], call["payload"]) for call in deliver.calls] == [
+        (2, {"permission": {"allow": allow}})
+    ]
+    assert "TUI" not in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # (d) staleness before first delivery
 # ---------------------------------------------------------------------------
