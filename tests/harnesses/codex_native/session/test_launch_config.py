@@ -472,24 +472,62 @@ def test_build_codex_remote_args_bypass_hook_trust_default_false() -> None:
     assert "--dangerously-bypass-hook-trust" not in args
 
 
-def test_trust_codex_project_updates_private_config_only(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "source_text",
+    [
+        pytest.param(
+            '# Keep the config.\n[projects."/existing"]\n'
+            'trust_level = "untrusted" # Keep the trust.\n'
+            'note = "preserve this note" # Keep the note.\n',
+            id="project-table",
+        ),
+        pytest.param(
+            '# Keep the config.\nprojects."/existing".trust_level = "untrusted" '
+            '# Keep the trust.\nmodel = "example-model"\n'
+            'projects."/existing".note = "preserve this note" # Keep the note.\n',
+            id="dotted-projects",
+        ),
+        pytest.param(
+            '# Keep the config.\n"projects"."/existing"."trust_level" = "untrusted" '
+            '# Keep the trust.\nmodel = "example-model"\n'
+            '\'projects\'."/existing"."note" = """Keep the complete note.\n'
+            '[projects."/inside-the-note"]\ntrust_level = "not an assignment"\n'
+            '""" # Keep the note.\n',
+            id="quoted-dotted-projects",
+        ),
+        pytest.param(
+            '# Keep the config.\nmodel = "example-model"\n'
+            'projects = { "/existing" = { trust_level = "untrusted", '
+            'note = "preserve this note" } } # Keep the trust.\n'
+            "# Keep the note.\n",
+            id="inline-projects",
+        ),
+    ],
+)
+def test_trust_codex_project_updates_private_config_only(tmp_path: Path, source_text: str) -> None:
     """Headless startup trusts the workspace without changing shared config."""
     source_config = tmp_path / "shared-config.toml"
-    source_text = '[projects."/existing"]\ntrust_level = "untrusted"\n'
     source_config.write_text(source_text, encoding="utf-8")
     codex_home = tmp_path / "private-home"
     codex_home.mkdir()
     private_config = codex_home / "config.toml"
     private_config.write_text(source_text, encoding="utf-8")
-    workspace = tmp_path / "workspace"
+    workspace = tmp_path / "workspace.with spaces"
     workspace.mkdir()
+    expected = tomllib.loads(source_text)
+    expected["projects"][str(workspace.resolve())] = {"trust_level": "trusted"}
 
     codex_native_app_server._trust_codex_project(codex_home, workspace)
 
-    parsed = tomllib.loads(private_config.read_text(encoding="utf-8"))
-    assert parsed["projects"][str(workspace.resolve())]["trust_level"] == "trusted"
-    assert parsed["projects"]["/existing"]["trust_level"] == "untrusted"
+    written = private_config.read_text(encoding="utf-8")
+    assert tomllib.loads(written) == expected
+    for comment in ("# Keep the config.", "# Keep the trust.", "# Keep the note."):
+        assert written.count(comment) == source_text.count(comment)
     assert source_config.read_text(encoding="utf-8") == source_text
+
+    codex_native_app_server._trust_codex_project(codex_home, workspace)
+
+    assert private_config.read_text(encoding="utf-8") == written
 
 
 def test_build_codex_native_server_does_not_trust_project_by_default(
