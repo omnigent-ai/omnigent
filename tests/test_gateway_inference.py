@@ -608,14 +608,19 @@ def test_gateway_url_rejects_lookalike_hosts(gateway_url: str) -> None:
 @pytest.mark.parametrize(
     ("workspace_url", "expected"),
     [
-        ("https://wkspc.cloud.databricks.com", True),
-        ("https://adb-1.2.azuredatabricks.net/", True),
-        ("http://wkspc.cloud.databricks.com", False),
-        ("https://cloud.databricks.com", False),
-        ("https://wkspc.cloud.databricks.com.evil.test", False),
-        ("wkspc.cloud.databricks.com", False),
+        ("https://wkspc.example.test", True),
+        ("https://wkspc.example.test/", True),
+        ("http://wkspc.example.test", False),
+        ("https://example.test", False),
+        ("https://wkspc.example.test.evil.test", False),
+        ("wkspc.example.test", False),
         ("", False),
     ],
 )
-def test_workspace_url_requires_https_databricks_host(workspace_url: str, expected: bool) -> None:
+def test_workspace_url_requires_https_databricks_host(
+    monkeypatch: pytest.MonkeyPatch, workspace_url: str, expected: bool
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
     assert is_databricks_workspace_url(workspace_url) is expected

@@ -3183,32 +3183,30 @@ def test_databrickscfg_own_workspace_ids_for_host_skip_default_inheritance(
         textwrap.dedent(
             """
             [DEFAULT]
-            host = https://other.databricks.com
+            host = https://other.example.test
             workspace_id = default-ws
 
             [prod]
-            host = https://acme.databricks.com
+            host = https://acme.example.test
             workspace_id = workspace-a
 
             [inherits]
-            host = https://acme.databricks.com
+            host = https://acme.example.test
 
             [staging]
-            host = https://acme.databricks.com
+            host = https://acme.example.test
             workspace_id = workspace-b
             """
         ).lstrip()
     )
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
 
-    assert databrickscfg_own_workspace_ids_for_host("https://acme.databricks.com") == {
+    assert databrickscfg_own_workspace_ids_for_host("https://acme.example.test") == {
         "workspace-a",
         "workspace-b",
     }
-    assert databrickscfg_own_workspace_ids_for_host("https://other.databricks.com") == {
-        "default-ws"
-    }
-    assert databrickscfg_own_workspace_ids_for_host("https://missing.databricks.com") == set()
+    assert databrickscfg_own_workspace_ids_for_host("https://other.example.test") == {"default-ws"}
+    assert databrickscfg_own_workspace_ids_for_host("https://missing.example.test") == set()
 
 
 def test_databrickscfg_workspace_id_for_host_missing_file_returns_none(

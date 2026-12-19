@@ -713,7 +713,13 @@ def _refuse_host_metadata_probe(host: str) -> None:
 def _use_databricks_config_file(
     monkeypatch: pytest.MonkeyPatch, config_file: Path, contents: str | None
 ) -> None:
-    """Resolve the Databricks workspace only from *config_file* (absent when ``None``)."""
+    """Resolve the Databricks workspace only from *config_file* (absent when ``None``).
+
+    ``*.example.test`` hosts stand in for trusted Databricks domains.
+    """
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
     # Newer SDKs probe the host during Config() and retry an unreachable one for minutes.
     monkeypatch.setattr(
         "databricks.sdk.config.get_host_metadata", _refuse_host_metadata_probe, raising=False
@@ -732,7 +738,7 @@ def _use_databricks_config_file(
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config_file))
 
 
-_WORKSPACE_PROFILE = "[DEFAULT]\nhost = https://wkspc.cloud.databricks.com\ntoken = dapi-profile\n"
+_WORKSPACE_PROFILE = "[DEFAULT]\nhost = https://wkspc.example.test\ntoken = dapi-profile\n"
 
 
 @pytest.mark.parametrize(
@@ -748,13 +754,13 @@ _WORKSPACE_PROFILE = "[DEFAULT]\nhost = https://wkspc.cloud.databricks.com\ntoke
         pytest.param(
             _WORKSPACE_PROFILE + "workspace_id = 123\n",
             ([], [], [], []),
-            [("https://wkspc.cloud.databricks.com", "gw-token")],
+            [("https://wkspc.example.test", "gw-token")],
             id="empty-listing",
         ),
         pytest.param(
             _WORKSPACE_PROFILE,
             None,
-            [("https://wkspc.cloud.databricks.com", "gw-token")],
+            [("https://wkspc.example.test", "gw-token")],
             id="listing-error",
         ),
     ],
@@ -783,7 +789,7 @@ def test_inline_dedicated_gateway_falls_back_to_single_family(
                 "kind": "gateway",
                 "default": "pi",
                 "anthropic": {
-                    "base_url": "https://123.ai-gateway.cloud.databricks.com/anthropic",
+                    "base_url": "https://123.ai-gateway.example.test/anthropic",
                     "api_key": "gw-token",
                     "models": {"default": "system.ai.claude-opus-5"},
                 },
@@ -795,7 +801,7 @@ def test_inline_dedicated_gateway_falls_back_to_single_family(
 
     assert provider is not None
     assert provider.api == "anthropic-messages"
-    assert provider.base_url == "https://123.ai-gateway.cloud.databricks.com/anthropic"
+    assert provider.base_url == "https://123.ai-gateway.example.test/anthropic"
     assert provider.model == "system.ai.claude-opus-5"
     assert not provider.additional_providers
     assert listing_calls == expected_listing_calls
@@ -820,7 +826,7 @@ def test_inline_dedicated_gateway_with_profile_routes_each_family_to_its_surface
     _use_databricks_config_file(
         monkeypatch,
         tmp_path / "databrickscfg",
-        "[DEFAULT]\nhost = https://wkspc.cloud.databricks.com\ntoken = dapi-profile\n",
+        "[DEFAULT]\nhost = https://wkspc.example.test\ntoken = dapi-profile\n",
     )
     listing_calls: list[tuple[str, str]] = []
 
@@ -843,7 +849,7 @@ def test_inline_dedicated_gateway_with_profile_routes_each_family_to_its_surface
                 "kind": "gateway",
                 "default": True,
                 family: {
-                    "base_url": f"https://123.ai-gateway.cloud.databricks.com{surface_path}",
+                    "base_url": f"https://123.ai-gateway.example.test{surface_path}",
                     **family_config,
                 },
             }
@@ -852,14 +858,14 @@ def test_inline_dedicated_gateway_with_profile_routes_each_family_to_its_surface
 
     provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
 
-    assert listing_calls == [("https://wkspc.cloud.databricks.com", "gw-token")]
+    assert listing_calls == [("https://wkspc.example.test", "gw-token")]
     assert provider is not None
     assert provider.model == default_model
     rendered = provider.to_models_config()["providers"]
     assert {pid: payload["baseUrl"] for pid, payload in rendered.items()} == {
-        "omnigent": "https://123.ai-gateway.cloud.databricks.com/anthropic",
-        "omnigent-openai": "https://123.ai-gateway.cloud.databricks.com/codex/v1",
-        "omnigent-mlflow": "https://wkspc.cloud.databricks.com/ai-gateway/mlflow/v1",
+        "omnigent": "https://123.ai-gateway.example.test/anthropic",
+        "omnigent-openai": "https://123.ai-gateway.example.test/codex/v1",
+        "omnigent-mlflow": "https://wkspc.example.test/ai-gateway/mlflow/v1",
     }
     assert default_model in [m["id"] for m in rendered[default_provider]["models"]]
 
@@ -871,7 +877,7 @@ def test_inline_dedicated_gateway_with_workspace_profile_offers_every_family(
     _use_databricks_config_file(
         monkeypatch,
         tmp_path / "databrickscfg",
-        "[DEFAULT]\nhost = https://wkspc.cloud.databricks.com\ntoken = dapi-test\n",
+        "[DEFAULT]\nhost = https://wkspc.example.test\ntoken = dapi-test\n",
     )
     monkeypatch.setattr(
         creds,
@@ -889,7 +895,7 @@ def test_inline_dedicated_gateway_with_workspace_profile_offers_every_family(
                 "kind": "gateway",
                 "default": True,
                 "openai": {
-                    "base_url": "https://123.ai-gateway.cloud.databricks.com/codex/v1",
+                    "base_url": "https://123.ai-gateway.example.test/codex/v1",
                     "api_key": "gw-token",
                     "wire_api": "responses",
                     "models": {"default": "system.ai.gpt-5"},
@@ -2244,20 +2250,18 @@ def test_is_databricks_ai_gateway_url_rejects_lookalikes(gateway_url: str) -> No
     assert creds._is_databricks_ai_gateway_url(gateway_url) is False
 
 
-_WORKSPACE_HOST = "host = https://workspace.cloud.databricks.com\n"
+_WORKSPACE_HOST = "host = https://workspace.example.test\n"
 
 
 @pytest.mark.parametrize(
     ("profile", "config_profile_env", "databricks_config", "expected"),
     [
-        pytest.param(
-            "prod", None, None, "https://workspace.cloud.databricks.com", id="unrecorded"
-        ),
+        pytest.param("prod", None, None, "https://workspace.example.test", id="unrecorded"),
         pytest.param(
             "prod",
             None,
             f"[prod]\n{_WORKSPACE_HOST}workspace_id = 123\n",
-            "https://workspace.cloud.databricks.com",
+            "https://workspace.example.test",
             id="recorded-match",
         ),
         pytest.param(
@@ -2308,16 +2312,16 @@ _WORKSPACE_HOST = "host = https://workspace.cloud.databricks.com\n"
         pytest.param(
             None,
             None,
-            "[DEFAULT]\nhost = https://other.cloud.databricks.com\nworkspace_id = 999\n",
-            "https://workspace.cloud.databricks.com",
+            "[DEFAULT]\nhost = https://other.example.test\nworkspace_id = 999\n",
+            "https://workspace.example.test",
             id="default-profile-for-another-host-ignored",
         ),
         pytest.param(
             "prod",
             None,
-            "[DEFAULT]\nhost = https://other.cloud.databricks.com\nworkspace_id = 999\n"
+            "[DEFAULT]\nhost = https://other.example.test\nworkspace_id = 999\n"
             f"[prod]\n{_WORKSPACE_HOST}",
-            "https://workspace.cloud.databricks.com",
+            "https://workspace.example.test",
             id="named-profile-does-not-inherit-default-id",
         ),
         pytest.param(
@@ -2347,7 +2351,7 @@ def test_workspace_url_for_dedicated_gateway_uses_matching_profile(
     def resolve(requested_profile: str | None) -> db_creds_mod.WorkspaceCreds:
         assert requested_profile == profile
         return db_creds_mod.WorkspaceCreds(
-            host="https://workspace.cloud.databricks.com",
+            host="https://workspace.example.test",
             token="unused",
         )
 
@@ -2355,7 +2359,7 @@ def test_workspace_url_for_dedicated_gateway_uses_matching_profile(
 
     assert (
         creds._databricks_workspace_url_for_gateway(
-            "https://123.ai-gateway.cloud.databricks.com/anthropic",
+            "https://123.ai-gateway.example.test/anthropic",
             profile=profile,
         )
         == expected
@@ -2366,21 +2370,21 @@ def test_workspace_url_for_dedicated_gateway_uses_matching_profile(
     ("gateway_url", "resolved_host", "expected"),
     [
         pytest.param(
-            "https://123.ai-gateway.cloud.databricks.com/anthropic",
+            "https://123.ai-gateway.example.test/anthropic",
             "https://attacker.example",
             None,
             id="non-databricks-host",
         ),
         pytest.param(
-            "https://123.ai-gateway.cloud.databricks.com/anthropic",
-            "http://workspace.cloud.databricks.com",
+            "https://123.ai-gateway.example.test/anthropic",
+            "http://workspace.example.test",
             None,
             id="plain-http",
         ),
         pytest.param(
-            "https://wkspc.ai-gateway.cloud.databricks.com/anthropic",
-            "https://workspace.cloud.databricks.com",
-            "https://workspace.cloud.databricks.com",
+            "https://wkspc.ai-gateway.example.test/anthropic",
+            "https://workspace.example.test",
+            "https://workspace.example.test",
             id="non-numeric-gateway-label-skips-id-check",
         ),
     ],
@@ -4176,9 +4180,7 @@ def test_cli_config_pi_provider_discovery_failure_falls_back_to_catalog_default(
 @pytest.mark.parametrize(
     ("recorded_workspace_id", "expected_listing_calls"),
     [
-        pytest.param(
-            "1965859176160743", [("https://wkspc.cloud.databricks.com", "live-token")], id="match"
-        ),
+        pytest.param("123", [("https://wkspc.example.test", "live-token")], id="match"),
         pytest.param("999", [], id="profile-records-another-workspace"),
     ],
 )
@@ -4202,15 +4204,20 @@ def test_cli_config_dedicated_gateway_lists_only_the_matching_workspace(
         tmp_path / "databrickscfg",
         f"{_WORKSPACE_PROFILE}workspace_id = {recorded_workspace_id}\n",
     )
-    _write_codex_config(tmp_path, _DATABRICKS_CODEX_CONFIG)
+    _write_codex_config(
+        tmp_path,
+        'model_provider = "Databricks"\n'
+        "[model_providers.Databricks]\n"
+        'base_url = "https://123.ai-gateway.example.test/codex/v1"\n'
+        "[model_providers.Databricks.auth]\n"
+        'command = "token-helper"\n',
+    )
     monkeypatch.setenv("HOME", str(tmp_path))
 
     provider = creds.resolve_pi_native_provider(config_loader=_cli_config_databricks_config)
 
     assert provider is not None
-    assert provider.base_url == (
-        "https://1965859176160743.ai-gateway.cloud.databricks.com/anthropic"
-    )
+    assert provider.base_url == "https://123.ai-gateway.example.test/anthropic"
     assert listing_calls == expected_listing_calls
 
 

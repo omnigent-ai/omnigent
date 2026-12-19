@@ -4681,9 +4681,7 @@ def test_gateway_catalog_keeps_live_models_when_mlflow_enrichment_fails(failure_
 @pytest.mark.parametrize(
     ("recorded_workspace_id", "expected_fetches"),
     [
-        pytest.param(
-            "123", [("https://workspace.cloud.databricks.com", "gateway-token")], id="match"
-        ),
+        pytest.param("123", [("https://workspace.example.test", "gateway-token")], id="match"),
         pytest.param("999", [], id="profile-records-another-workspace"),
     ],
 )
@@ -4694,9 +4692,12 @@ def test_dedicated_gateway_fetches_wire_catalog_from_workspace_host(
     expected_fetches: list[tuple[str, str]],
 ) -> None:
     """Dedicated gateway hosts resolve their workspace before UC discovery."""
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
     config_file = tmp_path / "databrickscfg"
     config_file.write_text(
-        "[DEFAULT]\nhost = https://workspace.cloud.databricks.com\n"
+        "[DEFAULT]\nhost = https://workspace.example.test\n"
         f"workspace_id = {recorded_workspace_id}\n"
     )
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config_file))
@@ -4708,7 +4709,7 @@ def test_dedicated_gateway_fetches_wire_catalog_from_workspace_host(
         ),
         patch(
             "omnigent.harnesses.pi_native.credentials.resolve_databricks_workspace",
-            return_value=SimpleNamespace(host="https://workspace.cloud.databricks.com"),
+            return_value=SimpleNamespace(host="https://workspace.example.test"),
         ),
         patch(
             "omnigent.models.model_catalog.fetch_databricks_model_service_entries",
@@ -4718,8 +4719,8 @@ def test_dedicated_gateway_fetches_wire_catalog_from_workspace_host(
     ):
         executor = PiExecutor(
             gateway=True,
-            gateway_host="https://123.ai-gateway.cloud.databricks.com",
-            base_urls_override={"claude": "https://123.ai-gateway.cloud.databricks.com/anthropic"},
+            gateway_host="https://123.ai-gateway.example.test",
+            base_urls_override={"claude": "https://123.ai-gateway.example.test/anthropic"},
             gateway_auth_command="printf token",
         )
         _run(executor._load_gateway_model_wire_apis())
