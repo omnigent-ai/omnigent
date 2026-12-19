@@ -12,6 +12,8 @@ export const DAY_MS = 24 * HOUR_MS;
 export const DUE_STEP_MS = 5 * SECOND_MS;
 /** CI asked about less recently than this is read again. */
 export const CI_CONFIRM_MS = 5 * MINUTE_MS;
+/** An open pull request's review states are read again this often while shown. */
+export const REVIEWS_REFRESH_MS = 10 * MINUTE_MS;
 /** An idle tab confirms this many times less often. */
 export const IDLE_FACTOR = 4;
 export const IDLE_AFTER_MS = 3 * MINUTE_MS;

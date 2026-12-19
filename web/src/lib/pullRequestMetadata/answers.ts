@@ -15,9 +15,11 @@ export interface AnswerStamp {
 /** What one row of an answer did to the catalog. */
 export type RowOutcome = "recorded" | "missing" | "unresolved" | "deferred" | "failed";
 
-/** The ETag a revalidation sent for one pull request, to confirm its 304 with. */
+/** What a revalidation sent for one pull request: the ETag to confirm its 304 with. */
 export interface SentValidators {
   pull?: GroupValidators;
+  /** It asked the host to read CI: an answer with none still owes it. */
+  readCi?: boolean;
 }
 
 type Json = Record<string, unknown>;
@@ -142,11 +144,6 @@ export function metadataFields(row: Json): {
     keep("baseRef", text(row.base_ref));
     fields.push("refs");
   }
-  if (typeof row.required_checks_known === "boolean") {
-    const names = Array.isArray(row.required_checks) ? row.required_checks : [];
-    keep("requiredChecks", { names: names as string[], known: row.required_checks_known });
-    fields.push("requiredChecks");
-  }
   return { data, fields };
 }
 
@@ -241,7 +238,7 @@ export function recordRevalidateRow(
   }
   const ci = record(row.ci);
   const ciReadAt = readAtOf(ci?.read_at);
-  if (!ci) return { outcome: "recorded", ciOwed: false };
+  if (!ci) return { outcome: "recorded", ciOwed: sent.readCi === true };
   if (ciReadAt === undefined || !("state" in ci) || ci.deferred === true || ci.failed === true)
     return { outcome: "recorded", ciOwed: true };
   const { data } = metadataFields({ ci: ci.state, ci_head_sha: ci.head_sha, ci_source: "graphql" });

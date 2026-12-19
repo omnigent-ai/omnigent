@@ -33,7 +33,16 @@ import {
   type ReleaseLock,
   type SchedulerChannel,
 } from "./leadership";
-import { confirmationInterval, DUE_STEP_MS, readsCi, roundDue, type Activity } from "./pacing";
+import {
+  confirmationInterval,
+  DUE_STEP_MS,
+  IDLE_AFTER_MS,
+  IDLE_FACTOR,
+  readsCi,
+  REVIEWS_REFRESH_MS,
+  roundDue,
+  type Activity,
+} from "./pacing";
 import {
   COLD_FILL_CAPABILITY,
   REVALIDATE_CAPABILITY,
@@ -115,6 +124,13 @@ interface TargetState {
   ciAskedAt?: number;
   /** The last CI read was held back or failed, so the next confirmation asks again. */
   ciOwed?: boolean;
+  /**
+   * When this tab last read review states with a cold fill, or first counted the key, on the
+   * browser's clock. Revalidation doesn't read them, so they're re-read on a schedule.
+   */
+  reviewsAskedAt?: number;
+  /** A revalidation showed the requested reviewers change: someone may have reviewed. */
+  reviewsDue?: boolean;
   coldTriedAt?: number;
   inFlight: boolean;
 }
@@ -605,10 +621,37 @@ export class PullRequestMetadataScheduler {
     }
     // A cached entry is confirmed only while it's shown; `near` waits for the next look.
     if (need.visibility !== "visible") return null;
+    const reviewsAt = this.reviewsDueAt(state, entry, need, now);
     const interval = confirmationInterval(entry, this.activity.current());
-    if (interval === null) return null;
-    const at = state.askedAt === undefined ? now : roundDue(state.askedAt + interval);
-    return { at, mode, priority: 2 };
+    const at =
+      interval === null
+        ? null
+        : state.askedAt === undefined
+          ? now
+          : roundDue(state.askedAt + interval);
+    if (reviewsAt !== null && (at === null || reviewsAt <= at))
+      return { at: reviewsAt, mode: "cold_fill", priority: 2 };
+    return at === null ? null : { at, mode, priority: 2 };
+  }
+
+  /**
+   * When an open pull request shown with its reviews has them read again, with a cold fill:
+   * every 10 minutes from the last read (40 while idle), or at once when a revalidation saw
+   * its requested reviewers change. Null where none is due, or the host serves no cold fill.
+   */
+  private reviewsDueAt(
+    state: TargetState,
+    entry: CatalogEntry,
+    need: Need,
+    now: number,
+  ): number | null {
+    if (entry.data.state !== "OPEN") return null;
+    if (!need.fields.some((field) => field === "reviews" || field === "reviewers")) return null;
+    if (!this.serves(state, COLD_FILL_CAPABILITY, now)) return null;
+    if (state.reviewsDue || entry.setAt.reviews === undefined) return now;
+    state.reviewsAskedAt ??= now;
+    const idle = this.activity.current().idleMs >= IDLE_AFTER_MS;
+    return roundDue(state.reviewsAskedAt + REVIEWS_REFRESH_MS * (idle ? IDLE_FACTOR : 1));
   }
 
   /** Whether the session's host lists `capability`, here or in the tab that forwarded the key. */
@@ -735,15 +778,16 @@ export class PullRequestMetadataScheduler {
     sent: SentValidators;
   } {
     const { pull } = entry.validators;
+    const readCi = readsCi(entry, { askedAt: state.ciAskedAt, owed: state.ciOwed }, now);
     return {
       init: {
         pull: pull?.etag ?? "",
         // The host reads CI on its own when the pull's head or base differs from these.
         headSha: entry.data.headSha ?? "",
         baseRef: entry.data.baseRef ?? "",
-        readCi: readsCi(entry, { askedAt: state.ciAskedAt, owed: state.ciOwed }, now),
+        readCi,
       },
-      sent: { pull },
+      sent: { pull, readCi },
     };
   }
 
@@ -778,6 +822,11 @@ export class PullRequestMetadataScheduler {
       }
     }
     call.fields = [...fields].sort((left, right) => left - right);
+    if (mode === "cold_fill")
+      for (const state of batch) {
+        state.reviewsAskedAt = now;
+        state.reviewsDue = false;
+      }
     this.inFlight.add(key);
     let answer: unknown = null;
     let failed = false;
@@ -843,6 +892,9 @@ export class PullRequestMetadataScheduler {
           sentAt,
         );
       } else {
+        const reviewersBefore = JSON.stringify(
+          this.client.lookup(sessionId, githubHost, state.target.url)?.data.requestedReviewers,
+        );
         const recorded = recordRevalidateRow(
           this.client,
           sessionId,
@@ -856,6 +908,11 @@ export class PullRequestMetadataScheduler {
         outcome = recorded.outcome;
         // A deferred or failed CI read never stands for unchanged: the next one asks again.
         if (outcome === "recorded") state.ciOwed = recorded.ciOwed;
+        else if (sent.get(state.target.url)?.readCi) state.ciOwed = true;
+        const reviewersAfter = JSON.stringify(
+          this.client.lookup(sessionId, githubHost, state.target.url)?.data.requestedReviewers,
+        );
+        if (reviewersAfter !== reviewersBefore) state.reviewsDue = true;
       }
       outcomes.push(outcome);
       if (outcome === "deferred") continue;

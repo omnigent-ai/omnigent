@@ -43,10 +43,8 @@ export interface PullRequestMetadata {
   updatedAt?: number;
   headSha?: string;
   baseSha?: string;
-  /** The base branch, whose rulesets a revalidation reads for required checks. */
+  /** The base branch: a revalidation reads CI again when it changes. */
   baseRef?: string;
-  /** The base branch protection rule's required checks; `known` is false when unreadable. */
-  requiredChecks?: { names: string[]; known: boolean };
 }
 
 /**
@@ -63,8 +61,7 @@ export type CatalogField =
   | "ci"
   | "size"
   | "updatedAt"
-  | "refs"
-  | "requiredChecks";
+  | "refs";
 
 export const CATALOG_FIELDS: readonly CatalogField[] = [
   "title",
@@ -77,7 +74,6 @@ export const CATALOG_FIELDS: readonly CatalogField[] = [
   "size",
   "updatedAt",
   "refs",
-  "requiredChecks",
 ];
 
 export const FIELD_KEYS: Readonly<Record<CatalogField, readonly (keyof PullRequestMetadata)[]>> = {
@@ -91,7 +87,6 @@ export const FIELD_KEYS: Readonly<Record<CatalogField, readonly (keyof PullReque
   size: ["additions", "deletions", "changedFiles"],
   updatedAt: ["updatedAt"],
   refs: ["headSha", "baseSha", "baseRef"],
-  requiredChecks: ["requiredChecks"],
 };
 
 /**

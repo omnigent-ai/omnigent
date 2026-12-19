@@ -19,8 +19,6 @@ export const MAX_REVIEWERS = 20;
 export const MAX_LABELS = 10;
 export const MAX_LABEL_CHARACTERS = 100;
 export const MAX_ETAG_CHARACTERS = 512;
-export const MAX_REQUIRED_CHECKS = 50;
-export const MAX_CHECK_NAME_CHARACTERS = 255;
 
 // A GitHub login, a managed user's with `_` and its enterprise's code, or an app's `[bot]`.
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:_[A-Za-z0-9]+)?(?:\[bot\])?$/;
@@ -50,19 +48,6 @@ function record(value: unknown): Record<string, unknown> | null {
 /** An ETag that may go back to GitHub in an `If-None-Match` header. */
 export function validEntityTag(value: unknown): value is string {
   return typeof value === "string" && value.length <= MAX_ETAG_CHARACTERS && ENTITY_TAG.test(value);
-}
-
-/** A required check's name, as the host takes it back: 1 to 255 characters, none a control one. */
-export function validCheckName(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    value.length <= MAX_CHECK_NAME_CHARACTERS &&
-    ![...value].some((character) => {
-      const code = character.charCodeAt(0);
-      return code < 0x20 || code === 0x7f;
-    })
-  );
 }
 
 /** A team reviewer, as `org/team`. */
@@ -123,14 +108,6 @@ const FIELD_CHECKS: Partial<Record<keyof PullRequestMetadata, Check>> = {
   updatedAt: isTime,
   baseRef: (value) =>
     isString(value) && (value as string).length > 0 && (value as string).length <= 255,
-  requiredChecks: (value) => {
-    const checks = record(value);
-    return (
-      !!checks &&
-      typeof checks.known === "boolean" &&
-      list(checks.names, MAX_REQUIRED_CHECKS, validCheckName)
-    );
-  },
   headSha: (value) => isString(value) && SHA.test(value as string),
   baseSha: (value) => isString(value) && SHA.test(value as string),
 };

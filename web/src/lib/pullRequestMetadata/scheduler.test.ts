@@ -421,7 +421,15 @@ describe("CI", () => {
           () => ({ unchanged: true }),
           () => ({ reason: "asked", read_at: 2001, state: "failing" }),
         );
-      return revalidation(call, 3000 + index, () => ({ unchanged: true }));
+      // Later probes answer CI only when asked for it, as the host does.
+      return revalidation(
+        call,
+        3000 + index,
+        () => ({ unchanged: true }),
+        call.validators[URL]?.readCi
+          ? () => ({ reason: "asked", read_at: 3001 + index, state: "failing" })
+          : undefined,
+      );
     };
     const { scheduler, client } = await tab({ transport });
     client.recordRead(READER, URL, {
@@ -471,6 +479,139 @@ describe("CI", () => {
     await advance(5 * 60_000 + DUE_STEP_MS);
     const asks = transport.calls.slice(3).map(({ call }) => call.validators[URL].readCi);
     expect(asks.filter(Boolean)).toHaveLength(1);
+  });
+});
+
+describe("CI owed", () => {
+  const READER = { sessionId: SESSION, hostId: "host-1", githubHost: GITHUB, login: "active-user" };
+
+  it("is asked for again after a deferred read, even when the next answer is a 304 with no CI", async () => {
+    const transport = new FakeTransport();
+    transport.answer = (call, index) => {
+      if (index === 0)
+        return revalidation(
+          call,
+          1000,
+          () => ({ unchanged: true }),
+          () => ({ reason: "asked", deferred: true }),
+        );
+      if (index === 3)
+        return revalidation(
+          call,
+          4000,
+          () => ({ unchanged: true }),
+          () => ({ reason: "asked", read_at: 4001, state: "passing" }),
+        );
+      // A 304 for the pull, and no CI in the answer at all.
+      return revalidation(call, 1000 + 1000 * index, () => ({ unchanged: true }));
+    };
+    const { scheduler, client } = await tab({ transport });
+    client.recordRead(READER, URL, {
+      readAt: 500,
+      data: {
+        title: "Seeded",
+        state: "OPEN",
+        isDraft: false,
+        headSha: HEAD,
+        baseRef: "main",
+        ci: { rollup: "passing", headSha: HEAD, source: "graphql" },
+        updatedAt: Date.now(),
+      },
+      fields: ["title", "state", "refs", "ci", "updatedAt"],
+    });
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    await advance(3 * (DUE_STEP_MS + 60_000));
+    await advance(DUE_STEP_MS + 60_000);
+
+    const asks = transport.calls.map(({ call }) => call.validators[URL].readCi);
+    // Deferred, then two 304s with no CI: still owed each time. Read at last, then settled.
+    expect(asks.slice(0, 5)).toEqual([true, true, true, true, false]);
+  });
+});
+
+describe("review states", () => {
+  const READER = { sessionId: SESSION, hostId: "host-1", githubHost: GITHUB, login: "active-user" };
+  const WITH_REVIEWS = {
+    fields: ["title", "reviewers", "reviews"] as const,
+    visibility: "visible" as const,
+  };
+
+  async function shown(transport: FakeTransport) {
+    const shownTab = await tab({ transport });
+    shownTab.client.recordRead(READER, URL, {
+      readAt: 500,
+      data: {
+        title: "Seeded",
+        state: "OPEN",
+        isDraft: false,
+        headSha: HEAD,
+        baseRef: "main",
+        ci: { rollup: "passing", headSha: HEAD, source: "graphql" },
+        requestedReviewers: [{ login: "reviewer-user", kind: "user" }],
+        reviews: [],
+        updatedAt: Date.now(),
+      },
+      fields: ["title", "state", "refs", "ci", "reviewers", "reviews", "updatedAt"],
+    });
+    shownTab.scheduler.want(TARGET, WITH_REVIEWS);
+    await settle();
+    return shownTab;
+  }
+
+  it("are read again with a cold fill every 10 minutes while an open PR is shown", async () => {
+    const transport = new FakeTransport();
+    transport.answer = (call, index) =>
+      call.revalidate
+        ? revalidation(call, 1000 + index, () => ({ unchanged: true }))
+        : transport.coldFill(call, 1000 + index);
+    await shown(transport);
+
+    await advance(10 * 60_000 + 2 * DUE_STEP_MS);
+
+    const modes = transport.calls.map(({ call }) => (call.revalidate ? "revalidate" : "cold_fill"));
+    expect(modes.filter((mode) => mode === "cold_fill")).toHaveLength(1);
+    const coldFill = transport.calls.find(({ call }) => !call.revalidate)!.call;
+    expect(coldFill.fields).toContain(PullRequestListField.REVIEWERS);
+    // Revalidations ran every minute before it, and none read reviews.
+    expect(modes.indexOf("cold_fill")).toBeGreaterThanOrEqual(9);
+  });
+
+  it("are read again at once when a revalidation shows the requested reviewers change", async () => {
+    const transport = new FakeTransport();
+    transport.answer = (call, index) => {
+      if (!call.revalidate) return transport.coldFill(call, 1000 + index);
+      if (index === 0)
+        return revalidation(call, 1000, (url) => ({
+          etag: 'W/"reviewed"',
+          // The reviewer reviewed, so GitHub no longer lists them as requested.
+          fields: { ...pullFields(url, "Seeded"), requested_reviewers: [] },
+        }));
+      return revalidation(call, 1000 + index, () => ({ unchanged: true }));
+    };
+    await shown(transport);
+    expect(transport.calls[0].call.revalidate).toBe(true);
+
+    await settle();
+    await advance(DUE_STEP_MS);
+
+    expect(transport.calls[1]?.call.revalidate).toBe(false);
+    expect(transport.calls[1]?.call.fields).toContain(PullRequestListField.REVIEWERS);
+  });
+
+  it("aren't read on a schedule for a merged pull request", async () => {
+    const transport = new FakeTransport();
+    const shownTab = await tab({ transport });
+    shownTab.client.recordRead(READER, URL, {
+      readAt: 500,
+      data: { title: "Merged", state: "MERGED", isDraft: false, reviews: [] },
+      fields: ["title", "state", "reviews"],
+    });
+    shownTab.scheduler.want(TARGET, WITH_REVIEWS);
+    await settle();
+    await advance(30 * 60_000);
+
+    expect(transport.calls).toEqual([]);
   });
 });
 

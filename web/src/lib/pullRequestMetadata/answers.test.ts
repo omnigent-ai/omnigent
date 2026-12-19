@@ -19,6 +19,7 @@ describe("metadataFields", () => {
       updated_at: "2026-01-01T00:00:00Z",
       head_sha: HEAD,
       base_ref: "main",
+      // An older host's required checks: nothing reads them now.
       required_checks: ["build"],
       required_checks_known: true,
     });
@@ -31,7 +32,6 @@ describe("metadataFields", () => {
       "labels",
       "updatedAt",
       "refs",
-      "requiredChecks",
     ]);
     expect(data).toEqual({
       title: "Make it faster",
@@ -46,7 +46,6 @@ describe("metadataFields", () => {
       updatedAt: Date.parse("2026-01-01T00:00:00Z"),
       headSha: HEAD,
       baseRef: "main",
-      requiredChecks: { names: ["build"], known: true },
     });
   });
 
@@ -55,11 +54,9 @@ describe("metadataFields", () => {
       title: "x".repeat(600),
       author: "not a login",
       head_sha: "short",
-      required_checks: ["bad\nname"],
-      required_checks_known: true,
     });
 
-    expect(fields).toEqual(["title", "author", "refs", "requiredChecks"]);
+    expect(fields).toEqual(["title", "author", "refs"]);
     expect(data).toEqual({});
   });
 });
