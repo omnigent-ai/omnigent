@@ -512,7 +512,9 @@ def create_auth_router(
                         "(is the openid scope requested?)"
                     )
                     return fail(400, "IdP returned no id_token", "server_error")
-                claims = _validate_id_token(token_json, config)
+                # Fetching the IdP's signing keys is a blocking HTTP GET, up to
+                # its 30 s timeout: validate in a worker, off the event loop.
+                claims = await asyncio.to_thread(_validate_id_token, token_json, config)
                 if claims is None:
                     _logger.error(
                         "Rejecting login: the IdP's id_token did not validate "
@@ -589,8 +591,8 @@ def create_auth_router(
         # who is an operator. ensure_user must run first so the
         # set_admin UPDATE inside promote_if_listed matches a row.
         if permission_store is not None:
-            permission_store.ensure_user(email)
-            promote_if_listed(admin_list, permission_store, email)
+            await asyncio.to_thread(permission_store.ensure_user, email)
+            await asyncio.to_thread(promote_if_listed, admin_list, permission_store, email)
 
         # A native sign-in gets a one-time code at its redirect URI;
         # the session is minted when the app exchanges it with its verifier.
@@ -701,7 +703,8 @@ def create_auth_router(
             if caller is None:
                 return JSONResponse(status_code=401, content={"error": "not authenticated"})
             is_admin = (
-                permission_store is not None and permission_store.is_admin(caller)
+                permission_store is not None
+                and await asyncio.to_thread(permission_store.is_admin, caller)
             ) or admin_list.is_admin(caller)
             if not effective_admin(is_admin):
                 return JSONResponse(status_code=403, content={"error": "admin only"})
@@ -1185,12 +1188,17 @@ def create_auth_router(
         if caller is None:
             return JSONResponse(status_code=401, content={"error": "not authenticated"})
         is_admin = (
-            permission_store is not None and permission_store.is_admin(caller)
+            permission_store is not None
+            and await asyncio.to_thread(permission_store.is_admin, caller)
         ) or admin_list.is_admin(caller)
         if not effective_admin(is_admin):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
-        users = permission_store.list_users(limit=limit) if permission_store is not None else []
+        users = (
+            await asyncio.to_thread(permission_store.list_users, limit=limit)
+            if permission_store is not None
+            else []
+        )
         return JSONResponse(
             status_code=200,
             content={

@@ -349,7 +349,8 @@ def test_reviewer_approval_rechecks_authority_before_write(
     )
     before = factory.tickets.list_tickets(project).items
     events = factory.tickets.list_events(project, ticket).items if ticket else []
-    method = "create_ticket" if operation == "create" else "edit_ticket"
+    # The service creates through the store's recording entry point, which the patch must wrap.
+    method = "create_ticket_recording" if operation == "create" else "edit_ticket"
     write = getattr(factory.tickets, method)
 
     def change_before_write(*args, **kwargs):
@@ -588,3 +589,38 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
                 settings={"work_rules": strict},
             )
             assert not decision.may_land
+
+
+def test_approval_rules_replace_implicit_requirements() -> None:
+    from omnigent.factory.role_guidance import LEAD_SKILL, _kind_policy_applied, for_session
+    from omnigent.factory.signoffs import land_gate, pending_sign_offs
+    from omnigent.factory.stages import default_stages
+    from omnigent.factory.work_rules import default_work_rules
+
+    document = default_work_rules().document()
+    for kind in document["kinds"]:
+        for profile in kind["land"].values():
+            if profile:
+                profile["requires"] = []
+    document.update(format=2, approvals=[])
+    labels = [{"key": "kind", "value": "feature"}, {"key": "risk"}]
+    settings = {"work_rules": document}
+    options = {"settings": settings, "owner": OWNER, "requested_by": "github:contributor"}
+    stage = default_stages().initial
+    assert pending_sign_offs(labels, **options) == []
+    assert land_gate(labels, stage=stage, **options).may_land
+    guidance = _kind_policy_applied(LEAD_SKILL, settings)
+    assert "every change gets an independent review" not in guidance
+    assert "An empty list requires none" in guidance
+    assert "Only when an enabled" in for_session(None, router_id=None, settings=settings)
+    custom = "a" * 32
+    document["approvals"] = [
+        {"key": "approved", "name": "Review", "required": True, "enabled": False, "when": [{}]},
+        {"key": "risk-ok", "name": "Risk", "required": False, "when": [{}]},
+        {"key": "product-ok", "name": "Product", "required": True, "when": [{"risk": False}]},
+        {"key": custom, "name": "Legal", "required": True, "when": [{"requester": "external"}]},
+    ]
+    assert not land_gate(labels, stage=stage, **options).may_land
+    assert land_gate(labels, stage=stage, grants=[custom], **options).may_land
+    assert pending_sign_offs(labels, **options) == []
+    assert pending_sign_offs(labels[:1], **options) == ["product-ok"]

@@ -215,7 +215,7 @@ def _runner_online(base_url: str, runner_id: str) -> bool:
 
 @pytest.mark.timeout(360)
 # Released runners before this fix retry early, so the compat run skips them.
-@pytest.mark.min_runner_version("0.25.0")
+@pytest.mark.min_runner_version("0.26.0")
 def test_runner_tunnel_honors_hints_and_backs_off_from_short_lived_closes(
     tmp_path: Path,
 ) -> None:
