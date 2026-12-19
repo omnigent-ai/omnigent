@@ -78,9 +78,19 @@ Memory belongs to the signed-in user. The server derives the owner from the
 authenticated request; neither the agent nor the request body can name another
 owner. In single-user mode every session shares the `local` user's memory.
 
+A Factory role's session can also pass `scope` to a memory tool. `project` is the
+project's shared memory: its Lead writes it, and every role reads it. `agent` is
+the memory of the role's own agent, shared by every project that runs that agent.
+The server takes the project, role and agent from the calling session, never from
+the request. A role without an agent of its own has no agent memory. Scoped calls
+need `OMNIGENT_FEATURES=factory_memory` as well as `memory`; without `scope`, the
+tools behave as above.
+
 The memory tools are refused in a session that is shared with anyone who can add
 input (an `EDIT` grant or higher), because the collaborator's turns would run
-with the owner's memory. Read-only sharing is unaffected. An embedded server
+with the owner's memory. Read-only sharing is unaffected. The same rule covers
+scoped calls: a Factory project in which anyone besides the owner holds an `EDIT`
+grant or higher gets no project or agent memory. An embedded server
 with sign-in but no permission store can't check this, so it refuses memory tool
 calls.
 

@@ -173,20 +173,30 @@ def require_owned_session(
     raise OmnigentError("Session is not owned or available", code=ErrorCode.FORBIDDEN)
 
 
+def require_bound_runner(request: Request, source: Conversation) -> None:
+    """Require the request's runner-tunnel token to match *source*'s bound runner."""
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:
+        raise OmnigentError(
+            "Session orchestration requires the sender's bound runner", code=ErrorCode.FORBIDDEN
+        )
+
+
 def require_private_bound_source(
     request: Request,
     user_id: str,
     conversations: ConversationStore,
     permissions: PermissionStore,
     *,
+    session_id: str | None = None,
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
     conversation_cache: dict[str, Conversation | None] | None = None,
     owner_private: bool = False,
     grant_cache: dict[str, SessionPermission | None] | None = None,
 ) -> Conversation:
-    """Resolve the header's source as a private owned session on the caller's runner."""
+    """Resolve *session_id* (or the source header) as a private owned session on this runner."""
     source = require_owned_session(
-        request.headers.get(ORCHESTRATION_SOURCE_HEADER, ""),
+        request.headers.get(ORCHESTRATION_SOURCE_HEADER, "") if session_id is None else session_id,
         user_id,
         conversations,
         permissions,
@@ -196,11 +206,7 @@ def require_private_bound_source(
         owner_private=owner_private,
         grant_cache=grant_cache,
     )
-    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-    if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:
-        raise OmnigentError(
-            "Session orchestration requires the sender's bound runner", code=ErrorCode.FORBIDDEN
-        )
+    require_bound_runner(request, source)
     return source
 
 
