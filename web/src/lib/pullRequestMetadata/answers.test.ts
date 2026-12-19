@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  answerRows,
-  answerStamp,
-  metadataFields,
-  recordColdFillRow,
-  recordRevalidateRow,
-} from "./answers";
+import { answerRows, answerStamp, metadataFields, recordRevalidateRow } from "./answers";
 import { PullRequestMetadataClient } from "./client";
 
 const HEAD = "a".repeat(40);
@@ -90,47 +84,37 @@ describe("answers", () => {
     ).toBeNull();
   });
 
-  it("record a revalidation's checks with their ETags, and a truncated reviews page without one", () => {
+  it("record a revalidation's GraphQL CI, and owe one the host held back", () => {
     const client = new PullRequestMetadataClient({ namespace: null, enabled: () => true });
     const stamp = { readAt: 10, hostId: "host-1", bootId: "boot-1" };
-
-    recordRevalidateRow(
-      client,
-      "conv_1",
-      "github.com",
-      stamp,
-      {
-        url: URL,
-        status: "found",
-        login: "active-user",
-        reviews: {
-          read_at: 10,
-          etag: 'W/"r"',
-          reviews: [{ login: "reviewer-user", state: "APPROVED" }],
-          truncated: true,
+    const answered = (ci: Record<string, unknown>) =>
+      recordRevalidateRow(
+        client,
+        "conv_1",
+        "github.com",
+        stamp,
+        {
+          url: URL,
+          status: "found",
+          login: "active-user",
+          pull: { read_at: 10, etag: 'W/"p"', fields: { head_sha: HEAD, title: "Read" } },
+          ci: { head_sha: HEAD, reason: "head_changed", ...ci },
         },
-        checks: {
-          read_at: 11,
-          head_sha: HEAD,
-          etags: { check_runs: ['W/"c1"'], status: 'W/"s"' },
-          ci: { state: "passing", source: "rest", head_sha: HEAD },
-        },
-      },
-      {},
-      false,
-    );
+        {},
+        false,
+      );
 
-    const entry = client.lookup("conv_1", "github.com", URL);
-    expect(entry?.data.ci).toEqual({ rollup: "passing", headSha: HEAD, source: "rest" });
-    expect(entry?.validators.checks).toEqual({
-      group: "checks",
-      headSha: HEAD,
-      runs: ['W/"c1"'],
-      status: 'W/"s"',
-      readAt: 11,
+    expect(answered({ read_at: 11, state: "passing" })).toEqual({
+      outcome: "recorded",
+      ciOwed: false,
     });
-    expect(entry?.data.reviews).toEqual([{ login: "reviewer-user", state: "APPROVED" }]);
-    expect(entry?.validators.reviews).toBeUndefined();
+    const entry = client.lookup("conv_1", "github.com", URL);
+    expect(entry?.data.ci).toEqual({ rollup: "passing", headSha: HEAD, source: "graphql" });
+
+    // Held back or failed: nothing is recorded, nothing reads as unchanged, and it's still owed.
+    expect(answered({ deferred: true })).toEqual({ outcome: "recorded", ciOwed: true });
+    expect(answered({ failed: true })).toEqual({ outcome: "recorded", ciOwed: true });
+    expect(client.lookup("conv_1", "github.com", URL)?.setAt.ci?.readAt).toBe(11);
     client.close();
   });
 });
@@ -147,61 +131,5 @@ describe("requested reviewers", () => {
       { login: "example-org/core", kind: "team" },
       { login: "example-org/docs", kind: "team" },
     ]);
-  });
-});
-
-describe("CI's source", () => {
-  const stamp = { readAt: 10, hostId: "host-1", bootId: "boot-1" };
-
-  function coldFill(readAt: number, ci: string): Record<string, unknown> {
-    return {
-      url: URL,
-      status: "found",
-      login: "active-user",
-      read_at: readAt,
-      fields: { ci, ci_head_sha: HEAD, title: `Read at ${readAt}` },
-    };
-  }
-
-  function rest(client: PullRequestMetadataClient, readAt: number, state: string): void {
-    recordRevalidateRow(
-      client,
-      "conv_1",
-      "github.com",
-      { ...stamp, readAt },
-      {
-        url: URL,
-        status: "found",
-        login: "active-user",
-        checks: {
-          read_at: readAt,
-          head_sha: HEAD,
-          etags: { check_runs: [], status: null },
-          ci: { state, source: "rest", head_sha: HEAD },
-        },
-      },
-      {},
-      false,
-    );
-  }
-
-  it("lets a cold fill's GraphQL CI fill a gap but never replace what REST decided for the head", () => {
-    const client = new PullRequestMetadataClient({ namespace: null, enabled: () => true });
-
-    recordColdFillRow(client, "conv_1", "github.com", stamp, coldFill(10, "pending"), false);
-    expect(client.lookup("conv_1", "github.com", URL)?.data.ci).toEqual({
-      rollup: "pending",
-      headSha: HEAD,
-      source: "graphql",
-    });
-
-    rest(client, 20, "failing");
-    recordColdFillRow(client, "conv_1", "github.com", stamp, coldFill(30, "passing"), false);
-
-    const entry = client.lookup("conv_1", "github.com", URL);
-    expect(entry?.data.ci).toEqual({ rollup: "failing", headSha: HEAD, source: "rest" });
-    // The rest of the cold fill's answer still lands.
-    expect(entry?.data.title).toBe("Read at 30");
-    client.close();
   });
 });

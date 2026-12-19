@@ -2,7 +2,6 @@
 // rows, a revalidation's groups, and the stamp naming when and by which host they were read.
 
 import type { PullRequestMetadataClient } from "./client";
-import type { ReadAnswer } from "./merge";
 import type { CatalogField, CatalogReader, GroupValidators, PullRequestMetadata } from "./types";
 import { validEntityTag, validField, validLogin, validTeam } from "./validate";
 
@@ -16,11 +15,9 @@ export interface AnswerStamp {
 /** What one row of an answer did to the catalog. */
 export type RowOutcome = "recorded" | "missing" | "unresolved" | "deferred" | "failed";
 
-/** The ETags a revalidation sent for one pull request, to confirm its 304s with. */
+/** The ETag a revalidation sent for one pull request, to confirm its 304 with. */
 export interface SentValidators {
   pull?: GroupValidators;
-  reviews?: GroupValidators;
-  checks?: GroupValidators;
 }
 
 type Json = Record<string, unknown>;
@@ -194,37 +191,16 @@ export function recordColdFillRow(
   }
   const fields = record(row.fields);
   if (!fields) return "failed";
-  // A cold fill's CI is GraphQL's rollup.
+  // A cold fill's CI is GraphQL's rollup, as a revalidation's is.
   const { data, fields: covered } = metadataFields({ ...fields, ci_source: "graphql" });
-  // Where REST decides a head's CI, GraphQL's only fills a gap: it never replaces REST's.
-  const known = client.lookup(sessionId, githubHost, url)?.data.ci;
-  const sameHead = known !== undefined && known.headSha === data.ci?.headSha;
-  const keepCi = !(sameHead && known.source === "rest");
-  client.recordRead(reader, url, {
-    data,
-    fields: keepCi ? covered : covered.filter((field) => field !== "ci"),
-    readAt,
-    refresh,
-    sentAt,
-  });
+  client.recordRead(reader, url, { data, fields: covered, readAt, refresh, sentAt });
   return "recorded";
 }
 
-function checksValidators(group: Json, readAt: number): GroupValidators | undefined {
-  const etags = record(group.etags);
-  const runs = Array.isArray(etags?.check_runs) ? etags.check_runs : null;
-  const headSha = text(group.head_sha);
-  if (!etags || !runs || !headSha || !runs.every(validEntityTag)) return undefined;
-  const status = etags.status === null ? undefined : etags.status;
-  if (status !== undefined && !validEntityTag(status)) return undefined;
-  return { group: "checks", headSha, runs: runs as string[], status, readAt };
-}
-
 /**
- * Record one revalidation row, group by group: a `304` confirms what its ETags were sent
- * for, a `200` records its fields with its new ETags, and a deferred or failed group nothing.
- *
- * @returns The row's outcome, and whether GraphQL and REST disagreed on its CI.
+ * Record one revalidation row: the pull's `304` confirms what its ETag was sent for, its `200`
+ * records its fields with the new ETag, and CI GraphQL read for the head is recorded. CI the
+ * host held back or couldn't read records nothing, and is still owed.
  */
 export function recordRevalidateRow(
   client: PullRequestMetadataClient,
@@ -236,74 +212,39 @@ export function recordRevalidateRow(
   refresh: boolean,
   /** When this tab sent the call, on the browser's clock. */
   sentAt?: number,
-): { outcome: RowOutcome; ciDisagrees: boolean } {
+): { outcome: RowOutcome; ciOwed: boolean } {
   const early = statusOutcome(row);
-  if (early) return { outcome: early, ciDisagrees: false };
+  if (early) return { outcome: early, ciOwed: false };
   const reader = rowReader(row, sessionId, githubHost, stamp.hostId);
   const url = text(row.url);
-  if (!reader || !url) return { outcome: "unresolved", ciDisagrees: false };
+  if (!reader || !url) return { outcome: "unresolved", ciOwed: false };
   const pull = record(row.pull);
   if (row.status === "missing") {
     client.recordMissing(reader, url, readAtOf(pull?.read_at) ?? stamp.readAt, sentAt);
-    return { outcome: "missing", ciDisagrees: false };
+    return { outcome: "missing", ciOwed: false };
   }
-  const answers: ReadAnswer[] = [];
-  const confirm = (group: Json | null, validators: GroupValidators | undefined) => {
-    const readAt = readAtOf(group?.read_at);
-    if (group?.unchanged === true && validators && readAt !== undefined)
-      client.recordNotModified(reader, url, validators, readAt, sentAt);
-  };
-  confirm(pull, sent.pull);
   const pullReadAt = readAtOf(pull?.read_at);
+  if (pull?.unchanged === true && sent.pull && pullReadAt !== undefined)
+    client.recordNotModified(reader, url, sent.pull, pullReadAt, sentAt);
   const pullFields = record(pull?.fields);
   if (pullFields && pullReadAt !== undefined) {
     const { data, fields } = metadataFields(pullFields);
     const etag = text(pull?.etag);
-    answers.push({
+    client.recordRead(reader, url, {
       data,
       fields,
       readAt: pullReadAt,
       refresh,
+      sentAt,
       validators: etag && validEntityTag(etag) ? [{ group: "pull", etag, readAt: pullReadAt }] : [],
     });
   }
-  const reviews = record(row.reviews);
-  confirm(reviews, sent.reviews);
-  const reviewsReadAt = readAtOf(reviews?.read_at);
-  if (reviews && Array.isArray(reviews.reviews) && reviewsReadAt !== undefined) {
-    const { data, fields } = metadataFields({ reviews: reviews.reviews });
-    const etag = text(reviews.etag);
-    // A truncated page isn't all of the reviews: keep its values, not its ETag.
-    const keepEtag = etag && validEntityTag(etag) && reviews.truncated !== true;
-    answers.push({
-      data,
-      fields,
-      readAt: reviewsReadAt,
-      refresh,
-      validators: keepEtag ? [{ group: "reviews", etag, readAt: reviewsReadAt }] : [],
-    });
-  }
-  const checks = record(row.checks);
-  confirm(checks, sent.checks);
-  const checksReadAt = readAtOf(checks?.read_at);
-  const ci = record(checks?.ci);
-  let ciDisagrees = false;
-  if (checks && ci && checksReadAt !== undefined && "state" in ci) {
-    const { data } = metadataFields({
-      ci: ci.state,
-      ci_head_sha: ci.head_sha,
-      ci_source: ci.source,
-    });
-    const validators = checksValidators(checks, checksReadAt);
-    answers.push({
-      data,
-      fields: ["ci"],
-      readAt: checksReadAt,
-      refresh,
-      validators: validators ? [validators] : [],
-    });
-    ciDisagrees = ci.agrees === false;
-  }
-  for (const answer of answers) client.recordRead(reader, url, { ...answer, sentAt });
-  return { outcome: "recorded", ciDisagrees };
+  const ci = record(row.ci);
+  const ciReadAt = readAtOf(ci?.read_at);
+  if (!ci) return { outcome: "recorded", ciOwed: false };
+  if (ciReadAt === undefined || !("state" in ci) || ci.deferred === true || ci.failed === true)
+    return { outcome: "recorded", ciOwed: true };
+  const { data } = metadataFields({ ci: ci.state, ci_head_sha: ci.head_sha, ci_source: "graphql" });
+  client.recordRead(reader, url, { data, fields: ["ci"], readAt: ciReadAt, refresh, sentAt });
+  return { outcome: "recorded", ciOwed: data.ci === undefined };
 }

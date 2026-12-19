@@ -12,16 +12,9 @@ export const COLD_FILL_CAPABILITY = "pull_request_metadata.cold_fill.v1";
 /** One pull request's validators, in the request's shape. */
 export interface ValidatorsInit {
   pull: string;
-  reviews: string;
   headSha: string;
-  checkRuns: string[];
-  status: string;
-  probeChecks: boolean;
-  probeReviews: boolean;
-  requiredChecks: string[];
-  requiredChecksKnown: boolean;
-  ciGraphqlOnly: boolean;
   baseRef: string;
+  readCi: boolean;
 }
 
 export interface ListStatsCall {

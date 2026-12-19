@@ -311,8 +311,13 @@ describe("capabilities", () => {
   });
 });
 
-/** A revalidation answer: each row's pull group as `pull`, and the call's read_at. */
-function revalidation(call: ListStatsCall, readAt: number, pull: (url: string) => Row): Row {
+/** A revalidation answer: each row's pull group as `pull`, its CI if read, and the call's read_at. */
+function revalidation(
+  call: ListStatsCall,
+  readAt: number,
+  pull: (url: string) => Row,
+  ci?: (url: string) => Row,
+): Row {
   return {
     object: "list",
     mode: "revalidate",
@@ -322,6 +327,7 @@ function revalidation(call: ListStatsCall, readAt: number, pull: (url: string) =
       login: "active-user",
       account: "active",
       pull: { read_at: readAt, ...pull(url) },
+      ...(ci ? { ci: { head_sha: HEAD, ...ci(url) } } : {}),
     })),
     pull_request_metadata: stamp(readAt),
   };
@@ -388,6 +394,83 @@ describe("revalidation", () => {
     expect(entry?.data.title).toBe("From the 200");
     expect(entry?.setAt.title?.readAt).toBe(2000);
     expect(entry?.confirmedAt.pull).toBe(2000);
+  });
+});
+
+describe("CI", () => {
+  const READER = { sessionId: SESSION, hostId: "host-1", githubHost: GITHUB, login: "active-user" };
+
+  it("is read again after a retarget, and asked for until a read the host held back lands", async () => {
+    const transport = new FakeTransport();
+    transport.answer = (call, index) => {
+      // The pull's 200 moves it to release; the host's CI read for the new base is held back.
+      if (index === 0)
+        return revalidation(
+          call,
+          1000,
+          (url) => ({
+            etag: 'W/"one"',
+            fields: { ...pullFields(url, "Retargeted"), base_ref: "release" },
+          }),
+          () => ({ reason: "base_changed", deferred: true }),
+        );
+      if (index === 1)
+        return revalidation(
+          call,
+          2000,
+          () => ({ unchanged: true }),
+          () => ({ reason: "asked", read_at: 2001, state: "failing" }),
+        );
+      return revalidation(call, 3000 + index, () => ({ unchanged: true }));
+    };
+    const { scheduler, client } = await tab({ transport });
+    client.recordRead(READER, URL, {
+      readAt: 500,
+      data: {
+        title: "Seeded",
+        state: "OPEN",
+        isDraft: false,
+        headSha: HEAD,
+        baseRef: "main",
+        ci: { rollup: "passing", headSha: HEAD, source: "graphql" },
+        updatedAt: Date.now(),
+      },
+      fields: ["title", "state", "refs", "ci", "updatedAt"],
+    });
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    expect(transport.calls[0].call.validators[URL]).toEqual({
+      pull: "",
+      headSha: HEAD,
+      baseRef: "main",
+      readCi: true,
+    });
+    expect(entryOf(client)?.data.ci?.rollup).toBe("passing");
+
+    // The deferred read stood for nothing: the next confirmation, behind the pull's 304, asks
+    // for CI against the new base, and records what GraphQL says.
+    await advance(DUE_STEP_MS + 60_000);
+    expect(transport.calls[1].call.validators[URL]).toEqual({
+      pull: 'W/"one"',
+      headSha: HEAD,
+      baseRef: "release",
+      readCi: true,
+    });
+    expect(entryOf(client)?.data.ci).toEqual({
+      rollup: "failing",
+      headSha: HEAD,
+      source: "graphql",
+    });
+
+    // Settled and just read: the one after doesn't ask.
+    await advance(DUE_STEP_MS + 60_000);
+    expect(transport.calls).toHaveLength(3);
+    expect(transport.calls[2].call.validators[URL].readCi).toBe(false);
+
+    // Settled CI is read again once it hasn't been asked about for 5 minutes.
+    await advance(5 * 60_000 + DUE_STEP_MS);
+    const asks = transport.calls.slice(3).map(({ call }) => call.validators[URL].readCi);
+    expect(asks.filter(Boolean)).toHaveLength(1);
   });
 });
 
@@ -837,7 +920,7 @@ describe("rate limits inside an answer", () => {
     const cooldowns = await answeredWith({
       status: "found",
       pull: { read_at: 2000, unchanged: true },
-      checks: { deferred: true, rate_limited: true },
+      ci: { head_sha: HEAD, reason: "asked", deferred: true, rate_limited: true },
     });
 
     expect(cooldowns.heldUntil(KEY)).not.toBeNull();
@@ -845,7 +928,11 @@ describe("rate limits inside an answer", () => {
 
   it("count the answer's own rate_limited for a row it held back", async () => {
     const cooldowns = await answeredWith(
-      { status: "found", pull: { read_at: 2000, unchanged: true }, reviews: { deferred: true } },
+      {
+        status: "found",
+        pull: { read_at: 2000, unchanged: true },
+        ci: { head_sha: HEAD, reason: "asked", deferred: true },
+      },
       { rate_limited: true },
     );
 

@@ -33,7 +33,7 @@ import {
   type ReleaseLock,
   type SchedulerChannel,
 } from "./leadership";
-import { confirmationInterval, DUE_STEP_MS, probeGroups, roundDue, type Activity } from "./pacing";
+import { confirmationInterval, DUE_STEP_MS, readsCi, roundDue, type Activity } from "./pacing";
 import {
   COLD_FILL_CAPABILITY,
   REVALIDATE_CAPABILITY,
@@ -111,8 +111,10 @@ interface TargetState {
   refresh: boolean;
   refreshWaiters: (() => void)[];
   askedAt?: number;
-  checksAskedAt?: number;
-  reviewsAskedAt?: number;
+  /** When this tab last asked the host to read CI, on the browser's clock. */
+  ciAskedAt?: number;
+  /** The last CI read was held back or failed, so the next confirmation asks again. */
+  ciOwed?: boolean;
   coldTriedAt?: number;
   inFlight: boolean;
 }
@@ -137,7 +139,6 @@ const FIELD_REQUESTS: Partial<Record<CatalogField, PullRequestListField>> = {
   reviewers: PullRequestListField.REVIEWERS,
   reviews: PullRequestListField.REVIEWERS,
   labels: PullRequestListField.LABELS,
-  ci: PullRequestListField.REQUIRED_CHECKS,
 };
 
 /**
@@ -150,7 +151,7 @@ function rowRateLimited(
   onlyLogin: boolean,
 ): boolean {
   if (row.rate_limited === true) return true;
-  const groups = ["pull", "reviews", "checks"].map((name) => row[name]);
+  const groups = ["pull", "ci"].map((name) => row[name]);
   const record = (value: unknown) =>
     typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
   if (groups.some((group) => record(group)?.rate_limited === true)) return true;
@@ -234,7 +235,6 @@ export class PullRequestMetadataScheduler {
   private readonly hosts = new Map<string, HostState>();
   private readonly inFlight = new Set<string>();
   /** Repositories whose REST and GraphQL rollups disagreed, by session host and name. */
-  private readonly graphqlOnly = new Set<string>();
   private readonly memoryWindow: RateWindow;
   private readonly pacers: AutomaticReadPacers;
   private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -734,32 +734,16 @@ export class PullRequestMetadataScheduler {
     init: ValidatorsInit;
     sent: SentValidators;
   } {
-    const probes = probeGroups(
-      entry,
-      { checks: state.checksAskedAt, reviews: state.reviewsAskedAt },
-      now,
-    );
-    const { pull, reviews, checks } = entry.validators;
-    const checksSent = checks?.group === "checks" ? checks : undefined;
-    const repository = JSON.stringify([
-      state.target.sessionId,
-      entry.data.repository.toLowerCase(),
-    ]);
+    const { pull } = entry.validators;
     return {
       init: {
-        pull: pull?.group === "pull" ? pull.etag : "",
-        reviews: reviews?.group === "reviews" ? reviews.etag : "",
-        headSha: checksSent?.headSha ?? entry.data.headSha ?? "",
-        checkRuns: checksSent?.runs ?? [],
-        status: checksSent?.status ?? "",
-        probeChecks: probes.checks,
-        probeReviews: probes.reviews,
-        requiredChecks: entry.data.requiredChecks?.names ?? [],
-        requiredChecksKnown: entry.data.requiredChecks?.known === true,
-        ciGraphqlOnly: this.graphqlOnly.has(repository),
+        pull: pull?.etag ?? "",
+        // The host reads CI on its own when the pull's head or base differs from these.
+        headSha: entry.data.headSha ?? "",
         baseRef: entry.data.baseRef ?? "",
+        readCi: readsCi(entry, { askedAt: state.ciAskedAt, owed: state.ciOwed }, now),
       },
-      sent: { pull, reviews, checks: checksSent },
+      sent: { pull },
     };
   }
 
@@ -784,8 +768,7 @@ export class PullRequestMetadataScheduler {
           const { init, sent: validators } = this.validators(state, entry, now);
           call.validators[state.target.url] = init;
           sent.set(state.target.url, validators);
-          if (init.probeChecks) state.checksAskedAt = now;
-          if (init.probeReviews) state.reviewsAskedAt = now;
+          if (init.readCi) state.ciAskedAt = now;
         }
       } else {
         for (const field of need?.fields ?? []) {
@@ -871,9 +854,8 @@ export class PullRequestMetadataScheduler {
           sentAt,
         );
         outcome = recorded.outcome;
-        const entry = this.client.lookup(sessionId, githubHost, state.target.url);
-        if (recorded.ciDisagrees && entry)
-          this.graphqlOnly.add(JSON.stringify([sessionId, entry.data.repository.toLowerCase()]));
+        // A deferred or failed CI read never stands for unchanged: the next one asks again.
+        if (outcome === "recorded") state.ciOwed = recorded.ciOwed;
       }
       outcomes.push(outcome);
       if (outcome === "deferred") continue;

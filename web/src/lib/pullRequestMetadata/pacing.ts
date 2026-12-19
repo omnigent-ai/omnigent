@@ -10,8 +10,8 @@ export const DAY_MS = 24 * HOUR_MS;
 
 /** Due times round up to this, so pull requests due together share one call. */
 export const DUE_STEP_MS = 5 * SECOND_MS;
-/** A group confirmed less recently than this is asked about again. */
-export const GROUP_CONFIRM_MS = 5 * MINUTE_MS;
+/** CI asked about less recently than this is read again. */
+export const CI_CONFIRM_MS = 5 * MINUTE_MS;
 /** An idle tab confirms this many times less often. */
 export const IDLE_FACTOR = 4;
 export const IDLE_AFTER_MS = 3 * MINUTE_MS;
@@ -53,17 +53,17 @@ export function roundDue(time: number): number {
   return Math.ceil(time / DUE_STEP_MS) * DUE_STEP_MS;
 }
 
-/** Which groups besides `pull` a confirmation asks about. */
-export function probeGroups(
+/**
+ * Whether a confirmation asks the host to read CI with GraphQL: CI isn't known for the head
+ * the entry holds, is pending, is still owed by a read the host held back or couldn't make,
+ * or wasn't asked about for a while. `askedAt` is on the browser's clock.
+ */
+export function readsCi(
   entry: CatalogEntry,
-  askedAt: { checks?: number; reviews?: number },
+  ci: { askedAt?: number; owed?: boolean },
   now: number,
-): { checks: boolean; reviews: boolean } {
-  const stale = (time: number | undefined) => time === undefined || now - time >= GROUP_CONFIRM_MS;
-  return {
-    // Pending CI changes soon; a head with no ETags yet is read in full.
-    checks:
-      entry.data.ci?.rollup === "pending" || !entry.validators.checks || stale(askedAt.checks),
-    reviews: !entry.validators.reviews || stale(askedAt.reviews),
-  };
+): boolean {
+  const known = entry.data.ci;
+  if (!known || known.headSha !== entry.data.headSha || known.rollup === "pending") return true;
+  return ci.owed === true || ci.askedAt === undefined || now - ci.askedAt >= CI_CONFIRM_MS;
 }
