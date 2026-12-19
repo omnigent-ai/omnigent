@@ -119,6 +119,13 @@ export interface MentionBrowserParams {
     /** Applies ``update`` to the latest stored tags, not the rendered ones. */
     updateMentions: (update: (current: TaggedMentions) => TaggedMentions) => void;
   };
+  /**
+   * The tray of pasted chips' files: a deleted chip takes its file out, and undo or redo puts it back.
+   */
+  chipFiles?: {
+    release: (files: readonly File[]) => void;
+    reclaim: (files: readonly File[]) => void;
+  };
 }
 
 function resolveUpdate<T>(update: React.SetStateAction<T>, current: T): T {
@@ -214,6 +221,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     initialMentions,
     segments,
     tags,
+    chipFiles,
   } = params;
   const [mentionIndex, setMentionIndex] = useState(-1);
   const [localItems, setLocalItems] = useState<MentionItem[]>(() => initialMentions?.files ?? []);
@@ -350,6 +358,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     }
     if (goneAttachments.length > 0) {
       setMentionedAttachments((prev) => prev.filter((it) => present.has(it.token)));
+      chipFiles?.release(goneAttachments.map((it) => it.file));
     }
     // draftSegments is captured through segmentsKey, which changes with its content.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -373,6 +382,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     }
     if (restoredAttachments.length > 0) {
       setMentionedAttachments((prev) => [...prev, ...restoredAttachments]);
+      chipFiles?.reclaim(restoredAttachments.map((it) => it.file));
     }
   };
 
