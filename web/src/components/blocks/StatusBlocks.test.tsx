@@ -561,6 +561,19 @@ describe("ErrorBanner", () => {
     );
   });
 
+  it("names a refused Claude Code message in the headline", () => {
+    render(
+      <ErrorBanner
+        message="inner executor error: Answer the pending Claude question or permission request before sending a message."
+        source="harness"
+        code="claude_prompt_pending"
+      />,
+    );
+    expect(screen.getByTestId("error-headline")).toHaveTextContent(
+      "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal.",
+    );
+  });
+
   it("dismisses only the visible banner", () => {
     render(
       <div>
