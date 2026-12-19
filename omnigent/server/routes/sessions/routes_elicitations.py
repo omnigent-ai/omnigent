@@ -10,6 +10,7 @@ from fastapi import (
     Request,
 )
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
@@ -131,6 +132,26 @@ def register_elicitations_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
+        # An accept with no answer content would clear the card and leave the
+        # agent waiting for its question forever. Any non-empty content passes:
+        # harnesses answer in their own shapes.
+        pending = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+        question_form = (
+            (pending[1].get("params") or {}).get("ask_user_question") if pending else None
+        )
+        questions = question_form.get("questions") if isinstance(question_form, dict) else None
+        if body.action == "accept" and isinstance(questions, list) and not body.content:
+            question_texts = [
+                repr(entry["question"])
+                for entry in questions
+                if isinstance(entry, dict) and isinstance(entry.get("question"), str)
+            ]
+            raise OmnigentError(
+                "Accepting a question needs an answer; got none for: "
+                + ", ".join(question_texts)
+                + ". Send content like {'<question>': '<option label>'}, or decline.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
         await _resolve_elicitation(session_id, _resolve_data, runner_router, conversation_store)
         # Apply any policy writes deferred by the relay tool-call ASK gate
