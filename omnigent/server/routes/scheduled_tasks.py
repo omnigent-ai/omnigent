@@ -1280,27 +1280,9 @@ def create_scheduled_tasks_router(
         )
         from omnigent.server.server_config import resolve_allowed_harnesses
 
-        if resolve_allowed_harnesses(request) is not None:
-            continued_conv: Conversation | None = None
-            if continued_session_id is not None:
-                # Scope first, so a session outside a scoped token's reach stays a
-                # masked 404 instead of revealing its harness through a policy error.
-                await require_session_scope(request, continued_session_id)
-                if permission_store is not None and not await asyncio.to_thread(
-                    permission_store.check_access, owner, continued_session_id, LEVEL_OWNER
-                ):
-                    raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
-                continued_conv = await asyncio.to_thread(
-                    conversation_store.get_conversation, continued_session_id
-                )
-                if continued_conv is None:
-                    raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
-            await _require_scheduled_request_harness_allowed(
-                request,
-                agent,
-                agent_cache,
-                conversation=continued_conv,
-            )
+        if resolve_allowed_harnesses(request) is not None and continued_session_id is None:
+            # A continued session's harness is checked after it is loaded, so its row is read once.
+            await _require_scheduled_request_harness_allowed(request, agent, agent_cache)
         validated_model, validated_effort = validate_session_model_metadata(
             model_override=model_override,
             reasoning_effort=reasoning_effort,
@@ -3356,8 +3338,6 @@ def create_scheduled_tasks_router(
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         from omnigent.server.server_config import resolve_allowed_harnesses
 
-        # The session whose harness the launch check below has already verified, if any.
-        launch_checked_session_id: str | None = None
         validate_placement = (
             agent_changed
             or bool({"workspace", "host_id", "execution_target"}.intersection(fields))
@@ -3410,11 +3390,6 @@ def create_scheduled_tasks_router(
                     continued_session_id=fields.get("session_id", existing.session_id),
                     joins_session_sandbox=keeps_session_sandbox,
                 )
-                if (
-                    fields.get("session_id", existing.session_id) is not None
-                    and resolve_allowed_harnesses(request) is not None
-                ):
-                    launch_checked_session_id = fields.get("session_id", existing.session_id)
                 if switching_to_managed and not keeps_session_sandbox:
                     # A sandbox has no pinned host; its workspace is a repository URL.
                     fields["host_id"] = None
@@ -3450,13 +3425,13 @@ def create_scheduled_tasks_router(
         picked = None
         if fields.get("session_id") is not None:
             picked = await _require_continuable(request, continuing)
-            if (
-                resolve_allowed_harnesses(request) is not None
-                and launch_checked_session_id != fields["session_id"]
-            ):
-                # The launch check above read the same session and agent; only a PATCH
-                # that leaves placement alone reaches this read.
-                picked_agent = await asyncio.to_thread(agent_store.get, continuing.agent_id)
+            if resolve_allowed_harnesses(request) is not None:
+                # Reuses the validated agent row when the task keeps the same agent.
+                picked_agent = (
+                    agent
+                    if agent is not None and agent.id == continuing.agent_id
+                    else await asyncio.to_thread(agent_store.get, continuing.agent_id)
+                )
                 await _require_scheduled_request_harness_allowed(
                     request,
                     picked_agent,

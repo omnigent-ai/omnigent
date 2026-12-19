@@ -263,6 +263,11 @@ _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
     "scheduled_prompt_send_progress", default=None
 )
 
+# The agent row a timer's admission already loaded, for its kickoff to reuse.
+_TIMER_ADMITTED_AGENT: ContextVar[Agent | None] = ContextVar(
+    "scheduled_timer_admitted_agent", default=None
+)
+
 # How long to wait for a freshly launched runner to connect before giving up on
 # dispatching the prompt this fire. The session + grant are already persisted, so
 # a timeout leaves an owner-visible session the runner can still pick up later.
@@ -2750,6 +2755,9 @@ async def _own_task_agent(
 
 async def _kickoff_agent(deps: FireDeps, conv: Conversation) -> Agent | None:
     """The agent row the kickoff runs; its bundle tells the runner when it later changes."""
+    admitted = _TIMER_ADMITTED_AGENT.get()
+    if admitted is not None and conv.agent_id and admitted.id == conv.agent_id:
+        return admitted
     return await asyncio.to_thread(deps.agent_store.get, conv.agent_id) if conv.agent_id else None
 
 
@@ -4646,13 +4654,24 @@ async def _fire_timer(
         return
     try:
         # Waking or initializing the runner starts the session's harness, so the
-        # allowlist admits it first, as for a continued session's fire.
-        await _require_scheduled_harness_allowed(deps, None, conversation=conv)
+        # allowlist admits it first, as for a continued session's fire. The row it
+        # loads here is the one the kickoff sends, so it is read once.
+        from omnigent.server.server_config import resolve_allowed_harnesses_from_state
+
+        admitted_agent = (
+            await asyncio.to_thread(deps.agent_store.get, conv.agent_id)
+            if conv.agent_id and resolve_allowed_harnesses_from_state(deps.app_state) is not None
+            else None
+        )
+        admitted_agent = await _require_scheduled_harness_allowed(
+            deps, admitted_agent, conversation=conv
+        )
     except _CannotLaunchScheduledFire as exc:
         await recorder.finish(
             "failed", conversation_id=conv.id, error=str(exc), error_code=exc.error_code
         )
         return
+    admitted_token = _TIMER_ADMITTED_AGENT.set(admitted_agent)
     try:
         await dispatch(conv, task)
     except TimerWakeRefused as refused:
@@ -4673,6 +4692,8 @@ async def _fire_timer(
             error_code="launch_failed",
         )
         return
+    finally:
+        _TIMER_ADMITTED_AGENT.reset(admitted_token)
     await recorder.finish("succeeded", conversation_id=conv.id)
 
 
