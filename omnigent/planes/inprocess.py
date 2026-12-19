@@ -157,6 +157,10 @@ class InProcessTicketWrites:
         from omnigent.factory.runtime import _TICKET_WRITE_CHANGES, collect_ticket_writes
         from omnigent.factory.tools import _write_receipt
 
+        if request.workspace_id != current_workspace_id():
+            return TicketWriteError(
+                code="resource_not_found", message="Project or ticket not found"
+            )
         factory = self._runtime
         with workspace_scope(request.workspace_id), ExitStack() as scope:
             changes = _TICKET_WRITE_CHANGES.get()
@@ -165,7 +169,7 @@ class InProcessTicketWrites:
             previous_changes = len(changes)
             try:
                 source, cap = self._source(request)
-                user_id = session_turn_user(source, factory.owner_of_session(source))
+                user_id = session_turn_user(source, None) or factory.owner_of_session(source)
                 if request.actor.user_id is not None and request.actor.user_id != user_id:
                     raise OmnigentError("The session user has changed", code=ErrorCode.FORBIDDEN)
                 values = request.model_dump(exclude={"workspace_id", "project_id", "actor"})

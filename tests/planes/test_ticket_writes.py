@@ -38,6 +38,7 @@ from omnigent.planes.inprocess import InProcessTicketWrites
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
+from tests._helpers.statements import recorded_statements
 from tests.factory.test_notifications import OWNER, _Board
 
 
@@ -262,7 +263,14 @@ async def test_ticket_write_contract(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "authority",
-    ["forged-user", "missing-session", "archived-session", "agent-identity", "project"],
+    [
+        "forged-user",
+        "missing-session",
+        "archived-session",
+        "agent-identity",
+        "project",
+        "workspace",
+    ],
 )
 async def test_ticket_write_refuses_changed_authority(db_uri: str, authority: str) -> None:
     board = _Board(db_uri)
@@ -273,6 +281,7 @@ async def test_ticket_write_refuses_changed_authority(db_uri: str, authority: st
         session_id = board.lead(own)
         user_id = OWNER
         identity_id = LEAD_IDENTITY_UUID
+        workspace_id = current_workspace_id()
         if authority == "forged-user":
             user_id = "member@example.com"
             board.share(own, user_id, LEVEL_EDIT)
@@ -284,28 +293,38 @@ async def test_ticket_write_refuses_changed_authority(db_uri: str, authority: st
             identity_id = "f" * 32
         elif authority == "project":
             destination = board.project()
+        elif authority == "workspace":
+            workspace_id += 1
 
-        refused = _json(
-            await InProcessTicketWrites(factory).create(
-                _json(
-                    TicketCreateRequest(
-                        workspace_id=current_workspace_id(),
-                        project_id=destination.id,
-                        actor=TicketWriteActor(
-                            session_id=session_id, user_id=user_id, agent_identity_id=identity_id
-                        ),
-                        title="Refused write",
+        with recorded_statements(db_uri) as statements:
+            refused = _json(
+                await InProcessTicketWrites(factory).create(
+                    _json(
+                        TicketCreateRequest(
+                            workspace_id=workspace_id,
+                            project_id=destination.id,
+                            actor=TicketWriteActor(
+                                session_id=session_id,
+                                user_id=user_id,
+                                agent_identity_id=identity_id,
+                            ),
+                            title="Refused write",
+                        )
                     )
                 )
             )
-        )
         with factory.tickets._engine.connect() as connection:
             for model in (SqlProjectTicket, SqlProjectTicketEvent):
                 assert connection.scalar(sa.select(sa.func.count()).select_from(model)) == 0
         assert isinstance(refused, TicketWriteError), refused
         assert (refused.code, refused.status_code) == (
-            ("resource_not_found", 404) if authority == "project" else ("refused", 403)
+            ("resource_not_found", 404)
+            if authority in {"project", "workspace"}
+            else ("refused", 403)
         )
+        if authority == "workspace":
+            assert refused.message == "Project or ticket not found"
+            assert statements == []
         if authority in {"missing-session", "archived-session"}:
             assert refused.message == "The source session is unavailable"
     finally:
