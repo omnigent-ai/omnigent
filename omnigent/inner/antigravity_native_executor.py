@@ -227,10 +227,10 @@ class AntigravityNativeExecutor(Executor):
         :param content: User-supplied content (string or content blocks).
         :returns: ``True`` when agy accepted the steering message, ``False``
             when there was no text to send, agy never got it, or the turn was stopped
-            before its draft showed in agy's input box.
+            before its message was pasted into agy.
         :raises InjectionDeliveryAmbiguous: When delivery failed, or the turn was stopped,
             after a submit key, so agy may already hold the message and it must not be resent;
-            or the turn was stopped with the draft left in agy's input box.
+            or the turn was stopped after its message was pasted into agy's input box.
         """
         del session_key
         text = _content_to_text(content, self._bridge_dir)

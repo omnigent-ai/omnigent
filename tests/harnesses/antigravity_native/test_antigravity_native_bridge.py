@@ -2399,8 +2399,8 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
     with pytest.raises(stopped) as raised:
         inject_user_message_via_tui(bridge_dir, content=content, timeout_s=10.0, stop=stop)
 
-    # Only a stop after the bridge saw the draft leaves it unsent in agy's input box.
-    left_in_box = stop_at == "during-liveness-probe-before-enter"
+    # A stop after the paste was typed, before any submit, leaves it in agy's input box.
+    left_in_box = pastes_before_stop > 0 and not submits
     assert isinstance(raised.value, _mod.AgyDeliveryStoppedWithDraftError) is left_in_box
 
     # A stop while agy's input box is not up yet ends the wait for it at once.
