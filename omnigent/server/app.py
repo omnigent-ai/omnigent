@@ -6980,7 +6980,25 @@ def create_app(
                                 init_trigger="runner_connect",
                             ),
                         )
+                    loaded_agent = None
                     if initialize_runtime:
+                        # Admit before any runtime launch; a refused root stays down.
+                        try:
+                            loaded_agent = await runner_session_initializer.admit_harness(
+                                conv, store_slots=store_slots
+                            )
+                        except OmnigentError as refusal:
+                            _logger.warning(
+                                "Skipped runtime recovery for session %s: %s",
+                                conv.id,
+                                refusal.message,
+                                extra=debug_event(
+                                    "runner_session_init_refused",
+                                    runner_generation=connection.generation,
+                                    init_trigger="runner_connect",
+                                ),
+                            )
+                            return
                         recovery = (
                             await asyncio.to_thread(
                                 conversation_store.get_session_recovery, conv.id
@@ -6999,6 +7017,7 @@ def create_app(
                             store_slots=store_slots,
                             trigger="runner_connect",
                             suppress_recovery_turn=recovery is not None,
+                            loaded_agent=loaded_agent,
                         )
                         # A removed agent was already logged as expected.
                         if is_session_agent_removed(response):

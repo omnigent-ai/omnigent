@@ -370,3 +370,105 @@ def test_runner_recovery_admits_interrupted_child_against_allowlist(
             assert _CHILD_RESUMED_TURN not in json.dumps(snapshot), json.dumps(snapshot)[:2000]
     finally:
         deployment.teardown()
+
+
+_ROOT_HELD_TURN = "ROOT_TURN_HELD_ACROSS_RUNNER_CRASH"
+_ROOT_RESUMED_TURN = "ROOT_TURN_RESUMED_AFTER_RECOVERY"
+_REFUSED_ROOT_LOG = "Skipped runtime recovery for session"  # server log, per session
+
+
+@pytest.mark.parametrize(
+    "root_harness_allowed",
+    [True, False],
+    ids=["allowed-root-resumes", "narrowed-root-refused"],
+)
+def test_runner_recovery_admits_interrupted_root_against_allowlist(
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    root_harness_allowed: bool,
+) -> None:
+    """An interrupted root resumes only while its harness remains allowed.
+
+    The root runs on ``codex`` and its turn is held at the model when the runner
+    dies. After a restart the allowlist either still admits ``codex`` or narrows
+    to ``openai-agents``. A refused root must not start its runtime, so the model
+    sees only its first request and the server logs the refusal.
+
+    :param tmp_path: Per-test directory for the database, logs, and config.
+    :param mock_llm_server_url: Mock LLM base URL shared by the test session.
+    :param root_harness_allowed: Whether the restarted allowlist still admits ``codex``.
+    """
+    suffix = uuid.uuid4().hex[:8]
+    root_model = f"root-recovery-{suffix}"
+    deployment = _Deployment(tmp_path, mock_llm_server_url)
+    try:
+        deployment.start_server(_BOTH_HARNESSES)
+        deployment.start_runner()
+        client = deployment.client
+
+        root_name = register_inline_agent(
+            client,
+            name=f"root-recovery-{suffix}",
+            harness="codex",
+            model=root_model,
+            profile="",
+            prompt="Answer the user.",
+            mock_llm_base_url=f"{mock_llm_server_url}/v1",
+        )
+        configure_mock_llm(
+            mock_llm_server_url,
+            [{"text": _ROOT_HELD_TURN, "block": True}, {"text": _ROOT_RESUMED_TURN}],
+            key=root_model,
+        )
+
+        root_id = create_runner_bound_session(
+            client, agent_name=root_name, runner_id=deployment.runner_id
+        )
+        send_user_message_to_session(client, session_id=root_id, content="Hold this turn.")
+        _poll_until(
+            lambda: len(get_mock_requests(mock_llm_server_url, key=root_model)) >= 1,
+            timeout=_OUTCOME_TIMEOUT_S,
+            what="the root turn to reach the model",
+        )
+        _poll_until(
+            lambda: _session_snapshot(client, root_id).get("status") == "running",
+            timeout=_OUTCOME_TIMEOUT_S,
+            what="the root turn to be running",
+        )
+
+        deployment.kill_runner()
+        deployment.stop_server()
+        deployment.start_server(_BOTH_HARNESSES if root_harness_allowed else _PARENT_HARNESS_ONLY)
+        deployment.start_runner()
+        client = deployment.client
+
+        if root_harness_allowed:
+
+            def root_outcome_reached() -> bool:
+                snapshot = _session_snapshot(client, root_id)
+                return _ROOT_RESUMED_TURN in json.dumps(snapshot.get("items", []))
+
+            _poll_until(
+                root_outcome_reached,
+                timeout=_OUTCOME_TIMEOUT_S,
+                what="the recovered root to resume",
+            )
+            requests_seen = len(get_mock_requests(mock_llm_server_url, key=root_model))
+            assert requests_seen == 2, (
+                f"allowed root should resume exactly once; model saw {requests_seen} requests"
+            )
+        else:
+            refusal = f"{_REFUSED_ROOT_LOG} {root_id}"
+            server_logs = tmp_path / "server-home" / ".omnigent" / "logs" / "server"
+            _poll_until(
+                lambda: any(refusal in log.read_text() for log in server_logs.glob("*.log")),
+                timeout=_OUTCOME_TIMEOUT_S,
+                what="the server to refuse the root's recovery",
+            )
+            requests_seen = len(get_mock_requests(mock_llm_server_url, key=root_model))
+            assert requests_seen == 1, (
+                "root whose harness was narrowed out was initialized: the model saw "
+                f"{requests_seen} requests"
+            )
+    finally:
+        deployment.teardown()

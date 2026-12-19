@@ -7527,33 +7527,43 @@ async def _host_launch_harness_refusal(
         return _HostLaunchRefusal(
             "No harness allowed on this server is available for auto harness selection"
         )
-    harness = await asyncio.to_thread(
-        _resolve_harness, replace(conv, harness_override=None) if routes_auto else conv
+    harness_conv = replace(conv, harness_override=None) if routes_auto else conv
+    agent: Agent | None = None
+    agent_read_failed = False
+    if harness_conv.harness_override is None:
+        # Read the row once here. The resolver re-reads when it gets None, so a
+        # known-absent or unreadable agent must not reach it.
+        agent, agent_gone = await _read_session_agent(harness_conv)
+        if agent_gone:
+            # No retry can resolve a harness for an agent that no longer exists.
+            return _HostLaunchRefusal("The session's agent no longer exists")
+        agent_read_failed = agent is None
+    harness = (
+        None
+        if agent_read_failed
+        else await asyncio.to_thread(_resolve_harness, harness_conv, agent=agent)
     )
     try:
         require_harness_in_allowlist(allowed, harness)
     except OmnigentError as exc:
-        if harness is None and await _session_agent_gone(conv):
-            # No retry can resolve a harness for an agent that no longer exists.
-            return _HostLaunchRefusal("The session's agent no longer exists")
         return _HostLaunchRefusal(exc.message, unresolved=harness is None)
     return None
 
 
-async def _session_agent_gone(conv: Conversation) -> bool:
-    """Whether *conv*'s agent is known to be absent, so its harness can never resolve.
+async def _read_session_agent(conv: Conversation) -> tuple[Agent | None, bool]:
+    """The agent row *conv* runs, and whether that agent is known to be absent.
 
     Reads the agent store once. A session without an agent is absent too. A failed
-    read, a missing store or a present row reads as not gone, so the caller retries.
+    read, a missing store or a present row reads as not absent, so the caller retries.
     """
     if conv.agent_id is None:
-        return True
+        return None, True
     from omnigent.runtime._globals import _agent_store
 
     if _agent_store is None:
-        return False
+        return None, False
     try:
-        return await asyncio.to_thread(_agent_store.get, conv.agent_id) is None
+        agent = await asyncio.to_thread(_agent_store.get, conv.agent_id)
     except Exception:  # noqa: BLE001 - a failed read is transient: retry, not settle
         _logger.warning(
             "Agent read for session=%s failed; its launch retries",
@@ -7561,7 +7571,8 @@ async def _session_agent_gone(conv: Conversation) -> bool:
             exc_info=True,
             extra={"session_id": conv.id},
         )
-        return False
+        return None, False
+    return agent, agent is None
 
 
 async def _launch_runner_on_host_impl(

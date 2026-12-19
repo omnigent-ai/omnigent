@@ -3405,7 +3405,8 @@ def create_scheduled_tasks_router(
         ):
             fields["session_id"] = None
         if (
-            fields.get("session_id") is None
+            "session_id" in fields
+            and fields["session_id"] is None
             and existing.session_id is not None
             and resolve_allowed_harnesses(request) is not None
         ):

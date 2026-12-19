@@ -734,6 +734,59 @@ async def test_continuing_scheduled_task_uses_continued_session_harness_override
             },
         )
         assert task_resp.status_code == 200, task_resp.text
+        task_id = task_resp.json()["id"]
+
+        # A metadata-only update keeps the continued binding, so it is admitted.
+        renamed = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}", json={"name": "renamed-continuation"}
+        )
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["session_id"] == session_id
+
+        # Clearing the binding leaves the Claude-default agent, which codex excludes.
+        cleared = await client.patch(f"/v1/scheduled-tasks/{task_id}", json={"session_id": None})
+        assert cleared.status_code == 400, cleared.text
+
+
+async def test_host_launch_refusal_reads_the_session_agent_once(monkeypatch) -> None:
+    """A runner-launch refusal reads the agent row once, whether absent or unreadable."""
+    from types import SimpleNamespace
+
+    from omnigent.entities import Conversation
+    from omnigent.runtime import _globals
+    from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
+
+    class _CountingAgentStore:
+        def __init__(self, result: object) -> None:
+            self._result = result
+            self.reads: list[str] = []
+
+        def get(self, agent_id: str) -> object:
+            self.reads.append(agent_id)
+            if isinstance(self._result, Exception):
+                raise self._result
+            return self._result
+
+    session = Conversation(
+        id="conv_refusal_reads",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="conv_refusal_reads",
+        agent_id="agent_gone_or_unreadable",
+    )
+    state = SimpleNamespace(allowed_harnesses=lambda: frozenset({"codex"}))
+
+    absent_store = _CountingAgentStore(None)
+    monkeypatch.setattr(_globals, "_agent_store", absent_store)
+    absent = await _host_launch_harness_refusal(session, state)
+    assert absent is not None and absent.message == "The session's agent no longer exists"
+    assert absent_store.reads == ["agent_gone_or_unreadable"]
+
+    failing_store = _CountingAgentStore(OSError("agent store offline"))
+    monkeypatch.setattr(_globals, "_agent_store", failing_store)
+    unreadable = await _host_launch_harness_refusal(session, state)
+    assert unreadable is not None and unreadable.unresolved is True
+    assert failing_store.reads == ["agent_gone_or_unreadable"]
 
 
 async def test_scheduled_continue_refuses_forbidden_wrapper_label_on_create_and_patch(
