@@ -195,6 +195,12 @@ const SNAPSHOT_JS = `(() => {
       if (ttl) return ttl;
     }
     const tag = el.tagName && el.tagName.toLowerCase();
+    // A select is named by its labels, not its options' text: what it's set to is its state.
+    if (tag === 'select') {
+      if (depth !== 0 || !el.labels) return '';
+      const labels = [...el.labels].map((label) => getName(label, 1, budget));
+      return labels.join(' ').trim().replace(/\\s+/g, ' ').slice(0, 80);
+    }
     // A button-like input is named by its value; a field's value is its state (below).
     if (tag === 'input' && el.value && /^(submit|button|reset)$/i.test(el.type)) return String(el.value).slice(0, 80);
     let text = '';
@@ -224,7 +230,8 @@ const SNAPSHOT_JS = `(() => {
   }
 
   // What a control is set to, so the agent can check what it changed: checked state for
-  // checkboxes, radios and switches, and a filled field's value (never a password's).
+  // checkboxes, radios and switches, a filled field's value (never a password's), and the
+  // options a select has chosen.
   function getState(el, role) {
     const tag = el.tagName && el.tagName.toLowerCase();
     if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
@@ -239,11 +246,10 @@ const SNAPSHOT_JS = `(() => {
     const field = tag === 'textarea' || (tag === 'input' && !/^(submit|button|reset|checkbox|radio|range|file|image|hidden|password)$/i.test(el.type || 'text'));
     // Whole, unlike a name: the agent compares it with what it typed. A very long one (a
     // pasted document) is cut, and says so. Never a secret's: one masked on screen.
-    if (field && el.value && !masked(el)) {
-      const value = String(el.value);
-      return ' [value=' + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + '…' : value) + ']';
-    }
-    return '';
+    let value = '';
+    if (tag === 'select') value = [...el.selectedOptions].map((option) => option.label || option.value).join(', ');
+    else if (field && el.value && !masked(el)) value = String(el.value);
+    return value ? ' [value=' + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + '…' : value) + ']' : '';
   }
 
   // A field whose text the page hides as a password's: masked characters (text-security),
@@ -279,30 +285,54 @@ const SNAPSHOT_JS = `(() => {
   function sideOf(el, contents) {
     if (contents) return '';
     const r = el.getBoundingClientRect();
-    if (r.bottom <= 0) return 'above';
+    if (r.bottom <= 0 && r.top < 0) return 'above';
     if (r.top >= viewHeight) return 'below';
-    if (r.right <= 0) return 'left';
+    if (r.right <= 0 && r.left < 0) return 'left';
     if (r.left >= viewWidth) return 'right';
     return '';
+  }
+
+  // A virtual list (antd's Select) keeps its options' roles on a copy clipped to no size, for
+  // screen readers, and shows its choices as rows with no role beside it. The copy has only the
+  // options around the active one: the row groups holding the most of those are the choices.
+  const shownChoices = new Map();
+  for (const copy of document.querySelectorAll('[role="listbox"]')) {
+    const box = copy.getBoundingClientRect();
+    if ((box.width > 0 && box.height > 0) || !/hidden|clip/.test(window.getComputedStyle(copy).overflow || '') || !copy.parentElement) continue;
+    const names = new Set([...copy.querySelectorAll('[role="option"]')].map((option) => getName(option)).filter(Boolean));
+    const counts = new Map();
+    for (const node of copy.parentElement.querySelectorAll('[title]')) {
+      if (!copy.contains(node) && names.has(node.getAttribute('title'))) counts.set(node.parentElement, (counts.get(node.parentElement) || 0) + 1);
+    }
+    const most = Math.max(0, ...counts.values());
+    for (const [group, count] of counts) if (count === most) shownChoices.set(group, { copy, names });
   }
 
   // Every element with a line, in page order, with the index of the nearest one above it
   // (-1 for none). Lines and refs are given once it's known which fit (see below).
   const entries = [];
+  // Lists el and what's in it; returns whether any of it shows.
   function walk(el, depth, parent, namedAbove) {
-    if (!(el instanceof Element)) return;
+    if (!(el instanceof Element)) return false;
     const style = window.getComputedStyle(el);
     // A display: contents box has no box of its own (a 0x0 rect); its children still show,
     // and it keeps its role (a link styled so is still a link).
     const contents = style.display === 'contents';
-    if (!contents && !isVisible(el, style)) return;
-    const role = getRole(el);
+    const sized = !contents && isVisible(el, style);
+    // A box with no size shows what overflows it (a popup's portal) unless it clips it.
+    if (!contents && !sized && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0' || /hidden|clip|scroll|auto/.test(style.overflow || ''))) return false;
+    let role = getRole(el);
+    // A row of a virtual list's choices is one if the copy names it or it shows as clickable,
+    // which a group's heading doesn't.
+    const choices = el.parentElement && shownChoices.get(el.parentElement);
+    if (choices && (role === null || UNLISTED.has(role)) && !el.contains(choices.copy) && (choices.names.has(el.getAttribute('title')) || style.cursor === 'pointer')) role = 'option';
     const listed = role !== null && !UNLISTED.has(role);
     const name = listed ? nameOf(el, role) : '';
     // Left out though they have a role: a live region with nothing in it now (pages keep
     // visually hidden ones for screen readers), and an image with no name inside a named
     // control or region, which says what it shows ("Night meal, 12,50 €").
     const picked = listed && !(!name && (role === 'status' || (IMAGE.has(role) && namedAbove)));
+    const start = entries.length;
     let index = parent;
     if (picked) {
       index = entries.length;
@@ -315,7 +345,11 @@ const SNAPSHOT_JS = `(() => {
     }
     const childDepth = picked ? depth + 1 : depth;
     const childNamed = picked ? !!name : namedAbove;
-    for (const child of el.children) walk(child, childDepth, index, childNamed);
+    let shows = sized;
+    for (const child of el.children) if (walk(child, childDepth, index, childNamed)) shows = true;
+    // A box with no size has a line only if something in it shows.
+    if (!shows && !contents) entries.length = start;
+    return shows;
   }
 
   if (document.body) walk(document.body, 0, -1, false);
