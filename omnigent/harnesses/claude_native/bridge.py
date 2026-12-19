@@ -288,6 +288,13 @@ _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
 _TOOL_RELAY_FILE = "tool_relay.json"
+# Written by ``serve-mcp`` each time it lists relay tools; wiped on each pane launch.
+_RELAY_TOOLS_LISTED_FILE = "relay_tools_listed.json"
+# Claude Code connects ``--mcp-config`` servers in the background, so a prompt
+# submitted before serve-mcp lists its tools reaches the model without them.
+_RELAY_TOOLS_LISTED_TIMEOUT_S = 10.0
+# Panes whose serve-mcp never listed tools in time, by bridge dir: launch time.
+_relay_tools_wait_expired: dict[str, object] = {}
 _LOST_CONNECTION_MESSAGE = (
     "Omnigent tools aren't available: this session's connection files are missing. "
     "If this doesn't clear within a few seconds, restart the session."
@@ -2079,6 +2086,7 @@ def prepare_bridge_dir(
             _HOOKS_FILE,
             OBSERVER_HOOK_STDERR_FILE,
             _TOOL_RELAY_FILE,
+            _RELAY_TOOLS_LISTED_FILE,
             _TMUX_FILE,
         ):
             with contextlib.suppress(FileNotFoundError):
@@ -5578,7 +5586,9 @@ def inject_user_message(
     dialog, a ``/config`` panel, ``!`` shell mode — is dismissed with
     Escape, or cleared when it is a typed shell command (see
     :func:`_restore_occupied_input`), so the message reclaims the input box
-    instead of being typed into that surface.
+    instead of being typed into that surface. On a fresh pane it then
+    waits, bounded, for Claude Code to list the relay's tools (see
+    :func:`_wait_for_relay_tools_listed`), so the first turn can use them.
 
     Delivered as one bracketed paste via ``tmux load-buffer`` (from a
     temp file) + ``paste-buffer -p`` so interior newlines ride as raw CR
@@ -5655,6 +5665,8 @@ def inject_user_message(
         timeout_s=timeout_s,
         bridge_dir=bridge_dir,
     )
+    delivery_diagnostics.set_stage("waiting_for_relay_tools")
+    _wait_for_relay_tools_listed(bridge_dir)
     # Escape unsupported slash commands (e.g. ``/help``, ``/exit``) so the
     # Claude Code TUI treats them as user text instead of invoking a state
     # that Omnigent cannot drive. Allowed commands (``/clear``,
@@ -9203,6 +9215,37 @@ def _wait_for_tmux_info(bridge_dir: Path, *, timeout_s: float) -> dict[str, str]
     )
 
 
+def _wait_for_relay_tools_listed(bridge_dir: Path) -> None:
+    """
+    Hold a prompt until Claude Code has listed the active relay's tools.
+
+    Returns at once when no relay tools are active or serve-mcp has listed them.
+    Otherwise waits up to :data:`_RELAY_TOOLS_LISTED_TIMEOUT_S`, once per pane
+    launch, so a launch whose serve-mcp never starts delays one message only.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: None, also when the wait times out.
+    """
+    if not _read_json_file(bridge_dir / _TOOL_RELAY_FILE).get("tools"):
+        return
+    launched_at = _read_json_file(bridge_dir / _TMUX_FILE).get("updated_at")
+    key = str(bridge_dir)
+    if key in _relay_tools_wait_expired and _relay_tools_wait_expired[key] == launched_at:
+        return
+    deadline = time.monotonic() + _RELAY_TOOLS_LISTED_TIMEOUT_S
+    while not (bridge_dir / _RELAY_TOOLS_LISTED_FILE).is_file():
+        if time.monotonic() >= deadline:
+            _relay_tools_wait_expired[key] = launched_at
+            _logger.warning(
+                "claude-native: serve-mcp did not list Omnigent tools within %.0fs; "
+                "sending the message anyway",
+                _RELAY_TOOLS_LISTED_TIMEOUT_S,
+            )
+            return
+        _check_injection_cancelled()
+        time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+
+
 def start_tool_relay(
     *,
     bridge_dir: Path,
@@ -10468,6 +10511,12 @@ def _handle_and_write_mcp_request(
                 _startup_trace.record("initialize_answered")
             elif method == "tools/list":
                 _startup_trace.record("tools_list_served")
+                if cast(_JsonObject, response["result"]).get("tools"):
+                    with contextlib.suppress(OSError, RuntimeError):
+                        _write_json_file(
+                            bridge_dir / _RELAY_TOOLS_LISTED_FILE,
+                            {"listed_at": time.time()},
+                        )
     finally:
         request_slots.release()
 

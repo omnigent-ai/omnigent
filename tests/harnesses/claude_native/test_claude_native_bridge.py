@@ -6809,6 +6809,117 @@ def test_inject_user_message_waits_for_claude_prompt_before_typing(
     assert submit[-1] == "Enter"
 
 
+def _write_relay_tools(bridge_dir: Path, *names: str) -> None:
+    claude_native_bridge._write_json_file(
+        bridge_dir / claude_native_bridge._TOOL_RELAY_FILE,
+        {
+            "url": "http://127.0.0.1:9",
+            "token": "relay-token",
+            "tools": [
+                {"name": name, "description": "", "parameters": {"type": "object"}}
+                for name in names
+            ],
+        },
+    )
+
+
+def test_inject_user_message_holds_prompt_until_relay_tools_are_listed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude Code connects MCP servers in the background, so an early prompt lacks the tools."""
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(
+        bridge_dir,
+        socket_path=Path("/tmp/example/tmux.sock"),
+        tmux_target="claude:0.0",
+    )
+    _write_relay_tools(bridge_dir, "slack__echo")
+    marker = bridge_dir / claude_native_bridge._RELAY_TOOLS_LISTED_FILE
+    polls: list[bool] = []
+    listed_at_paste: list[bool] = []
+
+    def poll(_seconds: float) -> None:
+        polls.append(marker.exists())
+        if len(polls) == 3:
+            claude_native_bridge._write_json_file(marker, {"listed_at": 0})
+
+    tui = {"pane": _composer_pane()}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            listed_at_paste.append(marker.exists())
+            tui["pane"] = _composer_pane("hello")
+        if cmd[-1] == "Enter":
+            tui["pane"] = _composer_pane()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(claude_native_bridge.time, "sleep", poll)
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message(bridge_dir, content="hello")
+
+    assert polls[:3] == [False, False, False]
+    assert listed_at_paste == [True]
+
+
+def test_relay_tools_wait_gives_up_once_per_pane_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A serve-mcp that never lists its tools delays only the launch's first message."""
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_RELAY_TOOLS_LISTED_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(claude_native_bridge, "_relay_tools_wait_expired", {})
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(
+        bridge_dir, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="claude:0.0"
+    )
+
+    def timed_wait() -> float:
+        started = time.monotonic()
+        claude_native_bridge._wait_for_relay_tools_listed(bridge_dir)
+        return time.monotonic() - started
+
+    _write_relay_tools(bridge_dir)
+    assert timed_wait() < 0.1
+    _write_relay_tools(bridge_dir, "slack__echo")
+    with caplog.at_level(logging.WARNING, logger=claude_native_bridge.__name__):
+        assert timed_wait() >= 0.3
+    assert "did not list Omnigent tools" in caplog.text
+    assert timed_wait() < 0.1
+    write_tmux_target(
+        bridge_dir, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="claude:0.0"
+    )
+    assert timed_wait() >= 0.3
+
+
+def test_serve_mcp_records_listing_relay_tools_until_the_next_launch(tmp_path: Path) -> None:
+    """Only a tools/list answer that offered relay tools counts, and a relaunch forgets it."""
+    bridge_dir = prepare_bridge_dir("conv_relay_listed", workspace=tmp_path)
+    marker = bridge_dir / claude_native_bridge._RELAY_TOOLS_LISTED_FILE
+
+    def list_tools() -> None:
+        slots = threading.BoundedSemaphore(1)
+        slots.acquire()
+        claude_native_bridge._handle_and_write_mcp_request(
+            1, "tools/list", {}, bridge_dir, threading.Lock(), False, slots
+        )
+
+    _write_relay_tools(bridge_dir)
+    list_tools()
+    assert not marker.exists()
+    _write_relay_tools(bridge_dir, "slack__echo")
+    list_tools()
+    assert marker.is_file()
+    prepare_bridge_dir("conv_relay_listed", workspace=tmp_path)
+    assert not marker.exists()
+
+
 def test_inject_user_message_raises_when_prompt_never_renders(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -16442,6 +16442,72 @@ async def test_shared_agent_selections_are_isolated_and_revision_recovers_missed
 
 
 @pytest.mark.asyncio
+async def test_unavailable_mcp_service_is_shown_once_until_it_recovers(monkeypatch):
+    from omnigent.entities.conversation import ErrorData
+    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+    from omnigent.spec.types import MCPServerConfig
+
+    sid = "conv_mcp_notice"
+    discovery = [
+        {"slack": "HTTPStatusError: upstream 500"},
+        {"slack": "HTTPStatusError: upstream 500"},
+        {},
+        {"slack": "ReadTimeout: upstream"},
+    ]
+
+    async def resolver(agent_id, session_id):
+        return AgentSpec(
+            spec_version=1,
+            name="mcp-notice",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+            mcp_servers=[MCPServerConfig(name="slack", transport="registry")],
+        )
+
+    async def schemas(self, spec):
+        return SimpleNamespace(schemas=[], tool_names=set(), failures=discovery.pop(0))
+
+    notices: list[list[dict[str, Any]]] = []
+
+    class EventsClient(NullServerClient):
+        async def post(self, url, **kwargs):
+            if url == f"/v1/sessions/{sid}/events":
+                notices[-1].append(kwargs["json"]["data"]["item_data"])
+            return await super().post(url, **kwargs)
+
+    monkeypatch.setattr(ProxyMcpManager, "schemas_for", schemas)
+    app = create_runner_app(
+        process_manager=cast(
+            HarnessProcessManager,
+            _FakeProcessManager(_RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)),
+        ),
+        spec_resolver=resolver,
+        server_client=EventsClient(),
+    )
+    async with _runner_test_client(app) as http:
+        while discovery:
+            notices.append([])
+            response = await http.post(
+                f"/v1/sessions/{sid}/events?stream=true",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "ag_mcp_notice",
+                    "harness": "claude-sdk",
+                    "has_mcp_servers": True,
+                    "content": [],
+                },
+            )
+            assert response.status_code == 200, response.text
+
+    assert [len(turn) for turn in notices] == [1, 0, 0, 1]
+    notice = ErrorData.model_validate(notices[0][0])
+    assert notice.code == "mcp_service_unavailable"
+    assert notice.level == "info"
+    assert notice.title is not None and '"slack"' in notice.title
+    assert "upstream" not in notice.message
+
+
+@pytest.mark.asyncio
 async def test_a_session_start_saying_host_chrome_is_off_stops_its_watches_then(monkeypatch):
     """The envelope's off answer stops idle watches and an action setting up, at once."""
     from omnigent.entities import Conversation

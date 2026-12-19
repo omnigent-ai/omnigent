@@ -150,6 +150,7 @@ def replica_app(
     from omnigent.server.app import create_app
     from omnigent.server.auth import create_auth_provider
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.mcp_registry import build_mcp_registry_from_env
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.local import LocalArtifactStore
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -215,6 +216,7 @@ def replica_app(
         scheduled_task_store=SqlAlchemyScheduledTaskStore(uri),
         project_store=SqlAlchemyProjectStore(uri),
         extra_routers=[(control, "/__test", ["test-control"])],
+        mcp_registry=build_mcp_registry_from_env(uri),
         sandbox_config=ManagedSandboxDeployment.single(
             ManagedSandboxConfig(
                 server_url=unkeyed_url,
