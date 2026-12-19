@@ -21,7 +21,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -13711,6 +13711,144 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     assert "Could not switch to auto mode" in resp.text
     assert "omnigent.claude_native.permission_mode" not in snapshot["labels"]
     assert snapshot["terminal_launch_args"] is None
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "field", "label_key", "event_type", "picks"),
+    [
+        (
+            "claude-code-native-ui",
+            "permission_mode",
+            "omnigent.claude_native.permission_mode",
+            "session.permission_mode",
+            {
+                "acceptEdits": ["--model", "opus", "--permission-mode", "acceptEdits"],
+                "plan": ["--model", "opus", "--permission-mode", "plan"],
+            },
+        ),
+        (
+            "codex-native-ui",
+            "approval_mode",
+            "omnigent.codex_native.approval_mode",
+            "session.codex_approval_mode",
+            {
+                mode: ["--model", "opus", *PERMISSION_LAUNCH_ARGS["codex-native"][mode]]
+                for mode in ("approve-for-me", "read-only")
+            },
+        ),
+    ],
+    ids=["claude", "codex"],
+)
+@pytest.mark.parametrize(
+    "state", ["starting", "launched", "other_replica", "runner_up", "overlapping_picks"]
+)
+async def test_patch_mode_before_native_cli_launches_applies_at_launch(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapper: str,
+    field: str,
+    label_key: str,
+    event_type: str,
+    picks: dict[str, list[str]],
+    state: str,
+) -> None:
+    """
+    A mode picked before a host-bound native CLI first launches is saved to its launch args.
+
+    Once the CLI has launched, its host is on another replica, or a runner is up, the pick
+    still needs a runner. Overlapping picks leave the args and label on the later one.
+    """
+    from omnigent.runtime import _globals as runtime_globals
+    from omnigent.runtime import set_runner_client
+    from omnigent.server.routes._sessions import helpers
+
+    mode, later_mode = picks
+    launch_args = picks[mode]
+    rejecting_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503, json={})),
+        base_url="http://runner",
+    )
+    monkeypatch.setattr(runtime_globals, "_runner_client", None)
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+    agent = await create_test_agent(client)
+    session = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.ui": "terminal", "omnigent.wrapper": wrapper},
+        terminal_launch_args=["--model", "opus"],
+    )
+    endpoint = f"/v1/sessions/{session['id']}"
+    host_id = uuid.uuid4().hex
+    host_store = HostStore(db_uri)
+    host_store.upsert_on_connect(host_id, "native-host", "owner@example.com")
+    monkeypatch.setattr(app.state.runner_router, "_host_store", host_store)
+    if state != "other_replica":
+        app.state.host_registry.register(
+            host_id,
+            AsyncMock(),
+            HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="native-host"),
+            owner="owner@example.com",
+        )
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(session["id"], host_id=host_id, workspace="/tmp/native")
+    if state == "launched":
+        store.set_external_session_id(session["id"], "a1b2c3d4-1234-5678-9abc-def012345678")
+    if state == "runner_up":
+        set_runner_client(rejecting_runner)
+    later_pick: list[Any] = []
+    if state == "overlapping_picks":
+        loop = asyncio.get_running_loop()
+        later_pick_waiting = threading.Event()
+
+        class WatchedLock(asyncio.Lock):
+            async def acquire(self) -> Literal[True]:
+                if self.locked():
+                    later_pick_waiting.set()
+                return await super().acquire()
+
+        monkeypatch.setattr(
+            helpers, "_native_launch_mode_locks", {session["id"]: WatchedLock()}, raising=False
+        )
+        save = SqlAlchemyConversationStore.update_conversation
+
+        def save_then_pick_again(self: Any, conversation_id: str, **kwargs: Any) -> Any:
+            result = save(self, conversation_id, **kwargs)
+            if kwargs.get("terminal_launch_args") == launch_args and not later_pick:
+                later_pick.append(
+                    asyncio.run_coroutine_threadsafe(
+                        client.patch(endpoint, json={field: later_mode}), loop
+                    )
+                )
+                later_pick[0].add_done_callback(lambda _: later_pick_waiting.set())
+                assert later_pick_waiting.wait(timeout=30)
+            return result
+
+        monkeypatch.setattr(
+            SqlAlchemyConversationStore, "update_conversation", save_then_pick_again
+        )
+
+    resp = await client.patch(endpoint, json={field: mode})
+    if later_pick:
+        later_resp = await asyncio.wrap_future(later_pick[0])
+        assert later_resp.status_code == 200, later_resp.text
+    snapshot = (await client.get(endpoint)).json()
+    await rejecting_runner.aclose()
+
+    mode_events = [event[field] for _, event in published if event["type"] == event_type]
+    if state in ("starting", "overlapping_picks"):
+        assert resp.status_code == 200, resp.text
+        expected = [mode, later_mode] if later_pick else [mode]
+        assert mode_events == expected
+        assert snapshot["labels"][label_key] == expected[-1]
+        assert snapshot["terminal_launch_args"] == picks[expected[-1]]
+    else:
+        assert resp.status_code == 503, resp.text
+        assert label_key not in snapshot["labels"]
+        assert snapshot["terminal_launch_args"] == ["--model", "opus"]
+        assert mode_events == []
 
 
 async def test_patch_permission_mode_silent_skips_the_switch_without_crashing(
