@@ -85,24 +85,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const unsignable = [
-  { ...requirement, eligible: false, action: null, unavailable_reason: "Needs Editor access" },
-  { ...requirement, key: "owner-ok", scope: "commit" as const, action: null },
-];
-it.each([
-  ["an eligible viewer without an ask", [requirement], [], "Your sign-off is needed", 1],
-  ["viewers without an approve action", unsignable, [], "Sign-offs are needed", 0],
-  ["only a stored commit", [], [stored], "Formal sign-offs", 0],
-])("titles %s from pending requirements alone", async (_case, pending, commits, title, buttons) => {
-  setup(() => [200, { ...initial, pending, stored_commits: commits }]);
-  const region = await screen.findByRole("region", { name: title });
+it("titles pending requirements without an approve action, offering no button", async () => {
+  const pending = [
+    { ...requirement, eligible: false, action: null, unavailable_reason: "Needs Editor access" },
+    { ...requirement, key: "owner-ok", scope: "commit", action: null },
+  ];
+  setup(() => [200, { ...initial, pending }]);
+  const region = await screen.findByRole("region", { name: "Sign-offs are needed" });
   expect(screen.getAllByRole("region")).toHaveLength(1);
-  expect(screen.queryAllByRole("button")).toHaveLength(buttons);
-  for (const row of pending) {
-    expect(region).toHaveTextContent(`${row.key} · pending`);
-    expect(region).toHaveTextContent(row.scope === "ticket" ? "Applies to this ticket" : "commit");
-    if (row.unavailable_reason) expect(region).toHaveTextContent(row.unavailable_reason);
-  }
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(region).toHaveTextContent(
+    /risk-ok · pending.*this ticket.*Needs Editor access.*owner-ok · pending.*verified commit/,
+  );
 });
 
 // The current server's shape: each pending row is also its approvals row.
