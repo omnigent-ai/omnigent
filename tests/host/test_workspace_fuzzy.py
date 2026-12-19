@@ -67,6 +67,22 @@ def test_the_best_match_is_found_behind_many_weaker_ones() -> None:
     assert _ranked([*decoys, "abcde.py"], "abcde", 1) == ["abcde.py"]
 
 
+def test_a_match_on_either_shortlist_keeps_both_scores(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The four strongest paths start with foo/. The four strongest names leave out f-oo.
+    monkeypatch.setattr(workspace_fuzzy, "_POOL", 4)
+    paths = [
+        "foo/foo",
+        "foo/afoo",
+        "foo/other",
+        "foo/f-oo",
+        "src/foo",
+        "lib/foo.py",
+        "docs/foo.cpp",
+    ]
+
+    assert _ranked(paths, "foo", 3) == ["foo/foo", "src/foo", "foo/f-oo"]
+
+
 def test_corpora_are_ranked_together() -> None:
     tracked = PathCorpus(["lib/shared/helpers.py"])
     untracked = PathCorpus(["helpers.py"])
