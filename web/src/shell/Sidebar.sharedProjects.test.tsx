@@ -342,6 +342,10 @@ it("expands only owned folders and collapses manually opened shared folders", as
   expect(savedExpansion()).toContain(own.name);
   expect(savedExpansion()).not.toContain(sharedKey);
   expect(sharing.identityRequests).toEqual([]);
+  // With every owned folder open, Expand all would change nothing, so it's gone.
+  openMenu();
+  expect(await screen.findByTestId("collapse-all-projects")).toBeVisible();
+  expect(screen.queryByTestId("expand-all-projects")).toBeNull();
   remount(true);
   await screen.findByTitle(`Shared project: ${other.name}`);
   expect(screen.getByRole("button", { name: own.name })).toHaveAttribute("aria-expanded", "true");

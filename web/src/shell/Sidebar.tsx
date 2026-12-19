@@ -4457,12 +4457,17 @@ function ConversationList({
     [selectionMode, unifiedSelection, projectsSectionShown, hasLooseSessions, hasProjectSessions],
   );
   const manualProjectOrder = projectOrder.data?.sort_mode === "manual";
+  // Expand all opens only owned folders; shared ones load a roster each, so they open by hand.
+  const ownedProjectNames = useMemo(
+    () => sections.projectGroups.map((group) => group.name),
+    [sections.projectGroups],
+  );
   const projectNamesInList = useMemo(
     () => [
-      ...sections.projectGroups.map((group) => group.name),
+      ...ownedProjectNames,
       ...visibleSharedProjects.map((project) => `shared-project:${project.id}`),
     ],
-    [sections.projectGroups, visibleSharedProjects],
+    [ownedProjectNames, visibleSharedProjects],
   );
   const projectControls = useMemo(
     () =>
@@ -4473,6 +4478,7 @@ function ConversationList({
         manualOrder: manualProjectOrder,
         ordering: orderingFacts,
         projectNames: projectNamesInList,
+        expandableProjectNames: ownedProjectNames,
         expandedProjects,
         sectionCollapsed: projectsSectionCollapsed,
       }),
@@ -4483,6 +4489,7 @@ function ConversationList({
       manualProjectOrder,
       orderingFacts,
       projectNamesInList,
+      ownedProjectNames,
       expandedProjects,
       projectsSectionCollapsed,
     ],
@@ -4495,7 +4502,7 @@ function ConversationList({
     saveOrder.mutate(order === "manual" ? restored : null);
   };
   const runProjectExpansion = (id: ProjectExpansionId) => {
-    if (id === "expand-all") expandAllProjects(sections.projectGroups.map((group) => group.name));
+    if (id === "expand-all") expandAllProjects(ownedProjectNames);
     else collapseAllProjects();
   };
   // ⌘K's rows run what the controls would run now, not what they ran when the rows were built.
