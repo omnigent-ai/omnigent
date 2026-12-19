@@ -1,5 +1,7 @@
 """Safe display metadata for person mentions."""
 
+import pytest
+
 from omnigent.factory.assignees import Roles
 from omnigent.factory.mentions import mentioned_people, mentioned_roles, resolved_person_mentions
 from omnigent.factory.ticket_store import EventActor, TicketEvent
@@ -57,6 +59,33 @@ def test_role_mentions_keep_indented_list_continuations_routable() -> None:
     assert mentioned_roles(
         "- Review requested\n    @Reviewer please check", {"reviewer": "Reviewer"}
     ) == ["reviewer"]
+
+
+# The text the board's Wake button posts: the router's name alone on its line, then the note.
+_WAKE = "@{}\nWake from the board: this ticket has had no one on it for 2h. Please look."
+
+
+@pytest.mark.parametrize(
+    ("router", "others", "resolves"),
+    [
+        ("Product Manager", [], True),
+        ("PM-2.1+beta", [], True),
+        # A longer name that starts with the router's doesn't take its mention.
+        ("Lead", ["Lead Wake"], True),
+        # Names the Wake button withholds, because the router's mention misses or goes elsewhere.
+        ("Ops `Lead`", [], False),
+        ("İpek", [], False),
+        ("Straße", [], False),
+        ("Iris", ["ıris"], False),
+    ],
+    ids=["spaced", "punctuated", "lead-overlap", "backtick", "dotted-i", "sharp-s", "shared"],
+)
+def test_wake_text_reaches_its_router_only_for_names_the_button_allows(
+    router: str, others: list[str], resolves: bool
+) -> None:
+    # Older roles come first, as they do in a project's role order.
+    roles = {f"other-{index}": name for index, name in enumerate(others)} | {"router": router}
+    assert (mentioned_roles(_WAKE.format(router), roles) == ["router"]) is resolves
 
 
 def test_python_ignorecase_equivalents_keep_legacy_routing() -> None:

@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 
 from omnigent.entities import Policy
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.policies.registry import (
     get_entry,
     is_registered_handler,
@@ -47,6 +48,31 @@ from omnigent.telemetry.events import PolicyRegisteredEvent as _TelPolicyRegiste
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
 
 _logger = logging.getLogger(__name__)
+
+
+async def require_registered_policy_handler(
+    handler: str, factory_params: dict[str, Any] | None
+) -> None:
+    """Refuse a Python policy handler outside the registry, or arguments it rejects.
+
+    The policy engine imports and calls the handler's dotted path, so an
+    unregistered one would run arbitrary code. A server admin adds custom
+    handlers to the registry with the ``policy_modules`` config.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for either problem.
+    """
+    if not is_registered_handler(handler):
+        raise OmnigentError(
+            f"Policy handler '{handler}' is not registered. Only "
+            f"handlers from the policy registry (browse "
+            f"GET /v1/policy-registry) may be attached; a server admin "
+            f"must add custom handlers via the 'policy_modules' config.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # Off the event loop: a handler's validator can evaluate user code (CEL dry runs).
+    validation_error = await asyncio.to_thread(validate_factory_params, handler, factory_params)
+    if validation_error:
+        raise OmnigentError(validation_error, code=ErrorCode.INVALID_INPUT)
 
 
 def _generate_policy_id() -> str:
@@ -145,7 +171,12 @@ def create_session_policies_router(
     """
     router = APIRouter()
 
-    # Store reads run in a worker so a slow database doesn't stall the event loop.
+    # Store calls run in a worker so a slow database doesn't stall the event loop.
+    # Writes also run one at a time: the store checks that a policy name is free
+    # before it inserts or renames, and on a non-SQLite database two overlapping
+    # writes could both pass that check. On the event loop they never overlapped;
+    # this lock keeps that within the process.
+    write_lock = asyncio.Lock()
 
     async def _require_session_exists(session_id: str) -> None:
         """Raise 404 if the session does not exist.
@@ -186,29 +217,13 @@ def create_session_policies_router(
             )
         await _require_session_exists(session_id)
         if body.type == "python":
-            # Restrict handlers to the registry allowlist.
-            # An arbitrary dotted path is imported and called by the
-            # policy engine, so accepting unregistered handlers is RCE.
-            # Custom handlers must be added by a server admin via the
-            # ``policy_modules`` config so they appear in the registry.
-            if not is_registered_handler(body.handler):
-                raise OmnigentError(
-                    f"Policy handler '{body.handler}' is not registered. Only "
-                    f"handlers from the policy registry (browse "
-                    f"GET /v1/policy-registry) may be attached; a server admin "
-                    f"must add custom handlers via the 'policy_modules' config.",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            # Validate factory_params against the registry schema. Off the event
-            # loop: a handler's validator can evaluate user code (CEL dry runs).
-            validation_error = await asyncio.to_thread(
-                validate_factory_params, body.handler, body.factory_params
-            )
-            if validation_error:
-                raise OmnigentError(validation_error, code=ErrorCode.INVALID_INPUT)
+            await require_registered_policy_handler(body.handler, body.factory_params)
         policy_id = _generate_policy_id()
-        try:
-            policy = store.create(
+
+        def _create() -> Policy:
+            # The cache eviction rides in the same worker call, so a request
+            # cancelled after the write still evicts.
+            created = store.create(
                 policy_id=policy_id,
                 session_id=session_id,
                 name=body.name,
@@ -216,12 +231,17 @@ def create_session_policies_router(
                 handler=body.handler,
                 factory_params=body.factory_params,
             )
+            invalidate_session_policy_specs_cache(session_id)
+            return created
+
+        try:
+            async with write_lock:
+                policy = await to_thread_joined(_create)
         except IntegrityError as exc:
             raise OmnigentError(
                 f"Policy with name '{body.name}' already exists in this session",
                 code=ErrorCode.CONFLICT,
             ) from exc
-        invalidate_session_policy_specs_cache(session_id)
         _logger.info(
             "session_policies/create: user=%s created policy_id=%s session_id=%s handler=%s",
             user_id or "(single-user)",
@@ -369,14 +389,22 @@ def create_session_policies_router(
                         f"must add custom handlers via the 'policy_modules' config.",
                         code=ErrorCode.INVALID_INPUT,
                     )
-        try:
-            policy = store.update(
+
+        def _update() -> Policy | None:
+            updated = store.update(
                 policy_id,
                 session_id,
                 name=body.name,
                 handler=body.handler,
                 enabled=body.enabled,
             )
+            if updated is not None:
+                invalidate_session_policy_specs_cache(session_id)
+            return updated
+
+        try:
+            async with write_lock:
+                policy = await to_thread_joined(_update)
         except IntegrityError as exc:
             raise OmnigentError(
                 f"Policy with name '{body.name}' already exists in this session",
@@ -384,7 +412,6 @@ def create_session_policies_router(
             ) from exc
         if policy is None:
             raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
-        invalidate_session_policy_specs_cache(session_id)
         _logger.info(
             "session_policies/update: user=%s updated policy_id=%s session_id=%s",
             user_id or "(single-user)",
@@ -419,8 +446,13 @@ def create_session_policies_router(
             await require_access(
                 user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
             )
-        store.delete(policy_id, session_id)
-        invalidate_session_policy_specs_cache(session_id)
+
+        def _delete() -> None:
+            store.delete(policy_id, session_id)
+            invalidate_session_policy_specs_cache(session_id)
+
+        async with write_lock:
+            await to_thread_joined(_delete)
         _logger.info(
             "session_policies/delete: user=%s deleted policy_id=%s session_id=%s",
             user_id or "(single-user)",

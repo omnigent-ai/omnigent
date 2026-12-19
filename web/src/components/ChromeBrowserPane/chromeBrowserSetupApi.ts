@@ -135,7 +135,14 @@ async function callSetupRoute(
 ): Promise<ChromeBrowserSetupResult> {
   const reply = await fetchSetupRoute(sessionId, action, method, payload);
   if (reply === null) return { status: "error", error: UNREACHABLE };
-  const { fields, httpStatus } = reply;
+  return setupResultFrom(reply.fields, reply.httpStatus);
+}
+
+/** A setup route's JSON, from the server or the desktop's Mac Chrome, as a result. */
+export function setupResultFrom(
+  fields: Record<string, unknown>,
+  httpStatus: number,
+): ChromeBrowserSetupResult {
   const result: ChromeBrowserSetupResult = {
     status:
       typeof fields.status === "string" ? (fields.status as ChromeBrowserSetupStatus) : "error",
@@ -180,7 +187,14 @@ async function callCopyRoute(
       skipped: 0,
     };
   }
-  const { fields, httpStatus } = reply;
+  return copyResultFrom(reply.fields, reply.httpStatus);
+}
+
+/** The copy route's JSON, from the server or the desktop's Mac Chrome, as a result. */
+export function copyResultFrom(
+  fields: Record<string, unknown>,
+  httpStatus: number,
+): CopySignInsResult {
   const result: CopySignInsResult = {
     status: typeof fields.status === "string" ? (fields.status as CopySignInsStatus) : "error",
     copied: typeof fields.copied === "number" ? fields.copied : 0,
@@ -279,4 +293,15 @@ export function cancelChromeBrowserSetup(sessionId: string): Promise<ChromeBrows
 /** Sign the host's Chrome out by deleting its profile. */
 export function resetChromeBrowser(sessionId: string): Promise<ChromeBrowserSetupResult> {
   return callSetupRoute(sessionId, "reset", "POST");
+}
+
+/** Where the tab's ⋯ menu runs: the session host's Chrome, or the desktop's Mac Chrome. */
+export interface ChromeBrowserSetupBackend {
+  menuOptions: (sessionId: string) => Promise<ChromeBrowserMenuOptions | null>;
+  getSetup: (sessionId: string) => Promise<ChromeBrowserSetupResult>;
+  startSetup: (sessionId: string, startUrl?: string) => Promise<ChromeBrowserSetupResult>;
+  cancelSetup: (sessionId: string) => Promise<ChromeBrowserSetupResult>;
+  reset: (sessionId: string) => Promise<ChromeBrowserSetupResult>;
+  previewCopy: (sessionId: string) => Promise<CopySignInsResult>;
+  copy: (sessionId: string, domains: string[]) => Promise<CopySignInsResult>;
 }

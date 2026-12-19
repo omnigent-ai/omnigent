@@ -21,6 +21,7 @@ import logging
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -28,6 +29,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -125,8 +127,11 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
     HostImportLocalByIdFrame,
+    HostImportLocalCancelFrame,
     HostImportLocalDoneFrame,
     HostImportLocalFrame,
+    HostImportLocalProgressFrame,
+    HostImportLocalProgressStopFrame,
     HostInstallHarnessFrame,
     HostInstallHarnessResultFrame,
     HostLaunchRunnerFrame,
@@ -280,6 +285,14 @@ from omnigent.runtime.websocket_metrics import (
     websocket_rate_limit_hint,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
+from omnigent.session_import.errors import (
+    MISSING_SQLITE_MESSAGE,
+    SESSION_READ_FAILURE_REASONS,
+    ImportErrorCode,
+    SessionReadFailure,
+    mentions_missing_sqlite,
+)
+from omnigent.session_import.models import IMPORT_SOURCE_LABELS
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
@@ -289,9 +302,15 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
     tunnel_auth_retry_delay_s,
 )
+from omnigent.util.ws_proxy import (
+    open_proxy_connect_socket,
+    redact_proxy_url,
+    ws_env_proxy_url,
+)
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.harnesses.cursor_native.main import CursorModelOption
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
     from omnigent.host.chrome_sign_in_copy import SignInCopier
@@ -308,6 +327,9 @@ _FS_READER_CACHE_SIZE = 8
 _LEGACY_SERVER_CREATE_BUDGET_S = 140.0
 
 _logger = logging.getLogger(__name__)
+
+# How long one ``cursor-agent models`` listing serves New Chat pickers on this host.
+_CURSOR_MODEL_CATALOG_TTL_S = 60.0
 _T = TypeVar("_T")
 
 
@@ -436,6 +458,10 @@ _RUNNER_WATCH_INTERVAL_S = 0.5
 # The server's 30s send wait handles user feedback; this host check also covers
 # create-time launches and outlasts the runner's 150s pending-sign-in wait.
 _RUNNER_CONNECT_DEADLINE_S = 180.0
+
+# How often a local import that asked for progress tells the server how far it got, when
+# nothing else has: the heartbeat covers enumeration and slow reads between sessions.
+_IMPORT_PROGRESS_INTERVAL_S = 10.0
 
 # After the server rejects this host's credentials, the tunnel stays up until no
 # launch has been starting for the settle window, so a waiting send gets the cause.
@@ -617,6 +643,17 @@ _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 _RATE_LIMIT_HINT_JITTER = 0.2
 # Longest server hint honored, so a bad header can't park a host for hours.
 _RATE_LIMIT_MAX_HINT_S = 120.0
+# A skills request is answered within this long of reaching the host, inside the
+# server's 15 s relay wait; waiting for the discovery lock and a rate-limited bundle
+# read both count against it.
+_SKILLS_ANSWER_BUDGET_S = 12.0
+_SKILL_BUNDLE_READ_TIMEOUT_S = 10.0
+# Each bundle read keeps at least this long, so a request that waited still reads once.
+_SKILL_BUNDLE_MIN_READ_S = 1.0
+# When the skills request being answered must be done; set as the host takes it up.
+_skills_answer_deadline: ContextVar[float | None] = ContextVar(
+    "skills_answer_deadline", default=None
+)
 # A refused connection means nothing is listening yet (a restarting server) and
 # costs neither side anything, so it is retried on a short cadence instead of
 # the backoff ladder. The window covers a restart; past it the ladder applies.
@@ -686,6 +723,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "LOGNAME",
         "SHELL",
         "TMPDIR",
+        # Windows' temp dirs: a runner keeps its terminal dirs where its host's
+        # orphan sweep looks for them.
+        "TEMP",
+        "TMP",
         # The daemon and runner resolve OS-keyring credentials in the user's session.
         "DBUS_SESSION_BUS_ADDRESS",
         "XDG_RUNTIME_DIR",
@@ -727,6 +768,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Discovery and invocation must read the same harness config directories.
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
+        "GENIE_HOME",
         # Forge CLI config selectors must agree across CLI, daemon, and runner.
         # Forward paths and hosts; bearer-token environment variables remain excluded.
         "GLAB_CONFIG_DIR",
@@ -813,6 +855,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``).
         # Safe to propagate: not a secret.
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX",
+        # Opt-in routing of policy-gated claude-sdk shell through sys_os_shell, read in
+        # the runner. A plain boolean switch, not a secret.
+        "OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED",
         # Native-Claude launcher plugin selector: the entry-point NAME of a
         # launcher registered in the ``omnigent.claude_launcher`` group (e.g.
         # ``isaac``). Read by omnigent.claude_launcher.resolve_claude_launch in
@@ -855,6 +900,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # which turns off MCP tool search and loads every tool schema eagerly.
         "CLAUDE_CODE_USE_GATEWAY",
         "ENABLE_TOOL_SEARCH",
+        # Claude Code's subagent model selector (a model name, not a secret).
+        "CLAUDE_CODE_SUBAGENT_MODEL",
         # Kubernetes config path. A filesystem path (typically
         # ``~/.kube/config``), not a bearer secret — the file *contains*
         # cluster certs/tokens but the env var is just a path string,
@@ -908,6 +955,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Preserve the Claude config-edit guard switch in spawned runners.
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD",
         # Policy-server outage fallback the native policy hook reads in the
         # runner (``deny`` fails closed). Governance knob, not a secret.
         "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
@@ -937,10 +987,22 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_PROXY_BEARER_SERVER_URL",
         # The outer sandbox hint must survive both daemon and runner filtering.
         "OMNIGENT_HOST_SANDBOX_BACKEND",
+        # linux_bwrap's relative-grant kill switch; the runner that resolves the
+        # sandbox policy must see a host-set value.
+        "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The workspace git reads' no-fetch opt-out, read by spawned runners.
+        "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # Opt-in that puts Git's own message back into workspace git failure
+        # details; the runner-side reads honor it too.
+        "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
+        # Antigravity's hidepid refusal switch; the runner runs the agy
+        # launch check, so a host-set value must reach it.
+        "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
         "OMNIGENT_CODEX_PATH",
+        "OMNIGENT_GENIE_PATH",
         "OMNIGENT_PI_PATH",
         # Credential-env denylists must survive both daemon and runner hops.
         # This carries variable names only; their values still follow normal forwarding.
@@ -1427,6 +1489,38 @@ def _host_frame_failure_context(raw: str) -> _HostFrameFailureContext:
     )
 
 
+def _session_read_failure(exc: BaseException) -> str:
+    """The :class:`SessionReadFailure` for an exception reading one transcript."""
+    # Decode and JSON errors are ValueErrors, so they're checked first.
+    if isinstance(exc, UnicodeDecodeError):
+        return SessionReadFailure.INVALID_ENCODING
+    if isinstance(exc, json.JSONDecodeError):
+        return SessionReadFailure.MALFORMED_RECORD
+    if isinstance(exc, FileNotFoundError):
+        return SessionReadFailure.FILE_MISSING
+    if isinstance(exc, PermissionError):
+        return SessionReadFailure.PERMISSION_DENIED
+    if isinstance(exc, OSError):
+        return SessionReadFailure.READ_ERROR
+    return SessionReadFailure.UNSUPPORTED_FORMAT
+
+
+def _unreadable_session_failure(exc: BaseException) -> dict[str, object]:
+    """The failure entry for a session the host could not read.
+
+    A missing SQLite module gets its own code (and the fix) so the server can say what
+    to do. Anything else sends only a :class:`SessionReadFailure` and its fixed reason,
+    since the exception text may hold local paths.
+    """
+    if isinstance(exc, ImportError) and mentions_missing_sqlite(str(exc)):
+        return {
+            "reason": MISSING_SQLITE_MESSAGE,
+            "code": ImportErrorCode.HOST_PYTHON_MISSING_SQLITE,
+        }
+    read_failure = _session_read_failure(exc)
+    return {"reason": SESSION_READ_FAILURE_REASONS[read_failure], "read_failure": read_failure}
+
+
 class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
@@ -1498,6 +1592,12 @@ class HostProcess:
         # One switch at a time, so Chrome's state and config.yaml always agree.
         self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
+        from omnigent.runner import pull_request_metadata
+
+        # Every pull request metadata stamp names the host that read it. Whether this gh can
+        # name a saved account's token is checked once, on a thread of its own.
+        pull_request_metadata.set_host_id(identity.host_id)
+        pull_request_metadata.start_capability_check()
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
         # One reader per workspace, so its registry keeps state between
@@ -1673,6 +1773,10 @@ class HostProcess:
         # lifetime. A tunnel reconnect retains successful or in-flight work;
         # a completed failed attempt may be retried.
         self._model_options_prewarm_task: asyncio.Task[bool] | None = None
+        # One ``cursor-agent models`` run serves every picker open at once, and a
+        # good listing is reused briefly; failures are never kept.
+        self._cursor_model_catalog_task: asyncio.Task[list[CursorModelOption]] | None = None
+        self._cursor_model_catalog: tuple[float, list[CursorModelOption]] | None = None
         # Discovery belongs to the daemon so connection retries share one
         # in-flight probe and registration waits for bounded discovery.
         self._capability_init_task: asyncio.Task[None] | None = None
@@ -1692,6 +1796,10 @@ class HostProcess:
         # Strong refs to in-flight frame tasks (create_task results are
         # otherwise GC-able); each discards itself on completion.
         self._frame_tasks: set[asyncio.Task[None]] = set()
+        # In-flight import handlers by request id, so a server cancel frame can stop the
+        # one it names, and the heartbeat task of each import still sending progress.
+        self._import_tasks: dict[str, asyncio.Task[object]] = {}
+        self._import_heartbeats: dict[str, asyncio.Task[None]] = {}
         # Workspace calls in progress, by tunnel connection and request id, so the server can
         # stop a streaming read whose caller left.
         self._workspace_calls: dict[tuple[int, str], tuple[str, asyncio.Task[object]]] = {}
@@ -3379,9 +3487,16 @@ class HostProcess:
         send is skipped and counted so the rest of the batch still uploads; only
         a dead tunnel (ConnectionClosed) or a single-harness enumeration failure
         fails the whole request.
+
+        A request with ``progress`` set gets a heartbeat every
+        :data:`_IMPORT_PROGRESS_INTERVAL_S` and a progress frame before each session, until
+        the server stops them. A request that lists ``skip_external_session_ids`` gets
+        those sessions counted as skipped rather than read. A ``host.import_local_cancel``
+        from the server ends the read.
         """
 
-        def _targets() -> tuple[list[tuple[str, str]], str | None]:
+        def _targets() -> tuple[list[tuple[str, str]], tuple[str, str] | None]:
+            """The sessions to import, or ``(message, import_code)`` when listing failed."""
             from omnigent.session_import.local import (
                 list_recent_local_session_ids,
                 list_recent_sessions_across_harnesses,
@@ -3391,37 +3506,60 @@ class HostProcess:
             if isinstance(frame, HostImportLocalByIdFrame):
                 return [(frame.source, frame.session_id)], None
             if frame.source == "all":
-                return list(list_recent_sessions_across_harnesses(limit=frame.limit)), None
+                # Each harness is listed independently, so one broken reader skips only
+                # its own sessions; say which were skipped.
+                recent = list_recent_sessions_across_harnesses(limit=frame.limit)
+                for skipped_source, error_type in getattr(recent, "skipped_harnesses", ()):
+                    _logger.warning(
+                        "import_local: skipped %s sessions, listing them failed (%s)",
+                        skipped_source,
+                        error_type,
+                    )
+                return list(recent), None
             source = cast(ImportSource, frame.source)
             try:
                 ids = list_recent_local_session_ids(source, limit=frame.limit)
             except SessionImportNotFoundError:
                 return [], None
-            except (OSError, ValueError, TypeError) as exc:
-                return [], str(exc)
+            except Exception as exc:
+                _logger.exception("import_local: listing sessions failed source=%r", source)
+                # The raw text may hold local paths; only a missing SQLite module is named,
+                # so the server can say how to fix it.
+                if mentions_missing_sqlite(str(exc)):
+                    return [], (MISSING_SQLITE_MESSAGE, ImportErrorCode.HOST_PYTHON_MISSING_SQLITE)
+                label = IMPORT_SOURCE_LABELS.get(source, source)
+                return [], (
+                    f"{label} sessions could not be listed on this machine.",
+                    ImportErrorCode.HOST_READ_FAILED,
+                )
             return [(source, sid) for sid in ids], None
 
         def _load(
             source: str, session_id: str
-        ) -> tuple[HostImportedLocalSession | None, str | None]:
+        ) -> tuple[HostImportedLocalSession | None, dict[str, object] | None]:
             from omnigent.session_import.local import load_local_session
             from omnigent.session_import.models import (
                 ImportSource,
+                SessionImportEmptyError,
                 SessionImportNotFoundError,
                 import_item_payload,
             )
 
             try:
                 local = load_local_session(cast(ImportSource, source), session_id)
+            except SessionImportEmptyError as exc:
+                # Nothing to import, not a failure: the code lets the server report it as
+                # skipped (an older server still counts it as failed).
+                return None, {"reason": str(exc), "code": ImportErrorCode.SESSION_EMPTY}
             except SessionImportNotFoundError as exc:
-                # Designed to be surfaced (e.g. "…has no importable history"),
-                # so pass it through as the per-session failure reason.
-                return None, str(exc)
-            except (OSError, ValueError, TypeError):
+                # Designed to be surfaced (e.g. "…was not found"), so pass it through as
+                # the per-session failure reason.
+                return None, {"reason": str(exc)}
+            except (ImportError, OSError, ValueError, TypeError) as exc:
                 _logger.exception(
                     "import_local: could not read session source=%r id=%r", source, session_id
                 )
-                return None, "This session's transcript could not be read."
+                return None, _unreadable_session_failure(exc)
             return (
                 HostImportedLocalSession(
                     external_session_id=local.external_session_id,
@@ -3434,14 +3572,68 @@ class HostProcess:
                 None,
             )
 
+        # Read by the heartbeat and progress closures, so always the latest counts.
+        progress_done = 0
+        progress_total: int | None = None
+        progress_skipped = 0
+        # Sessions the server already has (a re-run of an interrupted batch): counted as
+        # skipped without reading, so the re-run spends its time on the rest. An exact-id
+        # import always reads its one session.
+        skip_ids = (
+            frozenset(frame.skip_external_session_ids)
+            if isinstance(frame, HostImportLocalFrame)
+            else frozenset()
+        )
+        failures: list[dict[str, object]] = []
+
+        async def _send_progress() -> None:
+            # Only an import whose request asked for progress sends it, and only until the
+            # server asks the frames to stop.
+            if frame.request_id in self._import_heartbeats:
+                await self._send_text(
+                    ws,
+                    self._encode_frame(
+                        HostImportLocalProgressFrame(
+                            request_id=frame.request_id,
+                            done=progress_done,
+                            total=progress_total,
+                            skipped=progress_skipped,
+                        )
+                    ),
+                )
+
+        async def _heartbeat() -> None:
+            # Covers the gaps no session frame fills: enumeration and slow reads.
+            while True:
+                await asyncio.sleep(_IMPORT_PROGRESS_INTERVAL_S)
+                try:
+                    await _send_progress()
+                except ConnectionClosed:
+                    return  # dead tunnel: the import handler owns recovery
+                except Exception:  # a heartbeat must not end the import
+                    _logger.debug("import heartbeat send failed", exc_info=True)
+
+        current = asyncio.current_task()
+        if current is not None:
+            self._import_tasks[frame.request_id] = current
+        if frame.progress:
+            self._import_heartbeats[frame.request_id] = asyncio.create_task(_heartbeat())
+        # How the import ended, for the import_local_finished event.
+        outcome = "failed"
+        started_at = time.monotonic()
         try:
+            await _send_progress()
             targets, enum_error = await asyncio.to_thread(_targets)
             if enum_error is not None:
+                message, import_code = enum_error
                 await self._send_text(
                     ws,
                     self._encode_frame(
                         HostImportLocalDoneFrame(
-                            request_id=frame.request_id, status="failed", error=enum_error
+                            request_id=frame.request_id,
+                            status="failed",
+                            error=message,
+                            import_code=import_code,
                         )
                     ),
                 )
@@ -3450,19 +3642,24 @@ class HostProcess:
             # Oldest first so the server imports newest last → newest sits atop the sidebar.
             ordered = list(reversed(targets))
             total = len(ordered)
-            failures: list[dict[str, object]] = []
+            progress_total = total
             for source, session_id in ordered:
+                # Before each session, so a failed or skipped one advances the count too.
+                await _send_progress()
                 try:
-                    session, reason = await asyncio.to_thread(_load, source, session_id)
+                    if session_id in skip_ids:
+                        progress_skipped += 1
+                        continue
+                    session, failure = await asyncio.to_thread(_load, source, session_id)
                     if session is None:
-                        # Unreadable/corrupt transcript: no frame to send, but
-                        # report it (with a reason) on the done frame so the
-                        # server's counts stay honest and the UI can explain it.
+                        # Unreadable or empty transcript: no frame to send, but report it on
+                        # the done frame, with its reason and code, so the server's counts
+                        # stay honest and the UI can explain it.
                         failures.append(
                             {
                                 "external_session_id": session_id,
                                 "source": source,
-                                "reason": reason or "This session could not be read.",
+                                **(failure or {"reason": "This session could not be read."}),
                             }
                         )
                         continue
@@ -3507,6 +3704,8 @@ class HostProcess:
                         }
                     )
                     continue
+                finally:
+                    progress_done += 1
             await self._send_text(
                 ws,
                 self._encode_frame(
@@ -3515,11 +3714,17 @@ class HostProcess:
                         status="ok",
                         failed=len(failures),
                         failures=failures,
+                        skipped=progress_skipped,
                     )
                 ),
             )
+            outcome = "ok"
         except ConnectionClosed:
+            outcome = "connection_closed"
             raise  # tunnel died mid-stream; _run_frame_handler owns recovery
+        except asyncio.CancelledError:
+            outcome = "cancelled"  # the server sent host.import_local_cancel
+            raise
         except Exception as exc:
             # Send a terminal failure so the server fails fast instead of waiting
             # out its per-frame timeout on an unanswered request.
@@ -3533,6 +3738,26 @@ class HostProcess:
                         )
                     ),
                 )
+        finally:
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
+            if heartbeat is not None:
+                heartbeat.cancel()
+            if self._import_tasks.get(frame.request_id) is current:
+                self._import_tasks.pop(frame.request_id, None)
+            _logger.info(
+                "import_local finished (%s)",
+                outcome,
+                extra=debug_event(
+                    "import_local_finished",
+                    request_id=frame.request_id,
+                    source=frame.source,
+                    status=outcome,
+                    failed=len(failures),
+                    skipped=progress_skipped,
+                    total=progress_total,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                ),
+            )
 
     def _handle_list_dir(self, frame: HostListDirFrame) -> HostListDirResultFrame:
         """Handle a ``host.list_dir`` request from the server.
@@ -4760,7 +4985,9 @@ class HostProcess:
                     pr_resource.server_tracking(
                         params.get("server_tracked"), params.get("default_pr_url")
                     ),
-                    pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                    pr_resource.github_read_budget_scope(
+                        params.get("github_read_budget"), params.get("github_etag_reads")
+                    ),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -4798,6 +5025,7 @@ class HostProcess:
         """Discover directory or session skills in a worker thread."""
         from pathlib import Path
 
+        started = time.monotonic()
         try:
             if not frame.path or "\x00" in frame.path:
                 raise ValueError("path must be an absolute or tilde-prefixed directory")
@@ -4827,6 +5055,7 @@ class HostProcess:
                 error=str(exc),
             )
 
+        deadline_token = _skills_answer_deadline.set(started + _SKILLS_ANSWER_BUDGET_S)
         try:
             warnings: list[str] = []
             skills = self._skill_discovery.discover(frame, root, warnings=warnings)
@@ -4858,12 +5087,21 @@ class HostProcess:
                     errno=exc.errno if isinstance(exc, OSError) else None,
                 ),
             )
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                return HostSkillsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error_code="rate_limited",
+                    error="the server is rate limiting this host; try again shortly",
+                )
             return HostSkillsResultFrame(
                 request_id=frame.request_id,
                 status="failed",
                 error_code="discovery_failed",
                 error="skill discovery failed; see the host log",
             )
+        finally:
+            _skills_answer_deadline.reset(deadline_token)
 
     def _handle_harness_startup(
         self, frame: HostHarnessStartupFrame
@@ -4988,20 +5226,43 @@ class HostProcess:
             ACCEPTED_TOOL_GROUPS_HEADER,
             NEGOTIATED_TOOL_GROUPS,
         )
+        from omnigent.util.http_retry import parse_retry_after, retry_wait_seconds
 
         path = quote(frame.session_id or "", safe="")
-        return httpx.get(
-            f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            # This host parses every tool group, so it reads the bundle as written.
-            headers={
-                **self._build_connect_headers(),
-                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
-            },
-            timeout=10.0,
-            # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
-            # deleted bundle; verify like the host tunnel does instead.
-            verify=client_ssl_context(),
-        )
+
+        def read(timeout: float) -> httpx.Response:
+            return httpx.get(
+                f"{self._server_url}/v1/sessions/{path}/agent/contents",
+                # This host parses every tool group, so it reads the bundle as written.
+                headers={
+                    **self._build_connect_headers(),
+                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                },
+                timeout=timeout,
+                # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
+                # deleted bundle; verify like the host tunnel does instead.
+                verify=client_ssl_context(),
+            )
+
+        # A rate limiter refuses before the server reads anything, so wait a short limit
+        # out, Retry-After first. Waits and reads all end by the request's deadline.
+        deadline = _skills_answer_deadline.get()
+        if deadline is None:
+            deadline = time.monotonic() + _SKILLS_ANSWER_BUDGET_S
+        backoff = _RATE_LIMIT_BACKOFF_BASE_S
+        while True:
+            left = deadline - time.monotonic()
+            timeout = min(_SKILL_BUNDLE_READ_TIMEOUT_S, max(left, _SKILL_BUNDLE_MIN_READ_S))
+            response = read(timeout)
+            if response.status_code != 429:
+                return response
+            # Wait only if a read still fits after the wait.
+            room = deadline - time.monotonic() - _SKILL_BUNDLE_MIN_READ_S
+            hint = parse_retry_after(response.headers.get("retry-after")) or 0.0
+            if room <= 0 or hint > room:
+                return response
+            time.sleep(min(retry_wait_seconds(response, backoff=backoff, max_hint=room), room))
+            backoff *= 2
 
     async def _prewarm_model_options(self) -> bool:
         """
@@ -5094,6 +5355,69 @@ class HostProcess:
         routable = list(config.routable_models) if config is not None else []
         return ModelOptionsResult(models=rows, routable_models=routable)
 
+    async def _cursor_cli_model_catalog(
+        self, list_models: Callable[[], list[CursorModelOption]]
+    ) -> list[CursorModelOption]:
+        """Return this host's Cursor catalog, sharing one ``cursor-agent models`` run.
+
+        Concurrent requests wait on the same run, and a successful listing is reused for
+        :data:`_CURSOR_MODEL_CATALOG_TTL_S`. A failed run raises to every waiter and isn't kept,
+        so the next open tries again, e.g. right after ``cursor-agent login``.
+
+        :param list_models: Runs the CLI and returns its model options.
+        :returns: The model options, e.g. ``[{"id": "composer-2.5", ...}]``.
+        """
+        cached = self._cursor_model_catalog
+        if cached is not None and time.monotonic() < cached[0]:
+            return cached[1]
+        task = self._cursor_model_catalog_task
+        if task is None or task.done():
+            task = asyncio.ensure_future(asyncio.to_thread(list_models))
+            self._cursor_model_catalog_task = task
+        # Shielded: one caller giving up must not cancel the run the others wait on.
+        options = await asyncio.shield(task)
+        if self._cursor_model_catalog_task is task:
+            self._cursor_model_catalog = (time.monotonic() + _CURSOR_MODEL_CATALOG_TTL_S, options)
+        return options
+
+    async def _cursor_model_options_result(
+        self,
+        request_id: str,
+        with_source: Callable[[list[dict[str, object]]], list[dict[str, object]]],
+    ) -> HostModelOptionsResultFrame:
+        """Preview the Cursor picker by running ``cursor-agent models`` on this host.
+
+        Same discovery and base ids as the in-session picker; a pick is a valid ``--model``."""
+        from omnigent.harnesses.cursor_native.main import list_cursor_cli_model_options
+
+        def failed(error: str) -> HostModelOptionsResultFrame:
+            return HostModelOptionsResultFrame(request_id=request_id, status="failed", error=error)
+
+        try:
+            options = await self._cursor_cli_model_catalog(list_cursor_cli_model_options)
+        except click.ClickException as exc:
+            # A missing optional CLI is an expected picker result, not a host fault.
+            return failed(str(exc))
+        except subprocess.TimeoutExpired:
+            _logger.warning("Cursor model catalog timed out", exc_info=True)
+            return failed("cursor-agent models timed out on this host")
+        except subprocess.CalledProcessError as exc:
+            _logger.warning("Cursor model catalog unavailable", exc_info=True)
+            return failed(
+                f"cursor-agent models exited with status {exc.returncode}; "
+                "if Cursor is signed out on this host, run 'cursor-agent login'"
+            )
+        except Exception:
+            _logger.warning("Cursor model catalog unavailable", exc_info=True)
+            return failed("failed to resolve Cursor model options")
+        models: list[dict[str, object]] = [dict(option) for option in options]
+        return HostModelOptionsResultFrame(
+            request_id=request_id,
+            status="ok",
+            models=with_source(models),
+            routable_models=[option["id"] for option in options],
+        )
+
     async def _handle_model_options(
         self,
         frame: HostModelOptionsFrame,
@@ -5177,6 +5501,9 @@ class HostProcess:
                 status="ok",
                 models=with_source(devin_models),
             )
+
+        if harness == "cursor-native":
+            return await self._cursor_model_options_result(frame.request_id, with_source)
 
         if is_claude_sdk_harness_name(harness):
             # SDK-mode Claude is a pass-through client with no model catalog
@@ -5402,14 +5729,18 @@ class HostProcess:
                 error="workspace directory does not exist on host",
             )
         params = {**(frame.params or {}), "session_id": frame.session_id}
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_etag_reads, pr_resource
 
         try:
             with (
                 pr_resource.server_tracking(
                     params.get("server_tracked"), params.get("default_pr_url")
                 ),
-                pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                pr_resource.github_read_budget_scope(
+                    params.get("github_read_budget"), params.get("github_etag_reads")
+                ),
+                # A write may change a pull request in ways no ETag probe sees.
+                github_etag_reads.forgetting_after(),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:
@@ -6395,7 +6726,6 @@ class HostProcess:
         # same time instead of starting only after authentication completes.
         headers = await self._run_host_subprocess_in_thread(self._build_connect_headers)
 
-        _logger.info("Connecting to %s", url)
         # Build a verifying SSL context from a real CA bundle for wss:// — a bare
         # default context loads zero roots on uv / python-build-standalone Pythons
         # (no OpenSSL default cert path), which fails handshake verification.
@@ -6407,6 +6737,25 @@ class HostProcess:
 
         user_agent = pop_client_user_agent(ws_headers)
         open_timeout = self._open_timeout_s
+        # Open the CONNECT tunnel (see omnigent.util.ws_proxy) immediately before
+        # handing its socket to websockets, so nothing in between can leak it.
+        proxy_url = ws_env_proxy_url(url)
+        proxy_sock: socket.socket | None = None
+        if proxy_url is None:
+            _logger.info("Connecting to %s", url)
+        else:
+            _logger.info("Connecting to %s via CONNECT proxy %s", url, redact_proxy_url(proxy_url))
+            # The CONNECT phase and the upgrade each get a full open_timeout on
+            # purpose: deducting dial time would starve TLS + upgrade behind a
+            # slow proxy and turn one slow attempt into a guaranteed retry.
+            try:
+                proxy_sock = await open_proxy_connect_socket(proxy_url, url, timeout=open_timeout)
+            except OSError as exc:
+                if isinstance(exc, TimeoutError):
+                    # A slow proxy gets a longer budget on the next attempt.
+                    self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+                # Fall back to a direct dial when the proxy cannot reach the server.
+                _logger.warning("CONNECT proxy failed (%s); connecting to %s directly", exc, url)
         try:
             ws_cm = websockets.asyncio.client.connect(
                 url,
@@ -6414,6 +6763,9 @@ class HostProcess:
                 user_agent_header=user_agent,
                 max_size=100 * 1024 * 1024,
                 ssl=ssl_ctx,
+                # Pre-connected through the mandatory egress proxy (None dials
+                # direct); TLS for wss:// is layered on top by connect().
+                sock=proxy_sock,
                 open_timeout=open_timeout,
                 # Align the host->server tunnel's protocol keepalive to the same
                 # 90 s app-level budget as the runner tunnel (not the 20 s library
@@ -6423,20 +6775,25 @@ class HostProcess:
                 ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
             )
             ws = await ws_cm.__aenter__()
-        except TimeoutError:
-            self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
-            raise
-        except (InvalidURI, InvalidStatus) as exc:
-            if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
-                # Rediscover repaired credentials instead of reusing a rejected SDK cache.
-                self._auth_token_factory = None
-                self._auth_token_factory_resolved = False
-            # The upgrade itself was rejected. Fail loud on permanent
-            # failures (auth / authorization / outdated server); let the
-            # reconnect loop retry transient ones.
-            fatal = self._fatal_upgrade_error(exc)
-            if fatal is not None:
-                raise fatal from exc
+        except BaseException as exc:
+            # Close the proxied socket on any connect failure; closing it again
+            # after the event loop has adopted it is harmless.
+            if proxy_sock is not None:
+                with contextlib.suppress(OSError):
+                    proxy_sock.close()
+            if isinstance(exc, TimeoutError):
+                self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+            elif isinstance(exc, InvalidURI | InvalidStatus):
+                if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
+                    # Rediscover repaired credentials instead of reusing a rejected SDK cache.
+                    self._auth_token_factory = None
+                    self._auth_token_factory_resolved = False
+                # The upgrade itself was rejected. Fail loud on permanent
+                # failures (auth / authorization / outdated server); let the
+                # reconnect loop retry transient ones.
+                fatal = self._fatal_upgrade_error(exc)
+                if fatal is not None:
+                    raise fatal from exc
             raise
         upgrade_response = getattr(ws, "response", None)
         self._server_capabilities = parse_server_capabilities(
@@ -7383,6 +7740,15 @@ class HostProcess:
             # Streams one host.import_local_session per session (reads run off the
             # event loop inside), then a terminal host.import_local_done.
             await self._handle_import_local(ws, frame)
+        elif isinstance(frame, HostImportLocalCancelFrame):
+            import_task = self._import_tasks.get(frame.request_id)
+            if import_task is not None:
+                import_task.cancel()
+        elif isinstance(frame, HostImportLocalProgressStopFrame):
+            # The import keeps reading; only its heartbeat and progress frames stop.
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
+            if heartbeat is not None:
+                heartbeat.cancel()
 
 
 def _generate_ucode_configs() -> None:

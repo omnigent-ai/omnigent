@@ -25,6 +25,12 @@ function answers(...responses: (() => Response)[]): void {
 }
 
 const ok = () => new Response("{}", { status: 200 });
+/** A session-settings PATCH's answer, as the server sends it. */
+const sessionAnswer = () =>
+  new Response(JSON.stringify({ id: "s1", agent_id: "a1", status: "idle", items: [] }), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
 
 beforeEach(() => {
   fetchMock.mockReset();
@@ -65,14 +71,62 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(bodies).toEqual(['{"title":"x"}', '{"title":"x"}', '{"title":"x"}']);
   });
 
-  it("keeps retrying until the minute's budget is spent, then returns the last 429", async () => {
+  it("keeps retrying through the minute, with a last try at its edge, then returns the last 429", async () => {
     answers(refused);
 
     const res = await send({ method: "POST", body: "{}" });
 
     expect(res.status).toBe(429);
     // The window doubles from 1 s, so the retries reach into the minute; the next
-    // wait (30 s more) would end past it.
+    // wait (30 s more) would end past it, so the last try comes at its edge, 59 s.
+    expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875, 34_875, 59_000]);
+  });
+
+  it("lands on the last try at the minute's edge when the limit lifts just before it", async () => {
+    answers(refused, refused, refused, refused, refused, refused, ok);
+
+    const res = await send({ method: "PATCH", body: '{"title":"x"}' });
+
+    expect(res.status).toBe(200);
+    expect(sentAt.at(-1)).toBe(59_000);
+    expect(sentAt).toHaveLength(7);
+  });
+
+  it("makes its last try at the edge when another 429 stretches the page's window past it", async () => {
+    // A 40 s hint: the first retry is due at 45 s, the window plus its jitter.
+    answers(() => refused("40"));
+    const { authenticatedFetch } = await import("./identity");
+    const { noteRateLimited } = await import("./throttleWindow");
+    const pending = authenticatedFetch("/v1/sessions/s1", {
+      method: "PATCH",
+      retryRateLimited: true,
+      body: "{}",
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Another panel's 429 stretches the window to 61 s, so waiting it out once more after
+    // 45 s would end past the minute. The write's own 40 s hint has passed by then.
+    noteRateLimited(60_000);
+    await vi.runAllTimersAsync();
+
+    expect((await pending).status).toBe(429);
+    expect(sentAt).toEqual([0, 59_000]);
+  });
+
+  it("doesn't make its last try after a timer that fired late, past the minute", async () => {
+    answers(refused);
+    const { authenticatedFetch } = await import("./identity");
+    const pending = authenticatedFetch("/v1/sessions/s1", {
+      method: "PATCH",
+      retryRateLimited: true,
+      body: "{}",
+    });
+    // The retry at 34.875 s is refused too, and the last try is set for the edge, 59 s.
+    await vi.advanceTimersByTimeAsync(35_000);
+    // The laptop slept through it.
+    vi.setSystemTime(61_000);
+    await vi.runAllTimersAsync();
+
+    expect((await pending).status).toBe(429);
     expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875, 34_875]);
   });
 
@@ -90,8 +144,9 @@ describe("authenticatedFetch rate-limited writes", () => {
     const res = await send({ method: "POST", body: "{}" });
 
     expect(res.status).toBe(429);
-    // 1, 2, 4, 8 and 16 s apart; the next 30 s would end past the minute.
-    expect(sentAt).toEqual([0, 1_000, 3_000, 7_000, 15_000, 31_000]);
+    // 1, 2, 4, 8 and 16 s apart; the next 30 s would end past the minute, so the last
+    // try comes at its edge.
+    expect(sentAt).toEqual([0, 1_000, 3_000, 7_000, 15_000, 31_000, 59_000]);
   });
 
   it("doesn't shorten its next wait when another request gets through meanwhile", async () => {
@@ -455,6 +510,57 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(sentAt).toEqual([0]);
   });
 
+  it("leaves a project board sign-off to the person: one try, then the 429", async () => {
+    answers(refused, ok);
+    const { approveTicketSignOff } = await import("./factoryApi");
+
+    const outcome = approveTicketSignOff("p1", "k1", { key: "risk-ok", snapshot: "s" }).catch(
+      (error: unknown) => error,
+    );
+    await vi.runAllTimersAsync();
+
+    expect(await outcome).toMatchObject({ status: 429 });
+    expect(sentAt).toEqual([0]);
+  });
+
+  it("sends other project board edits once: a refused assignee change isn't resent", async () => {
+    // Unkeyed, a late resend could undo a newer pick made after the panel remounted.
+    answers(refused, ok);
+    const { updateTicket } = await import("./factoryApi");
+
+    const outcome = updateTicket("p1", "k1", {
+      add_labels: [{ key: "assignee", value: "Reviewer" }],
+    }).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+
+    expect(await outcome).toMatchObject({ status: 429 });
+    expect(sentAt).toEqual([0]);
+  });
+
+  it("drops a waiting project board stage move that a newer move of the ticket replaced", async () => {
+    // The board's drag and the ticket panel's picker each send the same stage PATCH.
+    const sent: [number, string][] = [];
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push([Date.now(), String(init?.body)]);
+      return Promise.resolve(sent.length === 1 ? refused() : ok());
+    });
+    const { updateTicket } = await import("./factoryApi");
+    const { isSupersededWrite } = await import("./supersededWrite");
+
+    const older = updateTicket("p1", "k1", { stage_id: "done" }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(500);
+    const newer = updateTicket("p1", "k1", { stage_id: "in_progress" });
+    await vi.runAllTimersAsync();
+
+    await expect(newer).resolves.toEqual({});
+    expect(isSupersededWrite(await older)).toBe(true);
+    // The older move's retry never goes out to move the ticket back.
+    expect(sent).toEqual([
+      [0, '{"stage_id":"done"}'],
+      [500, '{"stage_id":"in_progress"}'],
+    ]);
+  });
+
   it("retries the writes the rate-limit sweep covered", async () => {
     // Each swept action's write is refused once, then let through: it must be sent twice.
     const sends = new Map<string, number>();
@@ -471,6 +577,7 @@ describe("authenticatedFetch rate-limited writes", () => {
     const agents = await import("./agentsApi");
     const titles = await import("./sessionTitleInstructionsApi");
     const files = await import("./filesApi");
+    const board = await import("./factoryApi");
     const swept: [string, () => Promise<unknown>][] = [
       ["PATCH /v1/sessions/s1", () => conversations.renameConversation("s1", "T")],
       ["DELETE /v1/sessions/s2", () => conversations.deleteConversation("s2")],
@@ -490,6 +597,16 @@ describe("authenticatedFetch rate-limited writes", () => {
         "POST /v1/projects/p3/tickets:delete-all?dry_run=true",
         () => projects.deleteProjectTickets("p3", true),
       ],
+      // A project board's ticket comment, stage move and new ticket.
+      ["POST /v1/projects/p4/tickets/k1/comments", () => board.commentOnTicket("p4", "k1", "Hi")],
+      [
+        "PATCH /v1/projects/p4/tickets/k2",
+        () => board.updateTicket("p4", "k2", { stage_id: "done" }),
+      ],
+      [
+        "POST /v1/projects/p4/tickets",
+        () => board.createTicket("p4", { title: "New", description: "" }),
+      ],
       ["DELETE /v1/scheduled-tasks/t1", () => tasks.deleteScheduledTask("t1")],
       ["POST /v1/scheduled-tasks/t2/run", () => tasks.runScheduledTaskNow("t2")],
       ["PATCH /v1/scheduled-tasks/t3", () => tasks.updateScheduledTask("t3", { state: "paused" })],
@@ -502,6 +619,8 @@ describe("authenticatedFetch rate-limited writes", () => {
         "POST /v1/sessions/s5/resources/files",
         () => files.uploadFile("s5", new File(["x"], "a.txt")),
       ],
+      // A model, effort or permission-mode switch.
+      ["PATCH /v1/sessions/s6", () => sessions.updateSession("s6", { modelOverride: "gpt-5" })],
     ];
 
     for (const [, write] of swept) {
@@ -518,13 +637,11 @@ describe("authenticatedFetch rate-limited writes", () => {
 
   it("leaves writes that don't opt in to main's behavior: one try, then the 429", async () => {
     answers(refused);
-    const { updateSession } = await import("./sessionsApi");
     const { createProject, updateProjectConfig } = await import("./projectsApi");
     const { setMcpServerEnabled } = await import("./mcpServerEnabledApi");
     const { updateScheduledTask } = await import("./scheduledTasksApi");
 
     const outcomes = await Promise.allSettled([
-      updateSession("s1", { modelOverride: "gpt-5" }),
       updateProjectConfig("p1", { icon: "rocket" }),
       setMcpServerEnabled("host-1", { harness: "claude", server: "alpha", enabled: false }),
       // An automation edit sets many fields with no one key to supersede it by.
@@ -535,9 +652,90 @@ describe("authenticatedFetch rate-limited writes", () => {
     await vi.runAllTimersAsync();
 
     // Each is refused and fails as on main; none of them is sent twice.
-    expect(outcomes[0]).toMatchObject({ status: "rejected", reason: { status: 429 } });
-    expect(outcomes.map((outcome) => outcome.status)).toEqual(Array(5).fill("rejected"));
-    expect(sentAt).toHaveLength(5);
+    expect(outcomes.map((outcome) => outcome.status)).toEqual(Array(4).fill("rejected"));
+    expect(sentAt).toHaveLength(4);
+  });
+
+  it("keeps a waiting session-settings change when a different setting changes meanwhile", async () => {
+    const sent: string[] = [];
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(String(init?.body));
+      return Promise.resolve(sent.length === 1 ? refused() : sessionAnswer());
+    });
+    const { updateSession } = await import("./sessionsApi");
+
+    const model = updateSession("s1", { modelOverride: "model-a" });
+    await vi.advanceTimersByTimeAsync(500);
+    await updateSession("s1", { reasoningEffort: "high" });
+    await vi.runAllTimersAsync();
+
+    // The effort change lands first, and the model change still retries and lands after it.
+    await expect(model).resolves.toMatchObject({ id: "s1" });
+    expect(sent).toEqual([
+      '{"model_override":"model-a"}',
+      '{"reasoning_effort":"high"}',
+      '{"model_override":"model-a"}',
+    ]);
+  });
+
+  it.each([
+    ["the same setting", { modelOverride: "model-b" }, '{"model_override":"model-b"}'],
+    // Turning routing on also clears the model, so it replaces a waiting model pick...
+    [
+      "a change that also sets it",
+      { costControlModeOverride: "on" as const, modelOverride: null },
+      '{"model_override":"default","cost_control_mode_override":"on"}',
+    ],
+  ])(
+    "supersedes a waiting model change with a newer write of %s",
+    async (_case, newer, newerBody) => {
+      const sent: [number, string][] = [];
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push([Date.now(), String(init?.body)]);
+        return Promise.resolve(sent.length === 1 ? refused() : sessionAnswer());
+      });
+      const { updateSession } = await import("./sessionsApi");
+      const { isSupersededWrite } = await import("./supersededWrite");
+
+      const older = updateSession("s1", { modelOverride: "model-a" }).catch(
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(updateSession("s1", newer)).resolves.toMatchObject({ id: "s1" });
+      await vi.runAllTimersAsync();
+
+      expect(isSupersededWrite(await older)).toBe(true);
+      // model-a's retry, due at 1.125 s, never goes out to undo the newer write.
+      expect(sent).toEqual([
+        [0, '{"model_override":"model-a"}'],
+        [500, newerBody],
+      ]);
+    },
+  );
+
+  it("supersedes a waiting change of several settings with a newer change of any of them", async () => {
+    // ...and a model pick replaces a waiting "routing on", so its late retry can't clear the pick.
+    const sent: string[] = [];
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(String(init?.body));
+      return Promise.resolve(sent.length === 1 ? refused() : sessionAnswer());
+    });
+    const { updateSession } = await import("./sessionsApi");
+    const { isSupersededWrite } = await import("./supersededWrite");
+
+    const routing = updateSession("s1", {
+      costControlModeOverride: "on",
+      modelOverride: null,
+    }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(500);
+    await updateSession("s1", { modelOverride: "model-x" });
+    await vi.runAllTimersAsync();
+
+    expect(isSupersededWrite(await routing)).toBe(true);
+    expect(sent).toEqual([
+      '{"model_override":"default","cost_control_mode_override":"on"}',
+      '{"model_override":"model-x"}',
+    ]);
   });
 
   it.each(["GET", "HEAD", undefined])("doesn't retry a read (%s)", async (method) => {
