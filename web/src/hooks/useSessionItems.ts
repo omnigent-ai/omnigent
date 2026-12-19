@@ -59,6 +59,7 @@ interface UseSessionItemsResult {
 export async function fetchSessionItemsPage(
   sessionId: string,
   after: string | undefined,
+  signal?: AbortSignal,
 ): Promise<ItemsResponse> {
   const params = new URLSearchParams({
     limit: String(ITEMS_PAGE_SIZE),
@@ -67,6 +68,7 @@ export async function fetchSessionItemsPage(
   if (after) params.set("after", after);
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/items?${params}`,
+    { signal },
   );
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
@@ -98,7 +100,8 @@ export function useSessionItems(
   const { data, isLoading, error, hasNextPage, isFetchingNextPage, fetchNextPage } =
     useInfiniteQuery({
       queryKey,
-      queryFn: ({ pageParam }) => fetchSessionItemsPage(sessionId as string, pageParam),
+      queryFn: ({ pageParam, signal }) =>
+        fetchSessionItemsPage(sessionId as string, pageParam, signal),
       initialPageParam: undefined as string | undefined,
       getNextPageParam: (lastPage) =>
         // The server's PaginatedList contract: `has_more` is the
