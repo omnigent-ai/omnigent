@@ -1147,6 +1147,7 @@ class EchoForms:
     # Raw forms distinguish inputs dispatched without neutralization.
     raw_needle: str
     raw_entry_forms: dict[str, str]
+    raw_marker_needles: dict[int, str]
 
 
 def echo_snapshot(conversation_id: str, text_normalizer: Callable[[str], str]) -> EchoSnapshot:
@@ -1187,15 +1188,18 @@ def prepare_echo(snapshot: EchoSnapshot, text: str) -> EchoForms:
         for pid, content, _form, raw in snapshot.entries
         if raw is None
     }
-    markers = {count: comparable(_strip_generated_markers(text, count)) for count in counts}
+    stripped_markers = {count: _strip_generated_markers(text, count) for count in counts}
     return EchoForms(
         needle=comparable(text),
-        marker_needles=markers,
+        marker_needles={count: comparable(value) for count, value in stripped_markers.items()},
         prepared=frozenset(pid for pid, _content, _form, _raw in snapshot.entries),
         text_normalizer=snapshot.text_normalizer,
         entry_forms=entry_forms,
         raw_needle=_collapse_whitespace(text),
         raw_entry_forms=raw_entry_forms,
+        raw_marker_needles={
+            count: _collapse_whitespace(value) for count, value in stripped_markers.items()
+        },
     )
 
 
@@ -1268,11 +1272,14 @@ def resolve_matching_text(
         return cached
 
     marker_needles: dict[int, str] = dict(echo_forms.marker_needles) if echo_forms else {}
+    raw_marker_needles: dict[int, str] = dict(echo_forms.raw_marker_needles) if echo_forms else {}
 
-    def marker_needle(attachments: int) -> str:
-        if (needle := marker_needles.get(attachments)) is None:
-            needle = comparable_text(_strip_generated_markers(text, attachments))
-            marker_needles[attachments] = needle
+    def marker_needle(attachments: int, *, raw: bool = False) -> str:
+        needles = raw_marker_needles if raw else marker_needles
+        if (needle := needles.get(attachments)) is None:
+            stripped = _strip_generated_markers(text, attachments)
+            needle = _collapse_whitespace(stripped) if raw else comparable_text(stripped)
+            needles[attachments] = needle
         return needle
 
     exact_needle = echo_forms.needle if echo_forms else comparable_text(text)
@@ -1281,11 +1288,24 @@ def resolve_matching_text(
     else:
         raw_needle = echo_forms.raw_needle if echo_forms else _collapse_whitespace(text)
 
-    def matches_dispatch_text(entry: _Entry) -> bool:
+    def matches_dispatch_text(entry: _Entry, attachments: int = 0) -> bool:
         if entry.text_neutralized is False:
-            return entry_text(entry, None) == raw_needle
+            needle = marker_needle(attachments, raw=True) if attachments else raw_needle
+            return entry_text(entry, None) == needle
         # Unknown dispatches use normalized text so look-alike twins keep queue order.
-        return entry_text(entry, text_normalizer) == exact_needle
+        needle = marker_needle(attachments) if attachments else exact_needle
+        return entry_text(entry, text_normalizer) == needle
+
+    def matches_attachment(entry: _Entry, *, dispatch_form: bool = False) -> bool:
+        attachments = 0 if shell_command else _attachment_count(entry.content)
+        if not attachments:
+            return False
+        plain = entry_text(entry, text_normalizer)
+        return bool(plain) and (
+            matches_dispatch_text(entry, attachments)
+            if dispatch_form
+            else marker_needle(attachments) == plain
+        )
 
     if not exact_needle:
         return MatchedDrain(matched=None, skipped=[])
@@ -1346,27 +1366,35 @@ def resolve_matching_text(
         match_method = "normalized_text"
         if match_index is None:
             match_method = "attachment_normalized_text"
-            marker_matches: list[int] = []
-            for index, (_pid, entry) in enumerate(ordered):
-                attachments = 0 if shell_command else _attachment_count(entry.content)
-                if attachments == 0 or not texts[index]:
-                    continue
-                if marker_needle(attachments) == texts[index]:
-                    marker_matches.append(index)
-            match_index = _prefer_live(marker_matches, interrupted)
+            if text_normalizer is not None and not shell_command:
+                dispatch_matches = [
+                    index
+                    for index, (_pid, entry) in enumerate(ordered)
+                    if matches_attachment(entry, dispatch_form=True)
+                ]
+                match_index = _prefer_live(dispatch_matches, interrupted)
+                matched_dispatch_form = match_index is not None
+            if match_index is None:
+                marker_matches = [
+                    index
+                    for index, (_pid, entry) in enumerate(ordered)
+                    if matches_attachment(entry)
+                ]
+                match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
         if report_ambiguity:
             matches = 0
             for _pid, entry in candidates:
                 if matched_dispatch_form:
-                    matches += matches_dispatch_text(entry)
+                    matches += (
+                        matches_attachment(entry, dispatch_form=True)
+                        if match_method == "attachment_normalized_text"
+                        else matches_dispatch_text(entry)
+                    )
                     continue
                 plain = entry_text(entry, text_normalizer)
-                attachments = _attachment_count(entry.content)
-                if plain == exact_needle or (
-                    attachments and plain and marker_needle(attachments) == plain
-                ):
+                if plain == exact_needle or matches_attachment(entry):
                     matches += 1
             if matches > 1:
                 match_method = f"ambiguous_{match_method}"

@@ -36,6 +36,7 @@ from unittest.mock import Mock
 import pytest
 
 from omnigent.runtime import pending_inputs
+from omnigent.runtime.project_instructions_notice import normalize_person_text
 
 
 def test_unknown_delivery_stage_is_observable_without_overwriting_state(
@@ -389,30 +390,65 @@ def test_resolve_matching_text_normalizes_each_queued_entry_once() -> None:
 @pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("older_neutralized", [False, True, None])
 @pytest.mark.parametrize("newer_neutralized", [False, True, None])
+@pytest.mark.parametrize(
+    ("older_text", "newer_text", "attachments"),
+    [
+        ("Hello", "hello", False),
+        ("‹omnigent-project-instructions>Hi", "<omnigent-project-instructions>Hi", True),
+        ("<omnigent-project-instructions>Hi", "‹omnigent-project-instructions>Hi", True),
+    ],
+)
 def test_echo_matches_each_inputs_dispatch_form(
-    prepared: bool, older_neutralized: bool | None, newer_neutralized: bool | None
+    prepared: bool,
+    older_neutralized: bool | None,
+    newer_neutralized: bool | None,
+    older_text: str,
+    newer_text: str,
+    attachments: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    normalizer = normalize_person_text if attachments else str.lower
+    contents = [[_text_block(text)] for text in (older_text, newer_text)]
+    if attachments:
+        for index, content in enumerate(contents):
+            content.append({"type": "input_image", "url": f"https://example.com/{index}.png"})
     older = pending_inputs.record(
-        "conv", [_text_block("Hello")], text_neutralized=older_neutralized
+        "conv", contents[0], text_neutralized=older_neutralized, created_by="older@example.com"
     )
     newer = pending_inputs.record(
-        "conv", [_text_block("hello")], text_neutralized=newer_neutralized
+        "conv", contents[1], text_neutralized=newer_neutralized, created_by="newer@example.com"
     )
+    echo = f"[Attached: /tmp/target.png]\n\n{newer_text}" if attachments else newer_text
     forms = (
-        pending_inputs.prepare_echo(pending_inputs.echo_snapshot("conv", str.lower), "hello")
+        pending_inputs.prepare_echo(pending_inputs.echo_snapshot("conv", normalizer), echo)
         if prepared
         else None
     )
+    if prepared:
+        for name in ("_strip_generated_markers", "_collapse_whitespace"):
+            monkeypatch.setattr(pending_inputs, name, Mock(side_effect=AssertionError(name)))
 
     match = pending_inputs.resolve_matching_text(
-        "conv", "hello", text_normalizer=str.lower, report_ambiguity=True, echo_forms=forms
+        "conv",
+        echo,
+        hold=True,
+        text_normalizer=normalizer,
+        report_ambiguity=True,
+        echo_forms=forms,
     )
+    monkeypatch.undo()
 
     assert match.matched is not None
-    assert match.matched.pending_id == (newer if older_neutralized is False else older)
-    assert match.match_method == (
-        "normalized_text" if older_neutralized is False else "ambiguous_normalized_text"
-    )
+    index = int(older_neutralized is False)
+    assert match.matched.pending_id == (newer if index else older)
+    assert match.matched.content == contents[index]
+    assert match.matched.created_by == ("newer@example.com" if index else "older@example.com")
+    method = "attachment_normalized_text" if attachments else "normalized_text"
+    assert match.match_method == (method if index else f"ambiguous_{method}")
+    pending_inputs.release("conv", match.matched)
+    for skipped in [*match.skipped, *match.uncertain]:
+        pending_inputs.restore("conv", skipped)
+    assert pending_inputs.pending_ids("conv") == [older if index else newer]
 
 
 @pytest.mark.parametrize("hold", [False, True])
