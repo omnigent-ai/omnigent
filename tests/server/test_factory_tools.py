@@ -372,6 +372,17 @@ async def test_tools_call_the_board_in_process_as_the_session(
     }
     assert "source_ticket_id" not in json.dumps(create_schema)
     assert "follow_up_for" not in json.dumps(create_schema)
+    # Tool discovery preserves the structured-ask examples from the edit model.
+    update_schema = next(
+        tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_update"
+    )["inputSchema"]["properties"]
+    assert update_schema["add_labels"]["examples"] == [
+        [{"key": "needs-human", "value": "Choose the wording"}]
+    ]
+    assert update_schema["comment"]["examples"] == [
+        "@owner@example.com Which wording should we use? Waiting: release notes. "
+        "Meanwhile: review the tests."
+    ]
     failed, follow_up = await _call(
         client, agent, "ticket_create", title="Follow-up", source_ticket_id=ticket["id"]
     )
@@ -440,9 +451,16 @@ async def test_ticket_events_pages_since_position(
     [
         ("ticket_create", {"title": "Receipt"}),
         ("ticket_update", {"title": "Receipt renamed"}),
+        (
+            "ticket_update",
+            {
+                "add_labels": [{"key": "needs-human"}],
+                "comment": f"@{ALICE} Which wording should we use?",
+            },
+        ),
         ("ticket_comment", {"text": "Checked the receipt."}),
     ],
-    ids=["create", "update", "comment"],
+    ids=["create", "update", "update-ask", "comment"],
 )
 async def test_write_tools_return_a_receipt_without_the_ticket_body(
     client_for: Any,  # noqa: F811
@@ -473,6 +491,13 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
         assert {"id", "position"} <= result["comment"].keys(), result
     failed, full = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
     assert not failed and full["description"] == body, full
+    # Update receipts expose routing from the write without returning the question text.
+    if tool == "ticket_update":
+        if "add_labels" in arguments:
+            assert receipt["ask"] == {"reason": "question", "responders": [ALICE]}
+            assert receipt["ask"] == {key: full["ask"][key] for key in ("reason", "responders")}
+        else:
+            assert receipt["ask"] is None
 
 
 async def test_tools_use_session_authority_independently_of_the_askers_grant(
