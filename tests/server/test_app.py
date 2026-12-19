@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Awaitable, Callable
+import sys
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -80,6 +81,65 @@ def test_server_version_reads_version_constant() -> None:
     from omnigent.version import VERSION
 
     assert server_app._server_version() == VERSION
+
+
+@pytest.fixture
+def restore_switch_interval() -> Iterator[None]:
+    """Put the interpreter's switch interval back, whatever the code under test did to it."""
+    original = sys.getswitchinterval()
+    yield
+    sys.setswitchinterval(original)
+
+
+@pytest.mark.usefixtures("restore_switch_interval")
+@pytest.mark.parametrize("setting", ["fast", "nan", "0.09", "5.1"])
+def test_switch_interval_setting_outside_its_range_is_reported_and_ignored(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, setting: str
+) -> None:
+    """A value that is not a number from 0.1 to 5 ms changes nothing and logs one error."""
+    monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", setting)
+    before = sys.getswitchinterval()
+
+    with caplog.at_level(logging.ERROR, logger=server_app.__name__):
+        assert server_app._apply_gil_switch_interval() is None
+
+    assert sys.getswitchinterval() == before
+    (message,) = [record.getMessage() for record in caplog.records]
+    assert "OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS" in message
+    assert repr(setting) in message
+
+
+@pytest.mark.usefixtures("restore_switch_interval")
+@pytest.mark.parametrize("setting", [None, " "])
+def test_unset_or_blank_switch_interval_setting_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, setting: str | None
+) -> None:
+    """With the setting unset or only whitespace, nothing changes and nothing is reported."""
+    if setting is None:
+        monkeypatch.delenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", setting)
+    before = sys.getswitchinterval()
+
+    with caplog.at_level(logging.ERROR, logger=server_app.__name__):
+        assert server_app._apply_gil_switch_interval() is None
+
+    assert sys.getswitchinterval() == before
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("setting", ["0.1", "5"])
+def test_switch_interval_setting_takes_effect_at_both_ends_of_its_range(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    """The interpreter reports the interval that was asked for, not a rounded one."""
+    monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", setting)
+    before = sys.getswitchinterval()
+    try:
+        assert server_app._apply_gil_switch_interval() == before
+        assert sys.getswitchinterval() == pytest.approx(float(setting) / 1000)
+    finally:
+        sys.setswitchinterval(before)
 
 
 @pytest.mark.asyncio
