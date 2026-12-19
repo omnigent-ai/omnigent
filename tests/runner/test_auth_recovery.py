@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 from itertools import pairwise
 from types import SimpleNamespace
 
@@ -209,13 +210,16 @@ def test_only_an_unauthenticated_response_counts_as_refused_credentials(
     assert credential_rejections.refuses_credentials(response) is refused
 
 
-def test_runner_entry_run_as_main_shares_the_credential_tracker() -> None:
+def test_runner_entry_run_as_main_shares_the_credential_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A direct-spawned runner runs ``_entry`` as ``__main__``, beside the imported module."""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("_runner_entry_as_main", _entry.__file__)
     assert spec is not None and spec.loader is not None
     as_main = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, as_main)
     spec.loader.exec_module(as_main)
 
     assert as_main.credential_rejections is _entry.credential_rejections
