@@ -9,6 +9,7 @@ from omnigent.native.failure_telemetry import (
     failure_log_attributes,
     normalize_failure_context,
     provider_error_context_from_text,
+    terminal_failure_context,
 )
 
 
@@ -158,3 +159,71 @@ def test_quoted_credentials_are_redacted_before_any_clipping(field: str) -> None
     value = 'password="first ' + "synthetic-credential-fragment " * 200 + '"'
     context = normalize_failure_context({field: value})
     assert context[field] == 'password="[REDACTED]"'
+
+
+_TERMINAL_CONTEXT = {
+    "terminal_failure_context_version": 1,
+    "terminal_failure_provenance": "required_terminal_exit_event",
+    "terminal_failure_raw_exit_status": 134,
+    "terminal_failure_instance_id": "b" * 32,
+    "terminal_failure_launch_id": "c" * 32,
+}
+
+
+@pytest.mark.parametrize("status", [0, 1, 129, 134, -15, -(2**31), 2**31 - 1, None])
+def test_terminal_context_preserves_raw_status_without_inferred_provider_fields(
+    status: int | None,
+) -> None:
+    payload = {**_TERMINAL_CONTEXT, "terminal_failure_raw_exit_status": status}
+    expected = dict(payload)
+    if status is None:
+        expected.pop("terminal_failure_raw_exit_status")
+    assert normalize_failure_context(payload) == expected
+    assert terminal_failure_context(payload) == expected
+    assert failure_log_attributes(payload) == {key: str(value) for key, value in expected.items()}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("terminal_failure_context_version", True),
+        ("terminal_failure_context_version", 2),
+        ("terminal_failure_provenance", "other"),
+        ("terminal_failure_raw_exit_status", True),
+        ("terminal_failure_raw_exit_status", "134"),
+        ("terminal_failure_raw_exit_status", 2**31),
+        ("terminal_failure_raw_exit_status", -(2**31) - 1),
+        ("terminal_failure_instance_id", "private terminal data"),
+        ("terminal_failure_launch_id", "c" * 33),
+        ("terminal_failure_launch_id", "C" * 32),
+    ],
+)
+def test_terminal_context_rejects_malformed_evidence(key: str, value: object) -> None:
+    expected = dict(_TERMINAL_CONTEXT)
+    if key in {"terminal_failure_context_version", "terminal_failure_provenance"}:
+        expected.clear()
+    else:
+        expected.pop(key)
+    assert normalize_failure_context({**_TERMINAL_CONTEXT, key: value}) == expected
+
+
+def test_terminal_context_leaves_canonical_and_provider_attribution_unchanged() -> None:
+    native = {"native_model": "test-model", "http_status": 400}
+    payload = {
+        **native,
+        **_TERMINAL_CONTEXT,
+        "signal": "SIGHUP",
+        "phase": "idle",
+        "response_id": "forged",
+        "runner_id": "forged",
+        "pane": "private terminal data",
+    }
+    before = dict(payload)
+    assert terminal_failure_context(payload) == _TERMINAL_CONTEXT
+    combined = failure_log_attributes(payload)
+    assert payload == before
+    assert {key: value for key, value in combined.items() if key not in _TERMINAL_CONTEXT} == (
+        failure_log_attributes(native)
+    )
+    assert "private terminal data" not in str(combined)
+    assert not {"signal", "phase", "response_id", "runner_id", "pane"} & combined.keys()
