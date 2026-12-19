@@ -3668,7 +3668,7 @@ def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
         features="spaces,space_owner_cache",
         auth=UnifiedAuthProvider(source="oidc", oidc_config=config),
     )
-    refresh = issue_login_grant(grants, user_id=ALICE, cookie_secret=secret)
+    refresh = issue_login_grant(grants, user_id=ALICE, cookie_secret=secret).refresh_token
 
     sql_threads: list[int] = []
     before_each_statement(
