@@ -276,7 +276,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
-    from omnigent.planes.api import RoleSessions, SessionEvents, TurnDelivery
+    from omnigent.planes.api import RoleSessions, SessionEvents, TicketWrites, TurnDelivery
 
 _logger = logging.getLogger(__name__)
 
@@ -2661,6 +2661,8 @@ def create_app(
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
+    ticket_writes: "TicketWrites | None" = None,
+    ticket_writes_enabled: DeploymentGate = False,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
     chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
@@ -2741,6 +2743,8 @@ def create_app(
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
+    :param ticket_writes: Optional project-plane writer for agent ticket actions.
+    :param ticket_writes_enabled: Live deployment gate; off keeps the existing local actions.
     :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
         invoked per request and per host connection. The callable must be cheap and
         non-blocking (no network, database or filesystem work). Errors disable the
@@ -3933,7 +3937,10 @@ def create_app(
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
+            permission_store=permission_store,
             register_session_delete_hook=plane != "project",
+            ticket_writes=ticket_writes,
+            ticket_writes_enabled=ticket_writes_enabled,
             authenticated=auth_provider is not None,
             project_store=project_store,
             session_ids=lambda: (
