@@ -263,6 +263,7 @@ class DrainedInput:
     recorded_at: float | None = None
     delivery_held_at: float | None = None
     retired: bool = False
+    text_neutralized: bool = False
 
 
 @dataclass
@@ -352,6 +353,7 @@ class _Entry:
     lifecycle_response_id: str | None = None
     # Named by a project-instructions block the runner leads this input with; never logged.
     notice_token: str | None = field(default_factory=lambda: new_notice_token())
+    text_neutralized: bool = False
     retired: bool = False
     delivery_held_at: float | None = None
     # Comparable text per normalizer, so an echo doesn't renormalize every queued entry.
@@ -617,6 +619,17 @@ def has_notice_token(conversation_id: str, token: str) -> bool:
         return any(
             entry.notice_token == token for entry in _pending.get(conversation_id, {}).values()
         )
+
+
+def set_text_neutralized(conversation_id: str, pending_id: str, neutralized: bool) -> None:
+    """Remember the text form selected for this input's dispatch."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        if entry is not None:
+            entry.text_neutralized = neutralized and not (
+                _attachment_count(entry.content) == 0
+                and _is_command_entry(entry, claude_commands=True)
+            )
 
 
 def resolve_notice_token(
@@ -1045,6 +1058,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
         notice_token=drained.notice_token,
+        text_neutralized=drained.text_neutralized,
         created_at=(
             drained.created_at
             if _shell_command_text(drained.content) and drained.created_at is not None
@@ -1102,7 +1116,7 @@ class EchoForms:
     text_normalizer: Callable[[str], str]
     # Forms computed for snapshot entries that had none; stored by resolve_matching_text.
     entry_forms: dict[str, str]
-    # The un-normalized forms, compared first so a lossy normalization can't pick a twin.
+    # Raw forms distinguish inputs dispatched without neutralization.
     raw_needle: str
     raw_entry_forms: dict[str, str]
 
@@ -1283,12 +1297,18 @@ def resolve_matching_text(
         # with the entry's own text — typed marker-like text still counts.
         interrupted = [entry.interrupted for _pid, entry in ordered]
         match_index = None
-        # The raw text owns its echo first: normalizing can make distinct inputs equal.
-        raw_first = text_normalizer is not None and not shell_command
-        if raw_first:
-            raw_texts = [entry_text(entry, None) for _pid, entry in ordered]
-            match_index = _first_match(raw_texts, raw_needle, interrupted)
-            raw_first = match_index is not None
+        # Compare each input in its dispatch form before the normalized fallback.
+        if text_normalizer is not None and not shell_command:
+            dispatch_matches = [
+                index
+                for index, (_pid, entry) in enumerate(ordered)
+                if (
+                    texts[index] == exact_needle
+                    if entry.text_neutralized
+                    else entry_text(entry, None) == raw_needle
+                )
+            ]
+            match_index = _prefer_live(dispatch_matches, interrupted)
         if match_index is None:
             match_index = _first_match(texts, exact_needle, interrupted)
         match_method = "normalized_text"
@@ -1307,13 +1327,12 @@ def resolve_matching_text(
         if report_ambiguity:
             matches = 0
             for _pid, entry in candidates:
-                if raw_first:
-                    matches += entry_text(entry, None) == raw_needle
-                    continue
                 plain = entry_text(entry, text_normalizer)
                 attachments = _attachment_count(entry.content)
-                if plain == exact_needle or (
-                    attachments and plain and marker_needle(attachments) == plain
+                if (
+                    (not entry.text_neutralized and entry_text(entry, None) == raw_needle)
+                    or plain == exact_needle
+                    or (attachments and plain and marker_needle(attachments) == plain)
                 ):
                     matches += 1
             if matches > 1:
@@ -1481,6 +1500,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         native_turn_id=entry.native_turn_id,
         lifecycle_response_id=entry.lifecycle_response_id,
         notice_token=entry.notice_token,
+        text_neutralized=entry.text_neutralized,
         created_at=entry.created_at,
         recorded_at=entry.recorded_at,
         delivery_held_at=entry.delivery_held_at,

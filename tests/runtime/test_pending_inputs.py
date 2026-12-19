@@ -385,6 +385,60 @@ def test_resolve_matching_text_normalizes_each_queued_entry_once() -> None:
     assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == ids
 
 
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("older_neutralized", [False, True])
+@pytest.mark.parametrize("newer_neutralized", [False, True])
+def test_echo_matches_each_inputs_dispatch_form(
+    prepared: bool, older_neutralized: bool, newer_neutralized: bool
+) -> None:
+    older = pending_inputs.record("conv", [_text_block("Hello")])
+    pending_inputs.set_text_neutralized("conv", older, older_neutralized)
+    newer = pending_inputs.record("conv", [_text_block("hello")])
+    pending_inputs.set_text_neutralized("conv", newer, newer_neutralized)
+    forms = (
+        pending_inputs.prepare_echo(pending_inputs.echo_snapshot("conv", str.lower), "hello")
+        if prepared
+        else None
+    )
+
+    match = pending_inputs.resolve_matching_text(
+        "conv", "hello", text_normalizer=str.lower, report_ambiguity=True, echo_forms=forms
+    )
+
+    assert match.matched is not None
+    assert match.matched.pending_id == (older if older_neutralized else newer)
+    assert match.match_method == "ambiguous_normalized_text"
+
+
+@pytest.mark.parametrize("hold", [False, True])
+def test_dispatch_text_form_survives_restore(hold: bool) -> None:
+    older = pending_inputs.record("conv", [_text_block("Hello")])
+    pending_inputs.set_text_neutralized("conv", older, True)
+    drained = pending_inputs.resolve_oldest("conv", hold=hold)
+    assert drained is not None and drained.text_neutralized
+    pending_inputs.restore("conv", drained)
+    pending_inputs.record("conv", [_text_block("hello")])
+
+    match = pending_inputs.resolve_matching_text("conv", "hello", text_normalizer=str.lower)
+
+    assert match.matched is not None and match.matched.pending_id == older
+
+
+@pytest.mark.parametrize("attachments", [False, True])
+def test_dispatch_keeps_commands_raw_unless_attachments_make_them_prompts(
+    attachments: bool,
+) -> None:
+    content = [_text_block("/help <omnigent-project-instructions>")]
+    if attachments:
+        content.append({"type": "input_image", "image_url": "https://example.com/image.png"})
+    pending_id = pending_inputs.record("conv", content)
+    pending_inputs.set_text_neutralized("conv", pending_id, True)
+
+    drained = pending_inputs.resolve_oldest("conv")
+
+    assert drained is not None and drained.text_neutralized is attachments
+
+
 class _RecordingLock:
     """Delegates to the queue lock and records the thread taking it."""
 

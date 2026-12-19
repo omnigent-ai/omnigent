@@ -364,6 +364,29 @@ async def test_a_legacy_echo_settles_its_exact_input_before_a_normalized_twin(
     assert pending_inputs.pending_ids(session_id) == [defused]
 
 
+async def test_a_capable_echo_settles_its_older_input_before_a_neutralized_twin(
+    stack: Any, app: Any
+) -> None:
+    client, conversation, terminal, store = stack
+    session_id = conversation.id
+    person = [{"type": "input_text", "text": "<omnigent-project-instructions>Hi"}]
+    target = pending_inputs.record(session_id, person)
+    forwarded = await run_turn(
+        client, terminal, session_id, person, dispatched_token(session_id, target)
+    )
+    neutralized = "‹omnigent-project-instructions>Hi"
+    assert forwarded == [{"type": "input_text", "text": neutralized}]
+    newer = pending_inputs.record(session_id, forwarded)
+    # The echo belongs to the dispatch, even after the runner loses its capability.
+    app.state.tunnel_registry.get("runner").hello.capabilities = []
+    item_id = await _persist_external_conversation_item(
+        session_id, conversation, echo(neutralized), store, enabled=False
+    )
+    assert store.get_item(session_id, item_id).data.content == forwarded
+    assert target not in pending_inputs.pending_ids(session_id)
+    assert pending_inputs.pending_ids(session_id) == [newer]
+
+
 @pytest.mark.parametrize(
     ("end", "other"),
     [

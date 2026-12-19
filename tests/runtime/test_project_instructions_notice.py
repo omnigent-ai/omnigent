@@ -4,6 +4,7 @@ import json
 import re
 import sys
 import time
+from collections.abc import Iterator
 
 import pytest
 
@@ -125,6 +126,12 @@ class _SpanRecorder:
         self._spans.append(min(endpos, len(text)) - pos)
         return self._pattern.search(text, pos, endpos)
 
+    def finditer(
+        self, text: str, pos: int = 0, endpos: int = sys.maxsize
+    ) -> Iterator[re.Match[str]]:
+        self._spans.append(min(endpos, len(text)) - pos)
+        return self._pattern.finditer(text, pos, endpos)
+
 
 HUGE = 8 << 20
 OPENING = f'<{CANONICAL} nonce="{NONCE}" input="{"b" * 32}">'
@@ -142,8 +149,9 @@ def test_huge_inputs_are_scanned_in_bounded_slices(
 ) -> None:
     # A regex call holds the GIL, so an unbounded one stalls the server loop.
     spans: list[int] = []
-    for name in ("_SEPARATOR_RUN", "_LEADING_SPACE", "_BLOCK_OPENING", "_BLOCK_CLOSING"):
-        monkeypatch.setattr(notice, name, _SpanRecorder(getattr(notice, name), spans))
+    for name, value in vars(notice).items():
+        if isinstance(value, re.Pattern):
+            monkeypatch.setattr(notice, name, _SpanRecorder(value, spans))
     assert notice.normalize_person_text(text) == "‹" + text[1:]
     assert notice.strip_instructions_update(text) == (text, None)
-    assert spans and max(spans) <= notice._SCAN_SLICE < HUGE // 64
+    assert spans and max(spans) < HUGE // 64

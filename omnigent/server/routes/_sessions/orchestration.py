@@ -4012,8 +4012,8 @@ async def _persist_external_conversation_item_unlocked(
             and router is not None
             and router.runner_has_capability(conv.runner_id, CAP_PROJECT_INSTRUCTION_NOTICE)
         )
-        # Both sides are always compared defused: normalizing is idempotent, so the match
-        # holds whether or not the runner that defused the echo is still registered here.
+        # Normalized forms still match after the runner disconnects or changes capability.
+        # Each input remembers whether its dispatch also permits an exact raw match.
         text_normalizer = normalize_person_text
         echo_forms = await asyncio.to_thread(
             pending_inputs.prepare_echo,
@@ -8779,6 +8779,10 @@ def _build_native_terminal_message_event(
         queued = isinstance(pending_id, str)
         token = pending_inputs.notice_token_for(conv.id, pending_id) if queued else None
         event[PROJECT_INSTRUCTION_NOTICE_TURN_KEY] = token or ""
+    if isinstance(pending_id, str):
+        pending_inputs.set_text_neutralized(
+            conv.id, pending_id, PROJECT_INSTRUCTION_NOTICE_TURN_KEY in event
+        )
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
