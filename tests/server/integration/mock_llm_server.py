@@ -612,8 +612,8 @@ def anthropic_sse_thinking_text_response(
     text: str,
     model: str = "mock-model",
     usage: dict | None = None,
-    signature: str = "mock-signature",
     stop_reason: str = "end_turn",
+    signature: str = "mock-signature",
 ) -> str:
     """Build Anthropic Messages API SSE stream: a thinking block, then text.
 
@@ -627,9 +627,9 @@ def anthropic_sse_thinking_text_response(
     :param text: The final assistant text streamed after the thought.
     :param usage: Optional prompt-usage overrides merged into
         ``message_start`` (see :func:`anthropic_sse_text_response`).
-    :param signature: Signature attached to the thinking block.
     :param stop_reason: Terminal ``stop_reason`` for the ``message_delta``
         event (see :func:`anthropic_sse_text_response`).
+    :param signature: Signature attached to the thinking block.
     """
     msg_id = f"msg_{_uuid_mod.uuid4().hex[:12]}"
     output_tokens = max(5, len(text.split()) + len(thinking.split()))
@@ -1393,8 +1393,8 @@ async def create_message(
             qr.text,
             model=echo_model,
             usage=qr.usage,
-            signature=qr.thinking_signature,
             stop_reason=qr.stop_reason or "end_turn",
+            signature=qr.thinking_signature,
         )
     else:
         sse_body = anthropic_sse_text_response(
