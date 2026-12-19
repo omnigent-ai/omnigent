@@ -168,8 +168,14 @@ async def _drive_codex_probe_failure(base_url: str, session_id: str) -> None:
             )
             await _open_entry_models(page, "ag_codex_e2e")
 
+            await expect(page.get_by_test_id("new-chat-model-catalog-reason")).to_have_text(
+                "Couldn't load models.Try again", timeout=30_000
+            )
             await expect(
-                page.get_by_text("the codex model probe failed — see the host log", exact=True)
-            ).to_be_visible(timeout=30_000)
+                page.get_by_text("the codex model probe failed — see the host log")
+            ).to_have_count(0)
+            await expect(page.get_by_test_id("new-chat-model-check-retry")).to_be_visible(
+                timeout=30_000
+            )
         finally:
             await browser.close()
