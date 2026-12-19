@@ -944,13 +944,11 @@ class TestConstructor(unittest.TestCase):
         self.assertEqual(executor._clients, {})
         self.assertEqual(executor._crashed_sessions, {})
         self.assertFalse(executor._gateway)
-        # _extra_env carries Tool Search, foreground-only sub-agents and the
-        # default RetryPolicy's CLI env.
+        # _extra_env carries Tool Search plus the default RetryPolicy's CLI env.
         self.assertEqual(
             executor._extra_env,
             {
                 "ENABLE_TOOL_SEARCH": "true",
-                "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
                 **RetryPolicy().claude_cli.env(),
             },
         )
@@ -1281,13 +1279,12 @@ class TestConstructor(unittest.TestCase):
         with patch.dict("os.environ"):
             os.environ.pop("OMNIGENT_CLAUDE_CODE_ENTRYPOINT", None)
             executor = ClaudeSDKExecutor(gateway=False)
-        # gateway=False → no Databricks env, but Tool Search, foreground-only
-        # sub-agents and RetryPolicy CLI env are always merged in.
+        # gateway=False → no Databricks env, but Tool Search and RetryPolicy
+        # CLI env are always merged in.
         self.assertEqual(
             executor._extra_env,
             {
                 "ENABLE_TOOL_SEARCH": "true",
-                "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
                 **RetryPolicy().claude_cli.env(),
             },
         )
@@ -3506,10 +3503,9 @@ class TestStreamEventStreaming(unittest.TestCase):
             )
             # Skill remains available for configured skills; ToolSearch
             # keeps large MCP definitions deferred until they are needed;
-            # Agent spawns foreground sub-agents mirrored as child sessions.
+            # Agent spawns sub-agents mirrored as child sessions.
             self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch", "Agent"])
             self.assertEqual(query_calls[0]["env"]["ENABLE_TOOL_SEARCH"], "true")
-            self.assertEqual(query_calls[0]["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
             self.assertEqual(query_calls[0]["allowed_tools"], [])
             self.assertEqual(query_calls[1]["session_id"], "session-b")
             self.assertEqual(query_calls[2]["session_id"], "session-a")
@@ -7682,6 +7678,248 @@ async def test_denied_agent_spawn_mints_no_child() -> None:
     assert not [e for e in events if isinstance(e, SubAgentStarted | SubAgentCompleted)]
     assert [e.metadata["call_id"] for e in events if isinstance(e, ToolCallComplete)] == [
         "toolu_agent"
+    ]
+
+
+def _live_cli_sdk(outbox: asyncio.Queue, replies: list[list[object]]):
+    """Real SDK message types over one output stream, like a CLI that talks between turns.
+
+    Each query appends its scripted reply to *outbox*; the test may append
+    more output between turns, as background work does.
+    """
+    from claude_agent_sdk import types as sdk_types
+
+    class _FakeSDK(_sdk_types()):
+        AssistantMessage = sdk_types.AssistantMessage
+        UserMessage = sdk_types.UserMessage
+        SystemMessage = sdk_types.SystemMessage
+        StreamEvent = sdk_types.StreamEvent
+        ResultMessage = sdk_types.ResultMessage
+        ClaudeAgentOptions = sdk_types.ClaudeAgentOptions
+        TextBlock = sdk_types.TextBlock
+        ThinkingBlock = sdk_types.ThinkingBlock
+        ToolUseBlock = sdk_types.ToolUseBlock
+        ToolResultBlock = sdk_types.ToolResultBlock
+
+        class ClaudeSDKClient(_SDKClient):
+            async def query(self, prompt, session_id="default"):
+                for message in replies.pop(0):
+                    outbox.put_nowait(message)
+
+            async def receive_messages(self):
+                while True:
+                    yield await outbox.get()
+
+            async def receive_response(self):
+                async for message in self.receive_messages():
+                    yield message
+                    if isinstance(message, sdk_types.ResultMessage):
+                        return
+
+    return _FakeSDK
+
+
+def _background_spawn_script() -> list[object]:
+    """A turn that launches a background sub-agent which starts working at once."""
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        SystemMessage,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    spawn = ToolUseBlock(
+        id="toolu_agent",
+        name="Agent",
+        input={"description": "slow echo", "prompt": "Echo slowly.", "run_in_background": True},
+    )
+    return [
+        UserMessage(content="Start it in the background."),
+        AssistantMessage(content=[spawn], model="claude-opus-4-7"),
+        SystemMessage(
+            subtype="task_started",
+            data={"tool_use_id": "toolu_agent", "task_id": "a1", "is_backgrounded": True},
+        ),
+        UserMessage(
+            content=[
+                ToolResultBlock(
+                    tool_use_id="toolu_agent", content="Async agent launched successfully."
+                )
+            ]
+        ),
+        AssistantMessage(content=[TextBlock(text="LAUNCHED")], model="claude-opus-4-7"),
+        AssistantMessage(
+            content=[ToolUseBlock(id="toolu_sleep", name="Bash", input={"command": "sleep 5"})],
+            model="claude-haiku-4-5",
+            parent_tool_use_id="toolu_agent",
+        ),
+        _sdk_result({"input_tokens": 10, "output_tokens": 5}, num_turns=2),
+    ]
+
+
+async def _drain_turn(executor, prompt: str) -> list[object]:
+    return [
+        event async for event in executor.run_turn([{"role": "user", "content": prompt}], [], "")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_while_idle", [True, False], ids=["idle", "after_next_prompt"])
+async def test_background_agent_reports_to_its_child_and_parent_on_a_later_turn(
+    report_while_idle: bool,
+) -> None:
+    """A background sub-agent outlives its turn; its report reaches the next one.
+
+    The child stays open when the spawning turn ends. The sub-agent's later
+    work, its ``task_notification`` and the turn the CLI starts to report it
+    arrive either while the session is idle or after the next prompt is sent
+    but before the CLI echoes it. Either way the next turn closes the child,
+    shows the CLI's report ahead of its own reply, and bills both.
+    """
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        SystemMessage,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import SubAgentCompleted, SubAgentStarted, SubAgentToolCall
+
+    background_report = [
+        AssistantMessage(
+            content=[ToolUseBlock(id="toolu_cat", name="Bash", input={"command": "cat out"})],
+            model="claude-haiku-4-5",
+            parent_tool_use_id="toolu_agent",
+        ),
+        SystemMessage(
+            subtype="task_notification",
+            data={
+                "tool_use_id": "toolu_agent",
+                "task_id": "a1",
+                "status": "completed",
+                "summary": "It printed DONE.",
+            },
+        ),
+        SystemMessage(subtype="init", data={}),
+        AssistantMessage(
+            content=[
+                ToolUseBlock(
+                    id="toolu_note", name="mcp__omnigent__sys_os_read", input={"path": "out"}
+                )
+            ],
+            model="claude-opus-4-7",
+        ),
+        UserMessage(content=[ToolResultBlock(tool_use_id="toolu_note", content="DONE")]),
+        AssistantMessage(
+            content=[TextBlock(text="The background agent printed DONE.")],
+            model="claude-opus-4-7",
+        ),
+        _sdk_result({"input_tokens": 100, "output_tokens": 7}, num_turns=1),
+    ]
+    next_reply = [
+        UserMessage(content="And now?"),
+        AssistantMessage(content=[TextBlock(text="SECOND")], model="claude-opus-4-7"),
+        _sdk_result({"input_tokens": 20, "output_tokens": 3}, num_turns=1),
+    ]
+    outbox: asyncio.Queue = asyncio.Queue()
+    replies = [
+        _background_spawn_script(),
+        next_reply if report_while_idle else [*background_report, *next_reply],
+    ]
+    executor = ClaudeSDKExecutor()
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_live_cli_sdk(outbox, replies),
+    ):
+        first = await _drain_turn(executor, "Start it in the background.")
+        if report_while_idle:
+            for message in background_report:
+                outbox.put_nowait(message)
+            while not outbox.empty():
+                await asyncio.sleep(0)
+        second = await _drain_turn(executor, "And now?")
+    await executor.close()
+
+    assert [type(e).__name__ for e in first if type(e).__name__.startswith("SubAgent")] == [
+        "SubAgentStarted",
+        "SubAgentToolCall",
+    ]
+    assert isinstance(first[-1], TurnComplete)
+    assert first[-1].response == "LAUNCHED"
+
+    assert [e for e in second if type(e).__name__.startswith("SubAgent")] == [
+        SubAgentStarted(child_key="toolu_agent", title="slow echo", task=""),
+        SubAgentToolCall(
+            child_key="toolu_agent", call_id="toolu_cat", name="Bash", args={"command": "cat out"}
+        ),
+        SubAgentCompleted(child_key="toolu_agent", ok=True, summary="It printed DONE."),
+    ]
+    turn = second[-1]
+    assert isinstance(turn, TurnComplete)
+    assert turn.response == "The background agent printed DONE.\n\nSECOND"
+    assert turn.usage is not None
+    assert (turn.usage["input_tokens"], turn.usage["output_tokens"]) == (120, 10)
+    # The CLI's own turn called an Omnigent tool. Made while idle, the call was
+    # refused and never dispatched, so its id must not wait for a dispatch.
+    [request] = [e for e in second if isinstance(e, ToolCallRequest)]
+    assert request.metadata == {"call_id": "toolu_note", "internally_executed": report_while_idle}
+
+
+@pytest.mark.asyncio
+async def test_omnigent_tools_are_refused_to_background_work_between_turns() -> None:
+    """Between turns no turn can record or answer an Omnigent tool call."""
+    from omnigent.inner.claude_sdk_executor import _IDLE_OMNIGENT_TOOL_ERROR, _ClaudeClientState
+
+    executor = _default_executor()
+    executor._tool_executor = AsyncMock(return_value={"ok": True})
+    options = SimpleNamespace()
+    state = _ClaudeClientState(client=SimpleNamespace(options=options), model=None)
+    executor._clients["s1"] = state
+    run_tool = executor._query_tool_executor("s1", [options])
+
+    assert await run_tool("sys_os_read", {"path": "a"}) == {"ok": True}
+    state.idle = True
+    assert await run_tool("sys_os_read", {"path": "a"}) == {
+        "error": _IDLE_OMNIGENT_TOOL_ERROR,
+        "blocked": True,
+    }
+    executor._tool_executor.assert_awaited_once()
+
+
+def test_spawn_mirror_reopens_a_resumed_background_child_and_fails_it_when_abandoned() -> None:
+    """A background child can finish, resume and finish again; a lost CLI fails it."""
+    from claude_agent_sdk.types import ToolUseBlock
+
+    from omnigent.inner.claude_sdk_executor import _AgentSpawnMirror
+    from omnigent.inner.executor import SubAgentCompleted, SubAgentStarted
+
+    mirror = _AgentSpawnMirror()
+    mirror.note_spawn(ToolUseBlock(id="t1", name="Agent", input={"prompt": "p"}))
+    mirror.mark_background("t1")
+    assert mirror.subagent_events("t1", []) == [
+        SubAgentStarted(child_key="t1", title="Sub-agent", task="p")
+    ]
+    assert mirror.end_turn() == []
+    done = {"tool_use_id": "t1", "status": "completed", "summary": "first"}
+    assert mirror.notification(done) == [
+        SubAgentStarted(child_key="t1", title="Sub-agent", task=""),
+        SubAgentCompleted(child_key="t1", ok=True, summary="first"),
+    ]
+    assert mirror.notification(done) == []
+    # Resumed by its own background shell finishing, then stopped.
+    assert [type(e) for e in mirror.subagent_events("t1", [])] == []
+    stopped = {"tool_use_id": "t1", "status": "stopped", "summary": "second"}
+    assert mirror.notification(stopped) == [
+        SubAgentCompleted(child_key="t1", ok=False, summary="second")
+    ]
+    mirror.subagent_events("t1", [])
+    assert [(e.child_key, e.ok) for e in mirror.abandon() if isinstance(e, SubAgentCompleted)] == [
+        ("t1", False)
     ]
 
 

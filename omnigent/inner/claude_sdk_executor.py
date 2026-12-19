@@ -167,9 +167,6 @@ logger = logging.getLogger(__name__)
 _GATEWAY_AUTH_REFRESH_MS = 900_000
 _CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH"
 _CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
-# A background sub-agent reports after the turn ends, when no turn reads the CLI's
-# output, so its result would never reach the parent. Keep spawns in the foreground.
-_CLAUDE_CODE_DISABLE_BACKGROUND_TASKS_ENV = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
 # Claude Code floors a thinking budget at this size and requires max_tokens above it.
 _CLAUDE_CODE_MIN_THINKING_BUDGET_TOKENS = 1024
 
@@ -419,6 +416,7 @@ class _ClaudeClient(Protocol):
     # as ``Any`` so the caller can ``isinstance``-narrow onto the SDK's
     # real types via ``_ClaudeSDK`` below without needing a union here.
     def receive_response(self) -> AsyncIterator[Any]: ...  # type: ignore[explicit-any]
+    def receive_messages(self) -> AsyncIterator[Any]: ...  # type: ignore[explicit-any]
 
 
 class _StreamEventObj(Protocol):
@@ -1397,6 +1395,13 @@ class _ClaudeClientState:
     safety_check_retried_ids: set[str] = field(default_factory=set)
     # Why the query was stopped after the safety-check retries ran out.
     safety_check_failure: str | None = None
+    # The CLI ran a background task, so it can talk between turns and start
+    # turns of its own; each later turn starts at the echo of its own prompt.
+    background_seen: bool = False
+    # Reads the CLI between turns once ``background_seen``.
+    idle_pump: _IdlePump | None = None
+    # No Omnigent turn is running, so no turn can dispatch Omnigent tools.
+    idle: bool = False
 
 
 def _safety_check_error(
@@ -1657,6 +1662,10 @@ _OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
 # Permission modes in which Omnigent's tools are pre-approved (``allowed_tools``), so the
 # CLI asks no consent for them.
 _OMNIGENT_TOOLS_PREAPPROVED_MODES = ("auto", "bypassPermissions")
+_IDLE_OMNIGENT_TOOL_ERROR = (
+    "Omnigent tools are unavailable to background work while the session is idle; "
+    "use Claude Code's own tools, or report back and let the next turn make this call."
+)
 
 
 class _RelayConsents:
@@ -1700,18 +1709,21 @@ class _RelayConsents:
         return False
 
 
-def _tool_call_metadata(tool_block: _ToolUseBlockObj) -> dict[str, object]:
+def _tool_call_metadata(
+    tool_block: _ToolUseBlockObj, *, while_idle: bool = False
+) -> dict[str, object]:
     """Metadata for a ``ToolCallRequest``: its ``call_id``, and whether the CLI runs it.
 
     A call the CLI runs itself is marked ``internally_executed`` so the
     executor adapter keeps its id out of the dispatch-correlation queue.
     Otherwise the id is never consumed, and every later Omnigent tool
     dispatch in the turn pairs with the previous call's id, which records
-    each call twice under mismatched ids.
+    each call twice under mismatched ids. A call made between turns
+    (*while_idle*) was never dispatched, so it is marked the same way.
     """
     return {
         "call_id": tool_block.id,
-        "internally_executed": not tool_block.name.startswith(_OMNIGENT_MCP_PREFIX),
+        "internally_executed": while_idle or not tool_block.name.startswith(_OMNIGENT_MCP_PREFIX),
     }
 
 
@@ -1728,17 +1740,35 @@ def _tool_result_text(content: object) -> str:
     )
 
 
+@dataclass
+class _AgentSpawn:
+    """One Claude Code ``Agent`` spawn and the child session that mirrors it."""
+
+    title: str
+    task: str
+    # Runs past the spawning turn and reports through ``task_notification``.
+    background: bool = False
+    # The child exists; later output re-binds it with an empty task.
+    minted: bool = False
+
+
 class _AgentSpawnMirror:
-    """Mirrors Claude Code ``Agent`` spawns into Omnigent child sessions, for one turn.
+    """Mirrors Claude Code ``Agent`` spawns into Omnigent child sessions.
 
     A main-thread ``Agent`` call registers the spawn. The sub-agent's first own
     message (``parent_tool_use_id`` naming that call) starts the child, so a
-    spawn the router denies mints nothing. The ``Agent`` result completes it.
+    spawn the router denies mints nothing. A foreground spawn completes with
+    its ``Agent`` result; a background one with its ``task_notification``, which
+    can arrive in a later turn. Lives as long as the CLI that runs the spawns.
     """
 
-    def __init__(self) -> None:
-        self._spawns: dict[str, tuple[str, str]] = {}
-        self._started: set[str] = set()
+    def __init__(self, owner: object = None) -> None:
+        self.owner = owner
+        self._spawns: dict[str, _AgentSpawn] = {}
+        self._running: set[str] = set()
+        # Children started in the current turn's event stream: the runner
+        # addresses a child only after a start event in the same stream.
+        self._announced: set[str] = set()
 
     def note_spawn(self, tool_block: _ToolUseBlockObj) -> None:
         """Register a main-thread tool call when it is an ``Agent`` spawn."""
@@ -1754,21 +1784,37 @@ class _AgentSpawnMirror:
             "Sub-agent",
         )
         prompt = tool_input.get("prompt")
-        self._spawns[tool_block.id] = (title, prompt if isinstance(prompt, str) else "")
+        self._spawns[tool_block.id] = _AgentSpawn(
+            title=title,
+            task=prompt if isinstance(prompt, str) else "",
+            background=tool_input.get("run_in_background") is True,
+        )
 
     def owns(self, parent_tool_use_id: str) -> bool:
-        """Whether *parent_tool_use_id* names a spawn registered this turn."""
+        """Whether *parent_tool_use_id* names a registered spawn."""
         return parent_tool_use_id in self._spawns
+
+    def mark_background(self, tool_use_id: object) -> None:
+        """Record that the CLI runs a spawn in the background (``task_started``)."""
+        spawn = self._spawns.get(tool_use_id) if isinstance(tool_use_id, str) else None
+        if spawn is not None:
+            spawn.background = True
+
+    def _announce(self, call_id: str) -> list[ExecutorEvent]:
+        spawn = self._spawns[call_id]
+        self._running.add(call_id)
+        if call_id in self._announced:
+            return []
+        self._announced.add(call_id)
+        task = "" if spawn.minted else spawn.task
+        spawn.minted = True
+        return [SubAgentStarted(child_key=call_id, title=spawn.title, task=task)]
 
     def subagent_events(
         self, parent_tool_use_id: str, tool_blocks: list[_ToolUseBlockObj]
     ) -> list[ExecutorEvent]:
         """Child-session events for one sub-agent message: its start, then its tool calls."""
-        events: list[ExecutorEvent] = []
-        if parent_tool_use_id not in self._started:
-            self._started.add(parent_tool_use_id)
-            title, task = self._spawns[parent_tool_use_id]
-            events.append(SubAgentStarted(child_key=parent_tool_use_id, title=title, task=task))
+        events = self._announce(parent_tool_use_id)
         events.extend(
             SubAgentToolCall(
                 child_key=parent_tool_use_id,
@@ -1780,31 +1826,182 @@ class _AgentSpawnMirror:
         )
         return events
 
-    def completion(self, result_block: _ToolResultBlockObj) -> SubAgentCompleted | None:
-        """The child's completion for an ``Agent`` result, or ``None`` if it never started."""
-        call_id = result_block.tool_use_id
-        self._spawns.pop(call_id, None)
-        if call_id not in self._started:
-            return None
-        self._started.discard(call_id)
-        return SubAgentCompleted(
-            child_key=call_id,
+    def _complete(self, call_id: str, *, ok: bool, summary: str) -> list[ExecutorEvent]:
+        if call_id not in self._running:
+            return []
+        events = self._announce(call_id)
+        self._running.discard(call_id)
+        events.append(SubAgentCompleted(child_key=call_id, ok=ok, summary=summary))
+        return events
+
+    def completion(self, result_block: _ToolResultBlockObj) -> list[ExecutorEvent]:
+        """The child's completion for a foreground ``Agent`` result.
+
+        A background spawn's result only acknowledges the launch.
+        """
+        spawn = self._spawns.get(result_block.tool_use_id)
+        if spawn is None or spawn.background:
+            return []
+        return self._complete(
+            result_block.tool_use_id,
             ok=not result_block.is_error,
             summary=_tool_result_text(result_block.content),
         )
 
-    def unfinished(self) -> list[SubAgentCompleted]:
-        """Failed completions for children whose ``Agent`` call got no result this turn."""
-        events = [
-            SubAgentCompleted(
-                child_key=call_id,
-                ok=False,
-                summary="The sub-agent stopped when its parent's turn ended.",
-            )
-            for call_id in sorted(self._started)
-        ]
-        self._started.clear()
+    def notification(self, data: Mapping[str, object]) -> list[ExecutorEvent]:
+        """The child's completion for a ``task_notification`` about its spawn."""
+        call_id = data.get("tool_use_id")
+        if not isinstance(call_id, str) or call_id not in self._spawns:
+            return []
+        summary = data.get("summary")
+        return self._complete(
+            call_id,
+            ok=data.get("status") == "completed",
+            summary=summary if isinstance(summary, str) else "",
+        )
+
+    def end_turn(self) -> list[ExecutorEvent]:
+        """Fail foreground children left without a result; background ones keep running."""
+        events: list[ExecutorEvent] = []
+        for call_id in sorted(self._running):
+            if not self._spawns[call_id].background:
+                events += self._complete(
+                    call_id,
+                    ok=False,
+                    summary="The sub-agent stopped when its parent's turn ended.",
+                )
+        self._announced.clear()
         return events
+
+    def abandon(self) -> list[ExecutorEvent]:
+        """Fail every running child, once the CLI that ran them is gone."""
+        events: list[ExecutorEvent] = []
+        for call_id in sorted(self._running):
+            events += self._complete(
+                call_id,
+                ok=False,
+                summary="The sub-agent stopped when its Claude Code session ended.",
+            )
+        self._announced.clear()
+        return events
+
+
+class _IdlePump:
+    """Reads a CLI's output between turns, for the next turn to process first.
+
+    Background tasks keep the CLI talking after a turn ends: sub-agent output,
+    ``task_notification`` and the turn the CLI starts itself to report them.
+    Unread, that output would fill the SDK's bounded buffer, stall the CLI's
+    hook and tool requests behind it, and be taken by the next turn as its
+    own reply. Stopping hands over the read in flight instead of cancelling it,
+    so no message is lost.
+    """
+
+    def __init__(self, client: _ClaudeClient) -> None:
+        self.messages: list[object] = []
+        self._source: AsyncIterator[object] = client.receive_messages()
+        self._pending: asyncio.Future[object] | None = None
+        self._stopping = asyncio.Event()
+        self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        stop = asyncio.ensure_future(self._stopping.wait())
+        try:
+            while True:
+                if self._pending is None:
+                    self._pending = asyncio.ensure_future(anext(self._source))
+                done, _ = await asyncio.wait(
+                    {self._pending, stop}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if self._pending not in done:
+                    return
+                read, self._pending = self._pending, None
+                try:
+                    self.messages.append(read.result())
+                except StopAsyncIteration:
+                    return
+                except Exception:
+                    logger.warning("Claude SDK idle read failed", exc_info=True)
+                    return
+        finally:
+            stop.cancel()
+
+    async def stop(self) -> tuple[list[object], asyncio.Future[object] | None]:
+        """Stop reading; return the buffered messages and the read still in flight."""
+        self._stopping.set()
+        await self._task
+        return self.messages, self._pending
+
+    def cancel(self) -> None:
+        """Stop reading at once, for a client being closed, from any loop or thread."""
+        loop = self._task.get_loop()
+        if loop.is_closed():
+            return
+        try:
+            same_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            same_loop = False
+        if same_loop:
+            self._cancel_now()
+        else:
+            loop.call_soon_threadsafe(self._cancel_now)
+
+    def _cancel_now(self) -> None:
+        self._task.cancel()
+        if self._pending is not None:
+            self._pending.cancel()
+
+
+async def _turn_message_stream(
+    client: _ClaudeClient,
+    idle_messages: list[object],
+    idle_read: asyncio.Future[object] | None,
+    result_type: type,
+) -> AsyncIterator[object]:
+    """One turn's messages: what the CLI wrote while idle, then its live output.
+
+    Continues past a ``ResultMessage`` only when the reader keeps pulling, which
+    it does for a turn the CLI started itself before echoing this turn's prompt.
+    """
+    for message in idle_messages:
+        yield message
+    if idle_read is not None:
+        try:
+            yield await idle_read
+        except StopAsyncIteration:
+            return
+    while True:
+        last: object = None
+        async for message in client.receive_response():
+            last = message
+            yield message
+        if not isinstance(last, result_type):
+            return
+
+
+def _is_prompt_echo(message: _UserMessageObj, tool_result_type: type) -> bool:
+    """Whether a main-thread user message is the CLI's echo of a prompt, not a tool result.
+
+    With ``--replay-user-messages`` the CLI echoes each prompt when it starts on
+    it, after any turn it started itself to report background work.
+    """
+    if getattr(message, "parent_tool_use_id", None) is not None:
+        return False
+    content = message.content
+    if isinstance(content, str):
+        return True
+    return isinstance(content, list) and not any(
+        isinstance(block, tool_result_type) for block in content
+    )
+
+
+def _add_usage(total: dict[str, int], usage: object) -> None:
+    """Add a ``ResultMessage.usage``'s token counts into *total*."""
+    if not isinstance(usage, dict):
+        return
+    for key, value in usage.items():
+        if isinstance(value, int) and not isinstance(value, bool):
+            total[key] = total.get(key, 0) + value
 
 
 def _mark_mcp_error(response: McpResponse) -> McpResponse:
@@ -3053,6 +3250,8 @@ class ClaudeSDKExecutor(Executor):
         self._tool_retry_notifier: ToolRetryNotifier | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
+        # Agent spawns per session, kept across turns for background sub-agents.
+        self._agent_spawns: dict[str, _AgentSpawnMirror] = {}
         self._pending_framework_context: dict[str, str] = {}
         # Session keys whose Claude harness process crashed and must not be reused.
         self._crashed_sessions: dict[str, str] = {}
@@ -3103,7 +3302,6 @@ class ClaudeSDKExecutor(Executor):
                 )
             self._extra_env.update(gateway_env)
         self._extra_env[_CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV] = "true"
-        self._extra_env[_CLAUDE_CODE_DISABLE_BACKGROUND_TASKS_ENV] = "1"
         if entrypoint := os.environ.get("OMNIGENT_CLAUDE_CODE_ENTRYPOINT"):
             self._extra_env["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
 
@@ -3619,6 +3817,8 @@ class ClaudeSDKExecutor(Executor):
         state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
+        if state.idle_pump is not None:
+            state.idle_pump.cancel()
         try:
             await self._disconnect_client_state(session_key, state)
         finally:
@@ -3682,6 +3882,8 @@ class ClaudeSDKExecutor(Executor):
         state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
+        if state.idle_pump is not None:
+            state.idle_pump.cancel()
         # Close in the background: an await here runs under an in-flight
         # cancellation and could itself be cancelled, leaking the CLI process.
         task = asyncio.create_task(self._force_close_evicted_client(state))
@@ -4244,6 +4446,9 @@ class ClaudeSDKExecutor(Executor):
                 return {"error": "This Claude Code session has ended.", "blocked": True}
             if state.safety_check_failure is not None:
                 return {"error": state.safety_check_failure, "blocked": True}
+            if state.idle:
+                # Background work between turns: no turn records or answers the call.
+                return {"error": _IDLE_OMNIGENT_TOOL_ERROR, "blocked": True}
             return await tool_executor(name, arguments)
 
         return run_tool
@@ -5093,7 +5298,6 @@ class ClaudeSDKExecutor(Executor):
         # Track in-flight tool calls so we can emit ToolCallComplete
         # with the tool name and duration when results arrive.
         pending_tools: dict[str, tuple[str, float]] = {}  # id → (name, start_mono)
-        agent_spawns = _AgentSpawnMirror()
 
         # Track whether we've received any StreamEvent messages.
         # When True, we skip text/tool events from AssistantMessage to
@@ -5207,6 +5411,28 @@ class ClaudeSDKExecutor(Executor):
             client_state.safety_check_denied_keys.clear()
             client_state.safety_check_retried_ids.clear()
             client_state.safety_check_failure = None
+        # Output the CLI wrote between turns is this turn's to report, first.
+        idle_messages: list[object] = []
+        idle_read: asyncio.Future[object] | None = None
+        if client_state.idle_pump is not None:
+            idle_messages, idle_read = await client_state.idle_pump.stop()
+            client_state.idle_pump = None
+        client_state.idle = False
+        idle_message_ids = {id(message) for message in idle_messages}
+        # Until the CLI echoes this turn's prompt, its output belongs to turns it
+        # started itself to report background work.
+        background_phase = client_state.background_seen
+        background_usage: dict[str, int] = {}
+        turn_result_seen = False
+        agent_spawns = self._agent_spawns.get(session_key)
+        abandoned_spawns: list[ExecutorEvent] = []
+        if agent_spawns is None or agent_spawns.owner is not client_state:
+            if agent_spawns is not None:
+                abandoned_spawns = agent_spawns.abandon()
+            agent_spawns = _AgentSpawnMirror(owner=client_state)
+            self._agent_spawns[session_key] = agent_spawns
+        for spawn_done in abandoned_spawns:
+            yield spawn_done
         try:
             try:
                 sdk_prompt: str | AsyncIterator[_JsonObject]
@@ -5226,9 +5452,13 @@ class ClaudeSDKExecutor(Executor):
                 ) from exc
             if client_state is not None:
                 client_state.interruption_marker_pending = False
-            message_stream = client.receive_response()
+            message_stream = _turn_message_stream(
+                client, idle_messages, idle_read, sdk.ResultMessage
+            )
             try:
                 while True:
+                    if turn_result_seen:
+                        break
                     next_task = asyncio.ensure_future(anext(message_stream))
                     idle_seconds = 0.0
                     try:
@@ -5254,6 +5484,7 @@ class ClaudeSDKExecutor(Executor):
                         message = next_task.result()
                     except StopAsyncIteration:
                         break
+                    while_idle = id(message) in idle_message_ids
                     if isinstance(message, _StreamEvent):
                         got_stream_events = True
                         stream_evt = cast(_StreamEventObj, message)
@@ -5375,8 +5606,11 @@ class ClaudeSDKExecutor(Executor):
                                     yield subagent_event
                             for tool_block in tool_blocks:
                                 # Omnigent tools dispatch through this turn, which
-                                # pairs each dispatch with an observed call id.
-                                if tool_block.name.startswith(_OMNIGENT_MCP_PREFIX):
+                                # pairs each dispatch with an observed call id. One
+                                # made between turns was refused, never dispatched.
+                                if not while_idle and tool_block.name.startswith(
+                                    _OMNIGENT_MCP_PREFIX
+                                ):
                                     pending_tools[tool_block.id] = (
                                         tool_block.name,
                                         time.monotonic(),
@@ -5436,7 +5670,9 @@ class ClaudeSDKExecutor(Executor):
                                         # with the matching
                                         # :class:`ToolCallComplete`
                                         # by call_id.
-                                        metadata=_tool_call_metadata(tool_block),
+                                        metadata=_tool_call_metadata(
+                                            tool_block, while_idle=while_idle
+                                        ),
                                     )
                         else:
                             # No streaming — emit events from the full message.
@@ -5467,13 +5703,23 @@ class ClaudeSDKExecutor(Executor):
                                     yield ToolCallRequest(
                                         name=tool_block.name,
                                         args=tool_block.input,
-                                        metadata=_tool_call_metadata(tool_block),
+                                        metadata=_tool_call_metadata(
+                                            tool_block, while_idle=while_idle
+                                        ),
                                     )
 
                     elif isinstance(message, sdk.UserMessage):
                         # Tool results come back as UserMessages containing
                         # ToolResultBlocks.  Match each back to its request.
                         user_msg = cast(_UserMessageObj, message)
+                        if background_phase and _is_prompt_echo(user_msg, sdk.ToolResultBlock):
+                            # This turn starts here; keep its reply apart from
+                            # what the CLI's own turns reported before it.
+                            background_phase = False
+                            if response_text and not response_text.endswith("\n\n"):
+                                response_text += "\n\n"
+                                yield TextChunk(text="\n\n")
+                            continue
                         content = user_msg.content
                         if isinstance(content, list):
                             for block in content:
@@ -5520,13 +5766,21 @@ class ClaudeSDKExecutor(Executor):
                                         # back to its function_call.
                                         metadata={"call_id": result_block.tool_use_id},
                                     )
-                                    if not from_subagent and (
-                                        spawn_done := agent_spawns.completion(result_block)
-                                    ):
-                                        yield spawn_done
+                                    if not from_subagent:
+                                        for spawn_done in agent_spawns.completion(result_block):
+                                            yield spawn_done
 
                     elif isinstance(message, sdk.ResultMessage):
                         result_msg = cast(_ResultMessageObj, message)
+                        if background_phase:
+                            # Ends a turn the CLI started itself; this turn bills it.
+                            _add_usage(background_usage, getattr(result_msg, "usage", None))
+                            logger.info(
+                                "Claude CLI background turn ended (is_error=%s)",
+                                getattr(result_msg, "is_error", None),
+                            )
+                            continue
+                        turn_result_seen = True
                         logger.info(
                             "Claude CLI result received (is_error=%s)",
                             getattr(result_msg, "is_error", None),
@@ -5596,8 +5850,10 @@ class ClaudeSDKExecutor(Executor):
                             # API call in the turn. Keep it for billing
                             # (``input``/``output``/``total`` and the cache
                             # buckets) — that's the correct sum to price.
-                            in_tok = raw_usage.get("input_tokens") or 0
-                            out_tok = raw_usage.get("output_tokens") or 0
+                            billed_usage = dict(raw_usage)
+                            _add_usage(billed_usage, background_usage)
+                            in_tok = billed_usage.get("input_tokens") or 0
+                            out_tok = billed_usage.get("output_tokens") or 0
                             # ``context_tokens`` is window FILL, not a billing
                             # sum: the last main-session call's prompt and
                             # reply. A turn total equals one call only when the
@@ -5626,7 +5882,7 @@ class ClaudeSDKExecutor(Executor):
                                 ),
                                 **{
                                     k: v
-                                    for k, v in raw_usage.items()
+                                    for k, v in billed_usage.items()
                                     if k
                                     not in (
                                         "input_tokens",
@@ -5694,6 +5950,16 @@ class ClaudeSDKExecutor(Executor):
                                 )
                                 terminal_auth_failure = False
                                 break
+                        elif subtype == "task_started":
+                            if data.get("is_backgrounded") is True:
+                                client_state.background_seen = True
+                                agent_spawns.mark_background(data.get("tool_use_id"))
+                        elif subtype == "background_tasks_changed":
+                            if data.get("tasks"):
+                                client_state.background_seen = True
+                        elif subtype == "task_notification":
+                            for spawn_done in agent_spawns.notification(data):
+                                yield spawn_done
                         elif (
                             (subtype == "status" and data.get("status") == "compacting")
                             or subtype == "compact_boundary"
@@ -5726,7 +5992,8 @@ class ClaudeSDKExecutor(Executor):
             raise
         except Exception as exc:  # noqa: BLE001 — top-level executor error boundary; records crash and surfaces to caller
             self._pending_framework_context.pop(session_key, None)
-            for spawn_done in agent_spawns.unfinished():
+            # The stream broke, so this client's sub-agents report nothing more.
+            for spawn_done in agent_spawns.abandon():
                 yield spawn_done
             if (
                 client_state is not None
@@ -5796,8 +6063,12 @@ class ClaudeSDKExecutor(Executor):
             client_state.last_context_tokens = (
                 turn_usage.get("context_tokens") if turn_usage is not None else None
             )
-        for spawn_done in agent_spawns.unfinished():
+        for spawn_done in agent_spawns.end_turn():
             yield spawn_done
+        if client_state.background_seen and self._clients.get(session_key) is client_state:
+            client_state.idle = True
+            if hasattr(client, "receive_messages"):
+                client_state.idle_pump = _IdlePump(client)
 
         if client_state is not None and client_state.interrupted:
             # The CLI's result for an interrupted query is not a turn outcome. Its compaction
