@@ -6898,6 +6898,33 @@ def test_relay_tools_wait_gives_up_once_per_pane_launch(
     assert timed_wait() >= 0.3
 
 
+@pytest.mark.parametrize(("relay_entry", "waits"), [(False, False), (True, True)])
+def test_relay_tools_wait_skips_managed_config_without_relay_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relay_entry: bool, waits: bool
+) -> None:
+    """Claude Code never starts serve-mcp when managed-mcp.json has no relay entry."""
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_RELAY_TOOLS_LISTED_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(claude_native_bridge, "_relay_tools_wait_expired", {})
+    managed_dir = tmp_path / "etc-claude-code"
+    managed_dir.mkdir()
+    servers = {"omnigent": claude_native_bridge.managed_mcp_relay_entry()} if relay_entry else {}
+    (managed_dir / "managed-mcp.json").write_text(json.dumps({"mcpServers": servers}))
+    monkeypatch.setattr(
+        "omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_dir / "managed-settings.json",),
+    )
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(
+        bridge_dir, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="claude:0.0"
+    )
+    _write_relay_tools(bridge_dir, "slack__echo")
+
+    started = time.monotonic()
+    claude_native_bridge._wait_for_relay_tools_listed(bridge_dir)
+    assert (time.monotonic() - started >= 0.3) is waits
+
+
 def test_serve_mcp_records_listing_relay_tools_until_the_next_launch(tmp_path: Path) -> None:
     """Only a tools/list answer that offered relay tools counts, and a relaunch forgets it."""
     bridge_dir = prepare_bridge_dir("conv_relay_listed", workspace=tmp_path)

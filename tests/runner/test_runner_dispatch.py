@@ -16442,12 +16442,13 @@ async def test_shared_agent_selections_are_isolated_and_revision_recovers_missed
 
 
 @pytest.mark.asyncio
-async def test_unavailable_mcp_service_is_shown_once_until_it_recovers():
+async def test_unavailable_mcp_service_is_shown_once_until_it_recovers(monkeypatch):
     from omnigent.entities.conversation import ErrorData
     from omnigent.spec.types import MCPServerConfig
 
+    monkeypatch.setattr("omnigent.runner.app._MCP_UNAVAILABLE_NOTICE_BUDGET_S", 0.1)
     sid = "conv_mcp_notice"
-    slack_status_by_turn = [500, 500, 500, 200, 503]
+    slack_status_by_turn = [500, 500, 500, 500, 200, 503]
     tools_list = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -16475,6 +16476,8 @@ async def test_unavailable_mcp_service_is_shown_once_until_it_recovers():
             if url == f"/v1/sessions/{sid}/events":
                 notices[-1].append(kwargs["json"]["data"]["item_data"])
                 if len(notices) == 1:
+                    await asyncio.sleep(5)
+                if len(notices) == 2:
                     raise httpx.ConnectError("server unreachable")
             return await super().post(url, **kwargs)
 
@@ -16502,8 +16505,8 @@ async def test_unavailable_mcp_service_is_shown_once_until_it_recovers():
             )
             assert response.status_code == 200, response.text
 
-    assert [len(turn) for turn in notices] == [1, 1, 0, 0, 1]
-    notice = ErrorData.model_validate(notices[1][0])
+    assert [len(turn) for turn in notices] == [1, 1, 1, 0, 0, 1]
+    notice = ErrorData.model_validate(notices[2][0])
     assert notice.code == "mcp_service_unavailable"
     assert notice.level == "info"
     assert notice.title is not None and '"slack"' in notice.title

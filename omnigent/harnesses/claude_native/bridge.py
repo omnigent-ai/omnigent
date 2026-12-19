@@ -9228,6 +9228,11 @@ def _wait_for_relay_tools_listed(bridge_dir: Path) -> None:
     """
     if not _read_json_file(bridge_dir / _TOOL_RELAY_FILE).get("tools"):
         return
+    from omnigent.onboarding.ambient import claude_code_managed_mcp_present
+
+    # Without a relay entry in managed-mcp.json, Claude Code never starts serve-mcp.
+    if claude_code_managed_mcp_present() and not managed_mcp_relay_configured():
+        return
     launched_at = _read_json_file(bridge_dir / _TMUX_FILE).get("updated_at")
     key = str(bridge_dir)
     if key in _relay_tools_wait_expired and _relay_tools_wait_expired[key] == launched_at:

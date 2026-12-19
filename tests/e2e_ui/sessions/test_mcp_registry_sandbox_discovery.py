@@ -97,7 +97,6 @@ class _Rig:
     ui: str
     server: str
     upstream: str
-    root: Path
 
 
 def _wait_ready(url: str, process: subprocess.Popen[bytes], log_path: Path) -> None:
@@ -236,7 +235,7 @@ def slack_rig(
         httpx.post(
             f"{urls['server']}/__test/provision/release", timeout=10, trust_env=False
         ).raise_for_status()
-        yield _Rig(urls["ui"], urls["server"], urls["upstream"], tmp_path)
+        yield _Rig(urls["ui"], urls["server"], urls["upstream"])
     finally:
         with contextlib.suppress(httpx.HTTPError):
             httpx.post(f"{urls['server']}/__test/host/stop", timeout=20, trust_env=False)
@@ -314,8 +313,8 @@ def _script_slack_check(mock_url: str, ref: str, reply: str) -> str:
     return call_id
 
 
-def _start_sandbox_chat(rig: _Rig, page: Page, question: str, *, slack: bool) -> str:
-    """Send *question* from New Chat, optionally with Slack on; return the session id."""
+def _start_sandbox_chat(rig: _Rig, page: Page, question: str) -> str:
+    """Send *question* from New Chat with Slack on; return the session id."""
     agent_id = next(
         a["id"] for a in _get(f"{rig.server}/v1/agents")["data"] if a["name"] == "claude-native-ui"
     )
@@ -324,20 +323,19 @@ def _start_sandbox_chat(rig: _Rig, page: Page, question: str, *, slack: bool) ->
     page.get_by_test_id("new-chat-landing-agent-select").click()
     page.get_by_test_id(f"new-chat-landing-agent-{agent_id}").click()
     page.get_by_test_id("new-chat-landing-input").fill(question)
-    if slack:
-        chip = page.get_by_test_id("new-chat-landing-workspace-controls").get_by_test_id(
-            "new-chat-landing-mcp-registry-chip"
-        )
-        chip.click()
-        toggle = page.get_by_role("switch", name="Slack")
-        expect(toggle).to_be_visible()
-        toggle.click()
-        expect(toggle).to_be_checked()
-        _hold(page)
-        page.keyboard.press("Escape")
-        expect(chip).to_have_attribute("aria-label", "MCP services: 1 selected")
-        expect(chip).to_contain_text("MCPs · 1")
-        _hold(page)
+    chip = page.get_by_test_id("new-chat-landing-workspace-controls").get_by_test_id(
+        "new-chat-landing-mcp-registry-chip"
+    )
+    chip.click()
+    toggle = page.get_by_role("switch", name="Slack")
+    expect(toggle).to_be_visible()
+    toggle.click()
+    expect(toggle).to_be_checked()
+    _hold(page)
+    page.keyboard.press("Escape")
+    expect(chip).to_have_attribute("aria-label", "MCP services: 1 selected")
+    expect(chip).to_contain_text("MCPs · 1")
+    _hold(page)
     expect(page.get_by_test_id("new-chat-landing-submit")).to_be_enabled()
     page.get_by_test_id("new-chat-landing-submit").click()
     expect(page).to_have_url(re.compile(r"/c/[a-f0-9]+"), timeout=30_000)
@@ -347,11 +345,10 @@ def _start_sandbox_chat(rig: _Rig, page: Page, question: str, *, slack: bool) ->
         timeout_s=180,
         interval_s=0.5,
     )
-    if slack:
-        servers = _get(f"{rig.server}/v1/sessions/{session_id}/agent")["mcp_servers"]
-        assert {"name": "slack", "transport": "registry"} in [
-            {key: server.get(key) for key in ("name", "transport")} for server in servers
-        ], servers
+    servers = _get(f"{rig.server}/v1/sessions/{session_id}/agent")["mcp_servers"]
+    assert {"name": "slack", "transport": "registry"} in [
+        {key: server.get(key) for key in ("name", "transport")} for server in servers
+    ], servers
     return session_id
 
 
@@ -384,7 +381,7 @@ def test_enabled_slack_tools_reach_first_sandbox_claude_code_turn(
     call_id = _script_slack_check(mock_llm_server_url, ref, reply)
     page: Page = request.getfixturevalue("page")
     session_id = _start_sandbox_chat(
-        slack_rig, page, f"do you have a Slack MCP Server configured? Ref {ref}", slack=True
+        slack_rig, page, f"do you have a Slack MCP Server configured? Ref {ref}"
     )
     _approve_until_reply(page, reply)
     _show_tool_activity(page)
@@ -408,7 +405,7 @@ def test_enabled_slack_that_cannot_load_is_reported_in_chat(
     _script_slack_check(mock_llm_server_url, ref, reply)
     page: Page = request.getfixturevalue("page")
     session_id = _start_sandbox_chat(
-        slack_rig, page, f"do you have a Slack MCP Server configured? Ref {ref}", slack=True
+        slack_rig, page, f"do you have a Slack MCP Server configured? Ref {ref}"
     )
     _approve_until_reply(page, reply)
     _show_tool_activity(page)

@@ -277,6 +277,8 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
 _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
+# Turn-start time all MCP-unavailable notices of one turn may take to post.
+_MCP_UNAVAILABLE_NOTICE_BUDGET_S = 2.0
 
 
 # Pending questions outlive prompt delivery; poll outside the turn watchdog.
@@ -5144,7 +5146,8 @@ def create_runner_app(
         """Show a chat notice for each enabled MCP service whose tools could not load.
 
         Each service is announced once while it stays unavailable; one that recovers
-        and fails again, or whose notice could not be posted, is announced again.
+        and fails again is announced again. Notices share a short deadline so they
+        don't hold up the turn; one that isn't delivered is tried on a later turn.
 
         :param conv_id: Session id.
         :param failures: Discovery failures by service id, or ``"proxy"`` for the
@@ -5152,8 +5155,8 @@ def create_runner_app(
         """
         notified = _mcp_unavailable_notified.setdefault(conv_id, set())
         notified.intersection_update(failures)
+        deadline = asyncio.get_running_loop().time() + _MCP_UNAVAILABLE_NOTICE_BUDGET_S
         for service in sorted(set(failures) - notified):
-            notified.add(service)
             if service == "proxy":
                 title = "This session's MCP servers are unavailable"
                 message = (
@@ -5180,21 +5183,23 @@ def create_runner_app(
                 },
             }
             try:
-                response = await wait_out_rate_limits(
-                    lambda body=body: server_client.post(
-                        f"/v1/sessions/{conv_id}/events", json=body, timeout=10.0
-                    ),
-                    budget_s=5.0,
-                )
+                async with asyncio.timeout_at(deadline):
+                    response = await wait_out_rate_limits(
+                        lambda body=body: server_client.post(
+                            f"/v1/sessions/{conv_id}/events", json=body
+                        ),
+                        budget_s=_MCP_UNAVAILABLE_NOTICE_BUDGET_S,
+                    )
                 response.raise_for_status()
-            except (httpx.HTTPError, RuntimeError):
-                notified.discard(service)
+            except (TimeoutError, httpx.HTTPError, RuntimeError):
                 _logger.warning(
                     "Failed to show MCP service %r unavailable notice",
                     service,
                     exc_info=True,
                     extra={"session_id": conv_id},
                 )
+            else:
+                notified.add(service)
 
     def _note_session_harness_override(conv_id: str, harness_override: str | None) -> bool:
         """Record the harness a session was forwarded, so reads match the run.
