@@ -21,6 +21,7 @@ from omnigent.inner.executor import (
     INTERRUPTION_MARKER_TEXT,
     ExecutorConfig,
     ExecutorError,
+    SessionTodosReported,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -3503,8 +3504,10 @@ class TestStreamEventStreaming(unittest.TestCase):
             )
             # Skill remains available for configured skills; ToolSearch
             # keeps large MCP definitions deferred until they are needed.
-            self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch"])
+            self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch", "TodoWrite"])
             self.assertEqual(query_calls[0]["env"]["ENABLE_TOOL_SEARCH"], "true")
+            # The CLI hides TodoWrite while its Task tools are on.
+            self.assertEqual(query_calls[0]["env"]["CLAUDE_CODE_ENABLE_TASKS"], "0")
             self.assertEqual(query_calls[0]["allowed_tools"], [])
             self.assertEqual(query_calls[1]["session_id"], "session-b")
             self.assertEqual(query_calls[2]["session_id"], "session-a")
@@ -3575,7 +3578,7 @@ class TestStreamEventStreaming(unittest.TestCase):
                 ]
             # OS operations route through sys_os_* MCP tools, not SDK
             # built-ins. Skill and ToolSearch do not widen OS access.
-            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch"])
+            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch", "TodoWrite"])
             self.assertIn("mcp__omnigent__sleep", captured_options["allowed_tools"])
             self.assertNotIn("Bash", captured_options["allowed_tools"])
             self.assertIsInstance(events[-1], TurnComplete)
@@ -3643,7 +3646,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             # (Bash/Read/Edit/Write/Glob/Grep) stay absent — that's
             # what this test pins. Neither base tool widens the FS attack
             # surface.
-            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch"])
+            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch", "TodoWrite"])
             self.assertEqual(captured_options["allowed_tools"], ["mcp__omnigent__sleep"])
             self.assertIsInstance(events[-1], TurnComplete)
 
@@ -6303,7 +6306,7 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
                 "",
             )
         ]
-        assert captured_options["tools"] == ["Skill", "ToolSearch", "Bash"]
+        assert captured_options["tools"] == ["Skill", "ToolSearch", "TodoWrite", "Bash"]
         expected_allowed = (
             ["mcp__omnigent__sys_ping"] if permission_mode in ("auto", "bypassPermissions") else []
         )
@@ -7404,6 +7407,88 @@ async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
             usages.append(turn.usage)
     await executor.close()
     return usages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+async def test_todo_write_reports_the_main_agents_checklist_once_it_succeeds(
+    streaming: bool,
+) -> None:
+    """Each successful main-agent ``TodoWrite`` reports its whole list for the todo panel.
+
+    A rejected call changed nothing and a subagent's list is its own, so
+    neither replaces the session's checklist.
+    """
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        StreamEvent,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    planned = [
+        {"content": "Read code", "status": "in_progress", "activeForm": "Reading code"},
+        {"content": "Fix bug", "status": "pending", "activeForm": "Fixing bug"},
+    ]
+    progressed = [
+        {"content": "Read code", "status": "completed", "activeForm": "Reading code"},
+        {"content": "Fix bug", "status": "in_progress", "activeForm": "Fixing bug"},
+    ]
+
+    def todo_write(call_id: str, todos: list[dict], parent: str | None = None) -> list[object]:
+        messages: list[object] = []
+        if streaming:
+            messages.append(
+                StreamEvent(
+                    uuid="u",
+                    session_id="s1",
+                    event={"type": "message_start", "message": {"usage": {}}},
+                    parent_tool_use_id=parent,
+                )
+            )
+        messages.append(
+            AssistantMessage(
+                content=[ToolUseBlock(id=call_id, name="TodoWrite", input={"todos": todos})],
+                model="claude-sonnet-4",
+                parent_tool_use_id=parent,
+            )
+        )
+        return messages
+
+    def result(call_id: str, is_error: bool = False) -> UserMessage:
+        return UserMessage(
+            content=[ToolResultBlock(tool_use_id=call_id, content="ok", is_error=is_error)]
+        )
+
+    script = [
+        *todo_write("toolu_plan", planned),
+        result("toolu_plan"),
+        *todo_write("toolu_rejected", []),
+        result("toolu_rejected", is_error=True),
+        *todo_write("toolu_sub", [], parent="toolu_task"),
+        result("toolu_sub"),
+        *todo_write("toolu_progress", progressed),
+        result("toolu_progress"),
+        _sdk_result({"input_tokens": 1, "output_tokens": 1}, num_turns=1),
+    ]
+    executor = ClaudeSDKExecutor()
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_scripted_usage_sdk([script]),
+    ):
+        events = [
+            event async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+        ]
+    await executor.close()
+
+    reported = [event.todos for event in events if isinstance(event, SessionTodosReported)]
+    assert reported == [planned, progressed]
+    # The list follows its call's result, so the panel never runs ahead of the transcript.
+    report_index = next(i for i, e in enumerate(events) if isinstance(e, SessionTodosReported))
+    assert isinstance(events[report_index - 1], ToolCallComplete)
 
 
 @pytest.mark.asyncio
