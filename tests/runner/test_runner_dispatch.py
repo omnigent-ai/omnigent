@@ -16442,18 +16442,17 @@ async def test_shared_agent_selections_are_isolated_and_revision_recovers_missed
 
 
 @pytest.mark.asyncio
-async def test_unavailable_mcp_service_is_shown_once_until_it_recovers(monkeypatch):
+async def test_unavailable_mcp_service_is_shown_once_until_it_recovers():
     from omnigent.entities.conversation import ErrorData
-    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
     from omnigent.spec.types import MCPServerConfig
 
     sid = "conv_mcp_notice"
-    discovery = [
-        {"slack": "HTTPStatusError: upstream 500"},
-        {"slack": "HTTPStatusError: upstream 500"},
-        {},
-        {"slack": "ReadTimeout: upstream"},
-    ]
+    slack_status_by_turn = [500, 500, 500, 200, 503]
+    tools_list = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]},
+    }
 
     async def resolver(agent_id, session_id):
         return AgentSpec(
@@ -16463,28 +16462,32 @@ async def test_unavailable_mcp_service_is_shown_once_until_it_recovers(monkeypat
             mcp_servers=[MCPServerConfig(name="slack", transport="registry")],
         )
 
-    async def schemas(self, spec):
-        return SimpleNamespace(schemas=[], tool_names=set(), failures=discovery.pop(0))
-
     notices: list[list[dict[str, Any]]] = []
 
-    class EventsClient(NullServerClient):
+    class GatewayClient(NullServerClient):
         async def post(self, url, **kwargs):
+            if url == "/v1/mcp/slack":
+                request = httpx.Request("POST", f"http://server{url}")
+                status = slack_status_by_turn[len(notices) - 1]
+                if status != 200:
+                    return httpx.Response(status, text="upstream failure", request=request)
+                return httpx.Response(200, json=tools_list, request=request)
             if url == f"/v1/sessions/{sid}/events":
                 notices[-1].append(kwargs["json"]["data"]["item_data"])
+                if len(notices) == 1:
+                    raise httpx.ConnectError("server unreachable")
             return await super().post(url, **kwargs)
 
-    monkeypatch.setattr(ProxyMcpManager, "schemas_for", schemas)
     app = create_runner_app(
         process_manager=cast(
             HarnessProcessManager,
             _FakeProcessManager(_RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)),
         ),
         spec_resolver=resolver,
-        server_client=EventsClient(),
+        server_client=GatewayClient(),
     )
     async with _runner_test_client(app) as http:
-        while discovery:
+        for _ in slack_status_by_turn:
             notices.append([])
             response = await http.post(
                 f"/v1/sessions/{sid}/events?stream=true",
@@ -16499,12 +16502,12 @@ async def test_unavailable_mcp_service_is_shown_once_until_it_recovers(monkeypat
             )
             assert response.status_code == 200, response.text
 
-    assert [len(turn) for turn in notices] == [1, 0, 0, 1]
-    notice = ErrorData.model_validate(notices[0][0])
+    assert [len(turn) for turn in notices] == [1, 1, 0, 0, 1]
+    notice = ErrorData.model_validate(notices[1][0])
     assert notice.code == "mcp_service_unavailable"
     assert notice.level == "info"
     assert notice.title is not None and '"slack"' in notice.title
-    assert "upstream" not in notice.message
+    assert "500" not in notice.message and "upstream" not in notice.message
 
 
 @pytest.mark.asyncio

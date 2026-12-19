@@ -5144,15 +5144,16 @@ def create_runner_app(
         """Show a chat notice for each enabled MCP service whose tools could not load.
 
         Each service is announced once while it stays unavailable; one that recovers
-        and fails again is announced again.
+        and fails again, or whose notice could not be posted, is announced again.
 
         :param conv_id: Session id.
         :param failures: Discovery failures by service id, or ``"proxy"`` for the
             session's own MCP servers.
         """
-        notified = _mcp_unavailable_notified.get(conv_id, set())
-        _mcp_unavailable_notified[conv_id] = set(failures)
+        notified = _mcp_unavailable_notified.setdefault(conv_id, set())
+        notified.intersection_update(failures)
         for service in sorted(set(failures) - notified):
+            notified.add(service)
             if service == "proxy":
                 title = "This session's MCP servers are unavailable"
                 message = (
@@ -5187,6 +5188,7 @@ def create_runner_app(
                 )
                 response.raise_for_status()
             except (httpx.HTTPError, RuntimeError):
+                notified.discard(service)
                 _logger.warning(
                     "Failed to show MCP service %r unavailable notice",
                     service,
