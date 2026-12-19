@@ -7678,10 +7678,11 @@ interface MissedEventRecovery {
   /** The latest reconnect backfill failed a read, so status reconciles retry it. */
   backfillOwed: boolean;
   /**
-   * Run the reconnect backfill, with or without its status patch, recording `backfillOwed`;
-   * `recordActivity` also records the snapshot it applied in `committedActivity`.
+   * Run the reconnect backfill, with or without its status patch, recording `backfillOwed`.
+   * Once applied, `committedActivity` records `coveredUpdatedAt`, or with `"read"` the
+   * snapshot read before its items.
    */
-  backfill: (settleStatus: boolean, recordActivity?: boolean) => Promise<void>;
+  backfill: (settleStatus: boolean, coveredUpdatedAt?: number | "read") => Promise<void>;
   /** The last snapshot's `updated_at` and the stream event revision it was read at. */
   committedActivity: { updatedAt: number | null; revision: number };
 }
@@ -7694,9 +7695,9 @@ interface MissedEventRecovery {
  * stream event arrives during the fetch. A snapshot that shows the visible turn
  * idle or failed, or no longer queues a posted send still pending here, proves
  * the stream also missed that turn's items, so the stream is recycled once for
- * the reconnect backfill instead. So does an idle chat's snapshot whose `updated_at`
- * advanced while the stream delivered no events, such as after a terminal turn;
- * with no connected stream it backfills directly. A failed backfill is retried on this cadence until one lands.
+ * the reconnect backfill instead. An idle chat whose `updated_at` advanced while the
+ * stream delivered no events, such as after a terminal turn, backfills without a recycle.
+ * A failed backfill is retried on this cadence until one lands.
  */
 async function reconcileActiveSessionStatus(
   id: string,
@@ -7786,15 +7787,15 @@ async function reconcileActiveSessionStatus(
     session.updatedAt >
       (seen.updatedAt ??
         current.blocks.reduce((newest, block) => Math.max(newest, block.ctx.createdAtS ?? 0), 0));
-  recovery.committedActivity = {
-    updatedAt: session.updatedAt ?? seen.updatedAt,
-    revision: revisionBeforeFetch,
-  };
+  // A missed write keeps its baseline until the backfill below applies.
+  if (!missedCommittedActivity) {
+    recovery.committedActivity = {
+      updatedAt: session.updatedAt ?? seen.updatedAt,
+      revision: revisionBeforeFetch,
+    };
+  }
   // Skip the patch: the reconnect drops in-flight blocks, then its backfill settles status.
-  if (
-    (recycleForTurn || consumedPendingIds.length > 0 || missedCommittedActivity) &&
-    recovery.recycleStream()
-  ) {
+  if ((recycleForTurn || consumedPendingIds.length > 0) && recovery.recycleStream()) {
     if (recycleForTurn) recovery.recycledTurnKeys.add(turnKey);
     for (const pendingId of consumedPendingIds) recovery.revealedPendingIds.add(pendingId);
     return;
@@ -7820,7 +7821,10 @@ async function reconcileActiveSessionStatus(
   ) {
     // Backfill owed, missed, or interrupted final items on the existing status-reconcile
     // cadence. This guarded snapshot settled status; the backfill's later read must not.
-    await recovery.backfill(false);
+    await recovery.backfill(
+      false,
+      missedCommittedActivity ? (session.updatedAt ?? undefined) : undefined,
+    );
   }
 }
 
@@ -8549,18 +8553,20 @@ export async function startStreamPump(
     recycledTurnKeys: new Set<string>(),
     backfillOwed: false,
     committedActivity: { updatedAt: null, revision: streamEventRevisions.get(id) ?? 0 },
-    backfill: async (settleStatus, recordActivity = false) => {
+    backfill: async (settleStatus, coveredUpdatedAt) => {
       backfillRuns += 1;
       const run = backfillRuns;
       const revision = streamEventRevisions.get(id) ?? 0;
-      const snapshot: { updatedAt?: number | null } = {};
+      const snapshot: { updatedAt?: number | null } = {
+        updatedAt: coveredUpdatedAt === "read" ? null : coveredUpdatedAt,
+      };
       const outcome = await reconcileOnReconnect(
         id,
         set,
         get,
         ignoredNativeMessageIds,
         settleStatus,
-        recordActivity
+        coveredUpdatedAt === "read"
           ? (session) => {
               snapshot.updatedAt = session.updatedAt;
             }
@@ -8587,7 +8593,7 @@ export async function startStreamPump(
   };
   const backfillCommittedItems = (): void => {
     if (statusReconcileInFlight) committedBackfillQueued = true;
-    else runSerializedReconcile(() => missedEventRecovery.backfill(true, true));
+    else runSerializedReconcile(() => missedEventRecovery.backfill(true, "read"));
   };
   // Shared by the periodic reconcile and the post-reconnect catch-up burst so
   // reconciliations stay serialized: a catch-up tick that straddles a slow

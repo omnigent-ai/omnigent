@@ -9640,8 +9640,12 @@ describe("chatStore — startStreamPump reconnect loop", () => {
   });
 
   /** Pump an idle native chat whose one rendered item committed at epoch second 1_000_100. */
-  async function startIdleCommittedPump(id: string, snapshotFields: Record<string, unknown>) {
-    const pump = await startMissedEventPump(id, "idle", { snapshotFields });
+  async function startIdleCommittedPump(
+    id: string,
+    snapshotFields: Record<string, unknown>,
+    itemsDown?: () => boolean | Promise<boolean>,
+  ) {
+    const pump = await startMissedEventPump(id, "idle", { snapshotFields, itemsDown });
     pump.bound.set({
       blocks: itemsToBlocks([{ ...pump.before, created_at: 1_000_100 }]),
       pendingUserMessages: [],
@@ -9652,24 +9656,39 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     return pump;
   }
 
-  it("recycles the stream once for a committed write it missed", async () => {
+  it("backfills a committed write the stream missed until a backfill lands, keeping the stream", async () => {
+    const id = "conv_missed_write_once";
     const snapshotFields: Record<string, unknown> = {
       active_response_id: null,
       updated_at: 1_000_100,
     };
-    const pump = await startIdleCommittedPump("conv_missed_write_once", snapshotFields);
+    let itemsHeld: Promise<boolean> | null = null;
+    let releaseItems!: () => void;
+    const pump = await startIdleCommittedPump(id, snapshotFields, () => itemsHeld ?? false);
     await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
-    expect(pump.sinks).toHaveLength(1);
+    expect(pump.itemFetches()).toBe(0);
 
-    snapshotFields.updated_at = 1_000_110;
-    await advanceWithHeartbeats(
-      () => pump.sinks.at(-1)!,
-      3 * ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
-    );
+    const prompt = { ...userMessage("resp_tui", "typed in the terminal"), created_at: 1_000_110 };
+    Object.assign(snapshotFields, { updated_at: 1_000_110, last_total_tokens: 4321 });
+    seedSessionItems(id, [pump.before, prompt]);
+    itemsHeld = new Promise<boolean>((resolve) => {
+      releaseItems = () => resolve(false);
+    });
+    await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    expect(pump.bound.get().tokensUsed).toBe(4321);
+    // A window reset during the read discards this backfill.
+    pump.bound.set({ historyGeneration: pump.bound.get().historyGeneration + 1 });
+    itemsHeld = null;
+    releaseItems();
+    await drainAsync();
+    expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([pump.before.id]);
+
+    await advanceWithHeartbeats(pump.sinks[0]!, 2 * ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
     await drainAsync();
 
-    expect(pump.sinks).toHaveLength(2);
-    expect(pump.itemFetches()).toBe(1);
+    expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([pump.before.id, prompt.id]);
+    expect(pump.itemFetches()).toBe(2);
+    expect(pump.sinks).toHaveLength(1);
     await pump.stop();
   });
 
@@ -9696,7 +9715,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await pump.stop();
   });
 
-  it("backfills terminal items on the switch to Chat, then recycles for a reply the stream misses", async () => {
+  it("backfills terminal items on the switch to Chat, then a reply the stream misses", async () => {
     const id = "conv_switch_to_chat";
     const snapshotFields: Record<string, unknown> = {
       active_response_id: null,
@@ -9723,10 +9742,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     };
     snapshotFields.updated_at = 1_000_110;
     seedSessionItems(id, [pump.before, prompt, reply]);
-    await advanceWithHeartbeats(
-      () => pump.sinks.at(-1)!,
-      2 * ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
-    );
+    await advanceWithHeartbeats(pump.sinks[0]!, 2 * ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
     await drainAsync();
 
     expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([
@@ -9734,7 +9750,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       prompt.id,
       reply.id,
     ]);
-    expect(pump.sinks).toHaveLength(2);
+    expect(pump.itemFetches()).toBe(2);
+    expect(pump.sinks).toHaveLength(1);
     await pump.stop();
   });
 
