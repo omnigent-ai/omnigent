@@ -11,7 +11,8 @@ from __future__ import annotations
 import hashlib as _hashlib
 import json as _json
 import re as _re
-from typing import Literal
+from collections.abc import Iterator
+from typing import Literal, Protocol
 
 from omnigent.entities.scheduled_task import (
     DEFAULT_AUTOMATION_PROJECT_NAME,
@@ -1187,12 +1188,74 @@ def enforce_sandbox(
 
 # ── PII detection on LLM requests ────────────────────────────────────────────
 
-# Built-in PII categories with their regex patterns. The UI shows
+
+class _PiiPattern(Protocol):
+    """What the PII scan needs from a category's matcher: ``re.Pattern.search``."""
+
+    def search(self, text: str, /) -> _re.Match[str] | None:
+        """Return the first match in *text*, or ``None``."""
+        ...
+
+
+# Searched directly, this is quadratic on long "@"-less runs of local-part characters
+# (it retries from every word boundary); ``_EmailMatcher`` finds the same matches in linear time.
+_EMAIL = _re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
+_EMAIL_LOCAL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-"
+# An "@" followed by ``_EMAIL``'s domain part. A domain holds no "@", so each "@"
+# checks its own stretch of text.
+_EMAIL_AT_BEFORE_DOMAIN = _re.compile(r"@(?=[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b)")
+_WORD_BOUNDARY = _re.compile(r"\b")
+
+
+class _EmailMatcher:
+    """``_EMAIL``'s exact matches, found in time linear in the text.
+
+    The local part holds no "@", so a match ends its local part at an "@" with the whole
+    run of local-part characters before it, and its domain is decided by the text after
+    that "@" alone. So each "@" whose domain matches yields one match, starting at the
+    first word boundary in its run (past any earlier match), and other text costs a scan.
+
+    One ``_EMAIL.search`` is a single C call that holds the GIL, so on 100 KB of
+    dash-joined tokens it froze the server's event loop for seconds, even from a worker
+    thread.
+    """
+
+    def finditer(self, text: str) -> Iterator[_re.Match[str]]:
+        """Yield the matches ``_EMAIL.finditer(text)`` yields, the same match objects.
+
+        :param text: The string to scan.
+        :returns: An iterator of ``re.Match`` objects.
+        """
+        resume = 0  # a match can't start before the end of the previous one
+        cursor = 0  # just past the previous "@" checked; no local part crosses an "@"
+        for at_match in _EMAIL_AT_BEFORE_DOMAIN.finditer(text):
+            at = at_match.start()
+            run_start = cursor + len(text[cursor:at].rstrip(_EMAIL_LOCAL_CHARS))
+            cursor = at + 1
+            start = _WORD_BOUNDARY.search(text, max(run_start, resume), at)
+            if start is None or start.start() >= at:
+                continue
+            # One anchored attempt: its local part runs straight to this "@".
+            match = _EMAIL.match(text, start.start())
+            if match is not None:
+                yield match
+                resume = match.end()
+
+    def search(self, text: str) -> _re.Match[str] | None:
+        """Return the match ``_EMAIL.search(text)`` returns.
+
+        :param text: The string to scan.
+        :returns: The first match, or ``None``.
+        """
+        return next(self.finditer(text), None)
+
+
+# Built-in PII categories with their matchers. The UI shows
 # these as a multi-select checklist; authors never write raw regex.
-_PII_CATEGORY_PATTERNS: dict[str, _re.Pattern[str]] = {
+_PII_CATEGORY_PATTERNS: dict[str, _PiiPattern] = {
     "ssn": _re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
     "credit_card": _re.compile(r"\b(?:\d[ -]*?){13,19}\b"),
-    "email": _re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b"),
+    "email": _EmailMatcher(),
     # Phone: international (+cc ...) and common local formats
     # (US, UK, JP, DE, etc.) in a single pattern.
     "phone": _re.compile(
