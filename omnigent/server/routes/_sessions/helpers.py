@@ -203,6 +203,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
     _APPROVAL_TYPE,
     _CHILD_PREVIEW_LIMIT,
+    _CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY,
+    _CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY,
     _CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY,
     _CLAUDE_NATIVE_EDIT_TOOLS,
     _CLAUDE_NATIVE_HARNESS,
@@ -4476,6 +4478,28 @@ async def _publish_session_created(
     )
 
 
+def _late_subagent_identity_labels(
+    existing: Conversation, agent_type: str, description: str
+) -> dict[str, str]:
+    """
+    Labels a start reports for a child registered before its type was known.
+
+    :param existing: The child row found for the start's ``subagent_id``.
+    :param agent_type: The reported agent type, e.g. ``"explore"``.
+    :param description: The reported task description; fills an empty one.
+    :returns: Labels to upsert, or ``{}`` when the child's type was reported at
+        registration or nothing changed.
+    """
+    if existing.labels.get(_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY) != "true":
+        return {}
+    labels: dict[str, str] = {}
+    if existing.labels.get(_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY) != agent_type:
+        labels[_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY] = agent_type
+    if description and not existing.labels.get(_CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY):
+        labels[_CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY] = description
+    return labels
+
+
 async def _persist_external_subagent_start(
     parent_id: str,
     parent_conv: Conversation,
@@ -4512,6 +4536,9 @@ async def _persist_external_subagent_start(
         ``agent_type`` (e.g. ``"Explore"``), ``description``
         (free-form display label). Optional ``tool_use_id`` links a
         tool-spawned child to its call; forked skills have no tool call.
+        Optional ``agent_type_reported: false`` marks ``agent_type`` as a
+        placeholder; a later start for the same child that omits it records
+        the reported type and fills an empty description.
     :param conversation_store: Store used to read existing children
         (for idempotency) and create the new row.
     :returns: The child conversation id, e.g. ``"conv_child456"``.
@@ -4524,6 +4551,7 @@ async def _persist_external_subagent_start(
     agent_type = body.data.get("agent_type")
     description = body.data.get("description")
     tool_use_id = body.data.get("tool_use_id")
+    agent_type_reported = body.data.get("agent_type_reported") is not False
     if not isinstance(subagent_id, str) or not subagent_id:
         raise OmnigentError(
             "external_subagent_start requires non-empty data.subagent_id",
@@ -4570,6 +4598,22 @@ async def _persist_external_subagent_start(
     if existing is not None:
         from omnigent.server.subagent_activity import record_subagent_activity
 
+        late_labels = (
+            _late_subagent_identity_labels(existing, agent_type, description)
+            if agent_type_reported
+            else {}
+        )
+        if late_labels:
+            await asyncio.to_thread(conversation_store.set_labels, existing.id, late_labels)
+            # Refreshes the rail's cached child list and records the delegation.
+            await _publish_session_created(
+                parent_id,
+                existing.id,
+                parent_conv.agent_id,
+                conversation_store,
+                harness=CLAUDE_NATIVE_CODING_AGENT.harness,
+            )
+            return existing.id
         await record_subagent_activity(
             existing.id, "delegated", conversation_store, parent_id=parent_id
         )
@@ -4597,6 +4641,8 @@ async def _persist_external_subagent_start(
     }
     if tool_use_id is not None:
         labels[_CLAUDE_NATIVE_TOOL_USE_ID_LABEL_KEY] = tool_use_id
+    if not agent_type_reported:
+        labels[_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY] = "true"
 
     try:
         child = await asyncio.to_thread(
@@ -13246,6 +13292,58 @@ def _child_session_current_task_status_from_cached_status(status: object) -> str
     return None
 
 
+def _subagent_agent_type(conv: Conversation) -> str | None:
+    """
+    Return the agent type a sub-agent's harness reported for this child.
+
+    Claude Code and OpenCode children store their agent type in
+    ``sub_agent_name``, as do Omnigent-spawned children (the spec's sub-agent
+    name), unless the forwarder registered the child before the type was
+    known. Codex, Antigravity and such late reports record it in labels. Placeholder names written
+    only to keep a title parseable are not types, and ACP and Devin children
+    report no type, so those return ``None``.
+
+    :param conv: Conversation row to inspect.
+    :returns: Agent type, e.g. ``"general-purpose"`` or ``"explorer"``; ``None``
+        for a top-level session or when the harness did not report one.
+    """
+    if conv.kind != "sub_agent":
+        return None
+    labels = conv.labels
+    if _is_codex_native_subagent(conv):
+        return labels.get(_CODEX_NATIVE_SUBAGENT_ROLE_LABEL_KEY) or None
+    if _is_devin_native_subagent(conv) or labels.get(_ACP_SUBAGENT_ID_LABEL_KEY):
+        return None
+    if (
+        labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+        == _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE
+    ):
+        labelled_type = labels.get(_ANTIGRAVITY_NATIVE_SUBAGENT_TYPE_LABEL_KEY)
+        if labelled_type:
+            return labelled_type
+        if conv.sub_agent_name == _ANTIGRAVITY_NATIVE_SUBAGENT_DISPLAY_FALLBACK:
+            return None
+    reported_type = labels.get(_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY)
+    if reported_type:
+        return reported_type
+    if labels.get(_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY) == "true":
+        return None
+    return (conv.sub_agent_name or "").strip() or None
+
+
+def _subagent_effective_model(conv: Conversation) -> str | None:
+    """
+    Return the model a sub-agent runs on, as far as the server knows it.
+
+    The harness-reported model wins; before the first report, an explicit or
+    parent-inherited ``model_override`` stands in.
+
+    :param conv: Child conversation row.
+    :returns: Model id, e.g. ``"claude-haiku-4-5"``; ``None`` when unknown.
+    """
+    return concrete_reported_model(conv.reported_model) or conv.model_override or None
+
+
 def _child_session_summary_from_conversation(
     conv: Conversation,
     parent_session_id: str,
@@ -13395,6 +13493,8 @@ def _child_session_summary_from_conversation(
         # conversation label rather than a new column.
         routed_model=conv.model_override if routing_decision_id is not None else None,
         routing_decision_id=routing_decision_id,
+        agent_type=_subagent_agent_type(conv),
+        model=_subagent_effective_model(conv),
     )
 
 
@@ -14625,6 +14725,8 @@ __all__ = [
     "_stored_file_to_resource",
     "_stream_live_events",
     "_structured_ask_user_question",
+    "_subagent_agent_type",
+    "_subagent_effective_model",
     "_targeted_elicitation_event",
     "_title_content_from_item",
     "_truncate_label",

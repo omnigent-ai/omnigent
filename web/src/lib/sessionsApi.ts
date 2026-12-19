@@ -276,6 +276,10 @@ interface SessionResponseWire {
    * absent) for top-level sessions.
    */
   sub_agent_name?: string | null;
+  /** For sub-agent sessions, the harness-reported agent type, e.g. ``"general-purpose"``. */
+  agent_type?: string | null;
+  /** For sub-agent sessions, the child's effective model; never the parent's configured one. */
+  subagent_model?: string | null;
   kind?: "default" | "sub_agent" | null;
   todos?: {
     content: string;
@@ -431,6 +435,8 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     permissionLevel: wire.permission_level ?? null,
     parentSessionId: wire.parent_session_id ?? null,
     subAgentName: wire.sub_agent_name ?? null,
+    agentType: wire.agent_type ?? null,
+    subagentModel: wire.subagent_model ?? null,
     kind: wire.kind === "sub_agent" ? "sub_agent" : "default",
     todos: wire.todos ?? [],
     codexModelOptions: wire.model_options ?? [],

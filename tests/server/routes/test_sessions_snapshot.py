@@ -628,6 +628,9 @@ async def test_session_snapshot_native_sub_agent_reports_parent_without_warning(
     assert child.agent_name == "claude-native-ui"
     assert child.labels.get("omnigent.ui") is None
     assert child.llm_model == "claude-sonnet"
+    # The child header shows only what the child reported, not the parent's model.
+    assert child.agent_type == "general-purpose"
+    assert child.subagent_model is None
 
 
 @pytest.mark.asyncio

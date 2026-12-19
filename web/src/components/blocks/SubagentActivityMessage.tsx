@@ -1,11 +1,22 @@
 import { BotIcon } from "lucide-react";
+import { SubagentIdentityBadges } from "@/components/SubagentIdentityBadges";
+import { useDescendantSession } from "@/hooks/useChildSessions";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useSession } from "@/hooks/useSession";
 import { Link, useLocation } from "@/lib/routing";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import { readSubagentActivity } from "@/lib/subagentActivity";
+import { sessionOwnModel } from "@/lib/subagentIdentity";
 import { useOpenSubagentInPanel } from "@/shell/subagentPanelOpener";
 
-export function SubagentActivityMessage({ data }: { data: Record<string, unknown> }) {
+export function SubagentActivityMessage({
+  data,
+  conversationId = null,
+}: {
+  data: Record<string, unknown>;
+  /** The transcript's session; the "Started" marker reads the child's identity from its list. */
+  conversationId?: string | null;
+}) {
   const { search } = useLocation();
   const isMobile = useIsMobileViewport();
   const openInPanel = useOpenSubagentInPanel();
@@ -45,8 +56,39 @@ export function SubagentActivityMessage({ data }: { data: Record<string, unknown
             {activity.title}
           </Link>
         </span>
+        {activity.phase === "delegated" && conversationId !== null && (
+          <SubagentActivityIdentity
+            conversationId={conversationId}
+            childSessionId={activity.sessionId}
+            title={activity.title}
+          />
+        )}
       </div>
       <span aria-hidden="true" className="min-w-0 flex-1 border-t border-dashed border-border" />
     </div>
+  );
+}
+
+/** The started sub-agent's type and model, read from the transcript session's cached child list. */
+function SubagentActivityIdentity({
+  conversationId,
+  childSessionId,
+  title,
+}: {
+  conversationId: string;
+  childSessionId: string;
+  title: string;
+}) {
+  const child = useDescendantSession(conversationId, childSessionId);
+  const parentModel = sessionOwnModel(useSession(conversationId).session);
+  if (!child) return null;
+  return (
+    <SubagentIdentityBadges
+      agentType={child.agent_type}
+      model={child.model}
+      parentModel={parentModel}
+      hideAgentType={child.agent_type?.toLowerCase() === title.toLowerCase()}
+      className="shrink"
+    />
   );
 }

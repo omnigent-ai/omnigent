@@ -34,7 +34,12 @@ const LINK =
 /** A centered marker in the chat: a sub-agent's or a task's start and end, or a plan change. */
 export function ActivityNotice({ data }: { data: Record<string, unknown> }) {
   const task = readTaskActivity(data);
-  return task ? <TaskActivityMessage activity={task} /> : <SubagentActivityMessage data={data} />;
+  const conversationId = useContext(TaskMarkersContext)?.conversationId ?? null;
+  return task ? (
+    <TaskActivityMessage activity={task} />
+  ) : (
+    <SubagentActivityMessage data={data} conversationId={conversationId} />
+  );
 }
 
 /**

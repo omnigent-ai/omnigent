@@ -10950,6 +10950,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         sessionModelSeeded: false,
         pendingModelChange: null,
       });
+      // Sub-agent identity text compares models read from these snapshots.
+      queryClient?.setQueryData<Session>(["session", event.conversationId], (snapshot) =>
+        snapshot
+          ? {
+              ...snapshot,
+              llmModel: event.model,
+              ...(snapshot.parentSessionId ? { subagentModel: event.model } : {}),
+            }
+          : snapshot,
+      );
       return;
     case "error":
       if (event.error.code === "pi_compact_unavailable") settleLegacyPiCompact();
@@ -11746,6 +11756,13 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       if (event.conversationId && queryClient) {
         refreshChildSessions(queryClient, event.conversationId);
       }
+      // A late-reported type republishes this event for an existing child.
+      if (event.childSessionId && queryClient) {
+        void queryClient.invalidateQueries({
+          queryKey: ["session", event.childSessionId],
+          exact: true,
+        });
+      }
       return;
     case "session_superseded":
       // The conversation we're viewing was rotated away (e.g. Claude
@@ -12048,6 +12065,8 @@ function applyChildSessionUpdated(
   if (child.pending_elicitations_count !== undefined)
     patch.pending_elicitations_count =
       typeof child.pending_elicitations_count === "number" ? child.pending_elicitations_count : 0;
+  if (child.agent_type !== undefined) patch.agent_type = strOrNull(child.agent_type);
+  if (child.model !== undefined) patch.model = strOrNull(child.model);
 
   const idx = current.findIndex((c) => c.id === childId);
   if (idx === -1) {
@@ -12065,6 +12084,8 @@ function applyChildSessionUpdated(
       busy: patch.busy ?? false,
       last_message_preview: patch.last_message_preview ?? null,
       pending_elicitations_count: patch.pending_elicitations_count ?? 0,
+      agent_type: patch.agent_type ?? null,
+      model: patch.model ?? null,
     };
     queryClient.setQueryData<ChildSessionInfo[]>(key, [inserted, ...current]);
     return;

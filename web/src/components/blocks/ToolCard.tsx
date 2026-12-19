@@ -32,6 +32,8 @@ import { terminalSurfaceStyle } from "@/lib/terminalPalette";
 import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { iconForTool } from "@/lib/toolIcon";
 import { mcpServerDisplayName } from "@/lib/mcpServerName";
+import { spawnRequestIdentity, type SubagentIdentity } from "@/lib/subagentIdentity";
+import { SubagentIdentityBadges } from "@/components/SubagentIdentityBadges";
 import type { LineCounts, ToolCall } from "@/lib/toolResultSummary";
 import {
   type ToolRunCall,
@@ -172,6 +174,7 @@ export function ToolCard({
     const error = toolErrorMessage(parseToolOutput(output));
     return error !== null && isToolPermissionDenial(error) ? "blocked" : null;
   }, [name, output, state]);
+  const spawnIdentity = useMemo(() => spawnRequestIdentity(name, args), [name, args]);
   const elapsedDuration = useElapsedDuration(state === "input-available" ? startedAt : null);
   const displayDuration = duration ?? elapsedDuration;
 
@@ -200,6 +203,7 @@ export function ToolCard({
         duration={displayDuration}
         lineCounts={lineCounts}
         agentRequestStatus={agentRequestStatus}
+        spawnIdentity={spawnIdentity}
         onBodyClick={onBodyClick}
       />
       {/* The whole body, code panels included, sits on the Interface font's caption step. */}
@@ -542,6 +546,7 @@ function ToolTriggerRow({
   duration,
   lineCounts,
   agentRequestStatus,
+  spawnIdentity,
   onBodyClick,
 }: {
   title: ToolTitle;
@@ -553,6 +558,8 @@ function ToolTriggerRow({
   duration: number | undefined;
   lineCounts: LineCounts | null;
   agentRequestStatus: "pending" | "blocked" | null;
+  /** The agent type and model a sub-agent spawn call asked for. */
+  spawnIdentity: SubagentIdentity | null;
   /** When set, the body text (e.g. file path) is rendered as a clickable link. */
   onBodyClick?: () => void;
 }) {
@@ -597,6 +604,14 @@ function ToolTriggerRow({
           >
             {mcpServerDisplayName(title.server)}
           </Badge>
+        )}
+        {spawnIdentity !== null && (
+          <SubagentIdentityBadges
+            agentType={spawnIdentity.agentType}
+            model={spawnIdentity.model}
+            hideAgentType={spawnIdentity.agentType?.toLowerCase() === title.body.toLowerCase()}
+            requested
+          />
         )}
         {agentRequestStatus !== null && (
           <span
