@@ -1,11 +1,5 @@
 import { useState } from "react";
-import {
-  BarChart3Icon,
-  CoinsIcon,
-  GitPullRequestIcon,
-  SparklesIcon,
-  TargetIcon,
-} from "lucide-react";
+import { BarChart3Icon, CoinsIcon, GitPullRequestIcon } from "lucide-react";
 import {
   Select,
   SelectContent,
@@ -16,11 +10,7 @@ import {
 import { Link, useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { FactoryProjectInsights, INSIGHTS_DESCRIPTION } from "./FactoryProjectInsights";
-import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
-import { FactoryProjectKpis } from "./FactoryProjectKpis";
 import { FactoryProjectPrMetrics } from "./FactoryProjectPrMetrics";
-import { teamAccess } from "./FactoryTeamDialog";
-import { FactoryProjectHighlights } from "./FactoryProjectHighlights";
 import { FactoryProjectSpendBreakdown } from "./FactoryProjectSpendBreakdown";
 
 const SECTIONS = [
@@ -29,18 +19,6 @@ const SECTIONS = [
     label: "Spend breakdown",
     icon: CoinsIcon,
     about: "Saved approximate spend allocations by role or ticket, with fixed snapshot dates.",
-  },
-  {
-    key: "highlights",
-    label: "Highlights",
-    icon: SparklesIcon,
-    about: "Recorded project spend and activity, with daily values and coverage limits.",
-  },
-  {
-    key: "kpis",
-    label: "KPIs",
-    icon: TargetIcon,
-    about: "Recorded values for project KPIs, through yesterday in UTC.",
   },
   {
     key: "insights",
@@ -56,7 +34,7 @@ const SECTIONS = [
   },
 ] as const;
 
-/** The windows the KPIs, Highlights and Spend sections read. */
+/** The windows available for saved spend allocations. */
 const SUMMARY_WINDOWS = [
   { days: 7, label: "Last 7 days" },
   { days: 30, label: "Last 30 days" },
@@ -66,18 +44,16 @@ const SUMMARY_WINDOWS = [
 export function FactoryProjectSummary({
   projectId,
   permissionLevel,
-  owner,
   active,
 }: {
   projectId: string;
   permissionLevel: number;
-  owner: boolean;
   active: boolean;
 }) {
   const { pathname, search } = useLocation();
   const [days, setDays] = useState(7);
   const requested = new URLSearchParams(search).get("section");
-  const selected = SECTIONS.find(({ key }) => key === requested)?.key ?? "kpis";
+  const selected = SECTIONS.find(({ key }) => key === requested)?.key ?? "spend";
   return (
     <div
       className="@container/summary mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-4 pt-6 pb-4"
@@ -88,7 +64,7 @@ export function FactoryProjectSummary({
           <ul className="flex gap-1.5 overflow-x-auto @min-[48rem]/summary:flex-col @min-[48rem]/summary:gap-px">
             {SECTIONS.map(({ key, label, icon: Icon }) => {
               const next = new URLSearchParams(search);
-              if (key === "kpis") next.delete("section");
+              if (key === "spend") next.delete("section");
               else next.set("section", key);
               return (
                 <li key={key} className="shrink-0">
@@ -114,7 +90,7 @@ export function FactoryProjectSummary({
           </ul>
         </nav>
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1 pb-4 [scrollbar-gutter:stable]">
-          {(selected === "kpis" || selected === "highlights" || selected === "spend") && (
+          {selected === "spend" && (
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor={`summary-days-${projectId}`} className="text-sm">
                 Window
@@ -152,34 +128,12 @@ export function FactoryProjectSummary({
                     {about}
                   </p>
                 </div>
-                {key === "kpis" && (
-                  <FactoryProjectKpis
-                    projectId={projectId}
-                    access={teamAccess(owner, permissionLevel)}
-                    active={active && selected === key}
-                  />
-                )}
               </header>
               {key === "spend" && (
                 <FactoryProjectSpendBreakdown
                   projectId={projectId}
                   days={days}
                   permissionLevel={permissionLevel}
-                  active={active && selected === key}
-                />
-              )}
-              {key === "highlights" && (
-                <FactoryProjectHighlights
-                  projectId={projectId}
-                  days={days}
-                  active={active && selected === key}
-                />
-              )}
-              {key === "kpis" && (
-                <FactoryProjectKpiValues
-                  projectId={projectId}
-                  embedded
-                  window={{ days, onChange: setDays }}
                   active={active && selected === key}
                 />
               )}

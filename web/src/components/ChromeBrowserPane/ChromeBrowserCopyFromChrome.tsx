@@ -53,6 +53,37 @@ export function previewRefuses(preview: CopySignInsResult): boolean {
   return preview.status !== "ok" && preview.status !== "busy";
 }
 
+/** Where sign-ins go: the session host's Chrome, or the desktop's Mac Chrome. */
+export type SignInsPlace = "host" | "mac";
+
+/** The copy's wording, for the session host's Chrome or the desktop's Mac Chrome. */
+const COPY_TEXT = {
+  host: {
+    looking: "Looking for your Chrome on this host…",
+    configured: "Filled in from this host's profile setup. Add or remove sites for this copy only.",
+    none: "No sites are set for this host.",
+    keychain:
+      'On the Mac, macOS asks each time whether the program running this host (usually "python3", not Omnigent) may use "Chrome Safe Storage" in your Keychain. That key decrypts all of Chrome\'s cookies and saved passwords.',
+    allow:
+      "Choose Allow. Always Allow would let any script that program runs, agents included, read the key without asking.",
+    warning: "Every agent on this host can use these sign-ins.",
+    shared:
+      "All sessions on this host share this browser. After copying, any agent here can use these sites as you, and any program or user on this computer can read the cookies through the browser's local debugging port.",
+  },
+  mac: {
+    looking: "Looking for your Chrome…",
+    configured:
+      "Filled in from this server's sign-in setting. Add or remove sites for this copy only.",
+    none: "No sites are set on this server.",
+    keychain:
+      'macOS may ask whether Omnigent may use "Chrome Safe Storage" in your Keychain. That key decrypts Chrome\'s cookies and saved passwords; it stays in the desktop app.',
+    allow: "Choose Allow to copy. Always Allow lets Omnigent read the key again without asking.",
+    warning: "Every session you let use your Mac's Chrome can use these sign-ins.",
+    shared:
+      "All your sessions share this Mac's Chrome profile. After copying, any session you allowed can use these sites as you. That Chrome has no debugging port, so other programs can't reach it.",
+  },
+} as const;
+
 export interface CopyFromChromeChoiceProps {
   /** What the host would copy from, or why it can't; null while it is asked. */
   preview: CopySignInsResult | null;
@@ -62,10 +93,13 @@ export interface CopyFromChromeChoiceProps {
   onCopy: (domains: string[]) => void;
   /** Switch to "Sign in in a Chrome window"; absent when the host can't open one. */
   onUseWindow?: () => void;
+  /** Where the copy goes; the host's Chrome when absent. */
+  place?: SignInsPlace;
 }
 
 export function CopyFromChromeChoice({
   preview,
+  place = "host",
   currentUrl,
   onCancel,
   onCopy,
@@ -76,7 +110,7 @@ export function CopyFromChromeChoice({
       <>
         <p role="status" className="flex items-center gap-2 text-sm">
           <LoaderCircleIcon aria-hidden className="size-4 animate-spin" />
-          Looking for your Chrome on this host…
+          {COPY_TEXT[place].looking}
         </p>
         <DialogFooter className={PINNED_FOOTER_CLASS}>
           <Button type="button" variant="outline" onClick={onCancel}>
@@ -112,6 +146,7 @@ export function CopyFromChromeChoice({
       sourceProfile={preview.sourceProfile ?? ""}
       suggested={pageSite(currentUrl)}
       error={preview.status === "busy" ? (preview.error ?? null) : null}
+      text={COPY_TEXT[place]}
       onCancel={onCancel}
       onCopy={onCopy}
     />
@@ -123,6 +158,7 @@ function CopyForm({
   sourceProfile,
   suggested,
   error,
+  text,
   onCancel,
   onCopy,
 }: {
@@ -130,6 +166,7 @@ function CopyForm({
   sourceProfile: string;
   suggested: string | null;
   error: string | null;
+  text: (typeof COPY_TEXT)[SignInsPlace];
   onCancel: () => void;
   onCopy: (domains: string[]) => void;
 }) {
@@ -224,10 +261,10 @@ function CopyForm({
         </div>
         <p id={hintId} className="text-muted-foreground text-xs">
           {configured.length > 0 ? (
-            "Filled in from this host's profile setup. Add or remove sites for this copy only."
+            text.configured
           ) : (
             <>
-              No sites are set for this host.
+              {text.none}
               {showSuggestion && (
                 <>
                   {" "}
@@ -256,25 +293,14 @@ function CopyForm({
         you used last)
       </p>
       <div className="text-muted-foreground text-xs">
-        <p>
-          On the Mac, macOS asks each time whether the program running this host (usually
-          &quot;python3&quot;, not Omnigent) may use &quot;Chrome Safe Storage&quot; in your
-          Keychain. That key decrypts all of Chrome&apos;s cookies and saved passwords.
-        </p>
-        <p className="mt-1">
-          Choose Allow. Always Allow would let any script that program runs, agents included, read
-          the key without asking.
-        </p>
+        <p>{text.keychain}</p>
+        <p className="mt-1">{text.allow}</p>
       </div>
       <div className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
         <TriangleAlertIcon aria-hidden className="mt-px size-3.5 shrink-0 text-warning" />
         <div>
-          <p className="font-medium">Every agent on this host can use these sign-ins.</p>
-          <p className="text-muted-foreground">
-            All sessions on this host share this browser. After copying, any agent here can use
-            these sites as you, and any program or user on this computer can read the cookies
-            through the browser&apos;s local debugging port.
-          </p>
+          <p className="font-medium">{text.warning}</p>
+          <p className="text-muted-foreground">{text.shared}</p>
         </div>
       </div>
       <DialogFooter className={PINNED_FOOTER_CLASS}>

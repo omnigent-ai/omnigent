@@ -14,7 +14,7 @@ from __future__ import annotations
 import errno
 import functools
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from enum import Enum
 from typing import Any, Literal, LiteralString, ParamSpec, TypeVar, cast
 
@@ -181,6 +181,8 @@ class ErrorCode:
         §Elicitation completion invariant.
     :cvar RUNNER_UNAVAILABLE: No online runner can serve the
         requested dispatch (HTTP 503).
+    :cvar MANAGED_LAUNCH_FAILED: The managed sandbox launch settled unsuccessfully
+        and requires an explicit placement choice (HTTP 409).
     :cvar HOST_OFFLINE: A native message found its session's user-run
         host offline, and the client said it keeps the message and sends it
         once the host reconnects (HTTP 503). Nothing was recorded.
@@ -222,6 +224,11 @@ class ErrorCode:
         session. Distinct from ``NOT_FOUND`` so terminal-ensure and
         turn-dispatch failures caused by a vanished agent are attributed to
         the lifecycle event rather than a generic runner startup fault.
+    :cvar SUB_AGENT_UNRESOLVED: The session's sub-agent name is not declared
+        in its parent spec (HTTP 410), e.g. after the sub-agent was renamed or
+        removed. The runner refuses the session rather than running it on the
+        parent's spec; the caller must restore the definition or dispatch a
+        declared name.
     :cvar UPSTREAM_CANCELLED: A backing upstream call (e.g. a gRPC
         dependency behind an embedding route) was cancelled by its peer
         mid-flight — an upstream teardown or restart, not our fault and
@@ -263,6 +270,7 @@ class ErrorCode:
     STORED_CONTENT_UNREADABLE = "stored_content_unreadable"
     HARNESS_PROTOCOL_VIOLATION = "harness_protocol_violation"
     RUNNER_UNAVAILABLE = "runner_unavailable"
+    MANAGED_LAUNCH_FAILED = "managed_launch_failed"
     HOST_OFFLINE = "host_offline"
     SANDBOX_STARTING = "sandbox_starting"
     WRONG_REPLICA = "wrong_replica"
@@ -274,6 +282,7 @@ class ErrorCode:
     LOGIN_UNSUPPORTED = "login_unsupported"
     WORKSPACE_MISSING = "workspace_missing"
     SESSION_AGENT_MISSING = "session_agent_missing"
+    SUB_AGENT_UNRESOLVED = "sub_agent_unresolved"
     UPSTREAM_CANCELLED = "upstream_cancelled"
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
@@ -284,6 +293,12 @@ class ErrorCode:
 # removed (``omnigent agent remove``), so the session can't load it.
 SESSION_AGENT_MISSING_MESSAGE = (
     "This agent no longer exists. Fork this session into another agent to continue."
+)
+
+# Client-facing text for ``SUB_AGENT_UNRESOLVED``.
+SUB_AGENT_UNRESOLVED_MESSAGE = (
+    "This session's sub-agent is not declared in its parent agent: it was renamed, "
+    "removed or never declared. Restore its definition or dispatch a declared sub-agent."
 )
 
 SESSION_AGENT_BUNDLE_MISSING_MESSAGE = (
@@ -310,6 +325,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # can fix them; investigation needed in the harness wrap).
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: 500,
     ErrorCode.RUNNER_UNAVAILABLE: 503,
+    ErrorCode.MANAGED_LAUNCH_FAILED: 409,
     # 503 like RUNNER_UNAVAILABLE: the send succeeds once the host is back.
     ErrorCode.HOST_OFFLINE: 503,
     # 503 like HOST_OFFLINE: the resend succeeds once the sandbox is up.
@@ -333,6 +349,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # 410 Gone, like WORKSPACE_MISSING: a valid request whose bound agent was
     # deleted; a retry cannot recreate it.
     ErrorCode.SESSION_AGENT_MISSING: 410,
+    # 410 Gone as well: the named sub-agent is absent from the parent spec.
+    ErrorCode.SUB_AGENT_UNRESOLVED: 410,
     # 499, not 5xx: the peer cancelling an in-flight backing call is expected
     # and retryable, so it must not read as a server fault (see the cvar).
     ErrorCode.UPSTREAM_CANCELLED: 499,
@@ -375,6 +393,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # A valid request the caller cannot fix by retry or re-input; the
     # deployment/host must change.
     ErrorCode.RUNNER_UNAVAILABLE: ErrorCategory.CONFIG,
+    ErrorCode.MANAGED_LAUNCH_FAILED: ErrorCategory.CONFIG,
     # The human's own machine is asleep or disconnected.
     ErrorCode.HOST_OFFLINE: ErrorCategory.USER,
     # A provider launch condition, like RUNNER_UNAVAILABLE, not the user's machine.
@@ -388,6 +407,9 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # The session's agent was deleted or rebound; the caller must recreate the
     # agent or start a new session. Not a runner/server fault.
     ErrorCode.SESSION_AGENT_MISSING: ErrorCategory.USER,
+    # The sub-agent was renamed or removed, or never declared; the caller fixes
+    # the spec or the name.
+    ErrorCode.SUB_AGENT_UNRESOLVED: ErrorCategory.USER,
     # A dependency tore down the in-flight call; the fix (if any) is upstream.
     ErrorCode.UPSTREAM_CANCELLED: ErrorCategory.UPSTREAM,
     # A dependency refused the call; whether the user lacks access there or
@@ -426,9 +448,11 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorImpact.BLOCKING,
     # Launch-time hard stops: the task cannot start until the host/deploy changes.
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorImpact.BLOCKING,
+    ErrorCode.MANAGED_LAUNCH_FAILED: ErrorImpact.BLOCKING,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorImpact.BLOCKING,
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
+    ErrorCode.SUB_AGENT_UNRESOLVED: ErrorImpact.BLOCKING,
     # Self-healing: a session state that resumes on reconnect, a routing
     # artifact the client re-addresses, and an upstream cancellation or a rate
     # limit a retry outlives. No progress is lost.
@@ -480,6 +504,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
+    ErrorCode.MANAGED_LAUNCH_FAILED: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.SANDBOX_STARTING: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorPhase.RUNNER_LAUNCH,
@@ -488,6 +513,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.LOGIN_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.WORKSPACE_MISSING: ErrorPhase.HARNESS_SETUP,
     ErrorCode.SESSION_AGENT_MISSING: ErrorPhase.HARNESS_SETUP,
+    ErrorCode.SUB_AGENT_UNRESOLVED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorPhase.TURN,
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,
@@ -529,6 +555,7 @@ class OmnigentError(Exception):
         impact: ErrorImpact | None = None,
         phase: ErrorPhase | None = None,
         details: dict[str, Any] | None = None,
+        fields: Mapping[str, object] | None = None,
     ) -> None:
         """
         Create a new application error.
@@ -548,12 +575,19 @@ class OmnigentError(Exception):
             ``code`` (see :func:`phase_for_code`); pass it where the raise site
             knows the stage better than the code does.
         :param details: Optional structured data a client can act on, sent as
-            ``error.details``; omitted from the response when unset.
+            ``error.details``; omitted from the response when unset. For one
+            feature's payload, such as whom to ask about a linked channel.
+        :param fields: Extra machine-readable fields added to the response's
+            ``error`` object next to ``code``/``message``, e.g.
+            ``{"retryable": True}``. For what any client decides on, as it does
+            on ``code``, such as ``retryable`` or ``import_code``. They never
+            override ``code`` or ``message``.
         """
         super().__init__(message)
         self.code = code
         self.message = message
         self.details = details
+        self.fields: dict[str, object] = dict(fields or {})
         self._category_override = category
         self._impact_override = impact
         self._phase_override = phase

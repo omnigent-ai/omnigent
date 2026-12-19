@@ -629,7 +629,7 @@ def register_resources_routes(
         tracker = getattr(request.app.state, "managed_launches", None)
         launch = tracker.get(conv.id) if tracker is not None else None
         if launch is not None and conv.host_id is None and conv.runner_id is None:
-            await _await_settled_managed_launch(launch)
+            await _await_settled_managed_launch(launch, conv, conversation_store)
             refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
             if refreshed is None:
                 raise _session_not_found()

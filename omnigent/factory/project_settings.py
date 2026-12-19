@@ -95,8 +95,9 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
-    check_work_rules_change,
+    store_work_rules,
     validate_work_rules,
+    work_rules_fingerprint,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
@@ -331,7 +332,7 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "mandate":
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
-        return validate_work_rules(value).document()
+        return validate_work_rules(value, draft=True).document()
     if key == REVIEWER_CHOICE_OPEN_SETTING:
         # Only turning Factory on opens it; a change can only remove it.
         raise _invalid(f"{REVIEWER_CHOICE_OPEN_SETTING} can only be removed")
@@ -560,7 +561,7 @@ class SqlAlchemyFactorySettingsStore:
         actor_user_id: str | None,
         changes: Mapping[str, Any],
         actor_level: int | None = None,
-        expected_config: Mapping[str, Any] | None = None,
+        expected_config: Mapping[str, Any] | str | None = None,
         authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
@@ -574,6 +575,8 @@ class SqlAlchemyFactorySettingsStore:
         same transaction. The first enable discards settings accepted before owner
         opt-in; other settings writes require an existing Lead.
 
+        :param expected_config: The full project config for opt-in, or the quoted work rules
+            ETag for a registry edit. Both are checked under the project lock.
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
             ``INVALID_INPUT`` for a key outside :data:`SETTINGS_KEYS`, an invalid
@@ -606,12 +609,20 @@ class SqlAlchemyFactorySettingsStore:
             if authorize is not None:
                 authorize(project_entity(row), session)
             config = decode_config(row.config)
-            if expected_config is not None and config != expected_config:
+            if isinstance(expected_config, Mapping) and config != expected_config:
                 raise OmnigentError(
                     "Project settings changed; reload and try again",
                     code=ErrorCode.CONFLICT,
                 )
             settings = factory_settings(config)
+            if (
+                isinstance(expected_config, str)
+                and f'"{work_rules_fingerprint(settings)}"' != expected_config
+            ):
+                raise OmnigentError(
+                    "Work rules changed elsewhere. Reload before saving.",
+                    code=ErrorCode.CONFLICT,
+                )
             unchanged = dict(settings)
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
@@ -633,11 +644,20 @@ class SqlAlchemyFactorySettingsStore:
                 # A project set up from here may have the Lead choose its first reviewers.
                 fresh: dict[str, Any] = {REVIEWER_CHOICE_OPEN_SETTING: True}
                 settings = fresh
-            if WORK_RULES_SETTING in checked:
-                check_work_rules_change(settings, checked[WORK_RULES_SETTING])
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():
+                if key == WORK_RULES_SETTING:
+                    if (
+                        isinstance(value, dict)
+                        and value["format"] == 2
+                        and expected_config is None
+                    ):
+                        raise OmnigentError(
+                            "Reload work rules before saving", code=ErrorCode.CONFLICT
+                        )
+                    store_work_rules(settings, value)
+                    continue
                 if value is None:
                     settings.pop(key, None)
                 else:

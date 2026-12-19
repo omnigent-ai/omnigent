@@ -288,6 +288,8 @@ export interface SendOptions {
    * dedup recognises the retry and does not re-dispatch to the runner.
    */
   stableId?: string;
+  /** Told the send's stable id as soon as it is chosen, so a caller can recognise its failure. */
+  onStableId?: (stableId: string) => void;
   /**
    * Reuse the optimistic bubble already on the target entry (pushed by
    * `beginLocalConversation`) instead of pushing a fresh one, so the navigate-
@@ -1146,6 +1148,11 @@ export interface ConversationState {
     /** Carried over from `failedSendDraft.serverRefused`; see there. */
     serverRefused?: boolean;
     delivered: boolean;
+    /**
+     * Restored ahead of quotes added since the send: the first quote's text before it as the
+     * restore left it, and as it was before. Delivery puts back `original` only while unchanged.
+     */
+    beforeQuotes?: { restored: string; original: string };
   } | null;
   /**
    * When a send last latched THIS conversation's `status` to "streaming", or
@@ -1476,6 +1483,7 @@ export interface ChatActions {
    * `waitingForHost` holds it until `releaseHostHeldMessages`, for a send made
    * while the session's host is offline.
    * `drainInStore` keeps an embedded composer's queue draining after unmount, even if active.
+   * Returns the queued message's id, or `null` when it was sent or dropped instead.
    */
   enqueueMessage: (
     text: string,
@@ -1483,7 +1491,7 @@ export interface ChatActions {
     replyDraft?: StoredReplyDraft,
     conversationId?: string,
     opts?: { waitingForHost?: boolean; drainInStore?: boolean },
-  ) => void;
+  ) => string | null;
   /** Let a conversation's messages held for an offline host flush again. */
   releaseHostHeldMessages: (conversationId: string) => void;
   /** Remove a queued message by id (the strip's per-row delete). */
@@ -1511,6 +1519,11 @@ export interface ChatActions {
    * conversation has nothing queued or no agent to send to.
    */
   steerAllQueuedMessages: (conversationId: string) => void;
+  /**
+   * Stop the visible turn and send a queued message first, once the stop is taken (idle: now).
+   * Does nothing while its queue is held or a stop is already pending.
+   */
+  interruptAndSendQueuedMessage: (queueId: string) => void;
   /**
    * Drop and return all queued messages for a conversation. Called when a
    * conversation is deleted so its queue can't linger in memory (it would never
@@ -2805,9 +2818,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
 
   enqueueMessage: (text, files, replyDraft, targetId, opts) => {
     const target = queueTarget(get, targetId);
-    if (target === null) return;
+    if (target === null) return null;
     const { conversationId, boundAgentId, sessionHarness, startupPending } = target.state;
-    if (conversationId === null) return;
+    if (conversationId === null) return null;
     const waitingForHost = opts?.waitingForHost === true;
     if (
       !waitingForHost &&
@@ -2819,7 +2832,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         replyDraft,
         pinnedConversationId: conversationId,
       });
-      return;
+      return null;
     }
     queueSeq += 1;
     const queueId = `q_${queueSeq}`;
@@ -2853,6 +2866,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // to the queue but the turn had already ended) would otherwise wait for an
     // idle edge that never comes — flush now, unless it waits for the host.
     if (!waitingForHost) get().maybeFlushQueuedHead(targetId);
+    return get().queuedMessages.some((m) => m.queueId === queueId) ? queueId : null;
   },
 
   dequeueMessage: (queueId) => {
@@ -2957,6 +2971,34 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (agentId === null) continue;
       void s.send(m.text, agentId, m.files, queuedSendOptions(m, batchOrder));
     }
+  },
+
+  interruptAndSendQueuedMessage: (queueId) => {
+    const s = get();
+    const target = s.queuedMessages.find((m) => m.queueId === queueId);
+    // Stop interrupts only the visible conversation's turn.
+    if (target === undefined || target.conversationId !== s.conversationId) return;
+    if ((target.agentId ?? s.boundAgentId) === null) return;
+    // Nothing runs server-side yet to interrupt, and stop() would ignore it.
+    if (isTempConvId(target.conversationId)) return;
+    // A send that needs its Retry goes by Retry, which starts its rate-limit budget afresh.
+    if (target.requiresRetry || s.stopRequested) return;
+    // Held queues leave the message queued and the turn running, since nothing could send.
+    if (sideChatSettingsPending(target.conversationId)) return;
+    if (holdsQueue(s.queuedMessages, target.conversationId)) return;
+    const others = s.queuedMessages.filter((m) => m.queueId !== queueId);
+    if (rateLimitHoldsQueue(others, target.conversationId, target.rateLimit?.order)) return;
+    if (holdsInitialDraft(s)) return;
+    const head = s.queuedMessages.find((m) => m.conversationId === target.conversationId);
+    if (head !== undefined && head.queueId !== queueId)
+      s.reorderQueuedMessage(queueId, head.queueId);
+    // A finished turn with background work left takes the message now, like a flush.
+    if (s.status !== "streaming" && s.sessionStatus !== "running") {
+      get().maybeFlushQueuedHead();
+      return;
+    }
+    // Once the interrupt is taken the session goes idle and the flush sends the head.
+    get().stop();
   },
 
   clearQueuedMessages: (conversationId) => {
@@ -3337,6 +3379,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         restoredDraft.stableId === reusableRetryId &&
         restoredDraft.serverRefused === true;
     const stableId = opts?.stableId ?? reusableRetryId ?? randomUUID().replace(/-/g, "");
+    opts?.onStableId?.(stableId);
     // Sending while a response is already streaming is allowed — the
     // session API queues item-typed events and the server delivers them
     // into the running task's inbox. Keep `activeResponse` untouched in
