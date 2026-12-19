@@ -37,7 +37,7 @@ import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
 import {
-  childSessionsQueryKey,
+  getChildSessionsQuery,
   refreshChildSessions,
   type ChildSessionInfo,
 } from "@/hooks/useChildSessions";
@@ -705,37 +705,33 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           const parentIds = new Set<string>();
           const now = Date.now();
           const fingerprints = new Map<string, string>();
-          const findParentList = (parentId: string) =>
-            queryClient
-              .getQueryCache()
-              .find({ queryKey: childSessionsQueryKey(parentId), exact: true });
+          const loadedLists = new Map<string, boolean>();
           for (const item of frame.items) {
-            if (!item.parent_session_id) continue;
+            const parentId = item.parent_session_id;
+            if (!parentId) continue;
+            // Siblings share one list. Recheck its observers and retry state on each frame.
+            let loaded = loadedLists.get(parentId);
+            if (loaded === undefined) {
+              const list = getChildSessionsQuery(queryClient, parentId);
+              loaded = list?.isActive() === true && list.state.data !== undefined;
+              loadedLists.set(parentId, loaded);
+              const retry = list?.state.status === "error" && list.state.fetchStatus !== "fetching";
+              if (!loaded || retry) parentIds.add(parentId);
+            }
+            if (!loaded) continue;
             const fingerprint = JSON.stringify(item);
             fingerprints.set(item.id, fingerprint);
-            const parentList = findParentList(item.parent_session_id);
             const seen = childRowFingerprintsRef.current.get(item.id);
-            // Expiry re-reads membership a discovery push may have missed. A list not
-            // mounted with data is never skipped (see below), and a failed list retries
-            // on later frames without restarting a retry in flight.
-            const retrying = parentList?.state.status === "error";
-            if (
-              seen?.row === fingerprint &&
-              now - seen.at < CHILD_ROW_RECHECK_MS &&
-              parentList?.isActive() &&
-              parentList.state.data !== undefined &&
-              (!retrying || parentList.state.fetchStatus === "fetching")
-            ) {
-              continue;
+            // Expiry re-reads membership a discovery push may have missed.
+            if (seen?.row !== fingerprint || now - seen.at >= CHILD_ROW_RECHECK_MS) {
+              parentIds.add(parentId);
             }
-            parentIds.add(item.parent_session_id);
           }
           // A refetched list re-reads all its rows, so restamp them together. Invalidation
           // only marks an unmounted list stale and joins a first fetch, so wait for data.
           for (const item of frame.items) {
             if (!item.parent_session_id || !parentIds.has(item.parent_session_id)) continue;
-            const parentList = findParentList(item.parent_session_id);
-            if (parentList?.isActive() && parentList.state.data !== undefined) {
+            if (loadedLists.get(item.parent_session_id)) {
               childRowFingerprintsRef.current.set(item.id, {
                 row: fingerprints.get(item.id)!,
                 at: now,
@@ -744,7 +740,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
               childRowFingerprintsRef.current.delete(item.id);
             }
           }
-          for (const parentId of parentIds) refreshChildSessions(queryClient, parentId);
+          refreshChildSessions(queryClient, parentIds);
           const targets = applyItemsToCache(
             queryClient,
             frame.items,

@@ -159,6 +159,14 @@ export function childSessionsQueryKey(conversationId: string): readonly unknown[
   return ["conversation", conversationId, "child_sessions"];
 }
 
+/** Look up a parent's list by its configured hash without scanning the query cache. */
+export function getChildSessionsQuery(queryClient: QueryClient, parentId: string) {
+  const { queryHash } = queryClient.defaultQueryOptions({
+    queryKey: childSessionsQueryKey(parentId),
+  });
+  return queryClient.getQueryCache().get(queryHash);
+}
+
 /** True for any key built by ``childSessionsQueryKey``. */
 function isChildSessionsQueryKey(key: readonly unknown[]): boolean {
   return key.length === 3 && key[0] === "conversation" && key[2] === "child_sessions";
@@ -353,7 +361,7 @@ export function useChildSessions(
 }
 
 /**
- * Refetch a parent's child list after a spawn or a pushed change to one of its rows.
+ * Refetch child lists after a spawn or pushed changes to their rows.
  *
  * A tree row with no sub-agents holds its list without requesting it (see
  * ``useChildSessions``), so invalidation alone skips that row's first sub-agent.
@@ -361,14 +369,31 @@ export function useChildSessions(
  * request it. The note is dropped with the cache's other idle entries.
  *
  * @param queryClient - The app QueryClient holding child-session caches.
- * @param parentId - Session whose child list changed, e.g. ``"conv_parent"``.
+ * @param parents - One parent session id or all parents to refresh from a single frame.
  */
-export function refreshChildSessions(queryClient: QueryClient, parentId: string): void {
-  const queryKey = childSessionsQueryKey(parentId);
-  if (!queryClient.getQueryCache().find({ queryKey, exact: true })?.isActive()) {
-    queryClient.setQueryData(subAgentNamedKey(parentId), true);
+export function refreshChildSessions(
+  queryClient: QueryClient,
+  parents: string | ReadonlySet<string>,
+): void {
+  const ids = typeof parents === "string" ? new Set([parents]) : parents;
+  for (const id of ids) {
+    if (!getChildSessionsQuery(queryClient, id)?.isActive()) {
+      queryClient.setQueryData(subAgentNamedKey(id), true);
+    }
   }
-  void queryClient.invalidateQueries({ queryKey });
+  // Each invalidation scans the cache. Match all affected lists in one pass.
+  if (ids.size === 1) {
+    const [id] = ids;
+    void queryClient.invalidateQueries({ queryKey: childSessionsQueryKey(id) });
+  } else if (ids.size > 1) {
+    void queryClient.invalidateQueries({
+      queryKey: ["conversation"],
+      predicate: ({ queryKey }) =>
+        isChildSessionsQueryKey(queryKey) &&
+        typeof queryKey[1] === "string" &&
+        ids.has(queryKey[1]),
+    });
+  }
 }
 
 /**
