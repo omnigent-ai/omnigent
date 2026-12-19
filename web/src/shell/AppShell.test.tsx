@@ -465,6 +465,7 @@ import {
 } from "@/store/sessionTasksActions";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ErrorBanner } from "@/components/blocks/StatusBlocks";
+import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 
 /**
  * Test-only consumer of the TerminalFirstContext provided by AppShell.
@@ -4024,6 +4025,43 @@ describe("FilesPanel visibility", () => {
 
     expect(screen.queryByTestId("files-panel")).toBeNull();
     expect(screen.queryByTestId("files-panel-drawer")).toBeNull();
+  });
+
+  it("keeps a view-only collaborator's absolute chat links unresolved while the environment is unknown", async () => {
+    // Their environment query never runs, so the bound workspace must not stand in for its root.
+    const listings: string[] = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (/\/sessions\/conv_abc\/(workspace|resources)/.test(url)) listings.push(url);
+      return originalFetch(input, init);
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    mockConversations([{ id: "conv_abc", permission_level: 1 }]);
+    useSessionMock.mockReturnValue({
+      session: sessionSnapshot({
+        id: "conv_abc",
+        permissionLevel: 1,
+        workspace: "/workspace/project",
+        hostResumable: true,
+      }),
+      isLoading: false,
+      error: null,
+    });
+
+    renderShell("/c/conv_abc", undefined, {
+      sessionContent: (
+        <FilePathAwareMessageResponse>
+          {"See `/workspace/project/notes.md`"}
+        </FilePathAwareMessageResponse>
+      ),
+    });
+    await act(async () => {});
+
+    expect(screen.queryByRole("button", { name: "/workspace/project/notes.md" })).toBeNull();
+    expect(listings).toEqual([]);
   });
 
   it("keeps FilesPanel for an edit-level collaborator", () => {

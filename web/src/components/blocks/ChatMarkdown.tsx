@@ -88,6 +88,7 @@ import {
   useFolderOpener,
   useIsChangedPath,
   useWorkspaceSandboxResumable,
+  useChatLinkWorkspacePaths,
   useWorkspacePaths,
 } from "@/shell/FileViewerContext";
 import {
@@ -156,6 +157,8 @@ interface WorkspaceFileOpener {
   isFolder: boolean;
   /** What its file actions act on: the resolved path; null when the cited path doesn't resolve. */
   targetPath: string | null;
+  /** False while `open` rests only on a resumable sandbox, before a listing confirms the file. */
+  verified: boolean;
 }
 
 /**
@@ -169,7 +172,9 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const isChangedPath = useIsChangedPath();
   const conversationId = useFileViewerConversationId();
   const sandboxResumable = useWorkspaceSandboxResumable();
-  const { root, home } = useWorkspacePaths();
+  const { root, home } = useChatLinkWorkspacePaths();
+  // Resolve against the pending root, but only the environment's root can mark a citation dead.
+  const environmentRoot = useWorkspacePaths().root;
   const serveable = useWorkspaceServeable(conversationId);
 
   // Agents cite a file with the position they mean, `docs/notes.md:12` or
@@ -219,6 +224,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       copyPath,
       isFolder: true,
       targetPath,
+      verified: true,
     };
   }
 
@@ -226,7 +232,8 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     // An absolute / "~"-relative citation is unjudgeable until the workspace
     // root is known — resolution returning null then means "not yet", not
     // "never"; it self-resolves once the environment metadata loads.
-    const rootPending = root === null && (cited.startsWith("/") || cited.startsWith("~"));
+    const rootPending =
+      environmentRoot === null && (cited.startsWith("/") || cited.startsWith("~"));
     return {
       open: null,
       // Without a FileViewer nothing could ever open, so "unopenable" would
@@ -239,6 +246,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       copyPath,
       isFolder: false,
       targetPath,
+      verified: false,
     };
   }
   return {
@@ -261,6 +269,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     copyPath,
     isFolder: false,
     targetPath,
+    verified: isChanged || exists,
   };
 }
 
@@ -297,7 +306,7 @@ function WorkspacePathInlineCode({
   // A backtick span is prose by default (`git status`, `useState`), so a
   // non-openable one just stays styled inline code — only an explicit
   // markdown link (WorkspaceFileLink) earns dead-path feedback.
-  const { open: openWorkspaceFile } = useWorkspaceFileOpener(text);
+  const { open: openWorkspaceFile, verified } = useWorkspaceFileOpener(text);
 
   if (openWorkspaceFile) {
     const shortLabel = shortFileCitationLabel(text);
@@ -320,6 +329,7 @@ function WorkspacePathInlineCode({
         )}
         aria-label={shortLabel ? text : undefined}
         title={shortLabel ? text : undefined}
+        data-unverified={verified ? undefined : ""}
         onClick={openWorkspaceFile}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
@@ -497,10 +507,11 @@ export function WorkspaceFileLink({
     copyPath,
     isFolder,
     targetPath,
+    verified,
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
-  const { root, home } = useWorkspacePaths();
+  const { root, home } = useChatLinkWorkspacePaths();
 
   if (!path) {
     const pullRequestRef = parsePullRequestRefHref(href);
@@ -682,6 +693,7 @@ export function WorkspaceFileLink({
         aria-label={shortLabel && linkText ? linkText : props["aria-label"]}
         title={title ?? path}
         data-streamdown="link"
+        data-unverified={verified ? undefined : ""}
         // Dotted underline distinguishes "opens in the FileViewer" from a link
         // that leaves the app; the rest matches Streamdown so a file link in a
         // table cell wraps like any other.
