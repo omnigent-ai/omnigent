@@ -1808,13 +1808,6 @@ export async function bindOnlyOnlineRunner(sessionId: string): Promise<Session |
   return updateSession(sessionId, { runnerId: runners[0]!.runnerId });
 }
 
-/**
- * Snapshot a session. Per the reconnect contract
- * (`omnigent/server/API.md` §Reconnect Contract), callers should
- * open the live stream FIRST, then call this, then dedupe items by
- * `id`. Calling this alone returns committed state at that moment
- * with no transient (delta) coverage.
- */
 /** Parts of the snapshot `getSession` can skip; each defaults to included. */
 export interface GetSessionOptions {
   /** `false` skips the committed-items window; the snapshot's `items` come back empty. */
@@ -1825,6 +1818,13 @@ export interface GetSessionOptions {
   includeUsage?: boolean;
 }
 
+/**
+ * Snapshot a session. Per the reconnect contract
+ * (`omnigent/server/API.md` §Reconnect Contract), callers should
+ * open the live stream FIRST, then call this, then dedupe items by
+ * `id`. Calling this alone returns committed state at that moment
+ * with no transient (delta) coverage.
+ */
 export async function getSession(
   sessionId: string,
   options: GetSessionOptions = {},

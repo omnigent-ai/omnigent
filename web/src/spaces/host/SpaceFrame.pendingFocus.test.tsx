@@ -129,7 +129,7 @@ it.each(["redraw-first", "focus-first", "focus-moved", "host-focus-moved"])(
         body = {
           data: [{ id: "question-session", title: "Pick the export format", status: "idle" }],
         };
-      } else if (url.endsWith("/v1/sessions/question-session")) {
+      } else if (url.split("?")[0]!.endsWith("/v1/sessions/question-session")) {
         body = {
           id: "question-session",
           title: "Pick the export format",
