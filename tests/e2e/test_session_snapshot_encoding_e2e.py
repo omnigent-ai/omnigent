@@ -77,24 +77,40 @@ def _recording_jsonable_encoder(obj, *args, **kwargs):
 
 
 fastapi.routing.jsonable_encoder = _recording_jsonable_encoder
-_handle = starlette.routing.Route.handle
 
 
-async def _handle_recording(self, scope, receive, send):
-    if scope["type"] != "http":
-        return await _handle(self, scope, receive, send)
-    encoded = []
-    token = _request.set(encoded)
-    try:
-        await _handle(self, scope, receive, send)
-    finally:
-        _request.reset(token)
-        row = {"method": scope["method"], "route": self.path, "encoded": encoded}
-        with open(_RECORDS_FILE, "a") as records:
-            records.write(json.dumps(row) + "\\n")
+def _route_path(route, scope):
+    # Newer fastapi serves included routers through the original route object, whose
+    # path lacks the include prefix; the prefixed path rides the effective context.
+    effective = (scope.get("fastapi") or {}).get("effective_route_context")
+    if getattr(effective, "original_route", None) is route and effective.path:
+        return effective.path
+    return route.path
 
 
-starlette.routing.Route.handle = _handle_recording
+def _recording(handle):
+    async def _handle_recording(self, scope, receive, send):
+        if scope["type"] != "http" or _request.get() is not None:
+            return await handle(self, scope, receive, send)
+        encoded = []
+        token = _request.set(encoded)
+        try:
+            await handle(self, scope, receive, send)
+        finally:
+            _request.reset(token)
+            route = _route_path(self, scope)
+            row = {"method": scope["method"], "route": route, "encoded": encoded}
+            with open(_RECORDS_FILE, "a") as records:
+                records.write(json.dumps(row) + "\\n")
+
+    return _handle_recording
+
+
+# Older fastapi dispatches API routes through Starlette's Route.handle; newer
+# fastapi overrides it on APIRoute and skips Starlette's for included routes.
+starlette.routing.Route.handle = _recording(starlette.routing.Route.handle)
+if "handle" in vars(fastapi.routing.APIRoute):
+    fastapi.routing.APIRoute.handle = _recording(fastapi.routing.APIRoute.handle)
 
 from omnigent.cli import main
 
