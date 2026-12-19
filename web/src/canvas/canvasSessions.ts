@@ -400,7 +400,7 @@ export function useCanvasSessions(): CanvasSessions {
   const sessionsRef = useRef(state.sessions);
   const completeRef = useRef(state.complete);
   const inFlightRef = useRef<Promise<void> | null>(null);
-  const lastRefreshAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const lastRefreshRef = useRef({ startedAt: Number.NEGATIVE_INFINITY, succeeded: false });
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -436,7 +436,8 @@ export function useCanvasSessions(): CanvasSessions {
 
   const refresh = useCallback((): Promise<void> => {
     if (inFlightRef.current) return inFlightRef.current;
-    lastRefreshAtRef.current = Date.now();
+    const attempt = { startedAt: Date.now(), succeeded: false };
+    lastRefreshRef.current = attempt;
     const existing = sessionsRef.current;
     // Once the full list is known, routine refreshes stay quiet.
     if (!completeRef.current) {
@@ -469,6 +470,7 @@ export function useCanvasSessions(): CanvasSessions {
             error: null,
           }));
         });
+        attempt.succeeded = true;
       } catch (reason) {
         if (aliveRef.current) {
           setState((current) => ({
@@ -500,7 +502,7 @@ export function useCanvasSessions(): CanvasSessions {
     // Focus and visibility flip every time the user switches windows, and each
     // refresh walks every session; within a poll interval the timer covers it.
     const refreshOnReturn = () => {
-      if (Date.now() - lastRefreshAtRef.current < pollIntervalMs) return;
+      if (Date.now() - lastRefreshRef.current.startedAt < pollIntervalMs) return;
       refreshIfVisible();
     };
     // The updates stream mirrors changes in place for cards it watches, but its
@@ -514,15 +516,26 @@ export function useCanvasSessions(): CanvasSessions {
       Math.round(CONNECTED_STREAM_REFETCH_INTERVAL_MS / pollIntervalMs),
     );
     let tick = 0;
-    const timer = setInterval(() => {
+    const poll = () => {
+      // A completed focus or manual refresh replaces a nearby poll. Count from
+      // its start so slow pages don't stretch the cadence; failures keep their retry.
+      const { startedAt, succeeded } = lastRefreshRef.current;
+      const elapsed = Date.now() - startedAt;
+      if (succeeded && elapsed >= 0 && elapsed < pollIntervalMs) {
+        tick = 0;
+        timer = setTimeout(poll, pollIntervalMs - elapsed);
+        return;
+      }
+      timer = setTimeout(poll, pollIntervalMs);
       tick += 1;
       if (sessionUpdatesSocket.isConnected() && tick % connectedTickStride !== 0) return;
       refreshIfVisible();
-    }, pollIntervalMs);
+    };
+    let timer = setTimeout(poll, pollIntervalMs);
     window.addEventListener("focus", refreshOnReturn);
     document.addEventListener("visibilitychange", refreshOnReturn);
     return () => {
-      clearInterval(timer);
+      clearTimeout(timer);
       window.removeEventListener("focus", refreshOnReturn);
       document.removeEventListener("visibilitychange", refreshOnReturn);
     };
