@@ -626,14 +626,21 @@ def create_workflows_router(
             user_id, session.id, LEVEL_READ, permission_store, conversation_store, session
         )
 
+    def _run_sessions(plans: Sequence[JournalEntry]) -> dict[str, Conversation]:
+        return conversation_store.get_conversations([plan.conversation_id for plan in plans])
+
     def _runs(
-        journal: SessionJournalStore, plans: Sequence[JournalEntry], user_id: str | None
+        journal: SessionJournalStore,
+        plans: Sequence[JournalEntry],
+        user_id: str | None,
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
     ) -> list[WorkflowRun]:
         """The page's runs in sessions the caller can read, with their progress."""
         from omnigent.server.session_journal import entry_to_response
 
-        session_ids = [plan.conversation_id for plan in plans]
-        sessions = conversation_store.get_conversations(session_ids)
+        if sessions is None:
+            sessions = _run_sessions(plans)
         readable = [
             plan
             for plan in plans
@@ -680,14 +687,13 @@ def create_workflows_router(
         return runs
 
     def _family(
-        session_ids: Sequence[str],
+        sessions: Mapping[str, Conversation],
     ) -> tuple[dict[str, Conversation], dict[str, list[Conversation]]]:
         """The sessions' families, by ID, and the sessions each one started, oldest first.
 
         The sessions a session starts join its family, so one family read finds
         them, and a creator label records which session started each one.
         """
-        sessions = conversation_store.get_conversations(list(session_ids))
         families = conversation_store.get_session_families(
             list(dict.fromkeys(s.family_id for s in sessions.values() if s.family_id))
         )
@@ -846,12 +852,13 @@ def create_workflows_router(
         runs: list[WorkflowRun],
         plans: Sequence[JournalEntry],
         user_id: str | None,
+        sessions: Mapping[str, Conversation],
     ) -> list[WorkflowRun]:
         """Add who started each run and the first page of the workflow runs below it.
 
         :param plans: The plans that started *runs*, among others.
         """
-        known, started = _family([run.session_id for run in runs])
+        known, started = _family(sessions)
         by_id = {plan.id: plan for plan in plans}
         below, first_runs = _below(
             journal, [by_id[run.id] for run in runs], known, started, user_id
@@ -883,7 +890,10 @@ def create_workflows_router(
         return runs
 
     def _name_automations(
-        request: Request, runs: Sequence[WorkflowRun], user_id: str | None
+        request: Request,
+        runs: Sequence[WorkflowRun],
+        user_id: str | None,
+        sessions: Mapping[str, Conversation],
     ) -> None:
         """
         Name the automation whose scheduled run started each run's session, when the
@@ -891,7 +901,6 @@ def create_workflows_router(
         """
         if scheduled_task_store is None:
             return
-        sessions = conversation_store.get_conversations([run.session_id for run in runs])
         origins = {
             session_id: task_id
             for session_id, session in sessions.items()
@@ -978,11 +987,14 @@ def create_workflows_router(
             plans, next_cursor = page.plans, page.next_cursor
 
         def runs(store: SessionJournalStore) -> list[WorkflowRun]:
-            listed = _runs(store, plans, user_id)
+            sessions = _run_sessions(plans)
+            listed = _runs(store, plans, user_id, sessions=sessions)
             if not listed:
                 return listed
-            _name_automations(request, listed, user_id)
-            return _link_runs(store, listed, plans, user_id)
+            # Only readable runs contribute automation and family lookups.
+            visible = {run.session_id: sessions[run.session_id] for run in listed}
+            _name_automations(request, listed, user_id, visible)
+            return _link_runs(store, listed, plans, user_id, visible)
 
         data = await asyncio.to_thread(runs, journal)
         return WorkflowRunList(data=data, next_cursor=next_cursor)
@@ -1028,7 +1040,7 @@ def create_workflows_router(
                 or plan.workflow_id != normalize_uuid(workflow_id)
             ):
                 raise _not_found()
-            known, started = _family([session.id])
+            known, started = _family(conversation_store.get_conversations([session.id]))
             below, first_runs = _below(store, [plan], known, started, user_id)
             runs, cursor = _descendant_page(
                 store, below[plan.id], first_runs, user_id, after=after, limit=limit
