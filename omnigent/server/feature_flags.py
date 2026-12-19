@@ -116,6 +116,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    BOUNDED_STORE_READS = "bounded_store_reads"
 
 
 class FeatureIntent(StrEnum):
@@ -838,6 +839,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.BOUNDED_STORE_READS,
+        description=(
+            "Use bounded, index-ordered SQL statements for conversation-store reads so each "
+            "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -1021,6 +1033,16 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def bounded_store_reads_enabled() -> bool:
+    """
+    Whether conversation-store reads use the bounded, index-ordered query paths.
+
+    Read at the point of use so flipping the flag takes effect live; off keeps the
+    existing SQL statements unchanged.
+    """
+    return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
