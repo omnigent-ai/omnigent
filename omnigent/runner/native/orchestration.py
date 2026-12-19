@@ -10720,13 +10720,17 @@ async def _auto_create_claude_terminal(
     # The launch model without the session's pick: the agent-spec pin, else
     # the provider's own default. Also what a pick the provider cannot serve
     # falls back to.
+    spec_model = _claude_native_model_from_spec(agent_spec)
+    is_default_resume = (
+        session_external_id is not None and not session_model_override and not spec_model
+    )
     provider_default_model = claude_config.model if claude_config is not None else None
     discovery_failed = claude_config is not None and claude_config.catalog_stale
-    if session_external_id is not None and discovery_failed and not session_model_override:
+    if is_default_resume and discovery_failed:
         # A resumed Default must reach the stale-catalog path without a cached pin.
         provider_default_model = None
     unpinned_launch_model = resolve_claude_native_model_selection(
-        _claude_native_model_from_spec(agent_spec) or provider_default_model,
+        spec_model or provider_default_model,
         claude_config,
     )
     launch_model = (
@@ -10734,20 +10738,14 @@ async def _auto_create_claude_terminal(
         if session_model_override
         else unpinned_launch_model
     )
-    reported_resume_model = (
-        launch_metadata.reported_model
-        if session_external_id is not None and not session_model_override
-        else None
-    )
+    reported_resume_model = launch_metadata.reported_model if is_default_resume else None
     preserve_reported_resume_model = (
         claude_binding is None and discovery_failed and bool(reported_resume_model)
     )
     if preserve_reported_resume_model:
         launch_model = None
     if claude_binding is not None:
-        unpinned_launch_model = resolve_bound_model(
-            inference_config, "claude-native", _claude_native_model_from_spec(agent_spec)
-        )
+        unpinned_launch_model = resolve_bound_model(inference_config, "claude-native", spec_model)
         launch_model = resolve_bound_model(
             inference_config, "claude-native", session_model_override or unpinned_launch_model
         )

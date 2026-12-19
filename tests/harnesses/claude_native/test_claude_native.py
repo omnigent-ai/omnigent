@@ -1587,7 +1587,7 @@ def test_picker_resolutions_keep_each_profiles_workspace_models_apart(
         pytest.param(False, False, True, True, id="blocked-owner"),
     ],
 )
-def test_ucode_config_marks_cached_models_stale_only_when_live_refresh_fails(
+def test_provider_config_marks_cached_models_stale_only_when_live_refresh_fails(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     discovery_fails: bool,

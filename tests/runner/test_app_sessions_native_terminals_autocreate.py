@@ -8764,6 +8764,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         "external_session_id",
         "expected_model",
         "healthy_catalog",
+        "spec_model",
     ),
     [
         pytest.param(
@@ -8775,6 +8776,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-haiku-5-5",
             False,
+            None,
             id="listed",
         ),
         pytest.param(
@@ -8786,6 +8788,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-sonnet-5-5",
             False,
+            None,
             id="1m-claude",
         ),
         pytest.param(
@@ -8797,6 +8800,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             _GLM_1M_ROW["model"],
             False,
+            None,
             id="1m-other",
         ),
         pytest.param(
@@ -8808,6 +8812,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
             False,
+            None,
             id="1m-default",
         ),
         # A Claude report that kept [1m] names its row exactly.
@@ -8820,6 +8825,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
             False,
+            None,
             id="1m-claude-plain-default",
         ),
         pytest.param(
@@ -8831,6 +8837,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             f"{_GLM}[1m]",
             False,
+            None,
             id="1m-other-plain-default",
         ),
         pytest.param(
@@ -8842,6 +8849,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             _GLM,
             False,
+            None,
             id="plain-other-1m-default",
         ),
         # A stale catalog cannot vouch for the reported model: launch bare.
@@ -8854,6 +8862,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             None,
             False,
+            None,
             id="stale-listed",
         ),
         pytest.param(
@@ -8865,6 +8874,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "system.ai.claude-opus-4-8[1m]",
             False,
+            None,
             id="discovery-failure",
         ),
         pytest.param(
@@ -8876,6 +8886,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
             False,
+            None,
             id="discovery-failure-1m-default",
         ),
         pytest.param(
@@ -8887,6 +8898,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
             False,
+            None,
             id="discovery-failure-folded",
         ),
         pytest.param(
@@ -8898,6 +8910,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "system.ai.claude-opus-4-8[1m]",
             False,
+            None,
             id="discovery-failure-no-catalog",
         ),
         pytest.param(
@@ -8909,6 +8922,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             None,
             False,
+            None,
             id="discovery-failure-no-report",
         ),
         pytest.param(
@@ -8920,6 +8934,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             None,
             "my_catalog.my_schema.claude-haiku-5-5",
             False,
+            "system.ai.claude-sonnet-5",
             id="discovery-failure-explicit-namesake",
         ),
         pytest.param(
@@ -8931,6 +8946,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "system.ai.claude-opus-4-8[1m]",
             True,
+            None,
             id="discovery-failure-canonical-healthy-catalog",
         ),
         pytest.param(
@@ -8942,6 +8958,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "system.ai.claude-opus-4-8[1m]",
             False,
+            None,
             id="discovery-failure-invalid-option",
         ),
         pytest.param(
@@ -8953,6 +8970,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "system.ai.claude-opus-4-8[1m]",
             False,
+            None,
             id="discovery-failure-invalid-whitespace",
         ),
         pytest.param(
@@ -8964,6 +8982,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
             False,
+            None,
             id="discovery-failure-padded",
         ),
         pytest.param(
@@ -8975,7 +8994,20 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "system.ai.claude-opus-4-8[1m]",
             False,
+            None,
             id="discovery-failure-unserved-pick",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-unlisted-1",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-sonnet-5[1m]",
+            False,
+            "system.ai.claude-sonnet-5",
+            id="discovery-failure-spec-pin",
         ),
         # An unlisted model falls back, even when the catalog lists its family.
         pytest.param(
@@ -8987,6 +9019,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             _REAL_SHAPE_OPUS,
             False,
+            None,
             id="same-family",
         ),
         # An unavailable explicit pick keeps falling back to the catalog default.
@@ -8999,6 +9032,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             _REAL_SHAPE_OPUS,
             False,
+            None,
             id="unavailable-pick",
         ),
         # A new session keeps the catalog default even with a reported model.
@@ -9011,6 +9045,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             None,
             _REAL_SHAPE_OPUS,
             False,
+            None,
             id="new-session",
         ),
     ],
@@ -9024,6 +9059,7 @@ async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_fres
     external_session_id: str | None,
     expected_model: str | None,
     healthy_catalog: bool,
+    spec_model: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9144,6 +9180,11 @@ async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_fres
         _RecordingClaudeRegistry(captured),
         lambda _sid, _evt: None,
         server_client=fake_client,
+        agent_spec=(
+            AgentSpec(spec_version=1, name="pinned-agent", executor=ExecutorSpec(model=spec_model))
+            if spec_model is not None
+            else None
+        ),
         # The init envelope is the snapshot production sends; the session GET omits the field.
         session_init=RunnerSessionInitEnvelope(
             protocol_version=SESSION_INIT_PROTOCOL_VERSION,
