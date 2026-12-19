@@ -7,8 +7,8 @@ this process act as that user.
 
 Two backends implement the same :class:`TokenStore` protocol:
 
-- :class:`EncryptedTokenStore` — persisted to SQLite, encrypted with a
-  Fernet key held only in the environment, so a stolen database file
+- :class:`EncryptedTokenStore` — persisted to SQLite, encrypted with
+  AES-256-GCM under a key held only in the environment, so a stolen database file
   alone cannot be used to impersonate anyone. Used when
   ``OMNIGENT_SLACK_TOKEN_ENCRYPTION_KEY`` is configured.
 - :class:`InMemoryTokenStore` — tokens live only in process memory and
@@ -24,13 +24,28 @@ repoints the bot).
 
 from __future__ import annotations
 
+import base64
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 import aiosqlite
+from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+# Ciphertext layout: version prefix + 12-byte nonce + AES-GCM output.
+_GCM_PREFIX = b"v2:"
+_GCM_NONCE_BYTES = 12
+_HKDF_INFO = b"omnigent-slack/oauth-token-store/aes-256-gcm/v1"
+
+
+class _Undecryptable(Exception):
+    """Stored ciphertext is unreadable (wrong key, tampering, or bad format)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +80,12 @@ class TokenStore(Protocol):
 
 
 class EncryptedTokenStore:
-    """Fernet-encrypted, SQLite-persisted store for delegated tokens.
+    """AES-256-GCM-encrypted, SQLite-persisted store for delegated tokens.
+
+    Each value is bound to its row identity and column as associated data,
+    so ciphertexts cannot be swapped between rows. Legacy Fernet rows stay
+    readable and are re-encrypted to AES-256-GCM the next time ``get`` reads
+    them.
 
     :param path: SQLite file (shared with :class:`SQLiteStore` or its
         own file — only this class touches the ``oauth_tokens`` table).
@@ -75,7 +95,44 @@ class EncryptedTokenStore:
 
     def __init__(self, path: Path, encryption_key: str) -> None:
         self._path = path
+        # Fernet validates the key format and decrypts legacy rows.
         self._fernet = Fernet(encryption_key.encode("utf-8"))
+        key_material = base64.urlsafe_b64decode(encryption_key.encode("utf-8"))
+        derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=_HKDF_INFO).derive(
+            key_material
+        )
+        self._aead = AESGCM(derived)
+
+    @staticmethod
+    def _aad(team_id: str, user_id: str, server_url: str, column: str) -> bytes:
+        return "\0".join((team_id, user_id, server_url, column)).encode("utf-8")
+
+    def _encrypt(self, plaintext: str, aad: bytes) -> bytes:
+        nonce = os.urandom(_GCM_NONCE_BYTES)
+        return _GCM_PREFIX + nonce + self._aead.encrypt(nonce, plaintext.encode("utf-8"), aad)
+
+    def _decrypt(self, blob: bytes, aad: bytes) -> tuple[str, bool]:
+        """Return ``(plaintext, is_legacy)``; raise :class:`_Undecryptable`."""
+        blob = bytes(blob)
+        try:
+            if blob.startswith(_GCM_PREFIX):
+                body = blob[len(_GCM_PREFIX) :]
+                nonce, ciphertext = body[:_GCM_NONCE_BYTES], body[_GCM_NONCE_BYTES:]
+                return self._aead.decrypt(nonce, ciphertext, aad).decode("utf-8"), False
+            return self._fernet.decrypt(blob).decode("utf-8"), True
+        except (InvalidTag, InvalidToken, ValueError) as exc:
+            raise _Undecryptable from exc
+
+    def _decode_pair(
+        self, team_id: str, user_id: str, server_url: str, access_enc: bytes, refresh_enc: bytes
+    ) -> tuple[str, str, bool]:
+        access, access_legacy = self._decrypt(
+            access_enc, self._aad(team_id, user_id, server_url, "access")
+        )
+        refresh, refresh_legacy = self._decrypt(
+            refresh_enc, self._aad(team_id, user_id, server_url, "refresh")
+        )
+        return access, refresh, access_legacy or refresh_legacy
 
     async def initialize(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -112,13 +169,45 @@ class EncryptedTokenStore:
         if row is None:
             return None
         try:
-            access = self._fernet.decrypt(row[0]).decode("utf-8")
-            refresh = self._fernet.decrypt(row[1]).decode("utf-8")
-        except InvalidToken:
+            access, refresh, legacy = self._decode_pair(
+                team_id, user_id, server_url, row[0], row[1]
+            )
+        except _Undecryptable:
             # Key rotated or DB tampered — treat as no token so the user
             # is prompted to re-authenticate rather than crashing.
             return None
+        if legacy:
+            await self._migrate_legacy_row(
+                team_id, user_id, server_url, (row[0], row[1]), access, refresh
+            )
         return TokenRecord(access_token=access, refresh_token=refresh, updated_at=int(row[2]))
+
+    async def _migrate_legacy_row(
+        self,
+        team_id: str,
+        user_id: str,
+        server_url: str,
+        old_enc: tuple[bytes, bytes],
+        access: str,
+        refresh: str,
+    ) -> None:
+        """Re-encrypt a Fernet row as AES-256-GCM, keeping ``updated_at``.
+
+        Guarded on the old ciphertext so a concurrent ``put`` is never overwritten.
+        """
+        access_enc = self._encrypt(access, self._aad(team_id, user_id, server_url, "access"))
+        refresh_enc = self._encrypt(refresh, self._aad(team_id, user_id, server_url, "refresh"))
+        async with aiosqlite.connect(self._path) as db:
+            await db.execute(
+                """
+                UPDATE oauth_tokens
+                SET access_token_enc = ?, refresh_token_enc = ?
+                WHERE team_id = ? AND user_id = ? AND server_url = ?
+                  AND access_token_enc = ? AND refresh_token_enc = ?
+                """,
+                (access_enc, refresh_enc, team_id, user_id, server_url, *old_enc),
+            )
+            await db.commit()
 
     async def list_for_user(self, team_id: str, user_id: str) -> list[tuple[str, TokenRecord]]:
         """Return ``(server_url, record)`` for every token the user holds.
@@ -141,9 +230,10 @@ class EncryptedTokenStore:
         out: list[tuple[str, TokenRecord]] = []
         for row in rows:
             try:
-                access = self._fernet.decrypt(row[1]).decode("utf-8")
-                refresh = self._fernet.decrypt(row[2]).decode("utf-8")
-            except InvalidToken:
+                access, refresh, _ = self._decode_pair(
+                    team_id, user_id, str(row[0]), row[1], row[2]
+                )
+            except _Undecryptable:
                 continue
             out.append(
                 (
@@ -166,8 +256,10 @@ class EncryptedTokenStore:
     ) -> None:
         server_url = server_url.rstrip("/")
         now = int(time.time())
-        access_enc = self._fernet.encrypt(access_token.encode("utf-8"))
-        refresh_enc = self._fernet.encrypt(refresh_token.encode("utf-8"))
+        access_enc = self._encrypt(access_token, self._aad(team_id, user_id, server_url, "access"))
+        refresh_enc = self._encrypt(
+            refresh_token, self._aad(team_id, user_id, server_url, "refresh")
+        )
         async with aiosqlite.connect(self._path) as db:
             await db.execute(
                 """
