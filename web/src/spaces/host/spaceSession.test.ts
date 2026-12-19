@@ -388,6 +388,36 @@ describe("space session", () => {
     await registration;
   });
 
+  it("ignores a stale reopen when Home re-registers the session already known", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_router", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_router`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    await openSpaceFullScreen(EDITOR, navigate);
+    expect(knownSpaceSession("app-1")).toBe("s_router");
+    fakeServer.reset();
+    let answerSession: () => void = () => {};
+    server.use(
+      rest.get(
+        `${API}/app-1/session`,
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerSession = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
+          }),
+      ),
+      rest.put(`${API}/app-1/session`, (_req, res) => res()),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    const checked = openSpaceAtKnownSession(EDITOR, "s_router", navigate);
+    await setSpaceSession("app-1", "s_router");
+    answerSession();
+    await checked;
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
+    expect(knownSpaceSession("app-1")).toBe("s_router");
+  });
+
   it("moves the viewer on to the space's current session when the one it knew is no longer the space's", async () => {
     server.use(
       rest.get(`${API}/app-1/session`, (_req, res, ctx) =>

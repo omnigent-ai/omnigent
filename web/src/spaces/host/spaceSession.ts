@@ -295,7 +295,10 @@ export function openSpaceAtKnownSession(
   // The space is usable while the server is asked. If it was opened or shown elsewhere
   // meanwhile, that is where it stands now, and this answer changes nothing.
   const stillStands = () =>
-    remembered?.sessionId === sessionId && lastOpenedBeside.get(app.id) === remembered;
+    remembered?.sessionId === sessionId &&
+    lastOpenedBeside.get(app.id) === remembered &&
+    movesAtStart !== null &&
+    settledMoveCount(app.id) === movesAtStart;
   return getSpaceSession(app.id)
     .then((sessionNow) => {
       if (!stillStands() || (wanted !== undefined && !wanted())) return undefined;
