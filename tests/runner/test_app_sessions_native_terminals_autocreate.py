@@ -8297,16 +8297,25 @@ async def test_auto_create_claude_terminal_refreshes_a_stale_catalog_before_rese
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pin", "custom_option", "expected_launch"),
+    ("pin", "pins", "expected_launch"),
     [
-        ("system.ai.claude-opus-4-8[1m]", None, "claude-opus-4-8[1m]"),
-        ("sonnet_5", "system.ai.claude-sonnet-5", "claude-sonnet-5[1m]"),
+        ("system.ai.claude-opus-4-8[1m]", {}, "claude-opus-4-8[1m]"),
+        (
+            "sonnet_5",
+            {"ANTHROPIC_CUSTOM_MODEL_OPTION": "system.ai.claude-sonnet-5"},
+            "claude-sonnet-5[1m]",
+        ),
+        (
+            "claude-opus-5[1m]",
+            {"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5"},
+            "claude-opus-5[1m]",
+        ),
     ],
-    ids=["gateway-namespace-pin", "custom-slot-pin"],
+    ids=["gateway-namespace-pin", "custom-slot-pin", "routed-1m-row-pin"],
 )
 async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace_pin(
     pin: str,
-    custom_option: str | None,
+    pins: dict[str, str],
     expected_launch: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -8322,6 +8331,7 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace
     The custom picker slot (``sonnet_5``) only reaches the gateway spelling
     through its resolved provider option, so the fold must consult the
     resolved spelling too, and the pick must survive the launch un-reset.
+    Smart Routing persists a bare row by the ``[1m]`` spelling its terminal pin runs.
     """
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
 
@@ -8335,6 +8345,7 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace
     )
     catalog = [
         {"id": "opus[1m]", "model": "claude-opus-4-8[1m]", "displayName": "Opus 4.8 (1M)"},
+        {"id": "opus", "model": "claude-opus-5", "displayName": "Opus 5"},
         {"id": "sonnet", "model": "claude-sonnet-5", "displayName": "Sonnet 5", "isDefault": True},
     ]
 
@@ -8357,11 +8368,8 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace
         base_url="http://test-server",
         transport=httpx.MockTransport(_handle_request),
     )
-    env = {"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"}
-    if custom_option is not None:
-        env["ANTHROPIC_CUSTOM_MODEL_OPTION"] = custom_option
     config = ClaudeNativeUcodeConfig(
-        env=env,
+        env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic", **pins},
         api_key_helper="printf %s sk-gateway",
         model="claude-sonnet-5",
     )
@@ -8789,7 +8797,15 @@ _GLM_1M_DEFAULT_CATALOG = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("catalog", "stale", "pick", "reported_model", "external_session_id", "expected_model"),
+    (
+        "catalog",
+        "stale",
+        "pick",
+        "reported_model",
+        "external_session_id",
+        "expected_model",
+        "gateway_pins",
+    ),
     [
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
@@ -8798,6 +8814,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-haiku-5-5",
+            None,
             id="listed",
         ),
         pytest.param(
@@ -8807,6 +8824,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "my_catalog.my_schema.claude-sonnet-5-5",
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-sonnet-5-5",
+            None,
             id="1m-claude",
         ),
         pytest.param(
@@ -8816,6 +8834,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _GLM_1M_ROW["model"],
             _RESUMED_CLAUDE_SESSION,
             _GLM_1M_ROW["model"],
+            None,
             id="1m-other",
         ),
         pytest.param(
@@ -8825,6 +8844,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "claude-opus-5",
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
+            None,
             id="1m-default",
         ),
         # A Claude report that kept [1m] names its row exactly.
@@ -8835,6 +8855,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "claude-opus-5[1m]",
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
+            None,
             id="1m-claude-plain-default",
         ),
         pytest.param(
@@ -8844,6 +8865,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             f"{_GLM}[1m]",
             _RESUMED_CLAUDE_SESSION,
             f"{_GLM}[1m]",
+            None,
             id="1m-other-plain-default",
         ),
         pytest.param(
@@ -8853,7 +8875,22 @@ _GLM_1M_DEFAULT_CATALOG = [
             _GLM,
             _RESUMED_CLAUDE_SESSION,
             _GLM,
+            None,
             id="plain-other-1m-default",
+        ),
+        # A gateway pane reports its [1m] pin while the catalog lists the row bare.
+        pytest.param(
+            [
+                {"id": "opus", "model": "system.ai.claude-opus-5", "isDefault": True},
+                {"id": "sonnet", "model": "system.ai.claude-sonnet-5"},
+            ],
+            False,
+            None,
+            "system.ai.claude-sonnet-5[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-sonnet-5[1m]",
+            {"ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-5"},
+            id="gateway-1m-pin",
         ),
         # A stale catalog cannot vouch for the reported model: launch bare.
         pytest.param(
@@ -8862,6 +8899,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             None,
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
+            None,
             None,
             id="stale-listed",
         ),
@@ -8873,6 +8911,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "claude-opus-4-8",
             _RESUMED_CLAUDE_SESSION,
             _REAL_SHAPE_OPUS,
+            None,
             id="same-family",
         ),
         # An unavailable explicit pick keeps falling back to the catalog default.
@@ -8883,6 +8922,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
             _REAL_SHAPE_OPUS,
+            None,
             id="unavailable-pick",
         ),
         # A new session keeps the catalog default even with a reported model.
@@ -8893,6 +8933,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "my_catalog.my_schema.claude-haiku-5-5",
             None,
             _REAL_SHAPE_OPUS,
+            None,
             id="new-session",
         ),
     ],
@@ -8904,6 +8945,7 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
     reported_model: str,
     external_session_id: str | None,
     expected_model: str | None,
+    gateway_pins: dict[str, str] | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8926,7 +8968,10 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
         (managed_settings,),
     )
-    _seed_claude_catalog(catalog, None, stale=stale)
+    from tests.harnesses.claude_native.test_claude_native import _gateway_probe_config
+
+    config = None if gateway_pins is None else _gateway_probe_config(**gateway_pins)
+    _seed_claude_catalog(catalog, config, stale=stale)
     _use_real_claude_catalog(monkeypatch, outcome=None)
     transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
     transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
@@ -8951,8 +8996,8 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
     )
 
-    async def _resolve() -> None:
-        return None
+    async def _resolve() -> Any:
+        return config
 
     session_id = "1a2b3c4d5e6f47899a0b1c2d3e4f5063"
     await _auto_create_claude_terminal(

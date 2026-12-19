@@ -269,19 +269,21 @@ def context_window_from_readout(pane: str) -> tuple[int | None, str]:
     return readouts[0] if readouts else (None, "")
 
 
-def fresh_context_readout(page: Page, rig: Gateway1mRig, session_id: str) -> tuple[int, str]:
-    """Run ``/context`` again and return the readout it adds to the pane."""
-    previous = context_windows_in_pane(pane_text(rig, session_id))
+def fresh_context_readout(
+    page: Page, rig: Gateway1mRig, session_id: str, *, after: str
+) -> tuple[int, str]:
+    """Run ``/context`` again and return the readout it prints below the last *after* line."""
     _type_into_tui(page, "/context")
     deadline = time.monotonic() + _CONTEXT_READOUT_TIMEOUT_S
     pane = ""
     while time.monotonic() < deadline:
         pane = pane_text(rig, session_id)
-        readouts = context_windows_in_pane(pane)
-        if readouts and readouts != previous:
+        start = pane.lower().rfind(after.lower())
+        readouts = context_windows_in_pane(pane[start:]) if start >= 0 else []
+        if readouts:
             return readouts[-1]
         time.sleep(1.0)
-    raise AssertionError(f"/context printed no new usage line:\n{pane[-2000:]}")
+    raise AssertionError(f"/context printed no usage line below {after!r}:\n{pane[-2000:]}")
 
 
 def open_terminal(page: Page, rig: Gateway1mRig, session_id: str) -> None:
@@ -377,7 +379,9 @@ def test_claude_native_1m_capable_default_model_gets_1m_window(
         assert "set model to" in switched.lower(), (
             f"Reselecting Opus 5 never switched the pane's model:\n{switched[-1500:]}"
         )
-        reselected_window, reselected_line = fresh_context_readout(page, rig, session_id)
+        reselected_window, reselected_line = fresh_context_readout(
+            page, rig, session_id, after="Set model to"
+        )
         assert reselected_window >= _ONE_MILLION, (
             f"Reselecting Opus 5 in the composer picker resized the {_OPUS} session from "
             f"{claude_window:,} to {reselected_window:,} tokens ({reselected_line!r})"

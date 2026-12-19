@@ -540,6 +540,27 @@ class ClaudeNativeUcodeConfig:
         _logger.info("native-claude: marked 1M-capable model pins: %s", marked)
         return replace(self, env=env)
 
+    def catalog_model_for_pane_model(
+        self, rows: Sequence[Mapping[str, object]], model: str
+    ) -> str:
+        """Name the catalog row whose ``[1m]`` terminal spelling is *model*.
+
+        Smart Routing persists, and the pane reports, the spelling the terminal runs,
+        e.g. ``gw-sonnet-5[1m]``, while the catalog lists that row bare. A ``[1m]``
+        variant the catalog lists itself keeps its own spelling.
+
+        :param rows: Catalog rows, e.g. ``[{"id": "sonnet", "model": "gw-sonnet-5"}]``.
+        :param model: A persisted pick or reported model, e.g. ``"gw-sonnet-5[1m]"``.
+        :returns: The row's catalog model, e.g. ``"gw-sonnet-5"``; otherwise *model*.
+        """
+        if not self.marks_long_context():
+            return model
+        pane_rows = claude_rows_with_long_context_models(rows, self.with_long_context_pins().env)
+        for row, pane_row in zip(rows, pane_rows, strict=True):
+            if pane_row.get("model") == model and row.get("model") != model:
+                return str(row.get("model"))
+        return model
+
 
 def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> bool:
     """Whether the config's endpoint accepts canonical Anthropic ids and aliases.

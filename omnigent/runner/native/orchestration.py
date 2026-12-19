@@ -10774,7 +10774,11 @@ async def _auto_create_claude_terminal(
                 extra={"session_id": session_id},
             )
         if session_model_override and launch_catalog:
-            pick = session_model_override
+            pick = (
+                claude_config.catalog_model_for_pane_model(launch_catalog, session_model_override)
+                if claude_config is not None
+                else session_model_override
+            )
             resolved_request = resolve_claude_native_model_selection(pick, claude_config) or pick
 
             def _serves_pick(rows: list[dict[str, object]]) -> bool:
@@ -10921,7 +10925,12 @@ async def _auto_create_claude_terminal(
                 ):
                     resumed_model = resumed_default_model
                 else:
-                    resumed_model = claude_catalog_launch_spelling(launch_catalog, reported_model)
+                    resumed_model = claude_catalog_launch_spelling(
+                        launch_catalog,
+                        claude_config.catalog_model_for_pane_model(launch_catalog, reported_model)
+                        if claude_config is not None
+                        else reported_model,
+                    )
             if resumed_model:
                 _logger.info(
                     "claude session=%s resumes on its reported model %r",
