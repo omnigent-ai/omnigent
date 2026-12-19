@@ -1302,6 +1302,7 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
       type: "tool_result",
       callId: String(rec.call_id ?? ""),
       output: String(rec.output ?? ""),
+      ...(rec.is_error === true ? { isError: true } : {}),
       itemId,
       responseId,
     } satisfies ToolResult;

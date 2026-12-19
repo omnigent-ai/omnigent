@@ -334,6 +334,7 @@ function* beginResponse(state: ReducerState, response: Response): Generator<AnyB
         callId: ex.callId,
         agentName: ex.agentName,
         output: ex.output,
+        ...(ex.outputIsError === true ? { isError: true } : {}),
       } satisfies ToolResultBlock;
     }
   }
@@ -480,6 +481,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
             callId: ex.callId,
             agentName: ex.agentName,
             output: ex.output,
+            ...(ex.outputIsError === true ? { isError: true } : {}),
           } satisfies ToolResultBlock;
         }
       }
@@ -614,6 +616,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         : undefined;
       if (ex !== undefined) {
         ex.output = event.output;
+        ex.outputIsError = event.isError === true;
         ex.executedBy = "client";
       }
       // `ex === undefined` happens when the call's metadata is gone or
@@ -634,6 +637,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         callId: event.callId,
         agentName: ex?.agentName ?? "",
         output: event.output,
+        ...(event.isError === true ? { isError: true } : {}),
       } satisfies ToolResultBlock;
       // Drop from `pendingTools` (current turn only — the live tool is
       // still pending) so the next text_delta / response_created sweep
