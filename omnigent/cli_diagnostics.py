@@ -40,6 +40,8 @@ import click
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.process_logging import (
+    CLI_DIAGNOSTICS_HANDLER_ATTR,
+    CLI_DIAGNOSTICS_LOGGER,
     RedactingLogFormatter,
     effective_log_level,
     env_truthy,
@@ -259,6 +261,9 @@ def setup_cli_logging(argv: list[str]) -> CliLogContext:
         encoding="utf-8",
     )
     handler.setLevel(log_level)
+    # Lets a process log configured later in this process (``omnigent server``,
+    # a foreground host) take the package loggers over instead of both writing.
+    setattr(handler, CLI_DIAGNOSTICS_HANDLER_ATTR, True)
     # Best-effort 0600 permissions on the log file.
     with contextlib.suppress(OSError):
         os.chmod(log_path, 0o600)
@@ -306,7 +311,7 @@ def setup_cli_logging(argv: list[str]) -> CliLogContext:
     _current = ctx
 
     # First line: the invocation context for post-mortem debugging.
-    root = logging.getLogger("omnigent.cli_diagnostics")
+    root = logging.getLogger(CLI_DIAGNOSTICS_LOGGER)
     root.info("CLI start — argv=%s pid=%d", argv, os.getpid())
 
     return ctx
@@ -453,7 +458,7 @@ def log_cli_exception(exc: BaseException, *, prefix: str = "CLI error") -> None:
     """
     if current_cli_log_path() is None:
         return
-    logging.getLogger("omnigent.cli_diagnostics").error(
+    logging.getLogger(CLI_DIAGNOSTICS_LOGGER).error(
         "%s: %s",
         prefix,
         exc,
