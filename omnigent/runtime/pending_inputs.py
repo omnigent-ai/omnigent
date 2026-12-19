@@ -263,7 +263,7 @@ class DrainedInput:
     recorded_at: float | None = None
     delivery_held_at: float | None = None
     retired: bool = False
-    text_neutralized: bool = False
+    text_neutralized: bool | None = False
 
 
 @dataclass
@@ -353,7 +353,8 @@ class _Entry:
     lifecycle_response_id: str | None = None
     # Named by a project-instructions block the runner leads this input with; never logged.
     notice_token: str | None = field(default_factory=lambda: new_notice_token())
-    text_neutralized: bool = False
+    # None means the dispatch form was lost across a server restart.
+    text_neutralized: bool | None = False
     retired: bool = False
     delivery_held_at: float | None = None
     # Comparable text per normalizer, so an echo doesn't renormalize every queued entry.
@@ -462,6 +463,7 @@ def record(
     background_titles_enabled: bool = True,
     origin: str | None = None,
     notice_token: str | None = None,
+    text_neutralized: bool | None = False,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -490,6 +492,7 @@ def record(
         one is dropped, as on a stored message.
     :param notice_token: The echo token a saved input was issued, kept across a
         server restart; ``None`` mints a new one.
+    :param text_neutralized: Whether dispatch neutralized the text; ``None`` when unknown.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -516,6 +519,7 @@ def record(
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
             notice_token=notice_token or new_notice_token(),
+            text_neutralized=text_neutralized,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -1252,6 +1256,13 @@ def resolve_matching_text(
         raw_needle = exact_needle
     else:
         raw_needle = echo_forms.raw_needle if echo_forms else _collapse_whitespace(text)
+
+    def matches_dispatch_text(entry: _Entry) -> bool:
+        if entry.text_neutralized is False:
+            return entry_text(entry, None) == raw_needle
+        # Unknown dispatches use normalized text so look-alike twins keep queue order.
+        return entry_text(entry, text_normalizer) == exact_needle
+
     if not exact_needle:
         return MatchedDrain(matched=None, skipped=[])
     with _lock:
@@ -1302,13 +1313,10 @@ def resolve_matching_text(
             dispatch_matches = [
                 index
                 for index, (_pid, entry) in enumerate(ordered)
-                if (
-                    texts[index] == exact_needle
-                    if entry.text_neutralized
-                    else entry_text(entry, None) == raw_needle
-                )
+                if matches_dispatch_text(entry)
             ]
             match_index = _prefer_live(dispatch_matches, interrupted)
+        matched_dispatch_form = match_index is not None
         if match_index is None:
             match_index = _first_match(texts, exact_needle, interrupted)
         match_method = "normalized_text"
@@ -1327,12 +1335,13 @@ def resolve_matching_text(
         if report_ambiguity:
             matches = 0
             for _pid, entry in candidates:
+                if matched_dispatch_form:
+                    matches += matches_dispatch_text(entry)
+                    continue
                 plain = entry_text(entry, text_normalizer)
                 attachments = _attachment_count(entry.content)
-                if (
-                    (not entry.text_neutralized and entry_text(entry, None) == raw_needle)
-                    or plain == exact_needle
-                    or (attachments and plain and marker_needle(attachments) == plain)
+                if plain == exact_needle or (
+                    attachments and plain and marker_needle(attachments) == plain
                 ):
                     matches += 1
             if matches > 1:

@@ -154,4 +154,4 @@ def test_huge_inputs_are_scanned_in_bounded_slices(
             monkeypatch.setattr(notice, name, _SpanRecorder(value, spans))
     assert notice.normalize_person_text(text) == "‹" + text[1:]
     assert notice.strip_instructions_update(text) == (text, None)
-    assert spans and max(spans) < HUGE // 64
+    assert spans and all(span <= notice._SCAN_SLICE for span in spans)

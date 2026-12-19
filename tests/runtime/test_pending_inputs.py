@@ -386,15 +386,17 @@ def test_resolve_matching_text_normalizes_each_queued_entry_once() -> None:
 
 
 @pytest.mark.parametrize("prepared", [False, True])
-@pytest.mark.parametrize("older_neutralized", [False, True])
-@pytest.mark.parametrize("newer_neutralized", [False, True])
+@pytest.mark.parametrize("older_neutralized", [False, True, None])
+@pytest.mark.parametrize("newer_neutralized", [False, True, None])
 def test_echo_matches_each_inputs_dispatch_form(
-    prepared: bool, older_neutralized: bool, newer_neutralized: bool
+    prepared: bool, older_neutralized: bool | None, newer_neutralized: bool | None
 ) -> None:
-    older = pending_inputs.record("conv", [_text_block("Hello")])
-    pending_inputs.set_text_neutralized("conv", older, older_neutralized)
-    newer = pending_inputs.record("conv", [_text_block("hello")])
-    pending_inputs.set_text_neutralized("conv", newer, newer_neutralized)
+    older = pending_inputs.record(
+        "conv", [_text_block("Hello")], text_neutralized=older_neutralized
+    )
+    newer = pending_inputs.record(
+        "conv", [_text_block("hello")], text_neutralized=newer_neutralized
+    )
     forms = (
         pending_inputs.prepare_echo(pending_inputs.echo_snapshot("conv", str.lower), "hello")
         if prepared
@@ -406,16 +408,20 @@ def test_echo_matches_each_inputs_dispatch_form(
     )
 
     assert match.matched is not None
-    assert match.matched.pending_id == (older if older_neutralized else newer)
-    assert match.match_method == "ambiguous_normalized_text"
+    assert match.matched.pending_id == (newer if older_neutralized is False else older)
+    assert match.match_method == (
+        "normalized_text" if older_neutralized is False else "ambiguous_normalized_text"
+    )
 
 
 @pytest.mark.parametrize("hold", [False, True])
-def test_dispatch_text_form_survives_restore(hold: bool) -> None:
-    older = pending_inputs.record("conv", [_text_block("Hello")])
-    pending_inputs.set_text_neutralized("conv", older, True)
+@pytest.mark.parametrize("neutralized", [True, None])
+def test_dispatch_text_form_survives_restore(hold: bool, neutralized: bool | None) -> None:
+    older = pending_inputs.record("conv", [_text_block("Hello")], text_neutralized=neutralized)
+    if neutralized is not None:
+        pending_inputs.set_text_neutralized("conv", older, neutralized)
     drained = pending_inputs.resolve_oldest("conv", hold=hold)
-    assert drained is not None and drained.text_neutralized
+    assert drained is not None and drained.text_neutralized is neutralized
     pending_inputs.restore("conv", drained)
     pending_inputs.record("conv", [_text_block("hello")])
 

@@ -264,6 +264,7 @@ async def restore_pending_inputs(
                 background_titles_enabled=bool(options and options.background_titles_enabled),
                 # The original echo names the token issued before the restart.
                 notice_token=options.notice_token if options else None,
+                text_neutralized=None,
             )
             # A receipt can settle this input after the list read and clear its
             # cache entry before record recreates it. Recheck after recording.
