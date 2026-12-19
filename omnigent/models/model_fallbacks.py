@@ -22,6 +22,16 @@ class StaticModelFallback:
     discovery_gap: str
 
 
+COPILOT_DEFAULT_MODELS = StaticModelFallback(
+    model_ids=("claude-sonnet-5", "gpt-5.3-codex"),
+    owner="Copilot provider (omnigent.onboarding.provider_config)",
+    provenance="one Copilot-served default per family (anthropic, openai)",
+    discovery_gap=(
+        "the provider entry is parsed before the Copilot proxy can list models, "
+        "and the harness needs a default model at parse time"
+    ),
+)
+
 # The gateway catalog does not yet describe whether thinking can be disabled.
 PI_ANTHROPIC_THINKING_REQUIRED = StaticModelFallback(
     model_ids=("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"),

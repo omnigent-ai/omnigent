@@ -1122,3 +1122,11 @@ def test_resolve_model_tier_without_models_map_is_passthrough() -> None:
     """No ``models:`` map → nothing to resolve."""
     family = FamilyConfig(base_url="http://bifrost.example.com/v1")
     assert family.resolve_model_tier("gpt-5") == "gpt-5"
+
+
+def test_provider_credential_env_vars_collects_copilot_token_ref() -> None:
+    """A ``kind: copilot`` entry's token env var is forwarded to runners."""
+    from omnigent.onboarding.provider_config import provider_credential_env_vars
+
+    config = {"providers": {"copilot": {"kind": "copilot", "github_token_ref": "env:MY_PAT"}}}
+    assert "MY_PAT" in provider_credential_env_vars(config)
