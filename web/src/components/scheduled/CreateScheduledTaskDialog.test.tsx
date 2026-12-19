@@ -4744,9 +4744,11 @@ describe("automation trigger type", () => {
       expect(screen.getByTestId("task-event-turn-failed")).toBeChecked();
       expect(screen.getByTestId("task-event-kept-filters")).toHaveTextContent("agent_ids");
       expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
+      type("task-name-input", "Renamed");
       fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
       await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
       const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.name).toBe("Renamed");
       expect(input).not.toHaveProperty("triggerConfig");
       expect(input.rrule).toBeUndefined();
     });

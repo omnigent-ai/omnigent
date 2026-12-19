@@ -40,13 +40,6 @@ export const OMNIGENT_EVENT_LABELS: Record<OmnigentEventType, string> = {
   "ticket.comment": "Ticket comment added",
 };
 
-// Events the server delivers even for a muted session.
-export const UNMUTABLE_OMNIGENT_EVENTS: ReadonlySet<OmnigentEventType> = new Set([
-  "input.requested",
-  "turn.failed",
-  "ticket.ask",
-]);
-
 /**
  * An `omnigent` trigger as the server stores it. The form edits `events`,
  * `title_contains` and `include_own_sessions`; any other filter, such as one an

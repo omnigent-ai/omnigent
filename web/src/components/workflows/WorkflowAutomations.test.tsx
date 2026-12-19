@@ -74,6 +74,14 @@ const EVENT_TRIGGER = {
   trigger_config: { provider: "omnigent", events: ["turn.failed"] },
 };
 
+// Without a template's wording, only its events keep it from showing the weekly next run.
+const PLAIN_EVENT_TRIGGER = {
+  ...EVENT_TRIGGER,
+  id: "plain-events",
+  name: "Review failed turns",
+  prompt: DAILY.prompt,
+};
+
 const automationResponse = (tasks: object[]) =>
   new Response(JSON.stringify({ scheduled_tasks: tasks }));
 
@@ -97,7 +105,7 @@ describe("WorkflowAutomations", () => {
     vi.mocked(authenticatedFetch)
       .mockReset()
       .mockImplementation(async () =>
-        automationResponse([DAILY, UNRELATED, ISSUE_TRIGGER, EVENT_TRIGGER]),
+        automationResponse([DAILY, UNRELATED, ISSUE_TRIGGER, EVENT_TRIGGER, PLAIN_EVENT_TRIGGER]),
       );
   });
   afterEach(cleanup);
@@ -111,11 +119,14 @@ describe("WorkflowAutomations", () => {
       "Daily triage",
       "New issue triage",
       "Follow up on turns",
+      "Review failed turns",
     ]);
-    const [daily, trigger, events] = rows;
-    const eventSchedule = within(events!).getByTestId("workflow-automation-schedule");
-    expect(eventSchedule).toHaveTextContent(`Runs on Turn failed · Last run ${lastRun}`);
-    expect(eventSchedule).not.toHaveTextContent("Next run");
+    const [daily, trigger, ...eventRows] = rows;
+    for (const row of eventRows) {
+      const eventSchedule = within(row).getByTestId("workflow-automation-schedule");
+      expect(eventSchedule).toHaveTextContent(`Runs on Turn failed · Last run ${lastRun}`);
+      expect(eventSchedule).not.toHaveTextContent("Next run");
+    }
     expect(within(daily!).getByRole("link")).toHaveAttribute("href", "/tasks/daily");
     expect(within(daily!).getByTestId("workflow-automation-schedule")).toHaveTextContent(
       `Every day at 9:00 AM · Next run in 15 hours · Last run ${lastRun}`,
@@ -133,7 +144,7 @@ describe("WorkflowAutomations", () => {
 
   it("keeps loaded rows through a failed refresh, and says when none loaded or none run it", async () => {
     const client = renderAutomations();
-    expect(await screen.findAllByTestId("workflow-automation")).toHaveLength(3);
+    expect(await screen.findAllByTestId("workflow-automation")).toHaveLength(4);
 
     vi.mocked(authenticatedFetch).mockImplementation(
       async () => new Response(null, { status: 500 }),
@@ -146,7 +157,7 @@ describe("WorkflowAutomations", () => {
       });
     });
     expect(client.getQueryState(SCHEDULED_TASKS_KEY)?.status).toBe("error");
-    expect(screen.getAllByTestId("workflow-automation")).toHaveLength(3);
+    expect(screen.getAllByTestId("workflow-automation")).toHaveLength(4);
     expect(screen.getByRole("link", { name: "Daily triage" })).toBeVisible();
     expect(screen.queryByTestId("workflow-automations-error")).toBeNull();
 
