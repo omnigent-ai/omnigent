@@ -11555,7 +11555,6 @@ async def test_background_work_waits_for_a_launched_hosts_first_runner(
     if launch == "connects":
         marker.touch()
     await asyncio.wait_for(waiting, timeout=5)
-    # Given once: a later discovery, e.g. after a reconnect, does not wait again.
     await asyncio.wait_for(host._give_first_runner_a_head_start(), timeout=0.01)
 
 
