@@ -683,7 +683,8 @@ already uploaded or registered an agent. The response is the full
     immediately with `host_id` / `workspace` null, and they appear
     on `GET /v1/sessions/{id}` once the sandbox host registers. A
     message POSTed before the launch settles waits for it (and
-    reports the launch failure as 503 if it failed) instead of
+    reports a settled launch failure as 409 `managed_launch_failed`,
+    including its recorded cause) instead of
     failing with "no runner bound". A message that waits out a launch
     still running (at create, or when a stopped sandbox is woken) gets
     503 `sandbox_starting` if it sent

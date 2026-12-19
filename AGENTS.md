@@ -9,6 +9,31 @@ repository. See `CONTRIBUTING.md` for the full contributor workflow.
   implementation if that avoids duplication.
 - Use descriptive names; avoid unexplained abbreviations and single-letter names.
 
+## Claude harness parity
+
+`claude-sdk` (the Claude Agent SDK in the harness process) and `claude-native`
+(the Claude Code CLI in a terminal) run the same agent, so users expect a Claude
+feature to work on both.
+
+- When you add or change a user-visible Claude feature, cover both harnesses in
+  the same change. The other harness is part of the requested work, not adjacent
+  cleanup. If it cannot be done yet, open an issue naming the gap and reference
+  it in the PR.
+- Share one implementation. Put logic both harnesses need in a module the SDK
+  can import in process, as `omnigent/inner/hook_scripts/subagent_router.py`
+  does for the native hook and the SDK's `PreToolUse` callback.
+- Update the `claude-sdk` and `claude-native` entries in `_BUILTIN_CAPABILITIES`
+  (`omnigent/harness_plugins.py`) in the same change, so `/v1/harnesses` and the
+  harness bench report what each harness does.
+- Gate web UI on the capability `/v1/harnesses` declares (as
+  `web/src/lib/agentLabels.ts` does for `workspace_file_mentions`), not on a
+  harness name or the native wrapper label.
+- Cover each harness in its own tests: `tests/inner/test_claude_sdk_executor.py`
+  for the SDK and `tests/harnesses/claude_native/` for native.
+- Some native behavior has no SDK equivalent, such as attaching to the terminal
+  or adding input to a turn that is already running. State that gap in the PR
+  instead of leaving it implicit.
+
 ## Test changes
 
 Before adding test setup, read [the test guide](tests/README.md) and
