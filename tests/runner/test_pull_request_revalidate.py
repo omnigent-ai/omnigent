@@ -406,6 +406,37 @@ def test_more_check_run_pages_are_read_and_too_many_go_to_graphql(
         "state": "passing",
     }
 
+    # Only a check past page 1 fails. Page 1's 304 can't vouch for the rest, so the next probe
+    # with the first answer's validators still asks GraphQL and gets the new rollup.
+    gh.put(
+        check_runs_endpoint(page=6),
+        {"total_count": 600, "check_runs": [run("lint", run_id=6, conclusion="failure")]},
+    )
+    gh.graphql[PR] = ("FAILURE", HEAD)
+    reused = known(
+        gh,
+        probe_checks=True,
+        check_runs=checks["etags"]["check_runs"],
+        status=checks["etags"]["status"] or "",
+    )
+    graphql_calls = gh.graphql_calls()
+    again = row(ask(tmp_path, {PR: reused}))["checks"]
+    assert "unchanged" not in again
+    assert again["ci"]["reason"] == "too_many_checks"
+    assert again["ci"]["state"] == "failing"
+    assert gh.graphql_calls() == graphql_calls + 1
+
+
+def test_validators_sent_under_another_spelling_of_the_url_are_used(
+    tmp_path: Path, gh: FakeGitHub
+) -> None:
+    spelled = "https://GitHub.com/example-org/example-repo/pull/7/files"
+
+    answer = row(ask(tmp_path, {spelled: known(gh)}, urls=[spelled]))
+
+    assert answer["pull"] == {"read_at": answer["pull"]["read_at"], "unchanged": True}
+    assert gh.requests() == [(pull_endpoint(), gh.etags[pull_endpoint()])]
+
 
 @pytest.mark.parametrize(
     ("code", "headers", "expected"),
@@ -489,17 +520,22 @@ def test_ruleset_required_checks_are_read_with_the_branch_protection_ones(
     assert checks["ci"] == {"state": "pending", "source": "rest", "head_sha": HEAD}
     assert gh.graphql_calls() == 0
 
-    # Retargeted from main to release: the rule's checks the web holds are main's, so GraphQL
-    # decides until it learns release's.
-    validators = known(gh, probe_checks=True, check_runs=[], required_checks=["build"])
+    # Retargeted from main to release on the same head, with check and status ETags that
+    # still match: the rule's checks the web holds are main's, so GraphQL decides until it
+    # learns release's, whether or not the web asked to probe the checks.
+    before_retarget = gh.etags[pull_endpoint()]
     gh.put(pull_endpoint(), pull_body() | {"base": {"sha": BASE, "ref": "release"}})
     gh.put(f"{REPO}/rules/branches/release?per_page=100", [])
     gh.graphql[PR] = ("SUCCESS", HEAD)
-    retargeted = row(ask(tmp_path, {PR: validators}))
-    assert retargeted["pull"]["fields"]["base_ref"] == "release"
-    assert retargeted["checks"]["ci"]["source"] == "graphql"
-    assert retargeted["checks"]["ci"]["reason"] == "base_changed"
-    assert retargeted["checks"]["ci"]["state"] == "passing"
+    for probe_checks in (True, False):
+        validators = known(
+            gh, pull=before_retarget, probe_checks=probe_checks, required_checks=["build"]
+        )
+        retargeted = row(ask(tmp_path, {PR: validators}))
+        assert retargeted["pull"]["fields"]["base_ref"] == "release"
+        assert retargeted["checks"]["ci"]["source"] == "graphql"
+        assert retargeted["checks"]["ci"]["reason"] == "base_changed"
+        assert retargeted["checks"]["ci"]["state"] == "passing"
 
     # Validators that don't name the branch their checks belong to can't decide either.
     unnamed = known(gh, probe_checks=True, check_runs=[], required_checks=["build"], base_ref="")
@@ -874,7 +910,9 @@ def test_waiters_at_the_concurrency_cap_never_overshoot_the_minutes_cap() -> Non
         for thread in threads:
             thread.start()
         # All three are waiting on the condition before the slot frees.
+        waiting_until = time.monotonic() + 5
         while len(revalidate._slots._waiters) < 3:  # type: ignore[attr-defined]
+            assert time.monotonic() < waiting_until, "the waiters never reached the condition"
             time.sleep(0.01)
     for thread in threads:
         thread.join(5)

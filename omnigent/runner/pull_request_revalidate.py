@@ -510,12 +510,15 @@ def _read_checks(
     if not isinstance(statuses, list):
         raise PullRequestError("failed")
     status_total = _count(status_body.get("total_count")) or len(statuses)
+    overflowed = too_many or status_total > _STATUSES_PER_PAGE
+    # The pages read don't cover an overflowed set, so their ETags can't confirm it unchanged:
+    # none are published, and every probe reads it again and lets GraphQL decide.
     return _ChecksRead(
-        etags=[answer.etag for answer in page_answers],
-        status_etag=status_answer.etag,
+        etags=[] if overflowed else [answer.etag for answer in page_answers],
+        status_etag=None if overflowed else status_answer.etag,
         check_runs=check_runs,
         statuses=statuses,
-        too_many=too_many or status_total > _STATUSES_PER_PAGE,
+        too_many=overflowed,
     )
 
 
@@ -556,13 +559,30 @@ class _Row:
     rest_state: str | None = None
 
 
+def _base_changed(validators: Any, base_ref: str | None) -> bool:
+    """Whether the pull request now targets another branch than its required checks are for."""
+    return (
+        validators is not None
+        and bool(validators.base_ref)
+        and base_ref is not None
+        and base_ref != validators.base_ref
+    )
+
+
 def _checks_group(
     call: _Call, row: _Row, head: str, moved: bool, base_ref: str | None
 ) -> dict[str, Any]:
     validators = row.validators
     account = row.account
     assert account is not None
-    same_head = not moved and validators is not None and validators.head_sha == head
+    # A retarget is read in full like a moved head: its checks' 304s can't say which branch's
+    # required checks decide, so they never answer it unchanged.
+    same_head = (
+        not moved
+        and not _base_changed(validators, base_ref)
+        and validators is not None
+        and validators.head_sha == head
+    )
     etags = list(validators.check_runs) if same_head else []
     status_etag = (validators.status or None) if same_head else None
     read_at = metadata.next_read_at()
@@ -657,7 +677,8 @@ def _revalidate_row(call: _Call, row: _Row) -> None:
     moved = changed and head != known_head
     if changed or (validators is not None and validators.probe_reviews):
         answer["reviews"] = _group(lambda: _reviews_group(call, row))
-    if head is not None and (moved or (validators is not None and validators.probe_checks)):
+    probes_checks = validators is not None and validators.probe_checks
+    if head is not None and (moved or _base_changed(validators, base_ref) or probes_checks):
         answer["checks"] = _group(lambda: _checks_group(call, row, head, moved, base_ref))
 
 
@@ -756,6 +777,17 @@ def _accounts(
 _DEFERRED = "deferred"
 
 
+def _validators_by_url(sent: Any) -> dict[str, Any]:
+    """The validators sent, by the URL each pull request is read and answered as."""
+    by_url: dict[str, Any] = {}
+    for url, validators in sent.items():
+        try:
+            by_url.setdefault(PullRequestRef.from_url(url).url, validators)
+        except ValueError:
+            continue
+    return by_url
+
+
 def revalidate(root: str, request: Any) -> dict[str, Any]:
     """Revalidate each pull request the request names, with the validators it sent.
 
@@ -769,9 +801,8 @@ def revalidate(root: str, request: Any) -> dict[str, Any]:
     """
     references = github_lookup.list_references(list(request.pr_urls))
     stamp = metadata.host_stamp(metadata.next_read_at()) | {"per_row": True}
-    rows = [
-        _Row(reference, None, request.validators.get(reference.url)) for reference in references
-    ]
+    validators = _validators_by_url(request.validators)
+    rows = [_Row(reference, None, validators.get(reference.url)) for reference in references]
     call = _Call(root, time.monotonic() + _CALL_SECONDS, limits())
     if github._in_sandbox():
         for row in rows:
