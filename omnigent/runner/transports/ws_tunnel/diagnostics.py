@@ -94,10 +94,12 @@ class OutboundFrame:
     abandoned upload's bytes leave memory at once and the sender skips the frame.
     """
 
-    # JSON text frame, or a request-body chunk the sender builds just before writing it.
-    data: str | PendingBodyChunk
+    # JSON text frame, a binary request envelope, or a request-body chunk the sender
+    # builds just before writing it.
+    data: str | bytes | PendingBodyChunk
     queued_at: float
     app_ping_ts: int | None = None
+    on_sent: Callable[[], None] | None = None
 
 
 @dataclass
