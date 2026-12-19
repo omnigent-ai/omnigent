@@ -127,21 +127,28 @@ def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Custom agent terminals remain authored while native fallbacks change."""
-    from types import SimpleNamespace
-
+    from omnigent.inner.datamodel import TerminalEnvSpec
     from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 
     monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')
-    native = SimpleNamespace(name=CLAUDE_NATIVE_AGENT_NAME, terminals={"bash": object()})
-    custom_terminal = object()
-    custom = SimpleNamespace(name="custom", terminals={"project": custom_terminal})
+    native = AgentSpec(
+        spec_version=1,
+        name=CLAUDE_NATIVE_AGENT_NAME,
+        terminals={"bash": TerminalEnvSpec(command="bash")},
+    )
+    custom_terminal = TerminalEnvSpec(command="project-runner")
+    custom = AgentSpec(spec_version=1, name="custom", terminals={"project": custom_terminal})
 
     _apply_host_interactive_shells(native)
     _apply_host_interactive_shells(custom)
 
-    assert list(native.terminals) == ["zsh", "bash"]
-    assert native.terminals["zsh"].command is not None
-    assert native.terminals["zsh"].command.endswith("zsh")
+    # ``AgentSpec.terminals`` is typed ``dict | None``; the native path always
+    # replaces it with a dict, so narrow before indexing.
+    native_terminals = native.terminals
+    assert native_terminals is not None
+    assert list(native_terminals) == ["zsh", "bash"]
+    assert native_terminals["zsh"].command is not None
+    assert native_terminals["zsh"].command.endswith("zsh")
     assert custom.terminals == {"project": custom_terminal}
 
 
@@ -149,17 +156,29 @@ def test_apply_host_interactive_shells_resolves_user_native_agent_by_harness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A user-installed native agent (my-omp) gets shells via its harness, not its name."""
-    from types import SimpleNamespace
+    from omnigent.spec.types import ExecutorSpec
 
     monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')
     # my-omp is not the built-in omp-native-ui row, so the name lookup misses;
-    # the omp-native harness must still identify it as a native wrapper.
-    my_omp = SimpleNamespace(name="my-omp", harness="omp-native", terminals={})
+    # the omp-native harness must still identify it as a native wrapper. The
+    # harness lives on executor.harness_kind (config["harness"] for the
+    # omnigent executor type), not on a spec.harness attribute that does not
+    # exist — a fake with the wrong shape would pass while the real path 404s.
+    my_omp = AgentSpec(
+        spec_version=1,
+        name="my-omp",
+        executor=ExecutorSpec(config={"harness": "omp-native"}),
+        terminals={},
+    )
 
     _apply_host_interactive_shells(my_omp)
 
-    assert list(my_omp.terminals) == ["zsh", "bash"]
-    assert my_omp.terminals["zsh"].command.endswith("zsh")
+    omp_terminals = my_omp.terminals
+    assert omp_terminals is not None
+    assert list(omp_terminals) == ["zsh", "bash"]
+    omp_command = omp_terminals["zsh"].command
+    assert omp_command is not None
+    assert omp_command.endswith("zsh")
 
 
 def test_apply_host_sandbox_grants_extends_every_declared_sandbox(

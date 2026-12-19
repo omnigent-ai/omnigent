@@ -133,8 +133,8 @@ def _apply_host_interactive_shells(spec: AgentSpec) -> None:
     # harness lookup still identifies it as a native wrapper and grants it the
     # host's shell inventory.
     is_native = (
-        native_coding_agent_for_agent_name(getattr(spec, "name", None)) is not None
-        or native_coding_agent_for_harness(getattr(spec, "harness", None)) is not None
+        native_coding_agent_for_agent_name(spec.name) is not None
+        or native_coding_agent_for_harness(spec.executor.harness_kind) is not None
     )
     if not is_native:
         return
