@@ -1627,9 +1627,19 @@ describe("Factory files", () => {
         expect(paths).toEqual([]);
       });
 
-      it("resolves paged comments and follows copied review links", async () => {
-        const { state, opened, copyReview, viewerTree, expectGuardedLink, stopPagination } =
-          await openViewer({ paginate: true });
+      async function returnToRelated(opened: string[]) {
+        const before = opened.length;
+        fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
+        expect(opened).toHaveLength(before);
+        expect(
+          await waitFor(() => preview().getByRole("heading", { name: "Related document" })),
+        ).toBeInTheDocument();
+        expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
+      }
+
+      const routes = bounded ? ["Load more comments"] : ["Copied review", "Origin-relative review"];
+      it.each(routes)("resolves paged comments via %s", async (name) => {
+        const { state, opened, copyReview } = await openViewer({ paginate: true });
         const unresolved = "Linked comment could not be resolved.";
         if (bounded) {
           expect(await viewer().findByText(unresolved)).toBeVisible();
@@ -1640,7 +1650,7 @@ describe("Factory files", () => {
             ),
           );
           expect(await viewer().findByText(unresolved)).toBeVisible();
-          fireEvent.click(comments().getByRole("button", { name: "Load more comments" }));
+          fireEvent.click(comments().getByRole("button", { name }));
         }
         expect(await waitFor(() => comments().getByText("Linked review"))).toBeVisible();
         const commentReads = state.requests.filter((r) => r.url.pathname.endsWith("/comments"));
@@ -1668,71 +1678,64 @@ describe("Factory files", () => {
           await waitFor(() => preview().getByRole("heading", { name: "Related document" })),
         ).toBeInTheDocument();
         if (!bounded) {
-          const followCopied = async (name: string) => {
-            const before = opened.length;
-            const permalink = await preview().findByRole("link", { name });
-            fireEvent.click(permalink);
-            await waitFor(() =>
-              expect(screen.getByTestId("url")).toHaveTextContent("artifact=file"),
-            );
-            expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
-            expect(await waitFor(() => comments().getByText("Linked review"))).toBeVisible();
-            expect(comments().getByText("Linked review").closest(".rounded-lg")).toHaveClass(
-              "border-primary",
-            );
-            expect(screen.getAllByRole("dialog")).toHaveLength(1);
-            expect(opened).toHaveLength(before);
-          };
-          const returnToRelated = async () => {
-            const before = opened.length;
-            fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
-            expect(opened).toHaveLength(before);
-            expect(
-              await waitFor(() => preview().getByRole("heading", { name: "Related document" })),
-            ).toBeInTheDocument();
-            expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
-          };
-          await followCopied("Copied review");
-          await returnToRelated();
-          await followCopied("Origin-relative review");
-          if (canonical) {
-            const card = comments().getByText("Linked review").closest(".rounded-lg")!;
-            fireEvent.click(
-              within(card as HTMLElement).getByRole("button", { name: "Edit comment" }),
-            );
-            fill("Edit file comment", "Keep after remote deletion");
-            cleanup();
-            const originalComments = state.comments;
-            state.comments = originalComments.filter((item) => item.id !== "linked");
-            state.commentStatus = 500;
-            mount(viewerTree, undefined, ["/?artifact=file"]);
-            const retry = await screen.findByRole("button", { name: "Retry comments" });
-            await expectGuardedLink();
-            state.commentStatus = 200;
-            fireEvent.click(retry);
-            const more = await screen.findByRole("button", { name: "Load more comments" });
-            await expectGuardedLink();
-            fireEvent.click(more);
-            await waitFor(() => expect(more).not.toBeInTheDocument());
-            await returnToRelated();
-
-            // The next complete response restores the comment. Check the guard with its card unmounted.
-            state.comments = originalComments;
-            stopPagination();
-            fireEvent.click(await preview().findByRole("link", { name: "Copied review" }));
-            expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
-              "Keep after remote deletion",
-            );
-            fireEvent.click(comments().getByRole("button", { name: /^Open/ }));
-            await expectGuardedLink();
-            fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
-            fill("Edit file comment", "Linked review!");
-            fill("Edit file comment", "Linked review");
-          }
-          await returnToRelated();
+          const before = opened.length;
+          const permalink = await preview().findByRole("link", { name });
+          fireEvent.click(permalink);
+          await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=file"));
+          expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
+          expect(await waitFor(() => comments().getByText("Linked review"))).toBeVisible();
+          expect(comments().getByText("Linked review").closest(".rounded-lg")).toHaveClass(
+            "border-primary",
+          );
+          expect(screen.getAllByRole("dialog")).toHaveLength(1);
+          expect(opened).toHaveLength(before);
+          await returnToRelated(opened);
         }
         expect(paths).toEqual([]);
       });
+
+      if (canonical) {
+        it("protects a linked review edit across remote deletion and restoration", async () => {
+          const { state, opened, copyReview, viewerTree, expectGuardedLink, stopPagination } =
+            await openViewer({ paginate: true });
+          expect(await waitFor(() => comments().getByText("Linked review"))).toBeVisible();
+          await copyReview();
+          const card = comments().getByText("Linked review").closest(".rounded-lg")!;
+          fireEvent.click(
+            within(card as HTMLElement).getByRole("button", { name: "Edit comment" }),
+          );
+          fill("Edit file comment", "Keep after remote deletion");
+          cleanup();
+          const originalComments = state.comments;
+          state.comments = originalComments.filter((item) => item.id !== "linked");
+          state.commentStatus = 500;
+          mount(viewerTree, undefined, ["/?artifact=file"]);
+          const retry = await screen.findByRole("button", { name: "Retry comments" });
+          await expectGuardedLink();
+          state.commentStatus = 200;
+          fireEvent.click(retry);
+          const more = await screen.findByRole("button", { name: "Load more comments" });
+          await expectGuardedLink();
+          fireEvent.click(more);
+          await waitFor(() => expect(more).not.toBeInTheDocument());
+          await returnToRelated(opened);
+
+          // The next complete response restores the comment. Check the guard with its card unmounted.
+          state.comments = originalComments;
+          stopPagination();
+          fireEvent.click(await preview().findByRole("link", { name: "Copied review" }));
+          expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
+            "Keep after remote deletion",
+          );
+          fireEvent.click(comments().getByRole("button", { name: /^Open/ }));
+          await expectGuardedLink();
+          fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
+          fill("Edit file comment", "Linked review!");
+          fill("Edit file comment", "Linked review");
+          await returnToRelated(opened);
+          expect(paths).toEqual([]);
+        });
+      }
     },
   );
 });
