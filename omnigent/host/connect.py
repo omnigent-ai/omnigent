@@ -600,9 +600,6 @@ def _connection_refused(exc: BaseException) -> bool:
 # interpreter, so they start once it settles. The cap keeps a slow dial (a
 # credential helper, a distant server) from holding them back for long.
 _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
-# A server-launched host is sent its first runner launch as soon as it
-# registers. Discovery and warm-up wait this long for that launch to arrive, and
-# this long in all for its runner to connect, so they don't share a small sandbox's CPU.
 _FIRST_LAUNCH_ARRIVAL_WAIT_S = 2.0
 _FIRST_RUNNER_HEAD_START_MAX_S = 10.0
 _FIRST_RUNNER_HEAD_START_POLL_S = 0.05
@@ -1489,7 +1486,6 @@ class HostProcess:
             :func:`_begin_owner_credential_setup`); ``None`` when nothing is pending.
         """
         self._credential_setup = credential_setup
-        # Set once background work has waited for the first runner, so it waits only once.
         self._first_runner_head_start_given = False
         self._credential_setup_wait: asyncio.Future[bool] | None = None
         self._chrome_browser: ChromeBrowserHost | None = None
