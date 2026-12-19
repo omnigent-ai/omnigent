@@ -155,8 +155,27 @@ describe("row mute action", () => {
     expect(setConversationMutedMock).toHaveBeenLastCalledWith({ id: CONV_B.id, muted: true });
   });
 
+  it("puts a quick Mute between Archive and the row menu, and Unmute on a muted row", () => {
+    mockConversations([{ ...CONV_A, labels: { [MUTED_LABEL_KEY]: "1" } }, CONV_B]);
+    renderSidebar({ info: MUTE_SERVER });
+
+    const unmutedRow = within(rowFor("Session Beta"));
+    const mute = unmutedRow.getByTestId("quick-mute-conversation");
+    expect(mute).toHaveAccessibleName("Mute conversation");
+    expect(mute.previousElementSibling).toBe(unmutedRow.getByTestId("quick-archive-conversation"));
+    expect(mute.nextElementSibling).toBe(unmutedRow.getByTestId("conversation-actions"));
+    fireEvent.click(mute);
+    expect(setConversationMutedMock).toHaveBeenLastCalledWith({ id: CONV_B.id, muted: true });
+
+    const unmute = within(rowFor("Session Alpha")).getByTestId("quick-mute-conversation");
+    expect(unmute).toHaveAccessibleName("Unmute conversation");
+    fireEvent.click(unmute);
+    expect(setConversationMutedMock).toHaveBeenLastCalledWith({ id: CONV_A.id, muted: false });
+  });
+
   it("offers no Mute on a server that would share the label with collaborators", () => {
     renderSidebar({ info: FALLBACK_SERVER_INFO });
+    expect(within(rowFor("Session Beta")).queryByTestId("quick-mute-conversation")).toBeNull();
     openKebab(rowFor("Session Beta"));
     expect(screen.getByRole("menuitem", { name: "Mark as unread" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Mute" })).toBeNull();

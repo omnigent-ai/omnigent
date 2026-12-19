@@ -408,11 +408,11 @@ describe("quick pin/unpin hover button", () => {
     renderSidebar();
 
     const rowLink = screen.getByRole("link", { name: "My Session" });
-    expect(rowLink).not.toHaveClass("md:pr-20");
+    expect(rowLink).not.toHaveClass("md:pr-26.5");
 
     fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
 
-    expect(rowLink).toHaveClass("md:pr-20");
+    expect(rowLink).toHaveClass("md:pr-26.5");
   });
 
   it("sizes the project-folder header controls to match the session-row kebab", () => {
@@ -526,9 +526,10 @@ describe("quick pin/unpin hover button", () => {
   it.each([
     ["quick-pin-conversation", "Pin"],
     ["quick-archive-conversation", "Archive"],
+    ["quick-mute-conversation", "Mute"],
   ])("shows the %s action in a styled tooltip on hover", async (testId, label) => {
     const user = userEvent.setup();
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_mute: true }));
 
     await user.hover(screen.getByTestId(testId));
     expect(await screen.findByRole("tooltip", { name: label })).toBeInTheDocument();
@@ -1492,7 +1493,10 @@ describe("narrow session action panel", () => {
         mocks.pinnedStore.set([CONV.id]);
         mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
       }
-      renderSidebar(undefined, serverInfo({ features: { sidebar_grouping_ui: grouping } }));
+      renderSidebar(
+        undefined,
+        serverInfo({ session_mute: true, features: { sidebar_grouping_ui: grouping } }),
+      );
       const link = screen.getByRole("link", { name: "My Session" });
       const row = within(link.closest("li")!);
       vi.useFakeTimers();
@@ -1503,13 +1507,14 @@ describe("narrow session action panel", () => {
       for (const id of [
         "quick-pin-conversation",
         "quick-archive-conversation",
+        "quick-mute-conversation",
         "conversation-actions",
       ]) {
         expect(within(panel).getByTestId(id)).toBeInTheDocument();
         expect(row.getByTestId(id)).toHaveClass("md:opacity-0", "md:pointer-events-none");
       }
-      expect(link).not.toHaveClass("md:group-hover:pr-20");
-      expect(link).toHaveClass("md:group-has-[:focus-visible]:pr-20");
+      expect(link).not.toHaveClass("md:group-hover:pr-26.5");
+      expect(link).toHaveClass("md:group-has-[:focus-visible]:pr-26.5");
       expect(screen.queryByTestId(detailsId)).toBeNull();
       act(() => vi.advanceTimersByTime(delay - 1));
       expect(screen.queryByTestId(detailsId)).toBeNull();
@@ -1589,7 +1594,7 @@ describe("narrow session action panel", () => {
       "true",
     );
     expect(row.getByTestId("conversation-actions")).toHaveAttribute("aria-expanded", "false");
-    expect(link).not.toHaveClass("md:pr-20");
+    expect(link).not.toHaveClass("md:pr-26.5");
     act(() => vi.advanceTimersByTime(1100));
     expect(screen.getByTestId("session-actions-panel")).toBe(panel);
     expect(within(panel).getByTestId("session-tooltip-content")).toBeInTheDocument();
@@ -1636,7 +1641,7 @@ describe("narrow session action panel", () => {
       fireEvent.pointerEnter(second, { pointerType: "mouse" });
       expect(screen.getAllByTestId("session-actions-panel")).toHaveLength(1);
       expect(screen.getByRole("menu")).toBe(menu);
-      expect(first).not.toHaveClass("md:pr-20");
+      expect(first).not.toHaveClass("md:pr-26.5");
       // Dismissing the menu closes the held panel away from the pointer.
       fireEvent.keyDown(menu, { key: "Escape" });
       act(() => vi.advanceTimersByTime(150));
@@ -1668,7 +1673,7 @@ describe("narrow session action panel", () => {
       expect(screen.queryByTestId("session-actions-panel")).toBeNull();
       expect(screen.queryByRole("menu")).toBeNull();
       expect(row.getByTestId("conversation-actions")).toHaveAttribute("aria-expanded", "false");
-      expect(link).not.toHaveClass("md:pr-20");
+      expect(link).not.toHaveClass("md:pr-26.5");
       // Back in the narrow band, the row opens its panel again.
       setSidebarWidth(280);
       fireEvent.pointerEnter(link, { pointerType: "mouse" });
@@ -1863,7 +1868,7 @@ describe("narrow session action panel", () => {
     expect(badge).toHaveClass(
       "md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-0",
     );
-    expect(link).toHaveClass("md:pr-20");
+    expect(link).toHaveClass("md:pr-26.5");
     expect(screen.getByRole("menu")).toBeInTheDocument();
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
     await settle(user.keyboard("{Escape}"));

@@ -239,9 +239,18 @@ export const DEFAULT_WORKSPACE_TAB_ENTRY = settingsEntry({
 export const SESSION_ROW_QUICK_ACTIONS_ENTRY = settingsEntry({
   id: "session-row-quick-actions",
   section: "appearance",
-  label: "Show Pin and Archive buttons on session rows",
-  description: `Turn this off to keep Pin and Archive in the session row's "…" menu and right-click menu only, so they are harder to click by mistake.`,
-  keywords: ["pin", "archive", "hover", "quick actions", "row buttons", "sidebar", "accidental"],
+  label: "Show Pin, Archive and Mute buttons on session rows",
+  description: `Turn this off to keep Pin, Archive and Mute in the session row's "…" menu and right-click menu only, so they are harder to click by mistake.`,
+  keywords: [
+    "pin",
+    "archive",
+    "mute",
+    "hover",
+    "quick actions",
+    "row buttons",
+    "sidebar",
+    "accidental",
+  ],
 });
 
 export const NESTED_AGENTS_PLACEMENT_ENTRY = settingsEntry({

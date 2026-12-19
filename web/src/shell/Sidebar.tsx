@@ -6151,6 +6151,62 @@ const contextBundle: MenuComponents = {
 // The row menu of a session that isn't open lists no Session chords.
 const NO_DESKTOP_COMMANDS: ReadonlySet<DesktopCommand> = new Set();
 
+// Older servers would share the mute label with every collaborator.
+function supportsSessionMute(serverInfo: ReturnType<typeof useServerInfo>): boolean {
+  return serverInfo !== "loading" && serverInfo.session_mute === true;
+}
+
+/** The viewer's own mute toggle for a session, shared by its row menus and quick button. */
+function useSessionMuteToggle(conversation: Conversation) {
+  useMutedProjects();
+  const setMuted = useSetConversationMuted();
+  const muted = isSessionMuted(conversation);
+  // Only the project's own menu can lift a mute that comes from the project, and
+  // while it applies the session's own toggle would change nothing visible.
+  const mutedByProject = isInMutedProject(conversation);
+  return {
+    mutedByProject,
+    label: mutedByProject ? "Muted with project" : muted ? "Unmute" : "Mute",
+    icon: muted || mutedByProject ? BellIcon : BellOffIcon,
+    toggle: () => setMuted.mutate({ id: conversation.id, muted: !muted }),
+  };
+}
+
+/** A session row's hover Mute / Unmute button, between Archive and the "…" menu. */
+function QuickMuteButton({
+  conversation,
+  className,
+}: {
+  conversation: Conversation;
+  className: string;
+}) {
+  const { mutedByProject, label, icon: Icon, toggle } = useSessionMuteToggle(conversation);
+  return (
+    <Tooltip disableHoverableContent>
+      <TooltipContent>{label}</TooltipContent>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={mutedByProject ? label : `${label} conversation`}
+          data-testid="quick-mute-conversation"
+          aria-disabled={mutedByProject}
+          className={cn("text-muted-foreground transition-opacity", className)}
+          onClick={(e) => {
+            // Keep the toggle click off the surrounding Link (no navigation).
+            e.preventDefault();
+            e.stopPropagation();
+            if (!mutedByProject) toggle();
+          }}
+        >
+          <Icon className="size-3.5" data-icon-size="14" />
+        </Button>
+      </TooltipTrigger>
+    </Tooltip>
+  );
+}
+
 /**
  * The conversation row's action menu body — authored once and rendered under
  * both the kebab {@link DropdownMenu} and the row's right-click {@link ContextMenu}
@@ -6236,12 +6292,8 @@ export function ConversationMenuItems({
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const info = useServerInfo();
-  useMutedProjects();
-  const isMuted = isSessionMuted(conversation);
-  // Only the project's own menu can lift a mute that comes from the project, and
-  // while it applies the session's own toggle would change nothing visible.
-  const mutedByProject = isInMutedProject(conversation);
-  const setMuted = useSetConversationMuted();
+  const mute = useSessionMuteToggle(conversation);
+  const MuteIcon = mute.icon;
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   const nestMoves = useContext(NestMoveContext);
@@ -6509,20 +6561,15 @@ export function ConversationMenuItems({
           </TooltipContent>
         </Tooltip>
       )}
-      {/* Older servers would share the mute label with every collaborator. */}
-      {info !== "loading" && info.session_mute === true && (
+      {supportsSessionMute(info) && (
         <C.Item
           className="mobile-touch-target"
           data-testid="mute-conversation"
-          disabled={mutedByProject}
-          onSelect={() => setMuted.mutate({ id: conversation.id, muted: !isMuted })}
+          disabled={mute.mutedByProject}
+          onSelect={mute.toggle}
         >
-          {isMuted || mutedByProject ? (
-            <BellIcon className="size-3.5" />
-          ) : (
-            <BellOffIcon className="size-3.5" />
-          )}
-          {mutedByProject ? "Muted with project" : isMuted ? "Unmute" : "Mute"}
+          <MuteIcon className="size-3.5" />
+          {mute.label}
         </C.Item>
       )}
       {/* Muted sessions can clear unread state, but cannot be flagged unread here. */}
@@ -7305,7 +7352,7 @@ function ConversationRowImpl({
     row.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [isActive]);
   const rename = useRenameConversation();
-  // Settings → Appearance can keep Pin and Archive in the menus only.
+  // Settings → Appearance can keep Pin, Archive and Mute in the menus only.
   const showQuickActions = useSessionRowQuickActions();
   const moveToProject = useMoveToProject();
   const isArchived = conversation.archived === true;
@@ -7907,12 +7954,12 @@ function ConversationRowImpl({
           // appear and the state marker fades — both keyed on `:focus-visible`.
           // `focus-within` also fires for a plain click, which shrank the reserve
           // on the selected row while the marker stayed put, sliding the title
-          // under it.
-          !selectionMode && "md:group-has-[:focus-visible]:pr-20",
-          !selectionMode && !narrowActions && "md:group-hover:pr-20",
-          !selectionMode && inlineMenuOpen && "md:pr-20",
+          // under it. 26.5 fits Pin, Archive, Mute and "…" (four size-6 buttons).
+          !selectionMode && "md:group-has-[:focus-visible]:pr-26.5",
+          !selectionMode && !narrowActions && "md:group-hover:pr-26.5",
+          !selectionMode && inlineMenuOpen && "md:pr-26.5",
           // Same room as the hover controls, so a held hint never covers the title.
-          shortcutSlot !== undefined && "group-has-[[data-session-shortcut-hint]]:pr-20",
+          shortcutSlot !== undefined && "group-has-[[data-session-shortcut-hint]]:pr-26.5",
           selectionMode && "pr-2 pl-8",
           !selectionMode && isActive && SIDEBAR_ACTIVE_HIGHLIGHT,
           !selectionMode && !isActive && inActiveGrid && SIDEBAR_GRID_MEMBER_HIGHLIGHT,
@@ -8193,6 +8240,9 @@ function ConversationRowImpl({
                 </Button>
               </TooltipTrigger>
             </Tooltip>
+          )}
+          {showQuickActions && supportsSessionMute(serverInfo) && (
+            <QuickMuteButton conversation={conversation} className={rowActionVisibility(inPanel)} />
           )}
 
           <DropdownMenu
