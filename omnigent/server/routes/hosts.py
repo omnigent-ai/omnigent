@@ -836,8 +836,7 @@ class HostListDiskStatusResponse(BaseModel):
     hosts: list[HostDiskStatusResponse] = Field(default_factory=list)
 
 
-def _disk_status(host_registry: HostRegistry, host_id: str) -> dict[str, Any] | None:
-    conn = host_registry.get(host_id)
+def _disk_status(conn: HostConnection | None) -> dict[str, Any] | None:
     if (
         conn is None
         or conn.disk_status is None
@@ -1074,9 +1073,9 @@ def create_hosts_router(
             # A stored "online" is only trusted if the host was seen
             # recently: a crashed host never runs set_offline and would
             # otherwise show as online forever in the picker.
-            conn = host_registry.get(host.host_id)
+            conn, gateway_inference, shells = host_registry.get_with_reports(host.host_id)
             item: dict[str, Any] = {
-                "disk_status": _disk_status(host_registry, host.host_id),
+                "disk_status": _disk_status(conn),
                 "host_id": host.host_id,
                 "name": host.name,
                 "owner": host.user_id,
@@ -1092,8 +1091,8 @@ def create_hosts_router(
                 # hosts row. ``None`` means this replica has no report yet —
                 # emitted as-is so a client can tell "unknown" from "not
                 # gateway-backed".
-                "gateway_inference": host_registry.gateway_inference(host.host_id),
-                "interactive_shells": host_registry.interactive_shells(host.host_id),
+                "gateway_inference": gateway_inference,
+                "interactive_shells": shells,
                 "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
                 # False also when another replica holds the tunnel: unverified.
                 "long_session_messages_supported": bool(
@@ -1148,7 +1147,7 @@ def create_hosts_router(
         conn = host_registry.get(host.host_id)
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: dict[str, Any] = {
-            "disk_status": _disk_status(host_registry, host.host_id),
+            "disk_status": _disk_status(conn),
             "host_id": host.host_id,
             "name": host.name,
             "owner": host.user_id,

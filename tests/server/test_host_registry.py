@@ -111,6 +111,33 @@ def test_interactive_shells_survive_disconnect() -> None:
     assert registry.interactive_shells("host_shells") == ["zsh", "bash"]
 
 
+def test_get_with_reports_scopes_connections_and_copies_retained_reports() -> None:
+    registry = HostRegistry()
+    host_id = uuid.uuid4()
+    hello = _make_hello()
+    hello.interactive_shells = ["bash"]
+    with workspace_scope(111):
+        first = registry.register(host_id.hex, FakeWebSocket(), hello, owner="alice")
+        registry.record_gateway_inference(host_id.hex, {"codex": False})
+        conn, gateway, shells = registry.get_with_reports(f"host_{host_id.hex}")
+        assert conn is first
+        assert gateway is not None and gateway == {"codex": False}
+        assert shells is not None and shells == ["bash"]
+        gateway.clear()
+        shells.clear()
+
+    with workspace_scope(222):
+        assert registry.get_with_reports(str(host_id)) == (None, {"codex": False}, ["bash"])
+
+    with workspace_scope(111):
+        replacement = registry.register(host_id.hex, FakeWebSocket(), _make_hello(), owner="alice")
+        registry.record_gateway_inference(host_id.hex, {})
+        assert not registry.deregister(host_id.hex, conn=first)
+        assert registry.get_with_reports(host_id.hex) == (replacement, {}, None)
+        assert registry.deregister(host_id.hex, conn=replacement)
+        assert registry.get_with_reports(host_id.hex) == (None, {}, None)
+
+
 def test_reconnect_without_shell_inventory_clears_snapshot() -> None:
     """An older reconnecting host cannot retain a newer host's inventory."""
     registry = HostRegistry()
