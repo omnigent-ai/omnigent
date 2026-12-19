@@ -28,6 +28,7 @@ import dataclasses
 import fnmatch
 import logging
 import os
+import re
 import stat
 import subprocess
 import threading
@@ -198,6 +199,12 @@ _EPHEMERAL_PATTERNS: tuple[str, ...] = (
     "*.swo",  # vim secondary swap files
     "#*#",  # Emacs auto-save files
 )
+# All of them in one regex, matched as fnmatch.fnmatch matches each pattern.
+_EPHEMERAL_FILENAME = re.compile(
+    "|".join(fnmatch.translate(os.path.normcase(pattern)) for pattern in _EPHEMERAL_PATTERNS)
+)
+# Path strings use pathlib's separator only on POSIX; elsewhere they go through pathlib.
+_POSIX_PATHS = os.name == "posix"
 
 # Directory names to prune when walking the working tree for git-status
 # results.  These are build/cache/VCS directories whose contents change
@@ -289,8 +296,26 @@ def _is_ephemeral(path: str) -> bool:
     :param path: Normalized path (relative or absolute).
     :returns: ``True`` when the filename matches :data:`_EPHEMERAL_PATTERNS`.
     """
-    filename = Path(path).name
-    return any(fnmatch.fnmatch(filename, pat) for pat in _EPHEMERAL_PATTERNS)
+    filename = path.rpartition("/")[2] if _is_plain_relative(path) else Path(path).name
+    return _EPHEMERAL_FILENAME.match(os.path.normcase(filename)) is not None
+
+
+def _is_plain_relative(path: str) -> bool:
+    """Whether pathlib keeps *path* as written: relative, with no empty or ``.`` parts.
+
+    Splitting or prefix-stripping such a path as a string then matches pathlib,
+    without the cost of building a ``Path`` for every entry of a large listing.
+
+    :param path: A ``/``-separated path, e.g. ``"src/app.py"``.
+    """
+    return (
+        _POSIX_PATHS
+        and path not in ("", ".")
+        and not path.startswith(("/", "./"))
+        and not path.endswith(("/", "/."))
+        and "//" not in path
+        and "/./" not in path
+    )
 
 
 def _is_harness_plumbing(path: str) -> bool:
@@ -1223,6 +1248,16 @@ class GitFilesystemRegistry(FilesystemRegistry):
         self._git_root = git_root
         self._run_git_command = run_git
         self._last_changes: list[str] | None = None
+        # The workspace's place under the git root, e.g. "sub/ws" ("" at the
+        # root), for mapping git paths as strings; None maps them with pathlib.
+        self._cwd_prefix: str | None = None
+        if _POSIX_PATHS:
+            try:
+                prefix = self._cwd.relative_to(git_root).as_posix()
+            except ValueError:
+                pass
+            else:
+                self._cwd_prefix = "" if prefix == "." else prefix
 
     @property
     def git_root(self) -> Path:
@@ -1339,8 +1374,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 continue
             # Skip runner-internal and build directories (e.g. terminals/,
             # node_modules/).  These are never agent-edited source files.
-            first_component = Path(rel_path).parts[0] if Path(rel_path).parts else ""
-            if first_component in _SKIP_DIRS:
+            if rel_path.partition("/")[0] in _SKIP_DIRS:
                 continue
             # Counts come only from `git diff HEAD` (via numstat). Files git
             # doesn't diff — untracked new files, binaries — get no counter.
@@ -1516,8 +1550,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
     def _in_root_skip_dir(self, git_path: str) -> bool:
         """Whether *git_path* lies under a :data:`_SKIP_DIRS` entry at the workspace root."""
         rel_path = self._git_to_rel(git_path)
-        parts = Path(rel_path).parts if rel_path is not None else ()
-        return bool(parts) and parts[0] in _SKIP_DIRS
+        return rel_path is not None and rel_path.partition("/")[0] in _SKIP_DIRS
 
     def _visible_side(self, line: str) -> tuple[str, str] | None:
         """Parse a porcelain line, keeping a rename or copy's side outside a skip dir.
@@ -1613,9 +1646,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
             rel_path = self._git_to_rel(parsed[0])
             if rel_path is None:
                 continue
-            # An empty ``parts`` is the workspace itself.
-            parts = Path(rel_path).parts
-            if not parts or parts[0] not in _SKIP_DIRS:
+            # The workspace itself (".") is expanded too.
+            if rel_path.partition("/")[0] not in _SKIP_DIRS:
                 directories.append(parsed[0])
         if not directories:
             return kept
@@ -1675,6 +1707,15 @@ class GitFilesystemRegistry(FilesystemRegistry):
         :returns: Path relative to ``self._cwd``, or ``None`` if the path
             is not under ``self._cwd``.
         """
+        prefix = self._cwd_prefix
+        # Git's "?? dir/" lines keep a trailing slash, which pathlib drops.
+        path = git_path[:-1] if git_path.endswith("/") else git_path
+        if prefix is not None and _is_plain_relative(path):
+            if not prefix:
+                return path
+            if path == prefix:
+                return "."
+            return path[len(prefix) + 1 :] if path.startswith(prefix + "/") else None
         abs_path = self._git_root / git_path
         try:
             return abs_path.relative_to(self._cwd).as_posix()
@@ -1702,7 +1743,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         modified_at: int | None = None
         if operation != "deleted":
             try:
-                st = (self._cwd / rel_path).stat()
+                st = os.stat(os.path.join(self._cwd, rel_path))
                 bytes_ = st.st_size
                 modified_at = int(st.st_mtime)
             except OSError:
