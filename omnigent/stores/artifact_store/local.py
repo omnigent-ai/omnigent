@@ -109,7 +109,10 @@ class LocalArtifactStore(ArtifactStore):
         path = self._resolve(key)
         if not path.exists():
             raise KeyError(key)
-        return path.read_bytes()
+        try:
+            return path.read_bytes()
+        except FileNotFoundError as exc:
+            raise KeyError(key) from exc
 
     def delete(self, key: str) -> None:
         """

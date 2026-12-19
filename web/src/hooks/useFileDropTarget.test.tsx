@@ -125,3 +125,55 @@ describe("useFileDropTarget", () => {
     expect(onFiles).not.toHaveBeenCalled();
   });
 });
+
+/** A drop target nested in an outer one, as a terminal sits inside the chat surface. */
+function NestedHarness({
+  exclusive,
+  onInner,
+  onOuter,
+}: {
+  exclusive: boolean;
+  onInner: (files: File[]) => void;
+  onOuter: (files: File[]) => void;
+}) {
+  const [outer, setOuter] = useState<HTMLElement | null>(null);
+  const [inner, setInner] = useState<HTMLElement | null>(null);
+  const outerActive = useFileDropTarget(outer, onOuter);
+  useFileDropTarget(inner, onInner, { exclusive });
+  return (
+    <div ref={setOuter}>
+      <div ref={setInner} data-testid="inner" />
+      <div data-testid="outer-state">{outerActive ? "active" : "idle"}</div>
+    </div>
+  );
+}
+
+describe("useFileDropTarget nested targets", () => {
+  it("keeps an exclusive inner target's drag and drop from the outer target", () => {
+    const onInner = vi.fn();
+    const onOuter = vi.fn();
+    render(<NestedHarness exclusive onInner={onInner} onOuter={onOuter} />);
+    const file = new File(["x"], "shot.png", { type: "image/png" });
+
+    fireEvent.dragEnter(screen.getByTestId("inner"), { dataTransfer: fileDrag() });
+    fireEvent.dragOver(screen.getByTestId("inner"), { dataTransfer: fileDrag() });
+    expect(screen.getByTestId("outer-state").textContent).toBe("idle");
+    fireEvent.drop(screen.getByTestId("inner"), { dataTransfer: fileDrag([file]) });
+
+    expect(onInner).toHaveBeenCalledWith([file], expect.objectContaining({ type: "drop" }));
+    expect(onOuter).not.toHaveBeenCalled();
+  });
+
+  // The default is unchanged: both targets see the drop, as the chat column always has.
+  it("lets a drop bubble to the outer target by default", () => {
+    const onInner = vi.fn();
+    const onOuter = vi.fn();
+    render(<NestedHarness exclusive={false} onInner={onInner} onOuter={onOuter} />);
+    const file = new File(["x"], "shot.png", { type: "image/png" });
+
+    fireEvent.drop(screen.getByTestId("inner"), { dataTransfer: fileDrag([file]) });
+
+    expect(onInner).toHaveBeenCalledTimes(1);
+    expect(onOuter).toHaveBeenCalledTimes(1);
+  });
+});
