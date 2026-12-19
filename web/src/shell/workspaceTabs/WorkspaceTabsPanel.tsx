@@ -236,6 +236,8 @@ export interface WorkspaceTabsPanelProps {
   showFilesPanel: boolean;
   showContentSearch?: boolean;
   showGithubTab: boolean;
+  /** Whether an opened Pull requests page shows, even where `showGithubTab` offers none. */
+  showOpenedPullRequests?: boolean;
   /** Whether the session offers workflows, so it has a Tasks tab. */
   showTasksTab?: boolean;
   showBrowserTab: boolean;
@@ -373,6 +375,7 @@ function WorkspaceTabsPanelImpl({
   showFilesPanel,
   showContentSearch = false,
   showGithubTab,
+  showOpenedPullRequests = showGithubTab,
   showTasksTab = false,
   showBrowserTab,
   onReveal,
@@ -1527,7 +1530,7 @@ function WorkspaceTabsPanelImpl({
             />
           );
         }
-        if ((place.kind === "pulls" || place.kind === "pull") && !showGithubTab) {
+        if ((place.kind === "pulls" || place.kind === "pull") && !showOpenedPullRequests) {
           return <Unavailable text="This session has no pull requests to show." />;
         }
         // Each view registers its ⌘K rows in a scope of its own, so two of a kind, a pane's
