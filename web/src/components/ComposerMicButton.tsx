@@ -241,7 +241,6 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     const recognition = new Ctor();
     // Ask for one long take; handleEnd restarts browsers that end it anyway.
     recognition.continuous = true;
-    // Interim results show words while the user speaks, not only after a pause.
     recognition.interimResults = true;
     recognition.lang = lang;
 
@@ -298,7 +297,6 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       }
       return true;
     };
-    // Keeps words the recognizer never finalized, before anything else ends the take.
     const settlePending = () => {
       const pending = interimRef.current;
       interimRef.current = "";
@@ -349,7 +347,6 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       const speechEvent = event as SpeechRecognitionEventLike;
       let finalTranscript = "";
       let interimTranscript = "";
-      // Finals before resultIndex were delivered already; interim results there still stand.
       for (let i = 0; i < speechEvent.results.length; i += 1) {
         const result = speechEvent.results[i];
         const transcript = result[0]?.transcript ?? "";
@@ -362,7 +359,6 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         webSpeechTakeRef.current.lastSpeechAt = Date.now();
       }
       if (trimmed) onTranscriptRef.current(trimmed);
-      // A final already replaced the previous partial; otherwise revise it.
       if (interim || (!trimmed && interimRef.current)) onInterimRef.current?.(interim);
       interimRef.current = interim;
     };
