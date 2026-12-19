@@ -97,6 +97,9 @@ deploy/
 ├── microsandbox/      ← microsandbox sandbox-provider guide (local libkrun
 │   └── README.md         microVMs, embedded SDK, no daemon); NOT a server target.
 │
+├── aca/               ← Azure Container Apps Sandboxes sandbox-provider guide
+│   └── README.md         (server-managed hosts); NOT a server deploy target.
+│
 ├── aws-lambda-microvm/ ← AWS Lambda MicroVMs sandbox-provider guide + MicroVM
 │   ├── Dockerfile        image build inputs (hooks shim on the host image);
 │   ├── entrypoint.sh     server-managed only. NOT a server deploy target.

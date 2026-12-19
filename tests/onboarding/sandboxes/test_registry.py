@@ -71,6 +71,7 @@ def test_plugin_state_loads_builtins() -> None:
     assert "gensee" in state
     assert "kubernetes" in state
     assert "lambda_microvm" in state
+    assert "aca" in state
 
 
 def test_lambda_microvm_resolves_through_registry_not_legacy_fallback(
