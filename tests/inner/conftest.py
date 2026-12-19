@@ -5,6 +5,7 @@ Pytest fixtures shared across ``tests/inner/`` test files.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import inspect
 import json
@@ -12,6 +13,7 @@ import logging
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -213,6 +215,112 @@ async def _hang_diagnostic_task_dumper() -> asyncio.AsyncGenerator[None, None]:
     finally:
         if handle is not None:
             handle.cancel()
+
+
+_PROCESS_TREE_SCRIPT = """
+import pathlib, subprocess, sys, threading
+out = pathlib.Path(sys.argv[1])
+pids = []
+def spawn_from_worker_thread():
+    pids.append(subprocess.Popen(["sleep", "60"]).pid)
+    threading.Event().wait()
+worker = threading.Thread(target=spawn_from_worker_thread, daemon=True)
+worker.start()
+shell = subprocess.Popen(["sh", "-c", 'sleep 60 & echo $! > "$1"; wait', "sh", sys.argv[2]])
+pids.append(shell.pid)
+grandchild = pathlib.Path(sys.argv[2])
+while len(pids) < 2 or not grandchild.exists() or not grandchild.read_text().strip():
+    threading.Event().wait(0.01)
+pids.append(int(grandchild.read_text()))
+out.with_suffix(".tmp").write_text(" ".join(map(str, pids)))
+out.with_suffix(".tmp").replace(out)
+threading.Event().wait()
+"""
+
+
+@pytest.fixture
+def process_tree(tmp_path: pathlib.Path) -> Iterator[tuple[subprocess.Popen[bytes], set[int]]]:
+    """A live tree: one child forked by a worker thread, one by the main thread
+    with a grandchild below it. Yields the root and its descendant PIDs."""
+    import psutil
+
+    pids_path = tmp_path / "tree.pids"
+    root = subprocess.Popen(
+        [sys.executable, "-c", _PROCESS_TREE_SCRIPT, str(pids_path), str(tmp_path / "gc.pid")]
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not pids_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        yield root, {int(pid) for pid in pids_path.read_text().split()}
+    finally:
+        descendants: list[psutil.Process] = []
+        with contextlib.suppress(psutil.Error):
+            descendants = psutil.Process(root.pid).children(recursive=True)
+        for process in descendants:
+            with contextlib.suppress(psutil.Error):
+                process.kill()
+        root.kill()
+        root.wait(timeout=5)
+
+
+class ProcfsFaults:
+    """Faults for exact procfs paths, applied at ``open``/``os.listdir``/``os.path.exists``.
+
+    ``errors`` maps a path to the exception reading it raises, ``contents`` maps a
+    file to the bytes it returns, and ``missing`` lists paths that don't exist.
+    """
+
+    def __init__(self) -> None:
+        self.errors: dict[str, OSError] = {}
+        self.contents: dict[str, bytes] = {}
+        self.missing: set[str] = set()
+
+    def break_children_lists(self, kind: str, root: int, descendants: set[int]) -> None:
+        """Make the walk unusable: ``kernel`` (no children files), ``root`` or ``descendant``."""
+        if kind == "kernel":
+            own = os.getpid()
+            self.missing.add(f"/proc/{own}/task/{own}/children")
+        elif kind == "root":
+            self.errors[f"/proc/{root}/task"] = PermissionError("injected")
+        else:
+            for pid in descendants:
+                self.errors[f"/proc/{pid}/task"] = PermissionError("injected")
+
+
+@pytest.fixture
+def procfs_faults(monkeypatch: pytest.MonkeyPatch) -> Iterator[ProcfsFaults]:
+    """Inject procfs read faults; every other path reads the real filesystem."""
+    import builtins
+    import io
+
+    from omnigent.inner import _proc
+
+    faults = ProcfsFaults()
+    real_open, real_listdir, real_exists = builtins.open, os.listdir, os.path.exists
+
+    def fake_open(file: object, *args: object, **kwargs: object) -> object:
+        path = os.fspath(file) if isinstance(file, (str, os.PathLike)) else None
+        if path in faults.errors:
+            raise faults.errors[path]
+        if path in faults.contents:
+            return io.BytesIO(faults.contents[path])
+        return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+    def fake_listdir(path: str = ".") -> list[str]:
+        if os.fspath(path) in faults.errors:
+            raise faults.errors[os.fspath(path)]
+        return real_listdir(path)
+
+    def fake_exists(path: str) -> bool:
+        return os.fspath(path) not in faults.missing and real_exists(path)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(os, "listdir", fake_listdir)
+    monkeypatch.setattr(os.path, "exists", fake_exists)
+    _proc._proc_children_root.cache_clear()
+    yield faults
+    _proc._proc_children_root.cache_clear()
 
 
 def advertise_router(
