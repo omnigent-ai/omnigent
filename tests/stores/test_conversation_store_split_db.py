@@ -1396,7 +1396,6 @@ async def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
         assert "sqlite_autoindex_conversation_labels_1" in shape
         assert "workspace_id=? AND conversation_id=? AND key<?" in shape, shape
         assert "workspace_id=? AND conversation_id=? AND key>?" in shape, shape
-        print(f"{kind}: rows={len(rows)}; plan={plan}")
     assert all(store.factory_delivery_saved(conv.id, input_id) for input_id in input_ids)
     fork = store.fork_conversation(conv.id)
     assert store.get_session_recovery(fork.id) is None

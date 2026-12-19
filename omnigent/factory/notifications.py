@@ -1198,8 +1198,7 @@ class FactoryNotifications:
     ) -> bool:
         retry_key = self._singleton_retry_key(event)
         input_id = retry_key[2]
-        expired = self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS
-        if not expired and self._clock() < self._retry_at.get(retry_key, (0, 0.0))[1]:
+        if self._waiting_for_retry(retry_key, event.created_at, {}):
             return True
         try:
             if self._board_scan_delivery is not None and event.actor.agent_id == SYSTEM_ACTOR:
@@ -1208,6 +1207,15 @@ class FactoryNotifications:
                 recipient = notification_singleton_recipient(event)
         except EnvelopeDecodeError:
             recipient = None
+        capacity: dict[str, dict[str, int]] = (
+            event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {}).get("capacity", {})
+            if recipient is not None
+            else {}
+        )
+        budget = capacity.get(recipient, {}) if recipient is not None else {}
+        if self._waiting_for_retry(retry_key, event.created_at, budget):
+            return True
+        expired = self._clock() >= self._admission_deadline(event.created_at, budget)
         if recipient is None:
             if expired:
                 settled = await to_thread_joined(
@@ -1247,9 +1255,7 @@ class FactoryNotifications:
             ((event.ticket_id, event.id),),
             text,
             event.created_at,
-            capacity=event.payload.get(BATCH_PAYLOAD_KEY, {})
-            .get("immediate_route", {})
-            .get("capacity", {}),
+            capacity=capacity,
         )
         return await self._deliver_digest(project, batch, input_id, singleton=event)
 
@@ -1283,6 +1289,10 @@ class FactoryNotifications:
         if input_id in self._attempted_batches:
             return False
         self._attempted_batches.add(input_id)
+        if self._waiting_for_retry(
+            retry_key, batch.created_at, batch.capacity.get(batch.session_id, {})
+        ):
+            return True
         actor = TurnActor(batch.user_id)
         access = await asyncio.to_thread(turn_level, self._runtime, project, actor)
         capacities = batch.capacity if await asyncio.to_thread(self._batch_writes_enabled) else {}
@@ -1343,10 +1353,6 @@ class FactoryNotifications:
                 except Exception:
                     _logger.exception("Unable to count an expired digest")
             return False
-        if self._clock() < max(
-            self._retry_at.get(retry_key, (0, 0.0))[1], budget.get("retry_at", 0)
-        ):
-            return True
         if board_delivery is not None:
             if self._board_deliveries >= REMINDERS_PER_PASS or not await asyncio.to_thread(
                 self._enabled
@@ -1394,9 +1400,9 @@ class FactoryNotifications:
                     automatic="ticket_update",
                 )
             except FactoryDeliveryDeferred as exc:
-                if await asyncio.to_thread(self._batch_writes_enabled) and (
-                    budget or self._clock() < batch.created_at + PENDING_MAX_AGE_SECONDS
-                ):
+                if not await asyncio.to_thread(self._batch_writes_enabled):
+                    _record_outcome("failed")
+                elif budget or self._clock() < batch.created_at + PENDING_MAX_AGE_SECONDS:
                     await to_thread_joined(
                         self._runtime.tickets.defer_notification_capacity,
                         singleton if singleton is not None else batch,
@@ -1419,6 +1425,14 @@ class FactoryNotifications:
             self._forget_batch(retry_key)
             return False
         return True
+
+    def _waiting_for_retry(
+        self, retry_key: tuple[int, str, str], created_at: int, budget: Mapping[str, int]
+    ) -> bool:
+        now = self._clock()
+        return now < self._admission_deadline(created_at, budget) and now < max(
+            self._retry_at.get(retry_key, (0, 0.0))[1], budget.get("retry_at", 0)
+        )
 
     def _forget_batch(self, retry_key: tuple[int, str, str]) -> None:
         self._retry_at.pop(retry_key, None)
@@ -1443,7 +1457,7 @@ class FactoryNotifications:
     @staticmethod
     def _capacity_retry_budget(created_at: int, now: float, retry_after: int) -> tuple[int, int]:
         hard_deadline = created_at + 2 * RECEIPT_MAX_AGE
-        retry_at = min(hard_deadline, int(now) + retry_after)
+        retry_at = min(hard_deadline, int(now) + max(retry_after, int(RETRY_MAX_SECONDS)))
         return retry_at, min(hard_deadline, retry_at + DELIVERY_RETRY_WINDOW)
 
     async def _event(
