@@ -1391,19 +1391,29 @@ async def test_malformed_task_notifications_leave_the_shell_running(tmp_path: Pa
     assert counts == [1, 1]
 
 
-async def test_running_background_shells_are_capped_at_32(tmp_path: Path) -> None:
-    """Past 32 running shells, further starts are not tracked."""
+async def test_a_shell_past_the_id_cap_keeps_the_count_above_zero(tmp_path: Path) -> None:
+    """With 33 shells started, finishing the first 32 must not report 0 while the 33rd runs."""
+    events = events_file_path(tmp_path)
     starts = b"".join(
         _shell_call_bytes(f"call-{index}")
         + _shell_result_bytes(f"call-{index}", f"bg_{index:08x}")
         for index in range(33)
     )
-    events_file_path(tmp_path).write_bytes(starts + _turn_bytes("a"))
+    events.write_bytes(starts + _turn_bytes("a"))
     client = _RecordingClient()
+    state = fwd._ForwardState(offset=0, seen_uuids=[])
+    await _poll_forwarder(client, tmp_path, state)
 
-    await _poll_forwarder(client, tmp_path, fwd._ForwardState(offset=0, seen_uuids=[]))
+    # Reload from disk, so the untracked shell must survive the persisted state too.
+    state = fwd._read_state(tmp_path)
+    finishes = b"".join(_notification_bytes(f"note-{i}", f"bg_{i:08x}") for i in range(32))
+    _append(events, finishes + _turn_bytes("b"))
+    await _poll_forwarder(client, tmp_path, state)
+    _append(events, _notification_bytes("note-32", "bg_00000020") + _turn_bytes("c"))
+    await _poll_forwarder(client, tmp_path, state)
 
-    assert _status_bodies(client)[0]["background_task_count"] == 32
+    counts = [status.get("background_task_count") for status in _status_bodies(client)]
+    assert counts == [33, 1, 0]
 
 
 async def test_truncating_the_event_file_resets_the_running_shell_count(tmp_path: Path) -> None:

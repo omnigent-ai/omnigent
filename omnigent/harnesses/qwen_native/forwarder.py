@@ -85,8 +85,10 @@ _SUPERVISOR_HEALTHY_UPTIME_S = 60.0
 _STATE_FILE = "qwen_forwarder.json"
 
 # Background shells (Qwen Code v0.16+ start markers, v0.18+ finish notifications).
-#: Shells tracked as running; past this, new starts aren't counted.
+#: Shells tracked by id; starts past this are counted without an id.
 _MAX_RUNNING_SHELLS = 32
+#: Bound on shells counted without an id, so a runaway session can't grow the state.
+_MAX_UNTRACKED_SHELLS = 1000
 #: Recent tool_use id → name pairs kept to tell a shell start from other tools.
 _MAX_TOOL_USE_NAMES = 64
 _SHELL_TOOL_NAME = "run_shell_command"
@@ -124,23 +126,36 @@ class _BackgroundShells:
 
     :param running_ids: ``bg_…`` ids still running, in start order (capped).
     :param tool_use_names: Recent ``tool_use`` id → tool name, to tell shell starts apart.
+    :param untracked: Shells started past the id cap and not yet seen finishing. A
+        finish for an id not in ``running_ids`` retires one of them, so the count never
+        reads zero while one of those shells might still run.
     """
 
     running_ids: list[str] = field(default_factory=list)
     tool_use_names: dict[str, str] = field(default_factory=dict)
+    untracked: int = 0
+
+    def count(self) -> int:
+        """Return how many background shells may still be running."""
+        return len(self.running_ids) + self.untracked
 
     def copy(self) -> _BackgroundShells:
         """Return an independent copy, so an undelivered read never mutates committed state."""
-        return _BackgroundShells(list(self.running_ids), dict(self.tool_use_names))
+        return _BackgroundShells(list(self.running_ids), dict(self.tool_use_names), self.untracked)
 
     def clear(self) -> None:
         """Forget every shell, e.g. when the event file was truncated."""
         self.running_ids.clear()
         self.tool_use_names.clear()
+        self.untracked = 0
 
     def to_json(self) -> dict[str, object]:
         """Return the JSON form persisted in the state file."""
-        return {"running_ids": self.running_ids, "tool_use_names": self.tool_use_names}
+        return {
+            "running_ids": self.running_ids,
+            "tool_use_names": self.tool_use_names,
+            "untracked": self.untracked,
+        }
 
     @classmethod
     def from_json(cls, value: object) -> _BackgroundShells:
@@ -159,9 +174,15 @@ class _BackgroundShells:
             if isinstance(names, dict)
             else {}
         )
+        untracked = value.get("untracked")
+        overflow = max(len(running) - _MAX_RUNNING_SHELLS, 0)
         return cls(
             running_ids=running[:_MAX_RUNNING_SHELLS],
             tool_use_names=dict(list(tools.items())[-_MAX_TOOL_USE_NAMES:]),
+            untracked=min(
+                (untracked if isinstance(untracked, int) and untracked > 0 else 0) + overflow,
+                _MAX_UNTRACKED_SHELLS,
+            ),
         )
 
 
@@ -445,8 +466,12 @@ def _count_background_start(shells: _BackgroundShells, block: dict[str, object])
     if match is None:
         return
     shell_id = match.group(1)
-    if shell_id not in shells.running_ids and len(shells.running_ids) < _MAX_RUNNING_SHELLS:
+    if shell_id in shells.running_ids:
+        return
+    if len(shells.running_ids) < _MAX_RUNNING_SHELLS:
         shells.running_ids.append(shell_id)
+    else:
+        shells.untracked = min(shells.untracked + 1, _MAX_UNTRACKED_SHELLS)
 
 
 def _finish_background_shells(shells: _BackgroundShells, text: str) -> None:
@@ -465,8 +490,10 @@ def _finish_background_shells(shells: _BackgroundShells, text: str) -> None:
             continue
         if kind.group(1) != "shell" or status.group(1) not in _FINISHED_SHELL_STATUSES:
             continue
-        with contextlib.suppress(ValueError):
+        if task_id.group(1) in shells.running_ids:
             shells.running_ids.remove(task_id.group(1))
+        elif shells.untracked > 0:
+            shells.untracked -= 1
 
 
 def _track_background_shells(event: dict[str, object], shells: _BackgroundShells) -> None:
@@ -568,7 +595,7 @@ def _read_new_forward_events(
         if terminal is not None:
             if terminal.uuid not in encountered:
                 terminal.offset = record_offset
-                terminal.running_background_count = len(shells.running_ids)
+                terminal.running_background_count = shells.count()
                 actions.append(terminal)
                 encountered.add(terminal.uuid)
             # A turn end closes its turn whether or not this read delivers it.
