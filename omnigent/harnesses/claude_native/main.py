@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -44,6 +45,7 @@ if sys.platform != "win32":
     import termios
     import tty
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -315,6 +317,23 @@ _DEFAULT_UCODE_AUTH_REFRESH_INTERVAL_MS = 900_000
 PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S = 300.0
 #: The latest live discovery per (profile, workspace URL), with its monotonic time.
 _live_claude_discovery: dict[tuple[str, str], tuple[float, DatabricksClaudeCatalog]] = {}
+_FAILED_LIVE_DISCOVERY_HOLD_S = 60.0
+# Two 10 s listings, a 30 s auth allowance, and scheduling margin.
+_LIVE_DISCOVERY_WAIT_TIMEOUT_S = 55.0
+_LIVE_DISCOVERY_ABANDON_AFTER_S = 60.0
+
+
+@dataclass
+class _ClaudeDiscoveryAttempt:
+    workspace_url: str
+    started_at: float
+    result: Future[DatabricksClaudeCatalog] = field(default_factory=Future)
+    retry_after: float = 0.0
+
+
+# One attempt per profile, shared by concurrent resolves and retained on failure.
+_live_claude_discovery_attempts: dict[str, _ClaudeDiscoveryAttempt] = {}
+_live_claude_discovery_lock = threading.Lock()
 #: Oldest live discovery the current resolution may reuse; ``0`` always discovers.
 _live_discovery_max_age_s: ContextVar[float] = ContextVar(
     "omnigent_live_claude_discovery_max_age_s", default=0.0
@@ -490,6 +509,7 @@ class ClaudeNativeUcodeConfig:
         equivalence information.
     :param subscription_auth: Use the selected claude.ai login without inherited
         API keys or bearer tokens. Claude still owns its model configuration.
+    :param catalog_stale: Model discovery failed and the provider models are cached.
     """
 
     env: dict[str, str]
@@ -498,6 +518,7 @@ class ClaudeNativeUcodeConfig:
     routable_models: tuple[str, ...] = ()
     model_overrides: dict[str, str] = field(default_factory=dict)
     subscription_auth: bool = False
+    catalog_stale: bool = False
 
 
 def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> bool:
@@ -1679,13 +1700,15 @@ async def claude_reprobed_launch_catalog(
 
 def claude_launch_catalog_is_stale(claude_config: ClaudeNativeUcodeConfig | None) -> bool:
     """
-    Whether this config's stored catalog is past the freshness TTL.
+    Whether model discovery failed or the stored catalog is past its freshness TTL.
 
     :param claude_config: The resolved launch config, or ``None``.
-    :returns: ``True`` when the store holds only a stale entry.
+    :returns: ``True`` when the catalog cannot be treated as fresh.
     """
     from omnigent.models import model_catalog_store
 
+    if claude_config is not None and claude_config.catalog_stale:
+        return True
     return model_catalog_store.catalog_is_stale(
         "claude-native", claude_catalog_fingerprint(claude_config)
     )
@@ -3422,7 +3445,7 @@ def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCa
     """
     The workspace's live Claude catalog, reusing a recent one when the caller allows.
 
-    Every successful discovery is remembered; a failure raises and is not.
+    Concurrent resolves share one attempt; failures hold for 60 seconds before retrying.
 
     :param profile: Databricks CLI profile name, e.g. ``"<your-profile>"``.
     :param workspace_url: The profile's workspace URL, e.g. ``"https://example.com"``.
@@ -3432,15 +3455,43 @@ def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCa
     from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
 
     key = (profile, workspace_url)
-    remembered = _live_claude_discovery.get(key)
-    if (
-        remembered is not None
-        and time.monotonic() - remembered[0] < _live_discovery_max_age_s.get()
-    ):
-        return remembered[1]
-    creds = resolve_databricks_workspace(profile)
-    catalog = discover_databricks_claude_catalog(creds.host, creds.token)
-    _live_claude_discovery[key] = (time.monotonic(), catalog)
+    with _live_claude_discovery_lock:
+        now = time.monotonic()
+        remembered = _live_claude_discovery.get(key)
+        if remembered is not None and now - remembered[0] < _live_discovery_max_age_s.get():
+            return remembered[1]
+        attempt = _live_claude_discovery_attempts.get(profile)
+        shared_attempt = (
+            attempt is not None
+            and attempt.workspace_url == workspace_url
+            and (
+                (
+                    not attempt.result.done()
+                    and now - attempt.started_at < _LIVE_DISCOVERY_ABANDON_AFTER_S
+                )
+                or now < attempt.retry_after
+            )
+        )
+        if not shared_attempt:
+            attempt = _ClaudeDiscoveryAttempt(workspace_url, started_at=now)
+            _live_claude_discovery_attempts[profile] = attempt
+    assert attempt is not None
+    if shared_attempt:
+        return attempt.result.result(timeout=_LIVE_DISCOVERY_WAIT_TIMEOUT_S)
+    try:
+        creds = resolve_databricks_workspace(profile)
+        catalog = discover_databricks_claude_catalog(creds.host, creds.token)
+    except Exception as exc:
+        attempt.retry_after = time.monotonic() + _FAILED_LIVE_DISCOVERY_HOLD_S
+        attempt.result.set_exception(exc)
+        raise
+    except BaseException as exc:
+        attempt.result.set_exception(exc)
+        raise
+    with _live_claude_discovery_lock:
+        if _live_claude_discovery_attempts.get(profile) is attempt:
+            _live_claude_discovery[key] = (time.monotonic(), catalog)
+    attempt.result.set_result(catalog)
     return catalog
 
 
@@ -3506,6 +3557,7 @@ def _ucode_config_for_profile(
     )
     claude_models = dict(workspace_state.claude_models)
     routable_models: tuple[str, ...] = ()
+    catalog_stale = False
     if refresh_models:
         live_models: dict[str, str] | None = None
         try:
@@ -3514,6 +3566,7 @@ def _ucode_config_for_profile(
             live_models = dict(live_catalog.families)
             routable_models = live_catalog.model_ids
         except Exception as exc:
+            catalog_stale = True
             # Recoverable fallback; frames are debug-only so a TTY-mirrored
             # host console stays concise.
             _logger.warning(
@@ -3625,6 +3678,7 @@ def _ucode_config_for_profile(
         # Databricks discovery reports ids that wrap the canonical Claude id.
         # Keep that translation here; launch consumers treat ids as opaque.
         model_overrides=served_canonical_overrides(routable_models),
+        catalog_stale=catalog_stale,
     )
 
 
