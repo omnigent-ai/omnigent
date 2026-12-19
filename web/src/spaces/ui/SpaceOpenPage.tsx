@@ -51,10 +51,7 @@ export function SpaceOpenPage() {
   // The sessions the sidebar has loaded, read as the open begins: a session among them exists.
   const loadedRows = useContext(SidebarDataContext)?.loadedRows;
   const loadedRowsRef = useRef(loadedRows);
-  // A space opened from the Spaces menu while this page is up wins, even before this page's
-  // own open starts: this page then opens nothing until it is navigated to again or retried.
-  // The page can stay mounted across those navigations (another space, or a menu open's
-  // fallback to this one), so each starts over.
+  // A menu open started while this page is up wins; each navigation here, or Retry, starts over.
   const supersededRef = useRef(false);
   useEffect(() => {
     supersededRef.current = false;
