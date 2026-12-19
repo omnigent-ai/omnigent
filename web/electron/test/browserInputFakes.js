@@ -12,7 +12,7 @@ const runInPage = (window, js) => vm.runInContext(js, window);
 // answer by step rather than by matching script text in every test.
 const STEP_MARKERS = [
   ["locate", "input_type: el.tagName"],
-  ["key_target", "shadowRoot.activeElement"],
+  ["key_target", "tag: el ? el.tagName"],
   ["type_prepare", "mode: 'insert'"],
   ["type_confirm", "omnigent.agentTypeTarget"],
   ["focus_confirm", "moved focus to another element before the key press"],
