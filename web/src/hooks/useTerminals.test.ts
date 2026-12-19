@@ -1054,6 +1054,69 @@ describe("useTerminals — SSE-primary list, poll corrects on edges", () => {
     await act(async () => void rerender());
     expect(result.current.terminals).toEqual([TERMINAL]);
   });
+
+  it("shares one fresh read per online edge without joining a stale pre-edge read", async () => {
+    const { client, wrapper } = makeClientWrapper();
+    const key = terminalsQueryKey("conv_abc");
+    client.setQueryData(key, []);
+    const { result, rerender } = renderHook(
+      () => [useTerminals("conv_abc"), useTerminals("conv_abc"), useTerminals("conv_abc")],
+      { wrapper },
+    );
+
+    // A manual refresh started while the runner was down answers after the online read.
+    let finishOfflineRead!: (response: Response) => void;
+    const offlineRead = new Promise<Response>((resolve) => {
+      finishOfflineRead = resolve;
+    });
+    fetchMock.mockReturnValueOnce(offlineRead).mockResolvedValue(oneTerminal());
+    void client.refetchQueries({ queryKey: key });
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    runnerOnlineMock.mockReturnValue(true);
+    rerender();
+    // A live SSE delta arrives before the online snapshot.
+    const shell = { id: "terminal_bash_s1", name: "bash", session: "s1", running: true };
+    act(() => client.setQueryData(key, [shell]));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const observer of result.current) expect(observer.terminals).toEqual([shell, TERMINAL]);
+
+    finishOfflineRead(mockResponse(null, { ok: false, status: 503 }));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    for (const observer of result.current) expect(observer.terminals).toEqual([shell, TERMINAL]);
+
+    // Even a second stop and restart before the first refetch settles is a new edge.
+    for (const reads of [3, 4]) {
+      runnerOnlineMock.mockReturnValue(false);
+      rerender();
+      expect(client.getQueryData(key)).toEqual([]);
+      runnerOnlineMock.mockReturnValue(true);
+      rerender();
+      expect(fetchMock).toHaveBeenCalledTimes(reads);
+    }
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    for (const observer of result.current) expect(observer.terminals).toEqual([TERMINAL]);
+  });
+
+  it("refreshes distinct clients and conversations in the same batch independently", async () => {
+    fetchMock.mockResolvedValue(emptyList());
+    runnerOnlineMock.mockReturnValue(true);
+    const first = makeClientWrapper();
+    const second = makeClientWrapper();
+    first.client.setQueryData(terminalsQueryKey("conv_a"), []);
+    first.client.setQueryData(terminalsQueryKey("conv_b"), []);
+    second.client.setQueryData(terminalsQueryKey("conv_a"), []);
+
+    renderHook(() => [useTerminals("conv_a"), useTerminals("conv_b")], { wrapper: first.wrapper });
+    renderHook(() => useTerminals("conv_a"), { wrapper: second.wrapper });
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    renderHook(() => useTerminals("conv_a"), { wrapper: first.wrapper });
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
 });
 
 describe("terminalTabKey", () => {

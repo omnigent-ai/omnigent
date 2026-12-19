@@ -1,5 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { authenticatedFetch } from "../lib/identity";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -127,6 +127,22 @@ export function inventoryTerminals(
 // When each conversation's list last came from a complete runner answer. SSE
 // deltas, soft-status answers and failed fetches never set it.
 const completeTerminalListAt = new Map<string, number>();
+
+// Share an online edge across observers in the same effect batch. The first
+// invalidation must still replace a refetch started while the runner was down.
+const onlineRefreshes = new WeakMap<QueryClient, Set<string>>();
+
+function refreshOnlineTerminals(queryClient: QueryClient, conversationId: string) {
+  let refreshed = onlineRefreshes.get(queryClient);
+  if (!refreshed) {
+    refreshed = new Set();
+    onlineRefreshes.set(queryClient, refreshed);
+    queueMicrotask(() => onlineRefreshes.delete(queryClient));
+  }
+  if (refreshed.has(conversationId)) return;
+  refreshed.add(conversationId);
+  void queryClient.invalidateQueries({ queryKey: terminalsQueryKey(conversationId) });
+}
 
 interface UseTerminalsResult {
   terminals: TerminalInfo[];
@@ -624,8 +640,9 @@ export function useTerminals(
   useEffect(() => {
     if (conversationId !== null) {
       if (runnerOnline === true && wasRunnerOnline.current !== true) {
-        void queryClient.invalidateQueries({ queryKey: terminalsQueryKey(conversationId) });
+        refreshOnlineTerminals(queryClient, conversationId);
       } else if (runnerOnline === false && wasRunnerOnline.current === true) {
+        onlineRefreshes.get(queryClient)?.delete(conversationId);
         completeTerminalListAt.delete(conversationId);
         queryClient.setQueryData<TerminalInfo[]>(terminalsQueryKey(conversationId), []);
       }
