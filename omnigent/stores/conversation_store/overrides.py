@@ -21,6 +21,9 @@ _SESSION_OVERRIDE_KEYS = (
     # Stored as the string ``"on"`` when the owner shares workspace files
     # with view-level collaborators; absent (SQL NULL blob key) otherwise.
     "share_workspace_files",
+    # Stored as the string ``"on"`` while the session refuses new shares;
+    # absent otherwise.
+    "sharing_disabled",
 )
 
 

@@ -462,6 +462,7 @@ def _to_conversation(
         harness_override=overrides["harness_override"],
         # Stored as ``"on"`` / absent; surfaced as a plain bool on the entity.
         share_workspace_files=overrides["share_workspace_files"] == "on",
+        sharing_disabled=overrides["sharing_disabled"] == "on",
         sub_agent_name=meta.sub_agent_name if meta else None,
         task_summary=meta.task_summary if meta else None,
         external_session_id=meta.external_session_id if meta else None,
@@ -6971,6 +6972,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         harness_override: str | None = None,
         _unset_harness_override: bool = False,
         share_workspace_files: bool | None = None,
+        sharing_disabled: bool | None = None,
         terminal_launch_args: list[str] | None = None,
         archived: bool | None = None,
         reported_model: str | None = None,
@@ -7012,6 +7014,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param share_workspace_files: Whether view-level collaborators may
             browse the workspace. ``True`` stores the share flag, ``False``
             clears it (back to edit-only), ``None`` leaves it unchanged.
+        :param sharing_disabled: Whether the session refuses new shares.
+            ``True`` stores it, ``False`` clears it, ``None`` leaves it unchanged.
         :param terminal_launch_args: Per-session native-terminal
             pass-through args, e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves
@@ -7098,6 +7102,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             # again), None leaves it untouched.
             if share_workspace_files is not None:
                 overrides["share_workspace_files"] = "on" if share_workspace_files else None
+                overrides_changed = True
+            if sharing_disabled is not None:
+                overrides["sharing_disabled"] = "on" if sharing_disabled else None
                 overrides_changed = True
             if overrides_changed and overrides != original_overrides:
                 row.session_overrides = _encode_session_overrides(overrides)
@@ -7219,6 +7226,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         harness_override: str | None = None,
         _unset_harness_override: bool = False,
         share_workspace_files: bool | None = None,
+        sharing_disabled: bool | None = None,
         terminal_launch_args: list[str] | None = None,
         archived: bool | None = None,
         reported_model: str | None = None,
@@ -7238,6 +7246,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             harness_override=harness_override,
             _unset_harness_override=_unset_harness_override,
             share_workspace_files=share_workspace_files,
+            sharing_disabled=sharing_disabled,
             terminal_launch_args=terminal_launch_args,
             archived=archived,
             reported_model=reported_model,
@@ -9399,7 +9408,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         source_overrides["harness_override"] if copy_model_settings else None
                     ),
                     # A continuation is the same chat in the same workspace, shared
-                    # exactly as its source, so the file-sharing opt-in carries over.
+                    # exactly as its source, so the file-sharing opt-in carries over,
+                    # and so does a refusal of new shares.
                     **(
                         {
                             key: source_overrides[key]
@@ -9407,6 +9417,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 "cost_control_mode_override",
                                 "subagent_routing_override",
                                 "share_workspace_files",
+                                "sharing_disabled",
                             )
                         }
                         if continue_source

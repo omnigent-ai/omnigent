@@ -771,6 +771,45 @@ async def test_claude_sdk_clear_continuation_keeps_the_original_file_sharing(
     assert continued.status_code == expected, continued.text
 
 
+@pytest.mark.parametrize("sharing_disabled", [True, False])
+async def test_claude_sdk_clear_continuation_of_an_unshareable_session_copies_no_shares(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    auth_live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    sharing_disabled: bool,
+) -> None:
+    """A session that refuses new shares gives its continuation none, and it stays unshareable."""
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(auth_client, store, user=_OWNER)
+    owner, reader = {"X-Forwarded-Email": _OWNER}, {"X-Forwarded-Email": _READER}
+    shared = await auth_client.put(
+        f"/v1/sessions/{source_id}/permissions",
+        json={"user_id": _READER, "level": LEVEL_READ},
+        headers=owner,
+    )
+    assert shared.status_code < 300, shared.text
+    if sharing_disabled:
+        disabled = await auth_client.patch(
+            f"/v1/sessions/{source_id}", json={"sharing_disabled": True}, headers=owner
+        )
+        assert disabled.status_code == 200, disabled.text
+
+    cleared = await auth_client.post(
+        f"/v1/sessions/{source_id}/events", json={"type": "clear", "data": {}}, headers=owner
+    )
+
+    assert cleared.status_code == 202, cleared.text
+    continued_id = cleared.json()["session_id"]
+    # The owner keeps the continuation either way.
+    owned = await auth_client.get(f"/v1/sessions/{continued_id}", headers=owner)
+    assert owned.status_code == 200, owned.text
+    assert owned.json()["sharing_disabled"] is sharing_disabled
+    as_reader = await auth_client.get(f"/v1/sessions/{continued_id}", headers=reader)
+    assert as_reader.status_code == (404 if sharing_disabled else 200), as_reader.text
+
+
 @pytest.mark.parametrize(
     ("clear_status", "placement", "status", "message"),
     [

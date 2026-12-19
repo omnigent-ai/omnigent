@@ -182,6 +182,26 @@ async def test_the_sharing_policy_decides_whether_a_run_session_is_shared(
     assert announced == ([(grantee, session.id) for grantee in GRANTEES] if shared else [])
 
 
+@pytest.mark.parametrize("sharing_disabled", [True, False])
+async def test_a_run_session_that_refuses_new_shares_is_not_shared(
+    permissions, task, announced, sharing_disabled
+) -> None:
+    session = replace(_session(permissions), sharing_disabled=sharing_disabled)
+
+    await share_new_run_session(
+        task,
+        session,
+        permission_store=permissions,
+        app_state=SimpleNamespace(sharing_mode=lambda: SharingMode.ON),
+        host_registry=None,
+    )
+
+    assert _levels(permissions, session.id) == (
+        {} if sharing_disabled else dict.fromkeys(GRANTEES, LEVEL_READ)
+    )
+    assert len(announced) == (0 if sharing_disabled else len(GRANTEES))
+
+
 @pytest.mark.parametrize(
     "managed,execution_target,shared",
     [(True, "connected_host", True), (False, "managed_sandbox", False)],

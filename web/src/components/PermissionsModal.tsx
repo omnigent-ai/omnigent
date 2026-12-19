@@ -203,6 +203,8 @@ type PermissionsModalProps = {
 );
 
 /** What sharing one file opens up: every file in the session's folder, to every Viewer. */
+const SESSION_SHARING_DISABLED_REASON =
+  "Sharing is disabled for this session. The people below keep their access until you remove it.";
 const FILE_SHARE_SCOPE_NOTICE =
   "Every Viewer of this session, including anyone with general access, can see all files in its folder, not just this one.";
 
@@ -265,8 +267,12 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const sharingWorkspace = workspace ?? (filePath ? session?.workspace : undefined);
   const workspaceBlocked =
     sharingMode === "restricted_read_only" && workspaceSharingBlocked(sharingWorkspace);
+  // A session can refuse new shares itself. The people it is already shared with keep
+  // their access until it is removed, so the list stays and only adding goes away.
+  const sessionSharingDisabled = sessionId !== null && session?.sharingDisabled === true;
   // Disabling public sharing prevents new grants but still permits revocation.
-  const publicSharingEnabled = info === "loading" ? true : info.public_sharing_enabled;
+  const publicSharingEnabled =
+    (info === "loading" ? true : info.public_sharing_enabled) && !sessionSharingDisabled;
   const { data: livePublicMaxLevel } = usePublicSharingMaxLevel(
     open && !sharingOff && !readOnlyShare,
   );
@@ -530,7 +536,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   }
 
   let description = "Choose who can see this session and what they can do.";
-  if (automation) {
+  if (sessionSharingDisabled) {
+    description = SESSION_SHARING_DISABLED_REASON;
+  } else if (automation) {
     description = "Each run's session is shared with the people below, as Viewers.";
   } else if (workflow) {
     description =
@@ -695,7 +703,12 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                     onChangeLevel={handleChangeLevel}
                     busy={shareBusy}
                     levelDisabled={fileShareUnavailable}
-                    readOnly={revokeOnly || (sharingReadOnly && !space) || fixedReadShare}
+                    readOnly={
+                      revokeOnly ||
+                      sessionSharingDisabled ||
+                      (sharingReadOnly && !space) ||
+                      fixedReadShare
+                    }
                     levels={
                       space
                         ? sharingReadOnly
@@ -759,7 +772,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
         )}
 
         {/* Add grant form */}
-        {!revokeOnly && grantsManaged && (
+        {!revokeOnly && !sessionSharingDisabled && grantsManaged && (
           <form onSubmit={handleGrant} className="flex items-end gap-2">
             <div className="flex-1">
               <label

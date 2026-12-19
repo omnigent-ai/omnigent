@@ -122,6 +122,7 @@ class _FakeConversation:
     harness_override: str | None = None
     title: str | None = None
     project_id: str | None = None
+    sharing_disabled: bool = False
 
     def __post_init__(self) -> None:
         self.root_conversation_id = self.root_conversation_id or self.id

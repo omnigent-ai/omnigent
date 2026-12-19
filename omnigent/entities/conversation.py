@@ -224,6 +224,12 @@ class Conversation:
         ``.env`` / key files). Set from the share dialog (manage-gated) via
         ``PATCH /v1/sessions/{id}``; never widens absolute-path browsing,
         which stays owner-only. See ``designs/SESSIONS_AUTH.md``.
+    :param sharing_disabled: Whether the session refuses new shares. ``False``
+        (the default) shares as the server's sharing policy allows. While
+        ``True``, the server refuses a new grant on the session, the public
+        one included, and copies no grants onto a continuation of it; grants
+        made earlier stay, and can be listed and revoked. Manage-gated via
+        ``PATCH /v1/sessions/{id}``.
     :param sub_agent_name: For sub-agent sessions (``kind="sub_agent"``),
         the sub-agent type name within the parent's spec tree,
         e.g. ``"summarizer"``. The runner uses this to resolve the
@@ -313,6 +319,7 @@ class Conversation:
     subagent_routing_override: str | None = None
     harness_override: str | None = None
     share_workspace_files: bool = False
+    sharing_disabled: bool = False
     sub_agent_name: str | None = None
     task_summary: str | None = None
     external_session_id: str | None = None

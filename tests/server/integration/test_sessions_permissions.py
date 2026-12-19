@@ -967,6 +967,123 @@ async def test_share_workspace_files_requires_manage_and_reflects_in_snapshot(
     assert resp.json()["share_workspace_files"] is False
 
 
+async def _set_sharing_disabled(
+    client: httpx.AsyncClient, session_id: str, *, user: str, disabled: bool
+) -> httpx.Response:
+    return await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"sharing_disabled": disabled},
+        headers={"X-Forwarded-Email": user},
+    )
+
+
+async def test_sharing_disabled_requires_manage_and_reflects_in_snapshot(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """Refusing new shares is a sharing decision: an editor can't set it, a manager can."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    created = await _create_session_as(auth_client, agent["id"], "user-a")
+    session_id = created["id"]
+    # Off by default: a new session can be shared.
+    assert created.get("sharing_disabled") is False
+    for user, level in (("editor", LEVEL_EDIT), ("manager", LEVEL_MANAGE)):
+        granted = await _grant_permission(
+            auth_client, session_id, granter="user-a", target_user=user, level=level
+        )
+        assert granted.status_code == 200, granted.text
+
+    refused = await _set_sharing_disabled(auth_client, session_id, user="editor", disabled=True)
+    assert refused.status_code == 403, refused.text
+    snapshot = await auth_client.get(
+        f"/v1/sessions/{session_id}", headers={"X-Forwarded-Email": "user-a"}
+    )
+    assert snapshot.json()["sharing_disabled"] is False
+
+    disabled = await _set_sharing_disabled(auth_client, session_id, user="manager", disabled=True)
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["sharing_disabled"] is True
+    snapshot = await auth_client.get(
+        f"/v1/sessions/{session_id}", headers={"X-Forwarded-Email": "user-a"}
+    )
+    assert snapshot.json()["sharing_disabled"] is True
+
+    # An unrelated update leaves it on.
+    renamed = await auth_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"title": "renamed"},
+        headers={"X-Forwarded-Email": "user-a"},
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["sharing_disabled"] is True
+
+    enabled = await _set_sharing_disabled(auth_client, session_id, user="manager", disabled=False)
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json()["sharing_disabled"] is False
+
+
+async def test_a_session_with_sharing_disabled_refuses_new_shares_and_keeps_old_ones(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """While the setting is on no new grant lands, public included; earlier ones stay removable."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    session_id = (await _create_session_as(auth_client, agent["id"], "user-a"))["id"]
+    earlier = await _grant_permission(
+        auth_client, session_id, granter="user-a", target_user="earlier", level=LEVEL_READ
+    )
+    assert earlier.status_code == 200, earlier.text
+    disabled = await _set_sharing_disabled(auth_client, session_id, user="user-a", disabled=True)
+    assert disabled.status_code == 200, disabled.text
+
+    for target, level in (
+        ("newcomer", LEVEL_READ),
+        ("newcomer", LEVEL_EDIT),
+        ("__public__", LEVEL_READ),
+        # Raising an earlier share is a new grant too.
+        ("earlier", LEVEL_EDIT),
+    ):
+        refused = await _grant_permission(
+            auth_client, session_id, granter="user-a", target_user=target, level=level
+        )
+        assert refused.status_code == 403, (target, level, refused.text)
+        assert "Sharing has been disabled for this session" in refused.text
+
+    # Nobody new got in, and the earlier share is as it was.
+    newcomer = await auth_client.get(
+        f"/v1/sessions/{session_id}", headers={"X-Forwarded-Email": "newcomer"}
+    )
+    assert newcomer.status_code == 404, newcomer.text
+    listed = await auth_client.get(
+        f"/v1/sessions/{session_id}/permissions", headers={"X-Forwarded-Email": "user-a"}
+    )
+    assert listed.status_code == 200, listed.text
+    levels = {grant["user_id"]: grant["level"] for grant in listed.json()["permissions"]}
+    assert levels.get("earlier") == LEVEL_READ
+    assert "newcomer" not in levels and "__public__" not in levels
+    still_reads = await auth_client.get(
+        f"/v1/sessions/{session_id}", headers={"X-Forwarded-Email": "earlier"}
+    )
+    assert still_reads.status_code == 200, still_reads.text
+
+    # Removing a share still works.
+    revoked = await auth_client.delete(
+        f"/v1/sessions/{session_id}/permissions/earlier",
+        headers={"X-Forwarded-Email": "user-a"},
+    )
+    assert revoked.status_code == 204, revoked.text
+    gone = await auth_client.get(
+        f"/v1/sessions/{session_id}", headers={"X-Forwarded-Email": "earlier"}
+    )
+    assert gone.status_code == 404, gone.text
+
+    # Turning the setting off lets the session be shared again.
+    enabled = await _set_sharing_disabled(auth_client, session_id, user="user-a", disabled=False)
+    assert enabled.status_code == 200, enabled.text
+    shared = await _grant_permission(
+        auth_client, session_id, granter="user-a", target_user="newcomer", level=LEVEL_READ
+    )
+    assert shared.status_code == 200, shared.text
+
+
 # ── Grant edit: can POST events but not manage permissions ───
 
 

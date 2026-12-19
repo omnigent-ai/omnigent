@@ -39,7 +39,10 @@ from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.helpers import _announce_session_added
 from omnigent.server.scheduled.task_policies import LaunchTree, resolve_launch_tree
-from omnigent.server.session_sharing import require_sharing_mode_allows_grant
+from omnigent.server.session_sharing import (
+    require_session_sharing_enabled,
+    require_sharing_mode_allows_grant,
+)
 from omnigent.server.sharing_settings import host_is_managed_sandbox
 from omnigent.stores import permission_store as permission_store_module
 from omnigent.stores.permission_store import PermissionStore
@@ -80,6 +83,7 @@ def _require_run_sharing_allowed(
 
     :param managed: Whether *session* asked for a new server-provisioned sandbox.
     """
+    require_session_sharing_enabled(session.sharing_disabled)
     require_sharing_mode_allows_grant(
         app_state,
         level=LEVEL_READ,
