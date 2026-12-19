@@ -738,6 +738,103 @@ async def test_native_completion_notices_share_the_initiating_request(
     assert all(item.data.resource["status"] == "completed" for item in notices)
 
 
+async def test_claude_handbacks_only_record_returns_in_the_delegating_session(
+    status_route: _StatusRoute,
+) -> None:
+    route = status_route
+    workspace = "/workspace/project"
+    parent = route.store.create_conversation(workspace=workspace, harness_override="claude-native")
+    child = route.store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        workspace=workspace,
+        harness_override="claude-native",
+    )
+
+    async def complete(session_id: str, response_id: str) -> None:
+        response = await route.client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_session_status",
+                "data": {
+                    "status": "idle",
+                    "response_id": response_id,
+                    "turn_completed": True,
+                },
+            },
+        )
+        assert response.status_code == 202, response.text
+
+    async def post_message(session_id: str, response_id: str, **data: Any) -> None:
+        response = await route.client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {"response_id": response_id, **data},
+            },
+        )
+        assert response.status_code == 202, response.text
+
+    async def handback(session_id: str, task_id: str) -> str:
+        worker = route.store.create_conversation(
+            kind="sub_agent", parent_conversation_id=session_id, workspace=workspace
+        )
+        route.store.set_labels(worker.id, {"omnigent.claude_native.subagent_id": task_id})
+        await post_message(
+            session_id,
+            task_id,
+            source_id=f"{task_id}:0:peer_message_wake",
+            item_type="message",
+            item_data={
+                "role": "user",
+                "is_meta": True,
+                "content": [
+                    {"type": "input_text", "text": "[System: Message from another session]"}
+                ],
+            },
+        )
+        await post_message(
+            session_id,
+            task_id,
+            source_id=f"{task_id}:0:message",
+            item_type="message",
+            subagent_return_id=task_id,
+            item_data={
+                "role": "user",
+                "is_meta": True,
+                "content": [
+                    {"type": "input_text", "text": "The native worker returned its report."}
+                ],
+            },
+        )
+        await post_message(
+            session_id,
+            task_id,
+            item_type="message",
+            item_data={
+                "role": "assistant",
+                "agent": "Claude",
+                "content": [{"type": "output_text", "text": "I received the report."}],
+            },
+        )
+        await complete(session_id, task_id)
+        await complete(session_id, task_id)
+        return worker.id
+
+    def returned_to(session_id: str) -> list[str]:
+        return [
+            row.data.resource_id
+            for row in route.store.list_items(session_id, type="resource_event").data
+            if row.data.event_type == "session.subagent.returned"
+        ]
+
+    own_worker = await handback(parent.id, "parent-worker")
+    child_workers = [await handback(child.id, f"child-worker-{index}") for index in range(2)]
+
+    assert returned_to(child.id) == child_workers
+    assert returned_to(parent.id) == [own_worker]
+
+
 @pytest.mark.parametrize(
     ("harness", "wrapper", "native_harness"),
     [
