@@ -16,7 +16,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 
 if TYPE_CHECKING:
-    from omnigent.entities import ScheduledTask
+    from omnigent.entities import Project, ScheduledTask
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
@@ -51,13 +51,13 @@ async def skip_disabled_manager_fire(
 PREFLIGHT_MARKED: ContextVar[bool | None] = ContextVar("manager_preflight_marked", default=None)
 
 
-async def manager_fire_problem(
+async def manager_fire_preflight(
     app_state: Any,
     tasks: ScheduledTaskStore,
     task: ScheduledTask,
     check: Callable[[], Awaitable[None]],
-) -> tuple[str, str] | None:
-    """Ordinary tasks return without a query; disabled marked managers stay inert."""
+) -> tuple[Project | None, tuple[str, str] | None]:
+    """Return the validated target project or a skip reason. Ordinary tasks need no query."""
     from omnigent.server.scheduled.source_session import (
         MANAGER_CHECKPOINT,
         MANAGER_CHECKPOINT_CLAIM,
@@ -71,9 +71,9 @@ async def manager_fire_problem(
     PREFLIGHT_MARKED.set(None)
     target = factory_target(task.prompt)
     if target is None:
-        return None
+        return None, None
     if manager_poll_held(app_state, task):
-        return "Factory is disabled; this run was skipped.", "factory_disabled"
+        return None, ("Factory is disabled; this run was skipped.", "factory_disabled")
     factory = app_state.factory
     project = await asyncio.to_thread(factory.project, target[0], refresh_gate=False)
     if (
@@ -81,18 +81,24 @@ async def manager_fire_problem(
         or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
         or not factory_enabled(project.config)
     ):
-        return "The Slack link or project is unavailable.", "factory_slack_binding_unavailable"
+        return None, (
+            "The Slack link or project is unavailable.",
+            "factory_slack_binding_unavailable",
+        )
     preflight = factory.slack_manager_preflight
     if preflight is None:
-        return "Slack manager preparation is unavailable.", "factory_slack_binding_unavailable"
+        return None, (
+            "Slack manager preparation is unavailable.",
+            "factory_slack_binding_unavailable",
+        )
     await check()
     loaded: dict[str, Any] = {}
     problem = await asyncio.to_thread(preflight, tasks, task, target, loaded=loaded)
     if problem is not None:
         _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
-        return problem, "factory_slack_binding_unavailable"
+        return None, (problem, "factory_slack_binding_unavailable")
     publish_manager_checkpoint(app_state, task, loaded.get("binding"))
-    return None
+    return project, None
 
 
 def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:

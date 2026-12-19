@@ -323,7 +323,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   account needs no sign-in offers **Reconnect**, which shows reconnecting,
   then the refreshed state or the reconnect error. Before the first turn the
   panel says live status appears once the agent is running. Read-only viewers
-  see the state without Reconnect. **Go to Settings** keeps the session's host
+  see the state without Reconnect. A claude-native session with a live Claude
+  Code pane shows each server as enabled or disabled in this session (not
+  loaded when Omnigent's Settings turned it off); **Disable**/**Enable** and
+  **Reconnect** type Claude Code's own `/mcp disable|enable|reconnect <name>`
+  into the pane and show the result. Enable and Disable are saved for the
+  session's project folder, as in Claude Code. They refuse, typing nothing,
+  while a turn runs or a prompt waits, and never start a stopped pane.
+  **Go to Settings** keeps the session's host
   selected even when it is a sandbox host the host picker otherwise hides.
   While the host has an enterprise `managed-mcp.json`, Claude rows are only the
   servers that file pins (no user or plugin rows), and Claude sessions reach
@@ -424,7 +431,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Without it, the button starts macOS Dictation in the message box on a Mac,
   which then uses its own Dictation controls, and is absent elsewhere.
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
-  Shift+Enter and Alt/Option+Enter insert a newline in both composers.
+  Shift+Enter and Alt/Option+Enter insert a newline in both composers. On touch
+  and narrow layouts (the mobile apps, and windows under the mobile breakpoint)
+  plain Enter is a newline and an attached keyboard uses the Mod+Enter mapping
+  whatever the setting: Mod+Enter sends, Mod+Shift+Enter sends with the queue,
+  and Mod+Alt+Enter interrupts and sends. The Factory ticket comment box follows
+  the same rule.
 - `blocked-start`: hovering or focusing disabled Start explains the missing
   setup. Clicking, tapping, or trying to submit pins that explanation until
   dismissed or the missing setup is completed.
@@ -739,9 +751,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 **New-session composer** (landing page, or New session):
 
 - Open the full-page New session with no project: the brand logo sits above a
-  time-of-day greeting. With Factory available, choose an idea card under
-  **Build your Agent Factory**: it replaces the draft and focuses the composer
-  without sending (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
+  time-of-day greeting. With Factory available and `factory_home_ideas` on
+  (off by default), choose an idea card under **Build your Agent Factory**: it
+  replaces the draft and focuses the composer without sending
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
   If creation is rejected, the same composer restores the prompt and attachments.
@@ -1074,6 +1087,16 @@ composer with its prompt`).
   (real host and Codex CLI; custom, bundled, and hidden defaults on desktop and mobile),
   `tests/e2e_ui/start_session/test_codex_catalog_availability.py::test_codex_prelaunch_label_reflects_catalog_availability`
   (desktop and mobile; populated catalogs without a default, empty catalogs, and probe failures),
+  `tests/e2e_ui/start_session/test_cursor_native_prelaunch_picker.py::test_new_chat_offers_the_hosts_cursor_models_before_launch`
+  (real host with a signed-in `cursor-agent` double: choosing Cursor on a selected host offers
+  Edit → Models from that host's `cursor-agent models` before the first message),
+  the Cursor cases in `web/src/shell/NewChatDialog.test.tsx` (the pick rides the create as
+  `model_override` next to the mode's launch args; a failed host lookup shows its reason and sends
+  no override),
+  `web/src/shell/ProjectSettingsDialog.test.tsx` (Cursor cases: a project's sidebar menu →
+  Project settings → Default agent → Model offers the same host-resolved catalog for a
+  model-picker harness; with no catalog the field stays visible but disabled with an explanatory
+  hint, and Save stores no default),
   `tests/e2e_ui/start_session/test_composer_transition.py::test_selected_model_survives_delayed_create`
 - **`effort-picker`, new-session composer:**
   `tests/e2e_ui/start_session/test_codex_effort_prelaunch.py::test_new_codex_session_gear_offers_reasoning_effort`
@@ -1365,7 +1388,13 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   a side chat to see its stacked quote inputs, which this doesn't change.
 - **`send-shortcut`:**
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_submit_with_mod_enter_persists_and_is_the_only_send_gesture`,
-  `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`
+  `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`.
+  Touch and narrow layouts have no browser-level coverage; the hardware Mod+Enter
+  mapping is covered by `web/src/lib/composerSendShortcutPreferences.test.ts`,
+  `web/src/components/composer/ChatComposer.test.tsx` and the mobile cases in
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` (`pnpm --dir web test`).
+  Manually: at a phone-width window, type two lines with Enter, then press
+  Ctrl+Enter (⌘↵ on a Mac) and expect the message to send.
 - **`list-formatting`, both composers:** no browser-level coverage; the list
   cases in `web/src/components/composer/ChatComposer.test.tsx`
   (`pnpm --dir web test`). Manually: type `1.` then Space and expect ` 1.`;

@@ -912,9 +912,10 @@ describe("omnigent SDK runtime", () => {
       requestsWithMethod(hostPort, "data.v1.list").filter(
         (request) => (request.params as { collection: string }).collection === collection,
       );
-    const answerLatestList = (items: unknown[]) => {
-      const request = listsOf("cards").at(-1);
-      if (!request) throw new Error("no list request");
+    const answerLatestList = (items: unknown[], collection = "cards") => {
+      const request = listsOf(collection).at(-1);
+      if (!request) throw new Error(`no ${collection} list request`);
+      answeredLists.add(request.id);
       respond(hostPort, { id: request.id, ok: true, result: { items, nextCursor: null } });
     };
 
@@ -972,24 +973,51 @@ describe("omnigent SDK runtime", () => {
       expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore);
     });
 
-    it("re-reads only the watch whose snapshot differs, and keeps showing its records while it waits", async () => {
+    it("re-reads only the watches a snapshot shows out of date, a partial one only those it names", async () => {
       await pushEvent({ event: "space.push", live: true });
       const cardsSeen: OmnigentWatchSnapshot[] = [];
+      const notesSeen: OmnigentWatchSnapshot[] = [];
       client.data.collection("cards").watch((snapshot) => cardsSeen.push(snapshot));
-      client.data.collection("notes").watch(() => undefined);
+      client.data.collection("notes").watch((snapshot) => notesSeen.push(snapshot));
       answerEveryList([{ id: "a", value: {}, version: "1" }]);
       await vi.advanceTimersByTimeAsync(0);
-      const cardsReads = listsOf("cards").length;
-      const notesReads = listsOf("notes").length;
+      const versions = (seen: OmnigentWatchSnapshot[]) =>
+        seen.at(-1)?.items.map((item) => item.version);
+      const notesReads = () => listsOf("notes").length;
+      const notesBefore = notesReads();
+      const cardsReads = () => listsOf("cards").length;
+      const cardsBefore = cardsReads();
 
-      await snapshotOf({
-        cards: [{ id: "a", version: "2" }],
-        notes: [{ id: "a", version: "1" }],
+      // A full snapshot: cards differs and is read again, keeping its records meanwhile; notes
+      // matches and is left alone.
+      await snapshotOf({ cards: [{ id: "a", version: "2" }], notes: [{ id: "a", version: "1" }] });
+      expect(cardsReads()).toBe(cardsBefore + 1); // exactly one new read
+      expect(versions(cardsSeen)).toEqual(["1"]);
+      answerLatestList([{ id: "a", value: {}, version: "2" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(versions(cardsSeen)).toEqual(["2"]);
+      expect(notesReads()).toBe(notesBefore);
+
+      // A partial snapshot reconciles only cards, which overflowed: notes is unchanged by it.
+      await pushEvent({
+        event: "space.snapshot",
+        collections: { cards: [{ id: "a", version: "3" }] },
+        partial: true,
       });
+      expect(cardsReads()).toBe(cardsBefore + 2);
+      answerLatestList([{ id: "a", value: {}, version: "3" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(versions(cardsSeen)).toEqual(["3"]);
+      expect(notesReads()).toBe(notesBefore);
+      expect(versions(notesSeen)).toEqual(["1"]);
 
-      expect(listsOf("cards")).toHaveLength(cardsReads + 1);
-      expect(listsOf("notes")).toHaveLength(notesReads);
-      expect(cardsSeen.at(-1)?.items.map((item) => item.version)).toEqual(["1"]);
+      // A full snapshot that leaves notes out still marks its watch out of date.
+      await snapshotOf({ cards: [{ id: "a", version: "3" }] });
+      expect(notesReads()).toBe(notesBefore + 1);
+      expect(cardsReads()).toBe(cardsBefore + 2); // cards matches: no read
+      answerLatestList([{ id: "a", value: {}, version: "2" }], "notes");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(versions(notesSeen)).toEqual(["2"]);
     });
 
     it("recovers a change whose notice was lost during a disconnect through the reconnect snapshot", async () => {

@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from typing import TypeVar, cast
 
 from omnigent._wrapper_labels import (
+    ACP_SUBAGENT_ID_LABEL_KEY,
+    ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE,
     ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
     CLAUDE_NATIVE_WRAPPER_VALUE,
     CODEX_NATIVE_WRAPPER_VALUE,
@@ -1212,6 +1214,30 @@ def native_agents() -> tuple[NativeCodingAgent, ...]:
     for contribution in plugin_state().contributions:
         agents.extend(contribution.native_agents)
     return tuple(agents)
+
+
+def is_parent_owned_subagent_labels(labels: object) -> bool:
+    """
+    Whether session labels mark a native/ACP transcript mirror of a sub-agent.
+
+    A mirror shows a sub-agent that runs inside its parent's own harness; its
+    ``sub_agent_name`` is a display name, never a declared child spec.
+
+    :param labels: Session labels, e.g.
+        ``{"omnigent.wrapper": "claude-code-native-ui-subagent"}``.
+    :returns: ``True`` for a parent-owned mirror.
+    """
+    if not isinstance(labels, Mapping):
+        return False
+    wrapper = labels.get(WRAPPER_LABEL_KEY)
+    return (
+        bool(labels.get(ACP_SUBAGENT_ID_LABEL_KEY))
+        or wrapper == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE
+        or (
+            wrapper is not None
+            and any(wrapper == agent.subagent_wrapper_label for agent in native_agents())
+        )
+    )
 
 
 def native_providers() -> tuple[NativeHarnessProvider, ...]:

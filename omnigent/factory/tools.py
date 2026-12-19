@@ -629,7 +629,8 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "project_ticket_file",
         "As the active Lead, file a request on another Factory board for the turn's person. "
-        "Needs Editor on both projects. Only title and description may be set. "
+        "Needs Editor on both projects, and the target owner must list this project in "
+        "board_readers. Only title and description may be set. "
         "Returns a receipt, without opening that board or its sessions. "
         "Up to 10 requests per source and target pair in a rolling hour.",
         FileTicket,

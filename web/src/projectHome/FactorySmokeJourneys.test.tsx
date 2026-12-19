@@ -1377,7 +1377,8 @@ it.each([
     await resolveIdentity();
     mount(<TicketView />);
     const box = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Comment" });
-    const sendKey = { key: "Enter", ctrlKey: submitWithModEnter };
+    // A mobile layout keeps plain Enter a newline; an attached keyboard's Ctrl+Enter sends.
+    const sendKey = { key: "Enter", ctrlKey: submitWithModEnter || mobile };
     fireEvent.keyDown(box, sendKey);
     expect(server.ticket.comment_count).toBe(0);
     fireEvent.change(box, { target: { value: "x".repeat(2000) } });
@@ -1395,9 +1396,8 @@ it.each([
         expect(fireEvent.keyDown(box, { ...sendKey, ...modifiers })).toBe(true);
       }
     }
-    expect(fireEvent.keyDown(box, { ...sendKey, repeat: true })).toBe(mobile);
+    expect(fireEvent.keyDown(box, { ...sendKey, repeat: true })).toBe(false);
     if (submitWithModEnter || mobile) expect(fireEvent.keyDown(box, { key: "Enter" })).toBe(true);
-    if (mobile) expect(fireEvent.keyDown(box, { key: "Enter", ctrlKey: true })).toBe(true);
     fireEvent.keyDown(box, { key: "Enter", altKey: true });
     expect(box).toHaveValue("Ask @Engineer \n");
     expect(server.ticket.comment_count).toBe(0);
@@ -1406,8 +1406,7 @@ it.each([
     server.commentGate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    if (mobile) fireEvent.click(screen.getByRole("button", { name: "Comment" }));
-    else fireEvent.keyDown(box, sendKey);
+    fireEvent.keyDown(box, sendKey);
     await screen.findByRole("button", { name: "Posting…" });
     fireEvent.change(box, { target: { value: "Next draft" } });
     fireEvent.keyDown(box, sendKey);
@@ -1424,6 +1423,7 @@ it.each([
 
     server.commentGate = null;
     server.refuseComment = true;
+    // Touch users still post with the button.
     if (mobile) fireEvent.click(screen.getByRole("button", { name: "Comment" }));
     else fireEvent.keyDown(box, sendKey);
     expect(await screen.findByRole("alert")).toHaveTextContent("Comment unavailable");
