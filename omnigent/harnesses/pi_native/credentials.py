@@ -59,6 +59,7 @@ from omnigent.models.pi_model_compatibility import (
     enrich_databricks_model_catalog,
     pi_generic_model_json_entry,
     pi_model_json_entry,
+    pi_model_with_level_map,
     pi_model_with_thinking_defaults,
     unsupported_in_pi,
 )
@@ -119,6 +120,7 @@ _SURFACE_PROVIDER_IDS: dict[DatabricksPiSurface, str] = {
     DatabricksPiSurface.RESPONSES: _PI_OPENAI_PROVIDER_ID,
     DatabricksPiSurface.COMPLETIONS: _PI_COMPLETIONS_PROVIDER_ID,
     DatabricksPiSurface.MLFLOW: _PI_MLFLOW_PROVIDER_ID,
+    DatabricksPiSurface.GEMINI: _PI_MLFLOW_PROVIDER_ID,
 }
 
 _PI_MANAGED_PROVIDER_IDS = frozenset({_PI_PROVIDER_ID, *_SURFACE_PROVIDER_IDS.values()})
@@ -317,6 +319,8 @@ class PiProviderConfig:
         surface = databricks_pi_surface_for_model(self.model)
         if surface is DatabricksPiSurface.ANTHROPIC:
             return surface
+        if surface is DatabricksPiSurface.GEMINI and surface not in self.databricks_surfaces:
+            surface = DatabricksPiSurface.MLFLOW
         return surface if surface in self.databricks_surfaces else None
 
     def unroutable_model_warning(self) -> str | None:
@@ -366,7 +370,7 @@ class PiProviderConfig:
                 )
                 if self.api == "anthropic-messages":
                     base["reasoning"] = True
-                models.append(base)
+                models.append(pi_model_with_level_map(base))
             elif surface is DatabricksPiSurface.ANTHROPIC:
                 models.append({"id": self.model, "input": ["text", "image"], "reasoning": True})
             elif surface is not None:
@@ -427,16 +431,29 @@ class PiProviderConfig:
             # when the model entry declares reasoning.
             if "deepseek" in self.model.lower():
                 entry["reasoning"] = True
+            entry = pi_model_with_level_map(entry)
+        if surface is DatabricksPiSurface.GEMINI:
+            entry = {
+                **entry,
+                "api": "google-generative-ai",
+                "baseUrl": self.databricks_surfaces[surface],
+            }
         existing = additional.get(provider_id)
         if existing is not None:
             # Copy rather than mutate: the payload is shared with
             # ``additional_providers``, and this renders more than once.
             additional[provider_id] = {**existing, "models": [*existing["models"], entry]}
             return
-        responses = surface is DatabricksPiSurface.RESPONSES
-        api_type = "openai-responses" if responses else "openai-completions"
+        provider_surface = (
+            DatabricksPiSurface.MLFLOW if surface is DatabricksPiSurface.GEMINI else surface
+        )
+        api_type = (
+            "openai-responses"
+            if provider_surface is DatabricksPiSurface.RESPONSES
+            else "openai-completions"
+        )
         additional[provider_id] = _databricks_openai_provider(
-            self.api_key, self.databricks_surfaces[surface], [entry], api_type=api_type
+            self.api_key, self.databricks_surfaces[provider_surface], [entry], api_type=api_type
         )
         _LOGGER.info(
             "pi-native: %r was not in the workspace model catalog; routing it to the %s "
@@ -798,6 +815,7 @@ def _databricks_pi_provider(entry: ProviderEntry, *, model: str | None) -> PiPro
             DatabricksPiSurface.RESPONSES: f"{host}/ai-gateway/codex/v1",
             DatabricksPiSurface.COMPLETIONS: f"{host}/serving-endpoints",
             DatabricksPiSurface.MLFLOW: f"{host}/ai-gateway/mlflow/v1",
+            DatabricksPiSurface.GEMINI: f"{host}/ai-gateway/gemini/v1beta",
         },
     )
 
@@ -1002,7 +1020,9 @@ def _fetch_pi_model_lists(
         Pi model entry dicts ready to write into ``models.json``.
     """
     try:
-        models = model_catalog.fetch_databricks_model_service_entries(workspace_url, token)
+        models = model_catalog.fetch_databricks_model_service_entries(
+            workspace_url, token, include_gemini_native=True
+        )
     except Exception:  # HTTP/network failure → empty
         _LOGGER.warning(
             "pi-native: could not fetch Databricks model list; "
@@ -1042,12 +1062,22 @@ def _fetch_pi_model_lists(
             claude.append(entry)
         elif unsupported_in_pi(name_lower):
             pass  # exclude (e.g. gemini-2-5 thinking models)
+        elif name_lower.startswith("system.ai.gemini-") and (
+            ModelWireAPI.GEMINI_GENERATE_CONTENT in model.metadata.wire_apis
+        ):
+            # Pi supports per-model API and base URL overrides under one provider.
+            gemini.append(
+                {
+                    **entry,
+                    "api": "google-generative-ai",
+                    "baseUrl": f"{workspace_url.rstrip('/')}/ai-gateway/gemini/v1beta",
+                }
+            )
         elif needs_responses:
             # Responses API: GPT models that need it + kimi/inkling/qwen3/glm keywords.
             gpt_responses.append(entry)
         elif name_lower.startswith("system.ai."):
-            # Other system.ai.* ids (Gemini, Llama) → mlflow gateway;
-            # system.ai.* ids are not valid at /serving-endpoints.
+            # Other system.ai.* ids use MLflow chat, not /serving-endpoints.
             gemini.append(entry)
         else:
             completions.append(entry)
@@ -1279,6 +1309,8 @@ def _databricks_gateway_pi_provider(
         surfaces[DatabricksPiSurface.COMPLETIONS] = workspace_completions_url
     if workspace_mlflow_url:
         surfaces[DatabricksPiSurface.MLFLOW] = workspace_mlflow_url
+    if workspace_url:
+        surfaces[DatabricksPiSurface.GEMINI] = f"{workspace_url}/ai-gateway/gemini/v1beta"
     config = PiProviderConfig(
         provider_id=_PI_PROVIDER_ID,
         base_url=f"{gateway_origin}{_DATABRICKS_GATEWAY_ANTHROPIC_SUFFIX}",
@@ -1400,6 +1432,7 @@ _WORKSPACE_GATEWAY_SURFACE_PATHS: dict[str, DatabricksPiSurface] = {
     "/ai-gateway/anthropic": DatabricksPiSurface.ANTHROPIC,
     "/ai-gateway/codex/v1": DatabricksPiSurface.RESPONSES,
     "/ai-gateway/mlflow/v1": DatabricksPiSurface.MLFLOW,
+    "/ai-gateway/gemini/v1beta": DatabricksPiSurface.GEMINI,
 }
 
 
@@ -1640,8 +1673,27 @@ def _inline_family_pi_provider(
             # Catalog access) keeps the configured model on its own surface.
             if enumerated.extra_models or enumerated.additional_providers:
                 return enumerated
+        listing_provider = model_catalog.ResolvedModelProvider(
+            kind=entry.kind,
+            family=family_name,
+            base_url=family.base_url,
+            api_key=family.api_key,
+            auth_command=family.auth_command,
+            detail=f"provider {entry.name!r}",
+        )
+        # A local endpoint (Ollama) reports which of its models reason; the
+        # catalog does not know locally pulled models.
+        reported = (
+            model_catalog.fetch_ollama_model_metadata(
+                listing_provider,
+                list(dict.fromkeys([resolved_model, *(tier_ids if curated_models else ())])),
+            )
+            if entry.kind == LOCAL_KIND
+            else {}
+        )
         model_entry = pi_generic_model_json_entry(
             resolved_model,
+            provider_metadata=reported.get(resolved_model),
             configured_context_window=family.context_window,
             configured_max_output_tokens=family.max_output_tokens,
         )
@@ -1654,6 +1706,7 @@ def _inline_family_pi_provider(
                 shortlist.append(
                     pi_generic_model_json_entry(
                         tier_id,
+                        provider_metadata=reported.get(tier_id),
                         configured_context_window=family.context_window,
                         configured_max_output_tokens=family.max_output_tokens,
                     )
@@ -1670,16 +1723,9 @@ def _inline_family_pi_provider(
             credential_warning=_cross_family_routing_warning(entry, family_name, resolved_model),
             extra_models=shortlist,
             curated_models=curated_models,
-            # Record the endpoint the pre-launch picker can enumerate live; no
-            # I/O happens here so session launch stays off the network.
-            listing_provider=model_catalog.ResolvedModelProvider(
-                kind=entry.kind,
-                family=family_name,
-                base_url=family.base_url,
-                api_key=family.api_key,
-                auth_command=family.auth_command,
-                detail=f"provider {entry.name!r}",
-            ),
+            # The pre-launch picker enumerates this endpoint live; launch only
+            # makes the short, best-effort local-endpoint probe above.
+            listing_provider=listing_provider,
         )
     return None
 

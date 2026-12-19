@@ -97,7 +97,7 @@ describe("Sidebar windowed session rows", () => {
   });
 
   it("scrolls to the open session's row far down the list", async () => {
-    renderSidebar({ features: WINDOWED, route: "/c/conv_250", path: "/c/:conversationId" });
+    renderSidebar({ features: WINDOWED, route: "/c/conv_250", routePattern: "/c/:conversationId" });
 
     await waitFor(() => {
       expect(scroller().scrollTop).toBeGreaterThan(200 * ROW_PITCH);
@@ -107,7 +107,7 @@ describe("Sidebar windowed session rows", () => {
   });
 
   it("leaves the scroll position alone when the open session's row mounts again", async () => {
-    renderSidebar({ features: WINDOWED, route: "/c/conv_0", path: "/c/:conversationId" });
+    renderSidebar({ features: WINDOWED, route: "/c/conv_0", routePattern: "/c/:conversationId" });
     await waitFor(() => expect(row("conv_0")).not.toBeNull());
 
     scrollToRow(250);
@@ -194,7 +194,7 @@ describe("Sidebar windowed session rows", () => {
       EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
       JSON.stringify(["Example project"]),
     );
-    renderSidebar({ features: WINDOWED, route: "/c/conv_250", path: "/c/:conversationId" });
+    renderSidebar({ features: WINDOWED, route: "/c/conv_250", routePattern: "/c/:conversationId" });
 
     await waitFor(() => {
       const revealed = row("conv_250")!.getBoundingClientRect();
@@ -210,6 +210,50 @@ describe("Sidebar windowed session rows", () => {
     });
     expect(row("conv_100")!.getBoundingClientRect().top).toBe(0);
     expect(row("conv_250")).toBeNull();
+  });
+
+  it("places rows below a project folder that collapses after they mount", () => {
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resizeCallbacks.push(callback);
+        }
+        observe = vi.fn();
+        unobserve = vi.fn();
+        disconnect = vi.fn();
+      },
+    );
+    writeProjectFolderCollapse(false);
+    mocks.projects = ["Example project"];
+    mocks.projectRows = Array.from({ length: 60 }, (_, index) =>
+      conversation(`proj_${index}`, {
+        updated_at: 2_000 - index,
+        labels: { omni_project: "Example project" },
+      }),
+    );
+    vi.mocked(useConversations).mockImplementation(() =>
+      conversationPage([...mocks.projectRows, ...sessions(SESSION_COUNT)]),
+    );
+    localStorage.setItem(
+      EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
+      JSON.stringify(["Example project"]),
+    );
+    renderSidebar({ features: WINDOWED });
+    const list = row("conv_0")!.parentElement!;
+    const listOffset = () => list.getBoundingClientRect().top + scroller().scrollTop;
+    expect(listOffset()).toBeGreaterThan(59 * ROW_PITCH);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Example project/ }));
+    act(() => {
+      for (const notify of resizeCallbacks) notify([], {} as ResizeObserver);
+    });
+
+    expect(row("proj_0")).toBeNull();
+    expect(listOffset()).toBe(0);
+    scrollToRow(100);
+    expect(row("conv_100")!.getBoundingClientRect().top).toBe(0);
   });
 
   it("loads the next page from the end of the windowed list and windows its rows", async () => {

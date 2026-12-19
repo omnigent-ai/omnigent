@@ -12,6 +12,7 @@ export function DisabledActionTooltip({
   label,
   className,
   delayDuration,
+  openOnClick = false,
 }: {
   reason?: string;
   children: ReactNode;
@@ -20,6 +21,7 @@ export function DisabledActionTooltip({
   className?: string;
   /** Hover delay in milliseconds; defaults to the shared tooltip delay. */
   delayDuration?: number;
+  openOnClick?: boolean;
 }) {
   const triggerRef = useRef<HTMLSpanElement>(null);
   const [open, setOpen] = useState(false);
@@ -40,6 +42,24 @@ export function DisabledActionTooltip({
             tabIndex={reason && label ? 0 : undefined}
             aria-label={reason ? label : undefined}
             aria-disabled={reason && label ? true : undefined}
+            onClick={
+              openOnClick && reason
+                ? (event) => {
+                    event.preventDefault();
+                    setOpen(true);
+                  }
+                : undefined
+            }
+            onKeyDown={
+              openOnClick && reason
+                ? (event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      setOpen(true);
+                    }
+                  }
+                : undefined
+            }
             className={cn(
               label
                 ? "inline-flex rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -51,7 +71,10 @@ export function DisabledActionTooltip({
             {children}
           </span>
         </TooltipTrigger>
-        {reason && <TooltipContent>{reason}</TooltipContent>}
+        {/* While shown, Escape closes the reason before any page shortcut acts on it. */}
+        {reason && (
+          <TooltipContent data-escape-owner={open ? "" : undefined}>{reason}</TooltipContent>
+        )}
       </Tooltip>
     </TooltipProvider>
   );

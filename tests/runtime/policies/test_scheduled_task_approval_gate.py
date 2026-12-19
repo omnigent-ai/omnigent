@@ -59,8 +59,13 @@ def _no_guardrails_spec(
             {"message": "Check CI on PR #12.", "delay_seconds": 2700},
             PolicyAction.ASK,
         ),
+        (
+            "sys_watch_set",
+            {"command": "gh pr view 42 --json state", "interval_seconds": 60},
+            PolicyAction.ASK,
+        ),
     ],
-    ids=["add_policy_control", "create", "update", "reminder"],
+    ids=["add_policy_control", "create", "update", "reminder", "watch"],
 )
 async def test_scheduled_task_mutation_asks_without_guardrails(
     tmp_path: Path,
@@ -83,6 +88,16 @@ async def test_scheduled_task_mutation_asks_without_guardrails(
         )
     )
     assert result.action == expected, result.reason
+    if tool_name == "sys_watch_set":
+        assert "> gh pr view 42 --json state" in (result.reason or "")
+        bad = await engine.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_CALL,
+                content={"name": "sys_watch_set", "arguments": {}},
+                tool_name="sys_watch_set",
+            )
+        )
+        assert bad.action == PolicyAction.DENY
 
 
 @pytest.mark.parametrize(
@@ -92,6 +107,7 @@ async def test_scheduled_task_mutation_asks_without_guardrails(
         "sys_scheduled_task_create",
         "sys_scheduled_task_update",
         "sys_reminder_set",
+        "sys_watch_set",
     ],
 )
 def test_no_policy_fast_path_keeps_mutation_gates(
@@ -127,3 +143,82 @@ def test_no_policy_fast_path_skips_ungated_scheduled_task_tools(
         tool_name=tool_name,
         conversation=conv,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("skip_review", "benign_expected"),
+    [
+        (False, PolicyAction.ASK),
+        (True, PolicyAction.ALLOW),
+    ],
+    ids=["normal_review", "skip_review"],
+)
+async def test_watch_registration_honors_shell_deny_policies(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    skip_review: bool,
+    benign_expected: PolicyAction,
+) -> None:
+    """Configured shell DENY guardrails (e.g. ``blast_radius``) hard-deny ``sys_watch_set``."""
+    from omnigent.policies.function import resolve_function_policy
+    from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.spec.types import FunctionPolicySpec, FunctionRef
+
+    _spec, conv = _no_guardrails_spec(tmp_path, conversation_store)
+    guard_path = (
+        "omnigent.policies.builtins.safety.check_scheduled_task_change"
+        if skip_review
+        else "omnigent.policies.builtins.safety.ask_on_scheduled_task_change"
+    )
+    blast_spec = FunctionPolicySpec(
+        name="blast_radius",
+        on=None,
+        function=FunctionRef(
+            path="omnigent.policies.builtins.orchestration.blast_radius", arguments={}
+        ),
+    )
+    sched_spec = FunctionPolicySpec(
+        name="sched_guard",
+        on=None,
+        function=FunctionRef(path=guard_path, arguments=None),
+    )
+    engine = PolicyEngine(
+        policies=[resolve_function_policy(blast_spec), resolve_function_policy(sched_spec)],
+        label_defs={},
+        ask_timeout=30,
+        conversation_id=conv.id,
+        initial_labels={},
+        initial_session_state={},
+        conversation_store=conversation_store,
+    )
+
+    dangerous = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            tool_name="sys_watch_set",
+            content={
+                "name": "sys_watch_set",
+                "arguments": {
+                    "command": "git push --force origin main",
+                    "interval_seconds": 60,
+                },
+            },
+        )
+    )
+    assert dangerous.action == PolicyAction.DENY
+
+    benign = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            tool_name="sys_watch_set",
+            content={
+                "name": "sys_watch_set",
+                "arguments": {
+                    "command": "gh pr view 42 --json state",
+                    "interval_seconds": 60,
+                },
+            },
+        )
+    )
+    assert benign.action == benign_expected

@@ -14,7 +14,7 @@
 // Each row is a Link to the target conversation page so cmd/middle-
 // click opens it in a new tab, matching the sidebar's behavior.
 
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import type { ComponentType, SVGProps } from "react";
 import {
   BookOpenIcon,
@@ -34,7 +34,6 @@ import {
   ListIcon,
   NetworkIcon,
   PauseIcon,
-  PlusIcon,
   ScanSearchIcon,
   SearchIcon,
   UnplugIcon,
@@ -44,7 +43,15 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { RunningDot } from "@/components/RunningDot";
 import { shortModelName } from "@/components/CostRoutingControl";
-import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  MAX_TREE_DEPTH,
+  treePollArgs,
+  treePollMs,
+  useChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
+import { type SubAgentParents, useSubAgentParents } from "@/hooks/useSessionDescendants";
+import { useHasBeenNearViewport } from "@/lib/pullRequestReferences/nearViewport";
 import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
@@ -63,7 +70,6 @@ import {
 import { AgentCostTag } from "./AgentCostTag";
 import { childPrimaryLabel } from "./subagentLabel";
 import { childStatus, type AgentActivity, type AgentStatus } from "./subagentStatus";
-import { AddAgentDialog } from "./AddAgentDialog";
 
 // Pi children are scaffold (no wrapper label); the spawn title's agent-type head (``tool``) is the signal.
 const PI_AGENT_NAME = "pi";
@@ -83,10 +89,11 @@ interface SubagentsPanelProps {
 type ViewMode = "list" | "graph";
 
 export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanelProps) {
-  const { children, isLoading, error } = useChildSessions(rootSessionId);
+  const { children, isLoading, error } = useChildSessions(rootSessionId, ...treePollArgs());
+  // One tree listing says which rows have sub-agents, so only those request their own.
+  const subAgentParents = useSubAgentParents(rootSessionId);
   // Loaded only with the session overview feature on.
   const costs = useAgentCosts(rootSessionId).data ?? undefined;
-  const [addOpen, setAddOpen] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>("list");
   const [collapsedRows, setCollapsedRows] = useState<Record<string, boolean>>({});
   const toggleCollapsedRow = (id: string) => {
@@ -130,6 +137,7 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
           <SubagentsGraphView
             conversationId={conversationId}
             rootSessionId={rootSessionId}
+            subAgentParents={subAgentParents}
             costs={costs}
           />
         </Suspense>
@@ -140,15 +148,6 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-card">
       <ViewModeToggle viewMode={viewMode} onViewModeChange={setViewMode} />
-      <button
-        type="button"
-        data-testid="add-agent-button"
-        onClick={() => setAddOpen(true)}
-        className="hidden"
-      >
-        <PlusIcon className="size-3.5 shrink-0" />
-        Add agent
-      </button>
       <ul className="relative flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pb-2 pt-2">
         <MainRow
           rootSessionId={rootSessionId}
@@ -164,15 +163,11 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
             conversationId={conversationId}
             collapsedRows={collapsedRows}
             onToggleCollapsed={toggleCollapsedRow}
+            subAgentParents={subAgentParents}
             costs={costs}
           />
         ))}
       </ul>
-      {/* Mounted only while open so a closed rail issues no /v1/agents
-          fetch and carries none of the dialog's query dependencies. */}
-      {addOpen && (
-        <AddAgentDialog parentSessionId={rootSessionId} open={addOpen} onOpenChange={setAddOpen} />
-      )}
     </div>
   );
 }
@@ -490,6 +485,7 @@ function SubagentRow({
   conversationId,
   collapsedRows,
   onToggleCollapsed,
+  subAgentParents,
   costs,
 }: {
   child: ChildSessionInfo;
@@ -501,6 +497,8 @@ function SubagentRow({
   conversationId: string;
   collapsedRows: Record<string, boolean>;
   onToggleCollapsed: (id: string) => void;
+  /** The rows the tree listing shows with sub-agents of their own. */
+  subAgentParents: SubAgentParents;
   costs: AgentCosts | undefined;
 }) {
   const collapsed = collapsedRows[child.id] ?? false;
@@ -514,15 +512,24 @@ function SubagentRow({
   // De-emphasize settled rows (done/idle) so working/failed agents dominate
   // — but never the row the user is currently viewing.
   const dim = !isActive && SETTLED_STATE[status.activity];
-  // This child's own sub-agents, rendered as the next tree level.
-  // Disabled (null id) at the depth cap so the fan-out of fetches is
-  // bounded; ``useChildSessions`` skips the query entirely for null.
-  const { children: grandchildren } = useChildSessions(depth < MAX_TREE_DEPTH ? child.id : null);
+  // This child's own sub-agents, the next tree level: off at the depth cap,
+  // and requested only when the tree listing shows the row has some, or, when
+  // that listing can't say, once the row nears the viewport.
+  const rowRef = useRef<HTMLLIElement>(null);
+  const nearViewport = useHasBeenNearViewport(rowRef);
+  const { children: grandchildren } = useChildSessions(
+    depth < MAX_TREE_DEPTH ? child.id : null,
+    treePollMs(),
+    {
+      fetchWhenEmpty:
+        subAgentParents.ids.has(child.id) || (subAgentParents.incomplete && nearViewport),
+    },
+  );
   const hasGrandchildren = grandchildren.length > 0;
   const ToggleIcon = collapsed ? ChevronRightIcon : ChevronDownIcon;
   return (
     <>
-      <li className="group/agent relative">
+      <li ref={rowRef} className="group/agent relative">
         {depth === 1 ? (
           <>
             <span
@@ -656,6 +663,7 @@ function SubagentRow({
             conversationId={conversationId}
             collapsedRows={collapsedRows}
             onToggleCollapsed={onToggleCollapsed}
+            subAgentParents={subAgentParents}
             costs={costs}
           />
         ))}

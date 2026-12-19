@@ -1400,6 +1400,106 @@ def test_harness_login_resolves_agy_outside_path(monkeypatch: pytest.MonkeyPatch
     assert calls == [["/home/user/.local/bin/agy"]]
 
 
+_ONBOARDED_GENIE_CONFIG = """model_provider = "databricks"
+
+[model_providers.databricks]
+base_url = "https://workspace.example.com/ai-gateway/clients/genie-cli/openai/v1"
+
+[model_providers.databricks.auth]
+command = "databricks"
+args = ["auth", "token", "--profile", "work", "--output", "text"]
+"""
+
+
+def test_harness_login_runs_genie_onboarding_in_an_empty_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Genie sign-in runs bare ``genie`` and is done once onboarding wrote a provider."""
+    genie_home = tmp_path / "genie-home"
+    genie_home.mkdir()
+    monkeypatch.setenv("GENIE_HOME", str(genie_home))
+    monkeypatch.setattr(hi, "harness_cli_binary", lambda key: "/opt/genie/bin/genie")
+    monkeypatch.setattr(hi.sys.stdin, "isatty", lambda: True)
+    calls: list[tuple[list[str], str]] = []
+
+    def _run(argv: list[str], **kwargs: object):
+        cwd = str(kwargs["cwd"])
+        calls.append((argv, cwd))
+        # A trust prompt names the cwd, so it must be an empty throwaway folder.
+        assert os.listdir(cwd) == []
+        (genie_home / "config.toml").write_text(_ONBOARDED_GENIE_CONFIG)
+        return subprocess.CompletedProcess(args=argv, returncode=0)
+
+    monkeypatch.setattr(hi.subprocess, "run", _run)
+
+    assert hi.harness_login(hi.GENIE_KEY) is True
+    [(argv, cwd)] = calls
+    assert argv == ["/opt/genie/bin/genie"]
+    assert cwd != os.getcwd()
+    assert not Path(cwd).exists()
+    assert hi.genie_workspace() == ("https://workspace.example.com", "work")
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        pytest.param(
+            _ONBOARDED_GENIE_CONFIG.replace("https://workspace", "https://user:secret@workspace"),
+            ("https://workspace.example.com", "work"),
+            id="credentials-in-url",
+        ),
+        pytest.param(
+            _ONBOARDED_GENIE_CONFIG
+            + """
+[model_providers.other]
+base_url = "https://other.example.com/ai-gateway/clients/genie-cli/openai/v1"
+
+[model_providers.other.auth]
+args = ["auth", "token", "--profile", "other"]
+
+[profiles.alt]
+model_provider = "other"
+""",
+            ("https://workspace.example.com", "work"),
+            id="inactive-profile",
+        ),
+        pytest.param(
+            'profile = "alt"\n'
+            + _ONBOARDED_GENIE_CONFIG.replace('model_provider = "databricks"\n', "")
+            + """
+[profiles.alt]
+model_provider = "databricks"
+""",
+            ("https://workspace.example.com", "work"),
+            id="provider-from-active-profile",
+        ),
+    ],
+)
+def test_genie_workspace_reads_the_provider_genie_uses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config: str, expected: tuple[str, str]
+) -> None:
+    """The workspace comes from the provider genie resolves, without URL credentials."""
+    monkeypatch.setenv("GENIE_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text(config)
+    assert hi.genie_onboarded() is True
+    assert hi.genie_workspace() == expected
+
+
+def test_harness_login_reports_an_unfinished_genie_onboarding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("GENIE_HOME", str(tmp_path))
+    monkeypatch.setattr(hi, "harness_cli_binary", lambda key: "/opt/genie/bin/genie")
+    monkeypatch.setattr(hi.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(
+        hi.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(args=argv, returncode=0),
+    )
+    assert hi.harness_login(hi.GENIE_KEY) is False
+    assert hi.genie_workspace() == (None, None)
+
+
 def test_harness_login_wires_dev_tty_when_stdin_not_a_tty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1828,6 +1928,21 @@ def test_harness_cli_installed_checks_version_for_versioned_specs(
         raise AssertionError(f"unexpected subprocess: {argv!r}")
 
     monkeypatch.setattr(hi, "run_isolated", _run)
+    assert hi.harness_cli_installed(hi.OPENCODE_KEY) is expected
+
+
+@pytest.mark.parametrize("skip_env,expected", [(None, False), ("1", True)])
+def test_opencode_skip_version_check_counts_newer_cli_as_installed(
+    monkeypatch: pytest.MonkeyPatch, skip_env: str | None, expected: bool
+) -> None:
+    """With the skip env var a 3.x CLI counts as installed, so setup offers no
+    reinstall that would downgrade it to the pinned release."""
+    if skip_env is None:
+        monkeypatch.delenv("OMNIGENT_OPENCODE_SKIP_VERSION_CHECK", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_OPENCODE_SKIP_VERSION_CHECK", skip_env)
+    monkeypatch.setattr(hi.shutil, "which", lambda name: f"/usr/bin/{name}")
+    _stub_opencode_version(monkeypatch, "3.0.0")
     assert hi.harness_cli_installed(hi.OPENCODE_KEY) is expected
 
 
