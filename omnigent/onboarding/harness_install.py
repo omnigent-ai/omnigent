@@ -57,6 +57,7 @@ from omnigent._platform import resolve_cli_binary
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.cli_invocation import cli_invocation
 from omnigent.harness_install_spec import HarnessInstallSpec, SetupStep
+from omnigent.harness_versions import parse_version
 from omnigent.harnesses.opencode_native.client import (
     OPENCODE_MAX_VERSION_EXCLUSIVE,
     OPENCODE_MIN_VERSION,
@@ -296,6 +297,7 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         # The native bridge injects Omnigent's MCP relay via `--mcp-config`;
         # that flag first shipped in Claude Code 0.2.75.
         min_version=_CLAUDE_MIN_VERSION,
+        ui_updatable=True,
     ),
     OPENAI_FAMILY: HarnessInstallSpec(
         "Codex",
@@ -310,6 +312,7 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         # 0.145.0, but it is gated at its own registration site so it degrades
         # to "no spawn gate" instead of blocking every codex launch.
         min_version=_CODEX_MIN_VERSION,
+        ui_updatable=True,
     ),
     PI_KEY: HarnessInstallSpec(
         "Pi",
@@ -318,6 +321,7 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         # The ``--approve`` / non-interactive trust override requires
         # ``pi >= 0.79.0``; older CLIs would prompt mid-session.
         min_version=_PI_MIN_VERSION,
+        ui_updatable=True,
     ),
     # Pin the install to the supported 2.0.x line. The same bounds are enforced
     # in setup via ``min_version`` / ``max_version_exclusive`` so the
@@ -330,6 +334,7 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         install_command=("bash", "-c", _OPENCODE_INSTALL_SCRIPT),
         min_version=OPENCODE_MIN_VERSION,
         max_version_exclusive=OPENCODE_MAX_VERSION_EXCLUSIVE,
+        ui_updatable=True,
     ),
     QWEN_KEY: HarnessInstallSpec(
         "Qwen Code",
@@ -344,6 +349,7 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         # that in ``_manage_qwen_harness``. Leaving these None keeps
         # harness_login/logout/cli_logged_in no-ops for qwen.
         min_version=_QWEN_MIN_VERSION,
+        ui_updatable=True,
     ),
     CURSOR_KEY: HarnessInstallSpec(
         "Cursor",
@@ -1012,19 +1018,11 @@ def _harness_cli_version_satisfies(
     if spec == _HARNESS_INSTALL[OPENCODE_KEY] and opencode_version_check_skipped():
         _warn_opencode_version_check_skipped(version, _version_range_str(spec))
         return True
-    try:
-        parsed = Version(version)
-    except InvalidVersion:
-        # Fall back to the leading X.Y.Z segment for pre-release version
-        # strings that packaging rejects (e.g. ``0.146.0-alpha.9.2``).
-        # This avoids mis-classifying a newer pre-release as too old.
-        m = re.match(r"^(\d+\.\d+\.\d+)", version)
-        if not m:
-            return False
-        try:
-            parsed = Version(m.group(1))
-        except InvalidVersion:
-            return False
+    # parse_version falls back to the leading X.Y.Z for pre-release strings packaging
+    # rejects (e.g. ``0.146.0-alpha.9.2``), so a newer pre-release is not "too old".
+    parsed = parse_version(version)
+    if parsed is None:
+        return False
     if spec.min_version is not None:
         try:
             if parsed < Version(spec.min_version):
@@ -1049,6 +1047,23 @@ def _warn_opencode_version_check_skipped(version: str, supported: str | None) ->
         version,
         supported,
     )
+
+
+def harness_install_key_for(harness: str) -> str | None:
+    """Resolve any harness identifier to its install-spec key, with no UI allowlist.
+
+    Unlike :func:`ui_install_key`, this also resolves harnesses a host plugin
+    contributes, so the update path can find their spec.
+
+    :param harness: A harness identifier, e.g. ``"claude"``, ``"codex-native"``,
+        or a plugin key such as ``"kimi"``.
+    :returns: The install-spec key, e.g. ``"anthropic"``, or ``None`` when the
+        identifier maps to no install spec.
+    """
+    key = _UI_INSTALLABLE_HARNESS_TO_KEY.get(harness) or _all_harness_name_to_key().get(harness)
+    if key is None and harness in _all_harness_install():
+        return harness
+    return key
 
 
 def harness_install_spec(key: str) -> HarnessInstallSpec | None:
@@ -1130,6 +1145,24 @@ def harness_cli_installed(
     if binary is None:
         return False
     return _harness_cli_version_satisfies(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
+
+
+def harness_cli_version_probe(key: str) -> tuple[bool, str | None]:
+    """Probe a harness CLI's installed version with the readiness timeout.
+
+    Unlike :func:`harness_cli_version`, this reports whether the binary exists
+    apart from whether its version could be read, so a hung ``--version`` shows
+    as "installed, version unknown" rather than "missing".
+
+    :param key: A harness family or install key, e.g. ``"openai"``.
+    :returns: ``(binary_present, version)``; ``version`` is ``None`` when the
+        probe timed out or the output did not parse.
+    """
+    spec = harness_install_spec(key)
+    binary = harness_cli_binary(key) if spec is not None else None
+    if spec is None or binary is None:
+        return False, None
+    return True, _harness_cli_version_string(spec, binary, READINESS_CLI_PROBE_TIMEOUT_S)
 
 
 def harness_cli_version(key: str) -> tuple[str | None, str | None]:
@@ -1402,7 +1435,26 @@ class HarnessInstallResult(NamedTuple):
     reason: str | None
 
 
-def try_install_harness_cli(key: str) -> HarnessInstallResult:
+def _version_advanced_past(key: str, previous_version: str | None) -> bool:
+    """Whether the installed CLI for *key* is newer than *previous_version*.
+
+    :param key: A harness family or :data:`PI_KEY`.
+    :param previous_version: The version read before the install, e.g.
+        ``"2.1.160"``. ``None`` (not an update, or the old version was unreadable)
+        accepts any installed version that already passed the range check.
+    :returns: ``True`` when there is no previous version to compare against, or
+        when the current version parses and is strictly greater.
+    """
+    if previous_version is None:
+        return True
+    current = parse_version(harness_cli_version(key)[0])
+    previous = parse_version(previous_version)
+    return current is not None and previous is not None and current > previous
+
+
+def try_install_harness_cli(
+    key: str, *, previous_version: str | None = None
+) -> HarnessInstallResult:
     """Install the harness CLI, returning whether it landed and why not.
 
     Same behavior and side effects as :func:`install_harness_cli` (the
@@ -1417,12 +1469,17 @@ def try_install_harness_cli(key: str) -> HarnessInstallResult:
     identically.
 
     :param key: A harness family or :data:`PI_KEY`.
+    :param previous_version: For an upgrade, the version read before the run.
+        A successful installer run that leaves the CLI at this version (or
+        older) is reported as a failure, so an upgrade cannot pass by
+        re-installing the same binary.
     :returns: A :class:`HarnessInstallResult` — ``(True, None)`` once the CLI
         resolves via :func:`resolve_cli_binary` and passes its version range
         (including the no-op where it was already present), otherwise
         ``(False, reason)`` naming the failure (manual-only spec, missing
         installer, timeout, OS error, a diagnosed or bare non-zero exit, a
-        post-install binary-not-found, or a CLI still outside its range).
+        post-install binary-not-found, a CLI still outside its range, or a
+        version that did not advance past *previous_version*).
     :raises KeyError: If *key* has no install spec.
     """
     spec = harness_install_spec(key)
@@ -1451,7 +1508,11 @@ def try_install_harness_cli(key: str) -> HarnessInstallResult:
     resolved = resolve_cli_binary(spec.binary)
     # A failed upgrade leaves the outdated binary resolving, so success also needs
     # the version check readiness applies.
-    if resolved is not None and harness_cli_installed(key):
+    if (
+        resolved is not None
+        and harness_cli_installed(key)
+        and _version_advanced_past(key, previous_version)
+    ):
         # Put the resolving dir on ``PATH`` for this process so the setup
         # wizard's *later* steps — harness_login / harness_cli_logged_in /
         # harness_logout — which shell out with the bare binary name and only

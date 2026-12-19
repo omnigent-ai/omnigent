@@ -543,6 +543,44 @@ def fetch_latest_version(
     return str(max(versions)) if versions else None
 
 
+def update_checks_disabled() -> bool:
+    """Return whether ``OMNIGENT_NO_UPDATE_CHECK`` turns off outbound update lookups.
+
+    :returns: ``True`` when the environment variable is set to a non-empty value.
+    """
+    return bool(os.environ.get(_ENV_SKIP))
+
+
+def index_latest_version(project: str, *, timeout: float) -> str | None:
+    """Return the newest non-prerelease version of *project* on the configured index.
+
+    Uses the same index resolution as :func:`fetch_latest_version`, but lets
+    network and HTTP errors propagate so the caller can report them.
+
+    :param project: The distribution name, e.g. ``"omnigent-kimi"``.
+    :param timeout: Per-request timeout in seconds.
+    :returns: The newest version string, or ``None`` when the index lists none.
+    :raises httpx.HTTPError: On connection failure, timeout, or a non-2xx status.
+    """
+    import httpx
+    from packaging.utils import canonicalize_name
+
+    url = f"{_resolve_index_url()}/{canonicalize_name(project)}/"
+    response = httpx.get(
+        url,
+        headers={"Accept": _SIMPLE_JSON_ACCEPT},
+        timeout=timeout,
+        follow_redirects=True,
+    )
+    response.raise_for_status()
+    versions = [
+        version
+        for version in _parse_simple_versions(response)
+        if not (version.is_prerelease or version.is_devrelease)
+    ]
+    return str(max(versions)) if versions else None
+
+
 def _parse_simple_versions(resp: httpx.Response) -> list[Version]:
     """Extract candidate versions from a Simple-API response.
 
