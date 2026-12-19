@@ -2644,7 +2644,7 @@ describe("right-click context menu", () => {
     );
   });
 
-  it("returns focus after a desktop context menu closes at a narrow viewport", () => {
+  it("returns focus after a desktop context menu closes at a narrow viewport", async () => {
     mocks.isMobile = true;
     renderSidebar();
     const link = screen.getByRole("link", { name: /My Session/ });
@@ -2653,7 +2653,8 @@ describe("right-click context menu", () => {
     expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
     fireEvent.keyDown(screen.getByTestId("rename-conversation"), { key: "Escape" });
 
-    expect(link).toHaveFocus();
+    // The modal menu restores focus once its scope unmounts, as on main.
+    await waitFor(() => expect(link).toHaveFocus());
   });
 
   it("does not force focus to the row after a touch long-press menu closes", () => {
