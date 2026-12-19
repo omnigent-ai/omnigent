@@ -56,6 +56,9 @@ Viewers can read, while Editors can explicitly rebuild recorded PR lists and spe
 - Navigation and direct entry: `web/src/projectHome/FactoryTicketBoard.test.tsx`
   covers lazy section reads, retained spend controls, URL state, Viewer/Editor
   controls, insight polling/refusal and feature gates.
+- Spend breakdown: `web/src/projectHome/FactoryProjectSpendBreakdown.test.tsx`
+  covers bounded pages, cursor recovery, manual builds, persistent read
+  refusals and unavailable snapshots.
 - Pull requests: `web/src/projectHome/FactoryProjectPrMetrics.test.tsx` covers
   pagination, snapshot replacement, refusal races and bounded rebuild controls.
 - In the full styled app against a real backend, choose Summary and visit all
