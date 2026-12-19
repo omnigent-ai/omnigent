@@ -1851,6 +1851,7 @@ def register_events_routes(
         conv: Conversation,
         *,
         agent: Agent | None = None,
+        agent_loaded: bool = False,
     ) -> tuple[str | None, Conversation | None, Agent | None]:
         """Refuse an event for a harness the deployment's ``allowed_harnesses`` excludes.
 
@@ -1863,7 +1864,8 @@ def register_events_routes(
         side chat's parent and its agent row (``None`` when not read), so later checks
         and the resume path reuse them; all are ``None`` when no allowlist is active. *agent* is
         the session's agent row when the caller already read it, so resolving the
-        session's harness reads no row again.
+        session's harness reads no row again. *agent_loaded* marks that read, so an
+        absent agent is not read a second time.
         """
         from omnigent.server.server_config import (
             _normalize_harness_id,
@@ -1877,7 +1879,9 @@ def register_events_routes(
         if allowed is None:
             return None, None, None
 
-        async def _check(target: Conversation, target_agent: Agent | None = None) -> str | None:
+        async def _check(
+            target: Conversation, target_agent: Agent | None = None, target_loaded: bool = False
+        ) -> str | None:
             import dataclasses
 
             require_wrapper_label_allowed(allowed, target.labels)
@@ -1895,11 +1899,12 @@ def register_events_routes(
                 agent_store=agent_store,
                 agent_cache=agent_cache,
                 agent=target_agent,
+                agent_loaded=target_loaded,
             )
             require_harness_in_allowlist(allowed, harness)
             return harness
 
-        declared = await _check(conv, agent)
+        declared = await _check(conv, agent, agent_loaded)
         parent: Conversation | None = None
         parent_agent: Agent | None = None
         if (
@@ -1912,11 +1917,14 @@ def register_events_routes(
             )
             if parent is not None:
                 # Parent and side chat usually share the agent row already loaded above.
-                if agent is not None and parent.agent_id == conv.agent_id:
+                parent_agent_loaded = False
+                if agent_loaded and parent.agent_id == conv.agent_id:
                     parent_agent = agent
+                    parent_agent_loaded = True
                 elif parent.agent_id is not None:
                     parent_agent = await asyncio.to_thread(agent_store.get, parent.agent_id)
-                await _check(parent, parent_agent)
+                    parent_agent_loaded = True
+                await _check(parent, parent_agent, parent_agent_loaded)
         return declared, parent, parent_agent
 
     async def _post_event_impl(
@@ -2060,13 +2068,21 @@ def register_events_routes(
             body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
             and resolve_allowed_harnesses(request) is not None
         )
+        message_agent_loaded = (
+            body.type == "message" or admission_reads_agent
+        ) and conv.agent_id is not None
         message_agent = (
             await asyncio.to_thread(agent_store.get, conv.agent_id)
-            if (body.type == "message" or admission_reads_agent) and conv.agent_id is not None
+            if message_agent_loaded
             else None
         )
         admitted_harness, admitted_parent, admitted_parent_agent = (
-            await _admit_event_under_allowlist(request, conv, agent=message_agent)
+            await _admit_event_under_allowlist(
+                request,
+                conv,
+                agent=message_agent,
+                agent_loaded=message_agent_loaded,
+            )
             if body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
             else (None, None, None)
         )
@@ -2077,7 +2093,9 @@ def register_events_routes(
             nonlocal runner_work_admitted
             if not runner_work_admitted:
                 assert conv is not None
-                await _admit_event_under_allowlist(request, conv)
+                await _admit_event_under_allowlist(
+                    request, conv, agent=message_agent, agent_loaded=message_agent_loaded
+                )
                 runner_work_admitted = True
 
         # Resolved at most once per request, off the loop, for every check below.

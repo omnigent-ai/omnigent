@@ -789,6 +789,37 @@ async def test_host_launch_refusal_reads_the_session_agent_once(monkeypatch) -> 
     assert failing_store.reads == ["agent_gone_or_unreadable"]
 
 
+async def test_admission_reads_a_deleted_agent_row_once(tmp_path: Path) -> None:
+    """Admitting a session whose agent row is gone issues one agent SELECT, then refuses."""
+    from sqlalchemy import event
+
+    from omnigent.entities import Conversation
+    from omnigent.errors import OmnigentError
+    from omnigent.server.routes._sessions.helpers import admit_session_harness
+
+    agent_store = SqlAlchemyAgentStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    agent_selects: list[str] = []
+
+    def _count_agent_selects(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and "agents" in statement:
+            agent_selects.append(statement)
+
+    event.listen(agent_store._engine, "before_cursor_execute", _count_agent_selects)
+    session = Conversation(
+        id="conv_deleted_agent",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="conv_deleted_agent",
+        agent_id="0" * 32,
+    )
+
+    with pytest.raises(OmnigentError):
+        await admit_session_harness(
+            frozenset({"codex"}), session, agent_store=agent_store, agent_cache=None
+        )
+    assert len(agent_selects) == 1, agent_selects
+
+
 async def test_scheduled_continue_refuses_forbidden_wrapper_label_on_create_and_patch(
     tmp_path: Path,
 ) -> None:

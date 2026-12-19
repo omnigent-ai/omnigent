@@ -2904,6 +2904,7 @@ async def _require_scheduled_harness_allowed(
     harness_override: str | None = None,
     conversation: Any | None = None,
     agent_id: str | None = None,
+    agent_loaded: bool = False,
 ) -> Any | None:
     """Reject a scheduled fire when the deployment's ``allowed_harnesses`` denies it.
 
@@ -2961,11 +2962,12 @@ async def _require_scheduled_harness_allowed(
                 if routes_auto
                 else conversation,
                 agent=agent,
+                agent_loaded=agent_loaded,
             )
         if resolved is None and effective_override:
             resolved = effective_override
         if resolved is None:
-            if agent is None and agent_id is not None:
+            if not agent_loaded and agent is None and agent_id is not None:
                 agent = await asyncio.to_thread(deps.agent_store.get, agent_id)
             if agent is not None:
                 resolved = await asyncio.to_thread(
@@ -4659,13 +4661,14 @@ async def _fire_timer(
         # loads here is the one the kickoff sends, so it is read once.
         from omnigent.server.server_config import resolve_allowed_harnesses_from_state
 
+        agent_loaded = bool(conv.agent_id) and (
+            resolve_allowed_harnesses_from_state(deps.app_state) is not None
+        )
         admitted_agent = (
-            await asyncio.to_thread(deps.agent_store.get, conv.agent_id)
-            if conv.agent_id and resolve_allowed_harnesses_from_state(deps.app_state) is not None
-            else None
+            await asyncio.to_thread(deps.agent_store.get, conv.agent_id) if agent_loaded else None
         )
         admitted_agent = await _require_scheduled_harness_allowed(
-            deps, admitted_agent, conversation=conv
+            deps, admitted_agent, conversation=conv, agent_loaded=agent_loaded
         )
     except _CannotLaunchScheduledFire as exc:
         await recorder.finish(

@@ -2546,6 +2546,7 @@ async def require_session_harness_admitted(
     agent_store: AgentStore | None = None,
     agent_cache: AgentCache | None = None,
     agent: Agent | None = None,
+    agent_loaded: bool = False,
 ) -> Agent | None:
     """Admit *conv*'s launch against the allowlist carried by *request*.
 
@@ -2556,6 +2557,8 @@ async def require_session_harness_admitted(
     :param agent_store: Store used to resolve the session's agent.
     :param agent_cache: Cache used to load the agent's spec.
     :param agent: The session's agent row when the caller already holds it.
+    :param agent_loaded: True when *agent* is the caller's read of *conv*'s agent, so
+        an ``agent`` of ``None`` means the agent is absent and is not read again.
     :returns: The session's agent row when it was passed in or read here, else ``None``.
     :raises OmnigentError: ``INVALID_INPUT`` (HTTP 400) if the harness is not allowed
         or cannot be determined while an allowlist is active.
@@ -2568,6 +2571,7 @@ async def require_session_harness_admitted(
         agent_store=agent_store,
         agent_cache=agent_cache,
         agent=agent,
+        agent_loaded=agent_loaded,
     )
 
 
@@ -2578,6 +2582,7 @@ async def admit_session_harness(
     agent_store: AgentStore | None = None,
     agent_cache: AgentCache | None = None,
     agent: Agent | None = None,
+    agent_loaded: bool = False,
 ) -> Agent | None:
     """Refuse a launch of *conv*'s harness unless the resolved allowlist admits it.
 
@@ -2598,6 +2603,8 @@ async def admit_session_harness(
     :param agent_store: Store used to resolve the session's agent.
     :param agent_cache: Cache used to load the agent's spec.
     :param agent: The session's agent row when the caller already holds it.
+    :param agent_loaded: True when *agent* is the caller's read of *conv*'s agent, so
+        an ``agent`` of ``None`` means the agent is absent and is not read again.
     :returns: The session's agent row when it was passed in or read here, else ``None``.
     :raises OmnigentError: ``INVALID_INPUT`` (HTTP 400) if the harness is not allowed
         or cannot be determined while an allowlist is active.
@@ -2626,18 +2633,21 @@ async def admit_session_harness(
     # only when the harness comes from the agent (no override, or an auto override
     # that resolves through the declared harness).
     if (
-        agent is None
+        not agent_loaded
+        and agent is None
         and agent_store is not None
         and conv.agent_id is not None
         and (routes_auto or not conv.harness_override)
     ):
         agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
+        agent_loaded = True
     launch_harness = await asyncio.to_thread(
         _resolve_harness,
         replace(conv, harness_override=None) if routes_auto else conv,
         agent_store=agent_store,
         agent_cache=agent_cache,
         agent=agent,
+        agent_loaded=agent_loaded,
     )
     require_harness_in_allowlist(allowed, launch_harness)
     return agent
@@ -2650,6 +2660,7 @@ def _resolve_harness_impl(
     agent_cache: AgentCache | None = None,
     agents_by_id: Mapping[str, Agent] | None = None,
     agent: Agent | None = None,
+    agent_loaded: bool = False,
 ) -> str | None:
     """
     Resolve the canonical harness for a conversation's bound agent.
@@ -2669,6 +2680,8 @@ def _resolve_harness_impl(
     :param agents_by_id: Optional preloaded agents, avoiding per-session store reads.
     :param agent: The bound agent row when the caller already holds it, so
         the store is not read again. Ignored unless it is ``conv``'s agent.
+    :param agent_loaded: True when *agent* is the caller's read of ``conv``'s agent,
+        so an ``agent`` of ``None`` means the agent is absent and is not read again.
     :returns: The canonical harness (e.g. ``"openai-agents"`` or
         ``"claude-sdk"``), or ``None`` when unavailable.
     """
@@ -2687,7 +2700,7 @@ def _resolve_harness_impl(
 
         if agents_by_id is not None:
             agent = agents_by_id.get(conv.agent_id)
-        elif agent is None or agent.id != conv.agent_id:
+        elif not agent_loaded and (agent is None or agent.id != conv.agent_id):
             if agent_store is None:
                 from omnigent.runtime._globals import _agent_store
 
