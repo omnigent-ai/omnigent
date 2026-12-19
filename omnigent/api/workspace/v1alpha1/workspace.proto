@@ -1457,6 +1457,51 @@ message GetPullRequestListStatsRequest {
   // Set by the web's pull request metadata client: the answer then names when, and as
   // which GitHub login, the host read it.
   bool pull_request_metadata_sdk = 2;
+  // Revalidate instead of reading: probe each pull request's REST endpoints with the
+  // validators the web kept for it. Needs pull_request_metadata_sdk.
+  bool revalidate = 3;
+  // By a URL in pr_urls; a pull request without an entry is probed with no validators.
+  map<string, PullRequestValidators> validators = 4;
+  // Cold fill: list fields to read beside today's, grouped by the account each URL is read
+  // as. Needs pull_request_metadata_sdk, and not revalidate; no field twice.
+  repeated PullRequestListField fields = 5;
+}
+
+// A list field the cold fill can read beside today's stats.
+enum PullRequestListField {
+  PULL_REQUEST_LIST_FIELD_UNSPECIFIED = 0;
+  PULL_REQUEST_LIST_FIELD_TITLE = 1;
+  PULL_REQUEST_LIST_FIELD_AUTHOR = 2;
+  // Requested reviewers and teams, and each reviewer's latest review.
+  PULL_REQUEST_LIST_FIELD_REVIEWERS = 3;
+  PULL_REQUEST_LIST_FIELD_LABELS = 4;
+  // The base branch and its branch protection rule's required checks, for revalidation.
+  PULL_REQUEST_LIST_FIELD_REQUIRED_CHECKS = 5;
+}
+
+// What the web kept from a pull request's last answers, for one revalidation.
+message PullRequestValidators {
+  // ETag of pulls/<n>.
+  string pull = 1;
+  // ETag of pulls/<n>/reviews?per_page=100.
+  string reviews = 2;
+  // The head commit the check ETags belong to: 40 or 64 lowercase hex characters.
+  string head_sha = 3;
+  // ETags of the head's check-runs pages, in page order; at most 5.
+  repeated string check_runs = 4;
+  // ETag of commits/<head>/status.
+  string status = 5;
+  // Confirm the checks or the reviews in this pass, even when pulls/<n> is unchanged.
+  bool probe_checks = 6;
+  bool probe_reviews = 7;
+  // The base branch's required status checks from its branch protection rule; at most 50.
+  repeated string required_checks = 8;
+  // False when the branch protection rule couldn't be read, or never was.
+  bool required_checks_known = 9;
+  // The web saw REST and GraphQL disagree on this repository's CI.
+  bool ci_graphql_only = 10;
+  // The base branch, for its rulesets' required checks when pulls/<n> is unchanged.
+  string base_ref = 11;
 }
 
 message GetPullRequestListStatsResponse {
