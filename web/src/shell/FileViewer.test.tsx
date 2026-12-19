@@ -33,6 +33,8 @@ import { copyText } from "@/lib/clipboard";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
+import type * as FileContentModule from "@/hooks/useFileContent";
+import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { isFilePositionPending } from "./filePositionState";
 import { pendingWorkItems } from "@/lib/pendingWork";
 import { registerFindSurface } from "@/lib/findRouting";
@@ -67,6 +69,8 @@ vi.mock("./CodeViewer", () => ({
     searchOpen,
     wrapLines,
     onDirtyChange,
+    previewReloadToken,
+    fileQuery,
   }: {
     path: string;
     position?: { line: number };
@@ -75,6 +79,8 @@ vi.mock("./CodeViewer", () => ({
     searchOpen?: boolean;
     wrapLines?: boolean;
     onDirtyChange?: (dirty: boolean) => void;
+    previewReloadToken?: number;
+    fileQuery?: { data?: { content?: string } };
   }) => {
     codeViewerRenders({ path, position, viewMode });
     return (
@@ -84,7 +90,9 @@ vi.mock("./CodeViewer", () => ({
         data-markdown-source={String(!!markdownSourceFallback)}
         data-search-open={String(!!searchOpen)}
         data-wrap-lines={String(!!wrapLines)}
+        data-preview-reload-token={String(previewReloadToken ?? 0)}
       >
+        <pre data-testid="shown-content">{fileQuery?.data?.content}</pre>
         <button type="button" aria-label="make dirty" onClick={() => onDirtyChange?.(true)} />
         {viewMode === "editor" && (
           <textarea aria-label="Draft text" onChange={() => onDirtyChange?.(true)} />
@@ -193,7 +201,9 @@ vi.mock("@/hooks/useFileDiff", () => ({
   useFileDiff: vi.fn(() => ({ data: { before: "old", after: "new" } })),
 }));
 
-vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
+vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof WorkspaceChangedFilesModule>()),
+  useWorkspaceServeable: vi.fn(() => true),
   useWorkspaceChangedFiles: vi.fn(() => ({
     data: {
       available: true,
@@ -3617,7 +3627,10 @@ describe("FileViewer video files", () => {
 });
 
 describe("FileViewer content refresh", () => {
-  afterEach(() => vi.mocked(useFileContent).mockReset());
+  afterEach(() => {
+    vi.mocked(useFileContent).mockReset();
+    vi.unstubAllGlobals();
+  });
 
   it("shows resume progress and retry while the file read waits on its sandbox", () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
@@ -3664,6 +3677,138 @@ describe("FileViewer content refresh", () => {
     } as ReturnType<typeof useFileContent>);
     rerender(viewerTree({ open: true, path: "notes.md" }));
     expect(screen.queryByText(/Couldn't refresh this file/)).toBeNull();
+  });
+  /**
+   * Serve `files` through the production `useFileContent` over a stubbed REST transport.
+   * Reads can be held, then answered or failed once with an HTTP status.
+   */
+  async function serveFiles(files: Record<string, string>) {
+    const { FILE_CONTENT_POLL_MAX_BYTES, useFileContent: productionUseFileContent } =
+      await vi.importActual<typeof FileContentModule>("@/hooks/useFileContent");
+    vi.mocked(useFileContent).mockImplementation(productionUseFileContent);
+    const reads: string[] = [];
+    const waiting: { path: string; resolve: () => void }[] = [];
+    let holding = false;
+    let failure: { status: number; statusText: string } | null = null;
+    const fileRoute = /^\/v1\/sessions\/conv_1\/resources\/environments\/[^/]+\/filesystem\/(.+)$/;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(
+          input instanceof Request ? input.url : String(input),
+          "http://localhost",
+        );
+        const path = decodeURIComponent(fileRoute.exec(url.pathname)?.[1] ?? "");
+        if (!(path in files)) throw new Error(`unexpected request ${url.pathname}`);
+        reads.push(path);
+        if (holding) {
+          await new Promise<void>((resolve) => {
+            waiting.push({ path, resolve });
+          });
+        }
+        if (failure !== null) {
+          const failed = failure;
+          failure = null;
+          return new Response(null, failed);
+        }
+        // Too large for the viewer's poll, so only Refresh file re-reads it.
+        const body = {
+          object: "session.environment.filesystem.file_content",
+          path,
+          content_type: "text/plain",
+          encoding: "utf-8",
+          content: files[path],
+          bytes: FILE_CONTENT_POLL_MAX_BYTES + 1,
+        };
+        return new Response(JSON.stringify(body), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    return {
+      files,
+      reads,
+      hold: () => {
+        holding = true;
+      },
+      answer: (failed: { status: number; statusText: string } | null = null) =>
+        act(async () => {
+          holding = false;
+          failure = failed;
+          waiting.splice(0).forEach((read) => read.resolve());
+        }),
+    };
+  }
+  const shownContent = () => screen.getByTestId("shown-content");
+  const reloadTokenOf = () =>
+    screen.getByTestId("code-viewer").getAttribute("data-preview-reload-token");
+
+  it("re-reads the file on Refresh file and shows the new contents", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const served = await serveFiles({ "notes.md": "# v1" });
+    renderViewer({ open: true, path: "notes.md" });
+    await waitFor(() => expect(shownContent()).toHaveTextContent("# v1"));
+
+    served.files["notes.md"] = "# v2";
+    served.hold();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    // A second click while the read is in flight starts no other read.
+    const pending = screen.getByRole("button", { name: "Refreshing file" });
+    expect(pending).toBeDisabled();
+    fireEvent.click(pending);
+    await waitFor(() => expect(served.reads).toEqual(["notes.md", "notes.md"]));
+    expect(shownContent()).toHaveTextContent("# v1");
+
+    await served.answer();
+    expect(shownContent()).toHaveTextContent("# v2");
+    expect(screen.getByRole("button", { name: "Refresh file" })).toBeEnabled();
+    // New content re-renders the preview by itself; no extra frame reload is asked for.
+    expect(reloadTokenOf()).toBe("0");
+  });
+
+  it("keeps the last contents when a refresh fails and can be retried", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const served = await serveFiles({ "notes.md": "# v1" });
+    renderViewer({ open: true, path: "notes.md" });
+    await waitFor(() => expect(shownContent()).toHaveTextContent("# v1"));
+
+    served.hold();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    await served.answer({ status: 503, statusText: "Service Unavailable" });
+    expect(await screen.findByText(/Couldn't refresh this file/)).toHaveTextContent(
+      "Couldn't refresh this file (503 Service Unavailable). Showing the last loaded version.",
+    );
+    expect(shownContent()).toHaveTextContent("# v1");
+
+    served.files["notes.md"] = "# v2";
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    await waitFor(() => expect(shownContent()).toHaveTextContent("# v2"));
+    expect(screen.queryByText(/Couldn't refresh this file/)).toBeNull();
+  });
+
+  it("reloads an unchanged HTML preview, but not another file opened mid-refresh", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    // Identical files, with other.html already cached: a refresh that resolves after the
+    // switch reports other.html's matching content.
+    const served = await serveFiles({ "page.html": "<p>same</p>", "other.html": "<p>same</p>" });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const otherQuery = ["file-content", "conv_1", "other.html"];
+    const { rerender } = renderViewer({ open: true, path: "other.html", queryClient });
+    await waitFor(() => expect(queryClient.getQueryData(otherQuery)).toBeDefined());
+    rerender(viewerTree({ open: true, path: "page.html", queryClient }));
+    await waitFor(() => expect(served.reads).toEqual(["other.html", "page.html"]));
+    await waitFor(() => expect(shownContent()).toHaveTextContent("<p>same</p>"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    await waitFor(() => expect(reloadTokenOf()).toBe("1"));
+
+    served.hold();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    await waitFor(() => expect(served.reads).toHaveLength(4));
+    rerender(viewerTree({ open: true, path: "other.html", queryClient }));
+    await served.answer();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh file" })).toBeEnabled());
+    expect(reloadTokenOf()).toBe("1");
   });
 });
 

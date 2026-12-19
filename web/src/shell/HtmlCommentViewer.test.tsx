@@ -371,6 +371,38 @@ describe("HtmlCommentViewer zoom", () => {
     port.close();
   });
 
+  it("reloads the frame with the same content on a reload request, keeping the zoom", async () => {
+    const page = "<body><p>same</p></body>";
+    const viewer = (reloadToken: number) => (
+      <HtmlCommentViewer
+        conversationId="conv_1"
+        scrollKey={null}
+        content={page}
+        reloadToken={reloadToken}
+        truncated={false}
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+      />
+    );
+    const { rerender } = render(viewer(0));
+    const first = previewParts().iframe;
+    const { send, port } = await connectHtmlPreviewBridge(first);
+    send({ type: BRIDGE_MSG.zoom, action: "in" });
+    await waitFor(() => expect(previewParts().zoomBox.style.transform).toBe("scale(1.1)"));
+
+    rerender(viewer(0));
+    expect(previewParts().iframe).toBe(first);
+
+    rerender(viewer(1));
+    const reloaded = previewParts().iframe;
+    expect(reloaded).not.toBe(first);
+    expect(reloaded.getAttribute("srcdoc")).toContain("<p>same</p>");
+    expect(reloaded.getAttribute("srcdoc")).not.toBe(first.getAttribute("srcdoc"));
+    expect(previewParts().zoomBox.style.transform).toBe("scale(1.1)");
+    port.close();
+  });
+
   it("places the Add-comment button over a selection at the zoomed position", async () => {
     renderViewer("<body><p>Quarterly revenue</p></body>");
     const { iframe, zoomBox } = previewParts();
