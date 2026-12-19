@@ -110,6 +110,30 @@ async def test_model_reports_keep_generation_and_context_marker(tmp_path: Path) 
     assert dedupe.observed_model == "databricks-claude-opus-4-9[1m]"
 
 
+async def test_a_model_change_is_not_reposted_to_a_session_that_no_longer_exists() -> None:
+    """A 404 ends the mirror for that model; a later, different model is still reported."""
+    requests: list[str] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content.decode("utf-8"))["data"]["model"])
+        return httpx.Response(404, json={"error": {"code": "not_found"}})
+
+    dedupe = forwarder._ForwardDedupeState()
+    transport = httpx.MockTransport(_handle_request)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for model in (
+            "databricks-claude-opus-4-9",
+            None,
+            "databricks-claude-opus-4-9",
+            "databricks-claude-opus-4-8",
+        ):
+            await forwarder._post_model_change_if_new(
+                client, session_id="conv_gone", dedupe=dedupe, model=model
+            )
+
+    assert requests == ["databricks-claude-opus-4-9", "databricks-claude-opus-4-8"]
+
+
 async def test_a_model_change_waits_out_the_sessions_rate_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
