@@ -16,7 +16,9 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from omnigent.extensions.api import (
+    BUILTIN_AUTOMATION_TEMPLATE_IDS,
     EXTENSION_API_VERSION,
+    AutomationTemplateContribution,
     CommandContribution,
     ExtensionEntrypoints,
     ExtensionManifest,
@@ -43,6 +45,7 @@ _ASSET_SEGMENT_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
 _SYMBOL_RE = _ASSET_SEGMENT_RE
 _ACTIVATION_EVENT_RE = re.compile(r"^(onPage|onCommand):(.+)$")
 _MAX_TEXT_LENGTH = 512
+_MAX_PROMPT_LENGTH = 16_000
 _MAX_ASSET_DEPTH = 16
 
 
@@ -96,6 +99,17 @@ def _require_text(value: object, field_name: str) -> None:
             f"{field_name} must be at most {_MAX_TEXT_LENGTH} characters"
         )
     if not value.isprintable():
+        raise ExtensionValidationError(f"{field_name} contains non-printable characters")
+
+
+def _require_multiline_text(value: object, field_name: str, *, max_length: int) -> None:
+    if not isinstance(value, str):
+        raise ExtensionValidationError(f"{field_name} must be a string")
+    if not value.strip():
+        raise ExtensionValidationError(f"{field_name} must be non-empty")
+    if len(value) > max_length:
+        raise ExtensionValidationError(f"{field_name} must be at most {max_length} characters")
+    if any(not (ch.isprintable() or ch in "\n\r\t") for ch in value):
         raise ExtensionValidationError(f"{field_name} contains non-printable characters")
 
 
@@ -192,6 +206,31 @@ def _validate_command(extension_id: str, command: CommandContribution) -> None:
     _require_text(command.title, f"command {command.id!r} title")
 
 
+def _validate_automation_template(
+    extension_id: str, template: AutomationTemplateContribution
+) -> None:
+    _validate_contribution_id(extension_id, template.id, "automation template")
+    _require_text(template.title, f"automation template {template.id!r} title")
+    _require_text(template.description, f"automation template {template.id!r} description")
+    _require_multiline_text(
+        template.prompt,
+        f"automation template {template.id!r} prompt",
+        max_length=_MAX_PROMPT_LENGTH,
+    )
+    if template.name is not None:
+        _require_text(template.name, f"automation template {template.id!r} name")
+    if template.schedule is not None:
+        _require_text(template.schedule, f"automation template {template.id!r} schedule")
+    if template.needs is not None:
+        _require_text(template.needs, f"automation template {template.id!r} needs")
+    if template.icon is not None:
+        _require_symbol(template.icon, f"automation template {template.id!r} icon")
+    if isinstance(template.order, bool) or not isinstance(template.order, int):
+        raise ExtensionValidationError(
+            f"automation template {template.id!r} order must be an integer"
+        )
+
+
 def _reject_duplicates(values: Iterable[str], kind: str) -> None:
     seen: set[str] = set()
     duplicates: set[str] = set()
@@ -208,7 +247,14 @@ def validate_manifest(manifest: ExtensionManifest) -> None:
     """Validate one manifest independently of other installed extensions."""
     if not isinstance(manifest.entrypoints, ExtensionEntrypoints):
         raise ExtensionValidationError("entrypoints must be ExtensionEntrypoints")
-    for field_name in ("pages", "primary_navigation", "commands", "activation_events"):
+    for field_name in (
+        "pages",
+        "primary_navigation",
+        "commands",
+        "automation_templates",
+        "hidden_automation_templates",
+        "activation_events",
+    ):
         if not isinstance(getattr(manifest, field_name), tuple):
             raise ExtensionValidationError(f"{field_name} must be a tuple")
     if not isinstance(manifest.permissions, frozenset):
@@ -217,6 +263,8 @@ def validate_manifest(manifest: ExtensionManifest) -> None:
         ("pages", manifest.pages, PageContribution),
         ("primary_navigation", manifest.primary_navigation, PrimaryNavigationContribution),
         ("commands", manifest.commands, CommandContribution),
+        ("automation_templates", manifest.automation_templates, AutomationTemplateContribution),
+        ("hidden_automation_templates", manifest.hidden_automation_templates, str),
     ):
         invalid = [
             type(value).__name__ for value in values if not isinstance(value, expected_type)
@@ -309,9 +357,19 @@ def validate_manifest(manifest: ExtensionManifest) -> None:
         _validate_page(manifest.id, page)
     for command in manifest.commands:
         _validate_command(manifest.id, command)
+    for template in manifest.automation_templates:
+        _validate_automation_template(manifest.id, template)
+    for hidden_id in manifest.hidden_automation_templates:
+        if hidden_id not in BUILTIN_AUTOMATION_TEMPLATE_IDS:
+            allowed = ", ".join(sorted(BUILTIN_AUTOMATION_TEMPLATE_IDS))
+            raise ExtensionValidationError(
+                f"hidden automation template {hidden_id!r} is not a built-in template; "
+                f"supported ids: {allowed}"
+            )
 
     page_ids = {page.id for page in manifest.pages}
     command_ids = {command.id for command in manifest.commands}
+    template_ids = {template.id for template in manifest.automation_templates}
     for navigation in manifest.primary_navigation:
         _validate_navigation(manifest.id, navigation, page_ids=page_ids)
     navigation_ids = {navigation.id for navigation in manifest.primary_navigation}
@@ -320,11 +378,19 @@ def validate_manifest(manifest: ExtensionManifest) -> None:
     _reject_duplicates((page.route for page in manifest.pages), "page routes")
     _reject_duplicates((command.id for command in manifest.commands), "command ids")
     _reject_duplicates(
+        (template.id for template in manifest.automation_templates),
+        "automation template ids",
+    )
+    _reject_duplicates(
+        manifest.hidden_automation_templates,
+        "hidden automation template ids",
+    )
+    _reject_duplicates(
         (navigation.id for navigation in manifest.primary_navigation),
         "primary navigation ids",
     )
     _reject_duplicates(
-        (*page_ids, *command_ids, *navigation_ids),
+        (*page_ids, *command_ids, *navigation_ids, *template_ids),
         "contribution ids",
     )
 
@@ -376,6 +442,7 @@ def _manifest_claims(manifest: ExtensionManifest) -> tuple[str, ...]:
         *(page.id for page in manifest.pages),
         *(command.id for command in manifest.commands),
         *(item.id for item in manifest.primary_navigation),
+        *(template.id for template in manifest.automation_templates),
     )
     return (
         f"extension:{manifest.id}",

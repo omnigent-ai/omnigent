@@ -12,6 +12,7 @@ from fastapi import FastAPI
 import omnigent.server.app as app_module
 from omnigent.extensions import (
     EXTENSION_API_VERSION,
+    AutomationTemplateContribution,
     ExtensionEntrypoints,
     ExtensionManifest,
     ExtensionPermission,
@@ -147,6 +148,8 @@ async def test_catalog_serializes_only_public_v1_contributions(catalog_app: Fast
                 "permissions": ["navigation", "sessions.read", "storage.user"],
                 "pages": [],
                 "primary_navigation": [],
+                "automation_templates": [],
+                "hidden_automation_templates": [],
                 "browser": {
                     "declared": True,
                     "has_styles": True,
@@ -407,3 +410,81 @@ def test_extension_routes_are_mounted_before_spa_fallback(
     assert expected <= set(paths)
     spa_index = next(index for index, path in enumerate(paths) if path == "")
     assert all(paths.index(path) < spa_index for path in expected)
+
+
+async def test_serializes_automation_templates_in_order_and_omits_when_unavailable(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    enabled = replace(
+        _manifest("acme.templates"),
+        entrypoints=ExtensionEntrypoints(),
+        pages=(),
+        primary_navigation=(),
+        automation_templates=(
+            AutomationTemplateContribution(
+                id="acme.templates.second",
+                title="Outlook prep",
+                description="Prepare notes for upcoming meetings.",
+                prompt="Check Outlook calendar.",
+                order=200,
+            ),
+            AutomationTemplateContribution(
+                id="acme.templates.first",
+                title="GitLab MRs",
+                description="Review open merge requests.",
+                prompt="List open GitLab MRs.",
+                name="GitLab MR sweep",
+                schedule="FREQ=HOURLY;INTERVAL=1",
+                needs="Requires a GitLab MCP server.",
+                icon="git-pull-request",
+                order=100,
+            ),
+        ),
+        hidden_automation_templates=("linear", "google_calendar"),
+    )
+    unavailable = replace(
+        _manifest("acme.broken"),
+        automation_templates=(
+            AutomationTemplateContribution(
+                id="acme.broken.tpl",
+                title="Hidden when unavailable",
+                description="Should not leak when browser bundle is unresolved.",
+                prompt="Do work.",
+            ),
+        ),
+        hidden_automation_templates=("jira",),
+    )
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        extension_state=ExtensionPluginState(manifests=(enabled, unavailable)),
+    )
+
+    async with _client(app) as client:
+        response = await client.get("/v1/extensions")
+
+    assert response.status_code == 200
+    by_id = {item["id"]: item for item in response.json()["data"]}
+    assert [item["id"] for item in by_id["acme.templates"]["automation_templates"]] == [
+        "acme.templates.first",
+        "acme.templates.second",
+    ]
+    assert by_id["acme.templates"]["automation_templates"][0] == {
+        "id": "acme.templates.first",
+        "title": "GitLab MRs",
+        "description": "Review open merge requests.",
+        "name": "GitLab MR sweep",
+        "prompt": "List open GitLab MRs.",
+        "schedule": "FREQ=HOURLY;INTERVAL=1",
+        "needs": "Requires a GitLab MCP server.",
+        "icon": "git-pull-request",
+        "order": 100,
+    }
+    assert by_id["acme.templates"]["hidden_automation_templates"] == [
+        "google_calendar",
+        "linear",
+    ]
+    assert by_id["acme.broken"]["status"] == "unavailable"
+    assert by_id["acme.broken"]["automation_templates"] == []
+    assert by_id["acme.broken"]["hidden_automation_templates"] == []

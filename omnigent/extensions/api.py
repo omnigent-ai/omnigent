@@ -12,6 +12,10 @@ from enum import StrEnum
 
 EXTENSION_API_VERSION = 1
 
+BUILTIN_AUTOMATION_TEMPLATE_IDS: frozenset[str] = frozenset(
+    {"jira", "slack", "github", "linear", "pagerduty", "google_calendar"}
+)
+
 
 class ExtensionPermission(StrEnum):
     """Host capabilities an extension may request."""
@@ -62,6 +66,21 @@ class CommandContribution:
 
 
 @dataclass(frozen=True)
+class AutomationTemplateContribution:
+    """A Suggested automation template card contributed to the Automations page."""
+
+    id: str
+    title: str
+    description: str
+    prompt: str
+    name: str | None = None
+    schedule: str | None = None
+    needs: str | None = None
+    icon: str | None = None
+    order: int = 500
+
+
+@dataclass(frozen=True)
 class ExtensionManifest:
     """One installed package's declarative extension contribution."""
 
@@ -77,6 +96,8 @@ class ExtensionManifest:
     pages: tuple[PageContribution, ...] = ()
     primary_navigation: tuple[PrimaryNavigationContribution, ...] = ()
     commands: tuple[CommandContribution, ...] = ()
+    automation_templates: tuple[AutomationTemplateContribution, ...] = ()
+    hidden_automation_templates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

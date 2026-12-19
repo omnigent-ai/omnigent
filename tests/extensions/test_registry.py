@@ -11,6 +11,7 @@ import pytest
 import omnigent.extensions.registry as registry
 from omnigent.extensions import (
     EXTENSION_API_VERSION,
+    AutomationTemplateContribution,
     CommandContribution,
     ExtensionEntrypoints,
     ExtensionManifest,
@@ -775,3 +776,105 @@ def test_load_errors_are_a_stably_ordered_dict(monkeypatch: pytest.MonkeyPatch) 
 
     assert isinstance(errors, dict)
     assert list(errors) == ["a-bad", "z-bad"]
+
+
+def test_accepts_automation_template_contributions_without_browser_bundle() -> None:
+    manifest = replace(
+        _manifest(),
+        entrypoints=ExtensionEntrypoints(),
+        activation_events=(),
+        pages=(),
+        primary_navigation=(),
+        automation_templates=(
+            AutomationTemplateContribution(
+                id="acme.review.gitlab-mr",
+                title="GitLab merge requests",
+                description="Review open merge requests assigned to you.",
+                prompt="Check open GitLab MRs.\nSummarize blocking comments.",
+                name="GitLab MR review",
+                schedule="FREQ=HOURLY;INTERVAL=1",
+                needs="Requires a GitLab MCP server.",
+                icon="git-pull-request",
+                order=100,
+            ),
+        ),
+        hidden_automation_templates=("linear", "google_calendar"),
+    )
+
+    registry.validate_manifest(manifest)
+
+
+@pytest.mark.parametrize(
+    ("patch", "match"),
+    [
+        (
+            {
+                "automation_templates": (
+                    AutomationTemplateContribution(
+                        id="other.pack.mr",
+                        title="GitLab MRs",
+                        description="Review MRs.",
+                        prompt="Check open MRs.",
+                    ),
+                )
+            },
+            r"namespaced under 'acme\.review'",
+        ),
+        (
+            {
+                "automation_templates": (
+                    AutomationTemplateContribution(
+                        id="acme.review.mr",
+                        title="GitLab MRs",
+                        description="Review MRs.",
+                        prompt="   ",
+                    ),
+                )
+            },
+            "prompt must be non-empty",
+        ),
+        (
+            {
+                "automation_templates": (
+                    AutomationTemplateContribution(
+                        id="acme.review.mr",
+                        title="GitLab MRs",
+                        description="Review MRs.",
+                        prompt="x" * 16_001,
+                    ),
+                )
+            },
+            "at most 16000 characters",
+        ),
+        (
+            {"hidden_automation_templates": ("not_a_builtin",)},
+            "is not a built-in template",
+        ),
+        (
+            {"hidden_automation_templates": ("linear", "linear")},
+            "duplicate hidden automation template ids",
+        ),
+    ],
+)
+def test_rejects_invalid_automation_template_contributions(
+    patch: dict[str, object], match: str
+) -> None:
+    with pytest.raises(registry.ExtensionValidationError, match=match):
+        registry.validate_manifest(replace(_manifest(), **patch))
+
+
+def test_rejects_automation_template_id_colliding_with_page_id() -> None:
+    manifest = replace(
+        _manifest(),
+        automation_templates=(
+            AutomationTemplateContribution(
+                id="acme.review.dashboard",
+                title="Duplicate id",
+                description="Collides with page id.",
+                prompt="Run check.",
+            ),
+        ),
+    )
+
+    with pytest.raises(registry.ExtensionValidationError, match="duplicate contribution ids"):
+        registry.validate_manifest(manifest)
