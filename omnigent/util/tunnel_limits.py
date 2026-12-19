@@ -44,7 +44,8 @@ TUNNEL_AUTH_RETRY_JITTER_FRACTION = 0.25
 # Overrides the base, scaling the cap with it, so e2e tests can run the whole schedule.
 TUNNEL_AUTH_RETRY_BASE_ENV_VAR = "OMNIGENT_TUNNEL_AUTH_RETRY_BASE_S"
 
-# uvicorn's websockets protocol, compressing terminal attach output at zlib level 1.
+# uvicorn's websockets protocol, compressing terminal attach output at zlib level 1
+# and sending large runner and host tunnel messages uncompressed.
 SERVER_WS_PROTOCOL = "omnigent.server.websocket_protocol:OmnigentWebSocketProtocol"
 
 
@@ -101,7 +102,8 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
     them in code is the only way to apply the budget.
 
     ``ws`` selects :data:`SERVER_WS_PROTOCOL`, uvicorn's websockets protocol with
-    terminal attach output compressed at zlib level 1; every other WebSocket keeps
+    terminal attach output compressed at zlib level 1 and large runner and host tunnel
+    messages sent uncompressed, not deflated on the event loop; every other WebSocket keeps
     uvicorn's negotiation, and ``ws_per_message_deflate=False`` still turns it off.
 
     :returns: Keyword arguments for ``uvicorn.run`` / ``uvicorn.Config``, e.g.
