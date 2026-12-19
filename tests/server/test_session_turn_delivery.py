@@ -694,7 +694,10 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
         host_id="e" * 32,
         workspace="/workspace",
     )
-    conversations.set_labels(session.id, {REQUESTED_HOST_ID_LABEL_KEY: "e" * 32})
+    # An unrelated label the wake must not load, so the re-read stays bounded to its keys.
+    conversations.set_labels(
+        session.id, {REQUESTED_HOST_ID_LABEL_KEY: "e" * 32, "example.unrelated": "x"}
+    )
     # A projection without labels, as stuck-tool notices deliver it.
     projected = conversations.get_conversation(session.id, label_keys=())
     inputs = ManagedStartupInputs(conversations, HostRegistry())
@@ -731,8 +734,10 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
             is None
         )
         await poll_until_async(lambda: wakes == [session.id], timeout_s=DELIVERY_TIMEOUT_S)
-        # The wake reads the stored row, so the requested-host label reaches recovery.
+        # The wake reads the stored row, so the requested-host label reaches recovery,
+        # while the re-read loads only the wake's labels.
         assert wake_labels[0].get(REQUESTED_HOST_ID_LABEL_KEY) == "e" * 32
+        assert "example.unrelated" not in wake_labels[0]
         # A retry while the wake runs holds the turn again without a second wake or a second save.
         assert (
             await deliver_turn(asleep, inputs, session, "Asleep", user_id=None, stable_id=turn)

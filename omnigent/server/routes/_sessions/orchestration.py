@@ -5859,6 +5859,8 @@ async def _wait_for_host_bound_runner_client(
 
 
 _ROLE_REPO_KEYS = tuple(f"{MANAGED_REPO_LABEL_KEY}.{i}" for i in range(_MAX_MANAGED_WORKSPACES))
+# The session-row labels a sandbox wake reads: its requested host and recorded repositories.
+WAKE_LABEL_KEYS = (REQUESTED_HOST_ID_LABEL_KEY, MANAGED_REPO_LABEL_KEY, *_ROLE_REPO_KEYS)
 
 
 def _stopped_role_sandbox(

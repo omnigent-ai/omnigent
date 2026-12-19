@@ -55,6 +55,7 @@ def start_session_wake(
     failed = wake_start_failures.get(conv.id)
 
     async def start() -> None:
+        from omnigent.server.routes._sessions.orchestration import WAKE_LABEL_KEYS
         from omnigent.server.routes.sessions import (
             _query_host_runner_status,
             ensure_runner_connected,
@@ -62,8 +63,11 @@ def start_session_wake(
 
         started = False
         try:
-            # A delivery's conversation may be a projection without routing labels.
-            current = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
+            # A delivery's conversation may be a projection without routing labels, so the
+            # stored row is re-read for only the wake's labels, never all of them.
+            current = await asyncio.to_thread(
+                conversation_store.get_conversation, conv.id, label_keys=WAKE_LABEL_KEYS
+            )
             if current is None or current.archived:
                 return  # Nothing to wake, and not a failed start.
             host_registry = getattr(app_state, "host_registry", None)
