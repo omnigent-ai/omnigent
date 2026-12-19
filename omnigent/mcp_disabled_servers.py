@@ -282,6 +282,7 @@ def _claude_allowlisted_servers(
 ) -> list[tuple[str, Mapping[str, object]]]:
     """Return the readable configs of strict-allowlisted servers Claude may load from *cwd*."""
     from omnigent.harnesses.claude_native.bridge import claude_global_config_path
+    from omnigent.harnesses.claude_native.caller_settings import _read_caller_settings
     from omnigent.host.mcp_inventory import managed_claude_mcp_config
 
     def servers_in(data: object) -> Mapping[str, object]:
@@ -291,7 +292,7 @@ def _claude_allowlisted_servers(
     def read(path: Path, *, diagnostic_path: Path | None = None) -> Mapping[str, object]:
         # Unreadable configs hide allowlisted transports, so a matching entry is denied.
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(_read_caller_settings(path))
         except FileNotFoundError:
             return {}
         except (OSError, UnicodeError, ValueError, RecursionError) as error:
@@ -360,6 +361,7 @@ def _claude_inherited_denials(
     :raises McpStrictModeError: When an inherited transport entry cannot be denied
         without also blocking an allowlisted server or the ``omnigent`` relay.
     """
+    from omnigent.harnesses.claude_native.caller_settings import _read_caller_settings
     from omnigent.host.mcp_inventory import managed_claude_mcp_config
     from omnigent.onboarding import ambient
 
@@ -368,10 +370,10 @@ def _claude_inherited_denials(
     managed_paths = ambient.claude_code_platform_managed_settings_paths()
     for path in _claude_inherited_settings_paths(cwd, executor, env, setting_sources):
         try:
-            text = path.read_text(encoding="utf-8")
+            text = _read_caller_settings(path)
         except (FileNotFoundError, NotADirectoryError):
             continue
-        except (OSError, UnicodeError) as error:
+        except (OSError, UnicodeError, ValueError) as error:
             raise McpStrictModeError(executor, path, type(error).__name__) from error
         try:
             payload = json.loads(text)
