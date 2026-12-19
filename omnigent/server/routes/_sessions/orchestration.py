@@ -473,6 +473,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     NativeModelOption,
     NativeUsageBaseline,
+    SandboxStatus,
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
@@ -502,6 +503,7 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
     awaits_saved_echo,
+    failed_managed_launch_reason,
     restore_pending_inputs,
     session_inputs,
     wake_startup_worker,
@@ -1944,6 +1946,14 @@ def _build_session_response(
         _blocked_on_for(conv.id, conv.blocked_on),
     )
     waiting_pending_inputs, dropped_pending_inputs = pending_inputs.snapshot_and_dropped(conv.id)
+    sandbox_status = _session_sandbox_status_cache.get(conv.id)
+    if (failure_reason := failed_managed_launch_reason(conv)) is not None:
+        sandbox_status = SandboxStatus(
+            stage="failed",
+            error=failure_reason
+            or "The managed sandbox failed to launch; choose a sandbox to try again.",
+            provider=sandbox_status.provider if sandbox_status is not None else None,
+        )
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -2030,8 +2040,8 @@ def _build_session_response(
         # after the non-blocking managed create) sees the provisioning
         # indicator. None for sessions without a managed launch and
         # once the launch succeeds; a failed launch is retained with
-        # its reason. Populated by _publish_sandbox_status.
-        sandbox_status=_session_sandbox_status_cache.get(conv.id),
+        # its reason, including after a restart from the durable startup labels.
+        sandbox_status=sandbox_status,
         # Replay harness MCP-server startup state (codex-native) so a
         # client opening the session mid-startup sees the startup band.
         mcp_startup=_session_mcp_startup_cache.get(conv.id),
@@ -6737,7 +6747,9 @@ async def _maybe_relaunch_managed_sandbox(
             )
         launch = tracker.get(session_id)
     if launch is not None:
-        await _await_settled_managed_launch(launch, timeout_s=launch_wait_s)
+        await _await_settled_managed_launch(
+            launch, conv, conversation_store, timeout_s=launch_wait_s
+        )
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
     # to, so letting the caller fall through would spend its whole runner budget
@@ -17299,10 +17311,13 @@ async def _handle_mcp_tools_call(
                 rpc_id, -32000, f"No runner bound for session {session_id!r}"
             )
         try:
+            exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
+            if namespaced_name == "sys_watch_set":
+                exec_params["watchApprovalChecked"] = True
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
                 json=_runner_execute_body(
-                    {"name": namespaced_name, "arguments": arguments},
+                    exec_params,
                     step="initial",
                 ),
                 # ``sys_session_send`` returns a launch handle immediately; this
