@@ -19,7 +19,6 @@ import {
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { ticketPullRequestParts } from "./TicketPullRequestLink";
 import { parseMarkdownIntoBlocks } from "streamdown";
-import { defaultUrlTransform } from "react-markdown";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
@@ -459,7 +458,8 @@ export function FoldedTicketMarkdown({
               {preview
                 ? preview.map(({ text, url }) => {
                     previewOffset += text.length;
-                    const href = url && defaultUrlTransform(url);
+                    // Authored links stay plain text until the full Markdown renderer is shown.
+                    const href = parsePullRequestRefHref(url) ? url : undefined;
                     return href ? (
                       <TicketMarkdownLink key={previewOffset} href={href}>
                         {text}
