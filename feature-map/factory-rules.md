@@ -98,7 +98,9 @@ Home shows a recovery notice with **Choose another space** and **Remove Home spa
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
 closes it. That draft is the one the session's chat panel on the board keeps, not the session
-page's. A Space with no session opens New session with the quote, as from the Space's own page,
+page's; a message the session still holds unsent comes back into it before the quote. A send that
+fails after it closed opens it again: a failed upload says **Open session to retry** (its Retry
+and Remove are in the session), and a failed text send says the message is back in the draft. A Space with no session opens New session with the quote, as from the Space's own page,
 and **Ask in side chat** opens the session.
 Inside Home, the Space may read this project's tickets (stage counts and a page of tickets) through
 its `tickets.read` capability; the host reads them as the viewer, shares identical reads for about

@@ -116,15 +116,24 @@ export function HostedSpaceComposerPopover({
     state.spaceId === spaceId ? state.sessionId : null,
   );
   const open = useSpaceComposerDock((state) => state.open && state.spaceId === spaceId);
-  // Sending closes the popover before an upload can fail; a failure opens it again, with its notice.
-  const failures = useConversationEntryState(dockSession).failedUploads.length;
-  const knownFailures = useRef(failures);
+  // Sending closes the popover before the send settles; a failure opens it again, with a notice.
+  // A failed upload waits in the session; a failed text send comes back into the draft.
+  const entry = useConversationEntryState(dockSession);
+  const failures = entry.failedUploads.length;
+  const textFailed = entry.failedSendDraft !== null;
+  const knownFailures = useRef({ failures, textFailed });
+  const [draftReturned, setDraftReturned] = useState(false);
   useEffect(() => {
-    if (dockSession !== null && failures > knownFailures.current) {
+    const known = knownFailures.current;
+    knownFailures.current = { failures, textFailed };
+    if (dockSession === null) return;
+    if (failures > known.failures) reopenSpaceComposerDock(dockSession, spaceId);
+    if (textFailed && !known.textFailed) {
+      setDraftReturned(true);
       reopenSpaceComposerDock(dockSession, spaceId);
     }
-    knownFailures.current = failures;
-  }, [dockSession, failures, spaceId]);
+  }, [dockSession, failures, textFailed, spaceId]);
+  if (!open && draftReturned) setDraftReturned(false);
   // Leaving the page while it's open closes it, after a tick, as the session popover does.
   useEffect(
     () => () => {
@@ -140,6 +149,7 @@ export function HostedSpaceComposerPopover({
     <PopoverFrame
       sessionId={sessionId}
       areaRef={areaRef}
+      notice={draftReturned ? "Couldn’t send the message; it’s back in the draft." : undefined}
       // Its Retry and Remove are in the session's transcript.
       retryAction={
         <Link
@@ -190,12 +200,15 @@ function PopoverFrame({
   areaRef,
   headerAction,
   retryAction,
+  notice,
   children,
 }: {
   sessionId: string;
   areaRef: RefObject<HTMLElement | null>;
   /** Replaces Leave full screen to retry, for a send that couldn't upload. */
   retryAction?: ReactNode;
+  /** A failure to show when no upload is parked. */
+  notice?: ReactNode;
   /** Replaces the Exit full screen button, for a space shown outside a session. */
   headerAction?: ReactNode;
   /** The composer to hold; without it, the session page renders its own into the body. */
@@ -355,6 +368,10 @@ function PopoverFrame({
                   Leave full screen to retry
                 </Button>
               )}
+            </span>
+          ) : notice ? (
+            <span role="alert" className="text-destructive">
+              {notice}
             </span>
           ) : null}
         </span>

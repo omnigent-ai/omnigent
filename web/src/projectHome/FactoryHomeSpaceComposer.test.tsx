@@ -3,6 +3,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { queueSpaceComposerQuote, resetSpaceComposerQuotes } from "@/lib/spaceComposerQuotes";
 import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { FactoryHomeSpaceComposer } from "./FactoryHomeSpaceComposer";
 
 const chat = vi.hoisted(() => ({ props: [] as unknown[] }));
@@ -19,11 +20,17 @@ afterEach(() => {
   chat.props = [];
   resetSpaceComposerQuotes();
   useChatStore.setState({ sideChatComposers: {} });
+  conversationRegistry.release("conv_7");
 });
+
+/** The session's entry, as the composer's own chat binds it. */
+const sessionEntry = (state: { loadingConversation: boolean }) =>
+  conversationRegistry.acquire("conv_7").setState(state);
 
 describe("the space session's composer on a project's Home", () => {
   it("shows the session's composer alone, and adds a Reply's quote to its draft", () => {
     const onSent = vi.fn();
+    sessionEntry({ loadingConversation: false });
     queueSpaceComposerQuote("conv_7", "reply", "Revenue rose 12%");
     queueSpaceComposerQuote("conv_other", "reply", "Not for this session");
     render(<FactoryHomeSpaceComposer sessionId="conv_7" onSent={onSent} />);
@@ -40,5 +47,38 @@ describe("the space session's composer on a project's Home", () => {
     expect(
       useChatStore.getState().sideChatComposers.conv_7?.quotes?.map((quote) => quote.text),
     ).toEqual(["Revenue rose 12%", "Churn fell"]);
+  });
+
+  it("waits for the session to load and bring back an unsent message, then quotes after it", () => {
+    sessionEntry({ loadingConversation: true });
+    queueSpaceComposerQuote("conv_7", "reply", "Revenue rose 12%");
+    render(<FactoryHomeSpaceComposer sessionId="conv_7" onSent={vi.fn()} />);
+    expect(useChatStore.getState().sideChatComposers.conv_7).toBeUndefined();
+
+    // The snapshot finds a message that never went out.
+    const unsent = {
+      conversationId: "conv_7",
+      text: "Draft from before the reload",
+      files: [],
+      recovered: true,
+    };
+    act(() =>
+      conversationRegistry
+        .acquire("conv_7")
+        .setState({ loadingConversation: false, failedSendDraft: unsent as never }),
+    );
+    expect(useChatStore.getState().sideChatComposers.conv_7).toBeUndefined();
+
+    // The composer restores it into the draft; the quote then goes after it.
+    act(() => {
+      useChatStore
+        .getState()
+        .updateSideChatComposer("conv_7", () => ({ text: unsent.text, files: [] }));
+      conversationRegistry.acquire("conv_7").setState({ failedSendDraft: null });
+    });
+    const draft = useChatStore.getState().sideChatComposers.conv_7;
+    expect(draft?.quotes).toEqual([
+      expect.objectContaining({ before: unsent.text, text: "Revenue rose 12%" }),
+    ]);
   });
 });

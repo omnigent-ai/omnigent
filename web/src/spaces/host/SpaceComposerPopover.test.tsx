@@ -20,10 +20,16 @@ import {
   SpaceDraftBadge,
 } from "./SpaceComposerPopover";
 
-const entry = vi.hoisted(() => ({ failedUploads: [] as unknown[] }));
+const entry = vi.hoisted(() => ({
+  failedUploads: [] as unknown[],
+  failedSendDraft: null as unknown,
+}));
 const device = vi.hoisted(() => ({ mobile: false }));
 vi.mock("@/hooks/useConversationEntryState", () => ({
-  useConversationEntryState: () => ({ failedUploads: entry.failedUploads }),
+  useConversationEntryState: () => ({
+    failedUploads: entry.failedUploads,
+    failedSendDraft: entry.failedSendDraft,
+  }),
 }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => device.mobile }));
 
@@ -46,6 +52,7 @@ function fillScreen() {
 
 beforeEach(() => {
   entry.failedUploads = [];
+  entry.failedSendDraft = null;
   device.mobile = false;
 });
 
@@ -467,6 +474,34 @@ describe("a session's composer over a space shown outside any session", () => {
       `/c/${sessionId}`,
     );
     expect(screen.queryByRole("button", { name: "Leave full screen to retry" })).toBeNull();
+  });
+
+  it("opens again when a text send it closed for fails, saying the draft is back", () => {
+    const area = createRef<HTMLDivElement>();
+    const hosted = () => (
+      <div ref={area}>
+        <HostedSpaceComposerPopover spaceId="g1" areaRef={area} Composer={HeldComposer} />
+      </div>
+    );
+    const view = render(hosted());
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    // The send's request fails: the session keeps its text for the composer to restore.
+    entry.failedSendDraft = { conversationId: sessionId, text: "Ship it", files: [] };
+    view.rerender(hosted());
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn’t send the message; it’s back in the draft.",
+    );
+    expect(screen.getByRole("button", { name: `Send to ${sessionId}` })).toBeInTheDocument();
+
+    // Closed again, the notice goes with it.
+    fireEvent.click(screen.getByRole("button", { name: "Close, keeping the draft" }));
+    entry.failedSendDraft = null;
+    view.rerender(hosted());
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("closes when the page showing the space goes", async () => {
