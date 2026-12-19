@@ -74,7 +74,11 @@ def test_router_hook_coexists_with_policy_hooks(tmp_path: Path) -> None:
     )
     pre_tool_use = settings["hooks"]["PreToolUse"]
     matchers = [entry.get("matcher") for entry in pre_tool_use]
-    assert matchers == [None, AGENT_TOOL_MATCHER]
+    assert matchers == [
+        None,
+        "^mcp__omnigent__memory_(get|list|search|write)$",
+        AGENT_TOOL_MATCHER,
+    ]
 
 
 def _commands(settings: dict[str, Any], event: str) -> list[str]:
@@ -104,12 +108,13 @@ def test_both_routing_hooks_coexist_with_the_policy_hooks(tmp_path: Path) -> Non
     )
 
     prompt_submit = _commands(settings, "UserPromptSubmit")
-    # Order is load-bearing: status, framework context, routing, then policy.
-    assert len(prompt_submit) == 4
+    # Order preserves status, both contexts, routing, and policy.
+    assert len(prompt_submit) == 5
     assert "omnigent.harnesses.claude_native.hook" in prompt_submit[0]
     assert "framework-context" in prompt_submit[1]
-    assert "route-turn" in prompt_submit[2]
-    assert "evaluate-policy" in prompt_submit[3]
+    assert "instructions-update" in prompt_submit[2]
+    assert "route-turn" in prompt_submit[3]
+    assert "evaluate-policy" in prompt_submit[4]
     # Neither routing hook leaks onto the other's event.
     assert not any("route-subagent" in c or "claude_router_hook" in c for c in prompt_submit)
 
@@ -159,3 +164,28 @@ def test_the_subagent_router_hook_is_registered_above_its_own_request_budget(
     settings = build_hook_settings(bridge_dir, subagent_router_dir=bridge_dir)
     hook = _router_entries(settings)[0]["hooks"][0]
     assert hook["timeout"] > REQUEST_TIMEOUT_S
+
+
+def test_an_older_hook_without_instructions_update_never_blocks_the_prompt(
+    tmp_path: Path,
+) -> None:
+    """
+    A package downgraded under a live Claude leaves its saved hook command pointing at an
+    older hook module, which rejects ``instructions-update`` with exit 2. Claude reads exit 2
+    from ``UserPromptSubmit`` as "block this prompt", so the advisory hook must not pass it on.
+    """
+    import subprocess
+
+    bridge_dir = _bridge_dir(tmp_path)
+    older_python = tmp_path / "older-python"
+    # An argparse that doesn't know the subcommand exits 2, as the older hook's parser does.
+    older_python.write_text("#!/bin/sh\necho 'invalid choice: instructions-update' >&2\nexit 2\n")
+    older_python.chmod(0o755)
+    settings = build_hook_settings(
+        bridge_dir, ap_server_url="http://127.0.0.1:8787", python_executable=str(older_python)
+    )
+    [command] = [c for c in _commands(settings, "UserPromptSubmit") if "instructions-update" in c]
+    # A pending update, so the command runs the hook rather than skipping it.
+    (bridge_dir / "instructions_update.txt").write_text("An edited mandate.")
+    result = subprocess.run(["sh", "-c", command], input=b"{}", capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr

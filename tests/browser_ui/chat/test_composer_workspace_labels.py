@@ -70,7 +70,7 @@ def test_composer_details_wrap_without_clipping(
     page.set_viewport_size({"width": viewport_width, "height": 900})
     page.goto(f"{base_url}/c/{session_id}")
     controls = page.get_by_test_id("composer-workspace-controls")
-    if viewport_width < 768:
+    if viewport_width < 1181:
         expect(controls).to_have_count(0)
         page.get_by_role("button", name=re.compile(r"^(?:Conversation|Session) actions$")).click()
         if has_binding:
@@ -81,7 +81,9 @@ def test_composer_details_wrap_without_clipping(
             expect(page.locator('[aria-label^="Working directory:"]')).to_have_count(0)
         return
     expect(controls).to_be_visible(timeout=30_000)
-    expect(controls.get_by_role("button")).to_have_count(0)
+    # Directory and branch are plain labels; Session links is the bar's only control.
+    expect(controls.get_by_role("button")).to_have_count(1)
+    expect(controls.get_by_role("button")).to_have_accessible_name("Session links")
     workspace = controls.get_by_test_id("composer-workspace-dir")
     workspace_title = (
         f"Working directory: {_WORKSPACE}" if has_binding else "No working directory bound"
@@ -169,7 +171,7 @@ def test_composer_workspace_labels_use_available_width(
     page.set_viewport_size({"width": viewport_width, "height": 900})
     page.goto(f"{base_url}/c/{session_id}")
     controls = page.get_by_test_id("composer-workspace-controls")
-    if viewport_width < 768:
+    if viewport_width < 1181:
         expect(controls).to_have_count(0)
         page.get_by_role("button", name=re.compile(r"^(?:Conversation|Session) actions$")).click()
         menu = page.get_by_role("menu")
@@ -188,7 +190,9 @@ def test_composer_workspace_labels_use_available_width(
         )
         return
     expect(controls).to_be_visible(timeout=30_000)
-    expect(controls.get_by_role("button")).to_have_count(0)
+    # Directory and branch are plain labels; Session links is the bar's only control.
+    expect(controls.get_by_role("button")).to_have_count(1)
+    expect(controls.get_by_role("button")).to_have_accessible_name("Session links")
     controls.screenshot(path=tmp_path / f"labels-{viewport_width}-{font_size}.png")
 
     # The bar shows the full names while they fit; once a name would have to

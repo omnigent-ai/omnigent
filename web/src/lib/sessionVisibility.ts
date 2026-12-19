@@ -1,4 +1,5 @@
 import type { Conversation } from "@/hooks/useConversations";
+import { LEVEL_OWNER } from "@/lib/permissionsApi";
 
 /** Infer ownership independently of the server's visibility query parameter. */
 export function sessionVisibility(
@@ -19,4 +20,20 @@ export function filterSessionScope(
   viewerId: string | null,
 ): Conversation[] {
   return rows.filter((row) => !row.archived && sessionVisibility(row, viewerId) === scope);
+}
+
+/**
+ * The viewer named by rows from owner-scoped lists: the one owner of the rows the
+ * server grants owner level. Null when no row qualifies or their owners differ.
+ */
+export function viewerFromOwnedRows(
+  rows: readonly Pick<Conversation, "owner" | "permission_level">[],
+): string | null {
+  let viewer: string | null = null;
+  for (const row of rows) {
+    if (!row.owner || row.permission_level !== LEVEL_OWNER) continue;
+    if (viewer !== null && row.owner !== viewer) return null;
+    viewer = row.owner;
+  }
+  return viewer;
 }
