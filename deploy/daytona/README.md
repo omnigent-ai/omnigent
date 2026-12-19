@@ -74,6 +74,14 @@ Before you upgrade:
 4. Move outbound proxy credentials out of `DAYTONA_OUTBOUND_PROXY_URL` into
    a project secret (see [Credentials](#credentials-for-the-sandbox-llm-keys-git-tokens)).
 
+Upgrade every server replica at once. A server on one platform can't find
+sandboxes created on the other, so while old and new replicas run side by
+side, each replaces the other's sandboxes with fresh ones, and the replaced
+sandboxes keep billing. The same happens if you roll back to 0.26: sessions
+get fresh v0 sandboxes, so delete the v2 sandboxes labelled `omnigent-name`
+from the [dashboard](https://app.daytona.com) or with
+`daytona sandbox delete <id>`.
+
 Daytona syncs v0 API keys, registries and snapshots into the
 organization's default project; a v0 snapshot becomes an image with the
 same name, so `sandbox.daytona.snapshot` keeps working there. Daytona can
