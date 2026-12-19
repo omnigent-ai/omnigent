@@ -1171,6 +1171,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
         }
         return {user_id: name for user_id, name in found.items() if name is not None}
 
+    def account_registration_state(self, user_id: str) -> tuple[str | None, bool]:
+        """One primary-key read for the registration and whether the account is gone.
+
+        Same answers as the three batch reads it replaces: a deleted row is gone with no
+        registration; a live row the request didn't authenticate as (its generation differs
+        from the captured one) names none and is gone; otherwise the row's own registration.
+        """
+        with self._session("read_account_registration_state") as session:
+            row = session.execute(
+                select(SqlUser.created_at, SqlUser.deleted_at, SqlUser.account_generation).where(
+                    SqlUser.workspace_id == current_workspace_id(), SqlUser.id == user_id
+                )
+            ).one_or_none()
+        if row is None:
+            return None, False
+        if row.deleted_at is not None:
+            return None, True
+        generation = account_generation(user_id)
+        if generation is not None and row.account_generation != generation:
+            return None, True
+        return account_registration(row.created_at), False
+
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""
         with self._session("select_user_exists") as session:

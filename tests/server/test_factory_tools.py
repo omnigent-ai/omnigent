@@ -190,6 +190,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             ("artifact_save", {"filename": "a.md", "content": "a"}),
             ("file_view", {"file_id": "0" * 32}),
             ("file_comments", {"action": "list", "file_id": "0" * 32}),
+            ("home_space_set", {"space_id": "overview_1"}),
         ):
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}

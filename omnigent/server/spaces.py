@@ -70,8 +70,8 @@ from omnigent.server.session_orchestration import (
 from omnigent.spaces.access import (
     SpaceAccess,
     account_registrations,
+    account_space_registration,
     one_registration_read,
-    workspace_registration,
 )
 from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
@@ -1597,32 +1597,10 @@ def create_spaces_router(
     )
 
     def _viewer(user_id: str) -> SpaceViewer:
-        # Spaces belong to the account's registration, which a password change keeps. A
-        # database read, so it runs in the request's worker thread.
+        # A database read, so it runs in the request's worker thread.
         # Scoped to the request's workspace, so the same user ID in another workspace is
         # someone else.
-        raw = (
-            account_registrations(permission_store, [user_id]).get(user_id)
-            if permission_store is not None
-            else None
-        )
-        if (
-            raw is None
-            and permission_store is not None
-            and (
-                user_id in permission_store.outlived_accounts([user_id])
-                or user_id in permission_store.deleted_accounts([user_id])
-            )
-        ):
-            # The account this request authenticated as is gone (deleted, or its name
-            # registered again since). Its writes would land where no cleanup looks, or
-            # under the new account: refused, before the workspace names a fallback. A live
-            # account without a registration (activated from a sharing placeholder) is
-            # still itself, and goes on with none, like an SSO identity.
-            raise OmnigentError(
-                "This account was deleted; sign in again", code=ErrorCode.UNAUTHORIZED
-            )
-        registration = workspace_registration(raw)
+        registration = account_space_registration(permission_store, user_id)
         return SpaceViewer(user_id, registration)
 
     def _still_reads(space: Any, user_id: str) -> bool:

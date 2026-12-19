@@ -538,16 +538,18 @@ def home_space_section(home_space_id: str | None) -> str:
     if home_space_id is not None:
         return (
             "## Home space\n"
-            f"The project's Home tab shows Space `{home_space_id}`, which the owner linked. "
-            "Keep it current: refine it when the project's shape changes and when the owner "
-            "asks. Never delete it or replace it with another Space unless the owner asks.\n"
+            f"The project's Home tab shows Space `{home_space_id}`. "
+            "Keep it current: publish a new revision of the same Space when the project's "
+            "shape changes and when the owner asks. Prefer that to replacing it. Replace it "
+            "with another of the owner's published Spaces, using "
+            "`omnigent_factory__home_space_set`, only when the owner asks or you rebuild the "
+            "page as a new Space. Never delete it.\n"
             "The `space` skill explains building and publishing. The viewer's browser asks once "
             "before the Space's first ticket read."
         )
     return (
         "## Home space\n"
-        "The project's Home tab shows a Space the owner links. Build one only while none is "
-        "linked and none is waiting for the owner to link it.\n"
+        "The project's Home tab shows a Space. Build one only while none is linked.\n"
         "- Look for a Space you made earlier for this project with `sys_space_list` before "
         "creating one.\n"
         '- Name it "<project name> overview", so you can tell it from another project\'s. '
@@ -555,9 +557,12 @@ def home_space_section(home_space_id: str | None) -> str:
         "the workstreams, what is blocked and what shipped.\n"
         "- Declare the `tickets.read` capability so it reads tickets live. Don't copy ticket "
         "data into its records.\n"
-        "- Publish it, then ask the owner to link it: open the project's ⋯ menu, choose "
-        "**Home space** and pick it by name. Ask in your reply, or with `needs-human` on a "
-        "ticket as in Asking a person.\n"
+        "- Publish it, then link it yourself with `omnigent_factory__home_space_set`; "
+        "don't ask the owner to. Tell the owner in one short sentence that the project's "
+        "overview is on its Home tab. Don't list its sections, its limits or how it stores "
+        "data, and don't mention your setup notes: the page explains itself. If the tool "
+        "refuses, tell the owner in one sentence that they can link it from the project's "
+        "⋯ menu → **Home space**.\n"
         "The `space` skill explains building and publishing. The viewer's browser asks once "
         "before the Space's first ticket read."
     )

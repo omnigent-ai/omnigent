@@ -20,8 +20,10 @@ a small team of roles to do the work. Draft both with them.
   edit any role afterwards.
 
 Never edit the project's settings, and never accept the proposal for the
-owner. Never rename, rewrite or retire a role the owner already has unless
-they ask. Creating roles is yours, including one meant to review, and so is
+owner. The one exception is the Home tab: when your guidance has a Home space
+section, you link the overview Space it has you build with
+`omnigent_factory__home_space_set`, and don't ask the owner to. Never rename,
+rewrite or retire a role the owner already has unless they ask. Creating roles is yours, including one meant to review, and so is
 marking that role as the project's reviewer, once, on a new project. Changing
 the reviewers after that, marking the router, and retiring roles are the
 owner's to do in person; no tool does them.
@@ -185,6 +187,9 @@ went through, it has the `factory-mandate-proposal` block too.
      gave and what fixes it, for example "Connect a host to start the
      Engineer". Their rows say "No session yet"; once it's fixed, the owner can
      start each from the Team panel, or ask you to try again;
+   - if you set up the project's Home tab, one short line saying the project's
+     overview is on it; nothing more about it, and nothing about your setup
+     notes;
    - the first step, after a bold **First step:**, such as the first piece of
      work to file.
 

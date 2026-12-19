@@ -681,6 +681,9 @@ describe("SpaceFrame", () => {
     describe("Home tab routing", () => {
       const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
       const homeProject = { id: "project-1", name: "Payments" };
+      const HostedComposer = ({ sessionId }: { sessionId: string }) => (
+        <div data-testid="home-session-composer">{sessionId}</div>
+      );
       let posted: { path: string; body: string }[];
       let lookups: string[];
       let registered: string;
@@ -712,7 +715,7 @@ describe("SpaceFrame", () => {
             if (path.endsWith("/actions") && method === "POST") {
               return json({ id: "a1", version: "v1", value: { action: "run_card", params: {} } });
             }
-            if (path.startsWith("/v1/spaces/app-1/session") && method === "PUT") {
+            if (path === "/v1/spaces/app-1/session" && method === "PUT") {
               await holdRegistration;
               if (registrationAnswer.status !== 200) {
                 return json(registrationAnswer.body, registrationAnswer.status);
@@ -720,7 +723,10 @@ describe("SpaceFrame", () => {
               registered = JSON.parse(String(init?.body)).session_id;
               return json({ session_id: registered, version: "v2" });
             }
-            if (path.startsWith("/v1/spaces/app-1/session")) {
+            if (
+              path === "/v1/spaces/app-1/session" ||
+              path.startsWith("/v1/spaces/app-1/session?")
+            ) {
               const project = queriedProject(path);
               if (project !== null) lookups.push(project);
               if (project !== null && homeAnswer === "fails") {
@@ -742,10 +748,14 @@ describe("SpaceFrame", () => {
       });
       afterEach(() => {
         vi.unstubAllGlobals();
+        resetSpaceComposerDock();
       });
 
       // Requests an action from the frame, and returns the frame's port and view without waiting.
-      function startFrameAction(ticketsProject?: { id: string; name: string }) {
+      function startFrameAction(
+        ticketsProject?: { id: string; name: string },
+        withHostedComposer = false,
+      ) {
         const view = render(
           <MemoryRouter>
             <SpaceFrame
@@ -753,6 +763,7 @@ describe("SpaceFrame", () => {
               content={CONTENT}
               onRevisionChanged={() => {}}
               ticketsProject={ticketsProject}
+              hostedComposer={withHostedComposer ? HostedComposer : undefined}
             />
           </MemoryRouter>,
         );
@@ -777,7 +788,7 @@ describe("SpaceFrame", () => {
             }),
           );
         });
-        return { port, view };
+        return { port, view, frame, onMessage };
       }
 
       // The bridge's answer to the action's own request.
@@ -821,6 +832,47 @@ describe("SpaceFrame", () => {
         expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_router/events"]);
         // Only the Home action named its project.
         expect(lookups).toEqual(["project-1"]);
+      });
+
+      it("keeps Home Reply in place after routing an action to the router", async () => {
+        const { port, view, frame, onMessage } = startFrameAction(homeProject, true);
+        expect(await receiptOf(port)).toMatchObject({
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        expect(lookups).toEqual(["project-1"]);
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_router/events"]);
+
+        act(() => frame.focus());
+        act(() =>
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id: "selection-1",
+                method: "ui.v1.selection",
+                params: {
+                  selection: {
+                    text: "Signups climbed",
+                    rect: { x: 10, y: 10, width: 40, height: 12 },
+                    occurrence: 1,
+                  },
+                },
+                deadlineMs: 5_000,
+              },
+            }),
+          ),
+        );
+        fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
+        await waitFor(() => {
+          expect(useSpaceComposerDock.getState()).toMatchObject({
+            open: true,
+            sessionId: "s_router",
+            spaceId: editor.id,
+          });
+          expect(screen.getByTestId("home-session-composer")).toHaveTextContent("s_router");
+        });
+        view.unmount();
       });
 
       it("sends nothing until the router registration completes", async () => {
@@ -2574,6 +2626,80 @@ describe("SpaceFrame", () => {
         expect.stringContaining("Signups climbed"),
         expect.stringContaining("702 weekly signups"),
       ]);
+    });
+
+    it("opens nothing over a project's Home once it is hidden while the Reply looks up the session", async () => {
+      let answerLookup: (response: Response) => void = () => {};
+      const lookups = vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            answerLookup = resolve;
+          }),
+      );
+      vi.stubGlobal("fetch", lookups);
+      const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
+      const HostedComposer = () => <div data-testid="hosted-composer" />;
+      const home = (shown: boolean) => (
+        <MemoryRouter>
+          <SpaceFrame
+            app={editor}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+            ticketsActive={shown}
+            hostedComposer={HostedComposer}
+          />
+        </MemoryRouter>
+      );
+      const view = render(home(true));
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => frame.focus());
+      act(() =>
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "s1",
+              method: "ui.v1.selection",
+              params: {
+                selection: {
+                  text: "Signups climbed",
+                  rect: { x: 10, y: 10, width: 40, height: 12 },
+                  occurrence: 1,
+                },
+              },
+              deadlineMs: 5_000,
+            },
+          }),
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
+      await waitFor(() => expect(lookups).toHaveBeenCalled());
+
+      // The viewer goes to Board, and back, before the lookup answers.
+      view.rerender(home(false));
+      view.rerender(home(true));
+      await act(async () => {
+        answerLookup(
+          new Response(JSON.stringify({ session_id: "conv_story", version: "v1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(useSpaceComposerDock.getState().open).toBe(false);
+      expect(screen.queryByTestId("hosted-composer")).toBeNull();
+      const apply = vi.fn((_quote: SpaceComposerQuote) => true);
+      renderHook(() => useSpaceComposerQuotes("conv_story", apply, "session_panel"));
+      expect(apply).not.toHaveBeenCalled();
     });
   });
 });

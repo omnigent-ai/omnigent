@@ -96,6 +96,13 @@ the default route. Inside Home, toolbar actions refresh the Space, toggle commen
 `/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
 Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
 Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role) when the project has no other editors and that session is the viewer's own and not shared. Delivery registers that session as the viewer's space session, replacing its earlier registration, so later actions from the Space's other surfaces also go to it, including after the Home link is removed or Factory is turned off.
+**Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
+selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
+closes it. That draft is the one the session's chat panel on the board keeps, not the session
+page's; a message the session still holds unsent comes back into it before the quote. A send that
+fails after it closed opens it again: a failed upload says **Open session to retry** (its Retry
+and Remove are in the session), and a failed text send says the message is back in the draft. A Space with no session opens New session with the quote, as from the Space's own page,
+and **Ask in side chat** opens the session.
 Inside Home, the Space may read this project's tickets (stage counts and a page of tickets) through
 its `tickets.read` capability; the host reads them as the viewer, shares identical reads for about
 5 seconds, and refuses a call that names no project when the Space is opened outside Home. Any Space with
@@ -110,9 +117,15 @@ page load, and Not now (closing the prompt) refuses that call and asks again on 
 When Spaces are on and the project has no other editors (no Edit or Manage grant to
 another user), the Lead offers a "<project name> overview" Space for the Home tab. It builds the
 Space when none is linked, declares `tickets.read` so the Space reads tickets live, publishes
-it, and asks the owner to link it through **⋯ → Home space**. Once `home_space_id` is set,
-the Lead keeps that Space current and doesn't replace it unless the owner asks. A shared
-project gets no Home space guidance from the Lead.
+it, and links it itself with `home_space_set`, then tells the owner in one sentence that the
+overview is on the Home tab. The tool is the Lead's own session only (whichever role routes
+events), for the project's owner: the Space must be the owner's, published and not a template,
+and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ → Home space**. Once
+`home_space_id` is set, the Lead keeps that Space current with new revisions and replaces it
+with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
+Space; it never deletes it. An open board without a Home space re-reads the project's settings
+on its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about
+30 seconds without a reload. A shared project gets no Home space guidance from the Lead.
 
 ## Driving it with the repro environment
 

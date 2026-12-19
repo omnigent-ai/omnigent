@@ -969,12 +969,12 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
             "home_session_id": ids["lead"],
         }
         # A lookup changes nothing: no write statement, and no stored byte. Its reads are the
-        # request's sign-in (3), the resolver's six (see tests/factory/test_home_router.py), and
-        # the router's eligibility check (2), which reuses the loaded conversation and project and
-        # reads its grants on a bounded scan.
+        # request's viewer/account reads (2), the resolver's six (see test_home_router.py), and
+        # the router's eligibility check (2), which reuses the loaded conversation and project
+        # and reads its grants on a bounded scan.
         reads = [s for s in statements if not s.startswith("PRAGMA")]
         assert [s for s in statements if is_write_statement(s)] == []
-        assert len(reads) == 11, len(reads)
+        assert len(reads) == 10, len(reads)
         # Every label read is restricted to the keys the lookup needs, never a whole-session scan.
         label_reads = [s for s in reads if "conversation_labels" in s]
         assert label_reads and all('"key" IN (' in s for s in label_reads), label_reads
@@ -997,7 +997,7 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
         assert not [s for s in statements if is_write_statement(s)]
         for table in ("projects", "project_shares", "project_identities"):
             assert len([s for s in reads if re.search(rf"\bFROM\s+{table}\b", s)]) == 1
-        assert len(reads) == 24, len(reads)
+        assert len(reads) == 23, len(reads)
         assert files_by_content(tmp_path / "spaces") == before
         # Reusing the project check never bypasses the session's own editor grants.
         share_session(db_uri, other, BOB, LEVEL_EDIT)

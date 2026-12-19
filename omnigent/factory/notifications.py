@@ -239,6 +239,8 @@ CANDIDATE_CURSORS_MAX = 1000
 LEVEL_CAPS = (LEVEL_READ, LEVEL_EDIT)
 #: The key under which a tool call's actor carries its session's cap, as a level number.
 LEVEL_CAP_ACTOR_KEY = "level_cap"
+#: Set by the MCP gateway only for a call whose turn-opening input it verified: its author.
+OPENER_PROOF_ACTOR_KEY = "opening_input_author"
 
 
 @dataclass(frozen=True)
