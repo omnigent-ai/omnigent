@@ -395,6 +395,17 @@ class SkillSummary(BaseModel):
     display_name: str | None = None
 
 
+class CatalogSkillSummary(SkillSummary):
+    """
+    A ``/v1/skills`` entry: a skill, or a command the harness CLI runs as typed.
+
+    :param kind: ``"command"`` for a claude-sdk ``.claude/commands`` entry, which
+        the composer sends as typed text; ``"skill"`` otherwise.
+    """
+
+    kind: Literal["skill", "command"] = "skill"
+
+
 class NativeReasoningEffortOption(BaseModel):
     """Reasoning-effort metadata advertised by a native model catalog."""
 

@@ -310,6 +310,7 @@ import {
   skillDisplayNames,
   skillMenuDescription,
   SlashCommandMenu,
+  splitHarnessCommands,
 } from "@/components/SlashCommandMenu";
 import { SlashModelMenu, slashModelOptionId } from "@/components/SlashModelMenu";
 import { useSlashModelArgument } from "@/hooks/useSlashModelArgument";
@@ -2463,18 +2464,25 @@ export function composerOffersClear(harness: string | null, info: ServerInfo | "
 
 /**
  * The vendor commands a session's composer menu offers: the harness's declared
- * passthrough commands, minus any name an offered built-in already answers.
+ * built-ins, then the commands discovered for its CLI (``kind: "command"``),
+ * minus any name an offered built-in already answers.
  *
  * :param declared: ``{"/name": description}`` from the harness catalog, if any.
  * :param builtins: The built-ins this session offers.
+ * :param discovered: The session's ``.claude/commands`` entries, e.g. ``{name: "deploy"}``.
  * :returns: The vendor rows, keyed by prefixed name.
  */
 export function vendorCommandsForSession(
   declared: Readonly<Record<string, string>> | undefined,
   builtins: Readonly<Record<string, string>>,
+  discovered: readonly SkillSummary[] = [],
 ): Record<string, string> {
-  if (declared === undefined) return {};
-  return Object.fromEntries(Object.entries(declared).filter(([name]) => !(name in builtins)));
+  const commands: Record<string, string> = { ...declared };
+  for (const command of discovered) {
+    const name = `/${command.name}`;
+    if (!(name in commands)) commands[name] = skillMenuDescription(command);
+  }
+  return Object.fromEntries(Object.entries(commands).filter(([name]) => !(name in builtins)));
 }
 
 /** Leave /rewind as text or a project skill on older servers. */
@@ -3414,8 +3422,9 @@ function ComposerImpl(
   const showCompact = isNativeWrapper || sessionHarness === "claude-sdk";
   const composerServerInfo = useServerInfo();
   const workflowsEnabled = isFeatureEnabled(composerServerInfo, "workflows");
-  const skills = useMemo(
-    () => filterWorkflowSkills(discoveredSkills, workflowsEnabled),
+  // The harness CLI's own commands are listed beside the built-ins and sent as typed text.
+  const { skills, commands: harnessCommands } = useMemo(
+    () => splitHarnessCommands(filterWorkflowSkills(discoveredSkills, workflowsEnabled)),
     [discoveredSkills, workflowsEnabled],
   );
   const showClear = composerOffersClear(sessionHarness, composerServerInfo);
@@ -3588,8 +3597,9 @@ function ComposerImpl(
       vendorCommandsForSession(
         sessionHarness === null ? undefined : harnessVendorCommands[sessionHarness],
         offeredBuiltinCommands,
+        harnessCommands,
       ),
-    [harnessVendorCommands, sessionHarness, offeredBuiltinCommands],
+    [harnessVendorCommands, sessionHarness, offeredBuiltinCommands, harnessCommands],
   );
   const menuSlashCommands = useMemo(
     () => ({

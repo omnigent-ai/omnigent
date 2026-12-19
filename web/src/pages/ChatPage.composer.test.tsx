@@ -1940,6 +1940,31 @@ describe("Composer vendor slash commands", () => {
     expect(onSendSlashCommand).not.toHaveBeenCalled();
   });
 
+  it("lists a discovered .claude/commands entry and sends it as typed text", () => {
+    const onSend = vi.fn();
+    const onSendSlashCommand = vi.fn();
+    setComposerState({
+      conversationId: "conv_sdk",
+      sessionHarness: "claude-sdk",
+      skills: [
+        { name: "deploy", description: "Deploy the branch", kind: "command" },
+        { name: "review", description: "Review skill" },
+      ],
+    });
+    renderWithTooltips(<Composer {...composerProps({ onSend, onSendSlashCommand })} />);
+    fireEvent.change(textarea(), { target: { value: "/dep" } });
+    fireEvent.click(screen.getByRole("button", { name: /^\/deploy\s*Deploy the branch$/ }));
+    expect(textarea().value).toBe("/deploy ");
+    fireEvent.change(textarea(), { target: { value: "/deploy prod" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend.mock.calls[0]?.[0]).toBe("/deploy prod");
+    expect(onSendSlashCommand).not.toHaveBeenCalled();
+    // A skill in the same catalog still runs as a skill.
+    fireEvent.change(textarea(), { target: { value: "/review now" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSendSlashCommand).toHaveBeenCalledWith("review", "now");
+  });
+
   it("offers no passthrough command for a harness that declares none", () => {
     setComposerState({ conversationId: "conv_codex", sessionHarness: "codex", skills: [] });
     renderWithTooltips(<Composer {...composerProps({ onSend: vi.fn() })} />);

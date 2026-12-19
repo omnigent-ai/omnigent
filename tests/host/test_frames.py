@@ -225,6 +225,12 @@ def test_import_local_frames_round_trip() -> None:
             agent_version="2",
             sub_agent_name="child",
             session_skills=["setup-project"],
+            passthrough_commands=True,
+        ),
+        HostSkillsResultFrame(
+            request_id="session",
+            status="ok",
+            skills=[{"name": "deploy", "description": "Deploy it", "kind": "command"}],
         ),
         HostSkillsResultFrame(request_id="session", status="ok", session_id="conv"),
         HostSkillsResultFrame(request_id="filtered", status="ok", agent_id="agent"),
@@ -245,6 +251,27 @@ def test_import_local_frames_round_trip() -> None:
 )
 def test_skills_frames_round_trip(frame: HostSkillsFrame | HostSkillsResultFrame) -> None:
     assert decode_host_frame(encode_host_frame(frame)) == frame
+
+
+def test_skills_frames_from_older_peers_carry_no_commands() -> None:
+    request = decode_host_frame(
+        json.dumps({"kind": "host.skills", "request_id": "r", "harness": "session", "path": "/w"})
+    )
+    assert isinstance(request, HostSkillsFrame)
+    assert request.passthrough_commands is False
+    # A kind this build doesn't know reads as a skill.
+    result = decode_host_frame(
+        json.dumps(
+            {
+                "kind": "host.skills_result",
+                "request_id": "r",
+                "status": "ok",
+                "skills": [{"name": "review", "description": "x", "kind": "macro"}],
+            }
+        )
+    )
+    assert isinstance(result, HostSkillsResultFrame)
+    assert result.skills == [{"name": "review", "description": "x"}]
 
 
 def test_skills_result_from_an_older_host_is_a_complete_catalog() -> None:

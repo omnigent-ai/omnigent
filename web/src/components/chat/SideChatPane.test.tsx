@@ -2956,6 +2956,22 @@ describe("side-chat slash commands", () => {
     },
   );
 
+  it("sends a harness CLI command as typed text, not as a skill", () => {
+    conversationRegistry
+      .acquire(childId)
+      .setState({ sessionHarness: "claude-sdk", sessionStatus: "idle" });
+    skillsFixture.current = {
+      skills: [{ name: "deploy", description: "Deploy", kind: "command" } as typeof review],
+      skillsStatus: "ready",
+    };
+    renderPane(<SideChatPane childId={childId} />);
+    typeSlash("/deploy prod");
+    expect(screen.queryByTestId("slash-menu-item-deploy")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Send side question" }));
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("prefers a multi-word skill over a built-in matching only its first word", () => {
     conversationRegistry
       .acquire(childId)

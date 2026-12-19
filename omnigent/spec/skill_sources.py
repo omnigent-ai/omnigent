@@ -360,6 +360,59 @@ def framework_skills(
     ]
 
 
+def _session_source_context(
+    spec: AgentSpec,
+    roots: tuple[Path, ...],
+    bundle_dir: Path | None,
+    warnings: list[str] | None,
+) -> tuple[SkillSourceContext, str | None]:
+    """The discovery context and canonical harness of a session's agent."""
+    from omnigent.harness_aliases import canonicalize_harness
+
+    harness = canonicalize_harness(spec.executor.harness_kind)
+    ctx = skill_source_context_from_env(
+        roots=roots,
+        harness=harness,
+        skills_filter=spec.skills_filter,
+        bundle_dir=bundle_dir,
+        warnings=warnings,
+    )
+    return ctx, harness
+
+
+def harness_passthrough_commands(ctx: SkillSourceContext, harness: str | None) -> list[SkillSpec]:
+    """
+    Commands the harness's own CLI runs from a typed message, for its composer menu.
+
+    claude-sdk's Claude Code loads the user and project ``.claude/commands``
+    itself, so the menu lists them to send as typed rather than as skills.
+    claude-native already lists them among its skills, which it sends as typed.
+
+    :param ctx: Discovery context of the session or directory.
+    :param harness: Harness id, canonical or alias, e.g. ``"claude-sdk"``.
+    :returns: The commands, personal before project, under ``skills_filter``.
+    """
+    from omnigent.harness_aliases import canonicalize_harness
+
+    if canonicalize_harness(harness) != "claude-sdk":
+        return []
+    # The SDK's CLI inherits the host environment, so it reads $CLAUDE_CONFIG_DIR too.
+    cli_ctx = replace(ctx, is_native=True)
+    return [command for command in _claude_code_commands(cli_ctx) if command.user_invocable]
+
+
+def session_passthrough_commands(
+    spec: AgentSpec,
+    roots: tuple[Path, ...],
+    bundle_dir: Path | None,
+    *,
+    warnings: list[str] | None = None,
+) -> list[SkillSpec]:
+    """:func:`harness_passthrough_commands` for a session's agent bundle."""
+    ctx, harness = _session_source_context(spec, roots, bundle_dir, warnings)
+    return harness_passthrough_commands(ctx, harness)
+
+
 def resolve_session_skills(
     spec: AgentSpec,
     roots: tuple[Path, ...],
@@ -371,19 +424,10 @@ def resolve_session_skills(
     session_skills: frozenset[str] = frozenset(),
 ) -> list[SkillSpec]:
     """Use identical precedence and filters for menu discovery and invocation."""
-    from omnigent.harness_aliases import canonicalize_harness
-
     merged = [s for s in spec.skills if s.user_invocable]
     seen = {s.name for s in spec.skills}
     seen_dirs = {s.skill_dir.resolve() for s in spec.skills if s.skill_dir is not None}
-    harness = canonicalize_harness(spec.executor.harness_kind)
-    ctx = skill_source_context_from_env(
-        roots=roots,
-        harness=harness,
-        skills_filter=spec.skills_filter,
-        bundle_dir=bundle_dir,
-        warnings=warnings,
-    )
+    ctx, harness = _session_source_context(spec, roots, bundle_dir, warnings)
     for skill in resolve_harness_skills(ctx, harness):
         if skill.name in seen:
             continue

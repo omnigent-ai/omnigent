@@ -1486,6 +1486,21 @@ describe("vendorCommandsForSession", () => {
   it("offers nothing for a harness that declares no commands", () => {
     expect(vendorCommandsForSession(undefined, {})).toEqual({});
   });
+
+  it("adds the discovered CLI commands after the declared ones", () => {
+    const discovered = [
+      { name: "deploy", description: "Deploy it", kind: "command" as const },
+      { name: "init", description: "Project init", kind: "command" as const },
+      { name: "compact", description: "Shadowed", kind: "command" as const },
+    ];
+    expect(
+      vendorCommandsForSession(
+        { "/init": "Initialize CLAUDE.md" },
+        { "/compact": "Compact" },
+        discovered,
+      ),
+    ).toEqual({ "/init": "Initialize CLAUDE.md", "/deploy": "Deploy it" });
+  });
 });
 
 describe("composer /clear and /rewind gating", () => {

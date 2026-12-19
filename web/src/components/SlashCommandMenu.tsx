@@ -148,6 +148,19 @@ export function skillDisplayNames(
 }
 
 /**
+ * Split a discovered catalog into skills, which run as skill events, and the
+ * harness CLI's own commands (`kind: "command"`), which are sent as typed text.
+ */
+export function splitHarnessCommands<T extends { name: string; kind?: string }>(
+  catalog: readonly T[],
+): { skills: T[]; commands: T[] } {
+  const skills: T[] = [];
+  const commands: T[] = [];
+  for (const entry of catalog) (entry.kind === "command" ? commands : skills).push(entry);
+  return { skills, commands };
+}
+
+/**
  * Inline menu text for a skill: its frontmatter display name, when that
  * differs from the typed command, ahead of the description. A skill in
  * `asd-ste100/` named "Simplified Technical English (ASD-STE100)" is typed

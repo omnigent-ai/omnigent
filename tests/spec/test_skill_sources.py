@@ -10,6 +10,7 @@ from omnigent.spec.skill_sources import (
     SkillSourceContext,
     _harness_family,
     framework_skills,
+    harness_passthrough_commands,
     resolve_harness_skills,
 )
 from omnigent.spec.types import AgentSpec, ToolGroupsConfig
@@ -1896,6 +1897,40 @@ def test_claude_native_lists_personal_and_project_commands(
     assert all(spec.skill_dir is None for spec in native.values())
     # The in-process SDK harness keeps its generic walk, which has no commands tier.
     assert resolve_harness_skills(ctx, "claude-sdk") == []
+
+
+def test_claude_sdk_lists_claude_commands_as_passthrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK's CLI loads personal and project ``.claude/commands``; other harnesses list none."""
+    home, workspace = _claude_workspace(tmp_path)
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    _write_plugin_command(
+        home / ".claude" / "commands", "team", "---\ndescription: Orchestrate a team\n---\nbody\n"
+    )
+    _write_plugin_command(workspace / ".claude" / "commands" / "ops", "deploy", "# Deploy\n")
+    _write_plugin_command(
+        workspace / ".claude" / "commands",
+        "hidden",
+        "---\ndescription: x\nuser-invocable: false\n---\nbody\n",
+    )
+
+    commands = harness_passthrough_commands(_ctx(workspace, home), "claude-sdk")
+    assert [(c.name, c.description) for c in commands] == [
+        ("team", "Orchestrate a team"),
+        ("ops:deploy", "Deploy"),
+    ]
+    assert harness_passthrough_commands(_ctx(workspace, home), "claude") == commands
+    for harness in ("claude-native", "codex", None):
+        assert harness_passthrough_commands(_ctx(workspace, home), harness) == []
+    assert (
+        harness_passthrough_commands(_ctx(workspace, home, skills_filter="none"), "claude-sdk")
+        == []
+    )
+    filtered = harness_passthrough_commands(
+        _ctx(workspace, home, skills_filter=["team"]), "claude-sdk"
+    )
+    assert [c.name for c in filtered] == ["team"]
 
 
 def test_claude_command_directory_with_skill_md_is_one_command(

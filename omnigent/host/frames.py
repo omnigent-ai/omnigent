@@ -1534,6 +1534,10 @@ class HostModelOptionsResultFrame:
     routable_models: list[str] = field(default_factory=list)
 
 
+# ``kind`` of a skills-result entry the harness CLI runs from a typed message.
+SKILL_KIND_COMMAND = "command"
+
+
 @dataclass
 class HostSkillsFrame:
     """Server → host: discover skills, optionally using a session's agent bundle."""
@@ -1551,6 +1555,9 @@ class HostSkillsFrame:
     # Framework skills the server offers this session, e.g. ["setup-project"]; sent only
     # to a host with CAP_SESSION_SKILLS.
     session_skills: list[str] = field(default_factory=list)
+    # Also list the harness CLI's own commands, as ``kind: "command"`` entries. Older
+    # servers leave it out, since they would drop the kind and route them as skills.
+    passthrough_commands: bool = False
 
 
 @dataclass
@@ -2858,6 +2865,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workflows_enabled": frame.workflows_enabled,
                 "session_triggers_enabled": frame.session_triggers_enabled,
                 "session_skills": frame.session_skills,
+                "passthrough_commands": frame.passthrough_commands,
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -3687,6 +3695,7 @@ def _decode_known_host_frame(
                 workflows_enabled=msg.get("workflows_enabled") is True,
                 session_triggers_enabled=msg.get("session_triggers_enabled") is True,
                 session_skills=_optional_str_list(msg, "session_skills"),
+                passthrough_commands=msg.get("passthrough_commands") is True,
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)
@@ -4560,6 +4569,9 @@ def _decode_skills_result(msg: _JsonObject) -> HostSkillsResultFrame:
         display_name = _optional_nullable_str(skill, "display_name")
         if display_name is not None:
             summary["display_name"] = display_name
+        # A command the harness CLI runs as typed; any other kind is a skill.
+        if skill.get("kind") == SKILL_KIND_COMMAND:
+            summary["kind"] = SKILL_KIND_COMMAND
         skills.append(summary)
     return HostSkillsResultFrame(
         request_id=_required_str(msg, "request_id"),
