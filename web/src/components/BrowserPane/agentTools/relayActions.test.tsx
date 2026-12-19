@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/nativeBridge", () => ({
   SESSION_HOST_PROTOCOL: 1,
+  SSH_PREVIEW_PROTOCOL: 1,
+  TRUSTED_REMOTE_PREVIEW_PROTOCOL: 1,
   isElectronShell: () => true,
   supportsBrowser: () => true,
   getHostIdentity: async () => ({ cliInstalled: true, hostId: "host_laptop" }),
@@ -26,7 +28,7 @@ import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/hooks/useBrowserTabs";
 import { AGENT_ACTION_EXPIRED_ERROR } from "./deadline";
 import { fakeMainTabs, type FakeMainTabs } from "./fakeMainTabs";
 import { writeBrowserAgentToolsEnabled } from "./preferences";
-import { dispatchAgentBrowserAction } from "./relayActions";
+import { dispatchAgentBrowserAction, macChromeToolsError } from "./relayActions";
 
 interface Result {
   ok: boolean;
@@ -185,6 +187,21 @@ describe("which tools run", () => {
     answer({ id, labels: { "omnigent.browser_agent_tools": "on" } });
     expect((await pressing).error).toContain("browser_press_key is turned off");
     expect(perform()).not.toHaveBeenCalled();
+  });
+
+  it("refuses a Mac Chrome action when the switch goes off while its session is looked up", async () => {
+    session("on");
+    let answer: (s: unknown) => void = () => {};
+    getSessionSlim.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const checking = macChromeToolsError(id, "press_key", { key: "Enter" }, Date.now() + 30_000);
+    writeBrowserAgentToolsEnabled(false);
+    answer({ id, labels: { "omnigent.browser_agent_tools": "on" } });
+    expect(await checking).toContain("browser_press_key is turned off");
   });
 });
 
@@ -583,7 +600,12 @@ describe("pages the session's host can't read", () => {
     const checks = perform().mock.calls.filter((c) => c[1] === "check_page");
     expect(checks.length).toBeGreaterThan(0);
     for (const call of checks) {
-      expect(call[3]).toEqual({ sessionHostProtocol: 1, sourceHostId: "source-host" });
+      expect(call[3]).toEqual({
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
+        sourceHostId: "source-host",
+      });
       // Listing changes no tab's policy.
       expect(call[2]).not.toHaveProperty("select");
     }
