@@ -128,6 +128,7 @@ from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
+    _INSTANCE_SCOPED_LABEL_PREFIXES,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
@@ -159,7 +160,10 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
+    STARTUP_FAILURE_DETAIL_LABEL_KEYS,
+    STARTUP_FAILURE_SETTLED_BY_LABEL,
     STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     STARTUP_WITHDRAWN,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
@@ -182,6 +186,7 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     SessionTodosUpdate,
     SpawnTreeUsage,
+    StartupAttemptSuperseded,
     family_pinned_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -232,6 +237,7 @@ _logger = logging.getLogger(__name__)
 
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
+_LABEL_KEY_BATCH_SIZE = 500
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
@@ -692,11 +698,30 @@ def _upsert_labels(
     # writer can overflow ``String(256)`` and raise ``DataError`` on
     # PostgreSQL. Creation paths prepare once before both persistence and
     # response construction; all other writers normalize at this boundary.
-    _upsert_prepared_labels(
-        session,
-        conversation_id,
-        _prepare_label_updates(updates),
-        updated_at,
+    prepared = _prepare_label_updates(updates)
+    clear_claim = (
+        prepared.get(STARTUP_LABEL) == "pending" and prepared.get(STARTUP_SETTLED_BY_LABEL) == ""
+    )
+    if clear_claim:
+        del prepared[STARTUP_SETTLED_BY_LABEL]
+    _upsert_prepared_labels(session, conversation_id, prepared, updated_at)
+    # Launch resets own cleanup. Saving an ordinary message writes ready
+    # only when startup is absent, so it has no failure to clear.
+    if prepared.get(STARTUP_LABEL) == "pending":
+        _clear_launch_failure(session, conversation_id, clear_claim=clear_claim)
+
+
+def _clear_launch_failure(session: Session, conversation_id: str, *, clear_claim: bool) -> None:
+    """Drop the previous attempt's details while holding the startup label lock."""
+    keys = STARTUP_FAILURE_DETAIL_LABEL_KEYS
+    if clear_claim:
+        keys = (*keys, STARTUP_SETTLED_BY_LABEL)
+    session.execute(
+        delete(SqlConversationLabel).where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id == conversation_id,
+            SqlConversationLabel.key.in_(keys),
+        )
     )
 
 
@@ -966,11 +991,25 @@ _SELECT_PENDING_INPUTS_TO_SETTLE = (
 )
 
 
+def _pending_inputs_to_settle(session: Session, conversation_id: str) -> list[SqlConversationItem]:
+    """Read at most one queue plus an overflow sentinel under the conversation lock."""
+    rows = list(
+        session.scalars(
+            _SELECT_PENDING_INPUTS_TO_SETTLE,
+            {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
+        )
+    )
+    if len(rows) > MAX_PENDING_INPUTS:
+        raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
+    return rows
+
+
 def _fetch_labels(
     session: Session,
     conversation_id: str,
     *,
     keys: tuple[str, ...] | None = None,
+    for_update: bool = False,
 ) -> dict[str, str]:
     """
     Load guardrails labels for a conversation, optionally restricted to exact keys.
@@ -982,6 +1021,7 @@ def _fetch_labels(
     :param session: The active SQLAlchemy session.
     :param conversation_id: Unique conversation identifier,
         e.g. ``"conv_abc123"``.
+    :param for_update: Lock the selected labels until the transaction ends.
     :returns: Mapping from label key to value (string-typed).
         Empty dict when no rows match.
     """
@@ -995,6 +1035,8 @@ def _fetch_labels(
     if keys is not None:
         statement = _SELECT_LABELS_WITH_KEYS
         params["keys"] = list(keys)
+    if for_update:
+        statement = statement.with_for_update()
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
         rows = session.execute(statement, params).tuples().all()
     return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
@@ -1555,6 +1597,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # own engine so a mixed-dialect split-DB (e.g. Postgres AP + SQLite
         # Omnigent) gets the correct lock strategy for each table group.
         self._supports_for_update = self._conv_engine.dialect.name != "sqlite"
+        self._supports_no_key_update = self._conv_engine.dialect.name == "postgresql"
         self._meta_supports_for_update = self._engine.dialect.name != "sqlite"
         # SQLite rowid is monotonically increasing absent deletions; it serves
         # as an insertion-ordered tiebreaker for timestamp ties. Note: without
@@ -1653,6 +1696,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         session: Session,
         conversation_id: str,
         label_keys: Sequence[str] = (),
+        *,
+        allow_key_share: bool = False,
     ) -> tuple[SqlConversation | None, dict[str, str]]:
         """
         Lock the conversation like :meth:`_lock_conversation` and load its row
@@ -1666,6 +1711,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         so a label committed while ``FOR UPDATE`` waited is not seen; callers
         that need it must re-read after locking.
 
+        :param allow_key_share: Use PostgreSQL's FOR NO KEY UPDATE when the
+            caller needs to exclude deletes but can allow key-share readers.
         :returns: The locked row (``None`` when it does not exist) and the
             requested labels that are set, keyed by label key.
         """
@@ -1689,7 +1736,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             .execution_options(populate_existing=True)
         )
         if self._supports_for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update(key_share=allow_key_share)
         else:
             self._lock_conversation(session, conversation_id)
         row = session.execute(stmt).first()
@@ -2964,13 +3011,63 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not updates:
             return
+        self._write_labels(conversation_id, updates, updated_at, settle_failure=False)
+
+    def settle_launch_failure(self, conversation_id: str, labels: dict[str, str]) -> bool:
+        if labels.get(STARTUP_LABEL) != "failed":
+            raise ValueError("Only a failed launch can fail pending inputs")
+        return self._write_labels(conversation_id, labels, None, settle_failure=True)
+
+    def _write_labels(
+        self,
+        conversation_id: str,
+        updates: dict[str, str],
+        updated_at: int | None,
+        *,
+        settle_failure: bool,
+    ) -> bool:
         stamp = updated_at if updated_at is not None else now_epoch()
         stable_updates = dict(updates)
 
-        def write(session: Session) -> None:
+        def write(session: Session) -> bool:
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
+            recording_failure = stable_updates.get(STARTUP_LABEL) == "failed" or not (
+                stable_updates.keys().isdisjoint(STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+            )
+            if recording_failure or stable_updates.get(STARTUP_LABEL) == "pending":
+                # Exclude deletion but allow a writer holding startup to take
+                # a PostgreSQL key share on the parent before we lock the labels.
+                row = session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update={"key_share": self._supports_no_key_update},
+                )
+                if row is None:
+                    raise ConversationNotFoundError(conversation_id)
+            elif closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
                 self._lock_conversation(session, conversation_id)
+            if recording_failure:
+                # Read after acquiring the parent lock so a reset that committed
+                # while we waited is visible. A missing claim identifies a create.
+                current = _fetch_labels(
+                    session,
+                    conversation_id,
+                    keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL),
+                    for_update=True,
+                )
+                state = current.get(STARTUP_LABEL)
+                claim = current.get(STARTUP_SETTLED_BY_LABEL)
+                if STARTUP_LABEL in stable_updates:
+                    if claim != stable_updates.get(STARTUP_SETTLED_BY_LABEL) or state not in (
+                        None,
+                        "pending",
+                        "failed",
+                    ):
+                        raise StartupAttemptSuperseded(conversation_id)
+                elif state != "failed" or (claim or "") != stable_updates.get(
+                    STARTUP_FAILURE_SETTLED_BY_LABEL
+                ):
+                    return False
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
                 if recovery is not None:
@@ -2978,8 +3075,72 @@ class SqlAlchemyConversationStore(ConversationStore):
                         session, conversation_id, replace(recovery, phase="stopped")
                     )
             _upsert_labels(session, conversation_id, stable_updates, stamp)
+            if not settle_failure:
+                return False
+            # The launch owns the locked startup labels until commit. Appends,
+            # delivery claims and resets all serialize on this conversation.
+            pending_keys = [
+                (row.id, row.created_at)
+                for row in _pending_inputs_to_settle(session, conversation_id)
+                if row.status == encode_item_status("in_progress")
+            ]
+            if not pending_keys:
+                return False
+            result = session.execute(
+                update(SqlConversationItem)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
+                        pending_keys
+                    ),
+                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.status == encode_item_status("in_progress"),
+                )
+                .values(status=encode_item_status("failed"))
+                .execution_options(synchronize_session=False)
+            )
+            return cast("CursorResult[Any]", result).rowcount > 0
 
-        run_write_transaction(self._conv_session_immediate, "set_labels", write)
+        operation = "settle_launch_failure" if settle_failure else "set_labels"
+        return run_write_transaction(self._conv_session_immediate, operation, write)
+
+    def restore_startup_failure(
+        self, conversation_id: str, labels: dict[str, str], *, expected_runner_id: str
+    ) -> bool:
+        """Restore a refused recovery's failure while locking its move claim."""
+        keys = (STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+        saved = {key: value for key, value in labels.items() if key in keys}
+        if saved.get(STARTUP_LABEL) != "failed":
+            raise ValueError("Only a failed startup can be restored")
+
+        def write(session: Session) -> bool:
+            meta = session.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            if meta is None or meta.runner_id != expected_runner_id:
+                return False
+            with self._profile_label_session(
+                session, operation="restore_startup_failure"
+            ) as label_session:
+                row, _ = self._lock_and_load_conversation(
+                    label_session, conversation_id, allow_key_share=self._supports_no_key_update
+                )
+                if row is None:
+                    raise ConversationNotFoundError(conversation_id)
+                label_session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(keys),
+                    )
+                )
+                _upsert_labels(label_session, conversation_id, saved, now_epoch())
+            return True
+
+        return run_write_transaction(self._session_immediate, "restore_startup_failure", write)
 
     def set_session_state(
         self,
@@ -4593,15 +4754,22 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> list[str]:
             self._lock_conversation(session, conversation_id)
-            rows = list(
-                session.scalars(
-                    _SELECT_PENDING_INPUTS_TO_SETTLE,
-                    {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
-                )
-            )
-            if len(rows) > MAX_PENDING_INPUTS:
-                raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
+            rows = _pending_inputs_to_settle(session, conversation_id)
             submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
+            label = None
+            if cancel or rows:
+                label = session.get(
+                    SqlConversationLabel,
+                    (current_workspace_id(), conversation_id, STARTUP_LABEL),
+                    with_for_update=cancel,
+                )
+            # An interrupt can arrive after the failure commits but before
+            # the launch has marked its undelivered inputs failed.
+            if cancel and label is not None and label.value == "failed":
+                for row in rows:
+                    if row.status == encode_item_status("in_progress"):
+                        row.status = encode_item_status("failed")
+                return submitted
             remaining = rows
             if cancel:
                 remaining = []
@@ -4610,12 +4778,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                         remaining.append(row)
                     else:
                         session.delete(row)
-            label = session.get(
-                SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
-            )
             if not remaining:
-                if label is not None:
-                    session.delete(label)
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(
+                            (STARTUP_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+                        ),
+                    )
+                )
             else:
                 cancelled = submitted and (
                     cancel or (label is not None and label.value == "cancelled")
@@ -4626,6 +4798,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     {STARTUP_LABEL: "cancelled" if cancelled else "ready"},
                     now_epoch(),
                 )
+                if label is not None and label.value == "failed":
+                    _clear_launch_failure(session, conversation_id, clear_claim=False)
             return submitted
 
         return run_write_transaction(self._conv_session_immediate, "settle_pending_inputs", write)
@@ -4704,6 +4878,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         previous = row.value if row is not None else None
         value = change.apply(previous)
+        if change.key == STARTUP_LABEL and value == "pending" and previous != value:
+            # A first prompt can race an ordinary ready write. Only a settled
+            # move relinquishes its claim when the prompt starts a new launch.
+            _upsert_prepared_labels(
+                session, conversation_id, {change.key: value}, now_epoch(), skip_pre_read=True
+            )
+            if previous in ("failed", STARTUP_WITHDRAWN):
+                _clear_launch_failure(session, conversation_id, clear_claim=True)
+            return
         if (
             row is None
             and value is not None
@@ -5072,6 +5255,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         delivery_claim: DeliveryClaim | None = None,
         label_change: LabelChange | None = None,
+        startup_failure_claim: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -5189,8 +5373,25 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Lock the conversation row to serialize position writes, loading
             # the row and scheduled-run labels used below in the same read.
             conv_row, scheduled_run_labels = self._lock_and_load_conversation(
-                session, conversation_id, activity_label_keys
+                session,
+                conversation_id,
+                activity_label_keys,
+                allow_key_share=startup_failure_claim is not None and self._supports_no_key_update,
             )
+            if startup_failure_claim is not None:
+                if conv_row is None:
+                    return []
+                current = _fetch_labels(
+                    session,
+                    conversation_id,
+                    keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL),
+                    for_update=True,
+                )
+                if (
+                    current.get(STARTUP_LABEL) != "failed"
+                    or current.get(STARTUP_SETTLED_BY_LABEL, "") != startup_failure_claim
+                ):
+                    return []
             if delivery_claim is not None:
                 # Lock order: destination conversation, then worker receipt label.
                 # Re-pinning locks only the label; it never locks the destination.
@@ -5719,7 +5920,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not keys:
             return {}
         with self._conv_session("read_labels_by_key") as session:
-            return _fetch_labels(session, conversation_id, keys=keys)
+            labels: dict[str, str] = {}
+            for batch in batched(keys, _LABEL_KEY_BATCH_SIZE):
+                labels.update(_fetch_labels(session, conversation_id, keys=batch))
+            return labels
 
     def arm_loop(self, conversation_id: str, timer_id: str) -> str | None:
         key = LOOP_TIMER_LABEL_KEY
@@ -9568,6 +9772,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 key: value
                 for key, value in source_labels.items()
                 if not key.startswith(PROFILE_LABEL_PREFIX)
+                if not key.startswith(_INSTANCE_SCOPED_LABEL_PREFIXES)
                 if key
                 not in {
                     PROJECT_IDENTITY_LABEL_KEY,
@@ -10024,12 +10229,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             ap_sess.execute(
-                delete(SqlConversationLabel).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(subtree_ids),
-                )
-            )
-            ap_sess.execute(
                 delete(SqlConversation).where(
                     SqlConversation.workspace_id == current_workspace_id(),
                     SqlConversation.id.in_(subtree_ids),
@@ -10037,6 +10236,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             ap_sess.delete(row)
+            # Failure writers lock the conversation before its labels. Delete
+            # and flush every conversation first so a waiting writer finds none.
+            ap_sess.flush()
+            ap_sess.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(subtree_ids),
+                )
+            )
             return subtree_ids, retained_tasks, deleted_labels
 
         def delete_metadata(

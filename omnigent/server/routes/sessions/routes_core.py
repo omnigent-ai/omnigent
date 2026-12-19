@@ -349,7 +349,9 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     ConversationNotFoundError,
     muted_label_key,
     pinned_label_key,
@@ -1462,10 +1464,13 @@ def register_core_routes(
             )
         startup = getattr(request.app.state, "startup_inputs", None)
         if startup is not None:
-            await _settled_write(
-                session_id, conversation_store.set_labels, session_id, {STARTUP_LABEL: "pending"}
-            )
-        managed_launches.begin(session_id)
+            labels = {STARTUP_LABEL: "pending"}
+            if held_runner_id is None:
+                labels[STARTUP_SETTLED_BY_LABEL] = ""
+            await _settled_write(session_id, conversation_store.set_labels, session_id, labels)
+        # A move registers before its claim; keep the entry its sends already await.
+        if held_runner_id is None:
+            managed_launches.begin(session_id)
         # Seed the launch-progress indicator before the background task
         # starts, so the first GET snapshot (the Web UI navigates to the
         # session page immediately after this 201) already carries the
@@ -1528,7 +1533,9 @@ def register_core_routes(
             sandbox_profiles=profile_catalog,
         )
 
-    async def _withdraw_managed_launch(request: Request, session_id: str, claim: str) -> None:
+    async def _withdraw_managed_launch(
+        request: Request, session_id: str, claim: str, *, restore_failure: bool
+    ) -> None:
         """
         Undo a launch registration that never started, so messages stop waiting on it.
 
@@ -1539,11 +1546,13 @@ def register_core_routes(
         :param request: The request that registered the launch.
         :param session_id: The session it was registered for.
         :param claim: The move's claim on the session's runner.
+        :param restore_failure: Whether rollback will restore the previous failed stage.
         """
         managed_launches = getattr(request.app.state, "managed_launches", None)
         if managed_launches is not None and managed_launches.get(session_id) is not None:
             managed_launches.finish(session_id)
-            _publish_sandbox_status(session_id, "ready")
+            if not restore_failure:
+                _publish_sandbox_status(session_id, "ready")
         startup = getattr(request.app.state, "startup_inputs", None)
         if startup is None:
             return
@@ -1588,6 +1597,10 @@ def register_core_routes(
                 "The session's runner changed. Reload and try again.",
                 code=ErrorCode.CONFLICT,
             ) from exc
+        managed_launches = getattr(request.app.state, "managed_launches", None)
+        if managed_launches is not None and managed_launches.get(conv.id) is not None:
+            managed_launches.finish(conv.id)
+            _publish_sandbox_status(conv.id, "ready")
         startup = getattr(request.app.state, "startup_inputs", None)
         if startup is not None:
             await startup.release_held_inputs(
@@ -1691,6 +1704,7 @@ def register_core_routes(
         workspace: str | None,
         git_branch: str | None,
         labels: dict[str, str] | None,
+        previous_failure: dict[str, str] | None,
         claim: str,
     ) -> None:
         """
@@ -1722,6 +1736,7 @@ def register_core_routes(
         :param workspace: Its working directory on that host, or ``None`` for an attach.
         :param git_branch: Its worktree branch there, or ``None``.
         :param labels: The sandbox labels the move removed, or ``None``.
+        :param previous_failure: Startup labels to restore after withdrawing this attempt.
         :param claim: The runner id the move claimed the session with.
         """
         try:
@@ -1770,7 +1785,44 @@ def register_core_routes(
                     extra={"session_id": session_id},
                 )
         if holds_claim:
-            await _withdraw_managed_launch(request, session_id, claim)
+            await _withdraw_managed_launch(
+                request, session_id, claim, restore_failure=previous_failure is not None
+            )
+            if previous_failure is not None:
+                try:
+                    restored_failure = await asyncio.to_thread(
+                        conversation_store.restore_startup_failure,
+                        session_id,
+                        previous_failure,
+                        expected_runner_id=claim,
+                    )
+                    if restored_failure:
+                        from omnigent.server.startup_inputs import failed_managed_launch_reason
+
+                        restored = await asyncio.to_thread(
+                            conversation_store.get_conversation,
+                            session_id,
+                            label_keys=(
+                                STARTUP_LABEL,
+                                STARTUP_SETTLED_BY_LABEL,
+                                *STARTUP_FAILURE_DETAIL_LABEL_KEYS,
+                            ),
+                        )
+                        if restored is not None and restored.runner_id == claim:
+                            _publish_sandbox_status(
+                                session_id,
+                                "failed",
+                                error=failed_managed_launch_reason(
+                                    dataclasses.replace(restored, runner_id=None)
+                                ),
+                            )
+                except Exception:  # Must not replace the refusal being raised.
+                    _logger.warning(
+                        "Could not restore session %s's startup failure after a refused sandbox move",
+                        session_id,
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
         try:
             current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if current is not None and current.runner_id == claim:
@@ -5049,6 +5101,11 @@ def register_core_routes(
                 )
         if body.labels:
             _reject_server_reserved_label_seed(body.labels)
+            # Stored spellings use the key column's collation, including MySQL aliases.
+            stored_labels = await asyncio.to_thread(
+                conversation_store.get_labels, session_id, tuple(body.labels)
+            )
+            _reject_server_reserved_label_seed(stored_labels)
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
@@ -7253,8 +7310,8 @@ def register_core_routes(
             )
         previous_host_id, previous_workspace = conv.host_id, conv.workspace
         host_store = getattr(request.app.state, "host_store", None)
+        managed_launches = getattr(request.app.state, "managed_launches", None)
         if attach:
-            managed_launches = getattr(request.app.state, "managed_launches", None)
             in_flight = managed_launches.get(session_id) if managed_launches is not None else None
             # Best effort: the tracker is per process, the claim below is the guard.
             if in_flight is not None and not in_flight.settled.is_set():
@@ -7378,6 +7435,15 @@ def register_core_routes(
                     code=ErrorCode.CONFLICT,
                 )
 
+        registered_launch = None
+        if managed_launches is not None:
+            in_flight = managed_launches.get(session_id)
+            if in_flight is not None and not in_flight.settled.is_set():
+                raise OmnigentError(
+                    "A sandbox is already starting for this session.", code=ErrorCode.CONFLICT
+                )
+            managed_launches.begin(session_id)
+            registered_launch = managed_launches.get(session_id)
         try:
             # Against the binding the checks above read, so a runner bound or a
             # host changed since, or a concurrent move, makes it fail.
@@ -7395,15 +7461,13 @@ def register_core_routes(
                     code=ErrorCode.CONFLICT,
                 ) from exc
             if getattr(request.app.state, "startup_inputs", None) is not None:
-                from omnigent.server.startup_inputs import STARTUP_LABEL
-
-                # An earlier startup's end state (withdrawn, failed, cancelled)
-                # would settle or hide messages held for this one.
+                # Stamp ownership on reset so even a delayed initial failure
+                # cannot settle this move while its launch is pending.
                 await _settled_write(
                     session_id,
                     conversation_store.set_labels,
                     session_id,
-                    {STARTUP_LABEL: "pending"},
+                    {STARTUP_LABEL: "pending", STARTUP_SETTLED_BY_LABEL: claim},
                 )
             # An earlier sandbox's repositories and host id would steer this
             # launch's relaunches and routing, so they leave with the old binding.
@@ -7427,15 +7491,26 @@ def register_core_routes(
 
             async def roll_back() -> None:
                 await _join_move_writes(session_id)
-                await _roll_back_sandbox_move(
-                    request,
-                    session_id,
-                    host_id=previous_host_id,
-                    workspace=previous_workspace,
-                    git_branch=conv.git_branch,
-                    labels=stale_labels,
-                    claim=claim,
-                )
+                try:
+                    await _roll_back_sandbox_move(
+                        request,
+                        session_id,
+                        host_id=previous_host_id,
+                        workspace=previous_workspace,
+                        git_branch=conv.git_branch,
+                        labels=stale_labels,
+                        previous_failure=conv.labels
+                        if conv.labels.get(STARTUP_LABEL) == "failed"
+                        else None,
+                        claim=claim,
+                    )
+                finally:
+                    if (
+                        managed_launches is not None
+                        and registered_launch is not None
+                        and managed_launches.get(session_id) is registered_launch
+                    ):
+                        managed_launches.finish(session_id)
 
             if isinstance(exc, asyncio.CancelledError):
                 # A cancelled request can't await its own cleanup, so it runs on.

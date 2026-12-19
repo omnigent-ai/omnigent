@@ -181,6 +181,8 @@ class ErrorCode:
         §Elicitation completion invariant.
     :cvar RUNNER_UNAVAILABLE: No online runner can serve the
         requested dispatch (HTTP 503).
+    :cvar MANAGED_LAUNCH_FAILED: The managed sandbox launch settled unsuccessfully
+        and requires an explicit placement choice (HTTP 409).
     :cvar HOST_OFFLINE: A native message found its session's user-run
         host offline, and the client said it keeps the message and sends it
         once the host reconnects (HTTP 503). Nothing was recorded.
@@ -268,6 +270,7 @@ class ErrorCode:
     STORED_CONTENT_UNREADABLE = "stored_content_unreadable"
     HARNESS_PROTOCOL_VIOLATION = "harness_protocol_violation"
     RUNNER_UNAVAILABLE = "runner_unavailable"
+    MANAGED_LAUNCH_FAILED = "managed_launch_failed"
     HOST_OFFLINE = "host_offline"
     SANDBOX_STARTING = "sandbox_starting"
     WRONG_REPLICA = "wrong_replica"
@@ -322,6 +325,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # can fix them; investigation needed in the harness wrap).
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: 500,
     ErrorCode.RUNNER_UNAVAILABLE: 503,
+    ErrorCode.MANAGED_LAUNCH_FAILED: 409,
     # 503 like RUNNER_UNAVAILABLE: the send succeeds once the host is back.
     ErrorCode.HOST_OFFLINE: 503,
     # 503 like HOST_OFFLINE: the resend succeeds once the sandbox is up.
@@ -389,6 +393,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # A valid request the caller cannot fix by retry or re-input; the
     # deployment/host must change.
     ErrorCode.RUNNER_UNAVAILABLE: ErrorCategory.CONFIG,
+    ErrorCode.MANAGED_LAUNCH_FAILED: ErrorCategory.CONFIG,
     # The human's own machine is asleep or disconnected.
     ErrorCode.HOST_OFFLINE: ErrorCategory.USER,
     # A provider launch condition, like RUNNER_UNAVAILABLE, not the user's machine.
@@ -443,6 +448,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorImpact.BLOCKING,
     # Launch-time hard stops: the task cannot start until the host/deploy changes.
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorImpact.BLOCKING,
+    ErrorCode.MANAGED_LAUNCH_FAILED: ErrorImpact.BLOCKING,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorImpact.BLOCKING,
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
@@ -498,6 +504,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
+    ErrorCode.MANAGED_LAUNCH_FAILED: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.SANDBOX_STARTING: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorPhase.RUNNER_LAUNCH,

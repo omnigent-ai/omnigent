@@ -1117,6 +1117,21 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
                 or entry.source.refresh_interval_seconds is not None
             ):
                 protect_credential_source(entry.source, policy, cwd=cwd)
+        for mtls_entry in policy.credential_proxy.mtls:
+            if mtls_entry.cert_file is not None:
+                protect_rotating_credential_source(
+                    CredentialSourceSpec(kind="file", path=mtls_entry.cert_file),
+                    policy,
+                    cwd=cwd,
+                )
+            if mtls_entry.key_file is not None:
+                protect_rotating_credential_source(
+                    CredentialSourceSpec(kind="file", path=mtls_entry.key_file),
+                    policy,
+                    cwd=cwd,
+                )
+            if mtls_entry.ca_file is not None:
+                protect_trust_anchor_source(mtls_entry.ca_file, policy)
     if policy.git_ssh:
         for binding in policy.git_ssh:
             for path in (binding.identity_file, binding.known_hosts_file):
@@ -1130,8 +1145,31 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     return policy
 
 
+def _assert_outside_writable_grants(path: Path, sandbox: SandboxPolicy, *, label: str) -> None:
+    """Reject *path* if it (or any ancestor) overlaps a sandbox write grant or is hard-linked."""
+    roots = tuple(root.resolve() for root in sandbox.write_roots)
+    files = tuple(allowed.resolve() for allowed in sandbox.write_files)
+    for component in (path, *path.parents):
+        for candidate in (component.absolute(), component.resolve()):
+            writable_grant = next(
+                (root for root in roots if candidate.is_relative_to(root)),
+                candidate if candidate in files else None,
+            )
+            if writable_grant is not None:
+                raise ValueError(
+                    f"{label} must stay outside sandbox-writable paths: "
+                    f"source {str(path)!r} conflicts with grant {str(writable_grant)!r}"
+                )
+    if path.exists() and not path.is_dir() and path.stat().st_nlink != 1:
+        raise ValueError(f"{label} must not be hard-linked")
+
+
 def protect_credential_source(
-    source: CredentialSourceSpec, sandbox: SandboxPolicy | None, *, cwd: Path | None = None
+    source: CredentialSourceSpec,
+    sandbox: SandboxPolicy | None,
+    *,
+    cwd: Path | None = None,
+    _resolved_read_roots: list[Path] | None = None,
 ) -> Path:
     """Validate private source placement and carry its canonical path into every launcher."""
     if sandbox is None or not sandbox.active:
@@ -1143,23 +1181,15 @@ def protect_credential_source(
     path = Path(source.path).expanduser()
     if not path.is_absolute():
         raise ValueError("refresh source must use an absolute path")
-    roots = tuple(root.resolve() for root in sandbox.write_roots)
-    files = tuple(allowed.resolve() for allowed in sandbox.write_files)
+    _assert_outside_writable_grants(path, sandbox, label="refresh source")
     read_roots = (
         *(root.resolve() for root in (sandbox.read_roots or [])),
         (cwd or Path.cwd()).resolve(),
     )
+    if _resolved_read_roots is not None:
+        _resolved_read_roots.extend(read_roots)
     for component in (path, *path.parents):
         for candidate in (component.absolute(), component.resolve()):
-            writable_grant = next(
-                (root for root in roots if candidate.is_relative_to(root)),
-                candidate if candidate in files else None,
-            )
-            if writable_grant is not None:
-                raise ValueError(
-                    "refresh source must stay outside sandbox-writable paths: "
-                    f"source {str(path)!r} conflicts with grant {str(writable_grant)!r}"
-                )
             readable_grant = next(
                 (root for root in read_roots if candidate.is_relative_to(root)), None
             )
@@ -1168,14 +1198,111 @@ def protect_credential_source(
                     "refresh source must stay outside sandbox-readable paths: "
                     f"source {str(path)!r} conflicts with grant {str(readable_grant)!r}"
                 )
-    if path.exists() and not path.is_dir() and path.stat().st_nlink != 1:
-        raise ValueError("refresh source must not be hard-linked")
     canonical = path.resolve()
     if sandbox.credential_source_paths is None:
         sandbox.credential_source_paths = []
     if canonical not in sandbox.credential_source_paths:
         sandbox.credential_source_paths.append(canonical)
     return canonical
+
+
+_BROAD_SYSTEM_ROOTS = frozenset(
+    {
+        Path("/"),
+        Path("/etc"),
+        Path("/opt"),
+        Path("/tmp"),
+        Path("/private"),
+        Path("/private/etc"),
+        Path("/private/tmp"),
+        Path("/private/var"),
+        Path("/private/var/folders"),
+        Path("/usr"),
+        Path("/var"),
+        Path("/Users"),
+        Path("/home"),
+    }
+)
+_OS_PLATFORM_SYMLINKS = frozenset({Path("/var"), Path("/tmp"), Path("/etc"), Path("/home")})
+
+
+def _find_symlink_rotation_root(path: Path) -> Path | None:
+    """Return the stable non-symlink ancestor covering a symlinked credential path, or None."""
+    parts = path.parts
+    if not parts:
+        return None
+    current = Path(parts[0])
+    symlink_parent: Path | None = None
+    for part in parts[1:]:
+        current = current / part
+        if current.is_symlink() and current not in _OS_PLATFORM_SYMLINKS:
+            symlink_parent = current.parent.resolve()
+            break
+    if symlink_parent is None:
+        return None
+    canonical_target = path.resolve()
+    return Path(os.path.commonpath([str(symlink_parent), str(canonical_target)]))
+
+
+def protect_rotating_credential_source(
+    source: CredentialSourceSpec, sandbox: SandboxPolicy | None, *, cwd: Path | None = None
+) -> tuple[Path, Path]:
+    """Protect a credential file that may rotate on disk while the sandbox is running.
+
+    For symlink-rotated paths (e.g. ``/opt/certs/current -> /opt/certs/v1``),
+    adds the dedicated non-symlink rotation directory (``/opt/certs``) to
+    :attr:`SandboxPolicy.credential_source_paths` so kernel profiles installed
+    at launch (Seatbelt) also deny future replacement files (``/opt/certs/v2``).
+    Returns ``(canonical_file, protected_boundary)``.
+    """
+    resolved_read_roots: list[Path] = []
+    canonical = protect_credential_source(
+        source, sandbox, cwd=cwd, _resolved_read_roots=resolved_read_roots
+    )
+    assert sandbox is not None and source.path is not None
+    raw_path = Path(source.path).expanduser()
+    rotation_root = _find_symlink_rotation_root(raw_path)
+    if rotation_root is None:
+        return canonical, canonical
+    broad_roots = {
+        *_BROAD_SYSTEM_ROOTS,
+        Path.home().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    }
+    if rotation_root in broad_roots:
+        raise ValueError(
+            "rotating credential symlink must live inside a dedicated directory "
+            f"outside broad system roots; got {str(rotation_root)!r}"
+        )
+    all_grants = (
+        *(root.resolve() for root in sandbox.write_roots),
+        *(allowed.resolve() for allowed in sandbox.write_files),
+        *resolved_read_roots,
+    )
+    for grant in all_grants:
+        if rotation_root.is_relative_to(grant) or grant.is_relative_to(rotation_root):
+            raise ValueError(
+                "rotating credential directory must stay outside sandbox grants: "
+                f"directory {str(rotation_root)!r} conflicts with grant {str(grant)!r}"
+            )
+    if sandbox.credential_source_paths is None:
+        sandbox.credential_source_paths = []
+    if rotation_root not in sandbox.credential_source_paths:
+        sandbox.credential_source_paths.append(rotation_root)
+    return canonical, rotation_root
+
+
+def protect_trust_anchor_source(ca_path: str, sandbox: SandboxPolicy | None) -> Path:
+    """Validate an upstream CA file stays outside sandbox-writable paths."""
+    if sandbox is None or not sandbox.active:
+        raise ValueError("mTLS CA validation requires an active sandbox policy")
+    if sandbox.backend_type not in _SPAWN_WRAP_BACKENDS:
+        raise ValueError("mTLS CA validation requires a filesystem-confined sandbox")
+    path = Path(ca_path).expanduser()
+    if not path.is_absolute():
+        raise ValueError("mTLS ca_file must use an absolute path")
+    _assert_outside_writable_grants(path, sandbox, label="mTLS ca_file")
+    return path.resolve()
 
 
 def containment_prefix(root: str | Path) -> str:

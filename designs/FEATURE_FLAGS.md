@@ -94,6 +94,7 @@ when people should be able to try it before it ramps;
 | `import_progress` | Off | Server | 0.34.0 | Local session imports from a host ask it for progress: a heartbeat every 10 s and a progress frame before each session, which the server streams as `{"event": "progress", "done", "total"}` lines, so the import shows how far it got and a silent host is noticed sooner. Read on each import request and as the host's frames arrive; turning it off sends the host `host.import_local_progress_stop`, which ends that import's heartbeats and its progress lines. Off, a host sends neither, and the stream has no progress lines. Server-only; not exposed to the frontend. |
 | `import_concurrent_saves` | Off | Server | 0.34.0 | Lets a local session import save up to the deployment's `import_save_concurrency` sessions at once, within an estimated memory bound (`create_app(import_save_concurrency=...)`, clamped to 1..32). Off, sessions save one at a time whatever is configured. Turning it off admits no new overlapping save while saves already running finish. Server-only; not exposed to the frontend. |
 | `import_skip_known` | Off | Server | 0.34.0 | A re-run of an interrupted local import probes the sessions it remembers against the store, at most 200 `LIMIT 1` probes, and a host that advertises `import_skip_known` leaves the ones still recorded unread. Off, the re-run reads every session and the server dedupes them, and the store is not probed for remembered ids. Server-only; not exposed to the frontend. |
+| `kms_envelope_writes` | Off | Server | 0.32.0 | Allows one `kms:GenerateDataKey` request per credential write over 4096 serialized bytes. Off rejects those writes before calling KMS. Reads do not depend on the flag. Server-only; see [rollout and rollback](#kms-envelope-writes). |
 
 At the review release, each flag must be removed by making the feature
 unconditional, removing the feature, or moving a genuinely permanent operator
@@ -178,6 +179,22 @@ finish or complete recovery, including any required resource cleanup. Disabling
 the flag stops startup recovery and deleted-task sweeps; clearing scheduling
 cursors does not resolve unfinished runs or remove their retained task rows.
 
+
+## KMS envelope writes
+
+1. **Reader release:** leave `kms_envelope_writes` out of `OMNIGENT_FEATURES`.
+   Older servers reject unknown flag names, even with a minus sign. During this
+   upgrade and rollback, writers keep the direct format and the 4096-byte cap.
+2. **Separate write rollout:** defer until the oldest supported reader and
+   rollback build for this database both support `kms-envelope-v1`. Grant
+   `kms:GenerateDataKey` on the credential key and enable `kms_envelope_writes`.
+   The cipher checks the serving flag provider on each oversized write. Servers
+   with the flag off can read rows written by servers with it on.
+3. **Rollback:** disable writes or return to the reader release. This does not
+   convert stored envelopes. Pre-reader builds see those accounts as disconnected
+   and are not rollback targets once envelopes exist. Oversized OAuth refreshes
+   also need writes enabled; a provider that rotates tokens may require reconnect
+   if the new grant cannot be saved.
 
 ## Spaces rollout
 

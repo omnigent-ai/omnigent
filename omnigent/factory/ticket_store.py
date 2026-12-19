@@ -18,6 +18,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Generic, TypeVar, cast
 
@@ -96,6 +97,7 @@ EVENT_KINDS: dict[str, int] = {
     "execution": 3,
     "output": 4,
     "ask": 5,
+    "ticket_approval": 6,
 }
 _EVENT_KIND_NAMES = {code: name for name, code in EVENT_KINDS.items()}
 
@@ -2240,13 +2242,19 @@ class SqlAlchemyProjectTicketStore:
                 latest[row.ticket_id] = _event(row, self._session_ids)
         return latest
 
-    def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
+    def latest_event(
+        self, project_id: str, ticket_id: str, kind: str, *, session: Session | None = None
+    ) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None or kind not in EVENT_KINDS:
             return None
-        with self._session("select_latest_ticket_event") as session:
-            row = session.execute(_latest_event_query(key, kind)).scalars().first()
+        with (
+            nullcontext(session)
+            if session is not None
+            else self._session("select_latest_ticket_event")
+        ) as read:
+            row = read.execute(_latest_event_query(key, kind)).scalars().first()
             return _event(row, self._session_ids) if row is not None else None
 
     def recent_events(
