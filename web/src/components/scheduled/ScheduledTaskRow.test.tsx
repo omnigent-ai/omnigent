@@ -5,7 +5,7 @@
 // object — no hook mocking needed. The ⋯ menu is a Radix dropdown; opening it
 // uses pointerDown on the trigger (matching the TasksPage tests).
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { factoryKeys } from "@/lib/factoryApi";
@@ -126,6 +126,20 @@ describe("next-run text (server-sourced, relative delta)", () => {
   it("renders NO next-run text when nextRunAt is null (paused / unarmed)", () => {
     renderRow(task({ nextRunAt: null }));
     expect(screen.queryByTestId("task-next-run")).toBeNull();
+  });
+});
+
+describe("Project chip", () => {
+  it("renders the resolved project's name and emoji", () => {
+    renderRow(task({ projectId: "p_a" }), { project: { name: "Project A", icon: "📊" } });
+    const chip = screen.getByTestId("task-project-chip");
+    expect(chip).toHaveTextContent("Project A");
+    expect(within(chip).getByTestId("project-icon")).toHaveTextContent("📊");
+  });
+
+  it("renders no chip without a resolved project", () => {
+    renderRow(task({ projectId: "deleted" }));
+    expect(screen.queryByTestId("task-project-chip")).toBeNull();
   });
 });
 
