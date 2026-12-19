@@ -45,7 +45,7 @@ async def _drive(rig: ManagedReplicas) -> None:
     evidence = Path(os.environ.get("OMNIGENT_DEMO_DIR", str(rig.logs / "sibling-evidence")))
     evidence.mkdir(parents=True, exist_ok=True)
     async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
-        agents = (await client.get(f"{rig.a}/v1/agents")).json()["data"]
+        agents = (await client.get(f"{rig.a}/v1/agents", params={"limit": 100})).json()["data"]
         agent_id = next(agent["id"] for agent in agents if agent["name"] == "routing_probe")
         response = await client.post(
             f"{rig.ingress}/v1/sessions",

@@ -163,7 +163,7 @@ def _seed_board(
     _ok(client.put(f"/v1/projects/{project_id}/factory", json={"enabled": True}))
     agent_id = next(
         agent["id"]
-        for agent in _ok(client.get("/v1/agents"))["data"]
+        for agent in _ok(client.get("/v1/agents", params={"limit": 100}))["data"]
         if agent["name"] == "board-card-agent"
     )
     sessions = [
