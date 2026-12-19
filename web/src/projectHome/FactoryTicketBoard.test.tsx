@@ -10392,6 +10392,22 @@ describe("Factory board retained state", () => {
       "Question for you",
       mine,
     );
+    fireEvent.click(card);
+    expect(card).toHaveAttribute("aria-current", "true");
+    expect(card).toHaveClass("bg-muted");
+    expect(mine).not.toHaveAttribute("aria-current");
+    expect(mine).toHaveClass(
+      "border-brand-accent/60!",
+      "bg-brand-accent/5!",
+      "ring-brand-accent/15",
+    );
+    fireEvent.click(mine);
+    expect(mine).toHaveAttribute("aria-current", "true");
+    expect(mine).toHaveClass(
+      "border-brand-accent/60!",
+      "bg-brand-accent/5!",
+      "ring-brand-accent/15",
+    );
   });
 
   it("truncates a long panel label and exposes its full text on keyboard focus", async () => {
