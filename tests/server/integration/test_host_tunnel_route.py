@@ -614,6 +614,114 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
         await comm.wait(timeout=budget(2.0))
 
 
+def _raise_runtime_error() -> float:
+    raise RuntimeError("configuration unavailable")
+
+
+@pytest.mark.parametrize(
+    ("hook", "expected"),
+    [
+        (None, 30.0),
+        (lambda: 12.5, 12.5),
+        (lambda: "7", 7.0),
+        (lambda: 0, 30.0),
+        (lambda: -5, 30.0),
+        (lambda: math.inf, 30.0),
+        (lambda: math.nan, 30.0),
+        (lambda: "fast", 30.0),
+        (_raise_runtime_error, 30.0),
+    ],
+    ids=["unset", "valid", "numeric-string", "zero", "negative", "inf", "nan", "text", "raises"],
+)
+def test_host_ping_interval_hook_falls_back_on_invalid_values(
+    hook: Callable[[], Any] | None, expected: float
+) -> None:
+    from omnigent.server.routes.host_tunnel import host_ping_interval_s
+
+    state = SimpleNamespace() if hook is None else SimpleNamespace(host_ping_interval_s=hook)
+    assert host_ping_interval_s(state) == expected
+
+
+async def test_host_tunnel_ping_hook_drives_cadence_and_timeout(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
+    from omnigent.server import host_registry
+
+    # The module default stays at 30 s; only the hook can make the test this fast.
+    monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 3)
+    caplog.set_level(logging.INFO, logger=tunnel_mod.__name__)
+    app, registry, _store = host_app
+    app.state.host_ping_interval_s = lambda: 0.02
+    monotonic_now = time.monotonic()
+    frozen_clock = SimpleNamespace(time=time.time, monotonic=lambda: monotonic_now)
+    monkeypatch.setattr(tunnel_mod, "time", frozen_clock)
+    monkeypatch.setattr(host_registry, "time", frozen_clock)
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-hooked")
+    silence_started = False
+    try:
+        async with asyncio.timeout(budget(2.0)):
+            while True:
+                message = await comm.receive_output(timeout=budget(2.0))
+                if (
+                    not silence_started
+                    and message["type"] == "websocket.send"
+                    and isinstance(decode_frame(message["text"]), PingFrame)
+                ):
+                    # Silent for longer than the hooked window (3 x 0.02 s).
+                    monotonic_now += 0.061
+                    silence_started = True
+                if message["type"] == "websocket.close":
+                    assert message["code"] == 4003
+                    assert message["reason"] == "ping timeout"
+                    break
+        await comm.wait(timeout=budget(2.0))
+        (timeout,) = [
+            r.attributes
+            for r in caplog.records
+            if getattr(r, "event_name", None) == "host_ping_timeout"
+        ]
+        # The timeout reports the cadence the hook set, not the module default.
+        assert timeout["app_ping_interval_s"] == 0.02
+        assert timeout["app_silence_timeout_s"] == pytest.approx(0.06)
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(2.0))
+
+
+async def test_host_tunnel_raising_ping_hook_keeps_pinging(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
+    monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 100_000)
+    app, registry, _store = host_app
+    app.state.host_ping_interval_s = _raise_runtime_error
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-raising-hook")
+    pings = 0
+    try:
+        async with asyncio.timeout(budget(2.0)):
+            while pings < 2:
+                message = await comm.receive_output(timeout=budget(2.0))
+                assert message["type"] != "websocket.close"
+                if message["type"] == "websocket.send" and isinstance(
+                    decode_frame(message["text"]), PingFrame
+                ):
+                    pings += 1
+        assert registry.get(_HOST_ID) is not None
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(2.0))
+
+
 async def test_host_close_retains_blocked_send_before_cleanup(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     monkeypatch: pytest.MonkeyPatch,

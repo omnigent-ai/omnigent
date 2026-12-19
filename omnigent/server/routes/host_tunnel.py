@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
+import math
 import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
@@ -133,6 +134,37 @@ _logger = logging.getLogger(__name__)
 SUPPORTED_FRAME_PROTOCOL_MAJOR = 1
 PING_INTERVAL_S = 30.0
 PING_MISS_THRESHOLD = 3
+
+
+def host_ping_interval_s(app_state: object) -> float:
+    """The host tunnel's ping cadence, from the optional ``host_ping_interval_s`` hook.
+
+    A deployment may set ``app.state.host_ping_interval_s`` to a callable returning
+    seconds. It is read on every ping, so a change applies without a restart. A hook
+    that raises, or returns a value that is not a positive finite number, falls back
+    to ``PING_INTERVAL_S``: a zero or negative interval would close healthy tunnels,
+    and an infinite or NaN one would stop the ping timeout. A host is declared dead
+    after ``PING_MISS_THRESHOLD`` silent intervals, so a deployment that raises the
+    interval must also widen whatever host-liveness window it applies, or hosts that
+    are still connected can look offline.
+
+    :param app_state: The app's ``state``, e.g. ``ws.app.state``.
+    :returns: The interval in seconds, e.g. ``30.0``.
+    """
+    interval_fn = getattr(app_state, "host_ping_interval_s", None)
+    if interval_fn is None:
+        return PING_INTERVAL_S
+    try:
+        interval_s = float(interval_fn())
+    except Exception:  # A deployment hook must not stop the ping loop.
+        _logger.warning("host_ping_interval_s raised; using the default", exc_info=True)
+        return PING_INTERVAL_S
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        _logger.warning("host_ping_interval_s returned %r; using the default", interval_s)
+        return PING_INTERVAL_S
+    return interval_s
+
+
 _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
 # Per phase: persistence/workers, diagnostics and notification total at most 15s.
 _DISCONNECT_CLEANUP_TIMEOUT_S = 5.0
@@ -557,10 +589,11 @@ def create_host_tunnel_router(
                     )
                 )
             stage = "connected"
+            ping_interval_s = host_ping_interval_s(ws.app.state)
             conn.diagnostics.settings.update(
                 tunnel_side="server",
-                app_ping_interval_s=PING_INTERVAL_S,
-                app_silence_timeout_s=PING_INTERVAL_S * PING_MISS_THRESHOLD,
+                app_ping_interval_s=ping_interval_s,
+                app_silence_timeout_s=ping_interval_s * PING_MISS_THRESHOLD,
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             conn.diagnostics.frame_received()
@@ -1748,7 +1781,7 @@ async def _ping_loop(
     host_id: str,
     heartbeat_requested: asyncio.Event,
 ) -> None:
-    """Send pings every PING_INTERVAL_S; declare dead after misses.
+    """Send pings every ping interval; declare dead after misses.
 
     Heartbeat persistence is signalled to a separate connection-owned worker,
     so a slow or failing store cannot delay application pings or tear down the
@@ -1761,9 +1794,15 @@ async def _ping_loop(
     :param heartbeat_requested: Event consumed by the heartbeat writer.
     """
     while True:
-        await asyncio.sleep(PING_INTERVAL_S)
+        ping_interval_s = host_ping_interval_s(ws.app.state)
+        # Timeout diagnostics report the cadence this tick actually uses.
+        conn.diagnostics.settings.update(
+            app_ping_interval_s=ping_interval_s,
+            app_silence_timeout_s=ping_interval_s * PING_MISS_THRESHOLD,
+        )
+        await asyncio.sleep(ping_interval_s)
         elapsed = time.monotonic() - conn.last_frame_monotonic
-        if elapsed > PING_INTERVAL_S * PING_MISS_THRESHOLD:
+        if elapsed > ping_interval_s * PING_MISS_THRESHOLD:
             conn.close_requested_code = 4003
             conn.close_requested_reason = "ping timeout"
             # A sleeping or offline machine is expected; a stall of this
