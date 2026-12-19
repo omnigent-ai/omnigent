@@ -135,7 +135,11 @@ class HttpTurnDelivery(_HttpPlaneClient):
                             return True
                         if response.status_code == 422:
                             _logger.error("Turn delivery request was refused as invalid")
-                        return False if error.delivery_refused else None
+                        return (
+                            False
+                            if response.status_code == 404 or error.delivery_refused
+                            else None
+                        )
                     if response.status_code == 503 and attempt == 0:
                         continue
                     return None

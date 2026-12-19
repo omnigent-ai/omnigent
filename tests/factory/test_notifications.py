@@ -3594,13 +3594,20 @@ async def test_a_stale_refusal_preserves_the_other_owners_accepted_route(board: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [409, 422])
-async def test_old_sink_conflicts_do_not_deliver_to_fallback(board: _Board, status: int) -> None:
+@pytest.mark.parametrize("status", [404, 409, 422])
+async def test_old_sink_responses_preserve_delivery_and_fallback_outcomes(
+    board: _Board, status: int
+) -> None:
     from omnigent.planes.api import PLANE_API_HEADER, PLANE_API_VERSION
     from omnigent.planes.http_client import HttpTurnDelivery
 
     project = board.project()
-    lead = board.lead(project)
+    lead = board.conversations.create_conversation(
+        project_id=project.id,
+        agent_id=uuid.uuid4().hex,
+        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+    ).id
+    board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, lead)
     responder = board.session(project)
     ticket = board.ticket(project, responder)
     board.comment(project, ticket, "Please continue")
@@ -3608,10 +3615,15 @@ async def test_old_sink_conflicts_do_not_deliver_to_fallback(board: _Board, stat
 
     def old_sink(request):
         attempts.append((request.url.path, json.loads(request.content)["stable_id"]))
+        if lead in request.url.path:
+            return httpx.Response(200, json={"result": "saved"})
         return httpx.Response(
             status,
             headers={PLANE_API_HEADER: PLANE_API_VERSION},
-            json={"code": "conflict" if status == 409 else "invalid", "message": "Input exists"},
+            json={
+                "code": {404: "gone", 409: "conflict", 422: "invalid"}[status],
+                "message": "Refused",
+            },
         )
 
     transport = HttpTurnDelivery(token="example-token", transport=httpx.MockTransport(old_sink))
@@ -3634,11 +3646,16 @@ async def test_old_sink_conflicts_do_not_deliver_to_fallback(board: _Board, stat
         await worker.run_pass()
         await worker.run_pass()
         assert len(attempts) == (1 if status == 409 else 2)
-        assert len(set(attempts)) == 1
         assert responder in attempts[0][0] and lead not in attempts[0][0]
-        assert board.states(project, ticket) == [
-            NOTIFICATION_AWAITING_WORKER if status == 409 else NOTIFICATION_HANDOFF_PENDING
-        ]
+        if status == 404:
+            assert board.conversations.get_conversation(responder).agent_id is None
+            assert lead in attempts[1][0] and responder not in attempts[1][0]
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+        else:
+            assert len(set(attempts)) == 1
+            assert board.states(project, ticket) == [
+                NOTIFICATION_AWAITING_WORKER if status == 409 else NOTIFICATION_HANDOFF_PENDING
+            ]
     finally:
         await transport.aclose()
 

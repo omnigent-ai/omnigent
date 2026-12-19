@@ -70,7 +70,6 @@ FIXTURE_HASHES = {
     "target,expected,status,pending_count",
     [
         ("local", True, 200, 1),
-        ("long-author", False, 422, 0),
         ("remote", True, 200, 0),
         ("collision-text", True, 409, 1),
         ("collision-author", True, 409, 0),
@@ -124,8 +123,7 @@ async def test_delivery_acceptance_grid(
         app.state.session_inputs = inputs
         app.state.tunnel_registry = (
             {"plane-runner": object()}
-            if target
-            in ("local", "long-author", "other-project", "archived", "closed", "no-agent")
+            if target in ("local", "other-project", "archived", "closed", "no-agent")
             else {}
         )
         SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
@@ -135,7 +133,7 @@ async def test_delivery_acceptance_grid(
             project_id=PROJECT if target != "other-project" else "b" * 32,
             stable_id="c" * 32,
             text="x" * 65_537 if target == "local" else "A saved turn",
-            user_id={"local": "u" * 128, "long-author": "u" * 129}.get(target),
+            user_id="u" * 128 if target == "local" else None,
             automatic="ticket_update",
             label_keys=() if target == "closed" else None,
         )
@@ -175,6 +173,9 @@ async def test_delivery_acceptance_grid(
                 assert store.list_pending_inputs(conv.id) == []
                 return
             for attempt in range(2):
+                if target == "local" and attempt:
+                    request = request.model_copy(update={"user_id": "u" * 129})
+                    expected, status = False, 422
                 with recorded_statements(db_uri) as queries:
                     assert await delivery.deliver(session_id, request) is expected
                 if source is not None:
@@ -315,7 +316,7 @@ async def test_delivery_acceptance_grid(
             assert len(pending) == pending_count
             if pending:
                 assert pending[0].id == request.stable_id
-                assert pending[0].created_by == request.user_id
+                assert pending[0].created_by == ("u" * 128 if target == "local" else None)
                 assert pending[0].data.startup_options.automatic == "ticket_update"
             if target == "lost-claim":
                 store.set_labels(source.id, {STUCK_NOTIFIED_LABEL_KEY: pin})
@@ -324,12 +325,9 @@ async def test_delivery_acceptance_grid(
                 assert store.get_labels(source.id, (STUCK_NOTIFIED_LABEL_KEY,)) == {
                     STUCK_NOTIFIED_LABEL_KEY: request.stable_id
                 }
-            if target == "remote":
-                from omnigent.db.db_models import SqlConversationLabel
-
+            if target == "remote" and form == "http":
                 key = receipt_bucket(request.stable_id)
-                with store._conv_session("read_private_receipt") as session:
-                    assert session.get(SqlConversationLabel, (WORKSPACE, conv.id, key)) is not None
+                assert store.factory_delivery_saved(conv.id, request.stable_id)
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url="http://test"
                 ) as client:
@@ -337,8 +335,7 @@ async def test_delivery_acceptance_grid(
                 assert response.status_code == 200, response.text
                 assert key not in response.json()["labels"]
                 fork = store.fork_conversation(conv.id)
-                with store._conv_session("read_fork_receipt") as session:
-                    assert session.get(SqlConversationLabel, (WORKSPACE, fork.id, key)) is None
+                assert not store.factory_delivery_saved(fork.id, request.stable_id)
             if form == "http":
                 await delivery.aclose()
         finally:
@@ -490,10 +487,11 @@ async def test_golden_requests_and_replies(
         ("bare-422", None, 1),
         ("unknown-route", None, 1),
         ("foreign-version", None, 1),
+        ("future-minor", False, 1),
         (503, None, 2),
         (401, None, 1),
         (403, None, 1),
-        (404, None, 1),
+        (404, False, 1),
         (409, True, 1),
         (422, None, 1),
         ("invalid-reply", None, 1),
@@ -534,10 +532,16 @@ async def test_transport_outcomes_are_bounded(
             )
         if failure == "bare-422":
             return httpx.Response(422, json={"code": "invalid", "message": "test"})
-        if failure in ("unknown-route", "foreign-version"):
+        if failure in ("unknown-route", "foreign-version", "future-minor"):
             return httpx.Response(
                 404,
-                headers={"X-Omnigent-Plane-Api": "2.0" if failure == "foreign-version" else "1.0"},
+                headers={
+                    "X-Omnigent-Plane-Api": "2.0"
+                    if failure == "foreign-version"
+                    else "1.99"
+                    if failure == "future-minor"
+                    else "1.0"
+                },
                 json={
                     "code": "not_found" if failure == "unknown-route" else "gone",
                     "message": "test",
