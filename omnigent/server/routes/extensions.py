@@ -37,6 +37,20 @@ class ExtensionPrimaryNavigationResponse(BaseModel):
     when: str | None
 
 
+class ExtensionAutomationTemplateResponse(BaseModel):
+    """One Suggested automation template contribution."""
+
+    id: str
+    title: str
+    description: str
+    name: str | None
+    prompt: str
+    schedule: str | None
+    needs: str | None
+    icon: str | None
+    order: int
+
+
 class ExtensionBrowserBundleResponse(BaseModel):
     """Opaque browser-bundle availability and content-addressed asset URLs."""
 
@@ -60,6 +74,8 @@ class ExtensionResponse(BaseModel):
     permissions: list[str]
     pages: list[ExtensionPageResponse]
     primary_navigation: list[ExtensionPrimaryNavigationResponse]
+    automation_templates: list[ExtensionAutomationTemplateResponse]
+    hidden_automation_templates: list[str]
     browser: ExtensionBrowserBundleResponse
 
 
@@ -124,6 +140,29 @@ def _serialize_manifest(
             for item in sorted(manifest.primary_navigation, key=lambda item: (item.order, item.id))
         ]
     )
+    automation_templates = (
+        []
+        if unavailable
+        else [
+            ExtensionAutomationTemplateResponse(
+                id=item.id,
+                title=item.title,
+                description=item.description,
+                name=item.name,
+                prompt=item.prompt,
+                schedule=item.schedule,
+                needs=item.needs,
+                icon=item.icon,
+                order=item.order,
+            )
+            for item in sorted(
+                manifest.automation_templates, key=lambda item: (item.order, item.id)
+            )
+        ]
+    )
+    hidden_automation_templates = (
+        [] if unavailable else sorted(manifest.hidden_automation_templates)
+    )
     return ExtensionResponse(
         id=manifest.id,
         display_name=manifest.display_name,
@@ -134,6 +173,8 @@ def _serialize_manifest(
         permissions=sorted(permission.value for permission in manifest.permissions),
         pages=pages,
         primary_navigation=navigation,
+        automation_templates=automation_templates,
+        hidden_automation_templates=hidden_automation_templates,
         browser=ExtensionBrowserBundleResponse(
             declared=manifest.entrypoints.browser is not None,
             has_styles=manifest.entrypoints.browser_css is not None,

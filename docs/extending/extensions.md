@@ -28,6 +28,11 @@ trusted Python package -> validated manifest -> server catalog
 - `pages`: one-segment routes under `/extensions/{extension_id}/{route}`.
 - `primary_navigation`: links rendered in the extension-owned slot between
   Inbox and Usage. `order` sorts only within that slot.
+- `automation_templates`: suggested automation cards shown on the Automations
+  page that prefill the create-automation dialog (no browser bundle required).
+- `hidden_automation_templates`: built-in suggested automation template IDs
+  (`jira`, `slack`, `github`, `linear`, `pagerduty`, `google_calendar`) to hide
+  from the Suggested gallery.
 
 Command metadata, activation events, and `when` expressions are validated and
 reserved but are not executed or evaluated in V1. Arbitrary React components,
