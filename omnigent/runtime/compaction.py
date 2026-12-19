@@ -242,6 +242,49 @@ def _clear_tool_results(
     return messages
 
 
+def crosses_compaction_threshold(prompt_tokens: int, context_window: int) -> bool:
+    """
+    Whether a provider-reported prompt size has reached the default trigger.
+
+    :param prompt_tokens: Input tokens the provider billed for the last
+        request, e.g. ``840000``.
+    :param context_window: The model's context window, e.g. ``1048576``.
+    :returns: ``True`` at or above ``_DEFAULT_TRIGGER_THRESHOLD`` of the window.
+    """
+    return context_window > 0 and prompt_tokens >= context_window * _DEFAULT_TRIGGER_THRESHOLD
+
+
+def clear_stale_tool_results(
+    items: list[dict[str, Any]],
+    *,
+    recent_window: int = _DEFAULT_RECENT_WINDOW,
+) -> None:
+    """
+    Apply Layer 1 tool-result clearing to Responses API input items.
+
+    For harnesses that hold their own item history (e.g. the OpenAI Agents
+    SDK) rather than :class:`ConversationItem` history. The recent window
+    counts one group per assistant message or ``function_call`` item, the
+    same grouping as :func:`_find_recent_boundary`.
+
+    :param items: Model input items, modified in place, e.g. ``[{"type":
+        "function_call_output", "call_id": "c1", "output": "..."}]``.
+    :param recent_window: LLM response groups to protect, e.g. ``5``.
+    """
+    # Like _find_recent_boundary: a non-positive window protects nothing.
+    if recent_window <= 0:
+        _clear_tool_results(items, len(items))
+        return
+    groups_seen = 0
+    for index in range(len(items) - 1, -1, -1):
+        item = items[index]
+        if item.get("type") == "function_call" or item.get("role") == "assistant":
+            groups_seen += 1
+            if groups_seen >= recent_window:
+                _clear_tool_results(items, index)
+                return
+
+
 def _clear_binary_content(
     messages: list[dict[str, Any]],
     protect_from: int,

@@ -709,10 +709,12 @@ async def test_context_overflow_gemini_pattern(
 ) -> None:
     """
     Gemini overflow error raises ContextWindowExceededError with
-    correct token counts extracted.
+    correct token counts extracted. Wording variants are covered in test_errors.py.
     """
     gemini_body = (
-        "input token count (1100000) exceeds the maximum number of tokens allowed (1048576)"
+        "[{'error': {'code': 400, 'message': 'The input token count exceeds the maximum "
+        "number of tokens allowed (1048576); input token count: 1051200.', "
+        "'status': 'INVALID_ARGUMENT'}}]"
     )
     http_400 = httpx.HTTPStatusError(
         "overflow",
@@ -734,8 +736,8 @@ async def test_context_overflow_gemini_pattern(
     assert exc_info.value.max_context_tokens == 1048576, (
         f"Expected max=1048576, got {exc_info.value.max_context_tokens}."
     )
-    assert exc_info.value.actual_tokens == 1100000, (
-        f"Expected actual=1100000, got {exc_info.value.actual_tokens}."
+    assert exc_info.value.actual_tokens == 1051200, (
+        f"Expected actual=1051200, got {exc_info.value.actual_tokens}."
     )
 
 

@@ -25,9 +25,11 @@ from omnigent.runtime.compaction import (
     _is_summary_auth_error,
     _pair_aware_drop_count,
     _truncate_oldest,
+    clear_stale_tool_results,
     compact,
     compaction_to_history_items,
     count_tokens,
+    crosses_compaction_threshold,
     summarize_history,
 )
 from omnigent.runtime.content_resolver import _resolve_file_id_block
@@ -2010,3 +2012,76 @@ def test_route_bare_model_preserves_databricks_and_prefixed_ids() -> None:
         assert _route_bare_model_for_compaction(LLMConfig(model=prefixed)).model == prefixed
     # Bare gpt-* is correctly OpenAI already — unchanged.
     assert _route_bare_model_for_compaction(LLMConfig(model="gpt-4o")).model == "gpt-4o"
+
+
+def _tool_exchange(call_id: str) -> list[dict[str, Any]]:
+    return [
+        {"type": "function_call", "call_id": call_id, "name": "read", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": call_id, "output": f"body {call_id}"},
+    ]
+
+
+def _tool_outputs(items: list[dict[str, Any]]) -> list[str]:
+    return [item["output"] for item in items if item.get("type") == "function_call_output"]
+
+
+def test_clear_stale_tool_results_clears_only_outputs_before_the_recent_window() -> None:
+    """Old outputs clear; recent outputs and every function_call item stay intact."""
+    items: list[dict[str, Any]] = [{"role": "user", "content": "go"}]
+    for index in range(4):
+        items.extend(_tool_exchange(f"c{index}"))
+
+    clear_stale_tool_results(items, recent_window=2)
+
+    assert _tool_outputs(items) == [
+        _TOOL_RESULT_CLEARED,
+        _TOOL_RESULT_CLEARED,
+        "body c2",
+        "body c3",
+    ]
+    assert [item["call_id"] for item in items if item.get("type") == "function_call"] == [
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+    ]
+
+
+def test_clear_stale_tool_results_counts_assistant_messages_as_groups() -> None:
+    """An assistant reply is one response group, as in _find_recent_boundary."""
+    items = [
+        *_tool_exchange("c0"),
+        *_tool_exchange("c1"),
+        {"type": "message", "role": "assistant", "content": "summary"},
+    ]
+
+    clear_stale_tool_results(items, recent_window=2)
+
+    assert _tool_outputs(items) == [_TOOL_RESULT_CLEARED, "body c1"]
+
+
+@pytest.mark.parametrize(
+    ("recent_window", "expected"),
+    [
+        # Fewer groups than the window: an early session keeps everything.
+        pytest.param(5, ["body c0", "body c1"], id="history-inside-window"),
+        pytest.param(0, [_TOOL_RESULT_CLEARED, _TOOL_RESULT_CLEARED], id="no-recent-window"),
+    ],
+)
+def test_clear_stale_tool_results_window_edges(recent_window: int, expected: list[str]) -> None:
+    items = [*_tool_exchange("c0"), *_tool_exchange("c1")]
+
+    clear_stale_tool_results(items, recent_window=recent_window)
+
+    assert _tool_outputs(items) == expected
+
+
+# 80% of 1,048,576 is 838,860.8, so 838,861 is the first whole token count over it.
+@pytest.mark.parametrize(
+    ("prompt_tokens", "expected"),
+    [(838_860, False), (838_861, True), (1_051_200, True)],
+)
+def test_crosses_compaction_threshold_at_eighty_percent(
+    prompt_tokens: int, expected: bool
+) -> None:
+    assert crosses_compaction_threshold(prompt_tokens, 1_048_576) is expected

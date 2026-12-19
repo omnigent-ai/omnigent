@@ -1794,6 +1794,8 @@ def _translate_executor_from_def(
             config["use_responses"] = bool(use_responses_raw)
         if "reasoning_item_id_policy" in raw_executor:
             config["reasoning_item_id_policy"] = raw_executor["reasoning_item_id_policy"]
+        if "thinking_level" in raw_executor:
+            config["thinking_level"] = raw_executor["thinking_level"]
         if "acp_agent" in raw_executor:
             config["acp_agent"] = raw_executor["acp_agent"]
     # ``auth`` is now parsed by the loader into OmniExecutorSpec.auth;

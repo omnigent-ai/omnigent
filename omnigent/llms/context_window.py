@@ -2,8 +2,9 @@
 Context window resolution for LLM models.
 
 Provides :func:`get_model_context_window` which resolves a model's context
-window from the shared MLflow catalog, then optional local metadata, with a
-conservative 128K fallback.
+window from the shared MLflow catalog, then optional local metadata (litellm),
+then owned static windows for uncatalogued models, with a conservative 128K
+fallback. This is the single source for every reported or budgeted window.
 """
 
 from __future__ import annotations
@@ -15,8 +16,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+from omnigent.models.model_fallbacks import STATIC_CONTEXT_WINDOWS
 from omnigent.onboarding.providers import (
     ModelInfo,
+    _is_same_version_family_member,
     find_catalog_models,
     split_anthropic_1m_context_marker,
 )
@@ -55,6 +58,25 @@ def _catalog_context_window(model: str) -> int | None:
     return None
 
 
+_STATIC_WINDOW_PREFIXES = ("system.ai.", "databricks-")
+
+
+def _static_context_window(model: str) -> int | None:
+    """Return the owned static window for a model family no catalog lists.
+
+    Matches the bare id or a same-version variant (``<family>-<suffix>``) after
+    dropping any provider namespace, Databricks prefix and ``:`` tag, as catalog
+    lookup does.
+    """
+    name = model.lower().rsplit("/", 1)[-1].split(":", 1)[0]
+    for prefix in _STATIC_WINDOW_PREFIXES:
+        name = name.removeprefix(prefix)
+    for family, window in STATIC_CONTEXT_WINDOWS:
+        if _is_same_version_family_member(name, family):
+            return window
+    return None
+
+
 # Fallback cache pricing as a multiple of the plain input rate, used when the
 # catalog publishes no explicit cache rate for a model (e.g. ``databricks-*``
 # entries today omit them). Both providers we serve publish the same ratios:
@@ -74,9 +96,9 @@ def find_model_context_window(model: str) -> int | None:
     Look up the model's context window in tokens, or ``None`` when unknown.
 
     Same resolution as :func:`get_model_context_window` (env override,
-    model-id markers, catalog, litellm) but with no default fallback, for
-    callers that must omit the window rather than report a guessed one
-    (e.g. the kimi-native forwarder's context ring).
+    model-id markers, catalog, litellm, static windows) but with no default
+    fallback, for callers that must omit the window rather than report a
+    guessed one (e.g. the kimi-native forwarder's context ring).
 
     :param model: The model identifier, e.g. ``"openai/gpt-4o"``.
     :returns: Context window size in tokens, or ``None`` when no
@@ -91,6 +113,14 @@ def find_model_context_window(model: str) -> int | None:
     catalog_window = _catalog_context_window(model)
     if catalog_window is not None:
         return catalog_window
+    litellm_window = _litellm_context_window(model)
+    if litellm_window is not None:
+        return litellm_window
+    return _static_context_window(model)
+
+
+def _litellm_context_window(model: str) -> int | None:
+    """Return litellm's ``max_input_tokens`` for *model*, or ``None`` when unknown."""
     try:
         litellm = cast(_LiteLLM, importlib.import_module("litellm"))
     except ImportError:
@@ -129,7 +159,9 @@ def get_model_context_window(model: str) -> int:
        source and reuses the onboarding/model-resolver cache.
     4. ``litellm.get_model_info()`` — optional local metadata. Also
        tried with the ``databricks/`` prefix for Databricks models.
-    5. ``DEFAULT_CONTEXT_WINDOW`` (128 K) — conservative fallback.
+    5. Owned static windows for model families no catalog lists yet
+       (``omnigent.models.model_fallbacks.STATIC_CONTEXT_WINDOWS``).
+    6. ``DEFAULT_CONTEXT_WINDOW`` (128 K) — conservative fallback.
 
     :param model: The model identifier, e.g. ``"openai/gpt-4o"`` or
         ``"databricks-gpt-5-5"``.

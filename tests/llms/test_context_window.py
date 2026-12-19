@@ -8,6 +8,8 @@ cache-write rates from a catalog entry.
 
 from __future__ import annotations
 
+import sys
+import types
 from typing import Any
 
 import pytest
@@ -422,3 +424,29 @@ def test_get_model_context_window_encoded_and_offline_fallback(
     assert get_model_context_window("claude-opus-4-8[1m]") == 1_000_000
     assert get_model_context_window("anthropic/claude-opus-4-8[1m]") == 1_000_000
     assert get_model_context_window("uncatalogued-model") == 128_000
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("gemini-4-carbon", 1_048_576),
+        ("google/gemini-4-carbon-preview", 1_048_576),
+        ("system.ai.gemini-4-carbon", 1_048_576),
+        ("databricks-gemini-4-carbon", 1_048_576),
+        ("google/gemini-4-carbon-preview:high", 1_048_576),
+        # A different version of the family is a different model.
+        ("gemini-4-carbon-2", 128_000),
+    ],
+)
+def test_get_model_context_window_uses_static_window_for_uncatalogued_family(
+    monkeypatch: pytest.MonkeyPatch, model: str, expected: int
+) -> None:
+    """A family no catalog lists resolves from the owned static table, not the 128K default."""
+
+    def _unmapped(unmapped_model: str) -> dict[str, object]:
+        raise ValueError(f"model {unmapped_model} is not mapped")
+
+    monkeypatch.setenv("OMNIGENT_DISABLE_CATALOG_LOOKUP", "1")
+    monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
+    monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(get_model_info=_unmapped))
+    assert get_model_context_window(model) == expected
