@@ -918,7 +918,7 @@ describe("ProjectSettingsDialog", () => {
       factoryEnabledMock.value = true;
       availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
       const config = { agent_id: "ag_claude", harness };
-      getProjectMock.mockResolvedValue({
+      projectGet.mockResolvedValue({
         id: "p_1",
         name: "Work",
         config: { ...config, permission_mode: "plan" },
@@ -929,7 +929,7 @@ describe("ProjectSettingsDialog", () => {
       expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
       fireEvent.click(clear);
       fireEvent.click(screen.getByTestId("project-settings-save"));
-      await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", config));
+      await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", config));
     },
   );
 
@@ -937,7 +937,7 @@ describe("ProjectSettingsDialog", () => {
     factoryEnabledMock.value = true;
     availableAgentsMock.mockReturnValue({ data: [claudeAgent(), pickerAgent()] });
     const config = { agent_id: "ag_claude", permission_mode: "plan", use_worktree: true };
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
     writeProjectLaunchDefaults("p_1", { agentId: "ag_1" }, config);
     renderDialog();
 
@@ -946,7 +946,7 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.change(branch, { target: { value: "main" } });
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
         ...config,
         agent_id: "ag_1",
         base_branch: "main",
@@ -961,7 +961,7 @@ describe("ProjectSettingsDialog", () => {
     factoryEnabledMock.value = true;
     availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
     const config = { agent_id: "ag_claude", harness };
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
     writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
     renderDialog();
 
@@ -976,7 +976,7 @@ describe("ProjectSettingsDialog", () => {
     expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(options[1]);
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
         harness,
         permission_mode: mode,
       }),
@@ -991,7 +991,7 @@ describe("ProjectSettingsDialog", () => {
     serverInfoMock.value.factory_project_permission_modes = capability;
     availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
     const config = { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" };
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
     renderDialog();
     const clear = await screen.findByRole("button", { name: "Clear" });
     expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
@@ -999,7 +999,7 @@ describe("ProjectSettingsDialog", () => {
     expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
         harness: "claude-native",
         permission_mode: "plan",
       }),
