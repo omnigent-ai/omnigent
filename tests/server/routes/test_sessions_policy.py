@@ -18,7 +18,9 @@ import pytest
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.agent import Agent, LoadedAgent
 from omnigent.entities.conversation import FunctionCallData
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.types import EvaluationContext, PolicyAction, PolicyResult
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.orchestration import (
     _evaluate_policy_with_fresh_engine,
 )
@@ -31,8 +33,16 @@ from omnigent.server.routes.sessions import (
 )
 from omnigent.server.schemas import SessionEventInput
 from omnigent.spec import AgentSpec
-from omnigent.spec.types import Phase, PolicySpec
+from omnigent.spec.types import GuardrailsSpec, LabelDef, Phase, PolicySpec
 from omnigent.stores.conversation_store import DeliveryClaim
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+
+@pytest.fixture(autouse=True)
+def _policies_apply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine these tests patch in stands for the session's policies: never skip it."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: True)
+
 
 # ── Stub stores ──────────────────────────────────────────────
 
@@ -216,6 +226,84 @@ def _make_spec_no_guardrails() -> AgentSpec:
 
 # ── Tests ────────────────────────────────────────────────────
 
+
+@pytest.mark.asyncio
+async def test_no_policy_fast_path_refuses_a_session_deleted_after_it_was_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session removed after it was loaded is refused on the no-policy fast path."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: False)
+
+    @dataclass
+    class _DeletedConversationStore(_FakeConversationStore):
+        def get_conversation(self, conversation_id: str, **_kwargs: object) -> None:
+            return None
+
+    loaded = _FakeConversationStore().get_conversation("sess_deleted")
+    ctx = EvaluationContext(phase=Phase.TOOL_CALL, content={}, tool_name="tool")
+
+    with pytest.raises(OmnigentError) as raised:
+        await _evaluate_policy_with_fresh_engine(
+            "sess_deleted",
+            _make_spec_no_guardrails(),
+            _DeletedConversationStore(),
+            loaded,
+            ctx,
+        )
+    assert raised.value.code == ErrorCode.CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_label_defaults_are_persisted_when_no_policy_applies(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spec that declares label defaults still seeds them on the no-policy path."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: False)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.create_conversation(conversation_id=_LABELLED_SESSION, agent_id=_LABELLED_AGENT)
+    conv = store.get_conversation(_LABELLED_SESSION)
+    assert conv is not None
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        guardrails=GuardrailsSpec(labels={"review_state": LabelDef(initial="pending")}),
+    )
+    ctx = EvaluationContext(phase=Phase.TOOL_CALL, content={}, tool_name="tool")
+
+    await _evaluate_policy_with_fresh_engine(_LABELLED_SESSION, spec, store, conv, ctx)
+
+    persisted = store.get_conversation(_LABELLED_SESSION)
+    assert persisted is not None
+    assert persisted.labels == {"review_state": "pending"}
+
+
+@pytest.mark.asyncio
+async def test_no_policy_fast_path_skips_the_existence_read_for_a_tool_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A result arrives after its tool ran, so the fast path doesn't re-read the session."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: False)
+    reads: list[str] = []
+
+    @dataclass
+    class _CountingConversationStore(_FakeConversationStore):
+        def get_conversation(self, conversation_id: str, **_kwargs: object) -> None:
+            reads.append(conversation_id)
+
+    loaded = _FakeConversationStore().get_conversation("sess_1")
+    ctx = EvaluationContext(phase=Phase.TOOL_RESULT, content={}, tool_name="tool")
+
+    _engine, result = await _evaluate_policy_with_fresh_engine(
+        "sess_1", _make_spec_no_guardrails(), _CountingConversationStore(), loaded, ctx
+    )
+
+    assert result.action == PolicyAction.ALLOW
+    assert reads == []
+
+
+# The SQL store takes 32-char hex ids.
+_LABELLED_SESSION = "9f1c2e3d4a5b6c7d8e9f0a1b2c3d4e5f"
+_LABELLED_AGENT = "d8bcd98f49134936af9546041ce5a555"
 
 _CACHE_PATCH = "omnigent.server.routes.sessions.get_agent_cache"
 _ENGINE_PATCH = "omnigent.server.routes.sessions.build_policy_engine"

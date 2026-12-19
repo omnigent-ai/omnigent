@@ -150,6 +150,7 @@ from omnigent.runtime.policies.approval import (
 from omnigent.runtime.policies.builder import (
     _sum_subtree_usage,
     ancestor_ids_from_tree,
+    any_policies_apply,
     load_session_tree,
     load_session_usage,
     load_session_usage_and_tree_usage,
@@ -13022,6 +13023,45 @@ async def _evaluate_policy_with_fresh_engine(
     ctx: EvaluationContext,
 ) -> tuple[PolicyEngine, PolicyResult]:
     """Build and evaluate atomically against persisted policy state."""
+    # Most tool calls meet no policy. Skip the engine build (a spawn-tree walk and
+    # fresh label, state and usage reads) when none can fire, as
+    # ``POST /policies/evaluate`` does; the check keeps the approval guards' tools.
+    # A spec that declares guardrail labels always takes the full build: it seeds their
+    # initial values and validates them there, and the shortcut does neither.
+    if not await asyncio.to_thread(
+        any_policies_apply,
+        spec=spec,
+        conversation_id=session_id,
+        default_policies=get_caps().default_policies,
+        policy_store=get_policy_store(),
+        phase=ctx.phase,
+        tool_name=ctx.tool_name,
+        conversation=conv,
+    ) and not (spec.guardrails and spec.guardrails.labels):
+        # With no policies the engine allows and writes nothing, so its state is unused.
+        # The full build refuses a session deleted after the caller loaded it
+        # (builder's "disappeared" check); keep that one existence read, loading no labels,
+        # before anything runs. A result arrives after its tool ran, so refusing it
+        # protects nothing and that phase skips the read.
+        if ctx.phase != Phase.TOOL_RESULT and (
+            await asyncio.to_thread(conversation_store.get_conversation, session_id, label_keys=())
+            is None
+        ):
+            raise OmnigentError(
+                f"Conversation {session_id!r} disappeared while evaluating policy; "
+                "refusing to authorize from a stale snapshot.",
+                code=ErrorCode.CONFLICT,
+            )
+        engine = PolicyEngine(
+            policies=[],
+            label_defs={},
+            ask_timeout=0,
+            conversation_id=session_id,
+            initial_labels={},
+            conversation_store=conversation_store,
+            root_conversation_id=conv.root_conversation_id,
+        )
+        return engine, await engine.evaluate(ctx, run_writes=to_thread_joined)
     async with _policy_evaluation_lock(session_id):
         engine = await asyncio.to_thread(
             _build_policy_engine_for_context, spec, session_id, conversation_store, conv, ctx

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from omnigent.errors import OmnigentError
 from omnigent.policies.types import PolicyAction, PolicyResult
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import create_sessions_router
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import GuardrailsSpec
@@ -20,6 +21,13 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+
+
+@pytest.fixture(autouse=True)
+def _policies_apply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine these tests patch in stands for the session's policies: never skip it."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: True)
+
 
 _CACHE_PATCH = "omnigent.server.routes.sessions.get_agent_cache"
 _ENGINE_PATCH = "omnigent.server.routes.sessions.build_policy_engine"
