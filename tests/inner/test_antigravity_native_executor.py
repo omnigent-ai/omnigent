@@ -31,6 +31,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     AgyMessageNotSentError,
     AntigravityNativeBridgeState,
     write_bridge_state,
+    write_tmux_target,
 )
 from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor
 from omnigent.inner.executor import (
@@ -1092,38 +1093,70 @@ def test_cancelled_turn_stops_typing_its_message_before_it_unwinds(
     assert agy_status.reads == 0
 
 
-@pytest.mark.parametrize("draft_shown", [False, True], ids=["before-draft", "draft-in-box"])
+@pytest.mark.parametrize(
+    "stopped_at", ["before-paste", "after-paste", "first-capture-after-paste"]
+)
 def test_interrupt_stops_a_steer_still_being_typed(
     tmp_path: Path,
     agy_status: _AgyStatusScript,
     cancel_key: list[Path],
     monkeypatch: pytest.MonkeyPatch,
-    draft_shown: bool,
+    stopped_at: str,
 ) -> None:
     """
     A Stop keeps a steer still being typed into the running turn from being sent.
 
     The cancel key waits for the steer to stop typing, then stops agy's turn. A steer
-    stopped before its draft showed is refused, so the runner runs it next; one left in
-    agy's input box is unconfirmed, so it is not run or typed again.
+    stopped before its paste is refused, so the runner runs it next. One stopped after
+    the paste was typed is unconfirmed, so it is not run or typed again, even before agy
+    draws it.
     """
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
     steering = threading.Event()
     steered: list[str] = []
+    real_inject = executor_mod.inject_user_message_via_tui
+    typing_stop: list[threading.Event] = []
+    pasted = threading.Event()
 
-    def _inject(_bridge_dir: Path, *, content: str, **kw: object) -> None:
+    def _tmux(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        """agy runs a turn and has not drawn the pasted steer yet."""
+        if "paste-buffer" in cmd:
+            pasted.set()
+        if "capture-pane" not in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if pasted.is_set() and not steering.is_set():
+            # The first read after the paste is where Stop lands.
+            steering.set()
+            typing_stop[0].wait(timeout=2)
+        running = f"{'─' * 60}\n>\n{'─' * 60}\nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout=running, stderr="")
+
+    def _inject(bridge_dir: Path, *, content: str, **kw: object) -> None:
         if content != "also check the docs":
             return
         stop = kw.get("stop")
+        assert isinstance(stop, threading.Event)
+        if stopped_at == "first-capture-after-paste":
+            typing_stop.append(stop)
+            try:
+                real_inject(bridge_dir, content=content, stop=stop, timeout_s=5.0)
+            except executor_mod.AgyDeliveryStoppedError:
+                steered.append("stopped")
+                raise
+            steered.append("submitted")
+            return
         steering.set()
-        if isinstance(stop, threading.Event) and stop.wait(timeout=2):
+        if stop.wait(timeout=2):
             steered.append("stopped")
-            if draft_shown:
+            if stopped_at == "after-paste":
                 raise executor_mod.AgyDeliveryStoppedWithDraftError("left in the input box")
             raise executor_mod.AgyDeliveryStoppedError("stopped before the submit")
         steered.append("submitted")
 
+    if stopped_at == "first-capture-after-paste":
+        write_tmux_target(tmp_path, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+        monkeypatch.setattr("subprocess.run", _tmux)
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
     executor = _executor(tmp_path)
 
@@ -1140,10 +1173,10 @@ def test_interrupt_stops_a_steer_still_being_typed(
 
     outcome, stopped, events = asyncio.run(_drive())
     assert steered == ["stopped"]
-    if draft_shown:
-        assert isinstance(outcome, InjectionDeliveryAmbiguous)
-    else:
+    if stopped_at == "before-paste":
         assert outcome is False
+    else:
+        assert isinstance(outcome, InjectionDeliveryAmbiguous)
     assert stopped is True
     assert len(cancel_key) == 1
     assert len(events) == 1

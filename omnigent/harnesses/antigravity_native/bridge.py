@@ -2144,7 +2144,10 @@ class AgyDeliveryStoppedError(AgyMessageNotSentError):
 
 
 class AgyDeliveryStoppedWithDraftError(AgyDeliveryStoppedError):
-    """The turn was stopped after its pasted message showed in agy's input box, unsent."""
+    """The turn was stopped after its message was pasted into agy, before any submit key."""
+
+
+_STOPPED_WITH_DRAFT = "the turn was stopped with its message left unsent in agy's input box"
 
 
 class AgyDeliveryStoppedAfterSubmitError(_AgyMessageMaybeSentError):
@@ -3277,9 +3280,9 @@ def _paste_and_submit(
         agy's input box.
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before the submit key.
-    :raises AgyDeliveryStoppedError: When *stop* is set before the submit.
-    :raises AgyDeliveryStoppedWithDraftError: When *stop* is set before the submit but
-        after the draft showed in agy's input box.
+    :raises AgyDeliveryStoppedError: When *stop* is set before the paste.
+    :raises AgyDeliveryStoppedWithDraftError: When *stop* is set after the paste was
+        typed, before the submit.
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, the TUI has exited, a tmux command fails, the pasted
         draft never renders, or the submit never starts a turn.
@@ -3300,11 +3303,8 @@ def _paste_and_submit(
             stop=stop,
         )
     except AgyDeliveryStoppedError as exc:
-        if not draft.draft_seen:
-            raise
-        raise AgyDeliveryStoppedWithDraftError(
-            "the turn was stopped with its message left unsent in agy's input box"
-        ) from exc
+        # The paste was typed, so a re-run would find this message in agy's input box.
+        raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT) from exc
 
 
 def _agy_unframed_prompt_rows(lines: list[str], *, pasted: str = "") -> list[int]:
@@ -3443,7 +3443,7 @@ def _paste_draft(
     :param stop: Set when the turn is interrupted; checked while the paste renders.
     :returns: The pasted draft.
     :raises AgyMessageNotSentError: When agy's input box still holds an earlier draft.
-    :raises AgyDeliveryStoppedError: When *stop* is set while the paste renders.
+    :raises AgyDeliveryStoppedWithDraftError: When *stop* is set while the paste renders.
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, a tmux command fails, or the pasted draft never renders.
     """
@@ -3497,7 +3497,9 @@ def _paste_draft(
     last_commit_pane = ""
     commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < commit_deadline:
-        _raise_if_stopped(stop)
+        if stop is not None and stop.is_set():
+            # The paste was typed, so the message may sit in agy's box even if not yet shown.
+            raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
         commit_pane = _capture_pane(socket_path, tmux_target)
         last_commit_pane = commit_pane or last_commit_pane
         if commit_pane is not None and _draft_in_input_region(
