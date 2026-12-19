@@ -9,7 +9,7 @@ import type { SessionState } from "@/hooks/useSessionState";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { cn } from "@/lib/utils";
 import type { ReactElement } from "react";
-import { CircleAlertIcon } from "lucide-react";
+import { CircleAlertIcon, SquareTerminalIcon } from "lucide-react";
 
 export interface SessionStateBadgeProps {
   state: SessionState;
@@ -32,13 +32,21 @@ function awaitingTooltip(count: number, terminalReason: string | undefined): str
   return count === 1 ? "1 approval prompt waiting" : `${count} approval prompts waiting`;
 }
 
+export function awaitingStateCopy(state: Extract<SessionState, { kind: "awaiting" }>): {
+  label: string;
+  tooltip: string;
+} {
+  const label =
+    state.terminalReason === TERMINAL_PROMPT_BLOCKED_ON ? "May need input" : "Needs response";
+  const tooltip = awaitingTooltip(state.count, state.terminalReason);
+  return { label, tooltip };
+}
+
 function describe(state: SessionState, inSidebar: boolean): Visual {
   switch (state.kind) {
     case "awaiting": {
-      const tooltip = awaitingTooltip(state.count, state.terminalReason);
       // The runner infers this reason from the terminal's screen, so stay tentative.
-      const label =
-        state.terminalReason === TERMINAL_PROMPT_BLOCKED_ON ? "May need input" : "Needs response";
+      const { label, tooltip } = awaitingStateCopy(state);
       return {
         kind: state.kind,
         ariaLabel: tooltip,
@@ -49,7 +57,7 @@ function describe(state: SessionState, inSidebar: boolean): Visual {
               "border-transparent",
               inSidebar
                 ? "bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)]"
-                : "bg-warning/15 text-warning",
+                : "bg-warning/15 text-[#8f5c0a] dark:text-warning",
             )}
           >
             {label}
@@ -58,11 +66,26 @@ function describe(state: SessionState, inSidebar: boolean): Visual {
       };
     }
     case "running": {
-      const tooltip = state.background ? "Working in the background" : "Session running";
+      if (state.background) {
+        // Static terminal glyph (as on the composer's background-task pill): a
+        // dev server left running between turns must not read as a busy turn.
+        return {
+          kind: state.kind,
+          ariaLabel: "Working in the background",
+          tooltip: "Working in the background",
+          render: () => (
+            <SquareTerminalIcon
+              aria-hidden
+              strokeWidth={1.5}
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+          ),
+        };
+      }
       return {
         kind: state.kind,
-        ariaLabel: tooltip,
-        tooltip,
+        ariaLabel: "Session running",
+        tooltip: "Session running",
         render: () => <RunningDot className="size-3" />,
       };
     }

@@ -13,6 +13,7 @@ import { Loader2Icon, MicIcon, SquareIcon } from "lucide-react";
 import {
   type ForwardedRef,
   forwardRef,
+  memo,
   type RefObject,
   useCallback,
   useEffect,
@@ -757,4 +758,4 @@ function ComposerMicButtonImpl(
   );
 }
 
-export const ComposerMicButton = forwardRef(ComposerMicButtonImpl);
+export const ComposerMicButton = memo(forwardRef(ComposerMicButtonImpl));

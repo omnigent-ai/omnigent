@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   appendReplyDraft,
+  authoredReplyText,
   readComposerDraft,
   removeReplyQuote,
   restoreReplyDraft,
   serializeReplyDraft,
   snapshotReplyDraft,
+  withReplyText,
   type ReplyDraft,
 } from "./replyDraft";
 
@@ -148,5 +150,15 @@ describe("reply drafts", () => {
     expect(
       appendReplyDraft({ quotes: [], text: "draft\n" }, { quotes: [], text: "queued" }),
     ).toEqual({ quotes: [], text: "draft\n\nqueued" });
+  });
+
+  it("edits one text segment and reads the authored text without the quotes", () => {
+    const edited = withReplyText(interleaved, "second", "Revised answer");
+    expect(edited.quotes.map((quote) => quote.before)).toEqual(["Introduction", "Revised answer"]);
+    expect(withReplyText(interleaved, null, "Closing").text).toBe("Closing");
+    expect(authoredReplyText(edited)).toBe("Introduction\nRevised answer\nSecond answer");
+    expect(authoredReplyText({ quotes: [{ id: "q", before: "", text: "Quoted" }], text: "" })).toBe(
+      "\n",
+    );
   });
 });
