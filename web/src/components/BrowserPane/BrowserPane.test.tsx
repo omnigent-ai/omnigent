@@ -1172,6 +1172,147 @@ describe("BrowserPane Chrome cookie import", () => {
       );
     });
 
+    describe("after a sign-in redirect left the site the tab opened", () => {
+      const OPENED_URL = "https://workspace.example.com/?o=1";
+      const importResult = { ok: true, scope: "*", profileId: "Default", imported: 38 };
+
+      it("opens that site after importing instead of reloading the sign-in page", async () => {
+        const bridge = installCookieBridge({
+          preview: { ...ALL_SITES_PREVIEW, openedUrl: OPENED_URL },
+          importResult,
+        });
+        render(<BrowserPane conversationId="conv_opened" />);
+
+        fireEvent.click(await screen.findByRole("button", { name: "Import cookies from Chrome" }));
+        fireEvent.click(
+          within(await screen.findByRole("dialog")).getByRole("button", { name: "Import cookies" }),
+        );
+
+        await waitFor(() =>
+          expect(bridge.browserOpenOrNavigate).toHaveBeenCalledWith(
+            "conv_opened",
+            OPENED_URL,
+            undefined,
+            expect.objectContaining({ force: true }),
+          ),
+        );
+        expect(bridge.browserReload).not.toHaveBeenCalled();
+        expect(toast.success).toHaveBeenCalledWith("Imported 38 cookies from Chrome.");
+        await waitFor(() =>
+          expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(OPENED_URL),
+        );
+      });
+
+      for (const [leaves, phase] of [
+        ["unmounts", "import"],
+        ["closes its view", "import"],
+        ["closes its view", "site lookup"],
+      ] as const) {
+        it(`neither opens nor reloads a page when the pane ${leaves} during the ${phase}`, async () => {
+          let finishImport: ((result: unknown) => void) | undefined;
+          let finishSiteLookup: (() => void) | undefined;
+          let fireClosed:
+            ((p: { conversationId: string; reason: string | null }) => void) | undefined;
+          const bridge = installCookieBridge({
+            preview: { ...ALL_SITES_PREVIEW, openedUrl: OPENED_URL },
+          });
+          bridge.browserChromeCookieImport.mockReturnValue(
+            new Promise((resolve) => {
+              finishImport = resolve;
+            }),
+          );
+          bridge.onBrowserViewClosed.mockImplementation((cb) => {
+            fireClosed = cb;
+            return () => {};
+          });
+          const { unmount } = render(<BrowserPane conversationId="conv_opened_late" />);
+          const leave = () => {
+            if (leaves === "unmounts") unmount();
+            else act(() => fireClosed?.({ conversationId: "conv_opened_late", reason: "agent" }));
+          };
+
+          fireEvent.click(
+            await screen.findByRole("button", { name: "Import cookies from Chrome" }),
+          );
+          fireEvent.click(
+            within(await screen.findByRole("dialog")).getByRole("button", {
+              name: "Import cookies",
+            }),
+          );
+          await waitFor(() => expect(bridge.browserChromeCookieImport).toHaveBeenCalled());
+          if (phase === "import") {
+            leave();
+          } else {
+            getSessionSlim.mockImplementation(
+              (id: string) =>
+                new Promise((resolve) => {
+                  finishSiteLookup = () => resolve({ id, hostId: null, parentSessionId: null });
+                }),
+            );
+          }
+          await act(async () => finishImport?.(importResult));
+          if (phase === "site lookup") {
+            await waitFor(() => expect(finishSiteLookup).toBeDefined());
+            leave();
+            await act(async () => finishSiteLookup?.());
+          }
+
+          expect(toast.success).toHaveBeenCalledWith("Imported 38 cookies from Chrome.");
+          expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+          expect(bridge.browserReload).not.toHaveBeenCalled();
+        });
+      }
+
+      it("reloads instead when the page moves to another site during the import", async () => {
+        let finishImport: ((result: unknown) => void) | undefined;
+        const bridge = installCookieBridge({
+          preview: { ...ALL_SITES_PREVIEW, openedUrl: OPENED_URL },
+        });
+        bridge.browserChromeCookieImport.mockReturnValue(
+          new Promise((resolve) => {
+            finishImport = resolve;
+          }),
+        );
+        render(<BrowserPane conversationId="conv_opened_moved" />);
+
+        fireEvent.click(await screen.findByRole("button", { name: "Import cookies from Chrome" }));
+        fireEvent.click(
+          within(await screen.findByRole("dialog")).getByRole("button", { name: "Import cookies" }),
+        );
+        await waitFor(() => expect(bridge.browserChromeCookieImport).toHaveBeenCalled());
+        act(() =>
+          bridge.onBrowserUrlChanged.mock.calls.at(-1)![0]({
+            conversationId: "conv_opened_moved",
+            url: "https://news.example.net/",
+          }),
+        );
+        await act(async () => finishImport?.(importResult));
+
+        await waitFor(() => expect(bridge.browserReload).toHaveBeenCalledWith("conv_opened_moved"));
+        expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+      });
+
+      it("reloads the sign-in page when the user unchecks that site", async () => {
+        const bridge = installCookieBridge({
+          preview: { ...ALL_SITES_PREVIEW, openedUrl: OPENED_URL },
+          importResult,
+        });
+        render(<BrowserPane conversationId="conv_opened_off" />);
+
+        fireEvent.click(await screen.findByRole("button", { name: "Import cookies from Chrome" }));
+        const dialog = await screen.findByRole("dialog");
+        const openSite = within(dialog).getByRole("checkbox", {
+          name: "Then open workspace.example.com",
+        });
+        expect(openSite).toBeChecked();
+        fireEvent.click(openSite);
+        fireEvent.click(within(dialog).getByRole("button", { name: "Import cookies" }));
+
+        await waitFor(() => expect(bridge.browserReload).toHaveBeenCalledWith("conv_opened_off"));
+        expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+      });
+    });
+
     it("still imports only the current site when the user picks it", async () => {
       const bridge = installCookieBridge({ preview: ALL_SITES_PREVIEW });
       render(<BrowserPane conversationId="conv_all_site" />);
