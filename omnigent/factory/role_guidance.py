@@ -107,7 +107,12 @@ When you need a person's answer, add the `needs-human` label with
 `omnigent_factory__ticket_update` and put the exact question in that call's `comment`,
 with an @mention of the person by name or sign-in id. Say what is waiting and what work
 can go on meanwhile. Their reply on the ticket removes the label; if it doesn't settle
-the question, add the label again with a new question. A ticket comment never answers a
+the question, add the label again with a new question. A comment or an @mention alone
+isn't an ask and shows no card or highlight. For example, call
+`omnigent_factory__ticket_update` with
+`add_labels: [{"key": "needs-human", "value": "<short reason>"}]`,
+`comment: "@<person> <the exact question> Waiting: <what's blocked>. Meanwhile: <what goes on>."`
+and `audience: "human"`. A ticket comment never answers a
 permission prompt or an approval request in a session's own chat.
 
 ### Sign-offs
