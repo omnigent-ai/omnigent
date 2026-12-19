@@ -54,6 +54,16 @@ receipt may really have belonged to one of them, so a later match that
 jumps over them drains them quietly instead of recording them as
 undelivered.
 
+Queue order is the order the server received inputs, but the runner hands
+concurrently sent inputs to the agent in its own order, so their records can
+arrive out of queue order. A match therefore jumps over an older entry as lost
+only if the runner reported handing that entry over first (see
+:func:`mark_lifecycle`). An entry handed over after the matched one stays
+queued for its own record. So does an entry not handed over yet, but only for
+one match. A later match that jumps over it again declares it undelivered, so a
+message that never arrives still surfaces. Without a handover report for the
+matched entry (an older runner) the earlier behaviour applies.
+
 A message the person cancelled with Stop before the agent recorded it would
 otherwise be recorded as undelivered at the next match. The interrupt route
 flags every entry queued at that moment (:func:`mark_interrupted`): a later
@@ -241,6 +251,10 @@ class DrainedInput:
         hidden and settles quietly as an uncertain entry.
     :param uncertain: Whether a positional drain may already have mirrored
         this entry. Restore must preserve that evidence even after eviction.
+    :param handoff_seq: Order in which the runner reported handing this input
+        to the agent (see :func:`mark_lifecycle`), or ``None`` before it did.
+    :param handoff_deferred: Whether a match already left this entry queued
+        once because it had not been handed over yet.
     """
 
     pending_id: str
@@ -263,6 +277,8 @@ class DrainedInput:
     recorded_at: float | None = None
     delivery_held_at: float | None = None
     retired: bool = False
+    handoff_seq: int | None = None
+    handoff_deferred: bool = False
 
 
 @dataclass
@@ -280,12 +296,16 @@ class MatchedDrain:
         mirror may have been theirs, see :func:`mark_uncertain`), or the person
         interrupted the turn while they were queued and cancelled them (see
         :func:`mark_interrupted`).
+    :param deferred: Older entries the match jumped over that stay queued, since
+        the runner handed them to the agent after the matched one (or has not yet),
+        so their own echo can still follow.
     """
 
     matched: DrainedInput | None
     skipped: list[DrainedInput]
     uncertain: list[DrainedInput] = field(default_factory=list)
     match_method: str | None = None
+    deferred: list[DrainedInput] = field(default_factory=list)
 
 
 @dataclass
@@ -328,6 +348,15 @@ class _Entry:
         pending, is left out of the snapshot, and a later match that jumps over
         it must not call it undelivered. A mirror of its own text still drains
         it normally: the agent did record it.
+    :param handoff_seq: Process-wide order of the runner's first report that it
+        handed this input to the agent (``native_turn_started`` or later), or
+        ``None`` before any such report. The runner hands concurrently sent
+        inputs over in its own order, which can differ from queue order, so a
+        later input's echo proves an earlier one lost only when the earlier one
+        was handed over first (see :func:`resolve_matching_text`).
+    :param handoff_deferred: ``True`` once a match left this entry queued
+        because it had not been handed over yet; the next such match declares
+        it undelivered instead of waiting again.
     """
 
     pending_id: str
@@ -352,6 +381,8 @@ class _Entry:
     lifecycle_response_id: str | None = None
     retired: bool = False
     delivery_held_at: float | None = None
+    handoff_seq: int | None = None
+    handoff_deferred: bool = False
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -363,6 +394,12 @@ _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
 # Cleared with the queue by :func:`_evict_stale_locked`.
 _cap_drops: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _lock = threading.Lock()
+# Lifecycle stages that mean the runner handed the input to the agent.
+_HANDOFF_STAGES = frozenset(
+    {"native_turn_started", "native_turn_accepted", "native_turn_completed"}
+)
+# Next value for :attr:`_Entry.handoff_seq`; read and advanced under ``_lock``.
+_next_handoff_seq = 1
 
 
 def _awaits_shell_mirror(entry: _Entry) -> bool:
@@ -633,6 +670,7 @@ def mark_lifecycle(
     lifecycle_response_id: str | None = None,
 ) -> str | None:
     """Attach one identity-linked runner lifecycle edge to a queued input."""
+    global _next_handoff_seq
     if stage not in _DELIVERY_STAGES:
         return None
     if cause_class is not None and cause_class not in _CAUSE_CLASSES:
@@ -652,6 +690,9 @@ def mark_lifecycle(
         if entry is None:
             return None
         entry.last_delivery_stage = stage
+        if stage in _HANDOFF_STAGES and entry.handoff_seq is None:
+            entry.handoff_seq = _next_handoff_seq
+            _next_handoff_seq += 1
         if _shell_command_text(entry.content) and stage in {
             "native_turn_failed",
             "native_turn_cancelled",
@@ -992,6 +1033,8 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         recorded_at=drained.recorded_at if drained.recorded_at is not None else _now(),
         delivery_held_at=drained.delivery_held_at,
         retired=drained.retired,
+        handoff_seq=drained.handoff_seq,
+        handoff_deferred=drained.handoff_deferred,
     )
     with _lock:
         entries = _pending.get(conversation_id, {})
@@ -1134,10 +1177,19 @@ def resolve_matching_text(
         # entries (oldest first) and leave the rest queued for later drains, so
         # a queue that overflowed after a rolled-back append never yields an
         # unbounded append downstream. The matched entry itself always drains.
-        skipped_entries = (
-            [] if shell_command else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
-        )
         matched_id, matched_entry = ordered[match_index]
+        skipped_entries: list[tuple[str, _Entry]] = []
+        deferred: list[DrainedInput] = []
+        for pending_id, entry in [] if shell_command else ordered[:match_index]:
+            if _handed_over_after(entry, matched_entry, claude_commands=claude_commands):
+                # Its echo can still follow the matched one; keep it queued.
+                if entry.handoff_seq is None:
+                    entry.handoff_deferred = True
+                deferred.append(_drained_input(entry))
+                continue
+            skipped_entries.append((pending_id, entry))
+            if len(skipped_entries) == _MAX_ENTRIES_PER_CONVERSATION:
+                break
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
             if hold:
                 entry.held = True
@@ -1163,7 +1215,37 @@ def resolve_matching_text(
             match_method=match_method,
             skipped=lost,
             uncertain=uncertain,
+            deferred=deferred,
         )
+
+
+def _handed_over_after(entry: _Entry, matched: _Entry, *, claude_commands: bool) -> bool:
+    """
+    Whether a jumped-over entry may still be recorded after the matched one.
+
+    Concurrently sent inputs reach the agent in the order the runner hands them
+    over, not queue order, so the matched echo proves an older entry lost only
+    if that entry was handed over first. An entry not handed over yet gets one
+    deferral; the next match that jumps over it declares it undelivered. Without
+    a handover order for the matched input (an older runner) nothing is deferred.
+    Entries already settled quietly (uncertain, interrupted, commands) keep that path.
+
+    :param entry: An older queued entry the match jumped over.
+    :param matched: The entry whose text the mirror carried.
+    :param claude_commands: Same meaning as in :func:`resolve_matching_text`.
+    :returns: ``True`` to leave *entry* queued for its own echo.
+    """
+    if matched.handoff_seq is None:
+        return False
+    if (
+        entry.uncertain
+        or entry.interrupted
+        or _is_command_entry(entry, claude_commands=claude_commands)
+    ):
+        return False
+    if entry.handoff_seq is None:
+        return not entry.handoff_deferred
+    return entry.handoff_seq > matched.handoff_seq
 
 
 def has_pending(conversation_id: str) -> bool:
@@ -1296,6 +1378,8 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         recorded_at=entry.recorded_at,
         delivery_held_at=entry.delivery_held_at,
         retired=entry.retired,
+        handoff_seq=entry.handoff_seq,
+        handoff_deferred=entry.handoff_deferred,
     )
 
 
