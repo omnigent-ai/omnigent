@@ -4841,8 +4841,10 @@ class TranscriptCostState:
 
     :param include_sidechains: See :func:`compute_transcript_cumulative_cost`.
     :param file_id: ``(st_dev, st_ino)`` of the file priced so far, or
-        ``None`` before the first read.
+        ``None`` when nothing has been priced.
     :param head: Leading bytes of that file, to detect an in-place rewrite.
+    :param tail: The bytes just before ``byte_offset``, to detect a rewrite
+        of what was already priced.
     :param provider_config_fingerprint: Digest of the provider config the
         stored costs were priced with.
     :param byte_offset: Bytes of complete records already priced.
@@ -4852,28 +4854,44 @@ class TranscriptCostState:
     :param cost_by_response: USD cost per deduplicated response key.
     :param message_keys_by_request: ``requestId`` → the response key a
         record carrying both ids linked it to.
+    :param lock: Serializes advances; a cancelled caller's worker thread can
+        still be running when the next one starts.
     """
 
     include_sidechains: bool
     file_id: tuple[int, int] | None = None
     head: bytes = b""
+    tail: bytes = b""
     provider_config_fingerprint: bytes | None = None
     byte_offset: int = 0
     line_cursor: int = 0
     unpriced_models: set[str] = field(default_factory=set)
     cost_by_response: dict[tuple[str, str | int], float] = field(default_factory=dict)
     message_keys_by_request: dict[str, tuple[str, str | int]] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def restart(self, *, file_id: tuple[int, int] | None, fingerprint: bytes | None) -> None:
         """Forget everything priced so far, to price *file_id* from its first byte."""
         self.file_id = file_id
         self.head = b""
+        self.tail = b""
         self.provider_config_fingerprint = fingerprint
         self.byte_offset = 0
         self.line_cursor = 0
         self.unpriced_models = set()
         self.cost_by_response = {}
         self.message_keys_by_request = {}
+
+
+def _read_transcript_edges(path: Path, byte_offset: int) -> tuple[os.stat_result, bytes, bytes]:
+    """Return the file's stat, its leading bytes and the bytes just before *byte_offset*."""
+    with path.open("rb") as handle:
+        opened = os.fstat(handle.fileno())
+        head = handle.read(_TRANSCRIPT_COST_HEAD_BYTES)
+        start = max(0, byte_offset - _TRANSCRIPT_COST_HEAD_BYTES)
+        handle.seek(start)
+        tail = handle.read(byte_offset - start)
+    return opened, head, tail
 
 
 def compute_transcript_cumulative_cost(
@@ -4935,19 +4953,32 @@ def advance_transcript_cumulative_cost(
     config changed, or when a model that had no pricing now has some.
 
     :param transcript_path: Transcript JSONL path.
-    :param state: The transcript's running cost, mutated in place.
+    :param state: The transcript's running cost, mutated in place. Its
+        ``file_id`` is ``None`` afterwards when the file was missing or kept
+        changing under the read, so the result shouldn't be cached.
     :returns: Total USD cost, or ``None`` when nothing could be priced.
     """
+    with state.lock:
+        # A file swapped or cut mid-read is priced again from its first byte, once.
+        for _attempt in range(2):
+            priced, cost = _advance_transcript_cost_once(transcript_path, state)
+            if priced:
+                return cost
+        return None
+
+
+def _advance_transcript_cost_once(
+    transcript_path: Path, state: TranscriptCostState
+) -> tuple[bool, float | None]:
+    """One pass of :func:`advance_transcript_cumulative_cost`; ``(False, None)`` means retry."""
     from omnigent.llms.context_window import compute_llm_cost
     from omnigent.onboarding.provider_config import load_config
 
     try:
-        with transcript_path.open("rb") as handle:
-            opened = os.fstat(handle.fileno())
-            head = handle.read(_TRANSCRIPT_COST_HEAD_BYTES)
+        opened, head, tail = _read_transcript_edges(transcript_path, state.byte_offset)
     except FileNotFoundError:
         state.restart(file_id=None, fingerprint=None)
-        return None
+        return True, None
     file_id = (opened.st_dev, opened.st_ino)
     provider_config = load_config()
     provider_config_fingerprint = hashlib.sha256(repr(provider_config).encode("utf-8")).digest()
@@ -4966,25 +4997,30 @@ def advance_transcript_cumulative_cost(
         or state.provider_config_fingerprint != provider_config_fingerprint
         or opened.st_size < state.byte_offset
         or head[: len(state.head)] != state.head
+        or tail != state.tail
     ):
         state.restart(file_id=file_id, fingerprint=provider_config_fingerprint)
+    start_offset = state.byte_offset
     read_result = _read_complete_jsonl_records(
         transcript_path,
-        byte_offset=state.byte_offset,
+        byte_offset=start_offset,
         start_line=state.line_cursor,
     )
     try:
-        current = transcript_path.stat()
+        current, _, new_tail = _read_transcript_edges(transcript_path, read_result.byte_offset)
     except FileNotFoundError:
         current = None
+        new_tail = b""
     if (
         read_result.os_error is not None
+        or read_result.byte_offset < start_offset
+        or (read_result.records and read_result.records[0].byte_offset != start_offset)
         or current is None
         or (current.st_dev, current.st_ino) != file_id
     ):
-        # Swapped between the two opens: price the new file on the next call.
+        # Replaced or cut between the reads.
         state.restart(file_id=None, fingerprint=None)
-        return None
+        return False, None
 
     cost_by_response = state.cost_by_response
     message_keys_by_request = state.message_keys_by_request
@@ -5033,11 +5069,12 @@ def advance_transcript_cumulative_cost(
         cost_by_response[key] = compute_llm_cost(usage, pricing)
     state.byte_offset = read_result.byte_offset
     state.line_cursor = read_result.line_cursor
+    state.tail = new_tail
     if len(head) > len(state.head):
         state.head = head
     if not cost_by_response:
-        return None
-    return sum(cost_by_response.values())
+        return True, None
+    return True, sum(cost_by_response.values())
 
 
 def count_hook_events(bridge_dir: Path) -> int:

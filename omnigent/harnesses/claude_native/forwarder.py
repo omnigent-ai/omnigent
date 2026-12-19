@@ -3666,7 +3666,11 @@ def _transcript_cost_size_cached(
         else TranscriptCostState(include_sidechains=include_sidechains)
     )
     cost = advance_transcript_cumulative_cost(transcript_path, state)
-    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost, state=state)
+    if state.file_id is None:
+        # Missing or changing under the read: retry on the next poll even at this size.
+        cache.pop(transcript_path, None)
+    else:
+        cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost, state=state)
     return cost
 
 

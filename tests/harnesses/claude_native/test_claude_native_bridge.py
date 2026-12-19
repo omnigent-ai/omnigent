@@ -12707,6 +12707,13 @@ def test_transcript_cost_advanced_by_growth_matches_a_full_read(
     with path.open("r+b") as handle:
         handle.write(data[::-1][:50] + b"\n" + data)
     assert_matches_full_read()
+    # Priced records rewritten past the leading bytes, then one appended.
+    path.write_bytes(data)
+    assert_matches_full_read()
+    cheaper = data.replace(b'"input_tokens": 7,', b'"input_tokens": 1,')
+    assert cheaper != data and cheaper[:300] == data[:300]
+    path.write_bytes(cheaper + json.dumps(records[2]).encode() + b"\n")
+    assert_matches_full_read()
 
 
 @pytest.mark.parametrize(

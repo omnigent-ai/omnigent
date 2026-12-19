@@ -332,8 +332,9 @@ def test_transcript_cost_size_cached_recomputes_only_on_growth(
     """
     calls: list[Path] = []
 
-    def fake_advance(path: Path, state: object) -> float | None:
+    def fake_advance(path: Path, state: Any) -> float | None:
         calls.append(path)
+        state.file_id = (0, 0)  # a completed read
         return float(path.stat().st_size)
 
     monkeypatch.setattr(forwarder, "advance_transcript_cumulative_cost", fake_advance)
