@@ -494,7 +494,7 @@ class SessionsNamespace:
             runs it on a caller-managed runner; ``"managed"`` uploads the
             bundle and has the server provision a sandbox host to run it.
         :param sandbox_provider: With ``host_type="managed"``, which
-            configured sandbox provider to provision (e.g. ``"lakebox"``);
+            configured sandbox provider to provision (e.g. ``"modal"``);
             ``None`` takes the server's first. Ignored for external hosts.
             A managed create names its new host's id (see
             :meth:`_new_managed_host_id`), so the session routes by it.
