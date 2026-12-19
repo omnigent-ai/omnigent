@@ -2001,6 +2001,7 @@ def create_runner_app(
     _claude_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
     _antigravity_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
     _devin_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _omp_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
     app.state.antigravity_terminal_ensure_locks = _antigravity_terminal_ensure_locks
     # Keyed by native agent key, which is also the pane's terminal name. Launch
     # and ensure paths take a session's lock here; so does the idle pane reaper.
@@ -2018,6 +2019,7 @@ def create_runner_app(
             "qwen": _qwen_terminal_ensure_locks,
             "kimi": _kimi_terminal_ensure_locks,
             "devin": _devin_terminal_ensure_locks,
+            "omp": _omp_terminal_ensure_locks,
         }
     )
     app.state.native_terminal_ensure_locks = _native_terminal_ensure_locks
@@ -4342,9 +4344,10 @@ def create_runner_app(
 
                 _launch_resolve_spec = _antigravity_resolve_spec
 
-            elif harness_name == "pi-native":
-                # pi resolves its spec unwrapped — a resolution error surfaces as
-                # a terminal-start error (the resolver does not swallow it).
+            elif harness_name in ("pi-native", "omp-native"):
+                # pi (and omp, which rides the pi-native bridge) resolves its
+                # spec unwrapped — a resolution error surfaces as a
+                # terminal-start error (the resolver does not swallow it).
                 _launch_resolve_spec = lambda: _resolve_session_agent_spec(session_id)  # noqa: E731
             elif harness_name in (
                 "cursor-native",
@@ -5197,6 +5200,7 @@ def create_runner_app(
         if status != "failed" and harness in {
             "claude-native",
             "pi-native",
+            "omp-native",
             "cursor-native",
             "kiro-native",
             "goose-native",
@@ -9843,8 +9847,8 @@ def create_runner_app(
                 _session_reasoning_effort[conversation_id] = effort
             else:
                 _session_reasoning_effort.pop(conversation_id, None)
-            if harness in ("claude-native", "pi-native", "devin-native"):
-                if harness == "pi-native":
+            if harness in ("claude-native", "pi-native", "omp-native", "devin-native"):
+                if harness in ("pi-native", "omp-native"):
                     return await _handle_pi_native_effort_change(
                         conversation_id,
                         effort,
@@ -9870,6 +9874,7 @@ def create_runner_app(
                 "kiro-native",
                 "devin-native",
                 "pi-native",
+                "omp-native",
             ):
                 model = body.get("model") if isinstance(body, dict) else None
                 if model is not None and not isinstance(model, str):
@@ -9918,7 +9923,7 @@ def create_runner_app(
                         conversation_id,
                         model,
                     )
-                if harness == "pi-native":
+                if harness in ("pi-native", "omp-native"):
                     return await _handle_pi_native_model_change(
                         conversation_id,
                         model,
@@ -10356,6 +10361,7 @@ def create_runner_app(
         _kimi_terminal_ensure_locks=_kimi_terminal_ensure_locks,
         _kiro_terminal_ensure_locks=_kiro_terminal_ensure_locks,
         _native_pane_names=_native_pane_names,
+        _omp_terminal_ensure_locks=_omp_terminal_ensure_locks,
         _opencode_terminal_ensure_locks=_opencode_terminal_ensure_locks,
         _pi_terminal_ensure_locks=_pi_terminal_ensure_locks,
         _publish_event=_publish_event,
@@ -10476,6 +10482,7 @@ def create_runner_app(
         "opencode-native": _handle_opencode_native_compact,
         "cursor-native": _handle_cursor_native_compact,
         "pi-native": _handle_pi_native_compact,
+        "omp-native": _handle_pi_native_compact,
         "hermes-native": _handle_hermes_native_compact,
         "qwen-native": _handle_qwen_native_compact,
         "devin-native": _handle_devin_native_compact,

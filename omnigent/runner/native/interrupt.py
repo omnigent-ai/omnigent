@@ -386,7 +386,9 @@ class NativeInterruptRunner:
             return await self._codex_interrupt(conv_id)
         if key == "opencode":
             return await self._opencode_interrupt(conv_id)
-        spec = _UNIFORM_INTERRUPT.get(key)
+        # omp rides pi's bridge: its interrupt is pi's enqueue_interrupt on the
+        # same bridge dir, so it shares pi's entry rather than duplicating it.
+        spec = _UNIFORM_INTERRUPT.get("pi" if key == "omp" else key)
         if spec is None:
             return None
         return await self._uniform_interrupt(spec, conv_id, terminal_role=agent.harness)
@@ -406,7 +408,7 @@ class NativeInterruptRunner:
         key = agent.key
         if key == "claude":
             return await self._claude_stop(conv_id)
-        if key in ("codex", "pi", "opencode"):
+        if key in ("codex", "pi", "omp", "opencode"):
             return await self.interrupt(harness_name, conv_id)
         spec = _UNIFORM_STOP.get(key)
         if spec is None:

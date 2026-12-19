@@ -1,7 +1,7 @@
 // Auto-generated Omnigent bridge extension for native Pi sessions.
-const fs = require("fs");
-const path = require("path");
-const crypto = require("crypto");
+import fs from "fs";
+import path from "path";
+import crypto from "crypto";
 
 // Tuning for the TOOL_CALL policy long-poll (see evalNativePolicyHttp).
 //
@@ -1677,7 +1677,11 @@ function startInboxPoller(
   }, 250);
 }
 
-module.exports = function (pi) {
+// omp's bun loader probes `.default` first (S(s) = s.default ?? s);
+// a bare CJS function export makes `s.default` undefined on some
+// interop paths → "does not export a valid factory". Setting
+// .default on the function itself satisfies both shapes.
+export default function (pi) {
   process.env.OMNIGENT_PI_NATIVE_PID = String(process.pid);
   const config = readConfig();
   const appendInstructionsPath = process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;

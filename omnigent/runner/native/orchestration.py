@@ -120,6 +120,7 @@ from omnigent.runner.resource_registry import (
     KIMI_NATIVE_TERMINAL_ROLE,
     KIRO_NATIVE_TERMINAL_ROLE,
     OMNIGENT_REPL_TERMINAL_ROLE,
+    OMP_NATIVE_TERMINAL_ROLE,
     OPENCODE_NATIVE_TERMINAL_ROLE,
     PI_NATIVE_TERMINAL_ROLE,
     QWEN_NATIVE_TERMINAL_ROLE,
@@ -3013,6 +3014,7 @@ async def _auto_create_pi_terminal(
     server_client: httpx.AsyncClient | None,
     agent_spec: AgentSpec | ResolvedSpec | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    harness: str = "pi-native",
 ) -> SessionResourceView:
     """
     Auto-create a Pi terminal for a pi-native session.
@@ -3138,15 +3140,26 @@ async def _auto_create_pi_terminal(
         tools=pi_tools,
         usage_baseline=launch_config.native_usage_baseline,
     )
-    pi_command = resolve_pi_executable()
-    from omnigent.harnesses.pi_native.main import (
-        check_pi_cli_version_floor,
-        pi_version,
-    )
+    if harness == "omp-native":
+        # omp (oh-my-pi) speaks pi's RPC protocol; resolve its executable
+        # via the shared resolver (OMNIGENT_OMP_PATH override, PATH, then
+        # the global-install ladder) and skip the pi version floor — omp
+        # versions on its own clock. A missing CLI raises
+        # HARNESS_NOT_CONFIGURED with the OMNIGENT_OMP_PATH remedy, matching
+        # the codex-native harnesses instead of failing as a generic 500.
+        from omnigent.harnesses.omp_native.main import resolve_omp_executable
 
-    pi_cli_version = await asyncio.to_thread(pi_version, pi_command)
-    if pi_cli_version is not None:
-        check_pi_cli_version_floor(pi_cli_version)
+        pi_command = resolve_omp_executable()
+    else:
+        pi_command = resolve_pi_executable()
+        from omnigent.harnesses.pi_native.main import (
+            check_pi_cli_version_floor,
+            pi_version,
+        )
+
+        pi_cli_version = await asyncio.to_thread(pi_version, pi_command)
+        if pi_cli_version is not None:
+            check_pi_cli_version_floor(pi_cli_version)
     # Rebuild the local Pi session JSONL from committed Omnigent items so a
     # cold-resume or fork opens with prior conversation context (parity with
     # claude-native / codex-native). Returns the id to launch with via
@@ -3200,7 +3213,11 @@ async def _auto_create_pi_terminal(
     model_notice: str | None = None
     from omnigent.inference_config import binding_for_harness, load_runtime_inference_config
 
-    pi_binding = binding_for_harness(load_runtime_inference_config(), "pi-native")
+    # omp-native resolves through its own inference binding + provider scope
+    # (so a deployment can default omp independently of pi); pi-native keeps
+    # its own. The rendered models.json shape is identical either way.
+    resolve_harness = "omp-native" if harness == "omp-native" else "pi-native"
+    pi_binding = binding_for_harness(load_runtime_inference_config(), resolve_harness)
     if pi_binding is not None and _pi_args_have_provider(launch_config.terminal_launch_args or []):
         raise ValueError(
             "This session has a configured Pi provider. Select its model in the composer "
@@ -3219,10 +3236,15 @@ async def _auto_create_pi_terminal(
         # tunnel heartbeats responsive while Pi starts.
         if pi_binding is not None and pi_spec is not None:
             provider = await asyncio.to_thread(
-                resolve_pi_native_provider, model=spec_model, auth=pi_spec.executor.auth
+                resolve_pi_native_provider,
+                model=spec_model,
+                auth=pi_spec.executor.auth,
+                harness=resolve_harness,
             )
         else:
-            provider = await asyncio.to_thread(resolve_pi_native_provider, model=spec_model)
+            provider = await asyncio.to_thread(
+                resolve_pi_native_provider, model=spec_model, harness=resolve_harness
+            )
         if provider is not None:
             launch = pi_native_provider_launch(
                 bridge_dir / "pi-agent",
@@ -3263,6 +3285,30 @@ async def _auto_create_pi_terminal(
         session_dir=session_dir,
         external_session_id=resume_session_id,
     )
+    if harness == "omp-native":
+        # omp protocol deltas (the pi RPC bridge is otherwise identical):
+        #
+        # - ``--auto-approve`` when the resolved omp advertises it. A
+        #   runner-owned session has no TTY to answer omp's internal
+        #   tool-approval prompts; ``--no-ui`` only covers extension
+        #   dialogs. Feature-detected because omp errors hard on unknown
+        #   flags, and it fails open so an older omp keeps working.
+        #   Omnigent stays the approval authority (bridged tools are
+        #   gated server-side).
+        # - skills translation: the spec's ``skills_filter`` maps onto
+        #   omp's ``--no-skills`` / ``--skills=a,b`` knobs.
+        from omnigent.harnesses.omp_native.main import (
+            omp_skills_args,
+            omp_supports_auto_approve,
+        )
+
+        if omp_supports_auto_approve(pi_command):
+            pi_args.append("--auto-approve")
+        pi_args.extend(
+            omp_skills_args(
+                getattr(pi_spec, "skills_filter", "all") if pi_spec is not None else "all"
+            )
+        )
     pi_args.extend(provider_args)
     from omnigent.harnesses.pi_native.auth_command import AUTH_DIR_ENV, refresh_model_auth
 
@@ -3274,11 +3320,20 @@ async def _auto_create_pi_terminal(
     # and ``parent_os_env`` below, launch_required_terminal falls back to
     # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
     agent_os_env = _agent_os_env_from_spec(agent_spec)
+    # omp rides the pi bridge but its terminal must be keyed under its own
+    # name: the CLI ensure path (OMP_IDENTITY) waits for terminal_omp_main,
+    # so registering this pane as terminal_pi_main makes every omp resume
+    # hang on a terminal that exists only under the wrong id. The harness
+    # identity is the single source: _launch_omp passes harness="omp-native".
+    terminal_name = "omp" if harness == "omp-native" else "pi"
+    resource_role = (
+        OMP_NATIVE_TERMINAL_ROLE if harness == "omp-native" else PI_NATIVE_TERMINAL_ROLE
+    )
     terminal_view = await resource_registry.launch_required_terminal(
         session_id=session_id,
-        terminal_name="pi",
+        terminal_name=terminal_name,
         session_key="main",
-        resource_role=PI_NATIVE_TERMINAL_ROLE,
+        resource_role=resource_role,
         parent_os_env=agent_os_env,
         spec=TerminalEnvSpec(
             os_env=OSEnvSpec(
@@ -12050,6 +12105,24 @@ async def _launch_pi(ctx: NativeLaunchContext) -> SessionResourceView:
         server_client=ctx.server_client,
         agent_spec=ctx.agent_spec,
         ensure_comment_relay=ctx.ensure_comment_relay,
+    )
+
+
+async def _launch_omp(ctx: NativeLaunchContext) -> SessionResourceView:
+    """Adapter: build the omp-native terminal from a launch context.
+
+    omp (oh-my-pi) rides the pi-native bridge: same extension, same
+    terminal mechanics — only the spawned executable and the harness
+    identity differ.
+    """
+    return await _auto_create_pi_terminal(
+        ctx.session_id,
+        ctx.resource_registry,
+        ctx.publish_event,
+        server_client=ctx.server_client,
+        agent_spec=ctx.agent_spec,
+        ensure_comment_relay=ctx.ensure_comment_relay,
+        harness="omp-native",
     )
 
 
