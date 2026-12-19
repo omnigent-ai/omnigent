@@ -1831,6 +1831,73 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
     assert "Repository 'broken'" in response.json()["error"]["message"]
 
 
+async def test_a_large_no_checkout_clone_does_not_fail_the_changes_listing(
+    client: httpx.AsyncClient,
+    registry: SessionResourceRegistry,
+    workspace: Path,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> None:
+    """A large no-checkout clone beside a real repository must not fail the whole listing."""
+    source = tmp_path / "large-source"
+    source.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=source, env=_git_env(), check=True)
+    nested = "/".join(letter * 240 for letter in "abcd").encode()
+    stream = [b"blob\nmark :1\ndata 4\ndata\n", b"commit refs/heads/main\n"]
+    stream.append(b"committer e2e <e2e@example.com> 0 +0000\ndata 4\nbig\n")
+    stream += [b"M 100644 :1 %s/file-%05d.txt\n" % (nested, i) for i in range(12_000)]
+    subprocess.run(
+        ["git", "fast-import", "--quiet"],
+        cwd=source,
+        env=_git_env(),
+        input=b"".join([*stream, b"\n"]),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "clone", "-q", "--no-checkout", "-b", "main", str(source), "empty"],
+        cwd=workspace,
+        env=_git_env(),
+        check=True,
+        capture_output=True,
+    )
+    _changed_repository(workspace / "alpha")
+    request.addfinalizer(registry._primary_envs["conv_test"].close)
+
+    path = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    response = await client.get(path)
+
+    assert response.status_code == 200, response.text
+    assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
+
+
+async def test_a_no_checkout_workspace_reports_nothing_checked_out(
+    client: httpx.AsyncClient,
+    registry: SessionResourceRegistry,
+    workspace: Path,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> None:
+    """A workspace that is itself a no-checkout clone gets an error, not its files as deleted."""
+    _changed_repository(tmp_path / "source")
+    clone = tmp_path / "clone"
+    subprocess.run(
+        ["git", "clone", "-q", "--no-checkout", str(tmp_path / "source"), str(clone)],
+        env=_git_env(),
+        check=True,
+        capture_output=True,
+    )
+    (clone / ".git").rename(workspace / ".git")
+    request.addfinalizer(registry._primary_envs["conv_test"].close)
+
+    path = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    response = await client.get(path)
+
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["code"] == "git_status_failed"
+    assert "no checked-out files" in response.json()["error"]["message"]
+
+
 # ── Concurrent /changes listings ─────────────────────────────────────────────
 
 
