@@ -220,27 +220,79 @@ def reconstruct_transcript_chains(
         chain.reverse()
         return chain
 
-    longest_by_root: dict[object, list[object]] = {}
-    for leaf in leaves:
+    def task_chain(leaf: object) -> list[object]:
         chain = chain_up(leaf)
         start = next(
             (
                 i
-                for i, x in enumerate(chain)
-                if _role(by_id[x]) == "user" and _content(by_id[x]) == task
+                for i, node_id in enumerate(chain)
+                if _role(by_id[node_id]) == "user" and _content(by_id[node_id]) == task
             ),
             None,
         )
-        if start is None:
-            continue
-        sliced = chain[start:]
-        root = sliced[0]
-        if len(sliced) > len(longest_by_root.get(root, [])):
-            longest_by_root[root] = sliced
+        return chain[start:] if start is not None else []
+
+    # Cache only root/depth metadata; copying each shared prefix would still be quadratic.
+    rooted_depths: dict[object, tuple[object | None, int] | None] = {}
+
+    def task_root_and_depth(leaf: object) -> tuple[object | None, int]:
+        path: list[object] = []
+        seen: set[object] = set()
+        cursor: object | None = leaf
+        while (
+            cursor is not None
+            and cursor in by_id
+            and cursor not in rooted_depths
+            and cursor not in seen
+        ):
+            seen.add(cursor)
+            path.append(cursor)
+            cursor = by_id[cursor]["parent_node_id"]
+        inherited = rooted_depths.get(cursor, (None, 0))
+        if cursor in seen or inherited is None:
+            # A cycle's earliest task depends on the exit leaf, so do not cache its root.
+            for node_id in path:
+                rooted_depths[node_id] = None
+            chain = task_chain(leaf)
+            return (chain[0], len(chain)) if chain else (None, 0)
+
+        root, depth = inherited
+        for node_id in reversed(path):
+            if (
+                root is None
+                and _role(by_id[node_id]) == "user"
+                and _content(by_id[node_id]) == task
+            ):
+                root = node_id
+            if root is not None:
+                depth += 1
+            rooted_depths[node_id] = (root, depth)
+        return root, depth
+
+    if len(leaves) <= 1:
+        leaf_chains = [task_chain(leaf) for leaf in leaves]
+    else:
+        longest_by_root: dict[object, tuple[int, object]] = {}
+        for leaf in leaves:
+            root, depth = task_root_and_depth(leaf)
+            if root is not None and depth > longest_by_root.get(root, (0, None))[0]:
+                longest_by_root[root] = (depth, leaf)
+        leaf_chains = []
+        for _root, (depth, leaf) in sorted(longest_by_root.items(), key=lambda kv: order[kv[0]]):
+            chain: list[object] = []
+            cursor = leaf
+            for _ in range(depth):
+                chain.append(cursor)
+                cursor = by_id[cursor]["parent_node_id"]
+            chain.reverse()
+            leaf_chains.append(chain)
     return [
-        [by_id[x] for x in sliced]
-        for _root, sliced in sorted(longest_by_root.items(), key=lambda kv: order[kv[0]])
-        if any(_role(by_id[x]) == "assistant" and _content(by_id[x]).strip() for x in sliced)
+        [by_id[node_id] for node_id in chain]
+        for chain in leaf_chains
+        if any(
+            _role(by_id[node_id]) == "assistant" and _content(by_id[node_id]).strip()
+            for node_id in chain
+        )
     ]
 
 
