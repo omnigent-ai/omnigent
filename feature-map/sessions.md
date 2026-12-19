@@ -275,8 +275,8 @@ the header menu), and each place is a separate entry point.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
-  Any selected reviewer can approve changes; tickets entering review go to the
-  first listed role. Additional reviewers must be roles created by a person.
+  Any selected reviewer can approve changes; tickets entering review go to every
+  listed reviewer. Additional reviewers must be roles created by a person.
   On a project whose Factory was first turned on since the Lead could, the Lead's
   own session can also choose them, once, with its `reviewer_set` tool, as
   `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
@@ -594,6 +594,11 @@ the header menu), and each place is a separate entry point.
   machine is offline can recover onto a new sandbox too. Only providers whose
   `/v1/info` capabilities report `accepts_session_move` are offered (not those
   that manage sandbox profiles), and none once the session has no host.
+- `failed-sandbox-placement`: the **Sandbox launch failed** banner offers
+  **Choose a sandbox** only to the session owner. It opens the existing Switch
+  host dialog for that session, where the owner chooses placement and repositories.
+  Opening or cancelling the dialog provisions nothing; recovery starts only after
+  explicit submission. A refused request stays in the dialog with its error.
 
 - `clone`: copy a session into a new workspace, including a typed `~` path.
   Participating sandbox providers require a [profile selection](sandbox-profiles.md)

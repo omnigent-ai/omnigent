@@ -8721,6 +8721,235 @@ async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
     await fake_client.aclose()
 
 
+_RESUMED_CLAUDE_SESSION = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"
+_REAL_SHAPE_OPUS = "my_catalog.my_schema.claude-opus-5-5"
+# Claude Code reports a Claude model without [1m] but keeps it on other models, so a
+# 1M Claude row matches by its bare wire model and this row by its marked one.
+_GLM_1M_ROW = {
+    "id": "my_catalog.my_schema.glm-5-3[1m]",
+    "model": "my_catalog.my_schema.glm-5-3[1m]",
+}
+
+
+_REAL_SHAPE_WITH_GLM = [*_REAL_SHAPE_CATALOG, _GLM_1M_ROW]
+# Claude's own login can list a model twice, with the [1m] row as the default.
+_ONE_M_DEFAULT_CATALOG = [
+    {"id": "opus", "model": "claude-opus-5"},
+    {"id": "opus[1m]", "model": "claude-opus-5[1m]", "isDefault": True},
+]
+_PLAIN_DEFAULT_CATALOG = [
+    {"id": "opus", "model": "claude-opus-5", "isDefault": True},
+    {"id": "opus[1m]", "model": "claude-opus-5[1m]"},
+]
+_GLM = "my_catalog.my_schema.glm-5-3"
+# A non-Claude model listed twice: its report keeps [1m], so it must match exactly.
+_GLM_PLAIN_DEFAULT_CATALOG = [
+    {"id": _GLM, "model": _GLM, "isDefault": True},
+    {"id": f"{_GLM}[1m]", "model": f"{_GLM}[1m]"},
+]
+_GLM_1M_DEFAULT_CATALOG = [
+    {"id": _GLM, "model": _GLM},
+    {"id": f"{_GLM}[1m]", "model": f"{_GLM}[1m]", "isDefault": True},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("catalog", "stale", "pick", "reported_model", "external_session_id", "expected_model"),
+    [
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            id="listed",
+        ),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
+            "my_catalog.my_schema.claude-sonnet-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "my_catalog.my_schema.claude-sonnet-5-5",
+            id="1m-claude",
+        ),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
+            _GLM_1M_ROW["model"],
+            _RESUMED_CLAUDE_SESSION,
+            _GLM_1M_ROW["model"],
+            id="1m-other",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            None,
+            "claude-opus-5",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            id="1m-default",
+        ),
+        # A Claude report that kept [1m] names its row exactly.
+        pytest.param(
+            _PLAIN_DEFAULT_CATALOG,
+            False,
+            None,
+            "claude-opus-5[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            id="1m-claude-plain-default",
+        ),
+        pytest.param(
+            _GLM_PLAIN_DEFAULT_CATALOG,
+            False,
+            None,
+            f"{_GLM}[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            f"{_GLM}[1m]",
+            id="1m-other-plain-default",
+        ),
+        pytest.param(
+            _GLM_1M_DEFAULT_CATALOG,
+            False,
+            None,
+            _GLM,
+            _RESUMED_CLAUDE_SESSION,
+            _GLM,
+            id="plain-other-1m-default",
+        ),
+        # A stale catalog cannot vouch for the reported model: launch bare.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            True,
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            id="stale-listed",
+        ),
+        # An unlisted model falls back, even when the catalog lists its family.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
+            "claude-opus-4-8",
+            _RESUMED_CLAUDE_SESSION,
+            _REAL_SHAPE_OPUS,
+            id="same-family",
+        ),
+        # An unavailable explicit pick keeps falling back to the catalog default.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            "other_catalog.other_schema.claude-retired-1",
+            "my_catalog.my_schema.claude-haiku-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            _REAL_SHAPE_OPUS,
+            id="unavailable-pick",
+        ),
+        # A new session keeps the catalog default even with a reported model.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            None,
+            _REAL_SHAPE_OPUS,
+            id="new-session",
+        ),
+    ],
+)
+async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_model(
+    catalog: list[dict[str, object]],
+    stale: bool,
+    pick: str | None,
+    reported_model: str,
+    external_session_id: str | None,
+    expected_model: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Default resume runs on the model the session last reported, not the catalog default."""
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitSnapshot,
+    )
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text("{}")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    _seed_claude_catalog(catalog, None, stale=stale)
+    _use_real_claude_catalog(monkeypatch, outcome=None)
+    transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
+    transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
+
+    async def _rebuilt_transcript(*_args: object, **_kwargs: object) -> Path:
+        return transcript
+
+    # The transcript rebuild reads server history; this test is about the launch model.
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._ensure_local_claude_resume_transcript",
+        _rebuilt_transcript,
+    )
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> None:
+        return None
+
+    session_id = "1a2b3c4d5e6f47899a0b1c2d3e4f5063"
+    await _auto_create_claude_terminal(
+        session_id,
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        # The init envelope is the snapshot production sends; the session GET omits the field.
+        session_init=RunnerSessionInitEnvelope(
+            protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+            server_version="test",
+            session_id=session_id,
+            agent_id="agent",
+            snapshot=RunnerSessionInitSnapshot(
+                created_at=0,
+                updated_at=0,
+                model_override=pick,
+                reported_model=reported_model,
+                external_session_id=external_session_id,
+            ),
+        ),
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert (args[args.index("--model") + 1] if "--model" in args else None) == expected_model
+    if pick is None:
+        # The resume pins its launch only; the session stays on Default.
+        assert [body for body in patches if "model_override" in body] == []
+    await fake_client.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("refresh", "expected_model", "reset_pick"),
