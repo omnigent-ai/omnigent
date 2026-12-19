@@ -1,4 +1,3 @@
-// Tests for NativeDictationSession, the page side of the iOS app's on-device dictation bridge.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DictationBusyError } from "@/lib/dictation";
 import type { NativeDictationEvent } from "@/lib/nativeBridge";

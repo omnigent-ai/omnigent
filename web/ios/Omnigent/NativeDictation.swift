@@ -1,17 +1,12 @@
 import AVFoundation
 import Speech
 
-/// Composer dictation with `SpeechTranscriber`, a newer on-device model than the
-/// one WebKit's speech recognition uses. The page drives one take at a time over
-/// the bridge; every event carries the page's take id.
 @MainActor
 final class NativeDictation {
   struct Event: Encodable, Equatable {
     var id: String
-    /// "started", "partial", "final", "stopped" (after a stop), or "error".
     var type: String
     var text: String?
-    /// For errors: "busy", "not-allowed", "unsupported", or "failed".
     var code: String?
   }
 
@@ -47,7 +42,6 @@ final class NativeDictation {
     Task { await begin(id: id, language: language) }
   }
 
-  /// Finalizes what was heard, sends the last finals, then "stopped".
   func stop(id: String) {
     guard takeID == id, !stopping, let analyzer else { return }
     stopping = true
@@ -66,7 +60,6 @@ final class NativeDictation {
     }
   }
 
-  /// Ends the current take (or only take `id`) without sending anything more.
   func cancel(id: String? = nil) {
     guard let current = takeID, id == nil || id == current else { return }
     let analyzer = self.analyzer
@@ -74,7 +67,6 @@ final class NativeDictation {
     if let analyzer { Task { await analyzer.cancelAndFinishNow() } }
   }
 
-  /// Stops the current take, if any, as the page would.
   func stopCurrent() {
     if let takeID { stop(id: takeID) }
   }
@@ -147,7 +139,6 @@ final class NativeDictation {
     try engine.start()
   }
 
-  /// Built outside the main actor: the engine calls it on its audio thread.
   nonisolated private static func tapBlock(
     converter: AVAudioConverter, format: AVAudioFormat,
     input: AsyncStream<AnalyzerInput>.Continuation

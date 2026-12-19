@@ -425,7 +425,6 @@ struct OmnigentWebView: UIViewRepresentable {
     """
   }
 
-  /// Present only where `NativeDictation` can run, so the page can detect it.
   private static let dictationBridgeMethods = """
     startDictation(id, lang) {
       window.webkit.messageHandlers.omnigentNative.postMessage({
@@ -539,7 +538,6 @@ struct OmnigentWebView: UIViewRepresentable {
           self?.checkOidcSessionOnActivation()
         }
       }
-      // The microphone stops in the background, so end the take with what was heard.
       backgroundObserver = NotificationCenter.default.addObserver(
         forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
       ) { [weak self] _ in
@@ -1516,7 +1514,6 @@ struct OmnigentWebView: UIViewRepresentable {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
       guard isCurrent(webView) else { return }
-      // The page that started a take is gone.
       dictation.cancel()
       // Failed or cancelled provisional loads leave the old document's lock intact.
       webView.scrollView.isScrollEnabled = true

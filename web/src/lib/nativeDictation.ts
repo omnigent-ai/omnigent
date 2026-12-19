@@ -1,6 +1,3 @@
-// Dictation through the iOS shell's on-device transcriber
-// (web/ios/Omnigent/NativeDictation.swift). Same surface as DictationSession,
-// so ComposerMicButton drives both the same way.
 
 import { DictationBusyError, type DictationSessionEvents } from "@/lib/dictation";
 import {

@@ -142,10 +142,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // "network" falls back to the server for that take only (see handleError).
   // Electron has the constructor but never a backend, so there only the server can serve,
   // and on macOS a server without dictation hands the take to macOS Dictation.
-  // The iOS app's on-device transcriber, where present, comes before all of them.
   const [Ctor] = useState(getRecognitionCtor);
   const [nativeDictation] = useState(() => nativeDictationBridge() !== undefined);
-  // Set once the device can't transcribe a take (its language), so later takes skip it.
   const nativeUnavailableRef = useRef(false);
   const electron = isElectronShell();
   const [systemDictationBridge] = useState(supportsSystemDictation);
@@ -207,7 +205,6 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // Lets the mount-time Web Speech error handler start the fallback take
   // without closing over toggleServer's identity.
   const toggleServerRef = useRef<() => Promise<void>>(async () => {});
-  // Lets a failed on-device start retry the same tap with browser recognition.
   const toggleRef = useRef<() => void>(() => {});
   // Latest partial for the current take, so a crash or a recognizer that ends
   // early can preserve what was spoken instead of blanking it. Set on each
@@ -417,7 +414,6 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // hides its audio buffer. Chrome batches the permission to one prompt.
   useEffect(() => {
     if (!isListening) return;
-    // The iOS transcriber holds the microphone; a second capture would contend for it.
     if (nativeDictation && !nativeUnavailableRef.current) return;
     let cancelled = false;
     let stream: MediaStream | null = null;

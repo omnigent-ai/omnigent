@@ -60,7 +60,6 @@ vi.mock("@/lib/dictation", () => {
   };
 });
 
-// Stand-in for the iOS shell's on-device session; the bridge transport has its own tests.
 let nativeStartMock: Mock<
   (events: NativeDictationSessionEvents, lang: string) => Promise<SessionStub>
 >;
