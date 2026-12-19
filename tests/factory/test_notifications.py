@@ -3538,7 +3538,7 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
         if interruption == "title-edit":
             assert len(pending) == 1
             assert board.conversations.list_pending_inputs(lead) == []
-            assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+            assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
         elif live is not None:
             assert len(board.conversations.list_pending_inputs(live)) == 1
             assert len(pending) == (1 if interruption == "done-recipient" else 0)
@@ -3595,7 +3595,7 @@ async def test_a_stale_refusal_preserves_the_other_owners_accepted_route(board: 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [409, 422])
-async def test_old_sink_conflicts_retry_the_frozen_tier(board: _Board, status: int) -> None:
+async def test_old_sink_conflicts_do_not_deliver_to_fallback(board: _Board, status: int) -> None:
     from omnigent.planes.api import PLANE_API_HEADER, PLANE_API_VERSION
     from omnigent.planes.http_client import HttpTurnDelivery
 
@@ -3633,10 +3633,12 @@ async def test_old_sink_conflicts_retry_the_frozen_tier(board: _Board, status: i
     try:
         await worker.run_pass()
         await worker.run_pass()
-        assert len(attempts) == 2
-        assert attempts[0] == attempts[1]
+        assert len(attempts) == (1 if status == 409 else 2)
+        assert len(set(attempts)) == 1
         assert responder in attempts[0][0] and lead not in attempts[0][0]
-        assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+        assert board.states(project, ticket) == [
+            NOTIFICATION_AWAITING_WORKER if status == 409 else NOTIFICATION_HANDOFF_PENDING
+        ]
     finally:
         await transport.aclose()
 

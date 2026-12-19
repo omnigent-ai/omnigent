@@ -70,6 +70,7 @@ FIXTURE_HASHES = {
     "target,expected,status,pending_count",
     [
         ("local", True, 200, 1),
+        ("long-author", False, 422, 0),
         ("remote", True, 200, 0),
         ("collision-text", True, 409, 1),
         ("collision-author", True, 409, 0),
@@ -123,7 +124,8 @@ async def test_delivery_acceptance_grid(
         app.state.session_inputs = inputs
         app.state.tunnel_registry = (
             {"plane-runner": object()}
-            if target in ("local", "other-project", "archived", "closed", "no-agent")
+            if target
+            in ("local", "long-author", "other-project", "archived", "closed", "no-agent")
             else {}
         )
         SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
@@ -133,7 +135,7 @@ async def test_delivery_acceptance_grid(
             project_id=PROJECT if target != "other-project" else "b" * 32,
             stable_id="c" * 32,
             text="x" * 65_537 if target == "local" else "A saved turn",
-            user_id="u" * 257 if target == "local" else None,
+            user_id={"local": "u" * 128, "long-author": "u" * 129}.get(target),
             automatic="ticket_update",
             label_keys=() if target == "closed" else None,
         )
@@ -247,7 +249,7 @@ async def test_delivery_acceptance_grid(
                                 await delivery.deliver(
                                     session_id, request.model_copy(update={"stable_id": large_id})
                                 )
-                                is None
+                                is True
                             )
                             assert (
                                 await delivery.deliver(
@@ -269,7 +271,7 @@ async def test_delivery_acceptance_grid(
                             else None,
                         }
                     )
-                    expected = None
+                    expected = True
                 if attempt == 0 and target == "remote":
                     assert store.transition_pending_input(
                         conv.id, request.stable_id, expected="in_progress", status=None
@@ -282,7 +284,7 @@ async def test_delivery_acceptance_grid(
                 ):
                     assert (
                         await delivery.deliver(session_id, request.model_copy(update=changed))
-                        is None
+                        is True
                     )
             if source is not None:
                 assert store.get_conversation(source.id).labels[STUCK_NOTIFIED_LABEL_KEY] == (
@@ -303,9 +305,9 @@ async def test_delivery_acceptance_grid(
                 if status != 200:
                     assert (
                         response.json()["code"]
-                        == {404: "gone", 409: "conflict", 503: "retry"}[status]
+                        == {404: "gone", 409: "conflict", 422: "invalid", 503: "retry"}[status]
                     )
-                    if status == 404:
+                    if status in (404, 422):
                         assert response.json()["delivery_refused"] is True
                     if status == 409:
                         assert "delivery_refused" not in response.json()
@@ -313,6 +315,7 @@ async def test_delivery_acceptance_grid(
             assert len(pending) == pending_count
             if pending:
                 assert pending[0].id == request.stable_id
+                assert pending[0].created_by == request.user_id
                 assert pending[0].data.startup_options.automatic == "ticket_update"
             if target == "lost-claim":
                 store.set_labels(source.id, {STUCK_NOTIFIED_LABEL_KEY: pin})
@@ -491,7 +494,7 @@ async def test_golden_requests_and_replies(
         (401, None, 1),
         (403, None, 1),
         (404, None, 1),
-        (409, None, 1),
+        (409, True, 1),
         (422, None, 1),
         ("invalid-reply", None, 1),
     ],

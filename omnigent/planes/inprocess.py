@@ -116,6 +116,8 @@ class InProcessTurnDelivery:
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
             return False
+        if request.user_id is not None and len(request.user_id) > 128:
+            return False
         label_keys = request.label_keys
         if label_keys is not None:
             label_keys = tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
@@ -139,7 +141,9 @@ class InProcessTurnDelivery:
                 delivery_claim=request.delivery_claim,
                 factory_delivery=True,
             )
-        except (FactoryDeliveryCollision, FactoryDeliveryDeferred):
+        except FactoryDeliveryCollision:
+            return True
+        except FactoryDeliveryDeferred:
             return None
 
     async def withdraw_forwards(

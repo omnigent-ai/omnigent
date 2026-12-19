@@ -124,6 +124,8 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
         with workspace_scope(body.workspace_id):
             if not factory_may_be_enabled(session_app.state.feature_flags):
                 return _error(404, "gone", "Factory delivery is disabled", delivery_refused=True)
+            if body.user_id is not None and len(body.user_id) > 128:
+                return _error(422, "invalid", "Delivery author is too long", delivery_refused=True)
             inputs = session_inputs(session_app)
             if inputs is None:
                 return _error(503, "retry", "Turn delivery is unavailable")

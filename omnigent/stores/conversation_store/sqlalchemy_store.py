@@ -5312,7 +5312,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # reading a binary file), which would abort the whole INSERT.
         recovery_candidates: dict[int, NewConversationItem] = {}
         factory_inputs = [
-            item
+            (item, delivery_fingerprint(item))
             for item in items
             if item.stable_id is not None
             and item.response_id == PENDING_INPUT_RESPONSE_ID
@@ -5459,9 +5459,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     }
                 )
                 reserved_here: set[str] = set()
-                for item in factory_inputs:
+                for item, fingerprint in factory_inputs:
                     assert item.stable_id is not None
-                    fingerprint = delivery_fingerprint(item)
                     existing = deduped_by_id.get(item.stable_id)
                     key = receipt_bucket(item.stable_id)
                     label = session.get(SqlConversationLabel, (workspace_id, conversation_id, key))
