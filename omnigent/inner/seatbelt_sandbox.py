@@ -548,6 +548,8 @@ class SeatbeltSandboxBackend(SandboxBackend):
         """
         if policy.tcp_egress and policy.tcp_egress_socket_path is None:
             raise ValueError("tcp_egress requires its parent broker before sandbox launch")
+        if policy.tcp_egress_hosts_path is not None or policy.tcp_egress_loopback_bindings:
+            raise ValueError("TCP egress loopback redirects are only supported on linux_bwrap")
         del chdir  # See docstring — Seatbelt has no --chdir analog.
         profile_path = _write_profile_to_tempfile(self._profile(argv, policy, cwd, target))
         return [_SANDBOX_EXEC_PATH, "-f", profile_path, *argv]
@@ -627,6 +629,8 @@ class SeatbeltSandboxBackend(SandboxBackend):
             :attr:`SandboxPolicy.egress_socket_path` to conditionally
             start the in-helper relay.
         """
+        if policy.tcp_egress_hosts_path is not None or policy.tcp_egress_loopback_bindings:
+            raise ValueError("TCP egress loopback redirects are only supported on linux_bwrap")
         if policy.egress_relay_port is not None and policy.egress_socket_path is not None:
             from omnigent.inner.egress.relay import start_relay
 

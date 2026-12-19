@@ -48,7 +48,6 @@ import { ConnectHostInstructions } from "@/shell/NewChatDialog";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { personName } from "./factoryTicketLabels";
-import { FactoryRoleKpiValues, ROLE_KPI_DAYS } from "./FactoryProjectKpiValues";
 import {
   APPROVAL_SKIPPING_MODES,
   IdentitySessionSettings,
@@ -142,7 +141,6 @@ export function FactoryTeamDialog({
   projectId,
   projectName,
   access,
-  betaAvailable = false,
   initialSelection = LEAD_IDENTITY_ID,
   reviewWorkflow,
   onClose,
@@ -150,8 +148,6 @@ export function FactoryTeamDialog({
   projectId: string;
   projectName: string;
   access: TeamAccess;
-  /** Role KPIs are a beta feature: without it the dialog never asks for them. */
-  betaAvailable?: boolean;
   /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
   initialSelection?: string;
   /** Whether this project has an automatic review handoff stage. */
@@ -184,7 +180,6 @@ export function FactoryTeamDialog({
         <FactoryTeamEditor
           projectId={projectId}
           access={access}
-          betaAvailable={betaAvailable}
           focusOnEntry={initialSelection === TEAM_ROUTING}
           initialSelection={initialSelection}
           reviewWorkflow={reviewWorkflow}
@@ -199,7 +194,6 @@ export function FactoryTeamEditor({
   projectId,
   access,
   active = true,
-  betaAvailable = false,
   focusOnEntry = false,
   initialSelection = LEAD_IDENTITY_ID,
   reviewWorkflow,
@@ -211,7 +205,6 @@ export function FactoryTeamEditor({
   access: TeamAccess;
   /** Keeps the page shell mounted without running its editor or reads while it is hidden. */
   active?: boolean;
-  betaAvailable?: boolean;
   /** Moves focus only when an action has just entered this editor. */
   focusOnEntry?: boolean;
   initialSelection?: string;
@@ -440,7 +433,6 @@ export function FactoryTeamEditor({
                   projectId={projectId}
                   identity={current}
                   access={access}
-                  betaAvailable={betaAvailable}
                   leadSessionControls={identities.data.lead_session_controls === true}
                   onDeleted={() => selectAfterWrite(LEAD_IDENTITY_ID, current.id)}
                 />
@@ -948,14 +940,12 @@ function IdentityPane({
   projectId,
   identity,
   access,
-  betaAvailable,
   leadSessionControls,
   onDeleted,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
-  betaAvailable: boolean;
   leadSessionControls: boolean;
   onDeleted: () => void;
 }) {
@@ -1114,7 +1104,7 @@ function IdentityPane({
           <IdentitySessionSettings
             projectId={projectId}
             overrides={overrides}
-            agentId={agentId}
+            agentId={fromProjectDefault ? null : agentId}
             agentChanged={agentId !== identityAgentId(identity)}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
@@ -1177,18 +1167,6 @@ function IdentityPane({
         <InlineError error={save.error} />
         {saved && <SavedNote>{saved}</SavedNote>}
       </form>
-      {betaAvailable && !identity.is_lead && (
-        <section
-          aria-label={`${identity.name} KPIs`}
-          className="flex flex-col gap-2 border-t border-border/60 pt-3"
-        >
-          <h4 className="text-sm font-medium">{identity.name} KPIs · Beta</h4>
-          <p className="text-xs text-muted-foreground">
-            This role’s own measures, over the last {ROLE_KPI_DAYS} completed days.
-          </p>
-          <FactoryRoleKpiValues projectId={projectId} identityId={identity.id} />
-        </section>
-      )}
       {access.canManage && !identity.is_lead && (
         <ManagerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
       )}
@@ -1625,8 +1603,9 @@ function ReviewerChoices({
     <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviews changes</legend>
       <p className="text-muted-foreground">
-        Any selected role may approve changes. Tickets entering review go to the first role. Choose
-        up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
+        Any selected role may approve changes. Tickets entering review go to every selected role.
+        Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
+        person.
       </p>
       {identityIds.length === 0 ? (
         <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />

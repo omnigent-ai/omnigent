@@ -3905,7 +3905,7 @@ def _rows_for(db_uri, model, conversation_id):
 
 
 @pytest.mark.parametrize("orchestration_environment", ["workflows"], indirect=True)
-@pytest.mark.parametrize("write", ["append", "set_labels", "initial_items", "workflow"])
+@pytest.mark.parametrize("write", ["append", "startup_state", "initial_items", "workflow"])
 async def test_cancelled_child_create_settles_its_first_input_writes(
     auth_client, auth_app, peers, db_uri, monkeypatch, write
 ):
@@ -3919,7 +3919,11 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
     import asyncio
     import threading
 
+    from sqlalchemy import event, select
+    from sqlalchemy.orm import Session
+
     from omnigent.db.db_models import (
+        SqlConversation,
         SqlConversationItem,
         SqlConversationLabel,
         SqlSessionJournalEntry,
@@ -3930,23 +3934,44 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
     source, target, _ = peers
     started, landed, deleted = threading.Event(), threading.Event(), threading.Event()
     held: list[str] = []
-    method = "set_labels" if write == "set_labels" else "append"
-    original = getattr(SqlAlchemyConversationStore, method)
+    store = auth_app.state.startup_inputs.conversations
+    original = SqlAlchemyConversationStore.append
     delete = SqlAlchemyConversationStore.delete_conversation
+
+    def hold(session_id):
+        held.append(session_id)
+        started.set()
+        assert landed.wait(5)
+
+    def hold_first_commit(session):
+        if held or session.get_bind().engine is not store._conv_engine:
+            return
+        # Pause at the first commit exposing either half so a second write cannot mask a split.
+        prompts = select(SqlConversationItem.conversation_id).where(
+            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID
+        )
+        startups = select(SqlConversationLabel.conversation_id).where(
+            SqlConversationLabel.key == STARTUP_LABEL
+        )
+        with store._conv_engine.connect() as connection:
+            child_id = connection.scalar(
+                select(SqlConversation.id).where(
+                    SqlConversation.parent_conversation_id == source["id"],
+                    SqlConversation.id.in_(prompts.union_all(startups)),
+                )
+            )
+        if child_id is not None:
+            hold(child_id)
 
     def held_write(self, session_id, payload, *args, **kwargs):
         if write == "append":
             first_input = payload and payload[0].response_id == PENDING_INPUT_RESPONSE_ID
         elif write == "initial_items":
             first_input = payload and payload[0].response_id == "seed"
-        elif write == "workflow":
-            first_input = payload and payload[0].response_id.startswith("journal_")
         else:
-            first_input = STARTUP_LABEL in payload
+            first_input = payload and payload[0].response_id.startswith("journal_")
         if first_input and session_id not in (source["id"], target["id"]):
-            held.append(session_id)
-            started.set()
-            assert landed.wait(5)
+            hold(session_id)
         return original(self, session_id, payload, *args, **kwargs)
 
     async def noted_delete(self, *args, **kwargs):
@@ -3954,7 +3979,6 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
         deleted.set()
         return result
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, method, held_write)
     monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", noted_delete)
     first = {"role": "user", "content": [{"type": "input_text", "text": "Go"}]}
     if write == "initial_items":
@@ -3993,9 +4017,19 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
             "host_type": "managed",
             "initial_input": {"type": "message", "data": first},
         }
+    if write == "startup_state":
+        event.listen(Session, "after_commit", hold_first_commit)
+    else:
+        monkeypatch.setattr(SqlAlchemyConversationStore, "append", held_write)
     request = asyncio.create_task(auth_client.post("/v1/sessions", json=body))
     try:
         assert await asyncio.to_thread(started.wait, 5)
+        if write == "startup_state":
+            [child_id] = held
+            assert store.get_labels(child_id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "pending"}
+            [prompt] = store.list_pending_inputs(child_id)
+            assert prompt.status == "in_progress"
+            assert prompt.data.content[0]["text"] == "Go"
         request.cancel()
         # The undo waits for the write, so nothing is deleted while it is held.
         assert not await asyncio.to_thread(deleted.wait, 1)
@@ -4004,6 +4038,8 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
             await request
     finally:
         landed.set()
+        if write == "startup_state":
+            event.remove(Session, "after_commit", hold_first_commit)
         await auth_app.state.startup_inputs.shutdown()
     [child_id] = held
     assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
@@ -4113,10 +4149,16 @@ async def test_managed_creation_requires_launchable_provider(
     assert "Managed sandboxes are unavailable" in result["detail"]
 
 
-async def test_orchestrated_endpoint_requires_source(auth_client, peers, monkeypatch):
+# The Chrome browser's session-write middleware must let these collection routes through.
+@pytest.mark.parametrize("chrome_browser", [False, True])
+async def test_orchestrated_endpoint_requires_source(
+    auth_client, auth_app, peers, monkeypatch, chrome_browser
+):
     from omnigent.server.routes.sessions import routes_core
 
     source, _, _ = peers
+    if chrome_browser:
+        auth_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "chrome_browser"})
 
     async def unexpected_creation(*args, **kwargs):
         pytest.fail("Missing source must not create a session")
@@ -5327,13 +5369,15 @@ async def test_scripted_pr_link_checks_source_and_target(
     assert captured[0]["params"]["reply"] == "association"
 
 
+@pytest.mark.parametrize("chrome_browser", [False, True])
 @pytest.mark.parametrize("enabled,source_header", [(False, True), (True, False)])
 async def test_explicit_host_endpoint_refuses_without_capability_or_source(
-    auth_client, auth_app, peers, db_uri, enabled, source_header
+    auth_client, auth_app, peers, db_uri, enabled, source_header, chrome_browser
 ):
     source, _, _ = peers
+    features = "scripted_sessions" if enabled else "-scripted_sessions"
     auth_app.state.feature_flags = resolve_feature_flags(
-        {FEATURES_ENV_VAR: "scripted_sessions" if enabled else "-scripted_sessions"}
+        {FEATURES_ENV_VAR: f"{features},chrome_browser" if chrome_browser else features}
     )
     store = SqlAlchemyConversationStore(db_uri)
     before = {session.id for session in store.list_conversations().data}

@@ -6775,7 +6775,7 @@ describe("automation harness settings", () => {
     ["codex-native", true, true, true],
     ["pi-native", true, true, false],
     ["devin-native", true, true, true],
-    ["cursor-native", false, false, true],
+    ["cursor-native", true, false, true],
     ["antigravity-native", false, false, true],
     ["opencode-native", false, false, false],
   ])("shows independent settings for %s", (harness, model, effort, permission) => {
@@ -6961,9 +6961,11 @@ describe("automation harness settings", () => {
 
   it("clears Codex overrides when switching to a permission-only harness", async () => {
     const codex = mockHarness("codex-native");
-    const cursor = testAgent("cursor-agent", "cursor-native-ui", { harness: "cursor-native" });
+    const antigravity = testAgent("antigravity-agent", "antigravity-native-ui", {
+      harness: "antigravity-native",
+    });
     vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
-      data: [codex, cursor],
+      data: [codex, antigravity],
     } as ReturnType<typeof agentsHook.useAvailableAgents>);
     render(
       <CreateScheduledTaskDialog
@@ -6977,15 +6979,15 @@ describe("automation harness settings", () => {
         })}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "pick cursor-native" }));
+    fireEvent.click(screen.getByRole("button", { name: "pick antigravity-native" }));
     expect(screen.queryByTestId("task-model-trigger")).not.toBeInTheDocument();
     expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Default");
-    await choose("permission", "Auto-review");
+    await choose("permission", "Skip permissions");
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({
-      agentId: cursor.id,
-      permissionMode: "auto-review",
+      agentId: antigravity.id,
+      permissionMode: "skip",
     });
     expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("modelOverride");
   });
@@ -7129,7 +7131,7 @@ describe("automation harness settings", () => {
   );
 
   it("clears sandbox model settings when the connected-host harness has no model controls", async () => {
-    const agent = mockHarness("cursor-native");
+    const agent = mockHarness("antigravity-native");
     vi.mocked(sandboxModelsHook.useSandboxModelOptions).mockReturnValue({
       data: { models, configured: false, status: "ready" },
     } as ReturnType<typeof sandboxModelsHook.useSandboxModelOptions>);

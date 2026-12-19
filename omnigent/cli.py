@@ -835,10 +835,6 @@ _LOCAL_DAEMON_ENV_PREFIXES: tuple[str, ...] = (
 )
 _HOST_DAEMON_PROXY_ENV_ALLOWLIST: frozenset[str] = frozenset(
     {
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
         "http_proxy",
         "https_proxy",
         "all_proxy",
@@ -1652,11 +1648,11 @@ def _create_memory_store(
             api_url: https://api.hindsight.vectorize.io   # optional
             api_key: env:HINDSIGHT_API_KEY
 
-    :param backend: ``"sqlalchemy"``, ``"hindsight"`` or ``None`` for the config file's choice.
+    :param backend: ``"sqlalchemy"``, ``"hindsight"``, ``"databricks"`` or ``None``.
     :param db_uri: The server database, used by the SQLAlchemy backend.
     :param memory_config: The config file's ``memory`` block, or ``None``.
     :returns: A :class:`omnigent.stores.memory_store.MemoryStore`.
-    :raises click.ClickException: On an unknown backend or an incomplete Hindsight config.
+    :raises click.ClickException: On an unknown backend or incomplete backend configuration.
     """
     from omnigent.errors import OmnigentError
     from omnigent.stores.memory_store import create_memory_store
@@ -4116,7 +4112,7 @@ def _build_host_daemon_env(
             for key, value in os.environ.items()
             if key in _RUNNER_ENV_ALLOWLIST
             or key in local_server_env_vars
-            or key in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
+            or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
@@ -4131,7 +4127,7 @@ def _build_host_daemon_env(
             key: value
             for key, value in os.environ.items()
             if key in _RUNNER_ENV_ALLOWLIST
-            or key in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
+            or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
@@ -4808,10 +4804,11 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 )
 @click.option(
     "--memory-backend",
-    type=click.Choice(["sqlalchemy", "hindsight"]),
+    type=click.Choice(["sqlalchemy", "hindsight", "databricks"]),
     default=None,
     help="Long-term memory backend.  sqlalchemy stores memory in --database-uri; "
-    "hindsight needs `omnigent[hindsight]` and a `memory.hindsight` config block.  "
+    "hindsight needs `omnigent[hindsight]` and a `memory.hindsight` config block; "
+    "databricks needs `omnigent[databricks]` and a `memory.databricks` config block.  "
     "[default: sqlalchemy]",
 )
 @click.option(

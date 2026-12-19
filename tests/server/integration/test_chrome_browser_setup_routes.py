@@ -495,6 +495,29 @@ async def test_a_deployment_setting_is_read_only_and_old_hosts_are_not_supported
     assert (response.status_code, response.json()["status"]) == (409, "not_supported")
 
 
+_DEPLOYMENT_PROFILE_SETUP_PATH = "/v1/chrome_browser/profile_setup"
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [None, ChromeBrowserProfileSetup(copy_sign_in_domains=["example.com"])],
+)
+async def test_any_signed_in_user_reads_the_deployment_setting_without_a_host(
+    db_uri: str, deployment: ChromeBrowserProfileSetup | None
+) -> None:
+    app, _registry, _session_id = _app(db_uri, deployment=deployment)
+    expected = deployment.to_json_object() if deployment is not None else None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for user in (_OWNER, _VIEWER):
+            read = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=user)
+            assert (read.status_code, read.json()) == (200, {"deployment": expected})
+        unauthenticated = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH)
+        assert unauthenticated.status_code == 401
+        app.state.feature_flags = FeatureFlags()
+        turned_off = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=_OWNER)
+        assert turned_off.status_code == 404
+
+
 _HOST_CHROME_PATH = f"/v1/hosts/{_HOST_ID}/chrome_browser/host_chrome"
 
 
@@ -843,3 +866,8 @@ async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: s
                     assert response.status_code == 200
                     assert response.json()["deployment"] == expected
                 assert calls[before:] == [current]
+            # The host-independent read follows the same gate, once per request.
+            before = len(calls)
+            independent = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=headers)
+            assert (independent.status_code, independent.json()) == (200, {"deployment": expected})
+            assert calls[before:] == [current]

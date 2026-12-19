@@ -431,7 +431,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Without it, the button starts macOS Dictation in the message box on a Mac,
   which then uses its own Dictation controls, and is absent elsewhere.
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
-  Shift+Enter and Alt/Option+Enter insert a newline in both composers.
+  Shift+Enter and Alt/Option+Enter insert a newline in both composers. On touch
+  and narrow layouts (the mobile apps, and windows under the mobile breakpoint)
+  plain Enter is a newline and an attached keyboard uses the Mod+Enter mapping
+  whatever the setting: Mod+Enter sends, Mod+Shift+Enter sends with the queue,
+  and Mod+Alt+Enter interrupts and sends. The Factory ticket comment box follows
+  the same rule.
 - `blocked-start`: hovering or focusing disabled Start explains the missing
   setup. Clicking, tapping, or trying to submit pins that explanation until
   dismissed or the missing setup is completed.
@@ -591,7 +596,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   While a space fills the screen beside a session, **Reply** keeps it there:
   the session's own composer opens in a popover next to the selection (a sheet
   along the bottom on a phone) with the quote added, and each later Reply moves
-  it to the new selection and adds a quote card. It is the session page's
+  it to the new selection and adds a quote card. On a desktop a drag anywhere
+  on its top row (or the arrow keys, from a Move control that shows on keyboard
+  focus) moves it inside the space, to read what's under it; it stays there
+  when reopened, and a double-click on that row or a new Reply puts it back by
+  the selection. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
   the session's. Its host, permission and harness controls show in the Open
   session menu (in the sheet itself on a phone); `/permissions` and
@@ -1082,6 +1091,16 @@ composer with its prompt`).
   (real host and Codex CLI; custom, bundled, and hidden defaults on desktop and mobile),
   `tests/e2e_ui/start_session/test_codex_catalog_availability.py::test_codex_prelaunch_label_reflects_catalog_availability`
   (desktop and mobile; populated catalogs without a default, empty catalogs, and probe failures),
+  `tests/e2e_ui/start_session/test_cursor_native_prelaunch_picker.py::test_new_chat_offers_the_hosts_cursor_models_before_launch`
+  (real host with a signed-in `cursor-agent` double: choosing Cursor on a selected host offers
+  Edit → Models from that host's `cursor-agent models` before the first message),
+  the Cursor cases in `web/src/shell/NewChatDialog.test.tsx` (the pick rides the create as
+  `model_override` next to the mode's launch args; a failed host lookup shows its reason and sends
+  no override),
+  `web/src/shell/ProjectSettingsDialog.test.tsx` (Cursor cases: a project's sidebar menu →
+  Project settings → Default agent → Model offers the same host-resolved catalog for a
+  model-picker harness; with no catalog the field stays visible but disabled with an explanatory
+  hint, and Save stores no default),
   `tests/e2e_ui/start_session/test_composer_transition.py::test_selected_model_survives_delayed_create`
 - **`effort-picker`, new-session composer:**
   `tests/e2e_ui/start_session/test_codex_effort_prelaunch.py::test_new_codex_session_gear_offers_reasoning_effort`
@@ -1373,7 +1392,13 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   a side chat to see its stacked quote inputs, which this doesn't change.
 - **`send-shortcut`:**
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_submit_with_mod_enter_persists_and_is_the_only_send_gesture`,
-  `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`
+  `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`.
+  Touch and narrow layouts have no browser-level coverage; the hardware Mod+Enter
+  mapping is covered by `web/src/lib/composerSendShortcutPreferences.test.ts`,
+  `web/src/components/composer/ChatComposer.test.tsx` and the mobile cases in
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` (`pnpm --dir web test`).
+  Manually: at a phone-width window, type two lines with Enter, then press
+  Ctrl+Enter (⌘↵ on a Mac) and expect the message to send.
 - **`list-formatting`, both composers:** no browser-level coverage; the list
   cases in `web/src/components/composer/ChatComposer.test.tsx`
   (`pnpm --dir web test`). Manually: type `1.` then Space and expect ` 1.`;
