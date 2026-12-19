@@ -181,7 +181,11 @@ from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 from omnigent.runner.native_controls import build_native_controls
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
-from omnigent.runner.proxy_mcp_manager import McpTurnContext, ProxyMcpManager
+from omnigent.runner.proxy_mcp_manager import (
+    McpDiscoveryCache,
+    McpTurnContext,
+    ProxyMcpManager,
+)
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
     TerminalExitEvent,
@@ -1973,6 +1977,7 @@ def create_runner_app(
     # session_id → the routing availability its built-in schemas were built under.
     _session_tool_schemas_routing: dict[str, bool] = {}
     _session_mcp_spec_hash: dict[str, str] = {}  # session_id → last MCP spec hash
+    _mcp_discovery = McpDiscoveryCache()
     _session_comment_relays: dict[str, _CommentRelayBinding] = {}
 
     # Process-lifetime monotonic fill-generation counter per session id.
@@ -5058,6 +5063,7 @@ def create_runner_app(
         _session_agent_ids.pop(session_id, None)
         _session_tool_schemas.pop(session_id, None)
         _session_tool_schemas_routing.pop(session_id, None)
+        _mcp_discovery.forget(session_id)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
         if _binding := _session_comment_relays.pop(session_id, None):
@@ -6852,7 +6858,9 @@ def create_runner_app(
         managed_memory_tools = MEMORY_TOOL_NAMES.intersection(s["name"] for s in relay_schemas)
         if relay_spec is not None and relay_spec.mcp_servers:
             # Native terminals consume the persistent relay, not per-turn schemas.
-            mcp = await ProxyMcpManager(session_id, server_client).schemas_for(relay_spec)
+            mcp = await ProxyMcpManager(
+                session_id, server_client, discovery_cache=_mcp_discovery
+            ).schemas_for(relay_spec)
             managed_memory_tools = managed_memory_tools.difference(mcp.tool_names)
             relay_schemas.extend(mcp.schemas)
             for service, error in mcp.failures.items():
@@ -7522,6 +7530,7 @@ def create_runner_app(
                     server_client,
                     execution_registry=mcp_execution_registry,
                     reattach_client_factory=mcp_reattach_client_factory,
+                    discovery_cache=_mcp_discovery,
                 )
                 try:
                     mcp_result = await _session_mcp_proxy.schemas_for(
@@ -8031,6 +8040,7 @@ def create_runner_app(
                 server_client,
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
+                discovery_cache=_mcp_discovery,
             )
             if _eager_spec_error is None and _turn_spec is not None:
                 try:
@@ -10811,6 +10821,7 @@ def create_runner_app(
         _session_tool_schemas.pop(session_id, None)
         _session_tool_schemas_routing.pop(session_id, None)
         _session_mcp_spec_hash.pop(session_id, None)
+        _mcp_discovery.forget(session_id)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
 
