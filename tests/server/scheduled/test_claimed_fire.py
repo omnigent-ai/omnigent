@@ -3785,3 +3785,277 @@ async def test_a_crashed_group_recovers_to_at_most_one_running_run(store, sent: 
         # Nothing went out: every event gets a retry of its own.
         assert [r.status for r in group] == ["failed"] * 3
         assert len(retries) == 3
+
+
+# ── Pausing after repeated session failures ──────────────────────────────────
+
+
+_SESSION_SHARED = uuid.uuid4().hex
+_SESSION_RESUMED = uuid.uuid4().hex
+_SESSION_OLD = uuid.uuid4().hex
+_SESSION_NEW = uuid.uuid4().hex
+
+
+@pytest.fixture
+def failure_pause_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_SCHEDULED_FAILURE_PAUSE", "1")
+
+
+class _SessionLabels:
+    """The continued session's labels, which the fire reads and its streak write updates."""
+
+    def __init__(self, session_id: str) -> None:
+        self.conv = SimpleNamespace(id=session_id, labels={})
+
+    def fail(self, at: int, message: str = "API Error: 401 Invalid Token") -> None:
+        self.conv.labels.update(
+            {
+                "omnigent.last_task_error_code": "native_turn_error",
+                "omnigent.last_task_error_message": message,
+                "omnigent.last_task_error_at": str(at),
+            }
+        )
+
+    def set_labels(self, conversation_id: str, updates: dict[str, str]) -> None:
+        assert conversation_id == self.conv.id
+        self.conv.labels.update(updates)
+
+    def replace_label_if(
+        self, conversation_id: str, key: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        assert conversation_id == self.conv.id
+        if self.conv.labels.get(key) != expected:
+            return False
+        if value is None:
+            self.conv.labels.pop(key, None)
+        else:
+            self.set_labels(conversation_id, {key: value})
+        return True
+
+
+def _continuing_task(store: SqlAlchemyScheduledTaskStore, session_id: str) -> ScheduledTask:
+    created = store.create(
+        uuid.uuid4().hex,
+        "nightly",
+        "check in",
+        "FREQ=HOURLY",
+        None,
+        _AGENT_ID,
+        "UTC",
+        workspace="/repo",
+        host_id=_HOST_ID,
+        session_mode="continue",
+        session_id=session_id,
+    )
+    task = store.get(created.id)
+    assert task is not None
+    return task
+
+
+async def _fire_checks(store, session: _SessionLabels, task: ScheduledTask) -> AsyncMock | None:
+    """Run the repeated-failure check for one fire; return its recorder if it paused."""
+    recorder = AsyncMock()
+    deps = _deps(store, conversation_store=session)
+    paused = await fire_mod._pause_after_repeated_failures(deps, task, session.conv, recorder)
+    return recorder if paused else None
+
+
+async def test_automations_sharing_a_session_count_their_failures_apart(
+    store, failure_pause_on
+) -> None:
+    session = _SessionLabels(_SESSION_SHARED)
+    first, second = (
+        _continuing_task(store, _SESSION_SHARED),
+        _continuing_task(store, _SESSION_SHARED),
+    )
+    paused: list[str] = []
+    # The two automations alternate; each turn either of them starts fails.
+    for index in range(10):
+        session.fail(1000 + 900 * index)
+        task = first if index % 2 == 0 else second
+        if await _fire_checks(store, session, task) is not None:
+            paused.append(task.id)
+    # Each sees its fifth failure, more than an hour after its first, on its own run.
+    assert paused == [first.id, second.id]
+    assert store.get(first.id).state == store.get(second.id).state == "paused"
+
+
+async def test_a_resumed_automation_needs_fresh_failures_to_pause_again(
+    store, failure_pause_on
+) -> None:
+    session = _SessionLabels(_SESSION_RESUMED)
+    task = _continuing_task(store, _SESSION_RESUMED)
+    for index in range(5):
+        session.fail(1000 + 900 * index)
+        recorder = await _fire_checks(store, session, task)
+    assert recorder is not None
+    recorder.finish.assert_awaited_once()
+    assert recorder.finish.await_args.kwargs["error_code"] == "continued_session_failing"
+    assert "resume the automation" in recorder.finish.await_args.kwargs["error"]
+
+    resumed = store.update(task.id, state="active")
+    assert resumed is not None
+    # Its session still shows the failure from before the pause, which isn't counted again.
+    assert await _fire_checks(store, session, resumed) is None
+    for index in range(4):
+        session.fail(100_000 + 900 * index)
+        assert await _fire_checks(store, session, resumed) is None
+    session.fail(100_000 + 900 * 4)
+    assert await _fire_checks(store, session, resumed) is not None
+
+
+async def test_an_automation_moved_to_another_session_is_not_paused_by_an_older_fire(
+    store, failure_pause_on
+) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(4):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    # The owner points the automation at another session before the fifth fire pauses it.
+    store.update(task.id, session_id=_SESSION_NEW)
+    session.fail(1000 + 900 * 4)
+    assert await _fire_checks(store, session, task) is None
+    assert store.get(task.id).state == "active"
+
+
+async def test_an_automation_pauses_only_once_its_pause_mark_is_saved(
+    store, failure_pause_on
+) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(4):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    session.fail(1000 + 900 * 4)
+    saved = session.set_labels
+
+    def unavailable(conversation_id: str, updates: dict[str, str]) -> None:
+        raise RuntimeError("database unavailable")
+
+    session.set_labels = unavailable
+    # Without its mark, a resumed task would count these failures again, so it keeps running.
+    assert await _fire_checks(store, session, task) is None
+    assert store.get(task.id).state == "active"
+    session.set_labels = saved
+    assert await _fire_checks(store, session, task) is not None
+    assert store.get(task.id).state == "paused"
+
+
+async def test_with_the_pause_off_a_failing_session_is_neither_counted_nor_paused(store) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(6):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    assert not any(
+        key.startswith("omnigent.scheduled_failure_streak.") for key in session.conv.labels
+    )
+    assert store.get(task.id).state == "active"
+
+
+async def test_the_feature_turns_the_pause_on_and_a_cancelled_fire_still_records_it(
+    store, monkeypatch
+) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    deps = _deps(
+        store,
+        conversation_store=session,
+        app_state=SimpleNamespace(
+            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "automation_failure_pause"})
+        ),
+    )
+    for index in range(4):
+        session.fail(1000 + 900 * index)
+        assert not await fire_mod._pause_after_repeated_failures(
+            deps, task, session.conv, AsyncMock()
+        )
+    session.fail(1000 + 900 * 4)
+    pausing = asyncio.Event()
+    pause = fire_mod._pause_for_revoked_identity
+
+    async def slow_pause(*args: Any, **kwargs: Any) -> bool:
+        pausing.set()
+        await asyncio.sleep(0.05)
+        return await pause(*args, **kwargs)
+
+    monkeypatch.setattr(fire_mod, "_pause_for_revoked_identity", slow_pause)
+    recorder = AsyncMock()
+    fire = asyncio.ensure_future(
+        fire_mod._pause_after_repeated_failures(deps, task, session.conv, recorder)
+    )
+    await pausing.wait()
+    fire.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await fire
+    # The fire was cancelled mid-pause, yet the pause and its reason both landed.
+    assert store.get(task.id).state == "paused"
+    assert recorder.finish.await_args.kwargs["error_code"] == "continued_session_failing"
+
+
+async def test_an_explicit_off_wins_over_the_environment_override(store, failure_pause_on) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    deps = _deps(
+        store,
+        conversation_store=session,
+        app_state=SimpleNamespace(
+            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "-automation_failure_pause"})
+        ),
+    )
+    for index in range(6):
+        session.fail(1000 + 900 * index)
+        assert not await fire_mod._pause_after_repeated_failures(
+            deps, task, session.conv, AsyncMock()
+        )
+    assert store.get(task.id).state == "active"
+
+
+async def test_a_stale_run_cannot_pause_again_after_the_owner_resumes(
+    store, failure_pause_on
+) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(4):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    session.fail(1000 + 900 * 4)
+    # Two runs read the same threshold-reaching streak; the first pauses the task.
+    stale = SimpleNamespace(id=session.conv.id, labels=dict(session.conv.labels))
+    assert await _fire_checks(store, session, task) is not None
+    resumed = store.update(task.id, state="active")
+    assert resumed is not None
+    # The second, released only after the owner resumed, finds the mark in place and stops.
+    recorder = AsyncMock()
+    deps = _deps(store, conversation_store=session)
+    assert not await fire_mod._pause_after_repeated_failures(deps, task, stale, recorder)
+    recorder.finish.assert_not_awaited()
+    assert store.get(task.id).state == "active"
+    assert await _fire_checks(store, session, resumed) is None
+
+
+async def test_a_stale_streak_write_cannot_erase_another_runs_pause_mark(
+    store, failure_pause_on
+) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(3):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    session.fail(1000 + 900 * 3)
+    # A stalls holding the three-failure streak and failure four; B records it.
+    stale = SimpleNamespace(id=session.conv.id, labels=dict(session.conv.labels))
+    assert await _fire_checks(store, session, task) is None
+    session.fail(1000 + 900 * 4)
+    assert await _fire_checks(store, session, task) is not None
+    deps = _deps(store, conversation_store=session)
+    # A's delayed write finds the pause mark, not the streak it read, and changes nothing.
+    assert not await fire_mod._pause_after_repeated_failures(deps, task, stale, AsyncMock())
+    resumed = store.update(task.id, state="active")
+    assert resumed is not None
+    assert await _fire_checks(store, session, resumed) is None
