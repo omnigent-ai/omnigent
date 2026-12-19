@@ -160,6 +160,32 @@ is saved.
   schedulers still share the database. Off, such a startup fails
   `launch_failed` and its host isn't asked about the runner; a deferred try
   already waiting still starts.
+- **Auto-pause for an unreachable session.** With the `automation_auto_pause`
+  release feature, a run continuing a session whose runner can't be reached or
+  woken, such as when its host is gone, checks the task's earlier runs. When the
+  9 before it all failed `launch_failed` into the same session too, it fails
+  `session_unreachable_paused` with the cause (host offline, or the host
+  couldn't start the runner) and pauses the task, but only once the session's
+  host has been gone `unreachable_pause_after_seconds` (24 hours by default):
+  deleted, or not connected or reported in for that long. That's the host the
+  session routes to, which a side chat or sub-agent inherits from its source; a
+  session whose host can't be told never pauses. A laptop asleep or a
+  host restarting never pauses a healthy automation. It also needs
+  `automation_deferred_starts`, so a runner a rate limit kept from connecting
+  is deferred as `rate_limited` and never counts. Any other outcome breaks the
+  streak: a delivered prompt, a deferred `rate_limited` start, or the run that
+  paused the task before, so a resumed task pauses again only after 10 new
+  failures. Runs requested in the same second (several Run now clicks) list by
+  id, not in the order they ran, so the streak takes in every run of its oldest
+  second. The pause is guarded: a task switched to another session or execution
+  target, paused or completed while the run dispatched is left as it is, and
+  that run records `launch_failed`. The pause also checks the streak again
+  while it holds the task's lock, which every run takes to end, so a run that
+  delivered its prompt meanwhile keeps the task active, and checks that the run
+  still holds its startup lease, so a run recovery has ended or is about to end
+  never pauses the task without recording why. The pause and the run
+  that records it finish together even if the fire is cancelled. Off, or on an
+  older scheduler, the task keeps firing as before.
 - **Proof that a prompt was not sent.** A claim sets the run's `prompt_dispatch`
   to `not_started`. `StartupLease.begin_dispatch` sets it to `started` under the
   live lease, and the built-in executor calls it just before it sends the prompt

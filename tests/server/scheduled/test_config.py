@@ -45,6 +45,7 @@ def test_partial_settings_keep_defaults_and_are_immutable():
     config = ScheduledTaskSchedulerConfig(poll_seconds=0.5)
     assert config.model_dump() == {
         "host_reconnect_grace_seconds": 180,
+        "unreachable_pause_after_seconds": 86400,
         "startup_retry_seconds": 30,
         "poll_seconds": 0.5,
         "renewal_seconds": 30,

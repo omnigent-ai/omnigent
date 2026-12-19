@@ -122,6 +122,7 @@ class _FakeConversation:
     harness_override: str | None = None
     title: str | None = None
     project_id: str | None = None
+    kind: str = "default"
 
     def __post_init__(self) -> None:
         self.root_conversation_id = self.root_conversation_id or self.id
@@ -249,8 +250,13 @@ class FakeScheduledTaskStore:
 
     def update(self, scheduled_task_id: str, **kwargs: Any) -> ScheduledTask | None:
         self.update_workspace_ids.append(current_workspace_id())
+        guard = kwargs.pop("guard", None)
+        row = self._rows.get(scheduled_task_id)
+        if guard is not None and row is not None:
+            # Like the real store, a rejecting guard raises before anything is written.
+            guard(row)
         self.updates.append({"id": scheduled_task_id, **kwargs})
-        return self._rows.get(scheduled_task_id)
+        return row
 
     def clear_project_id(self, scheduled_task_id: str, project_id: str) -> bool:
         row = self._rows.get(scheduled_task_id)
@@ -279,6 +285,37 @@ class FakeScheduledTaskStore:
             }
         )
         return None
+
+    def get_run(self, run_id: str) -> ScheduledTaskRun | None:
+        """A recorded run; a legacy fire's run has none until it finishes."""
+        run = next((run for run in self.runs if run["run_id"] == run_id), None)
+        if run is None:
+            return None
+        return ScheduledTaskRun(
+            id=run["run_id"],
+            scheduled_task_id=run["scheduled_task_id"],
+            status=run["status"],
+            scheduled_at=run["scheduled_at"],
+            error_code=run.get("error_code"),
+        )
+
+    def list_runs(
+        self, scheduled_task_id: str, *, limit: int = 100, **_: Any
+    ) -> tuple[list[ScheduledTaskRun], str | None]:
+        """The task's recorded runs, newest first."""
+        runs = [
+            ScheduledTaskRun(
+                id=run["run_id"],
+                scheduled_task_id=run["scheduled_task_id"],
+                status=run["status"],
+                scheduled_at=run["scheduled_at"],
+                error_code=run.get("error_code"),
+                conversation_id=run.get("conversation_id"),
+            )
+            for run in reversed(self.runs)
+            if run["scheduled_task_id"] == scheduled_task_id
+        ]
+        return runs[:limit], None
 
     def adopt_session(
         self,
@@ -578,6 +615,8 @@ class _FakeHost:
     sandbox_provider: str | None = None
     # A dormant managed host still has its provider, even without a sandbox id.
     sandbox_id: str | None = None
+    # When the host last connected or reported in; the epoch is long ago.
+    updated_at: int = 0
 
 
 class _FakeSandboxConfig:
@@ -4983,6 +5022,601 @@ async def test_continue_dispatch_failure_records_a_failed_run(
     expected_level = logging.ERROR if logged_exception else logging.WARNING
     assert [record.levelno for record in records] == [expected_level]
     assert (records[0].exc_info is not None) == logged_exception
+
+
+def _seed_runs(
+    store: FakeScheduledTaskStore, *error_codes: str | None, session_id: str = "conv_prev"
+) -> None:
+    """Record earlier runs of ``task_1`` into *session_id*, oldest first.
+
+    ``None`` is a run that succeeded.
+    """
+    for index, error_code in enumerate(error_codes):
+        store.create_run(
+            f"earlier_{index}",
+            "task_1",
+            "succeeded" if error_code is None else "failed",
+            index,
+            error_code=error_code,
+            conversation_id=session_id,
+        )
+
+
+_NINE_FAILED = ("launch_failed",) * 9
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "earlier", "failure", "paused"),
+    [
+        ("serving_capacity", _NINE_FAILED, "unreachable", True),
+        (
+            "automation_auto_pause,automation_deferred_starts",
+            _NINE_FAILED,
+            "runner-unavailable",
+            True,
+        ),
+        # Without deferred starts a rate-limited runner fails launch_failed too.
+        ("automation_auto_pause", _NINE_FAILED, "unreachable", False),
+        ("", _NINE_FAILED, "unreachable", False),
+        ("serving_capacity,-automation_auto_pause", _NINE_FAILED, "unreachable", False),
+        ("serving_capacity", _NINE_FAILED[1:], "unreachable", False),
+        ("serving_capacity", (*_NINE_FAILED[1:], None), "unreachable", False),
+        ("serving_capacity", (*_NINE_FAILED[1:], "rate_limited"), "unreachable", False),
+        (
+            "serving_capacity",
+            ("session_unreachable_paused", *_NINE_FAILED[1:]),
+            "unreachable",
+            False,
+        ),
+        ("serving_capacity", ("session_unreachable_paused", *_NINE_FAILED), "unreachable", True),
+        ("serving_capacity", _NINE_FAILED, "unexpected", False),
+    ],
+    ids=[
+        "tenth_unreachable",
+        "tenth_runner_unavailable",
+        "without_deferred_starts",
+        "flag_off",
+        "flag_named_off",
+        "ninth",
+        "success_breaks_streak",
+        "rate_limited_breaks_streak",
+        "resumed_after_pause",
+        "ten_after_pause",
+        "unexpected_error",
+    ],
+)
+async def test_continue_pauses_after_ten_runs_in_a_row_cannot_reach_the_session(
+    features: str, earlier: tuple[str | None, ...], failure: str, paused: bool
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+    _seed_runs(store, *earlier)
+    error = {
+        "unreachable": fire_mod._SessionUnreachableError("no runner can be reached or woken"),
+        "runner-unavailable": OmnigentError(
+            "runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+        ),
+        "unexpected": RuntimeError("runner never came up"),
+    }[failure]
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise error
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state(features, False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    run = store.runs[-1]
+    assert run["status"] == "failed"
+    pauses = [update for update in store.updates if update.get("state") == "paused"]
+    if paused:
+        assert run["error_code"] == "session_unreachable_paused"
+        assert run["error"].startswith("paused after 10 runs in a row couldn't reach the session")
+        assert "offline" in run["error"]
+        assert pauses == [{"id": "task_1", "state": "paused"}]
+    else:
+        assert run["error_code"] == "launch_failed"
+        assert pauses == []
+
+
+# Earlier runs as (id rank, seconds after the first, error code; ``None`` succeeded)
+# and whether they pause the automation. Runs in one second list by id, highest
+# first, not in the order they ran.
+_SAME_SECOND_CASES = {
+    # Nine failures, then a delivered prompt in their second listed below them.
+    "delivery_listed_below_its_second": (
+        [(100 + i, 5, "launch_failed") for i in range(9)] + [(1, 5, None)],
+        False,
+    ),
+    # The run that paused it before, listed below nine failures of its second.
+    "pause_listed_below_its_second": (
+        [(1, 0, "session_unreachable_paused")] + [(100 + i, 0, "launch_failed") for i in range(9)],
+        False,
+    ),
+    # More runs in the oldest counted second than the read could list.
+    "second_longer_than_the_read": ([(100 + i, 0, "launch_failed") for i in range(25)], False),
+    # Nine failures sharing seconds after an earlier delivered prompt still pause.
+    "failures_sharing_seconds": (
+        [(1, 0, None)] + [(100 + i, 1 + i // 3, "launch_failed") for i in range(9)],
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_SAME_SECOND_CASES))
+def test_auto_pause_reads_every_run_of_the_oldest_counted_second(db_uri: str, case: str) -> None:
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    earlier, pauses = _SAME_SECOND_CASES[case]
+    session_id = uuid.uuid4().hex
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    task = tasks.create(
+        uuid.uuid4().hex,
+        "Keep going",
+        "continue",
+        "FREQ=HOURLY",
+        "alice@example.com",
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        session_id=session_id,
+    )
+    base = 1_800_000_000
+    for rank, second, error_code in earlier:
+        tasks.create_run(
+            f"{rank:032x}",
+            task.id,
+            "succeeded" if error_code is None else "failed",
+            base + second,
+            conversation_id=session_id,
+            error_code=error_code,
+        )
+    current = f"{999:032x}"
+    tasks.create_run(current, task.id, "starting", base + 60, conversation_id=session_id)
+    deps = SimpleNamespace(scheduled_task_store=tasks)
+
+    assert fire_mod._earlier_runs_unreachable(deps, task, current) is pauses  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivered_meanwhile", [False, True])
+async def test_auto_pause_rechecks_the_streak_while_the_task_is_locked(
+    db_uri: str, delivered_meanwhile: bool
+) -> None:
+    """A run that delivered its prompt after the first check keeps the automation active.
+
+    A run ends only while holding the task's lock, which the pause also takes, so the
+    check under that lock sees every run that ended before the pause.
+    """
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    session_id = uuid.uuid4().hex
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    task = tasks.create(
+        uuid.uuid4().hex,
+        "Keep going",
+        "continue",
+        "FREQ=HOURLY",
+        "alice@example.com",
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        session_id=session_id,
+    )
+    base = 1_800_000_000
+    for index in range(9):
+        tasks.create_run(
+            f"{index:032x}",
+            task.id,
+            "failed",
+            base + index,
+            conversation_id=session_id,
+            error_code="launch_failed",
+        )
+    current = f"{999:032x}"
+    tasks.create_run(current, task.id, "starting", base + 60, conversation_id=session_id)
+    deps = SimpleNamespace(scheduled_task_store=tasks)
+    assert fire_mod._earlier_runs_unreachable(deps, task, current)  # type: ignore[arg-type]
+    if delivered_meanwhile:
+        # A Run now that reached the session finished between the check and the pause.
+        tasks.create_run(
+            f"{998:032x}", task.id, "succeeded", base + 61, conversation_id=session_id
+        )
+
+    paused = await fire_mod._pause_for_unreachable_session(deps, task, current)  # type: ignore[arg-type]
+
+    assert paused is not delivered_meanwhile
+    stored = tasks.get(task.id)
+    assert stored is not None
+    assert stored.state == ("active" if delivered_meanwhile else "paused")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lease", ["held", "expires_too_soon", "expired", "recovered"])
+async def test_auto_pause_needs_the_runs_startup_lease(db_uri: str, lease: str) -> None:
+    """A run whose lease expired or was recovered never pauses without recording why.
+
+    Recovery ends a run under the task's lock too, so the pause sees its outcome.
+    """
+    from sqlalchemy import update as sql_update
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    session_id = uuid.uuid4().hex
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    task = tasks.create(
+        uuid.uuid4().hex,
+        "Keep going",
+        "continue",
+        "FREQ=HOURLY",
+        "alice@example.com",
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        session_id=session_id,
+    )
+    base = 1_800_000_000
+    for index in range(9):
+        tasks.create_run(
+            f"{index:032x}",
+            task.id,
+            "failed",
+            base + index,
+            conversation_id=session_id,
+            error_code="launch_failed",
+        )
+    current = f"{999:032x}"
+    tasks.create_run(current, task.id, "starting", base + 60, conversation_id=session_id)
+    now = int(time.time())
+    lease_expires_at = {
+        "held": now + 120,
+        "expires_too_soon": now + 2,
+        "expired": now - 1,
+        "recovered": now + 120,
+    }[lease]
+    with tasks._engine.begin() as connection:
+        connection.execute(
+            sql_update(SqlScheduledTaskRun)
+            .where(SqlScheduledTaskRun.id == current)
+            .values(lease_expires_at=lease_expires_at)
+        )
+    if lease == "recovered":
+        # Recovery recorded the run's outcome first.
+        with tasks._engine.begin() as connection:
+            connection.execute(
+                sql_update(SqlScheduledTaskRun)
+                .where(SqlScheduledTaskRun.id == current)
+                .values(status=encode_scheduled_task_run_status("failed"))
+            )
+    deps = SimpleNamespace(scheduled_task_store=tasks)
+
+    paused = await fire_mod._pause_for_unreachable_session(deps, task, current)  # type: ignore[arg-type]
+
+    assert paused is (lease == "held")
+    stored = tasks.get(task.id)
+    assert stored is not None
+    assert stored.state == ("paused" if lease == "held" else "active")
+
+
+@pytest.mark.asyncio
+async def test_auto_pause_counts_only_runs_into_the_session_it_continues_now() -> None:
+    """Failures into a session the automation continued before don't count toward a pause."""
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+    _seed_runs(store, *_NINE_FAILED[:4], session_id="conv_old")
+    _seed_runs(store, *_NINE_FAILED[4:])
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    assert (store.runs[-1]["status"], store.runs[-1]["error_code"]) == ("failed", "launch_failed")
+    assert not [update for update in store.updates if update.get("state") == "paused"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["new_session", "other_session", "paused", "pause_fails"])
+async def test_auto_pause_leaves_an_automation_changed_while_its_run_dispatched(
+    change: str,
+) -> None:
+    """A stale tenth run neither pauses a fixed automation nor claims a pause that failed."""
+    conv_store = _ExistingConversationStore(_continued_session())
+    task = _continuing_task()
+
+    class _FailingPauseStore(FakeScheduledTaskStore):
+        def update(self, scheduled_task_id: str, **kwargs: Any) -> ScheduledTask | None:
+            if kwargs.get("state") == "paused":
+                raise RuntimeError("database unavailable")
+            return super().update(scheduled_task_id, **kwargs)
+
+    store_cls = _FailingPauseStore if change == "pause_fails" else FakeScheduledTaskStore
+    store = store_cls(rows={"task_1": task})
+    _seed_runs(store, *_NINE_FAILED)
+    edited = {
+        "new_session": replace(task, session_mode="new", session_id=None),
+        "other_session": replace(task, session_id="conv_other"),
+        "paused": replace(task, state="paused"),
+        "pause_fails": task,
+    }[change]
+
+    async def _launch(conv: Any, launched: Any) -> None:
+        # The owner edits the automation while its prompt is being sent.
+        store._rows["task_1"] = edited
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    assert (store.runs[-1]["status"], store.runs[-1]["error_code"]) == ("failed", "launch_failed")
+    assert not [update for update in store.updates if update.get("state") == "paused"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_fire_waits_for_its_auto_pause_write() -> None:
+    """The pause write never lands after the fire ends and its startup is recovered."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowPauseStore(FakeScheduledTaskStore):
+        def update(self, scheduled_task_id: str, **kwargs: Any) -> ScheduledTask | None:
+            if kwargs.get("state") == "paused":
+                entered.set()
+                assert release.wait(10)
+            return super().update(scheduled_task_id, **kwargs)
+
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = _SlowPauseStore(rows={"task_1": _continuing_task()})
+    _seed_runs(store, *_NINE_FAILED)
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        fires = [fire for fire in fire_mod._PENDING_FIRES if not fire.done()]
+        assert len(fires) == 1
+        # Cleanup cancels the fire, and recovery may cancel it again.
+        for _ in range(2):
+            fires[0].cancel()
+            done, _ = await asyncio.wait(fires, timeout=0.2)
+            assert not done, "the cancelled fire ended while its pause write was still running"
+    finally:
+        release.set()
+    await asyncio.wait(fires, timeout=10)
+    assert fires[0].done()
+    assert [update for update in store.updates if update.get("state") == "paused"] == [
+        {"id": "task_1", "state": "paused"}
+    ]
+    # The cancelled fire still recorded the run that ends its streak, so the next
+    # failure after the owner resumes the automation doesn't pause it again at once.
+    assert (store.runs[-1]["status"], store.runs[-1]["error_code"]) == (
+        "failed",
+        "session_unreachable_paused",
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+    assert (store.runs[-1]["status"], store.runs[-1]["error_code"]) == ("failed", "launch_failed")
+    assert len([update for update in store.updates if update.get("state") == "paused"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "outcome", "history_reads"),
+    [
+        ("", "unreachable", 0),
+        ("serving_capacity,-automation_auto_pause", "unreachable", 0),
+        ("serving_capacity", "delivered", 0),
+        ("serving_capacity", "rate_limited", 0),
+        ("serving_capacity", "unexpected", 0),
+        # The first check, then again under the task's lock before the pause.
+        ("serving_capacity", "unreachable", 2),
+    ],
+    ids=["flag_off", "flag_named_off", "delivered", "rate_limited", "unexpected", "unreachable"],
+)
+async def test_auto_pause_reads_run_history_only_after_an_unreachable_failure(
+    features: str, outcome: str, history_reads: int
+) -> None:
+    """The streak's history read is the feature's only new read, so nothing else pays for it."""
+
+    class _CountingStore(FakeScheduledTaskStore):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.history_reads = 0
+
+        def list_runs(self, scheduled_task_id: str, **kwargs: Any) -> Any:
+            self.history_reads += 1
+            return super().list_runs(scheduled_task_id, **kwargs)
+
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = _CountingStore(rows={"task_1": _continuing_task()})
+    _seed_runs(store, *_NINE_FAILED)
+    error = {
+        "unreachable": fire_mod._SessionUnreachableError("no runner can be reached or woken"),
+        "rate_limited": fire_mod.RunnerConnectRateLimited(
+            "runner is running but couldn't connect"
+        ),
+        "unexpected": RuntimeError("runner never came up"),
+        "delivered": None,
+    }[outcome]
+
+    async def _launch(conv: Any, task: Any) -> None:
+        if error is not None:
+            raise error
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state(features, False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    assert store.history_reads == history_reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offline_for_s", "pause_after_s", "paused"),
+    [
+        (5 * 60, None, False),
+        (23 * 60 * 60, None, False),
+        (25 * 60 * 60, None, True),
+        (5 * 60, 60.0, True),
+    ],
+    ids=["short_outage", "under_a_day", "over_a_day", "configured_floor"],
+)
+async def test_auto_pause_waits_until_the_host_has_been_gone_long_enough(
+    offline_for_s: int, pause_after_s: float | None, paused: bool
+) -> None:
+    """A laptop asleep or a host restarting never pauses a healthy automation."""
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+    _seed_runs(store, *_NINE_FAILED)
+    host_store = FakeHostStore(
+        {
+            "host_1": _FakeHost(
+                host_id="host_1",
+                user_id="alice@example.com",
+                updated_at=int(time.time()) - offline_for_s,
+            )
+        }
+    )
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_store=host_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    if pause_after_s is not None:
+        deps = replace(deps, unreachable_pause_after_s=pause_after_s)
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    pauses = [update for update in store.updates if update.get("state") == "paused"]
+    assert bool(pauses) is paused
+    assert store.runs[-1]["error_code"] == (
+        "session_unreachable_paused" if paused else "launch_failed"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_offline_for_s", "paused"),
+    [(5 * 60, False), (2 * 24 * 60 * 60, True), (None, False)],
+    ids=["source_host_back_minutes_ago", "source_host_gone_two_days", "source_missing"],
+)
+async def test_auto_pause_measures_a_side_chats_outage_on_its_source_sessions_host(
+    source_offline_for_s: int | None, paused: bool
+) -> None:
+    """A side chat has no host of its own; it waits on its source session's host."""
+    from omnigent.stores.conversation_store import (
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    side_chat = _continued_session(
+        host_id=None,
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: "conv_src"},
+    )
+    conversations = [side_chat]
+    if source_offline_for_s is not None:
+        conversations.append(_FakeConversation(id="conv_src", agent_id="ag_1", host_id="host_1"))
+    conv_store = _ExistingConversationStore(*conversations)
+    # A side chat has no host to pin, so the automation continuing it pins none.
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(host_id=None)})
+    _seed_runs(store, *_NINE_FAILED)
+    host_store = FakeHostStore(
+        {
+            "host_1": _FakeHost(
+                host_id="host_1",
+                user_id="alice@example.com",
+                updated_at=int(time.time()) - (source_offline_for_s or 0),
+            )
+        }
+    )
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_store=host_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    pauses = [update for update in store.updates if update.get("state") == "paused"]
+    assert bool(pauses) is paused
+    last = store.runs[-1]
+    if paused:
+        assert last["error_code"] == "session_unreachable_paused"
+        assert "its host host_1 has been offline" in last["error"]
+    else:
+        assert last["error_code"] == "launch_failed"
+
+
+@pytest.mark.asyncio
+async def test_auto_pause_keeps_firing_when_the_run_history_cannot_be_read() -> None:
+    class _BrokenRunsStore(FakeScheduledTaskStore):
+        def list_runs(self, scheduled_task_id: str, **_: Any) -> Any:
+            raise RuntimeError("database unavailable")
+
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = _BrokenRunsStore(rows={"task_1": _continuing_task()})
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store, conversation_store=conv_store, app_state=_scheduler_state("serving_capacity", False)
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        ("failed", "launch_failed")
+    ]
+    assert not [update for update in store.updates if update.get("state") == "paused"]
 
 
 # Whether a runner that never connected makes its startup ``rate_limited``, by the
