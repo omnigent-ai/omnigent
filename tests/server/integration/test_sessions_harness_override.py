@@ -804,26 +804,55 @@ async def test_only_a_persons_own_top_level_create_may_skip_approval(
 
 @pytest.mark.parametrize("via", ["agent", "config-path"])
 @pytest.mark.parametrize(
-    ("parent_mode", "child_mode"),
-    [("acceptEdits", "acceptEdits"), ("bypassPermissions", "bypassPermissions"), ("plan", None)],
+    ("parent_mode", "child_mode", "factory_on"),
+    [
+        ("acceptEdits", "acceptEdits", False),
+        ("bypassPermissions", "bypassPermissions", False),
+        ("plan", None, False),
+        ("bypassPermissions", None, True),
+    ],
 )
 async def test_acp_sub_agent_starts_in_its_parents_mode(
-    client: httpx.AsyncClient, parent_mode: str, child_mode: str | None, via: str
+    client: httpx.AsyncClient,
+    factory_client_for,  # noqa: F811
+    db_uri: str,
+    parent_mode: str,
+    child_mode: str | None,
+    factory_on: bool,
+    via: str,
 ) -> None:
     """A child with no mode of its own takes its parent's, Skip permissions included.
 
     Plan stays with the parent, as for native children, so its child keeps the agent default.
-    A child from an agent or from an uploaded config (``config_path``) inherits alike.
+    In a Factory-active project a mode that skips approval isn't inherited, so the child
+    asks. A child from an agent or from an uploaded config (``config_path``) inherits alike.
     """
     import json
 
     from omnigent.runtime import get_conversation_store
     from tests.server.helpers import build_agent_bundle
 
+    store = get_conversation_store()
+    project_fields: dict[str, str] = {}
+    if factory_on:
+        from omnigent.stores.conversation_store.sqlalchemy_store import (
+            SqlAlchemyConversationStore,
+        )
+        from tests.server.routes.test_factory_identity_sessions import (
+            HEADERS,
+            _project_with_identity,
+        )
+
+        client = factory_client_for("factory")
+        client.headers.update(HEADERS)
+        project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+        project_fields = {"project_id": project_id}
+        store = SqlAlchemyConversationStore(db_uri)
     agent = await create_test_agent(client)
     parent = await client.post(
         "/v1/sessions",
         json={
+            **project_fields,
             "agent_id": agent["id"],
             "harness_override": "antigravity-acp",
             "permission_mode": parent_mode,
@@ -831,7 +860,7 @@ async def test_acp_sub_agent_starts_in_its_parents_mode(
     )
     assert parent.status_code == 201, parent.text
     # The child shares its parent's runner, so it runs on the parent's host.
-    get_conversation_store().set_runner_id(parent.json()["id"], "runner-parent")
+    store.set_runner_id(parent.json()["id"], "runner-parent")
 
     if via == "agent":
         child = await client.post(
@@ -855,7 +884,7 @@ async def test_acp_sub_agent_starts_in_its_parents_mode(
         )
     assert child.status_code == 201, child.text
     child_id = child.json().get("id") or child.json()["session_id"]
-    labels = get_conversation_store().get_conversation(child_id).labels
+    labels = store.get_conversation(child_id).labels
     assert labels.get(ACP_PERMISSION_MODE_LABEL_KEY) == child_mode
 
 
