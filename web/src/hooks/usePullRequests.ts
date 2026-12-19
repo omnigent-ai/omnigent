@@ -604,6 +604,19 @@ export function computePullRequestPollInterval(
   return pr.checks.pending > 0 || pr.checks.total === 0 ? PULL_REQUEST_POLL_MS : false;
 }
 
+/**
+ * The panel's poll. A session whose PRs the server tracks polls at the open PR's
+ * selected cadence; a merged or closed PR rests, even while its details are
+ * partial, since each poll is a full PR read.
+ */
+export function computePanelPullRequestPollInterval(
+  info: PullRequestInfo | undefined,
+): number | false {
+  if (!info?.tracking_available) return computePullRequestPollInterval(info);
+  if (info.pr && info.pr.state !== "OPEN") return false;
+  return selectedPullRequestPollMs();
+}
+
 /** Poll linked PRs until all known states are terminal; unknown states keep refreshing. */
 export function computeLinkedPullRequestPollInterval(
   info: Pick<PullRequestInfo, "pr" | "prs"> | undefined,
@@ -778,9 +791,7 @@ function pullRequestInfoQueryOptions(
           const interval =
             options.poll === "list"
               ? computePullRequestPollInterval(info, true)
-              : tracking
-                ? selectedPullRequestPollMs()
-                : computePullRequestPollInterval(info);
+              : computePanelPullRequestPollInterval(info);
           // With the read budget on, the panel's polls pause in an unfocused window, and the
           // open PR's tracking read slows in an idle one, as on the new page. A stopped
           // poll stays stopped: the pacer's retry of an unanswered read isn't pacing.
