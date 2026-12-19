@@ -25,6 +25,7 @@
 }
 
 [data-workspace-file-list] {
+  overflow: visible;
   padding-inline: max(calc(var(--trees-padding-inline) - var(--trees-item-margin-x)), 0px);
 }
 
