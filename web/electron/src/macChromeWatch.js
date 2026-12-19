@@ -333,16 +333,24 @@ class MacChromeWatch {
     }
   }
 
-  /** Why the agent may not see the page now, or null when it may. */
-  documentError() {
+  /**
+   * Why the agent may not see the page now (`loaderId`: one of the tab's documents, the
+   * current one by default), or null when it may. A document it no longer remembers is unseen.
+   */
+  documentError(loaderId = this.currentLoaderId) {
     if (this.ended) return WATCH_ENDED_ERROR;
     if (this.unguarded.size > 0) return UNGUARDED_ERROR;
     if (this.checking > 0) return CHECKING_ERROR;
-    const document = this.documents.get(this.currentLoaderId);
+    const document = this.documents.get(loaderId);
     if (!document) return UNSEEN_ERROR;
     if (document.error) return document.error;
     // Judging its URL now would trust today's DNS for bytes it fetched earlier.
     return document.connected ? null : UNSEEN_ERROR;
+  }
+
+  /** The URL the watch recorded for one of the tab's documents, or null. */
+  documentUrl(loaderId) {
+    return this.documents.get(loaderId)?.url ?? null;
   }
 
   /** Whether `targetId` is one of this tab's frames or workers, so a pop-up it opens is the agent's. */

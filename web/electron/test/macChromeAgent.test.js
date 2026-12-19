@@ -1247,4 +1247,186 @@ describe("macChrome agent — localhost, by the in-app browser's rule", () => {
       { ok: true },
     );
   });
+
+  it("refuses a history move to a page the session may no longer open, before Chrome loads it", async () => {
+    const hooks = localhostHooks();
+    let trusted = true;
+    hooks.allowsLocalhost = (_event, context) => trusted && context.hostIsSshPreview === true;
+    const { agent, allow, browsers } = setup({ localhost: hooks });
+    await allow("s1");
+    const devbox = { hostOptions: hostOptions("devbox") };
+    await agent("s1", "navigate", { url: "http://localhost:3000/", ...devbox });
+    await agent("s1", "navigate", { url: "https://public.example/", ...devbox });
+    const [browser] = browsers;
+    const historyMoves = () =>
+      browser.sent.filter((m) => ["Page.navigateToHistoryEntry", "Page.reload"].includes(m.method))
+        .length;
+    trusted = false;
+    const back = await agent("s1", "perform", { action: "go_back", ...devbox });
+    assert.equal(back.ok, false);
+    assert.match(back.error, /localhost/);
+    assert.equal(historyMoves(), 0, "Chrome was never asked");
+    // Allowed, it goes back; then a reload of that page is refused once it no longer is.
+    trusted = true;
+    const allowed = await agent("s1", "perform", { action: "go_back", ...devbox });
+    assert.equal(allowed.ok, true);
+    assert.equal(JSON.parse(allowed.result).url, "http://localhost:3000/");
+    trusted = false;
+    const reload = await agent("s1", "perform", { action: "reload", ...devbox });
+    assert.equal(reload.ok, false);
+    assert.equal(historyMoves(), 1);
+  });
+});
+
+describe("macChrome agent — page data only from a document the agent may read", () => {
+  const settle = () =>
+    new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+  const SECRET = "secret-7f3a";
+
+  // A page the watch withholds (Chrome connected to a private address for it), whose title,
+  // URL and dialogs carry SECRET.
+  async function withheldPage() {
+    const ctx = setup();
+    await ctx.allow("s1");
+    await ctx.agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = ctx.browsers;
+    browser.titleFor = (url) => `Title ${SECRET} of ${url}`;
+    await ctx.agent("s1", "navigate", { url: `https://public.example/${SECRET}` });
+    const readable = await ctx.agent("s1", "perform", { action: "reload" });
+    assert.match(readable.result, new RegExp(SECRET), "named while it may be read");
+    browser.ipFor = () => "10.9.9.9";
+    await ctx.agent("s1", "perform", { action: "reload" });
+    const page = [...browser.targets.values()].find((p) => p.url.includes(SECRET));
+    const dialog = (message) => {
+      browser.emitToPage(page.targetId, "Page.javascriptDialogOpening", {
+        type: "alert",
+        message,
+      });
+      return settle();
+    };
+    return { ...ctx, browser, page, dialog };
+  }
+
+  const actions = [
+    ["snapshot", (agent) => agent("s1", "perform", { action: "snapshot" })],
+    ["screenshot", (agent) => agent("s1", "screenshot")],
+    ["click", (agent) => agent("s1", "perform", { action: "click", params: { ref: 1 } })],
+    ["type", (agent) => agent("s1", "perform", { action: "type", params: { ref: 1, text: "x" } })],
+    ["press_key", (agent) => agent("s1", "perform", { action: "press_key", params: { key: "a" } })],
+    [
+      "scroll",
+      (agent) => agent("s1", "perform", { action: "scroll", params: { direction: "down" } }),
+    ],
+    ["hover", (agent) => agent("s1", "perform", { action: "hover", params: { ref: 1 } })],
+    ["check", (agent) => agent("s1", "perform", { action: "check", params: { ref: 1 } })],
+    [
+      "select_option",
+      (agent) =>
+        agent("s1", "perform", { action: "select_option", params: { ref: 1, value: "a" } }),
+    ],
+    ["check_page", (agent) => agent("s1", "perform", { action: "check_page" })],
+    ["reload", (agent) => agent("s1", "perform", { action: "reload" })],
+    ["go_back", (agent) => agent("s1", "perform", { action: "go_back" })],
+    ["go_forward", (agent) => agent("s1", "perform", { action: "go_forward" })],
+    ["navigate", (agent) => agent("s1", "navigate", { url: "https://second.example/" })],
+    ["tabs list", (agent) => agent("s1", "tabs", { params: { action: "list" } })],
+    ["tabs new", (agent) => agent("s1", "tabs", { params: { action: "new" } })],
+  ];
+
+  it("returns nothing of a withheld document from any action, its dialogs included", async () => {
+    for (const [name, run] of actions) {
+      // oxlint-disable-next-line no-await-in-loop -- one page per action, one at a time
+      const { agent, dialog } = await withheldPage();
+      // oxlint-disable-next-line no-await-in-loop -- the dialog before the action it tells of
+      await dialog(`dialog ${SECRET}`);
+      // oxlint-disable-next-line no-await-in-loop -- one action at a time
+      const result = await run(agent);
+      assert.equal(
+        JSON.stringify(result).includes(SECRET),
+        false,
+        `${name}: ${JSON.stringify(result)}`,
+      );
+    }
+  });
+
+  it("refuses a history move that loads a withheld page, naming nothing of it", async () => {
+    const { agent, browser } = await withheldPage();
+    browser.ipFor = () => "93.184.215.14";
+    await agent("s1", "perform", { action: "reload" });
+    browser.ipFor = () => "10.9.9.9";
+    const reload = await agent("s1", "perform", { action: "reload" });
+    assert.equal(reload.ok, false);
+    assert.equal(reload.result, undefined);
+    assert.equal(JSON.stringify(reload).includes(SECRET), false);
+  });
+
+  it("tells a withheld page's dialogs only by kind, and at most three of any page's", async () => {
+    const withheld = await withheldPage();
+    await withheld.dialog(`alert ${SECRET}`);
+    const refused = await withheld.agent("s1", "perform", { action: "snapshot" });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.notice, "The page showed a dialog (alert); the desktop dismissed it.");
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const [page] = [...browser.targets.values()].filter((p) => p.url === "https://public.example/");
+    for (let n = 1; n <= 5; n += 1) {
+      browser.emitToPage(page.targetId, "Page.javascriptDialogOpening", {
+        type: "alert",
+        message: `n${n}`,
+      });
+    }
+    await settle();
+    const told = await agent("s1", "perform", { action: "snapshot" });
+    assert.equal(
+      told.notice,
+      'The page showed alert "n1", alert "n2", alert "n3", 2 more dialogs; the desktop dismissed it.',
+    );
+    assert.equal(browser.sent.filter((m) => m.method === "Page.handleJavaScriptDialog").length, 5);
+  });
+
+  it("runs nothing for a session whose consent is revoked while Chrome starts, even allowed again", async () => {
+    for (const allowedAgain of [false, true]) {
+      const browsers = [];
+      let release;
+      const released = new Promise((resolve) => {
+        release = resolve;
+      });
+      // Chrome starts only once released: its pipe carries nothing until then.
+      const deferred = fakeLauncher(browsers);
+      const launcher = (options) => {
+        const launched = deferred(options);
+        const { send } = launched.transport;
+        launched.transport.send = (text) => {
+          void released.then(() => send(text));
+        };
+        return launched;
+      };
+      const { agent, allow, invoke } = setup({ launcher });
+      // oxlint-disable-next-line no-await-in-loop -- one case at a time
+      await allow("s1");
+      const pending = agent("s1", "navigate", { url: "https://public.example/" });
+      // oxlint-disable-next-line no-await-in-loop -- Chrome is starting
+      await settle();
+      // oxlint-disable-next-line no-await-in-loop -- the revoke lands while it starts
+      await invoke("omnigent:mac-chrome:consent", { sessionId: "s1", op: "revoke" });
+      // oxlint-disable-next-line no-await-in-loop -- a new grant doesn't revive the old step
+      if (allowedAgain) await allow("s1");
+      release();
+      // oxlint-disable-next-line no-await-in-loop -- one case at a time
+      const result = await pending;
+      assert.deepEqual(
+        result,
+        { ok: false, error: "this session's agent may not use your Mac's Chrome" },
+        `allowed again: ${allowedAgain}`,
+      );
+      assert.equal(
+        browsers.some((b) => b.sent.some((m) => m.method === "Page.navigate")),
+        false,
+      );
+    }
+  });
 });

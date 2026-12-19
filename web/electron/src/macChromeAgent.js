@@ -25,6 +25,8 @@ const WORKER_STOP_TIMEOUT_MS = 3000;
 const WORKER_SNAPSHOT_WAIT_MS = 1000;
 // A page whose script is stuck (an open alert) answers nothing; it is brought to the front.
 const VISIBILITY_TIMEOUT_MS = 300;
+// The dialogs a result tells of; any more are only counted.
+const MAX_DIALOG_NOTICES = 3;
 const TAB_GONE_ERROR = "the tab closed before the page loaded; Chrome may have stopped";
 // Workers Chrome holds at browser level until guarded: one can outlive the tab that started it.
 const WORKER_TYPES = new Set(["service_worker", "shared_worker"]);
@@ -207,14 +209,23 @@ async function guardAgentPage(
   const watch = new MacChromeWatch(page, { resolveHost, resolveProxy, onBlocked, log });
   watch.setAllowLocalhost(policy.allowsLocalhost);
   // An open dialog stops the page's script, so every action would wait out its time: each is
-  // dismissed (a "leave this page?" accepted), and the agent hears what the page showed.
-  const dialogs = [];
+  // dismissed (a "leave this page?" accepted). The agent hears of a few, with the document that
+  // showed each: what one said is page data (see withDialogs).
+  const dialogs = { shown: [], omitted: 0 };
   page.on("message", (_event, method, params, sessionId) => {
     if (method !== "Page.javascriptDialogOpening" || sessionId) return;
     void page
       .sendCommand("Page.handleJavaScriptDialog", { accept: params.type === "beforeunload" })
       .catch(() => {});
-    dialogs.push(`${params.type} "${String(params.message ?? "").slice(0, 200)}"`);
+    if (dialogs.shown.length >= MAX_DIALOG_NOTICES) {
+      dialogs.omitted += 1;
+      return;
+    }
+    dialogs.shown.push({
+      type: String(params.type ?? "dialog"),
+      message: String(params.message ?? "").slice(0, 200),
+      loaderId: watch.currentLoaderId,
+    });
   });
   try {
     // A paused pop-up runs once its requests are held; the rest waits for it to run.
@@ -227,19 +238,29 @@ async function guardAgentPage(
   const registry = {
     checkAgentNavigation: (_conversationId, url) => watch.verdictFor(url),
     async agentNavigateHistory(_conversationId, action, { deadlineAt }) {
-      if (action === "reload") {
-        live(deadlineAt);
-        await page.sendCommand("Page.reload");
-      } else {
+      let destination = contents.getURL();
+      let entryId = null;
+      if (action !== "reload") {
         const history = await page.sendCommand("Page.getNavigationHistory");
         const entry = history.entries?.[history.currentIndex + (action === "go_back" ? -1 : 1)];
         if (!entry) {
           return { ok: false, error: `there's no page to ${action.replace("_", " ")} to` };
         }
-        live(deadlineAt);
-        await page.sendCommand("Page.navigateToHistoryEntry", { entryId: entry.id });
+        destination = entry.url;
+        entryId = entry.id;
       }
+      // A navigation like any other: the page it loads is held to the policy before it's asked for.
+      const refusal = agentNavigationRefusal(destination, watch.localhostAllowed());
+      if (refusal) return refusedNavigation(refusal);
+      if (destination !== "about:blank") {
+        const verdict = await watch.verdictFor(destination);
+        if (!verdict.ok) return refusedNavigation(verdict);
+      }
+      live(deadlineAt);
+      if (entryId === null) await page.sendCommand("Page.reload");
+      else await page.sendCommand("Page.navigateToHistoryEntry", { entryId });
       await contents.settled(deadlineAt, { atLeastMs: NAVIGATION_START_MS });
+      // Page data: the agent gets it only once the document it loaded may be read (pageResult).
       return { ok: true, url: contents.getURL(), title: contents.getTitle() };
     },
   };
@@ -463,13 +484,49 @@ function createMacChromeAgent(
     }
   }
 
-  /** Why the agent may not see the tab's page now, or null. */
-  function pageRefusal(tab) {
-    const origin = originOf(tab.contents.getURL());
+  /**
+   * Why the agent, under this action's `policy`, may not see one of the tab's documents (the
+   * current one by default), or null when it may: a cleared or previous host's page, a
+   * refused worker's origin, or one the watch withholds.
+   */
+  function readRefusal(tab, policy, loaderId = tab.watch.currentLoaderId) {
+    if (tab.revoked) return REVOKED_ERROR;
+    if (hostChangedFor(tab, policy)) return HOST_CHANGED_ERROR;
+    const origin = originOf(tab.watch.documentUrl(loaderId) ?? tab.contents.getURL());
     for (const worker of refusedWorkers.values()) {
       if (worker.origin === origin) return worker.error;
     }
-    return tab.watch.documentError();
+    return tab.watch.documentError(loaderId);
+  }
+
+  /**
+   * The one way a result carrying anything a page produced (its URL, title, pixels, a script's
+   * output or error, a dialog's text) reaches the agent: only while the document it came from
+   * and the tab's document now may be read. Otherwise the agent gets the refusal, and nothing
+   * of the page. `navigation`: the result is the document the action loads, so the page the
+   * tab showed before needn't be readable.
+   */
+  async function pageResult(tab, policy, read, { navigation = false } = {}) {
+    const from = tab.watch.currentLoaderId;
+    if (!navigation) {
+      const refused = readRefusal(tab, policy);
+      if (refused) return withDialogs(tab, policy, { ok: false, error: refused });
+    }
+    const refusalNow = () =>
+      readRefusal(tab, policy) ??
+      (navigation || from === tab.watch.currentLoaderId ? null : readRefusal(tab, policy, from));
+    let result;
+    try {
+      result = await read();
+    } catch (error) {
+      // A page's script can raise its own text; ours (out of time, refused) carry none.
+      if (error instanceof ExpiredError || error instanceof ActionRefusal) throw error;
+      const refused = refusalNow();
+      if (refused) return withDialogs(tab, policy, { ok: false, error: refused });
+      throw error;
+    }
+    const refused = refusalNow();
+    return withDialogs(tab, policy, refused ? { ok: false, error: refused } : result);
   }
 
   connection.on("event", (method, params, sessionId) => {
@@ -552,17 +609,13 @@ function createMacChromeAgent(
     );
   }
 
-  /**
-   * A session tab as `browser_tabs list` names it: only a page the agent could read now, and
-   * only if the tab still shows that page once checked, as the embedded browser lists its tabs.
-   * Any other keeps its place in the list, withheld.
-   */
+  /** List metadata only for the unchanged page the agent may currently read; others are withheld. */
   async function listedTab(sessionId, { targetId, url: before }, current, policy) {
     const listed = { tab_id: targetId, url: "", title: "", current: targetId === current };
     const withheld = { ...listed, withheld: true };
     try {
       const tab = await tabFor(targetId, policy);
-      if (tab.revoked || hostChangedFor(tab, policy) || pageRefusal(tab)) return withheld;
+      if (readRefusal(tab, policy)) return withheld;
       const now = tabs.sessionTabs(sessionId).find((t) => t.targetId === targetId);
       if (!now || now.url !== before || tab.contents.getURL() !== before) return withheld;
       return { ...listed, url: now.url, title: now.title };
@@ -725,55 +778,67 @@ function createMacChromeAgent(
       }
     };
 
-  async function performInTab(tab, sessionId, action, params, deadlineAt) {
-    // A history move loads another document, whose provenance the watch records as it loads.
-    if (!HISTORY_ACTIONS.has(action)) {
-      const refused = pageRefusal(tab);
-      if (refused) return { ok: false, error: refused };
-    }
-    live(deadlineAt);
-    const agent = await performAgentBrowserAction(
-      tab.registry,
-      tab.entry,
-      sessionId,
-      action,
-      params,
-      { agentContextFor: () => ({ agentRequested: true }), deadlineAt },
+  function performInTab(tab, sessionId, action, params, deadlineAt, policy) {
+    // A history move loads another document: what it returns is that document's.
+    return pageResult(
+      tab,
+      policy,
+      async () => {
+        live(deadlineAt);
+        const agent = await performAgentBrowserAction(
+          tab.registry,
+          tab.entry,
+          sessionId,
+          action,
+          params,
+          { agentContextFor: () => ({ agentRequested: true }), deadlineAt },
+        );
+        if (agent) return agent;
+        // snapshot and the basic scripts, as browserIpc's fallback.
+        const { provenance: _provenance, ...actionParams } = params ?? {};
+        const result = await beforeAgentDeadline(
+          tab.contents.executeJavaScript(buildBrowserActionScript(action, actionParams), false),
+          deadlineAt,
+        );
+        return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
+      },
+      { navigation: HISTORY_ACTIONS.has(action) },
     );
-    if (agent) return agent;
-    // snapshot and the basic scripts, as browserIpc's fallback.
-    const { provenance: _provenance, ...actionParams } = params ?? {};
-    const result = await beforeAgentDeadline(
-      tab.contents.executeJavaScript(buildBrowserActionScript(action, actionParams), false),
-      deadlineAt,
-    );
-    return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
   }
 
-  /** The result, telling the agent of any dialog the desktop dismissed in the tab meanwhile. */
-  function withDialogs(tab, result) {
-    if (tab.dialogs.length === 0) return result;
-    const shown = tab.dialogs.splice(0).join(", ");
-    return { ...result, notice: `The page showed ${shown}; the desktop dismissed it.` };
+  /**
+   * The result, telling the agent of the dialogs the desktop dismissed in the tab meanwhile:
+   * what each said only while the document that showed it may be read, at most a few.
+   */
+  function withDialogs(tab, policy, result) {
+    const { shown, omitted } = tab.dialogs;
+    if (shown.length === 0 && omitted === 0) return result;
+    const told = shown
+      .splice(0)
+      .map(({ type, message, loaderId }) =>
+        readRefusal(tab, policy, loaderId) ? `a dialog (${type})` : `${type} "${message}"`,
+      );
+    tab.dialogs.omitted = 0;
+    if (omitted > 0) told.push(`${omitted} more dialog${omitted === 1 ? "" : "s"}`);
+    return { ...result, notice: `The page showed ${told.join(", ")}; the desktop dismissed it.` };
   }
 
   async function screenshotAction(sessionId, { deadlineAt, policy }) {
     const tab = await agentTab(sessionId, policy);
-    const refused = pageRefusal(tab);
-    if (refused) return withDialogs(tab, { ok: false, error: refused });
-    return withDialogs(tab, await screenshot(tab, deadlineAt));
+    return pageResult(tab, policy, () => screenshot(tab, deadlineAt));
   }
 
   async function performAction(sessionId, action, params, { deadlineAt, policy }) {
     // A history move is a navigation: it may leave a page from the previous host.
     const tab = await agentTab(sessionId, policy, { navigating: HISTORY_ACTIONS.has(action) });
-    return withDialogs(tab, await performInTab(tab, sessionId, action, params, deadlineAt));
+    return performInTab(tab, sessionId, action, params, deadlineAt, policy);
   }
 
   return {
     navigate: timed(async (sessionId, url, { deadlineAt, policy }) => {
       const tab = await agentTab(sessionId, policy, { navigating: true });
-      return withDialogs(tab, await navigateTab(tab, url, deadlineAt));
+      // A navigation's result is the policy's word or Chrome's, nothing of a page; its dialogs are.
+      return withDialogs(tab, policy, await navigateTab(tab, url, deadlineAt));
     }),
     screenshot: timed(screenshotAction),
     perform: timed(performAction),

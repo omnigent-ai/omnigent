@@ -62,6 +62,8 @@ function hostOptionsOf(args) {
   );
 }
 
+const NO_CONSENT_ERROR = "this session's agent may not use your Mac's Chrome";
+
 function userIdOf(args) {
   const userId = args?.userId;
   return typeof userId === "string" && userId && userId.length <= USER_ID_MAX ? userId : "local";
@@ -262,9 +264,10 @@ function registerMacChromeAgentIpc(
       const server = host.serverOf(event);
       const sessionId = sessionIdOf(args);
       // Main re-checks what the renderer did: no consent, no Chrome.
-      if (!host.consent.use(server, sessionId)) {
-        return { ok: false, error: "this session's agent may not use your Mac's Chrome" };
-      }
+      if (!host.consent.use(server, sessionId)) return { ok: false, error: NO_CONSENT_ERROR };
+      // The grant this step runs under: a revoke while it waits (Chrome starting) ends it.
+      const grant = host.consent.generation(server, sessionId);
+      const granted = () => host.consent.holds(server, sessionId, grant);
       // Shaped like the server's claim; main can't check it with the server (see the top).
       const { actionId, claimToken } = args ?? {};
       if (
@@ -297,30 +300,12 @@ function registerMacChromeAgentIpc(
       const owner = host.ownerFor(event, userIdOf(args));
       owner.touch();
       const agent = await agentFor(owner, server);
+      if (!granted()) return { ok: false, error: NO_CONSENT_ERROR };
       const hostOptions = hostOptionsOf(args);
       const policy = () => localhostPolicy(event, hostOptions);
-      switch (args.op) {
-        case "navigate":
-          return await navigateWithLocalhostRecovery(
-            event,
-            agent,
-            sessionId,
-            String(args.url ?? ""),
-            deadlineAt,
-            hostOptions,
-          );
-        case "screenshot":
-          return await agent.screenshot(sessionId, { deadlineAt, policy: policy() });
-        case "perform":
-          return await agent.perform(sessionId, String(args.action ?? ""), args.params ?? {}, {
-            deadlineAt,
-            policy: policy(),
-          });
-        case "tabs":
-          return await agent.tabs(sessionId, args.params ?? {}, { deadlineAt, policy: policy() });
-        default:
-          return { ok: false, error: `Unknown Mac Chrome operation ${String(args.op)}` };
-      }
+      const result = await runOp(event, agent, sessionId, args, deadlineAt, hostOptions, policy);
+      // Nor does what it found reach a session whose grant ended meanwhile.
+      return granted() ? result : { ok: false, error: NO_CONSENT_ERROR };
     } catch (error) {
       // The owner's and host's own errors (no Chrome, a crash loop backing off with its cause,
       // the user's sign-in window, too many users, a stop) mean Chrome never ran this step: the
@@ -331,6 +316,31 @@ function registerMacChromeAgentIpc(
       return { ok: false, error: error?.message ?? String(error) };
     }
   });
+
+  async function runOp(event, agent, sessionId, args, deadlineAt, hostOptions, policy) {
+    switch (args.op) {
+      case "navigate":
+        return await navigateWithLocalhostRecovery(
+          event,
+          agent,
+          sessionId,
+          String(args.url ?? ""),
+          deadlineAt,
+          hostOptions,
+        );
+      case "screenshot":
+        return await agent.screenshot(sessionId, { deadlineAt, policy: policy() });
+      case "perform":
+        return await agent.perform(sessionId, String(args.action ?? ""), args.params ?? {}, {
+          deadlineAt,
+          policy: policy(),
+        });
+      case "tabs":
+        return await agent.tabs(sessionId, args.params ?? {}, { deadlineAt, policy: policy() });
+      default:
+        return { ok: false, error: `Unknown Mac Chrome operation ${String(args.op)}` };
+    }
+  }
 }
 
 module.exports = { registerMacChromeAgentIpc, userIdOf };

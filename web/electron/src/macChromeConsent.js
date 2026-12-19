@@ -107,7 +107,7 @@ function createMacChromeConsent({
     }
     let pending = asking.get(key);
     if (!pending) {
-      const generation = generations.get(key) ?? 0;
+      const askedAt = generations.get(key) ?? 0;
       const before = dialogs.get(server) ?? Promise.resolve();
       pending = (async () => {
         await orAfter(
@@ -116,7 +116,7 @@ function createMacChromeConsent({
         );
         const allowed = await showDialog({ window, server, sessionId, sessionTitle });
         // A revoke while the dialog was open is the newer answer.
-        if ((generations.get(key) ?? 0) !== generation) return get(server, sessionId) === true;
+        if ((generations.get(key) ?? 0) !== askedAt) return get(server, sessionId) === true;
         // Only a real answer is remembered: a dialog that failed to show asks again next time.
         if (allowed === true || allowed === false) record(server, sessionId, allowed);
         return allowed === true;
@@ -145,7 +145,20 @@ function createMacChromeConsent({
     return false;
   }
 
-  return { ask, get, revoke, use };
+  /** The session's answer's generation, bumped by every answer and revoke. */
+  function generation(server, sessionId) {
+    return generations.get(sessionKey(server, sessionId)) ?? 0;
+  }
+
+  /**
+   * Whether the session's agent still holds the grant it had at `since`: still allowed, and
+   * with no revoke in between, even one a later Allow followed.
+   */
+  function holds(server, sessionId, since) {
+    return get(server, sessionId) === true && generation(server, sessionId) === since;
+  }
+
+  return { ask, generation, get, holds, revoke, use };
 }
 
 /** The consent dialog, as Electron's `dialog.showMessageBox` shows it. */
