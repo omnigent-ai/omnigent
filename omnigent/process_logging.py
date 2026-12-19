@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import io
 import logging
+import logging.handlers
 import os
+import queue
 import re
 import sys
 import threading
@@ -996,6 +999,8 @@ def _unlink_if_empty(path: Path) -> None:
 
     :param path: Log file to sweep, e.g. a self-allocated host log.
     """
+    # Records queued for a background writer may not have reached the file yet.
+    _drain_for_exit()
     with contextlib.suppress(OSError):
         if path.stat().st_size == 0:
             path.unlink()
@@ -1029,6 +1034,301 @@ def ensure_stdio_survives_unencodable_output() -> None:
                 reconfigure(errors="replace")
 
 
+#: How long closing a handler waits for its queued records to reach a stalled log disk.
+_BACKGROUND_LOG_EXIT_DRAIN_S = 10.0
+#: Writes an already formatted record as-is; formatting happened on the logging thread.
+_PREFORMATTED = logging.Formatter("%(message)s")
+
+
+class _BackgroundLogWriter:
+    """One daemon thread that writes queued records to their file handlers, in order.
+
+    Every :class:`BackgroundFileHandler` in the process shares this queue, so
+    records keep the order they were logged in across handlers and files. The
+    thread runs until the process exits, so a record logged at any time, such
+    as from an exit callback, is written after the ones logged before it.
+    """
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        # ``(target, record)``; a ``None`` record closes the target.
+        self._items: deque[tuple[logging.Handler, logging.LogRecord | None]] = deque()
+        self._writing = False
+        self._gave_up = False
+        self.thread = threading.Thread(target=self._run, name="omnigent-log-writer", daemon=True)
+        self.thread.start()
+
+    def put(self, target: logging.Handler, record: logging.LogRecord | None) -> None:
+        with self._condition:
+            self._items.append((target, record))
+            self._condition.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                self._writing = False
+                if not self._items:
+                    # Caught up: the disk is taking writes again, so drains wait again.
+                    self._gave_up = False
+                self._condition.notify_all()
+                self._condition.wait_for(lambda: bool(self._items))
+                target, record = self._items.popleft()
+                self._writing = True
+            try:
+                if record is None:
+                    _close_target_stream(target)
+                else:
+                    target.handle(record)
+            except Exception:  # noqa: BLE001 - an escape would end the writer thread
+                if record is not None:
+                    # Reporting can fail too, e.g. on a closed stderr.
+                    with contextlib.suppress(Exception):
+                        target.handleError(record)
+
+    def drain(self, timeout_s: float) -> bool:
+        """Wait up to *timeout_s* for every queued record to be written.
+
+        After one wait times out, later calls do not wait until the writer catches
+        up: the disk has shown it is stalled, and interpreter exit must not wait
+        on it again per handler.
+
+        :returns: ``True`` when nothing is left to write.
+        """
+        with self._condition:
+            if not self._gave_up:
+                self._gave_up = not self._condition.wait_for(
+                    lambda: not self._items and not self._writing, timeout_s
+                )
+            return not self._items and not self._writing
+
+
+def _close_target_stream(target: logging.Handler) -> None:
+    """Flush *target* and close its file as its ``close()`` would, but without logging's lock.
+
+    The thread closing the :class:`BackgroundFileHandler` may hold that lock
+    (``logging.config.dictConfig`` does) while it waits for this.
+    """
+    target.acquire()
+    try:
+        target.flush()
+        if isinstance(target, logging.FileHandler) and target.stream:
+            stream, target.stream = target.stream, None  # pyrefly: ignore[bad-assignment]
+            stream.close()
+    finally:
+        target.release()
+
+
+def _forget_drain_timeout(writer: _BackgroundLogWriter) -> None:
+    """Let *writer*'s drains wait again, as at exit after an earlier timeout."""
+    with writer._condition:
+        writer._gave_up = False
+
+
+_background_writer: _BackgroundLogWriter | None = None
+_background_writer_lock = threading.Lock()
+# A forked child has no writer thread and may leave through ``os._exit``, so it
+# writes on the logging thread, as a plain file handler would.
+_write_inline = False
+_live_background_handlers: weakref.WeakSet[BackgroundFileHandler] = weakref.WeakSet()
+
+
+def _after_fork_in_child() -> None:
+    global _background_writer, _background_writer_lock, _write_inline
+    # The parent writes the records it queued; the child must not write them again.
+    _background_writer = None
+    _background_writer_lock = threading.Lock()
+    _write_inline = True
+    for handler in list(_live_background_handlers):
+        _reopen_stream_after_fork(handler.target)
+
+
+class _DiscardingStream(io.TextIOBase):
+    """Stands in for a stream a forked child cannot reopen."""
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+
+def _reopen_stream_after_fork(target: logging.Handler) -> None:
+    """Give *target* a dup of its fd; the parent's writer may hold the old stream's lock."""
+    stream = getattr(target, "stream", None)
+    if stream is None:
+        return
+    reopened: TextIO
+    try:
+        reopened = os.fdopen(
+            os.dup(stream.fileno()), "w", encoding=stream.encoding, errors=stream.errors
+        )
+    except (AttributeError, OSError, ValueError):
+        # Writing to the inherited stream could wait on that lock forever, so
+        # the child's records to this target are dropped instead.
+        reopened = cast(TextIO, _DiscardingStream())
+    # Freeing the old stream would flush it, which waits on that lock.
+    _streams_replaced_at_fork.append(stream)
+    cast(logging.StreamHandler, target).stream = reopened
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
+def _running_background_writer() -> _BackgroundLogWriter:
+    global _background_writer
+    with _background_writer_lock:
+        if _background_writer is None:
+            _background_writer = _BackgroundLogWriter()
+        return _background_writer
+
+
+def flush_background_log_writes(timeout_s: float = _BACKGROUND_LOG_EXIT_DRAIN_S) -> bool:
+    """Wait up to *timeout_s* for every queued log record to be written.
+
+    Interpreter exit does this when :func:`logging.shutdown` closes each
+    :class:`BackgroundFileHandler`; call it first on a path that leaves
+    through ``os._exit``.
+
+    :returns: ``True`` when nothing is left to write.
+    """
+    writer = _background_writer
+    if writer is None:
+        return True
+    if not _exiting:
+        # An explicit flush gets its own budget, even after an earlier timeout.
+        _forget_drain_timeout(writer)
+    return writer.drain(timeout_s)
+
+
+_exiting = False
+_exit_drain_deadline: float | None = None
+
+
+def _note_exit_started() -> None:
+    global _exiting
+    _exiting = True
+    # dictConfig may have dropped every wrapper from logging.shutdown's list
+    # while loggers keep using them, so drain here too.
+    _drain_for_exit()
+
+
+# Runs before logging.shutdown, which logging registered earlier.
+atexit.register(_note_exit_started)
+
+
+def _drain_for_exit() -> bool:
+    """Drain within :data:`_BACKGROUND_LOG_EXIT_DRAIN_S` shared by every exit-time drain."""
+    global _exit_drain_deadline
+    if _exit_drain_deadline is None:
+        _exit_drain_deadline = time.monotonic() + _BACKGROUND_LOG_EXIT_DRAIN_S
+        # A timeout before exit (e.g. dictConfig at start-up) must not skip exit's budget.
+        if (writer := _background_writer) is not None:
+            _forget_drain_timeout(writer)
+    return flush_background_log_writes(max(0.0, _exit_drain_deadline - time.monotonic()))
+
+
+def _skip_at_logging_shutdown(target: logging.Handler) -> None:
+    """Leave closing *target* to its :class:`BackgroundFileHandler`.
+
+    :func:`logging.shutdown` takes each handler's lock and flushes it with no
+    timeout; a writer stuck on a stalled disk holds both for *target*.
+    """
+    with logging._lock:  # pyrefly: ignore[missing-attribute]
+        refs = logging._handlerList  # pyrefly: ignore[missing-attribute]
+        refs[:] = [ref for ref in refs if ref() is not target]
+
+
+class BackgroundFileHandler(logging.handlers.QueueHandler):
+    """Format a record on the logging thread; write it to *target* on a writer thread.
+
+    A plain file handler writes and flushes on the thread that logs, which in
+    ``omnigent server`` is the event loop. On a slow or saturated disk that
+    write blocks the loop for the device's latency. This handler formats the
+    record with the target's formatter (and applies its filters) where it was
+    logged, so the bytes are the same as before, and queues the text for the
+    process's one :class:`_BackgroundLogWriter`. Records wait in memory while
+    the disk is stalled; none is dropped while the process runs.
+
+    Closing this handler closes *target* once its queued records are written,
+    waiting at most :data:`_BACKGROUND_LOG_EXIT_DRAIN_S`. At interpreter exit
+    that budget is shared by every handler, and records the disk has not taken
+    by then are abandoned, so exit does not hang on a stalled disk.
+    """
+
+    def __init__(self, target: logging.Handler) -> None:
+        super().__init__(cast("queue.Queue[logging.LogRecord]", None))
+        self.target = target
+        self.setLevel(target.level)
+        self.setFormatter(target.formatter)
+        self.filters, target.filters = target.filters, []
+        target.setFormatter(_PREFORMATTED)
+        if hasattr(target, "_omnigent_process_log_path"):
+            self._omnigent_process_log_path = target._omnigent_process_log_path
+        _skip_at_logging_shutdown(target)
+        _live_background_handlers.add(self)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # During interpreter finalization (a ``__del__`` after every exit
+        # callback) the writer can no longer run, and a write here could block
+        # on a stalled disk with no deadline left, so the record is dropped.
+        if not sys.is_finalizing():
+            super().emit(record)
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        if _write_inline:
+            self.target.handle(record)
+            return
+        writer = _running_background_writer()
+        writer.put(self.target, record)
+        if _exiting and threading.current_thread() is not writer.thread:
+            # Exit may be past logging.shutdown's drains (an exit callback
+            # registered before ``import logging``), and finalization stops
+            # the writer, so wait here within exit's shared budget.
+            _drain_for_exit()
+
+    def close(self) -> None:
+        # dictConfig closes handlers and may keep using them, so each close
+        # drains; a closed FileHandler reopens its file on the next record.
+        if _write_inline:
+            self.target.close()
+        else:
+            writer = _running_background_writer()
+            writer.put(self.target, None)
+            drained = _drain_for_exit() if _exiting else writer.drain(_BACKGROUND_LOG_EXIT_DRAIN_S)
+            if drained:
+                # The writer is idle, so this does not wait on it.
+                self.target.close()
+        super().close()
+
+
+def background_file_handler(filename: str, encoding: str | None = None) -> BackgroundFileHandler:
+    """Return a :class:`BackgroundFileHandler` appending to *filename*; a dictConfig factory."""
+    return BackgroundFileHandler(logging.FileHandler(filename, encoding=encoding))
+
+
+def _move_file_writes_off_thread() -> None:
+    """Replace every file handler in the process with a :class:`BackgroundFileHandler`.
+
+    This covers the process log and one set up earlier in the process, such as
+    the CLI diagnostics log. One wrapper per handler, so a handler shared by
+    several loggers stays shared.
+    """
+    loggers = [logging.getLogger()]
+    loggers += [
+        logger
+        for logger in list(logging.Logger.manager.loggerDict.values())
+        if isinstance(logger, logging.Logger)
+    ]
+    wrappers: dict[int, BackgroundFileHandler] = {}
+    for logger in loggers:
+        for handler in list(logger.handlers):
+            if not isinstance(handler, logging.FileHandler):
+                continue
+            wrapper = wrappers.get(id(handler))
+            if wrapper is None:
+                wrapper = wrappers[id(handler)] = BackgroundFileHandler(handler)
+            logger.removeHandler(handler)
+            logger.addHandler(wrapper)
+
+
 def configure_process_logging(
     destination: str,
     *,
@@ -1039,6 +1339,7 @@ def configure_process_logging(
     root: bool = True,
     force: bool = False,
     debug_log_send: Callable[[list[dict[str, object]]], None] | None = None,
+    background_writes: bool = False,
 ) -> Path:
     """Configure Python logging for one process destination.
 
@@ -1046,6 +1347,9 @@ def configure_process_logging(
     requested and an interactive terminal stream is available. When provided,
     ``debug_log_send`` receives prepared debug-log batches on a daemon thread;
     otherwise the environment-gated ZeroBus sender remains the default.
+    ``background_writes`` moves every log file write in the process to one
+    writer thread (see :class:`BackgroundFileHandler`), for a process whose
+    logging thread is an event loop that must not wait on the disk.
     """
     global _current_process_log_path
 
@@ -1100,6 +1404,9 @@ def configure_process_logging(
         if not logger.propagate or not root:
             for handler in handlers:
                 _add_handler_once(logger, handler)
+
+    if background_writes:
+        _move_file_writes_off_thread()
 
     # Mirror the file handler's reach with the optional debug-log upload sink,
     # so it captures the same records this process writes to disk.
