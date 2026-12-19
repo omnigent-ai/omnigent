@@ -286,7 +286,8 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             creator, _ = _session_of(_agent_in(db_uri, project))
                             store.set_labels(source, {CREATED_BY_SESSION_LABEL_KEY: creator})
                             conversation = store.get_conversation(source, label_keys=())
-                            with recorded_statements(db_uri) as statements:
+                            # The previous Stop's background writes may still be reading.
+                            with recorded_statements(db_uri, own_work_only=True) as statements:
                                 error = await FactoryTools(app.state.factory).preflight_interrupt(
                                     conversation,
                                     {"session_id": target},

@@ -224,6 +224,7 @@ def test_import_local_frames_round_trip() -> None:
             agent_id="agent",
             agent_version="2",
             sub_agent_name="child",
+            session_skills=["setup-project"],
         ),
         HostSkillsResultFrame(request_id="session", status="ok", session_id="conv"),
         HostSkillsResultFrame(request_id="filtered", status="ok", agent_id="agent"),
@@ -3198,9 +3199,17 @@ def test_a_workspace_call_carries_the_servers_read_budget_stamp(stamp: bool) -> 
     from omnigent.host.frames import HostWorkspaceCallFrame
 
     stamped = HostWorkspaceCallFrame(
-        "r", "~/p", "GetPullRequest", b"", "conv_1", None, github_read_budget=stamp
+        "r",
+        "~/p",
+        "GetPullRequest",
+        b"",
+        "conv_1",
+        None,
+        github_read_budget=stamp,
+        github_etag_reads=not stamp,
     )
-    assert json.loads(encode_host_frame(stamped))["github_read_budget"] is stamp
+    encoded = json.loads(encode_host_frame(stamped))
+    assert (encoded["github_read_budget"], encoded["github_etag_reads"]) == (stamp, not stamp)
     assert decode_host_frame(encode_host_frame(stamped)) == stamped
 
 
@@ -3208,13 +3217,18 @@ def test_an_unstamped_workspace_call_encodes_and_reads_as_an_older_servers() -> 
     from omnigent.host.frames import HostWorkspaceCallFrame
 
     unstamped = HostWorkspaceCallFrame("r", "~/p", "GetPullRequest", b"", "conv_1")
-    assert "github_read_budget" not in json.loads(encode_host_frame(unstamped))
+    assert not {"github_read_budget", "github_etag_reads"} & set(
+        json.loads(encode_host_frame(unstamped))
+    )
     older = {"kind": "host.workspace_call", "request_id": "r", "workspace": "~/p", "method": "X"}
     decoded = decode_host_frame(json.dumps(older))
     assert isinstance(decoded, HostWorkspaceCallFrame)
     assert decoded.github_read_budget is None
+    assert decoded.github_etag_reads is None
     with pytest.raises(ValueError, match="github_read_budget"):
         decode_host_frame(json.dumps({**older, "github_read_budget": "false"}))
+    with pytest.raises(ValueError, match="github_etag_reads"):
+        decode_host_frame(json.dumps({**older, "github_etag_reads": "true"}))
 
 
 @pytest.mark.parametrize("account_rights", ["true", 1, ["yes"]])

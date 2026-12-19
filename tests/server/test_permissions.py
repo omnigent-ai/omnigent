@@ -301,6 +301,68 @@ def test_mismatched_preloaded_conversation_is_never_authoritative(
     assert conv_store.read_ids == []
 
 
+@pytest.mark.parametrize(
+    "requested_id",
+    [
+        "123456789abc4def8123456789abcdef",
+        "123456789ABC4DEF8123456789ABCDEF",
+        "12345678-9abc-4def-8123-456789abcdef",
+        "12345678-9ABC-4DEF-8123-456789ABCDEF",
+        "conv_123456789abc4def8123456789abcdef",
+    ],
+)
+@pytest.mark.parametrize("grant", [True, False])
+def test_preloaded_session_id_spellings_preserve_grants(
+    requested_id: str,
+    grant: bool,
+    perm_store: _StubPermissionStore,
+    conv_store: _StubConversationStore,
+) -> None:
+    stored_id = "123456789abc4def8123456789abcdef"
+    conversation = _make_conversation(stored_id)
+    if grant:
+        perm_store.add_grant("editor@example.com", stored_id, LEVEL_EDIT)
+    assert (
+        check_session_access(
+            "editor@example.com",
+            requested_id,
+            LEVEL_EDIT,
+            perm_store,
+            conv_store,
+            conversation=conversation,  # type: ignore[arg-type]
+        )
+        is grant
+    )
+    assert conv_store.read_ids == []
+
+
+@pytest.mark.parametrize(
+    "requested_id",
+    [
+        "876543219abc4def8123456789abcdef",
+        "not-a-session-id",
+        "",
+        "123456789",
+    ],
+)
+def test_preloaded_session_id_rejects_different_values(
+    requested_id: str,
+    perm_store: _StubPermissionStore,
+    conv_store: _StubConversationStore,
+) -> None:
+    conversation = _make_conversation("123456789abc4def8123456789abcdef")
+    perm_store.add_admin("admin@example.com")
+    assert not check_session_access(
+        "admin@example.com",
+        requested_id,
+        LEVEL_EDIT,
+        perm_store,
+        conv_store,
+        conversation=conversation,  # type: ignore[arg-type]
+    )
+    assert conv_store.read_ids == []
+
+
 # ── 3. Unauthenticated (user_id=None) -> deny ───────────────────
 
 

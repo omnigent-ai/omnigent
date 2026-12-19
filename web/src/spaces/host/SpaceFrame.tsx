@@ -49,6 +49,7 @@ import type {
   SpaceSelection,
 } from "./spaceBridge";
 import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
+import { subscribeSpacePush, type SpacePushSubscription } from "./spacePushSocket";
 import { ApiError } from "@/lib/sessionsApi";
 import { createSpaceTicketReader, lookupTicketProjectName } from "./spaceTickets";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
@@ -76,7 +77,11 @@ import {
   SPACE_PENDING_INPUT_ARM_DELAY_MS,
   SpacePendingInputPopover,
 } from "./SpacePendingInputPopover";
-import { SpaceComposerPopover } from "./SpaceComposerPopover";
+import {
+  type HostedSpaceComposer,
+  HostedSpaceComposerPopover,
+  SpaceComposerPopover,
+} from "./SpaceComposerPopover";
 import {
   CreateSpaceAutomationDialog,
   type SpaceAutomationDraft,
@@ -358,6 +363,11 @@ export interface SpaceFrameProps {
   /** Whether the space is on screen (its project's Home tab, or its panel); ticket reads and prompts wait for it. */
   ticketsActive?: boolean;
   /**
+   * For a page that shows the space outside any session (a project's Home): Reply keeps the page
+   * and opens the space session's composer, this component, over the space.
+   */
+  hostedComposer?: HostedSpaceComposer;
+  /**
    * Kept running off screen by the frame cache, to show again later. Its polls wait, and
    * nothing of it shows over the page the viewer is on.
    */
@@ -502,6 +512,19 @@ function newMount(): FrameMount {
  * Runs a space's published HTML in a sandboxed frame (or the host's own frame) and answers its
  * SDK calls over one MessagePort per frame document.
  */
+/**
+ * Whether the frame's page is off screen to it: parked, or on a surface that does not show it now.
+ * A caller that does not say (a template preview) leaves it on screen.
+ */
+/** Whether the browser tab is in the background, which parks the space's update socket too. */
+function documentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
+function frameOffScreen(parked: boolean, ticketsActive: boolean | undefined): boolean {
+  return parked || ticketsActive === false;
+}
+
 export function SpaceFrame({
   app,
   content,
@@ -513,7 +536,8 @@ export function SpaceFrame({
   commentsStacked = false,
   ticketsProject,
   ticketsViewerId = null,
-  ticketsActive = false,
+  ticketsActive,
+  hostedComposer,
   parked = false,
   onStopped,
   onStarted,
@@ -528,6 +552,7 @@ export function SpaceFrame({
   const frameWindowRef = useRef<Window | null>(null);
   const pendingHelloRef = useRef<unknown>(undefined);
   const bridgeRef = useRef<SpaceBridge | null>(null);
+  const pushRef = useRef<SpacePushSubscription | null>(null);
   // A document gets one port. A later load is a reload or a navigation away, which gets a fresh
   // document and nonce, so a page the frame navigated to can never take over the port.
   const handshakeDoneRef = useRef(false);
@@ -558,6 +583,8 @@ export function SpaceFrame({
   );
 
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
+  // `ticketsProject` is set only on a Factory project's Home tab, the one place that routes a
+  // space's actions to the project's router session (the server checks the link).
   const latestRef = useRef({
     app,
     content,
@@ -567,6 +594,8 @@ export function SpaceFrame({
     ticketsProject,
     ticketsViewerId,
     ticketsActive,
+    homeProjectId: ticketsProject?.id,
+    hostedComposer,
   });
   latestRef.current = {
     app,
@@ -577,6 +606,8 @@ export function SpaceFrame({
     ticketsProject,
     ticketsViewerId,
     ticketsActive,
+    homeProjectId: ticketsProject?.id,
+    hostedComposer,
   };
   const onStoppedRef = useRef(onStopped);
   onStoppedRef.current = onStopped;
@@ -584,6 +615,18 @@ export function SpaceFrame({
   onStartedRef.current = onStarted;
   // Aborted when the frame is parked, and replaced for the next time it shows.
   const leavingRef = useRef(new AbortController());
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  // Counts the times the page stopped showing the space, so a Reply started before ends.
+  const hiddenCountRef = useRef(0);
+  useEffect(() => {
+    if (ticketsActive === false) hiddenCountRef.current += 1;
+  }, [ticketsActive]);
 
   // Errors this mount reports to the server, checked and throttled. A new mount gets a new
   // reporter (see the effect below); a preview reports nothing.
@@ -729,6 +772,7 @@ export function SpaceFrame({
           goTo,
           latestRef.current.sessionId,
           whileShown.signal,
+          latestRef.current.homeProjectId,
         );
       } finally {
         signal.removeEventListener("abort", stop);
@@ -765,6 +809,14 @@ export function SpaceFrame({
         return;
       }
       const current = latestRef.current.app;
+      // Leaving the page (parked, hidden, or gone) ends what a Reply would open over it.
+      const leaving = leavingRef.current;
+      const hidden = hiddenCountRef.current;
+      const wanted = () =>
+        mountedRef.current &&
+        !leaving.signal.aborted &&
+        !frameOffScreen(parkedRef.current, latestRef.current.ticketsActive) &&
+        hiddenCountRef.current === hidden;
       void quoteInSpaceSession(
         current,
         kind,
@@ -772,6 +824,7 @@ export function SpaceFrame({
         goTo,
         latestRef.current.sessionId,
         selection.rect,
+        { replyInPlace: latestRef.current.hostedComposer !== undefined, wanted },
       ).catch(() => undefined);
     },
     [goTo, selection],
@@ -1239,6 +1292,7 @@ export function SpaceFrame({
       const latest = latestRef.current;
       const context: SpaceInitContext = {
         protocol: SPACE_PROTOCOL_VERSION,
+        hidden: frameOffScreen(parkedRef.current, latest.ticketsActive),
         theme: currentSpaceTheme(),
         app: { id: latest.app.id, name: latest.app.name },
         revisionId: latest.content.revision_id,
@@ -1295,6 +1349,8 @@ export function SpaceFrame({
         port: channel.port1,
         context: cachedReads.length > 0 ? { ...context, cachedReads } : context,
         watchCache,
+        // The push subscription covers each collection the frame watches, so it can reconcile it.
+        onWatchRead: (collection, limit) => pushRef.current?.watchCollection(collection, limit),
         callRpc: (method: SpaceMethod, params: Record<string, unknown>, signal: AbortSignal) =>
           preview
             ? previewRpc(method, params)
@@ -1377,7 +1433,34 @@ export function SpaceFrame({
           }
         },
       });
+      // Push delivers this space's changes once live. Until then, or with no owner key, the frame polls.
+      pushRef.current?.release();
+      pushRef.current = preview
+        ? null
+        : subscribeSpacePush(
+            latest.app.id,
+            {
+              revisionId: latest.content.revision_id,
+              hidden: frameOffScreen(parkedRef.current, latest.ticketsActive) || documentHidden(),
+            },
+            {
+              onFrame: (frame) => {
+                const bridge = bridgeRef.current;
+                if (!bridge) return;
+                if (frame.kind === "snapshot") {
+                  bridge.deliverSnapshot(frame.collections, frame.partial);
+                } else if (frame.kind === "changed") {
+                  bridge.deliverChanges(Object.keys(frame.changed), false, frame.changed);
+                } else if (frame.kind === "resync") {
+                  bridge.deliverChanges([], true);
+                }
+              },
+              onLive: (live) => bridgeRef.current?.setPushLive(live),
+            },
+          );
       onStartedRef.current?.();
+      // The context carries the same visibility; this keeps the polls waiting while it is off screen.
+      bridgeRef.current.setHidden(frameOffScreen(parkedRef.current, latest.ticketsActive));
       if (!preview) {
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
         noteSpaceFrameConnected(latest.app.id);
@@ -1411,6 +1494,8 @@ export function SpaceFrame({
   const stopLeavingFrame = useCallback(() => {
     bridgeRef.current?.dispose();
     bridgeRef.current = null;
+    pushRef.current?.release();
+    pushRef.current = null;
     // A reloaded space asks again before it reads the viewer's sessions or tickets.
     sessionsAccessRef.current = null;
     setSessionsAccess(null);
@@ -1530,17 +1615,31 @@ export function SpaceFrame({
       pendingHelloRef.current = undefined;
       bridgeRef.current?.dispose();
       bridgeRef.current = null;
+      pushRef.current?.release();
+      pushRef.current = null;
     },
     [],
   );
 
+  // Off-screen frames pause SDK polls; parked frames also refuse calls.
+  const offScreen = frameOffScreen(parked, ticketsActive);
+  useEffect(() => {
+    bridgeRef.current?.setHidden(offScreen);
+    pushRef.current?.setHidden(offScreen || documentHidden());
+  }, [offScreen]);
+  // A backgrounded tab parks the update socket as an off-screen frame does.
+  useEffect(() => {
+    const onVisibilityChange = () => pushRef.current?.setHidden(offScreen || documentHidden());
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [offScreen]);
   // Parked, the frame's polls wait and what it showed over the page closes. Shown again while
   // connected, it counts as a frame of its space coming up, for a page waiting for one.
   const wasParkedRef = useRef(parked);
   useEffect(() => {
     const wasParked = wasParkedRef.current;
     wasParkedRef.current = parked;
-    bridgeRef.current?.setHidden(parked);
+    bridgeRef.current?.setParked(parked);
     if (parked) {
       leavingRef.current.abort();
       leavingRef.current = new AbortController();
@@ -1565,6 +1664,14 @@ export function SpaceFrame({
     >
       {sessionId !== undefined && !preview && !parked && (
         <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
+      )}
+      {sessionId === undefined && hostedComposer !== undefined && !preview && !parked && (
+        <HostedSpaceComposerPopover
+          spaceId={app.id}
+          areaRef={frameHostRef}
+          Composer={hostedComposer}
+          active={ticketsActive !== false}
+        />
       )}
       {/* A parked frame fetches nothing: its sessions' prompts load again once it shows. */}
       {pendingInputActive && !preview && !parked && sidebar && (
@@ -1673,7 +1780,7 @@ export function SpaceFrame({
       )}
       <Dialog
         // Away from a Home space's Home tab, or while parked, the question waits, as a session's does.
-        open={ticketsAccess !== null && !parked && ticketsActive}
+        open={ticketsAccess !== null && !parked && ticketsActive === true}
         onOpenChange={(open) => !open && settleTicketsAccess(false)}
       >
         <DialogContent

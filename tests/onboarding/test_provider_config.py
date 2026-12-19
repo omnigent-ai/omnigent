@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -115,6 +117,15 @@ def test_resolve_secret_env_ref_accepts_omnigent_prefixed_alias(
 
     assert resolve_secret("env:ANTHROPIC_API_KEY") == "sk-ant-prefixed"
     assert resolve_secret("$ANTHROPIC_API_KEY") == "sk-ant-prefixed"
+
+
+def test_provider_config_import_leaves_spec_stack_unloaded() -> None:
+    """``omnigent --help`` imports this module, so it must not load the spec stack."""
+    module = "omnigent.onboarding.provider_config"
+    probe = f"import sys, {module}; print('omnigent.spec' in sys.modules)"
+    command = [sys.executable, "-c", probe]
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "False"
 
 
 def test_default_provider_for_pi_skips_subscription_defaults() -> None:

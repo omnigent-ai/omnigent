@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import logging
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -104,9 +105,15 @@ class _FakeChrome:
         self.detached: set[str] = set()
         self._attached = 0
         self.history: dict[str, Any] = _HISTORY
+        # Answers Runtime.evaluate with its params' result, like a page running the expression.
+        self.evaluate: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+        self._worlds = 0
         self._outbox: asyncio.Queue[str] = asyncio.Queue()
 
     def _result(self, method: str) -> dict[str, Any]:
+        if method == "Page.createIsolatedWorld":
+            self._worlds += 1
+            return {"executionContextId": 100 + self._worlds}
         if method == "Target.getTargets":
             return {"targetInfos": self.targets}
         if method == "Target.createTarget":
@@ -144,7 +151,16 @@ class _FakeChrome:
         else:
             if command["method"] == "Target.closeTarget":
                 self.closed.add(command["params"]["targetId"])
-            reply["result"] = self._result(command["method"])
+            answer = (
+                self.evaluate(command["params"])
+                if command["method"] == "Runtime.evaluate" and self.evaluate is not None
+                else self._result(command["method"])
+            )
+            # An evaluation Chrome refuses, as in a context that's gone, answers with its error.
+            if "error" in answer:
+                reply["error"] = answer["error"]
+            else:
+                reply["result"] = answer
         # Chrome acts on a command when it gets it; only its reply may be late.
         if "result" in reply:
             self._accept(command, reply["result"])
@@ -506,6 +522,7 @@ async def test_session_attaches_to_the_first_page_and_reports_its_state() -> Non
             "read_only": False,
             "tab_controls": True,
             "tab_requests": True,
+            "design_ops": ["hit_test", "react"],
             "opened_requests": {},
             "failed_requests": [],
         }
@@ -597,6 +614,20 @@ async def test_a_refused_tab_returns_once_it_shows_another_page() -> None:
     await _settle()
     assert _attached_targets(chrome) == ["new-tab", "page-1", "new-tab"]
     assert viewer.of_type("state")[-1]["tab_id"] == "new-tab"
+    await _finish(viewer, task)
+
+
+async def test_state_says_whether_a_page_opened_the_shown_tab() -> None:
+    # A page's window.open("") pop-up stays at about:blank, whatever it writes into it.
+    pop_up = {"targetId": "pop-up", "type": "page", "url": "about:blank", "openerId": "page-1"}
+    chrome = _FakeChrome(targets=[_PAGE, pop_up])
+    viewer, task = await _start(chrome)
+    assert viewer.of_type("state")[-1]["opened_by_page"] is False
+
+    viewer.say(type="select_tab", id="pop-up")
+    await poll_until_async(lambda: viewer.of_type("state")[-1]["tab_id"] == "pop-up", timeout_s=5)
+
+    assert viewer.of_type("state")[-1]["opened_by_page"] is True
     await _finish(viewer, task)
 
 
@@ -1506,6 +1537,7 @@ async def test_read_only_viewer_gets_frames_but_cannot_drive() -> None:
     viewer.say(type="resize", width=900, height=600)
     viewer.say(type="new_tab")
     viewer.say(type="close_tab", id="page-1")
+    viewer.say(type="design", id="d1", op="hit_test", x=5, y=6)
     chrome.emit("Page.screencastFrame", _screencast_frame())
     await _settle()
     # Its density caps its own frames, without resizing the page.
@@ -1523,7 +1555,9 @@ async def test_read_only_viewer_gets_frames_but_cannot_drive() -> None:
         }
     ]
     assert len(viewer.frames) == 1
+    assert viewer.of_type("design_result") == []
     for method in (
+        "Page.createIsolatedWorld",
         "Input.dispatchMouseEvent",
         "Page.navigate",
         "Emulation.setDeviceMetricsOverride",
@@ -2208,6 +2242,72 @@ def _picker(viewer: _FakeViewer) -> list[str]:
     return [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]]
 
 
+@contextlib.asynccontextmanager
+async def _explained_report_wait(chrome: _FakeChrome) -> AsyncIterator[None]:
+    """On a timeout, say whether the bridge's tab watch ran and how long the loop froze."""
+    loop = asyncio.get_running_loop()
+    # Held from the start: a watch that ends during the wait leaves all_tasks().
+    watches = [task for task in asyncio.all_tasks() if "_watch_owned" in repr(task.get_coro())]
+    longest_gap, last_sample = 0.0, loop.time()
+
+    async def sample_loop() -> None:
+        nonlocal longest_gap, last_sample
+        while True:
+            await asyncio.sleep(0.01)
+            now = loop.time()
+            longest_gap, last_sample = max(longest_gap, now - last_sample), now
+
+    sampler = asyncio.create_task(sample_loop())
+    try:
+        yield
+    except AssertionError as timed_out:
+        # A freeze still running when the wait gives up hasn't reached the sampler yet.
+        stall = max(longest_gap, loop.time() - last_sample)
+        states = [
+            "running"
+            if not task.done()
+            else "cancelled"
+            if task.cancelled()
+            else repr(task.exception())
+            for task in watches
+        ]
+        raise AssertionError(
+            f"{timed_out}: {len(chrome.sent('Page.getNavigationHistory'))} history reads, "
+            f"tab watches {states or 'none'}, longest event-loop stall {stall:.2f}s"
+        ) from timed_out
+    finally:
+        sampler.cancel()
+        await asyncio.gather(sampler, return_exceptions=True)
+
+
+@pytest.mark.parametrize("cause", ["watch_died", "loop_froze_at_the_end"])
+async def test_a_stuck_report_wait_names_its_cause(cause: str) -> None:
+    import time
+
+    async def _watch_owned() -> None:
+        await asyncio.Event().wait()
+
+    watch = asyncio.create_task(_watch_owned())
+    await asyncio.sleep(0)
+    try:
+        with pytest.raises(AssertionError) as failed:
+            async with _explained_report_wait(_FakeChrome()):
+                if cause == "watch_died":
+                    watch.cancel()
+                    await asyncio.gather(watch, return_exceptions=True)
+                else:
+                    time.sleep(0.3)  # the loop is frozen when the wait gives up
+                raise AssertionError("condition not met within 5s")
+    finally:
+        watch.cancel()
+        await asyncio.gather(watch, return_exceptions=True)
+    if cause == "watch_died":
+        assert "tab watches ['cancelled']" in str(failed.value)
+    else:
+        stall = float(str(failed.value).rsplit("stall ", 1)[1].rstrip("s"))
+        assert stall >= 0.3
+
+
 async def test_sessions_on_one_chrome_each_get_their_own_tab_and_picker(tmp_path: Path) -> None:
     state_file = tmp_path / "state.json"
     first_chrome = _FakeChrome(targets=[_PAGE])
@@ -2519,10 +2619,11 @@ async def test_a_tab_recorded_elsewhere_shows_up_while_frames_stream(
     try:
         if first_report == "timed_out":
             # A second report is only tried once the first has timed out.
-            await poll_until_async(
-                lambda: len(chrome.sent("Page.getNavigationHistory")) >= asked_before + 2,
-                timeout_s=5,
-            )
+            async with _explained_report_wait(chrome):
+                await poll_until_async(
+                    lambda: len(chrome.sent("Page.getNavigationHistory")) >= asked_before + 2,
+                    timeout_s=5,
+                )
             assert _picker(viewer) == ["page-1"]
             chrome.unanswered = set()
         await poll_until_async(lambda: _picker(viewer) == ["page-1", "page-2"], timeout_s=5)
@@ -2678,3 +2779,251 @@ async def test_profile_logs_never_carry_the_page_url(caplog: pytest.LogCaptureFi
 
     assert viewer.of_type("profile")[-1]["status"] == "needs_setup"
     assert "sso.example.com" not in caplog.text
+
+
+_HIT = json.dumps(
+    {
+        "element": {"tag": "button", "text": "Save"},
+        "rect": {"x": 10, "y": 20, "width": 80, "height": 24},
+        "key": "e1",
+    }
+)
+
+
+_COMPONENTS = json.dumps({"components": ["SaveButton", "Toolbar"]})
+
+
+class _DesignPage:
+    """Runtime.evaluate as the shown page's worlds answer the design tools' scripts."""
+
+    def __init__(self, answer: str = _HIT) -> None:
+        self.answer = answer
+        # Contexts whose document is gone; Chrome refuses expressions in them.
+        self.gone: set[int] = set()
+        self.loaded: set[int] = set()
+        # What ran in the page's own world (no context).
+        self.main_world: list[str] = []
+
+    def __call__(self, params: dict[str, Any]) -> dict[str, Any]:
+        context, expression = params.get("contextId"), params["expression"]
+        if context is None:
+            self.main_world.append(expression)
+            return {"result": {"type": "undefined"}}
+        if context in self.gone:
+            return {"error": {"message": "Cannot find context with specified id"}}
+        if "globalThis.__omnigentDesignScripts =" in expression:
+            self.loaded.add(context)
+            return {"result": {"type": "undefined"}}
+        if expression == "__omnigentDesignScripts.componentProbe":
+            return {"result": {"type": "string", "value": "/* probe */"}}
+        if expression.startswith("__omnigentDesignScripts."):
+            assert context in self.loaded, "built before the builders were loaded"
+            return {"result": {"type": "string", "value": f"/* built */ {expression}"}}
+        assert expression.startswith("/* built */"), expression
+        if "components(" in expression:
+            return {"result": {"type": "string", "value": _COMPONENTS}}
+        return {"result": {"type": "string", "value": self.answer}}
+
+
+def _hit_with_key(key: str) -> str:
+    return json.dumps({**json.loads(_HIT), "key": key}, separators=(",", ":"))
+
+
+def _evaluations(chrome: _FakeChrome) -> list[tuple[int | None, str]]:
+    return [
+        (call.get("contextId"), call["expression"]) for call in chrome.sent("Runtime.evaluate")
+    ]
+
+
+async def _design_results(viewer: _FakeViewer, count: int) -> list[dict[str, Any]]:
+    await poll_until_async(lambda: len(viewer.of_type("design_result")) >= count, timeout_s=2)
+    return viewer.of_type("design_result")
+
+
+async def test_a_hit_test_runs_the_desktops_script_in_an_isolated_world_of_the_shown_tab() -> None:
+    chrome = _FakeChrome()
+    chrome.evaluate = page = _DesignPage()
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="design", id="d1", op="hit_test", x=12, y=34.5)
+    viewer.say(type="design", id="d2", op="hit_test", x=1, y=2)
+    results = await _design_results(viewer, 2)
+
+    # Its key is the document's: another document's e1 is another element.
+    assert results == [
+        {"type": "design_result", "id": "d1", "result": _hit_with_key("1-e1")},
+        {"type": "design_result", "id": "d2", "result": _hit_with_key("1-e1")},
+    ]
+    # One world for the document, with the builders loaded once; every script runs in it.
+    assert chrome.sent("Page.createIsolatedWorld") == [
+        {"frameId": "main-frame", "worldName": "omnigent-design-tools"}
+    ]
+    assert page.loaded == {101}
+    built = [expression for _context, expression in _evaluations(chrome)[1:]]
+    assert built[0] == "__omnigentDesignScripts.hitTest(12.0, 34.5)"
+    assert {context for context, _expression in _evaluations(chrome)} == {101}
+    # Chrome itself stops a script still running at the deadline.
+    assert {call["timeout"] for call in chrome.sent("Runtime.evaluate")} == {2000}
+    await _finish(viewer, task)
+
+
+async def test_a_navigation_takes_the_design_world_and_its_keys_with_it() -> None:
+    chrome = _FakeChrome()
+    chrome.evaluate = page = _DesignPage()
+    viewer, task = await _start(chrome)
+    viewer.say(type="design", id="d1", op="hit_test", x=1, y=2)
+    await _design_results(viewer, 1)
+
+    chrome.navigate()
+    await _settle()
+    viewer.say(type="design", id="d2", op="hit_test", x=1, y=2)
+    await _design_results(viewer, 2)
+
+    assert len(chrome.sent("Page.createIsolatedWorld")) == 2
+    assert page.loaded == {101, 102}
+    assert viewer.of_type("design_result")[-1]["result"] == _hit_with_key("2-e1")
+    await _finish(viewer, task)
+
+
+async def test_a_design_world_chrome_dropped_is_made_again_once() -> None:
+    chrome = _FakeChrome()
+    chrome.evaluate = page = _DesignPage()
+    viewer, task = await _start(chrome)
+    viewer.say(type="design", id="d1", op="hit_test", x=1, y=2)
+    await _design_results(viewer, 1)
+
+    # The document went without a navigation event reaching the runner first.
+    page.gone.add(101)
+    viewer.say(type="design", id="d2", op="hit_test", x=1, y=2)
+    results = await _design_results(viewer, 2)
+
+    assert results[-1] == {"type": "design_result", "id": "d2", "result": _hit_with_key("2-e1")}
+    assert len(chrome.sent("Page.createIsolatedWorld")) == 2
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "error"),
+    [
+        ({"op": "hit_test", "x": "1", "y": 2}, "That isn't a point on the page."),
+        ({"op": "hit_test", "x": 1, "y": float("inf")}, "That isn't a point on the page."),
+        ({"op": "hit_test", "x": True, "y": 2}, "That isn't a point on the page."),
+        ({"op": "run_script", "x": 1, "y": 2}, "This runner doesn't know that design operation."),
+    ],
+)
+async def test_a_design_request_the_runner_cant_do_says_why(
+    request_fields: dict[str, Any], error: str
+) -> None:
+    chrome = _FakeChrome()
+    chrome.evaluate = _DesignPage()
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="design", id="d1", **request_fields)
+    # No usable id: nothing can be answered.
+    viewer.say(type="design", id="not an id", op="hit_test", x=1, y=2)
+    results = await _design_results(viewer, 1)
+    await _settle()
+
+    assert results == [{"type": "design_result", "id": "d1", "error": error}]
+    assert chrome.sent("Runtime.evaluate") == []
+    await _finish(viewer, task)
+
+
+async def test_a_page_answer_too_large_to_be_a_hit_isnt_passed_on() -> None:
+    chrome = _FakeChrome()
+    chrome.evaluate = _DesignPage(answer="x" * (16 * 1024 + 1))
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="design", id="d1", op="hit_test", x=1, y=2)
+
+    assert await _design_results(viewer, 1) == [
+        {"type": "design_result", "id": "d1", "error": "The page's answer wasn't usable."}
+    ]
+    await _finish(viewer, task)
+
+
+async def test_a_stuck_page_answers_its_design_requests_late_without_holding_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_DESIGN_DEADLINE_S", 0.2)
+    chrome = _FakeChrome()
+    # Paused at a breakpoint: nothing it's asked to evaluate answers.
+    chrome.unanswered = {"Runtime.evaluate"}
+    viewer, task = await _start(chrome)
+
+    for index in range(5):
+        viewer.say(type="design", id=f"d{index}", op="hit_test", x=1, y=2)
+    viewer.say(type="mouse", event="move", x=5, y=6, button="none")
+    await poll_until_async(lambda: chrome.sent("Input.dispatchMouseEvent"), timeout_s=2)
+    results = await _design_results(viewer, 5)
+
+    # Past the few that may run at once, a request is refused rather than queued.
+    assert results[0] == {
+        "type": "design_result",
+        "id": "d4",
+        "error": "Too many requests at once.",
+    }
+    assert sorted(result["id"] for result in results[1:]) == ["d0", "d1", "d2", "d3"]
+    assert {result.get("error") for result in results[1:]} == {"The page didn't answer in time."}
+    await _finish(viewer, task)
+
+
+async def test_component_names_come_from_the_pages_own_world_once_it_is_asked() -> None:
+    chrome = _FakeChrome()
+    chrome.evaluate = page = _DesignPage()
+    viewer, task = await _start(chrome)
+    viewer.say(type="design", id="d1", op="hit_test", x=1, y=2)
+    await _design_results(viewer, 1)
+    # Hovering alone adds nothing to the page's own world.
+    assert page.main_world == []
+
+    viewer.say(type="design", id="d2", op="react", key="1-e1")
+    viewer.say(type="design", id="d3", op="react", key="1-e1")
+    results = await _design_results(viewer, 3)
+
+    assert results[1:] == [
+        {"type": "design_result", "id": "d2", "result": _COMPONENTS},
+        {"type": "design_result", "id": "d3", "result": _COMPONENTS},
+    ]
+    # The listener goes into the page's own world once per document; the lookups run in the
+    # tools' world, for the element the world keyed.
+    assert page.main_world == ["/* probe */"]
+    assert '__omnigentDesignScripts.components("e1")' in [
+        expression for _context, expression in _evaluations(chrome)
+    ]
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize("key", ["2-e1", "e1", "1-e1; alert(1)", "1-x1", 7])
+async def test_component_names_are_only_for_an_element_of_the_document_shown(key: object) -> None:
+    chrome = _FakeChrome()
+    chrome.evaluate = page = _DesignPage()
+    viewer, task = await _start(chrome)
+    viewer.say(type="design", id="d1", op="hit_test", x=1, y=2)
+    await _design_results(viewer, 1)
+
+    viewer.say(type="design", id="d2", op="react", key=key)
+    result = (await _design_results(viewer, 2))[-1]
+
+    if isinstance(key, str):
+        assert result == {"type": "design_result", "id": "d2", "result": "null"}
+    else:
+        assert result["error"] == "That isn't an element on the page."
+    assert page.main_world == []
+    await _finish(viewer, task)
+
+
+async def test_a_navigation_leaves_the_last_documents_keys_naming_nothing() -> None:
+    chrome = _FakeChrome()
+    chrome.evaluate = page = _DesignPage()
+    viewer, task = await _start(chrome)
+    viewer.say(type="design", id="d1", op="hit_test", x=1, y=2)
+    await _design_results(viewer, 1)
+
+    chrome.navigate()
+    await _settle()
+    viewer.say(type="design", id="d2", op="react", key="1-e1")
+
+    assert (await _design_results(viewer, 2))[-1]["result"] == "null"
+    assert page.main_world == []
+    await _finish(viewer, task)

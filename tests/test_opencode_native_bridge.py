@@ -6,6 +6,9 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import threading
 from pathlib import Path
 
@@ -35,6 +38,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     write_relay_bridge_config,
     xdg_config_home_for_bridge_dir,
     xdg_data_home_for_bridge_dir,
+    xdg_state_home_for_bridge_dir,
 )
 from tests._helpers.native_bridge import write_dead_owner_marker
 
@@ -63,6 +67,7 @@ def test_prepare_bridge_dir_creates_xdg_roots(bridge_dir: Path) -> None:
     assert bridge_dir.is_dir()
     assert xdg_data_home_for_bridge_dir(bridge_dir).is_dir()
     assert xdg_config_home_for_bridge_dir(bridge_dir).is_dir()
+    assert xdg_state_home_for_bridge_dir(bridge_dir).is_dir()
     # 0700 perms on the bridge dir.
     assert (os.stat(bridge_dir).st_mode & 0o777) == 0o700
 
@@ -777,6 +782,28 @@ def test_snapshot_opencode_database_copies_any_source_path(tmp_path: Path) -> No
         claim = conn.execute("SELECT time_suspended FROM session_v2").fetchone()[0]
     conn.close()
     assert claim is not None, "the user's live store must never be modified"
+
+
+def test_snapshot_skips_the_copy_without_sqlite(tmp_path: Path) -> None:
+    """The bridge imports on a Python without ``_sqlite3``; the snapshot reports no copy."""
+    source = tmp_path / "opencode.db"
+    source.write_text("not a db", encoding="utf-8")
+    dest_dir = tmp_path / "import-bridge"
+    script = textwrap.dedent(
+        f"""
+        import sys
+        sys.modules["_sqlite3"] = None  # import _sqlite3 -> ImportError
+        from pathlib import Path
+        from omnigent.harnesses.opencode_native.bridge import snapshot_opencode_database
+        assert snapshot_opencode_database(Path({str(source)!r}), Path({str(dest_dir)!r})) is False
+        print("ok")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300, check=False
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert result.stdout.strip().endswith("ok")
 
 
 def test_snapshot_opencode_database_source_path_with_uri_special_chars(tmp_path: Path) -> None:

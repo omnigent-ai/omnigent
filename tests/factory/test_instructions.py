@@ -8,6 +8,7 @@ the owner, so text that spells a wrapper tag in any form can't open a second blo
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import uuid
 from collections.abc import Iterator
@@ -352,6 +353,56 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
 
 
+async def test_only_the_lead_is_offered_setup_project_and_only_while_beta_is_open(
+    db_uri: str,
+    runtime: FactoryRuntime,
+    flag: dict[str, bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id, plain_project_id = _project(db_uri), _project(db_uri, opted_in=False)
+    reviewer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=None, name="Reviewer", instructions="Review every PR."
+    )
+    provider = FactoryInstructionsProvider(runtime)
+    monkeypatch.setattr(session_instructions, "_providers", [provider])
+
+    async def offered(session: Conversation) -> object:
+        session = dataclasses.replace(session, agent_id="agent_instr")
+        payload = build_runner_session_init_payload(session, server_version="1.0")
+        sent = await session_instructions.with_session_instructions(payload, session)
+        return sent[SESSION_INIT_PAYLOAD_KEY]["session_skills"]  # type: ignore[index]
+
+    lead = _session(project_id, LEAD_IDENTITY_UUID)
+    assert await offered(lead) == ["setup-project"]
+    assert await offered(_session(project_id, reviewer.id)) == []
+    assert await offered(_session(project_id)) == []
+    # The Lead's label on a project without Factory, or on a session in no project.
+    assert await offered(_session(plain_project_id, LEAD_IDENTITY_UUID)) == []
+    assert await offered(dataclasses.replace(lead, project_id=None)) == []
+
+    # Mandate proposals need beta storage, and the flag turns Factory off at once.
+    monkeypatch.setattr(runtime, "_beta_ready", lambda: False)
+    assert await offered(lead) == []
+    monkeypatch.setattr(runtime, "_beta_ready", None)
+    flag["on"] = False
+    assert await offered(lead) == []
+
+
+def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
+    db_uri: str, runtime: FactoryRuntime
+) -> None:
+    """The skill menu asks with no cached gate, so its one check reads each row once."""
+    lead = _session(_project(db_uri), LEAD_IDENTITY_UUID)
+
+    with recorded_statements(db_uri) as statements:
+        offered = FactoryInstructionsProvider(runtime).current_skills(lead)
+
+    assert offered == {"setup-project"}
+    reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert sum("FROM projects" in statement for statement in reads) == 1
+    assert sum("FROM project_identities" in statement for statement in reads) == 1
+
+
 HOME_SPACE_HEADING = "## Home space"
 
 
@@ -372,7 +423,11 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
 
     on = _home_space_provider(runtime, spaces_on=True).current_instructions(lead)
     assert on is not None and on.count(HOME_SPACE_HEADING) == 1
-    assert 'overview", so you can tell it' in on and "ask the owner to link it" in on
+    assert 'overview", so you can tell it' in on
+    # The Lead links it itself, replies briefly, and falls back to the menu only on refusal.
+    assert "link it yourself with `omnigent_factory__home_space_set`" in on
+    assert "one short sentence" in on and "ask the owner to link it" not in on
+    assert "If the tool refuses, tell the owner in one sentence" in on
 
     runtime.settings.update(
         project_id, actor_user_id=owner_id, changes={"home_space_id": "project-overview"}
@@ -380,6 +435,9 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
     linked = _home_space_provider(runtime, spaces_on=True).current_instructions(lead)
     assert linked is not None and "`project-overview`" in linked
     assert "Keep it current" in linked and 'overview", so you can tell it' not in linked
+    assert "Prefer that to replacing it" in linked
+    assert "only when the owner asks or you rebuild the page" in linked
+    assert "Never delete it" in linked
 
 
 def test_a_shared_project_gets_no_home_space_text_from_the_lead(
