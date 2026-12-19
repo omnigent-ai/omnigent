@@ -403,7 +403,10 @@
     var matching = items.filter(function (item) { return !params.stageId || item.stageId === params.stageId; });
     var start = params.cursor ? Number(params.cursor) : 0;
     var limits = state.contract.bootstrapConfig.limits;
-    var limit = Math.min(params.limit == null ? limits.defaultTicketListLimit : params.limit, limits.maxTicketListLimit);
+    var limit = params.limit == null ? limits.defaultTicketListLimit : params.limit;
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > limits.maxTicketListLimit) {
+      return failure('INVALID_ARGUMENT', '"limit" must be an integer from 1 to ' + limits.maxTicketListLimit);
+    }
     var next = start + limit < matching.length ? String(start + limit) : null;
     var page = matching.slice(start, start + limit).map(function (item) {
       var out = clone(item);

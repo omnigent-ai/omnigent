@@ -111,8 +111,9 @@ A JSON object. Every field is optional; defaults in brackets.
   replaces it. A plain name caches the default page (100 records). To cache a watch that asks for
   another limit, give `{"collection": "...", "limit": N}`; the SDK serves a cached read only to a
   watch with the same limit.
-- `tickets`: `{"stages": [{"id", "name", "outcome"}], "items": [...]}`, which turns on `client.tickets`
-  (`canRead`). Each item has `stageId`, `title` and optionally `id`, `number`, `needsInput`,
+- `tickets`: `{"stages": [{"id", "name", "outcome"}], "items": [...]}`. By default it makes tickets
+  available; `client.tickets.canRead` also needs `tickets.read` in the seed's `capabilities` (and the published
+  revision needs that capability too). Each item has `stageId`, `title` and optionally `id`, `number`, `needsInput`,
   `assignee` (`{"id", "name"}`), `ownedByViewer` and `updatedAgoSeconds` (age, so the page's
   "2 h ago" stays stable) and `createdAgoSeconds` (creation order; seed order stands in for it).
   Counts and pages come from the items, newest created first like the server, at most 50 a page. Also
@@ -120,6 +121,19 @@ A JSON object. Every field is optional; defaults in brackets.
   `ticketConsent: "denied"` (reads fail `PERMISSION_DENIED`) and `hidden: true` (the space starts off
   screen).
 - `sessions`, `pendingInput`: arrays the session calls return. Shapes as in `sdk.md`.
+
+For example, a seed for a ticket-reading page can contain the following. Include any other
+capabilities the page needs too: this list replaces the defaults.
+
+```json
+{
+  "capabilities": ["tickets.read"],
+  "tickets": {
+    "stages": [{"id": "open", "name": "Open"}],
+    "items": [{"stageId": "open", "title": "Sample task"}]
+  }
+}
+```
 
 Use made-up values only: never the person's real records, and never anything copied from a
 published space. The preview is for checking the page, not for data.

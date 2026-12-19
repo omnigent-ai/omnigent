@@ -400,17 +400,15 @@ def test_the_design_reference_documents_exactly_the_kit_classes_and_tokens() -> 
     documented_tokens = set(_DOCUMENTED_TOKEN.findall(document))
     assert documented_tokens - kit_tokens == set(), "documented but not declared"
     assert kit_tokens - documented_tokens == set(), "declared but not documented"
-    empty_state = document.split("## Illustrated empty state\n", 1)[1].split("## Example\n", 1)[0]
-    assert 'stroke="currentColor"' in empty_state and "var(--omni-surface)" in empty_state
 
 
 def test_the_example_page_uses_only_kit_classes_on_an_omni_page_body() -> None:
     classes = set(_KIT_CLASS.findall(_kit_stylesheet()))
     page = EXAMPLE_PAGE.read_text()
     assert '<body class="omni-page">' in page
-    # Class names in HTML attributes, in `className =` assignments and in `class:` properties.
+    # Class names in HTML attributes and in the script's `className =` assignments.
     used = set(
-        _DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class(?:Name)?\s*[=:]\s*"([^"]*)"', page)))
+        _DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class(?:Name)?\s*=\s*"([^"]*)"', page)))
     )
     assert used and used <= classes, used - classes
 

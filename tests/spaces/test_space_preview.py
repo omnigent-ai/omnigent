@@ -1074,10 +1074,15 @@ def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Pat
         tmp_path,
         [
             {"request": {"method": "tickets.v1.list"}},
+            {"request": {"method": "tickets.v1.list", "params": {"limit": 10}}},
             {"request": {"method": "tickets.v1.list", "params": {"limit": 11}}},
+            {"request": {"method": "tickets.v1.list", "params": {"limit": 0}}},
+            {"request": {"method": "tickets.v1.list", "params": {"limit": 1.5}}},
+            {"request": {"method": "tickets.v1.list", "params": {"limit": "10"}}},
         ],
         seed,
         contract,
     )["responses"]
-    assert [len(response["result"]["items"]) for response in limited] == [7, 10]
-    assert [response["result"]["nextCursor"] for response in limited] == ["7", "10"]
+    assert [len(response["result"]["items"]) for response in limited[:2]] == [7, 10]
+    assert [response["result"]["nextCursor"] for response in limited[:2]] == ["7", "10"]
+    assert all(response["error"]["code"] == "INVALID_ARGUMENT" for response in limited[2:])
