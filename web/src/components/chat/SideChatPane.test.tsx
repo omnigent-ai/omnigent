@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { useSharedSessionDraft } from "@/grid/sharedSessionDraft";
 import { createPortal } from "react-dom";
-import { StrictMode } from "react";
+import { createRef, StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -58,6 +58,12 @@ import {
 } from "@/components/BrowserPane/designTools/core/designOutbox";
 import { queueSpaceComposerQuote, resetSpaceComposerQuotes } from "@/lib/spaceComposerQuotes";
 import { FactoryHomeSpaceComposer } from "@/projectHome/FactoryHomeSpaceComposer";
+import {
+  openSpaceComposerDock,
+  resetSpaceComposerDock,
+  useSpaceComposerDock,
+} from "@/lib/spaceComposerDock";
+import { HostedSpaceComposerPopover } from "@/spaces/host/SpaceComposerPopover";
 import { SideChatPane } from "./SideChatPane";
 
 vi.mock("@/store/chatStore", async (importOriginal) => ({
@@ -3968,57 +3974,122 @@ describe("Send to main chat", () => {
   });
 });
 
-it("keeps a failed send from a project Home's Reply composer when another Reply arrives meanwhile", async () => {
-  onTestFinished(resetSpaceComposerQuotes);
+it.each([
+  ["nothing", ""],
+  ["a space", " "],
+])(
+  "keeps a failed send from a project Home's Reply composer when another Reply arrives meanwhile, after %s typed",
+  async (_typed, typedBefore) => {
+    onTestFinished(resetSpaceComposerQuotes);
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({ sessionStatus: "idle", abortController: new AbortController() });
+    useChatStore.setState({ send: initialStoreState.send });
+    let rejectPost: (error: Error) => void = () => {};
+    vi.spyOn(sessionsApi, "postEvent").mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPost = reject;
+        }),
+    );
+    renderPane(
+      <FactoryHomeSpaceComposer sessionId={childId} onSent={vi.fn()} onSubmission={vi.fn()} />,
+    );
+    const input = screen.getByTestId("side-chat-input");
+    fireEvent.change(input, { target: { value: "Ship it" } });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledOnce());
+    expect(input).toHaveValue("");
+
+    // A second Reply quotes the space while the first message is still going out.
+    if (typedBefore) fireEvent.change(input, { target: { value: typedBefore } });
+    act(() => queueSpaceComposerQuote(childId, "reply", "Churn fell", "session_panel"));
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+
+    await act(async () => rejectPost(new Error("Network down")));
+    // The failed text is back, with the newer quote after it.
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Reply text before quote 1" })).toHaveValue(
+        typedBefore ? `Ship it\n\n${typedBefore}` : "Ship it",
+      ),
+    );
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+    expect(entry.getState().failedSendDraft).toBeNull();
+    expect(entry.getState().restoredSendDraft).toMatchObject({ text: "Ship it" });
+
+    // The viewer adds a question after the quote; then the first message proves delivered.
+    fireEvent.change(screen.getByTestId("side-chat-input"), { target: { value: "Why?" } });
+    act(() =>
+      entry.setState({
+        restoredSendDraft: { ...entry.getState().restoredSendDraft!, delivered: true },
+      }),
+    );
+    // Its text leaves the draft; the quote, the question and what was typed before stay.
+    const draft = useChatStore.getState().sideChatComposers[childId];
+    expect(draft.quotes?.map((quote) => quote.before)).toEqual([typedBefore]);
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+    expect(screen.getByTestId("side-chat-input")).toHaveValue("Why?");
+
+    const post = vi.mocked(sessionsApi.postEvent).mockReset().mockResolvedValue({ queued: true });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    const sent = JSON.stringify(post.mock.calls[0][1]);
+    expect(sent).toContain("Churn fell");
+    expect(sent).toContain("Why?");
+    expect(sent).not.toContain("Ship it");
+  },
+);
+
+it("reopens a project Home's Reply popover for its own failed upload, not the session panel's", async () => {
+  onTestFinished(resetSpaceComposerDock);
   const entry = conversationRegistry.acquire(childId);
   entry.setState({ sessionStatus: "idle", abortController: new AbortController() });
   useChatStore.setState({ send: initialStoreState.send });
-  let rejectPost: (error: Error) => void = () => {};
-  vi.spyOn(sessionsApi, "postEvent").mockImplementation(
-    () =>
-      new Promise((_resolve, reject) => {
-        rejectPost = reject;
-      }),
+  vi.spyOn(filesApi, "uploadFile").mockRejectedValue(new Error("Upload failed"));
+  vi.spyOn(sessionsApi, "postEvent").mockResolvedValue({ queued: true });
+  const area = createRef<HTMLDivElement>();
+  renderPane(
+    <MemoryRouter>
+      <div ref={area}>
+        <HostedSpaceComposerPopover
+          spaceId="g1"
+          areaRef={area}
+          Composer={FactoryHomeSpaceComposer}
+        />
+      </div>
+      <section aria-label="Session panel">
+        <SideChatPane childId={childId} fullSession />
+      </section>
+    </MemoryRouter>,
   );
-  renderPane(<FactoryHomeSpaceComposer sessionId={childId} onSent={vi.fn()} />);
-  const input = screen.getByTestId("side-chat-input");
-  fireEvent.change(input, { target: { value: "Ship it" } });
-  fireEvent.click(screen.getByTestId("side-chat-send"));
-  await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledOnce());
-  expect(input).toHaveValue("");
+  const attach = (text: string) =>
+    act(() =>
+      useChatStore.getState().updateSideChatComposer(childId, (current) => ({
+        ...current,
+        text,
+        files: [new File(["notes"], "notes.txt", { type: "text/plain" })],
+      })),
+    );
+  const panel = within(screen.getByRole("region", { name: "Session panel" }));
 
-  // A second Reply quotes the space while the first message is still going out.
-  act(() => queueSpaceComposerQuote(childId, "reply", "Churn fell", "session_panel"));
-  expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+  // Reply opens the popover, and the viewer closes it without sending.
+  act(() => openSpaceComposerDock(childId, "g1", null));
+  fireEvent.click(screen.getByRole("button", { name: "Close, keeping the draft" }));
+  expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+  // A message sent from the session's own panel can't upload: that panel shows it, not Home.
+  attach("From the panel");
+  fireEvent.click(panel.getByTestId("side-chat-send"));
+  await waitFor(() => expect(entry.getState().failedUploads).toHaveLength(1));
+  expect(useSpaceComposerDock.getState().open).toBe(false);
+  expect(screen.queryByTestId("space-composer-popover")).toBeNull();
 
-  await act(async () => rejectPost(new Error("Network down")));
-  // The failed text is back, with the newer quote after it.
-  await waitFor(() =>
-    expect(screen.getByRole("textbox", { name: "Reply text before quote 1" })).toHaveValue(
-      "Ship it",
-    ),
+  // One sent from the popover that can't upload opens it again.
+  act(() => openSpaceComposerDock(childId, "g1", null));
+  const popover = within(screen.getByTestId("space-composer-popover"));
+  attach("From Home");
+  fireEvent.click(popover.getByTestId("side-chat-send"));
+  await waitFor(() => expect(entry.getState().failedUploads).toHaveLength(2));
+  await waitFor(() => expect(screen.getByTestId("space-composer-popover")).toBeInTheDocument());
+  expect(within(screen.getByTestId("space-composer-popover")).getByRole("alert")).toHaveTextContent(
+    "Couldn’t send a message",
   );
-  expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
-  expect(entry.getState().failedSendDraft).toBeNull();
-  expect(entry.getState().restoredSendDraft).toMatchObject({ text: "Ship it" });
-
-  // The viewer adds a question after the quote; then the first message proves delivered after all.
-  fireEvent.change(screen.getByTestId("side-chat-input"), { target: { value: "Why?" } });
-  act(() =>
-    entry.setState({
-      restoredSendDraft: { ...entry.getState().restoredSendDraft!, delivered: true },
-    }),
-  );
-  // Its text leaves the draft; the quote and the question stay.
-  expect(screen.queryByRole("textbox", { name: "Reply text before quote 1" })).toBeNull();
-  expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
-  expect(screen.getByTestId("side-chat-input")).toHaveValue("Why?");
-
-  const post = vi.mocked(sessionsApi.postEvent).mockReset().mockResolvedValue({ queued: true });
-  fireEvent.click(screen.getByTestId("side-chat-send"));
-  await waitFor(() => expect(post).toHaveBeenCalledOnce());
-  const sent = JSON.stringify(post.mock.calls[0][1]);
-  expect(sent).toContain("Churn fell");
-  expect(sent).toContain("Why?");
-  expect(sent).not.toContain("Ship it");
 });

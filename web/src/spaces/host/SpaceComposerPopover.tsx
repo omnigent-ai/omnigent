@@ -96,6 +96,8 @@ export type HostedSpaceComposer = ComponentType<{
   sessionId: string;
   /** Called once a message is sent or queued: the popover closes. */
   onSent: () => void;
+  /** Told the stable id of each message it sends, so only its own failures reopen the popover. */
+  onSubmission: (stableId: string) => void;
 }>;
 
 /**
@@ -120,13 +122,25 @@ export function HostedSpaceComposerPopover({
     state.spaceId === spaceId ? state.sessionId : null,
   );
   const open = useSpaceComposerDock((state) => state.open && state.spaceId === spaceId);
-  // Sending closes the popover before the send settles; a failure opens it again, with a notice.
-  // A failed upload waits in the session; a failed text send comes back into the draft.
+  // Sending closes the popover before the send settles; a failure of a message it sent opens it
+  // again, with a notice. A failed upload waits in the session; a failed text send comes back
+  // into the draft. Failures of messages sent elsewhere (the session's own panel) stay there.
+  const ownSends = useRef(new Set<string>());
+  const onSubmission = useCallback((stableId: string) => {
+    ownSends.current.add(stableId);
+  }, []);
   const entry = useConversationEntryState(dockSession);
-  const failures = entry.failedUploads.length;
-  const failedSend = entry.failedSendDraft;
+  const ownUploadFailures = entry.failedUploads
+    .map((upload) => upload.stableId ?? upload.uploadFailure?.stableId)
+    .filter((id): id is string => id !== undefined && ownSends.current.has(id));
+  const uploadFailureKey = ownUploadFailures.join(" ");
+  const failedSend =
+    entry.failedSendDraft?.stableId !== undefined &&
+    ownSends.current.has(entry.failedSendDraft.stableId)
+      ? entry.failedSendDraft
+      : null;
   const restored = entry.restoredSendDraft;
-  const known = useRef({ failures, failedSend, restored });
+  const known = useRef({ uploadFailureKey, failedSend, restored });
   // The failed send the composer hasn't taken yet, to tell whether it put the text back.
   const awaitedSend = useRef<typeof failedSend>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -134,15 +148,17 @@ export function HostedSpaceComposerPopover({
   const [deferred, setDeferred] = useState(false);
   useEffect(() => {
     const before = known.current;
-    known.current = { failures, failedSend, restored };
+    known.current = { uploadFailureKey, failedSend, restored };
     if (dockSession === null) return;
-    let reopen = failures > before.failures;
+    const earlier = new Set(before.uploadFailureKey.split(" "));
+    let reopen =
+      uploadFailureKey !== "" && uploadFailureKey.split(" ").some((id) => !earlier.has(id));
     if (failedSend !== null && before.failedSend === null) {
       awaitedSend.current = failedSend;
       reopen = true;
     }
     const awaited = awaitedSend.current;
-    if (failedSend === null && awaited !== null) {
+    if (entry.failedSendDraft === null && awaited !== null) {
       awaitedSend.current = null;
       const returned =
         restored !== before.restored && restored !== null && restored.stableId === awaited.stableId;
@@ -155,7 +171,7 @@ export function HostedSpaceComposerPopover({
     if (!reopen) return;
     if (active) reopenSpaceComposerDock(dockSession, spaceId);
     else setDeferred(true);
-  }, [dockSession, failures, failedSend, restored, spaceId, active]);
+  }, [dockSession, uploadFailureKey, failedSend, entry.failedSendDraft, restored, spaceId, active]);
   useEffect(() => {
     if (!active) {
       if (useSpaceComposerDock.getState().spaceId === spaceId) closeSpaceComposerDock();
@@ -206,7 +222,7 @@ export function HostedSpaceComposerPopover({
         </Button>
       }
     >
-      <Composer sessionId={sessionId} onSent={closeSpaceComposerDock} />
+      <Composer sessionId={sessionId} onSent={closeSpaceComposerDock} onSubmission={onSubmission} />
     </PopoverFrame>
   );
 }

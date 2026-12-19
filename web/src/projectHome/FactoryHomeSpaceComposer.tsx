@@ -15,9 +15,11 @@ import { useChatStore } from "@/store/chatStore";
 export function FactoryHomeSpaceComposer({
   sessionId,
   onSent,
+  onSubmission,
 }: {
   sessionId: string;
   onSent: () => void;
+  onSubmission: (stableId: string) => void;
 }) {
   // Re-render as the session loads, so a quote waiting for it is tried again.
   useConversationEntryState(sessionId);
@@ -39,7 +41,13 @@ export function FactoryHomeSpaceComposer({
   );
   return (
     <RenderErrorBoundary name="chat" resetKey={sessionId}>
-      <FullSessionChat sessionId={sessionId} composerOnly evenComposerPadding onSent={onSent} />
+      <FullSessionChat
+        sessionId={sessionId}
+        composerOnly
+        evenComposerPadding
+        onSent={onSent}
+        onSubmission={onSubmission}
+      />
     </RenderErrorBoundary>
   );
 }

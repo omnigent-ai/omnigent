@@ -14,6 +14,7 @@ export function FullSessionChat({
   transcriptTopInset,
   composerOnly = false,
   onSent,
+  onSubmission,
 }: {
   sessionId: string;
   /** Space below the composer matches its sides, for a pane that frames it on all edges. */
@@ -24,6 +25,8 @@ export function FullSessionChat({
   composerOnly?: boolean;
   /** Called after the composer sends or queues a message. */
   onSent?: () => void;
+  /** Told the stable id of each message the composer sends now. */
+  onSubmission?: (stableId: string) => void;
 }) {
   const { session } = useSession(sessionId);
   const factoryEnabled = isFeatureEnabled(useServerInfo(), "factory");
@@ -43,6 +46,7 @@ export function FullSessionChat({
           transcriptTopInset={transcriptTopInset}
           composerOnly={composerOnly}
           onSent={onSent}
+          onSubmission={onSubmission}
           readOnly={!canEdit || session === null || readOnlyReason !== null}
         />
       </div>

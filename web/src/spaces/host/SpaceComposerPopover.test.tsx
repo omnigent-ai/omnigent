@@ -405,12 +405,26 @@ describe("the draft badge on the Open session button", () => {
 
 describe("a session's composer over a space shown outside any session", () => {
   const sent = vi.fn();
-  function HeldComposer({ sessionId: held, onSent }: { sessionId: string; onSent: () => void }) {
+  // Each send it makes is s1, s2, ... in turn.
+  let submissions = 0;
+  beforeEach(() => {
+    submissions = 0;
+  });
+  function HeldComposer({
+    sessionId: held,
+    onSent,
+    onSubmission,
+  }: {
+    sessionId: string;
+    onSent: () => void;
+    onSubmission: (stableId: string) => void;
+  }) {
     return (
       <button
         type="button"
         onClick={() => {
           sent(held);
+          onSubmission(`s${(submissions += 1)}`);
           onSent();
         }}
       >
@@ -469,7 +483,7 @@ describe("a session's composer over a space shown outside any session", () => {
     expect(screen.queryByTestId("space-composer-popover")).toBeNull();
 
     // The upload fails after the popover closed: the message is parked in the session.
-    entry.failedUploads = [{ id: "upload" }];
+    entry.failedUploads = [{ tempId: "upload", stableId: "s1" }];
     view.rerender(hosted());
     expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t send a message");
     expect(screen.getByRole("link", { name: "Open session to retry" })).toHaveAttribute(
@@ -516,6 +530,7 @@ describe("a session's composer over a space shown outside any session", () => {
     expect(screen.queryByRole("alert")).toBeNull();
 
     // A failure the composer couldn't put back, as the viewer had typed since, says only that.
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
     entry.failedSendDraft = { ...failed, stableId: "s2" };
     view.rerender(hosted());
     entry.failedSendDraft = null;

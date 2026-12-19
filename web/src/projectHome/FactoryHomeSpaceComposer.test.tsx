@@ -35,7 +35,7 @@ describe("the space session's composer on a project's Home", () => {
     queueSpaceComposerQuote("conv_other", "reply", "Not for this session", "session_panel");
     // A quote for the session page is that page's.
     queueSpaceComposerQuote("conv_7", "reply", "For the session page");
-    render(<FactoryHomeSpaceComposer sessionId="conv_7" onSent={onSent} />);
+    render(<FactoryHomeSpaceComposer sessionId="conv_7" onSent={onSent} onSubmission={vi.fn()} />);
 
     expect(screen.getByTestId("session-composer")).toBeInTheDocument();
     expect(chat.props.at(-1)).toMatchObject({ sessionId: "conv_7", composerOnly: true, onSent });
@@ -54,7 +54,7 @@ describe("the space session's composer on a project's Home", () => {
   it("waits for the session to load and bring back an unsent message, then quotes after it", () => {
     sessionEntry({ loadingConversation: true });
     queueSpaceComposerQuote("conv_7", "reply", "Revenue rose 12%", "session_panel");
-    render(<FactoryHomeSpaceComposer sessionId="conv_7" onSent={vi.fn()} />);
+    render(<FactoryHomeSpaceComposer sessionId="conv_7" onSent={vi.fn()} onSubmission={vi.fn()} />);
     expect(useChatStore.getState().sideChatComposers.conv_7).toBeUndefined();
 
     // The snapshot finds a message that never went out.
