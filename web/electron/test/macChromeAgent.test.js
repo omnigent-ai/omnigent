@@ -284,6 +284,9 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
     await agent("s1", "navigate", { url: "https://public.example/" });
+    const listTabs = async () =>
+      (await agent("s1", "tabs", { params: { action: "list" } })).data.tabs;
+    assert.equal((await listTabs())[0].url, "https://public.example/");
     const [browser] = browsers;
     browser.ipFor = () => "10.9.9.9";
     await agent("s1", "perform", { action: "reload" });
@@ -291,6 +294,12 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     assert.equal(snapshot.ok, false);
     const shot = await agent("s1", "screenshot");
     assert.equal(shot.ok, false);
+    // Nor does the tab list name it: a page script could put what it got in its title.
+    const [listed] = await listTabs();
+    assert.deepEqual(
+      { url: listed.url, title: listed.title, withheld: listed.withheld },
+      { url: "", title: "", withheld: true },
+    );
   });
 
   it("never acts in the user's sign-in window", async () => {
@@ -1206,6 +1215,16 @@ describe("macChrome agent — localhost, by the in-app browser's rule", () => {
         hostOptions: hostOptions("mac"),
       }),
       { ok: true, hostIsThisMachine: true },
+    );
+    const listTabs = async (host) =>
+      (await agent("s1", "tabs", { params: { action: "list" }, hostOptions: hostOptions(host) }))
+        .data.tabs;
+    assert.equal((await listTabs("mac"))[0].url, "http://localhost:3000/");
+    // Listed under the new host, the previous host's page isn't named either.
+    const [listed] = await listTabs("elsewhere");
+    assert.deepEqual(
+      { url: listed.url, title: listed.title, withheld: listed.withheld },
+      { url: "", title: "", withheld: true },
     );
     const moved = await agent("s1", "perform", {
       action: "snapshot",

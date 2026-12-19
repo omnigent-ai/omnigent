@@ -545,6 +545,32 @@ function createMacChromeAgent(
     }
   }
 
+  /** Whether the tab shows a page from the session's previous host's localhost. */
+  function hostChangedFor(tab, policy) {
+    return (
+      tab.policy.hostLocal && (!policy.hostLocal || policy.sourceHostId !== tab.policy.sourceHostId)
+    );
+  }
+
+  /**
+   * A session tab as `browser_tabs list` names it: only a page the agent could read now, and
+   * only if the tab still shows that page once checked, as the embedded browser lists its tabs.
+   * Any other keeps its place in the list, withheld.
+   */
+  async function listedTab(sessionId, { targetId, url: before }, current, policy) {
+    const listed = { tab_id: targetId, url: "", title: "", current: targetId === current };
+    const withheld = { ...listed, withheld: true };
+    try {
+      const tab = await tabFor(targetId, policy);
+      if (tab.revoked || hostChangedFor(tab, policy) || pageRefusal(tab)) return withheld;
+      const now = tabs.sessionTabs(sessionId).find((t) => t.targetId === targetId);
+      if (!now || now.url !== before || tab.contents.getURL() !== before) return withheld;
+      return { ...listed, url: now.url, title: now.title };
+    } catch {
+      return withheld;
+    }
+  }
+
   /**
    * The session's tab to act in, under this action's localhost rule. A page from the
    * session's previous host's localhost is cleared, as the in-app browser clears its view:
@@ -554,11 +580,8 @@ function createMacChromeAgent(
     const targetId = await tabs.agentTab(sessionId);
     const tab = await tabFor(targetId, policy);
     tabs.markUsed(sessionId, targetId);
-    const hostChanged =
-      tab.policy.hostLocal &&
-      (!policy.hostLocal || policy.sourceHostId !== tab.policy.sourceHostId);
     // A tab still showing an uncleared page refuses everything but a navigation, which clears it.
-    if (hostChanged || tab.revoked) {
+    if (hostChangedFor(tab, policy) || tab.revoked) {
       if (!navigating && tab.revoked) throw new ActionRefusal(REVOKED_ERROR);
       const cleared = await clearTab(tab);
       if (!cleared) throw new ActionRefusal(CLEAR_FAILED_ERROR);
@@ -632,12 +655,9 @@ function createMacChromeAgent(
         return {
           ok: true,
           data: {
-            tabs: tabs.sessionTabs(sessionId).map(({ targetId, url, title }) => ({
-              tab_id: targetId,
-              url,
-              title,
-              current: targetId === current,
-            })),
+            tabs: await Promise.all(
+              tabs.sessionTabs(sessionId).map((tab) => listedTab(sessionId, tab, current, policy)),
+            ),
             current_tab_id: current,
           },
         };

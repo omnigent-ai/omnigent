@@ -526,7 +526,7 @@ describe(
         url: `http://localhost:${port}/`,
         ...hostOptions("mac"),
       });
-      assert.deepEqual(opened, { ok: true });
+      assert.deepEqual(opened, { ok: true, hostIsThisMachine: true });
       const snapshot = await agent("perform", { action: "snapshot", ...hostOptions("mac") });
       assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
       assert.match(snapshot.result, /mac-dev/);
@@ -542,7 +542,7 @@ describe(
         { url: `http://127.0.0.1:${port}/`, ...hostOptions("devbox") },
         "s2",
       );
-      assert.deepEqual(opened, { ok: true });
+      assert.deepEqual(opened, { ok: true, sshPreviewHost: true });
       const snapshot = await agent(
         "perform",
         { action: "snapshot", ...hostOptions("devbox") },
