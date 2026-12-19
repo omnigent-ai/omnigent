@@ -65,6 +65,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
 
 _SEARCHER = "searcher@example.com"
@@ -743,6 +744,129 @@ def test_create_persists_initial_labels_and_overrides(
     assert fetched.cost_control_mode_override == "on"
     assert fetched.subagent_routing_override == "off"
     assert fetched.harness_override == "codex-native"
+
+
+def test_bounded_fetch_labels_pages_keyset_and_chunks_keys(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Bounded _fetch_labels pages by primary key, skips receipt buckets, and chunks IN keys."""
+    from omnigent.db.db_models import SqlConversationLabel, workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.conversation_store.sqlalchemy_store import _fetch_labels
+    from omnigent.stores.factory_delivery import RECEIPT_LABEL_PREFIX
+
+    conv = conversation_store.create_conversation()
+    bystander = conversation_store.create_conversation()
+    conversation_store.set_labels(bystander.id, {"a_other": "1", "z_other": "2"})
+    with workspace_scope(7):
+        other_ws = conversation_store.create_conversation()
+        conversation_store.set_labels(other_ws.id, {"a_ws": "1"})
+
+    # Seed labels on both sides of RECEIPT_LABEL_PREFIX: 520 in the lower range (500 + 20)
+    # and 500 ordinary + 1 hidden recovery key = 501 in the upper range (500 + 1), plus a
+    # receipt key that must be skipped. A second conversation holds exactly 500 upper-range
+    # keys with no hidden rows to exercise the exact 500 + 0 page-boundary termination.
+    exact_500_conv = conversation_store.create_conversation()
+    low_keys = [f"a_{idx:04d}" for idx in range(520)]
+    high_keys = [f"z_{idx:04d}" for idx in range(500)]
+    rows = [
+        SqlConversationLabel(
+            workspace_id=0,
+            conversation_id=conv.id,
+            key=k,
+            value=f"v_{k}",
+            updated_at=1_700_000_000,
+        )
+        for k in (*low_keys, *high_keys)
+    ]
+    rows.extend(
+        SqlConversationLabel(
+            workspace_id=0,
+            conversation_id=exact_500_conv.id,
+            key=k,
+            value=f"e_{k}",
+            updated_at=1_700_000_000,
+        )
+        for k in high_keys
+    )
+    rows.append(
+        SqlConversationLabel(
+            workspace_id=0,
+            conversation_id=conv.id,
+            key=f"{RECEIPT_LABEL_PREFIX}001",
+            value="receipt_payload",
+            updated_at=1_700_000_000,
+        )
+    )
+    rows.append(
+        SqlConversationLabel(
+            workspace_id=0,
+            conversation_id=conv.id,
+            key=f"{RECOVERY_LABEL_PREFIX}phase",
+            value="hidden",
+            updated_at=1_700_000_000,
+        )
+    )
+    with Session(conversation_store._conv_engine) as session, session.begin():
+        session.add_all(rows)
+
+    expected_all = {k: f"v_{k}" for k in (*low_keys, *high_keys)}
+    requested_keys = tuple(low_keys[:210] + high_keys[:240] + ["missing_key", low_keys[0]])
+
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[conversation_store._conv_engine]) as off_all_stmts:
+            off_conv = conversation_store.get_conversation(conv.id)
+            assert off_conv is not None
+            off_all = off_conv.labels
+        with recorded_statements(engines=[conversation_store._conv_engine]) as off_keys_stmts:
+            off_keys = conversation_store.get_labels(conv.id, requested_keys)
+        assert off_all == expected_all
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        with recorded_statements(engines=[conversation_store._conv_engine]) as on_all_stmts:
+            on_conv = conversation_store.get_conversation(conv.id)
+            assert on_conv is not None
+            on_all = on_conv.labels
+        with recorded_statements(engines=[conversation_store._conv_engine]) as on_keys_stmts:
+            on_keys = conversation_store.get_labels(conv.id, requested_keys)
+        with recorded_statements(engines=[conversation_store._conv_engine]) as on_exact_stmts:
+            exact_conv = conversation_store.get_conversation(exact_500_conv.id)
+            assert exact_conv is not None
+            assert exact_conv.labels == {k: f"e_{k}" for k in high_keys}
+        with recorded_statements(engines=[conversation_store._conv_engine]) as on_empty_stmts:
+            assert conversation_store.get_labels(conv.id, ()) == {}
+
+        assert on_all == off_all == expected_all
+        assert on_keys == off_keys
+
+        # Also verify for_update=True works for both full reads and chunked key lookups.
+        with conversation_store._conv_session("test_for_update") as sess:
+            assert _fetch_labels(sess, conv.id, for_update=True) == expected_all
+            assert _fetch_labels(sess, conv.id, keys=requested_keys, for_update=True) == off_keys
+
+    off_label_stmts = [s for s in off_all_stmts if "FROM conversation_labels" in s]
+    assert len(off_label_stmts) == 1 and "LIMIT" not in off_label_stmts[0]
+    assert len([s for s in off_keys_stmts if "FROM conversation_labels" in s]) == 1
+
+    on_label_stmts = [s for s in on_all_stmts if "FROM conversation_labels" in s]
+    # Lower range: 520 rows -> 2 pages (500 + 20); upper range: 501 rows (500 z_* + 1 recovery)
+    # -> 2 pages (500 + 1).
+    assert len(on_label_stmts) == 4
+    assert all("ORDER BY conversation_labels" in s and "LIMIT" in s for s in on_label_stmts)
+    assert not any(" OR " in s for s in on_label_stmts)
+
+    # Exact-500 upper range with no hidden rows: lower range 0 (1 stmt) + upper 500 + 0 (2 stmts).
+    on_exact_label_stmts = [s for s in on_exact_stmts if "FROM conversation_labels" in s]
+    assert len(on_exact_label_stmts) == 3
+
+    on_key_stmts = [s for s in on_keys_stmts if "FROM conversation_labels" in s]
+    # 451 unique keys -> ceil(451 / 200) = 3 chunks.
+    assert len(on_key_stmts) == 3
+    if conversation_store._conv_engine.dialect.name == "mysql":
+        assert all("FORCE INDEX (PRIMARY)" in s for s in on_label_stmts)
+        assert all("FORCE INDEX (PRIMARY)" in s for s in on_key_stmts)
+    assert [s for s in on_empty_stmts if "FROM conversation_labels" in s] == []
 
 
 def test_create_with_existing_caller_supplied_id_raises(db_uri: str) -> None:
