@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -1569,14 +1570,31 @@ def test_picker_resolutions_keep_each_profiles_workspace_models_apart(
         assert _opus("profile-a") == "system.ai.claude-opus-c"
 
 
-@pytest.mark.parametrize("discovery_fails", [True, False])
+@pytest.mark.parametrize(
+    "discovery_fails,recover,concurrent",
+    [
+        pytest.param(True, False, False, id="failure"),
+        pytest.param(False, False, False, id="success"),
+        pytest.param(True, True, False, id="recovery"),
+        pytest.param(False, False, True, id="single-flight"),
+    ],
+)
 def test_ucode_config_marks_cached_models_stale_only_when_live_refresh_fails(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     discovery_fails: bool,
+    recover: bool,
+    concurrent: bool,
 ) -> None:
     """Only a failed live refresh marks the workspace's model mapping stale."""
     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
+    from tests._helpers.providers import isolate_provider_resolution
 
+    config_home = isolate_provider_resolution(monkeypatch, tmp_path / "config")
+    (config_home / "config.yaml").write_text(
+        "providers:\n  workspace:\n    kind: databricks\n"
+        "    profile: test-profile\n    default: true\n"
+    )
     workspace_state = UcodeWorkspaceState(
         workspace_url="https://example.databricks.com",
         claude_models={"opus": "system.ai.claude-opus-4-8"},
@@ -1601,7 +1619,16 @@ def test_ucode_config_marks_cached_models_stale_only_when_live_refresh_fails(
         lambda profile: SimpleNamespace(host="https://example.databricks.com", token="token"),
     )
 
+    now = 0.0
+    monkeypatch.setattr(claude_native, "time", SimpleNamespace(monotonic=lambda: now))
+    requests: list[httpx.Request] = []
+    started, release = threading.Event(), threading.Event()
+
     def _send(_client: httpx.Client, request: httpx.Request, **_kwargs: Any) -> httpx.Response:
+        requests.append(request)
+        if concurrent and len(requests) == 1:
+            started.set()
+            assert release.wait(5)
         if discovery_fails:
             raise httpx.ConnectError("offline", request=request)
         return httpx.Response(
@@ -1612,12 +1639,36 @@ def test_ucode_config_marks_cached_models_stale_only_when_live_refresh_fails(
 
     monkeypatch.setattr(httpx.Client, "send", _send)
 
-    config = claude_native._ucode_config_for_profile("test-profile")
+    if concurrent:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(claude_native.resolve_native_claude_config, spec=None)
+            assert started.wait(5)
+            second = pool.submit(claude_native.resolve_native_claude_config, spec=None)
+            try:
+                with pytest.raises(TimeoutError):
+                    second.result(timeout=0.1)
+                assert len(requests) == 1
+            finally:
+                release.set()
+            config = first.result()
+            assert second.result() == config
+    else:
+        config = claude_native.resolve_native_claude_config(spec=None)
 
     assert config is not None
     assert config.catalog_stale is discovery_fails
     assert config.model == "system.ai.claude-opus-4-8"
     assert config.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-4-8"
+    if recover:
+        now = 59.0
+        assert claude_native.resolve_native_claude_config(spec=None) == config
+        assert len(requests) == 2
+        now = 60.0
+        discovery_fails = False
+        recovered = claude_native.resolve_native_claude_config(spec=None)
+        assert len(requests) == 4
+        assert recovered is not None and not recovered.catalog_stale
+        assert recovered.routable_models == ("system.ai.claude-opus-4-8",)
 
 
 def _stage_cached_models_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

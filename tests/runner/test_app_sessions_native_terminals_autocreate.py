@@ -10,7 +10,7 @@ import logging
 import os
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -8763,6 +8763,7 @@ _GLM_1M_DEFAULT_CATALOG = [
         "reported_model",
         "external_session_id",
         "expected_model",
+        "healthy_catalog",
     ),
     [
         pytest.param(
@@ -8773,6 +8774,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-haiku-5-5",
+            False,
             id="listed",
         ),
         pytest.param(
@@ -8783,6 +8785,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "my_catalog.my_schema.claude-sonnet-5-5",
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-sonnet-5-5",
+            False,
             id="1m-claude",
         ),
         pytest.param(
@@ -8793,6 +8796,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _GLM_1M_ROW["model"],
             _RESUMED_CLAUDE_SESSION,
             _GLM_1M_ROW["model"],
+            False,
             id="1m-other",
         ),
         pytest.param(
@@ -8803,6 +8807,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "claude-opus-5",
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
+            False,
             id="1m-default",
         ),
         # A Claude report that kept [1m] names its row exactly.
@@ -8814,6 +8819,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "claude-opus-5[1m]",
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
+            False,
             id="1m-claude-plain-default",
         ),
         pytest.param(
@@ -8824,6 +8830,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             f"{_GLM}[1m]",
             _RESUMED_CLAUDE_SESSION,
             f"{_GLM}[1m]",
+            False,
             id="1m-other-plain-default",
         ),
         pytest.param(
@@ -8834,6 +8841,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             _GLM,
             _RESUMED_CLAUDE_SESSION,
             _GLM,
+            False,
             id="plain-other-1m-default",
         ),
         # A stale catalog cannot vouch for the reported model: launch bare.
@@ -8845,6 +8853,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
             None,
+            False,
             id="stale-listed",
         ),
         pytest.param(
@@ -8854,7 +8863,8 @@ _GLM_1M_DEFAULT_CATALOG = [
             None,
             "system.ai.claude-opus-5-5",
             _RESUMED_CLAUDE_SESSION,
-            "system.ai.claude-opus-5-5[1m]",
+            "system.ai.claude-opus-4-8[1m]",
+            False,
             id="discovery-failure",
         ),
         pytest.param(
@@ -8865,6 +8875,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "claude-opus-5",
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
+            False,
             id="discovery-failure-1m-default",
         ),
         pytest.param(
@@ -8875,6 +8886,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "system.ai.claude-opus-5[1m]",
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
+            False,
             id="discovery-failure-folded",
         ),
         pytest.param(
@@ -8884,7 +8896,8 @@ _GLM_1M_DEFAULT_CATALOG = [
             None,
             "system.ai.claude-opus-5-5",
             _RESUMED_CLAUDE_SESSION,
-            "system.ai.claude-opus-5-5[1m]",
+            "system.ai.claude-opus-4-8[1m]",
+            False,
             id="discovery-failure-no-catalog",
         ),
         pytest.param(
@@ -8895,6 +8908,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             None,
             _RESUMED_CLAUDE_SESSION,
             None,
+            False,
             id="discovery-failure-no-report",
         ),
         pytest.param(
@@ -8905,7 +8919,63 @@ _GLM_1M_DEFAULT_CATALOG = [
             "system.ai.claude-opus-5-5",
             None,
             "my_catalog.my_schema.claude-haiku-5-5",
+            False,
             id="discovery-failure-explicit-namesake",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-opus-4-8[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            True,
+            id="discovery-failure-canonical-healthy-catalog",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "--dangerous-option",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            id="discovery-failure-invalid-option",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-opus 4-8",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            id="discovery-failure-invalid-whitespace",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            " claude-opus-5 ",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            id="discovery-failure-invalid-padded",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            "claude-retired-1",
+            "claude-opus-5",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            id="discovery-failure-unserved-pick",
         ),
         # An unlisted model falls back, even when the catalog lists its family.
         pytest.param(
@@ -8916,6 +8986,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "claude-opus-4-8",
             _RESUMED_CLAUDE_SESSION,
             _REAL_SHAPE_OPUS,
+            False,
             id="same-family",
         ),
         # An unavailable explicit pick keeps falling back to the catalog default.
@@ -8927,6 +8998,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
             _REAL_SHAPE_OPUS,
+            False,
             id="unavailable-pick",
         ),
         # A new session keeps the catalog default even with a reported model.
@@ -8938,6 +9010,7 @@ _GLM_1M_DEFAULT_CATALOG = [
             "my_catalog.my_schema.claude-haiku-5-5",
             None,
             _REAL_SHAPE_OPUS,
+            False,
             id="new-session",
         ),
     ],
@@ -8950,6 +9023,7 @@ async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_fres
     reported_model: str | None,
     external_session_id: str | None,
     expected_model: str | None,
+    healthy_catalog: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9030,8 +9104,14 @@ async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_fres
         launch_config = resolve_native_claude_config(spec=None)
         assert len(discovery_requests) == 2
         assert launch_config is not None and launch_config.model == cached_model
-    _seed_claude_catalog(catalog, launch_config, stale=stale)
-    _use_real_claude_catalog(monkeypatch, outcome=None)
+    catalog_config = launch_config
+    if healthy_catalog:
+        assert launch_config is not None
+        catalog_config = replace(
+            launch_config, routable_models=(cached_model,), catalog_stale=False
+        )
+    _seed_claude_catalog(catalog, catalog_config, stale=stale)
+    probes = _use_real_claude_catalog(monkeypatch, outcome=None)
     transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
     transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
 
@@ -9082,6 +9162,8 @@ async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_fres
     )
     args = captured["spec"].args
     assert (args[args.index("--model") + 1] if "--model" in args else None) == expected_model
+    if healthy_catalog:
+        assert probes, "the healthy fingerprint must miss under the failure config"
     if discovery_fails:
         # A concrete --model takes precedence over the cached tier alias.
         assert captured["spec"].env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == cached_model

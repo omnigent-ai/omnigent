@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -44,6 +45,7 @@ if sys.platform != "win32":
     import termios
     import tty
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -315,6 +317,19 @@ _DEFAULT_UCODE_AUTH_REFRESH_INTERVAL_MS = 900_000
 PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S = 300.0
 #: The latest live discovery per (profile, workspace URL), with its monotonic time.
 _live_claude_discovery: dict[tuple[str, str], tuple[float, DatabricksClaudeCatalog]] = {}
+_FAILED_LIVE_DISCOVERY_HOLD_S = 60.0
+
+
+@dataclass
+class _ClaudeDiscoveryAttempt:
+    workspace_url: str
+    result: Future[DatabricksClaudeCatalog] = field(default_factory=Future)
+    retry_after: float = 0.0
+
+
+# One attempt per profile, shared by concurrent resolves and retained on failure.
+_live_claude_discovery_attempts: dict[str, _ClaudeDiscoveryAttempt] = {}
+_live_claude_discovery_lock = threading.Lock()
 #: Oldest live discovery the current resolution may reuse; ``0`` always discovers.
 _live_discovery_max_age_s: ContextVar[float] = ContextVar(
     "omnigent_live_claude_discovery_max_age_s", default=0.0
@@ -3426,7 +3441,7 @@ def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCa
     """
     The workspace's live Claude catalog, reusing a recent one when the caller allows.
 
-    Every successful discovery is remembered; a failure raises and is not.
+    Concurrent resolves share one attempt; failures hold for 60 seconds before retrying.
 
     :param profile: Databricks CLI profile name, e.g. ``"<your-profile>"``.
     :param workspace_url: The profile's workspace URL, e.g. ``"https://example.com"``.
@@ -3436,15 +3451,35 @@ def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCa
     from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
 
     key = (profile, workspace_url)
-    remembered = _live_claude_discovery.get(key)
-    if (
-        remembered is not None
-        and time.monotonic() - remembered[0] < _live_discovery_max_age_s.get()
-    ):
-        return remembered[1]
-    creds = resolve_databricks_workspace(profile)
-    catalog = discover_databricks_claude_catalog(creds.host, creds.token)
-    _live_claude_discovery[key] = (time.monotonic(), catalog)
+    with _live_claude_discovery_lock:
+        attempt = _live_claude_discovery_attempts.get(profile)
+        shared_attempt = (
+            attempt is not None
+            and attempt.workspace_url == workspace_url
+            and (not attempt.result.done() or time.monotonic() < attempt.retry_after)
+        )
+        if not shared_attempt:
+            remembered = _live_claude_discovery.get(key)
+            if (
+                remembered is not None
+                and time.monotonic() - remembered[0] < _live_discovery_max_age_s.get()
+            ):
+                return remembered[1]
+            attempt = _ClaudeDiscoveryAttempt(workspace_url)
+            _live_claude_discovery_attempts[profile] = attempt
+    assert attempt is not None
+    if shared_attempt:
+        return attempt.result.result()
+    try:
+        creds = resolve_databricks_workspace(profile)
+        catalog = discover_databricks_claude_catalog(creds.host, creds.token)
+    except BaseException as exc:
+        attempt.retry_after = time.monotonic() + _FAILED_LIVE_DISCOVERY_HOLD_S
+        attempt.result.set_exception(exc)
+        raise
+    with _live_claude_discovery_lock:
+        _live_claude_discovery[key] = (time.monotonic(), catalog)
+    attempt.result.set_result(catalog)
     return catalog
 
 
