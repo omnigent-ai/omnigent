@@ -12,6 +12,7 @@ const { beforeAgentDeadline } = require("./agentDeadline");
 const { buildBrowserActionScript } = require("./browserActionScript.mjs");
 const { isAgentNavigationAllowed } = require("./browserUrlPolicy");
 const { MacChromeWatch, guardBrowserWorker } = require("./macChromeWatch");
+const { StepRefusal } = require("./macChromeStep");
 const { withTimeout } = require("./withTimeout");
 
 const LOAD_POLL_MS = 50;
@@ -523,7 +524,13 @@ function createMacChromeAgent(
       result = await read();
     } catch (error) {
       // A page's script can raise its own text; ours (out of time, refused) carry none.
-      if (error instanceof ExpiredError || error instanceof ActionRefusal) throw error;
+      if (
+        error instanceof ExpiredError ||
+        error instanceof ActionRefusal ||
+        error instanceof StepRefusal
+      ) {
+        throw error;
+      }
       const refused = refusalNow();
       if (refused) return withDialogs(tab, policy, { ok: false, error: refused });
       throw error;
@@ -786,7 +793,11 @@ function createMacChromeAgent(
         live(deadlineAt, EXPIRED_ERROR);
         return await fn(...args);
       } catch (error) {
-        if (error instanceof ExpiredError || error instanceof ActionRefusal) {
+        if (
+          error instanceof ExpiredError ||
+          error instanceof ActionRefusal ||
+          error instanceof StepRefusal
+        ) {
           return { ok: false, error: error.message };
         }
         throw error;
@@ -876,4 +887,4 @@ function createMacChromeAgent(
   };
 }
 
-module.exports = { EXPIRED_ERROR, MacChromePageContents, createMacChromeAgent };
+module.exports = { EXPIRED_ERROR, LATE_ERROR, MacChromePageContents, createMacChromeAgent };

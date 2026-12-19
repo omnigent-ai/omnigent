@@ -14,6 +14,7 @@ const { registerMacChromeAgentIpc } = require("../src/macChromeAgentIpc");
 const { CdpConnection } = require("../src/macChromeCdp");
 const { createMacChromeAgent } = require("../src/macChromeAgent");
 const { MacChromeTabs } = require("../src/macChromeTabs");
+const { UNCHECKED_METHODS, runStep } = require("../src/macChromeStep");
 const { FakeCdpBrowser, fakeLauncher } = require("./fixtures/fakeCdpBrowser");
 
 const SERVER = "https://omnigent.example.com";
@@ -27,7 +28,14 @@ const ADDRESSES = { "public.example": ["93.184.215.14"], "second.example": ["93.
 
 let nextAction = 1;
 
-function setup({ consentAnswers = [], executablePath, resolveProxy, launcher, localhost } = {}) {
+function setup({
+  consentAnswers = [],
+  executablePath,
+  resolveHost,
+  resolveProxy,
+  launcher,
+  localhost,
+} = {}) {
   const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-agent-"));
   const browsers = [];
   const dialogs = [];
@@ -50,15 +58,17 @@ function setup({ consentAnswers = [], executablePath, resolveProxy, launcher, lo
   registerMacChromeAgentIpc(host, {
     ipcMain,
     BrowserWindow: { fromWebContents: () => null },
-    resolveHost: async (hostname) => {
-      if (hostname === "slow.example") {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 1000);
-        });
-        return ["93.184.215.30"];
-      }
-      return ADDRESSES[hostname] ?? [];
-    },
+    resolveHost:
+      resolveHost ??
+      (async (hostname) => {
+        if (hostname === "slow.example") {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 1000);
+          });
+          return ["93.184.215.30"];
+        }
+        return ADDRESSES[hostname] ?? [];
+      }),
     resolveProxy,
     localhost,
   });
@@ -1483,5 +1493,221 @@ describe("macChrome agent — page data only from a document the agent may read"
     assert.equal(browsers[0].sent.filter((m) => m.method === "Page.navigate").length, navigations);
     // A new claim, under the new grant, runs.
     assert.equal((await agent("s1", "navigate", { url: "https://second.example/" })).ok, true);
+  });
+});
+
+describe("macChrome agent — a step's guard, checked as each command goes out", () => {
+  const NO_CONSENT = "this session's agent may not use your Mac's Chrome";
+  const until = async (condition) => {
+    for (let i = 0; i < 200 && !condition(); i += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- polls until the step reaches it
+      await new Promise((resolve) => {
+        setTimeout(resolve, 5);
+      });
+    }
+    assert.ok(condition(), "the step reached its wait");
+  };
+  // A DNS answer for held.example that comes only once released.
+  function heldDns() {
+    let release;
+    const released = new Promise((resolve) => {
+      release = resolve;
+    });
+    const dns = { waiting: false, release };
+    dns.resolveHost = async (hostname) => {
+      if (hostname !== "held.example") return ADDRESSES[hostname] ?? [];
+      dns.waiting = true;
+      await released;
+      return ["93.184.215.40"];
+    };
+    return dns;
+  }
+  const revoke = (invoke) =>
+    invoke("omnigent:mac-chrome:consent", { sessionId: "s1", op: "revoke" });
+  const sentOf = (browser, method) => browser.sent.filter((m) => m.method.startsWith(method));
+
+  it("sends no navigation revoked while its DNS answer was awaited", async () => {
+    const dns = heldDns();
+    const { agent, allow, invoke, browsers } = setup({ resolveHost: dns.resolveHost });
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const pending = agent("s1", "navigate", { url: "https://held.example/" });
+    await until(() => dns.waiting);
+    await revoke(invoke);
+    const before = sentOf(browsers[0], "Page.navigate").length;
+    dns.release();
+    assert.deepEqual(await pending, { ok: false, error: NO_CONSENT });
+    assert.equal(sentOf(browsers[0], "Page.navigate").length, before);
+  });
+
+  it("sends no input revoked while its tab was attached", async () => {
+    const { agent, allow, invoke, browsers } = setup();
+    await allow("s1");
+    await allow("s2");
+    await agent("s2", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const release = browser.holdNext("Target.attachToTarget");
+    const pending = agent("s1", "perform", { action: "click", params: { ref: 1 } });
+    await until(() => !browser.held.has("Target.attachToTarget"));
+    await revoke(invoke);
+    release();
+    assert.deepEqual(await pending, { ok: false, error: NO_CONSENT });
+    assert.equal(sentOf(browser, "Input.").length, 0);
+  });
+
+  it("opens no tab revoked while its URL's DNS answer was awaited", async () => {
+    const dns = heldDns();
+    const { agent, allow, invoke, browsers } = setup({ resolveHost: dns.resolveHost });
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const pending = agent("s1", "tabs", {
+      params: { action: "new", url: "https://held.example/" },
+    });
+    await until(() => dns.waiting);
+    await revoke(invoke);
+    const before = sentOf(browsers[0], "Target.createTarget").length;
+    dns.release();
+    assert.deepEqual(await pending, { ok: false, error: NO_CONSENT });
+    assert.equal(sentOf(browsers[0], "Target.createTarget").length, before);
+  });
+
+  it("sends no localhost retry revoked while the user's recovery dialog was open", async () => {
+    let answer;
+    const answered = new Promise((resolve) => {
+      answer = resolve;
+    });
+    let recovered = false;
+    let asking = false;
+    const localhost = {
+      getAgentContextForEvent: (_event, opts) => ({ sourceHostId: opts?.sourceHostId ?? null }),
+      allowsLocalhost: () => recovered,
+      recoverAgentNavigationForEvent: async () => {
+        asking = true;
+        await answered;
+        recovered = true;
+        return true;
+      },
+    };
+    const { agent, allow, invoke, browsers } = setup({ localhost });
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const pending = agent("s1", "navigate", {
+      url: "http://localhost:3000/",
+      hostOptions: { sourceHostId: "elsewhere" },
+    });
+    await until(() => asking);
+    await revoke(invoke);
+    answer();
+    assert.deepEqual(await pending, { ok: false, error: NO_CONSENT });
+    assert.equal(
+      browsers[0].sent.some(
+        (m) => m.method === "Page.navigate" && m.params.url.includes("localhost"),
+      ),
+      false,
+    );
+  });
+
+  // Every DevTools method name in the agent's code, read from its source (an event's name too:
+  // Chrome sends those, so checking them changes nothing).
+  const SOURCES = [
+    "macChromeAgent.js",
+    "macChromeWatch.js",
+    "macChromeTabs.js",
+    "macChromeCdp.js",
+    "browserInput.js",
+    "agentBrowserActions.js",
+  ];
+  const sentMethods = [
+    ...new Set(
+      SOURCES.flatMap((file) =>
+        [
+          ...fs
+            .readFileSync(path.join(__dirname, "..", "src", file), "utf8")
+            .matchAll(
+              /"((?:Page|Input|Target|Runtime|DOM|Emulation|Browser|Fetch|Network|ServiceWorker|Accessibility)\.[a-z][A-Za-z]+)"/g,
+            ),
+        ].map((match) => match[1]),
+      ),
+    ),
+  ].sort();
+
+  it("checks every side-effecting command a step sends, and only reads and the hold go unchecked", async () => {
+    assert.deepEqual(
+      [...UNCHECKED_METHODS].sort(),
+      [
+        "Browser.getVersion",
+        "Browser.setDownloadBehavior",
+        "Fetch.continueRequest",
+        "Fetch.enable",
+        "Fetch.failRequest",
+        "Network.enable",
+        "Network.setBypassServiceWorker",
+        "Network.setCacheDisabled",
+        "Page.enable",
+        "Page.getFrameTree",
+        "Page.getLayoutMetrics",
+        "Page.getNavigationHistory",
+        "Page.handleJavaScriptDialog",
+        "Runtime.enable",
+        "ServiceWorker.enable",
+        "ServiceWorker.stopAllWorkers",
+        "ServiceWorker.stopWorker",
+        "Target.attachToTarget",
+        "Target.detachFromTarget",
+        "Target.getTargetInfo",
+        "Target.getTargets",
+        "Target.setAutoAttach",
+        "Target.setDiscoverTargets",
+      ],
+      "an unchecked command is a reviewed choice",
+    );
+    const checked = sentMethods.filter((method) => !UNCHECKED_METHODS.has(method));
+    for (const method of [
+      "Page.navigate",
+      "Page.reload",
+      "Page.navigateToHistoryEntry",
+      "Input.dispatchMouseEvent",
+      "Input.dispatchKeyEvent",
+      "Input.insertText",
+      "Target.createTarget",
+      "Target.closeTarget",
+      "Target.activateTarget",
+      "Runtime.evaluate",
+      "Runtime.callFunctionOn",
+    ]) {
+      assert.ok(checked.includes(method), `${method} is sent, and checked`);
+    }
+    const browser = new FakeCdpBrowser();
+    const connection = new CdpConnection(browser.transport());
+    for (const method of checked) {
+      // oxlint-disable-next-line no-await-in-loop -- one command at a time
+      await assert.rejects(
+        runStep(
+          () => NO_CONSENT,
+          () => connection.send(method, {}),
+        ),
+        { message: NO_CONSENT },
+        method,
+      );
+    }
+    assert.deepEqual(
+      browser.sent.map((m) => m.method),
+      [],
+      "none reached Chrome",
+    );
+    // A step that may act sends them; and outside any step nothing is checked.
+    await runStep(
+      () => null,
+      () => connection.send("Target.getTargets"),
+    );
+    await runStep(
+      () => NO_CONSENT,
+      () => connection.send("Page.getFrameTree"),
+    ).catch(() => {});
+    await connection.send("Target.activateTarget", { targetId: "nope" }).catch(() => {});
+    assert.deepEqual(
+      browser.sent.map((m) => m.method),
+      ["Target.getTargets", "Page.getFrameTree", "Target.activateTarget"],
+    );
   });
 });

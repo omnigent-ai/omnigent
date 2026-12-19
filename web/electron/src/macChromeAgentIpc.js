@@ -18,7 +18,8 @@
 // (macChromeWatch.js).
 
 const { randomUUID } = require("node:crypto");
-const { createMacChromeAgent, EXPIRED_ERROR } = require("./macChromeAgent");
+const { createMacChromeAgent, EXPIRED_ERROR, LATE_ERROR } = require("./macChromeAgent");
+const { runStep } = require("./macChromeStep");
 const {
   SESSION_HOST_PROTOCOL,
   SSH_PREVIEW_PROTOCOL,
@@ -63,6 +64,7 @@ function hostOptionsOf(args) {
 }
 
 const NO_CONSENT_ERROR = "this session's agent may not use your Mac's Chrome";
+const WINDOW_CLOSED_ERROR = "the window that asked for this browser action closed";
 
 function userIdOf(args) {
   const userId = args?.userId;
@@ -307,7 +309,17 @@ function registerMacChromeAgentIpc(
       if (!granted()) return { ok: false, error: NO_CONSENT_ERROR };
       const hostOptions = hostOptionsOf(args);
       const policy = () => localhostPolicy(event, hostOptions);
-      const result = await runOp(event, agent, sessionId, args, deadlineAt, hostOptions, policy);
+      // Each side effect of the step goes out only while it still holds its grant and its time,
+      // and its window is open: checked as each DevTools command is sent (macChromeStep.js).
+      const refusal = () => {
+        if (!granted()) return NO_CONSENT_ERROR;
+        if (Date.now() >= deadlineAt) return LATE_ERROR;
+        if (event.sender?.isDestroyed?.() === true) return WINDOW_CLOSED_ERROR;
+        return null;
+      };
+      const result = await runStep(refusal, () =>
+        runOp(event, agent, sessionId, args, deadlineAt, hostOptions, policy),
+      );
       // Nor does what it found reach a session whose grant ended meanwhile.
       return granted() ? result : { ok: false, error: NO_CONSENT_ERROR };
     } catch (error) {

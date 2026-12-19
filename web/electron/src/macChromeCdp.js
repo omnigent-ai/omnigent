@@ -6,6 +6,7 @@
 // same `{ send, close, onMessage, onClose }` shape (for example a WebSocket) fits.
 
 const { EventEmitter } = require("node:events");
+const { StepRefusal, stepRefusal } = require("./macChromeStep");
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 30000;
 // A full-page PNG at 2x can run to tens of MB of base64; a frame larger than this is garbage.
@@ -228,6 +229,9 @@ class CdpConnection extends EventEmitter {
     if (this.closed) {
       return Promise.reject(new Error(`DevTools connection closed: ${this.closeReason}`));
     }
+    // An agent step's side effect goes out only while the step may still act (macChromeStep.js).
+    const refused = stepRefusal(method);
+    if (refused) return Promise.reject(new StepRefusal(refused));
     const id = this.nextId++;
     const message = { id, method, params };
     if (sessionId) message.sessionId = sessionId;

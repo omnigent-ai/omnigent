@@ -221,7 +221,24 @@ class FakeCdpBrowser {
     this.emitToPage(targetId, "Network.webSocketCreated", { requestId: "WS1", url });
   }
 
+  /** Hold the next `method` Chrome is sent until the returned release is called. */
+  holdNext(method) {
+    let release;
+    const released = new Promise((resolve) => {
+      release = resolve;
+    });
+    this.held ??= new Map();
+    this.held.set(method, released);
+    return release;
+  }
+
   handle(message) {
+    const held = this.held?.get(message.method);
+    if (held) {
+      this.held.delete(message.method);
+      void held.then(() => this.handle(message));
+      return undefined;
+    }
     this.sent.push(message);
     const { id, method, params = {}, sessionId } = message;
     if (sessionId) return this.handleSession(id, method, params, sessionId);
