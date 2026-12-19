@@ -49,16 +49,29 @@ defineExtension({
 
 Available V1 methods:
 
-- `navigation.openPage`, `openSession`, `openNewSession` (optionally filed
-  under a `projectId`), and `openExternal` (only for URLs the host returned,
-  such as a pull request) with the `navigation` permission;
+- `navigation.openPage`, `openSession`, `openNewSession`, and `openExternal`
+  (only for URLs the host returned, such as a pull request) with the
+  `navigation` permission. `openNewSession` can prefill the composer with a
+  `projectId`, an editable `prompt` draft, an `agent`, one of that agent's
+  `harness` choices, and a managed `sandboxProvider`, each by an id the
+  discovery methods below return. The user reviews the draft and starts the
+  session; nothing is sent for them. A value the composer does not offer keeps
+  its default, a prefilled pick is not remembered as the user's next default,
+  and hosts older than an option ignore it;
 - `theme.getCurrent` and `theme.subscribe`;
 - `storage.user.get`, `set`, and `delete` with the `storage.user` permission;
 - `sessions.getCached`, `sessions.listPage`, the SDK's `sessions.listAll` helper, and
   `sessions.pullRequest` (the PR filed from a session's branch, via the same
   GitHub lookup as the shell's GitHub tab) with the `sessions.read` permission;
 - `projects.list` with the `projects.read` permission and `projects.create`
-  with the `projects.write` permission.
+  with the `projects.write` permission;
+- `agents.list` with the `agents.read` permission: the deployment-curated agents
+  available to start a new session, each with its `name`, `label`, picker `kind`
+  (`harness` or `agent`), default `harness`, and the `harnesses` (`id` and
+  `label`) its Agent Harness menu offers;
+- `sandboxes.listProviders` with the `sandboxes.read` permission: the managed
+  sandbox providers (`id` and `label`, such as `Modal Sandbox`), or none when
+  the server runs no managed sandboxes.
 
 The sessions API exposes only top-level, non-archived sessions the current user
 can already read. Because operator-installed extension bundles are trusted code,

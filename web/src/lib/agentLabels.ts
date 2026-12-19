@@ -112,14 +112,19 @@ export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
   };
 }
 
+/** Query options for the shared harness catalog cache entry. */
+export const HARNESS_CATALOG_QUERY = {
+  queryKey: ["harness-labels"],
+  queryFn: fetchHarnessCatalog,
+  staleTime: 30_000,
+} as const;
+
 // Every hook below shares one request + cache entry, each selecting its own
 // slice. ``enabled`` lets a caller that is itself disabled avoid provoking the
 // request (the agent picker keeps its catalog read in step with its own fetch).
 function useHarnessCatalog<T>(select: (c: HarnessCatalog) => T, fallback: T, enabled = true): T {
   const { data } = useQuery({
-    queryKey: ["harness-labels"],
-    queryFn: fetchHarnessCatalog,
-    staleTime: 30_000,
+    ...HARNESS_CATALOG_QUERY,
     enabled,
     select,
   });
