@@ -71,7 +71,12 @@ from .sandbox import (
     with_additional_write_roots,
     with_denied_unix_sockets,
 )
-from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
+from .tcp_egress import (
+    TcpEgressBroker,
+    apply_tcp_egress_env,
+    attach_tcp_egress_to_policy,
+    start_tcp_egress_broker,
+)
 from .terminal_clipboard import TerminalClipboardBridge
 from .terminal_lifecycle import (
     TERMINAL_INSTANCE_ID_ENV,
@@ -2358,7 +2363,7 @@ class TerminalInstance:
         sandbox = with_additional_write_roots(sandbox, [self._tcp_egress_tmpdir])
         self._tcp_egress_broker = start_tcp_egress_broker(routes, self._tcp_egress_tmpdir)
         apply_tcp_egress_env(env, self._tcp_egress_broker)
-        return replace(sandbox, tcp_egress_socket_path=str(self._tcp_egress_broker.socket_path))
+        return attach_tcp_egress_to_policy(sandbox, self._tcp_egress_broker)
 
     def _stop_tcp_egress(self) -> None:
         if self._tcp_egress_broker is not None:

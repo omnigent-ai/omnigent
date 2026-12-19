@@ -67,7 +67,12 @@ from .sandbox import (
     with_additional_read_roots,
     with_additional_write_roots,
 )
-from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
+from .tcp_egress import (
+    TcpEgressBroker,
+    apply_tcp_egress_env,
+    attach_tcp_egress_to_policy,
+    start_tcp_egress_broker,
+)
 
 if TYPE_CHECKING:
     from ._bwrap_shell_request import BwrapShellRequest
@@ -942,9 +947,7 @@ class _HelperProcessClient:
         if sandbox.tcp_egress and self._tmpdir is not None:
             self._tcp_egress_broker = start_tcp_egress_broker(sandbox.tcp_egress, self._tmpdir)
             apply_tcp_egress_env(env, self._tcp_egress_broker)
-            sandbox = replace(
-                sandbox, tcp_egress_socket_path=str(self._tcp_egress_broker.socket_path)
-            )
+            sandbox = attach_tcp_egress_to_policy(sandbox, self._tcp_egress_broker)
 
         if sandbox.active and self._tmpdir is not None:
             set_sandbox_env(env, self._tmpdir)

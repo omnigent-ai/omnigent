@@ -7,6 +7,7 @@ import base64
 import contextlib
 import errno
 import importlib.util
+import ipaddress
 import json
 import logging
 import os
@@ -37,6 +38,7 @@ from .datamodel import (
     GitSshBinding,
     OSEnvSandboxSpec,
     OSEnvSpec,
+    TcpEgressLoopbackBinding,
     TcpEgressRoute,
 )
 
@@ -333,6 +335,44 @@ def _json_string_list(values: Sequence[object]) -> list[JsonValue]:
     return cast(list[JsonValue], [str(value) for value in values])
 
 
+def _parse_tcp_egress_loopback_bindings(raw: object) -> list[TcpEgressLoopbackBinding] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("Invalid tcp_egress_loopback_bindings")
+    bindings: list[TcpEgressLoopbackBinding] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid tcp_egress_loopback_bindings entry")
+        name = item.get("name")
+        host = item.get("host")
+        loopback_ip = item.get("loopback_ip")
+        port = item.get("port")
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > 64
+            or "\0" in name
+            or not isinstance(host, str)
+            or not host
+            or "\0" in host
+            or not isinstance(loopback_ip, str)
+            or type(port) is not int
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError("Invalid tcp_egress_loopback_bindings entry")
+        try:
+            parsed_ip = ipaddress.IPv4Address(loopback_ip)
+        except ValueError as exc:
+            raise ValueError("Invalid tcp_egress_loopback_bindings loopback_ip") from exc
+        if not parsed_ip.is_loopback:
+            raise ValueError("tcp_egress_loopback_bindings must use a loopback IPv4 address")
+        bindings.append(
+            TcpEgressLoopbackBinding(name=name, host=host, loopback_ip=str(parsed_ip), port=port)
+        )
+    return bindings
+
+
 @dataclass
 class SandboxPolicy:
     """
@@ -461,6 +501,9 @@ class SandboxPolicy:
     egress_socket_path: str | None = None
     git_ssh_socket_path: str | None = None
     tcp_egress_socket_path: str | None = None
+    # Linux-only parent-owned /etc/hosts overlay and per-host loopback listeners.
+    tcp_egress_hosts_path: str | None = None
+    tcp_egress_loopback_bindings: list[TcpEgressLoopbackBinding] | None = None
     deny_unix_socket_paths: list[Path] | None = None
     credential_source_paths: list[Path] | None = None
     # Parent-side only: the resolved credential-proxy policy. Read in
@@ -519,6 +562,23 @@ class SandboxPolicy:
             "egress_socket_path": self.egress_socket_path,
             "git_ssh_socket_path": self.git_ssh_socket_path,
             "tcp_egress_socket_path": self.tcp_egress_socket_path,
+            "tcp_egress_hosts_path": self.tcp_egress_hosts_path,
+            "tcp_egress_loopback_bindings": (
+                cast(
+                    list[JsonValue],
+                    [
+                        {
+                            "name": binding.name,
+                            "host": binding.host,
+                            "loopback_ip": binding.loopback_ip,
+                            "port": binding.port,
+                        }
+                        for binding in self.tcp_egress_loopback_bindings
+                    ],
+                )
+                if self.tcp_egress_loopback_bindings is not None
+                else None
+            ),
             "deny_unix_socket_paths": (
                 _json_string_list(self.deny_unix_socket_paths)
                 if self.deny_unix_socket_paths is not None
@@ -595,6 +655,13 @@ class SandboxPolicy:
         tcp_egress_socket_path = (
             str(tcp_egress_socket_path_raw) if tcp_egress_socket_path_raw is not None else None
         )
+        tcp_egress_hosts_path_raw = data.get("tcp_egress_hosts_path")
+        tcp_egress_hosts_path = (
+            str(tcp_egress_hosts_path_raw) if tcp_egress_hosts_path_raw is not None else None
+        )
+        tcp_egress_loopback_bindings = _parse_tcp_egress_loopback_bindings(
+            data.get("tcp_egress_loopback_bindings")
+        )
         deny_unix_socket_paths_data = data.get("deny_unix_socket_paths")
         deny_unix_socket_paths: list[Path] | None = None
         if isinstance(deny_unix_socket_paths_data, list):
@@ -641,6 +708,8 @@ class SandboxPolicy:
             egress_socket_path=egress_socket_path,
             git_ssh_socket_path=git_ssh_socket_path,
             tcp_egress_socket_path=tcp_egress_socket_path,
+            tcp_egress_hosts_path=tcp_egress_hosts_path,
+            tcp_egress_loopback_bindings=tcp_egress_loopback_bindings,
             deny_unix_socket_paths=deny_unix_socket_paths,
             credential_source_paths=credential_source_paths,
             mask_scan_skip_roots=[Path(str(path)) for path in mask_scan_skip_data] or None,
@@ -1596,6 +1665,12 @@ def _clone_policy_with(
         egress_socket_path=policy.egress_socket_path,
         git_ssh_socket_path=policy.git_ssh_socket_path,
         tcp_egress_socket_path=policy.tcp_egress_socket_path,
+        tcp_egress_hosts_path=policy.tcp_egress_hosts_path,
+        tcp_egress_loopback_bindings=(
+            list(policy.tcp_egress_loopback_bindings)
+            if policy.tcp_egress_loopback_bindings is not None
+            else None
+        ),
         deny_unix_socket_paths=(
             list(policy.deny_unix_socket_paths)
             if policy.deny_unix_socket_paths is not None
