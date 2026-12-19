@@ -2,14 +2,16 @@
 // read under the viewer's own access reports it (unavailable when it can't be read),
 // and a way into its chat.
 
-import { useEffect, useMemo, useRef } from "react";
+import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon, ChevronRightIcon } from "lucide-react";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
-import { fetchConversationById } from "@/hooks/useOpenSessionRow";
-import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { fetchConversationById, sessionReadSucceeded } from "@/hooks/useOpenSessionRow";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
+import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
+import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
+import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
 import {
   factoryKeys,
   listIdentities,
@@ -19,7 +21,7 @@ import {
   type TicketAsk,
   type TicketLabel,
 } from "@/lib/factoryApi";
-import { Link, useSearchParams } from "@/lib/routing";
+import { Link } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { findCachedListRow } from "@/lib/sessionListCache";
 import { getSessionSharePath } from "@/lib/shareLink";
@@ -27,9 +29,8 @@ import { cn } from "@/lib/utils";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
-import { projectTicketChatSearch } from "./projectHomeNavigation";
 
-/** How often an open ticket rereads its role sessions' status. */
+/** How often an open ticket rereads session status while HTTP polling is active. */
 const SESSION_STATUS_REFRESH_MS = 30_000;
 const LEAD_INVOLVEMENT = "Coordinates work and handles questions";
 
@@ -56,16 +57,33 @@ export function rolesBySession(page: IdentityPage | undefined): Map<string, Proj
  * access still follows.
  */
 export function useTicketSessionRow(sessionId: string | null) {
+  const reducedPolling = useReducedUiPolling();
   const queryClient = useQueryClient();
+  const connected = useSessionUpdatesConnected();
+  const streamedIds = useContext(StreamedSessionIdsContext);
   const query = useQuery({
     queryKey: ["conversation-backfill", sessionId],
+    meta: { sessionUpdates: reducedPolling === true },
     queryFn: () => fetchConversationById(sessionId!, queryClient),
     initialData: () => (sessionId ? findCachedListRow(queryClient, sessionId) : undefined),
     initialDataUpdatedAt: 0,
-    staleTime: SESSION_STATUS_REFRESH_MS,
-    refetchInterval: SESSION_STATUS_REFRESH_MS,
+    staleTime: () =>
+      reducedPolling && !sessionReadSucceeded(queryClient, sessionId)
+        ? 0
+        : SESSION_STATUS_REFRESH_MS,
+    // The server caps its watch-set; an omitted card still needs the HTTP fallback.
+    refetchInterval: (sessionQuery) =>
+      reducedPolling &&
+      connected &&
+      sessionId !== null &&
+      streamedIds.has(sessionId) &&
+      sessionQuery.state.data &&
+      sessionReadSucceeded(queryClient, sessionId) &&
+      !sessionDenied(sessionQuery.state.data, sessionQuery.state.error)
+        ? false
+        : SESSION_STATUS_REFRESH_MS,
     retry: false,
-    enabled: sessionId !== null,
+    enabled: sessionId !== null && reducedPolling !== undefined,
   });
   return { query, denied: sessionDenied(query.data, query.error) };
 }
@@ -76,20 +94,36 @@ function sessionDenied(row: unknown, error: unknown): boolean {
 }
 
 /**
- * Whether the viewer can open *sessionId* now, from reads of its own: other views'
- * writes to the session's cached row don't count as one.
+ * Whether the selected session query has read a row the viewer can open.
+ * A list row used as initial data is stale until that read succeeds.
  */
 export function useSessionReadable(sessionId: string | null): boolean {
+  const reducedPolling = useReducedUiPolling();
   const queryClient = useQueryClient();
-  const query = useQuery({
+  const { query } = useTicketSessionRow(reducedPolling ? sessionId : null);
+  const legacy = useQuery({
     queryKey: ["factory", "session-readable", sessionId],
     queryFn: async () => (await fetchConversationById(sessionId!, queryClient)) !== null,
     staleTime: SESSION_STATUS_REFRESH_MS,
     refetchInterval: SESSION_STATUS_REFRESH_MS,
     retry: false,
-    enabled: sessionId !== null,
+    enabled: reducedPolling === false && sessionId !== null,
   });
-  return query.data === true && !sessionDenied(undefined, query.error);
+  const readable = useSyncExternalStore(
+    (notify) =>
+      queryClient.getQueryCache().subscribe((event) => {
+        if (
+          event.query.queryKey[0] === "conversation-backfill" &&
+          event.query.queryKey[1] === sessionId
+        )
+          notify();
+      }),
+    () => sessionReadSucceeded(queryClient, sessionId),
+    () => false,
+  );
+  return reducedPolling
+    ? readable && Boolean(query.data)
+    : legacy.data === true && !sessionDenied(undefined, legacy.error);
 }
 
 /** One card on a ticket: a session, the role it works as, and what it did here. */
@@ -159,16 +193,6 @@ export function ticketRoleCards({
   return cards;
 }
 
-/** The session's chat: beside the ticket on wide screens, the full session on phones. */
-function useChatHref(ticketId: string) {
-  const [search] = useSearchParams();
-  const phone = useIsMobileViewport();
-  return (sessionId: string) =>
-    phone
-      ? getSessionSharePath(encodeURIComponent(sessionId))
-      : projectTicketChatSearch(ticketId, sessionId, search);
-}
-
 /** The session's status as its row reports it; nothing is assumed for one not read. */
 function statusText(
   unavailable: boolean,
@@ -194,13 +218,11 @@ function statusText(
 
 function SessionCard({
   card,
-  ticketId,
   raisedAsk,
   returnFocus,
   onFocusReturned,
 }: {
   card: TicketRoleCard & { sessionId: string };
-  ticketId: string;
   /** The card's session raised the ticket's open question. */
   raisedAsk: boolean;
   /** Its chat just closed, so focus comes back here once. */
@@ -213,7 +235,6 @@ function SessionCard({
     linkRef.current?.focus();
     onFocusReturned?.();
   }, [returnFocus, onFocusReturned]);
-  const chatHref = useChatHref(ticketId);
   const { query, denied } = useTicketSessionRow(card.sessionId);
   const session = query.data;
   const badgeRows = useMemo(() => (session ? [session] : []), [session]);
@@ -227,23 +248,25 @@ function SessionCard({
   return (
     <Link
       ref={linkRef}
-      to={chatHref(card.sessionId)}
+      to={getSessionSharePath(encodeURIComponent(card.sessionId))}
       data-testid="factory-role-card"
       data-chat-session={card.sessionId}
       className={cn(
-        "flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
+        "flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 group-data-[columns=1]/ticket:items-center hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
         respond && "bg-brand-accent/10 hover:bg-brand-accent/15",
       )}
     >
       {card.role ? (
-        <FactoryAvatar name={card.role.name} colorKey={card.role.id} className="mt-0.5" />
+        <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
       ) : (
-        <BotIcon aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+        <BotIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
       )}
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm">
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm group-data-[columns=1]/ticket:flex-row group-data-[columns=1]/ticket:flex-wrap group-data-[columns=1]/ticket:items-center group-data-[columns=1]/ticket:gap-x-2">
         <span className="font-medium wrap-anywhere">{name}</span>
-        <span className="text-muted-foreground wrap-anywhere">{card.involvement}</span>
-        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs">
+        <span className="text-muted-foreground wrap-anywhere group-data-[columns=1]/ticket:flex-1">
+          {card.involvement}
+        </span>
+        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs group-data-[columns=1]/ticket:ml-auto group-data-[columns=1]/ticket:pt-0">
           <span
             data-testid="factory-role-status"
             className="flex items-center gap-1.5 text-muted-foreground"
@@ -271,13 +294,18 @@ function UnboundRoleCard({ card }: { card: TicketRoleCard & { role: ProjectIdent
   return (
     <div
       data-testid="factory-role-card"
-      className="flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2"
+      className="flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 group-data-[columns=1]/ticket:items-center"
     >
-      <FactoryAvatar name={card.role.name} colorKey={card.role.id} className="mt-0.5" />
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm">
+      <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm group-data-[columns=1]/ticket:flex-row group-data-[columns=1]/ticket:flex-wrap group-data-[columns=1]/ticket:items-center group-data-[columns=1]/ticket:gap-x-2">
         <span className="font-medium wrap-anywhere">{card.role.name}</span>
-        <span className="text-muted-foreground wrap-anywhere">{card.involvement}</span>
-        <span data-testid="factory-role-status" className="pt-0.5 text-xs text-muted-foreground">
+        <span className="text-muted-foreground wrap-anywhere group-data-[columns=1]/ticket:flex-1">
+          {card.involvement}
+        </span>
+        <span
+          data-testid="factory-role-status"
+          className="pt-0.5 text-xs text-muted-foreground group-data-[columns=1]/ticket:pt-0"
+        >
           No session
         </span>
       </span>
@@ -340,7 +368,6 @@ export function FactoryTicketRoles({
             {card.sessionId !== null ? (
               <SessionCard
                 card={{ ...card, sessionId: card.sessionId }}
-                ticketId={ticketId}
                 raisedAsk={card.sessionId === askSessionId}
                 returnFocus={card.sessionId === returnFocusSessionId}
                 onFocusReturned={onFocusReturned}

@@ -455,6 +455,7 @@ export function GridSessionPane({
       conversationId: sessionId,
       workspaceRoot: environment.data?.root ?? null,
       workspaceHome: environment.data?.home ?? null,
+      sandboxResumable: session?.hostResumable ?? false,
       sessionHostId: session?.hostId,
       isChangedPath,
       changedPathsLoading,
@@ -470,6 +471,7 @@ export function GridSessionPane({
       showFiles,
       sessionId,
       environment.data,
+      session?.hostResumable,
       session?.hostId,
       isChangedPath,
       changedPathsLoading,
@@ -701,6 +703,8 @@ export function GridSessionPane({
                     (state.todos?.length ?? 0) > 0
                   }
                   showBrowserTab={supportsBrowser()}
+                  showChromeBrowser={isFeatureEnabled(serverInfo, "chrome_browser")}
+                  chromeBrowserPending={serverInfo === "loading"}
                   onReveal={onOpenWorkspace}
                   changedCount={changedCount}
                   subagentsWorking={childSessions.filter((child) => child.busy).length}

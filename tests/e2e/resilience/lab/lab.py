@@ -1030,17 +1030,30 @@ class Lab:
 
     def _start_model(self) -> None:
         env = self._base_env()
-        # The lab's proxies have bound their listeners before this release.
-        self._model_port_reservation.close()
-        self._spawn(
-            "model",
-            [sys.executable, "-m", "tests.e2e.resilience.lab.model_server", str(self._model_port)],
-            env,
-        )
+        try:
+            model = self._spawn(
+                "model",
+                [
+                    sys.executable,
+                    "-m",
+                    "tests.e2e.resilience.lab.model_server",
+                    str(self._model_port),
+                ],
+                env,
+                listener=self._model_port_reservation,
+            )
+        finally:
+            self._model_port_reservation.close()
         self.model = MockModel(self._model_url)
         probe = self._client(self._model_url, timeout=2.0)
+
+        def _healthy() -> bool | None:
+            if not model.running:
+                raise RuntimeError(f"mock model server exited:\n{model.log_tail()}")
+            return True if _ok(probe, "/stats") else None
+
         wait_for(
-            lambda: True if _ok(probe, "/stats") else None,
+            _healthy,
             timeout=30,
             what="the mock model server",
         )

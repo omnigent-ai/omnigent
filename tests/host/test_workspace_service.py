@@ -68,6 +68,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
+from omnigent.host.workspace_binding import bind_workspace_socket
 from omnigent.host.workspace_git.ignored import DirectoryIgnores
 from omnigent.host.workspace_git.runner import Deadline, GitError, GitProblem, GitRepository
 from omnigent.host.workspace_methods import WORKSPACE_METHODS
@@ -80,6 +81,7 @@ from omnigent.host.workspace_service import (
     start_workspace_socket,
 )
 from omnigent.host.workspace_tokens import mint_token
+from omnigent.runner import pull_request_metadata
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry, deliver_workspace_reply
 from omnigent.workspace_fs import WorkspaceReader, single_child_chain
@@ -1053,8 +1055,7 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
     # Only the server's route serves pull requests, and it lists only what the caller may
     # call; tests/host/test_workspace_api_pull_requests.py covers both.
     pull_requests = {name for name, method in WORKSPACE_METHODS.items() if method.pull_request}
-    # The pull request methods' own feature comes and goes with them.
-    pull_requests.add(WRITE_ACCOUNT_FEATURE)
+    pull_requests.update({WRITE_ACCOUNT_FEATURE, pull_request_metadata.CAPABILITY})
     listed = set(response.capabilities) - pull_requests
     assert listed ^ (_RG_METHODS - _WITH_RG) == {
         "ListDirectory",
@@ -1076,6 +1077,7 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
         "comparison.repository",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "ListRepositoryRefs",
         "ListBranchCommits",
         "branch_commits",
@@ -1319,6 +1321,85 @@ async def test_socket_that_cannot_be_prepared_leaves_the_host_running(
     def no_space(*_args: object, **_kwargs: object) -> str:
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr("omnigent.host.workspace_service.tempfile.mkdtemp", no_space)
+    monkeypatch.setattr("omnigent.host.workspace_binding.tempfile.mkdtemp", no_space)
 
     assert await start_workspace_socket(lambda ws: WorkspaceReader(Path(ws)), host_id="h") is None
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix sockets")
+async def test_socket_bound_before_the_service_loads_answers_a_waiting_caller(
+    tmp_path: Path,
+) -> None:
+    """A call made before the service starts is answered once it does, on the announced socket."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _workspace(workspace)
+    binding = bind_workspace_socket()
+    assert binding is not None
+    token, _ = mint_token(
+        binding.token_key, host_id="host_a", session_id="s1", workspace=str(workspace)
+    )
+
+    # Connect and send before anything serves the socket: the request waits in the backlog.
+    reader, writer = await asyncio.open_unix_connection(str(binding.path))
+    writer.write(
+        b"POST /omnigent.api.workspace.v1alpha1.WorkspaceService/ListDirectory HTTP/1.1\r\n"
+        b"Host: workspace\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+        b"Connection: close\r\nAuthorization: Bearer " + token.encode() + b"\r\n\r\n{}"
+    )
+    await writer.drain()
+
+    listener = await start_workspace_socket(
+        lambda ws: WorkspaceReader(Path(ws)), host_id="host_a", binding=binding
+    )
+    assert listener is not None
+    try:
+        assert listener.path == binding.path
+        response = await asyncio.wait_for(reader.read(), timeout=5.0)
+        assert response.startswith(b"HTTP/1.1 200"), response[:200]
+        assert b"notes.md" in response
+    finally:
+        writer.close()
+        await listener.stop()
+
+    assert not binding.path.parent.exists()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix sockets")
+async def test_cancelling_socket_startup_stops_the_server_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A start cancelled before the server is up does not leave its serve task running."""
+    serving = asyncio.Event()
+    serve_cancelled = asyncio.Event()
+
+    class _NeverStartedServer:
+        started = False
+
+        def __init__(self, config: object) -> None:
+            self.config = config
+
+        async def serve(self, sockets: list[socket.socket]) -> None:
+            serving.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                serve_cancelled.set()
+                raise
+
+    monkeypatch.setattr("omnigent.host.workspace_service.NoSignalServer", _NeverStartedServer)
+    binding = bind_workspace_socket()
+    assert binding is not None
+    try:
+        start = asyncio.create_task(
+            start_workspace_socket(
+                lambda ws: WorkspaceReader(Path(ws)), host_id="host_a", binding=binding
+            )
+        )
+        await asyncio.wait_for(serving.wait(), timeout=5.0)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        await asyncio.wait_for(serve_cancelled.wait(), timeout=5.0)
+    finally:
+        binding.discard()

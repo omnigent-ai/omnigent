@@ -71,14 +71,19 @@ _INDEX_NOTE = (
 
 _SEARCH_TOOLS = "memory_search, memory_get, memory_list, memory_write and memory_delete"
 _PATH_TOOLS = "memory_get, memory_list, memory_write and memory_delete"
+_WHEN_TO_RECALL = (
+    "- Consult memory when the user asks you to recall something or when their "
+    "preferences, earlier work, or project decisions could change the answer. A "
+    "question like 'Where did we leave off?' is enough. Skip the lookup for "
+    "self-contained questions. If the user asks you to ignore memory, leave it out.\n"
+)
 _SEARCH_FIRST = (
-    "- Search it before starting non-trivial work, and whenever the user refers to "
-    "something from the past.\n"
+    "- If a path in the index matches the task, read it with memory_get. Otherwise "
+    "use memory_search with the project, topic, or decision you need.\n"
 )
 _CHECK_FIRST = (
-    "- Check the saved memories below before starting non-trivial work, and whenever "
-    "the user refers to something from the past; memory_list lists the paths under a "
-    "prefix.\n"
+    "- If a path in the index matches the task, read it with memory_get. Otherwise "
+    "use memory_list under the relevant prefix, then read the matching entry.\n"
 )
 _GUIDANCE_RULES = (
     "- Save what a later session could not work out on its own, with memory_write, "
@@ -92,6 +97,8 @@ _GUIDANCE_RULES = (
     "dashboard or an issue tracker.\n"
     "- Don't save what the code, its git history or the repository's instruction files "
     "already say, and never save secrets, credentials or one-off task details.\n"
+    "- When the user asks you to remember something or corrects a saved fact, use "
+    "memory_write. When they ask you to forget it, use memory_delete.\n"
     "- Before saving, check whether a memory already covers it; if one does, read it and "
     "update it instead of adding a near-duplicate. Give every memory a one-line "
     "description: it is listed when sessions start. Delete memories that turn out to be "
@@ -120,6 +127,7 @@ def memory_guidance(*, search: bool, project: str | None = None) -> str:
         "You have long-term memory that persists across sessions and is shared by every "
         f"harness and model the user works with. Use it through "
         f"{_SEARCH_TOOLS if search else _PATH_TOOLS}.\n"
+        + _WHEN_TO_RECALL
         + (_SEARCH_FIRST if search else _CHECK_FIRST)
         + _GUIDANCE_RULES
         + project_line

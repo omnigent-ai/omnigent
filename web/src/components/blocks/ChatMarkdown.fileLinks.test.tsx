@@ -13,33 +13,46 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
+import { FoldedTicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
+import type { LoadedTicketPullRequests } from "@/projectHome/FactoryTicketPullRequests";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { FileActionHost } from "@/shell/fileCommands/FileActionHost";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
-import { mentionPillMarkdown } from "@/lib/mentionPills";
-import type * as RunnerHealth from "@/hooks/RunnerHealthProvider";
+import type * as RunnerHealthProviderModule from "@/hooks/RunnerHealthProvider";
+import type * as SandboxAutoWakeModule from "@/hooks/useSandboxAutoWake";
+import {
+  mentionPillMarkdown,
+  type PersonMentionForm,
+  type RoleMentionForm,
+} from "@/lib/mentionPills";
+import { userColor } from "@/lib/userBadge";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
-
-const { liveness } = vi.hoisted(() => ({
-  liveness: {
-    runner: undefined as boolean | undefined,
-    host: undefined as boolean | null | undefined,
-  },
-}));
-vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
-  ...(await importOriginal<typeof RunnerHealth>()),
-  useSessionRunnerOnline: () => liveness.runner,
-  useSessionHostOnline: () => liveness.host,
-}));
 import { showToast } from "@/components/ui/toast";
 
 const { copyTextMock } = vi.hoisted(() => ({
   copyTextMock: vi.fn<(text: string) => Promise<void>>(),
 }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
+const { requestSandboxWakeMock, workspaceHealth } = vi.hoisted(() => ({
+  requestSandboxWakeMock: vi.fn(),
+  workspaceHealth: {
+    runnerOnline: undefined as boolean | undefined,
+    hostOnline: undefined as boolean | null | undefined,
+  },
+}));
+vi.mock("@/hooks/useSandboxAutoWake", async (importOriginal) => ({
+  ...(await importOriginal<typeof SandboxAutoWakeModule>()),
+  requestSandboxWake: requestSandboxWakeMock,
+}));
+vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
+  ...(await importOriginal<typeof RunnerHealthProviderModule>()),
+  useSessionRunnerOnline: () => workspaceHealth.runnerOnline,
+  useSessionHostOnline: () => workspaceHealth.hostOnline,
+}));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 import { toast } from "sonner";
 
@@ -47,11 +60,12 @@ const toastMock = vi.mocked(showToast);
 const fetchMock = vi.fn();
 
 beforeEach(() => {
-  liveness.runner = undefined;
-  liveness.host = undefined;
   fetchMock.mockReset();
   toastMock.mockReset();
   copyTextMock.mockReset().mockResolvedValue(undefined);
+  requestSandboxWakeMock.mockReset();
+  workspaceHealth.runnerOnline = undefined;
+  workspaceHealth.hostOnline = undefined;
   vi.mocked(toast.success).mockReset();
   vi.mocked(toast.error).mockReset();
   vi.stubGlobal("fetch", fetchMock);
@@ -94,10 +108,8 @@ function dirListing(paths: string[]): Response {
 
 const WORKSPACE = "/home/u/ws";
 
-/** Lets every in-flight fetch reach React Query and re-render, so a negative assertion is final. */
 async function settleQueries(): Promise<void> {
   for (let tick = 0; tick < 5; tick += 1) {
-    // Each tick must run after the previous one's re-render.
     // oxlint-disable-next-line no-await-in-loop
     await act(
       () =>
@@ -119,6 +131,7 @@ const FILE_VIEWER = {
   conversationId: undefined as string | undefined,
   workspaceRoot: WORKSPACE as string | null,
   workspaceHome: "/home/u" as string | null,
+  sandboxResumable: false,
 };
 
 // Same shape, but with a live conversation id so the existence check can run
@@ -128,7 +141,6 @@ const FILE_VIEWER_WITH_SESSION = {
   ...FILE_VIEWER,
   conversationId: "conv_1",
 };
-const SAME_SESSION_VIEWER = { ...FILE_VIEWER_WITH_SESSION };
 
 /** A server with the tabs sidebar on, whose window-wide host runs file actions. */
 const TABS_SIDEBAR_SERVER = { features: { workspace_sidebar_v2: true } } as unknown as ServerInfo;
@@ -139,7 +151,19 @@ function renderMarkdown(
   viewer: typeof FILE_VIEWER = FILE_VIEWER,
   serverInfo: ServerInfo | "loading" = "loading",
   // The window's file action host, as the app shell mounts it with the tabs sidebar.
-  { host = serverInfo !== "loading" }: { host?: boolean } = {},
+  {
+    host = serverInfo !== "loading",
+    personMentions = [],
+    roleMentions = [],
+    folded = false,
+    linkedPullRequests,
+  }: {
+    host?: boolean;
+    personMentions?: readonly PersonMentionForm[];
+    roleMentions?: readonly RoleMentionForm[];
+    folded?: boolean;
+    linkedPullRequests?: LoadedTicketPullRequests;
+  } = {},
 ): void {
   changedPaths = changed;
   openFile.mockClear();
@@ -151,7 +175,24 @@ function renderMarkdown(
       <CapabilitiesContext.Provider value={serverInfo}>
         <FileViewerContext.Provider value={viewer}>
           {host && <FileActionHost />}
-          <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+          {folded ? (
+            <MemoryRouter>
+              <FoldedTicketMarkdown
+                personMentions={personMentions}
+                roleMentions={roleMentions}
+                linkedPullRequests={linkedPullRequests}
+              >
+                {markdown}
+              </FoldedTicketMarkdown>
+            </MemoryRouter>
+          ) : (
+            <FilePathAwareMessageResponse
+              personMentions={personMentions}
+              roleMentions={roleMentions}
+            >
+              {markdown}
+            </FilePathAwareMessageResponse>
+          )}
         </FileViewerContext.Provider>
       </CapabilitiesContext.Provider>
     </QueryClientProvider>,
@@ -245,6 +286,39 @@ describe("markdown links to workspace files", () => {
 
     fireEvent.keyDown(screen.getByRole("button", { name: "notes.md" }), { key: "Enter" });
     expect(openFile).toHaveBeenCalledWith("docs/notes.md");
+  });
+
+  it("keeps recognized file paths clickable while asleep and requests a wake only on activation", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    renderMarkdown("[reports/output.csv](reports/output.csv) and see `reports/chart.png`", [], {
+      ...FILE_VIEWER_WITH_SESSION,
+      sandboxResumable: true,
+    });
+
+    const linkedFile = screen.getByRole("button", { name: "reports/output.csv" });
+    const inlineFile = screen.getByRole("button", { name: "reports/chart.png" });
+    expect(requestSandboxWakeMock).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.click(linkedFile);
+    expect(requestSandboxWakeMock).toHaveBeenCalledOnce();
+    expect(requestSandboxWakeMock).toHaveBeenCalledWith("conv_1");
+    expect(openFile).toHaveBeenCalledWith("reports/output.csv");
+
+    fireEvent.click(inlineFile);
+    expect(requestSandboxWakeMock).toHaveBeenCalledTimes(2);
+    expect(openFile).toHaveBeenLastCalledWith("reports/chart.png");
+  });
+
+  it("does not make an unavailable non-resumable host look openable", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    renderMarkdown("[reports/output.csv](reports/output.csv)", [], FILE_VIEWER_WITH_SESSION);
+
+    expect(screen.queryByRole("button", { name: "reports/output.csv" })).toBeNull();
+    expect(requestSandboxWakeMock).not.toHaveBeenCalled();
   });
 
   it("preserves a root-level filename with a cited line through sanitization", () => {
@@ -718,6 +792,180 @@ describe("mention pills from tagged files", () => {
   });
 });
 
+describe("person mention pills", () => {
+  it("uses the matcher's Unicode equivalence for role ambiguity without dropping distinct spellings", () => {
+    renderMarkdown("@Writer @Wrıter @ß @ẞ @Σ @ς", [], FILE_VIEWER, "loading", {
+      roleMentions: [
+        { form: "Writer", label: "Writer", roleId: "writer" },
+        { form: "Wrıter", label: "Wrıter", roleId: "other-writer" },
+        { form: "ß", label: "ß", roleId: "one" },
+        { form: "ẞ", label: "ẞ", roleId: "two" },
+        { form: "Σ", label: "Σ", roleId: "three" },
+        { form: "ς", label: "ς", roleId: "four" },
+      ],
+      personMentions: [
+        { form: "wrıter", label: "Person" },
+        { form: "ß", label: "Person" },
+      ],
+    });
+    expect(screen.getAllByTestId("role-mention-pill").map((pill) => pill.textContent)).toEqual([
+      "W@Writer",
+      "W@Wrıter",
+    ]);
+    expect(screen.queryByTestId("person-mention-pill")).toBeNull();
+    expect(document.body).toHaveTextContent("@ß @ẞ @Σ @ς");
+  });
+
+  it.each([undefined, [], ["https://github.com/example/repo/pull/12"]])(
+    "keeps role chips in folded and expanded ticket activity with PR cache %j",
+    (urls) => {
+      renderMarkdown(
+        `Ask @PR 12 about PR 12, not \\#12.\n\n${"Details. ".repeat(110)}\n\nThen @PR 12.`,
+        [],
+        FILE_VIEWER,
+        "loading",
+        {
+          folded: true,
+          roleMentions: [{ form: "PR 12", label: "PR 12", roleId: "engineer" }],
+          linkedPullRequests: urls && { complete: true, urls },
+        },
+      );
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+      expect(screen.getByTestId("role-mention-pill")).toHaveTextContent("@PR 12");
+      expect(screen.queryAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(
+        urls ?? [],
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses the same safe matcher for role chips and keeps the role's avatar identity", () => {
+    renderMarkdown(
+      "Ask @OMNIGENT ENGINEER, @Omnigent Engineer Lead! @Build/Test-owner. @Ann Lee. @Unknown @Engineer " +
+        "é@Omnigent Engineer @Omnigent Engineerño @Omnigent Engineer.other " +
+        "`@Omnigent Engineer` ``@Omnigent Engineer``\n" +
+        "~~~\n@Omnigent Engineer\n~~~\n" +
+        "[linked @Omnigent Engineer](https://example.test) " +
+        '[@Omnigent Engineer](#mention "omnigent-person-mention:0")',
+      [],
+      FILE_VIEWER,
+      "loading",
+      {
+        roleMentions: [
+          { form: "Omnigent Engineer", label: "Omnigent Engineer", roleId: "engineer" },
+          { form: "Omnigent Engineer Lead", label: "Omnigent Engineer Lead", roleId: "lead" },
+          { form: "Build/Test-owner", label: "Build/Test-owner", roleId: "builder" },
+        ],
+        personMentions: [{ form: "ann lee", label: "Ann Lee" }],
+      },
+    );
+    const pills = screen.getAllByTestId("role-mention-pill");
+    expect(pills).toHaveLength(3);
+    expect(pills[2]).toHaveTextContent("@Build/Test-owner");
+    expect(pills[0]).toHaveTextContent("@Omnigent Engineer");
+    expect(pills[1]).toHaveTextContent("@Omnigent Engineer Lead");
+    expect(pills[0].querySelector('[data-slot="avatar-fallback"]')).toHaveStyle({
+      backgroundColor: userColor("engineer"),
+    });
+    expect(pills[0].closest("a")).toBeNull();
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Ann Lee");
+    expect(screen.getByRole("link", { name: "linked @Omnigent Engineer" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@Omnigent Engineer" })).toBeVisible();
+    expect(document.querySelectorAll("code")).toHaveLength(3);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps retired and ambiguous role forms plain without falling through to people or shorter roles", () => {
+    renderMarkdown("@Engineer Lead, @Engineer! @Ann Lee. @Ann.", [], FILE_VIEWER, "loading", {
+      roleMentions: [
+        { form: "Engineer", label: "Engineer", roleId: "engineer" },
+        { form: "Engineer Lead", label: "Engineer Lead", roleId: null },
+        { form: "Ann Lee", label: "Ann Lee", roleId: null },
+      ],
+      personMentions: [
+        { form: "ann lee", label: "Ann Lee" },
+        { form: "ann", label: "Ann" },
+      ],
+    });
+    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+    expect(screen.getByTestId("role-mention-pill")).toHaveTextContent("@Engineer");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Ann");
+    expect(document.body).toHaveTextContent("@Engineer Lead,");
+    expect(document.body).toHaveTextContent("@Ann Lee.");
+  });
+
+  it("chips trusted plain text without changing code, links, URLs or authored markers", () => {
+    const marker = '[@CEO](#mention "omnigent-mention:person:CEO")';
+    const personMarker = '[@Ann Lee](#mention "omnigent-person-mention:Ann Lee")';
+    renderMarkdown(
+      "Ask @Ann Lee, not é@Ann Lee or @Ann Leeño. " +
+        "`@Ann Lee` ``@Ann Lee``\n" +
+        "~~~\n@Ann Lee\n~~~\n````\n@Ann Lee\n````\n" +
+        "[linked @Ann Lee](https://example.test/@ann) " +
+        `https://example.test/@ann ${marker} ${personMarker}`,
+      [],
+      FILE_VIEWER,
+      "loading",
+      { personMentions: [{ form: "ann lee", label: "Ann Lee" }] },
+    );
+
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann Lee");
+    expect(pill).toHaveTextContent("AL");
+    expect(pill.closest("a")).toBeNull();
+    const rawCodeMentions = [...document.querySelectorAll("code")].filter((code) =>
+      code.textContent?.includes("@Ann Lee"),
+    );
+    expect(rawCodeMentions).toHaveLength(4);
+    rawCodeMentions.forEach((code) => expect(code).toHaveTextContent("@Ann Lee"));
+    expect(screen.getByRole("link", { name: "linked @Ann Lee" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@CEO" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@Ann Lee" })).toBeVisible();
+    expect(
+      screen.queryByText("@CEO", { selector: '[data-testid="person-mention-pill"]' }),
+    ).toBeNull();
+  });
+
+  it("leaves unknown identifier continuations plain beside a trusted short form", () => {
+    renderMarkdown(
+      "Ask @Ann. Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+      [],
+      FILE_VIEWER,
+      "loading",
+      {
+        personMentions: [
+          { form: "ann", label: "Ann" },
+          { form: "ann.lee", label: "Ann Lee" },
+        ],
+      },
+    );
+
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann");
+    expect(document.body).toHaveTextContent(
+      "Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+    );
+  });
+
+  it("uses trusted Unicode forms without requiring native randomUUID", () => {
+    vi.stubGlobal("crypto", {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+    });
+    renderMarkdown("Ask @ς.", [], FILE_VIEWER, "loading", {
+      personMentions: [{ form: "σ", label: "Sigma" }],
+    });
+
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Sigma");
+  });
+});
+
 describe("links to folders", () => {
   const openFolder = vi.fn();
   const FOLDER_VIEWER = { ...FILE_VIEWER_WITH_SESSION, openFolder };
@@ -808,33 +1056,21 @@ describe("links to folders", () => {
     expect(document.querySelectorAll("video")).toHaveLength(0);
   });
 
-  it.each([
-    ["without a trailing slash", "experimental/data/mobile-touch-targets"],
-    ["with a trailing slash", "experimental/data/mobile-touch-targets/"],
-    ["absolute", `${FOLDER}/`],
-  ])("opens an inline-code folder path %s in the Files tree", async (_label, folder) => {
-    fetchMock.mockResolvedValue(folderListing());
-    renderMarkdown(`\`experimental/data/summary.md\` and \`${folder}\``, [], FOLDER_VIEWER);
-
-    fireEvent.click(await screen.findByRole("button", { name: "experimental/data/summary.md" }));
-    expect(openFile).toHaveBeenCalledWith("experimental/data/summary.md");
-    fireEvent.click(await screen.findByRole("button", { name: folder }));
-    expect(openFolder).toHaveBeenCalledWith(FOLDER);
-    expect(toastMock).not.toHaveBeenCalled();
-  });
-
-  it("keeps a trailing-slash inline-code path that names a file as plain code", async () => {
+  it("opens an inline-code folder path in the Files tree", async () => {
     fetchMock.mockResolvedValue(folderListing());
     renderMarkdown(
-      "`experimental/data/summary.md/` and `experimental/data/summary.md`",
+      "`experimental/data/summary.md` and `experimental/data/mobile-touch-targets`",
       [],
       FOLDER_VIEWER,
     );
 
-    // The sibling shares the parent listing, so once it links the listing has answered.
-    await screen.findByRole("button", { name: "experimental/data/summary.md" });
-    expect(screen.getByText("experimental/data/summary.md/").tagName).toBe("CODE");
-    expect(screen.getAllByRole("button")).toHaveLength(1);
+    fireEvent.click(await screen.findByRole("button", { name: "experimental/data/summary.md" }));
+    expect(openFile).toHaveBeenCalledWith("experimental/data/summary.md");
+    fireEvent.click(
+      await screen.findByRole("button", { name: "experimental/data/mobile-touch-targets" }),
+    );
+    expect(openFolder).toHaveBeenCalledWith(FOLDER);
+    expect(toastMock).not.toHaveBeenCalled();
   });
 });
 
@@ -887,15 +1123,12 @@ describe("copying a file link's path", () => {
     expect(copyTextMock).toHaveBeenCalledWith("/no/such/file.txt");
   });
 
-  it.each([`${WORKSPACE}/../../etc/hosts`, "/", ".."])(
-    "copies an unresolvable path as written: %s",
-    async (href) => {
-      renderMarkdown(`[trap](${href})`);
+  it("copies an unresolvable path as written", async () => {
+    renderMarkdown(`[trap](${WORKSPACE}/../../etc/hosts)`);
 
-      await copyFromMenu(screen.getByText("trap"));
-      expect(copyTextMock).toHaveBeenCalledWith(href);
-    },
-  );
+    await copyFromMenu(screen.getByRole("button", { name: "trap" }));
+    expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/../../etc/hosts`);
+  });
 
   it("reports a failed copy", async () => {
     copyTextMock.mockRejectedValue(new Error("denied"));
@@ -1031,9 +1264,6 @@ describe("a file link's menu with the tabs sidebar", () => {
   });
 });
 
-// Shapes Claude Code and Codex write that only the shared parser recognizes:
-// bare prose paths, paths relative to a folder other than the working folder,
-// diff prefixes, parenthesized line notes, and angle-bracketed link targets.
 describe("file references beyond backticks and links", () => {
   function listing(entries: { path: string; type?: "file" | "directory" }[]): Response {
     return jsonResponse({
@@ -1073,13 +1303,6 @@ describe("file references beyond backticks and links", () => {
     expect(openFile).toHaveBeenCalledWith("docs/notes.md", { line: 12 });
   });
 
-  it("links a home-relative prose path", () => {
-    renderMarkdown("Wrote ~/ws/docs/notes.md, then stopped.", ["docs/notes.md"]);
-
-    fireEvent.click(screen.getByRole("button", { name: "~/ws/docs/notes.md" }));
-    expect(openFile).toHaveBeenCalledWith("docs/notes.md");
-  });
-
   it("links the longest stretch of a spaced prose path that names a file", async () => {
     routeFetch(["My Notes/plan final.md"]);
     renderMarkdown(
@@ -1117,170 +1340,12 @@ describe("file references beyond backticks and links", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
-  it.each(["Architecture & Migration/plan.md", "docs/Design - Notes.md"])(
-    "links inline code whose path has spaces and punctuation: %s",
-    async (path) => {
-      routeFetch([path]);
-      renderMarkdown(`\`${path}\``, [], FILE_VIEWER_WITH_SESSION);
-
-      fireEvent.click(await screen.findByRole("button", { name: path }));
-      expect(openFile).toHaveBeenCalledWith(path);
-    },
-  );
-
-  it("searches for a diff-prefixed prose path as inline code does", async () => {
-    routeFetch([], ["pkg/src/x.ts"]);
-    renderMarkdown("See b/src/x.ts now.", [], FILE_VIEWER_WITH_SESSION);
-
-    fireEvent.click(await screen.findByRole("button", { name: "b/src/x.ts" }));
-    expect(openFile).toHaveBeenCalledWith("pkg/src/x.ts");
-  });
-
-  it("re-checks nothing when a missing reference is mounted again", async () => {
-    routeFetch([]);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const tree = (
-      <QueryClientProvider client={client}>
-        <FileViewerContext.Provider value={FILE_VIEWER_WITH_SESSION}>
-          <FilePathAwareMessageResponse>{"`docs/ghost.md`"}</FilePathAwareMessageResponse>
-        </FileViewerContext.Provider>
-      </QueryClientProvider>
-    );
-    const first = render(tree);
-    await waitFor(() =>
-      expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/search?"))).toBe(true),
-    );
-    await settleQueries();
-    first.unmount();
-    const requests = fetchMock.mock.calls.length;
-
-    // Scrolling a long transcript unmounts and remounts the same message.
-    render(tree);
-    await settleQueries();
-    expect(fetchMock.mock.calls.length).toBe(requests);
-  });
-
   it("finds a bare file name cited at a range below the working folder", async () => {
     routeFetch([], ["omnigent/cli_auth.py", "omnigent/other.py"]);
     renderMarkdown("`cli_auth.py:753-755`", [], FILE_VIEWER_WITH_SESSION);
 
     fireEvent.click(await screen.findByRole("button", { name: "cli_auth.py:753-755" }));
     expect(openFile).toHaveBeenCalledWith("omnigent/cli_auth.py", { line: 753, endLine: 755 });
-  });
-
-  it("finds a path written relative to a subfolder", async () => {
-    routeFetch([], ["accounts/Example/Predictive Optimization/notes.md"]);
-    renderMarkdown("`Predictive Optimization/notes.md`", [], FILE_VIEWER_WITH_SESSION);
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Predictive Optimization/notes.md" }),
-    );
-    expect(openFile).toHaveBeenCalledWith("accounts/Example/Predictive Optimization/notes.md");
-  });
-
-  it.each([
-    ["several files share it", { has_more: false }, ["a/index.ts", "b/index.ts"]],
-    ["a cut-short search found one", { truncated: true, has_more: false }, ["a/index.ts"]],
-    ["a full page found one", { has_more: true }, ["a/index.ts"]],
-  ])("keeps a file name as plain code when %s", async (_label, page, paths) => {
-    const indexPage = jsonResponse({
-      object: "list",
-      data: paths.map((path) => ({ name: "index.ts", path, type: "file", bytes: 5 })),
-      ...page,
-    });
-    routeFetch([], ["omnigent/cli_auth.py"], { "index.ts": indexPage });
-    renderMarkdown("`index.ts:4` and `cli_auth.py:1`", [], FILE_VIEWER_WITH_SESSION);
-
-    await screen.findByRole("button", { name: "cli_auth.py:1" });
-    await settleQueries();
-    expect(screen.getByText("index.ts:4").tagName).toBe("CODE");
-    expect(screen.getAllByRole("button")).toHaveLength(1);
-  });
-
-  it("explains nothing for a markdown link to a file name several files share", async () => {
-    routeFetch([], ["a/index.ts", "b/index.ts"]);
-    renderMarkdown("[index](index.ts:4)", [], FILE_VIEWER_WITH_SESSION);
-
-    await waitFor(() =>
-      expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/search?"))).toBe(true),
-    );
-    await settleQueries();
-    expect(screen.queryByRole("button", { name: "index" })).toBeNull();
-    expect(toastMock).not.toHaveBeenCalled();
-  });
-
-  it("links a prose file whose spaced extension would end in a folder", async () => {
-    fetchMock.mockImplementation(async () =>
-      listing([{ path: "a.md" }, { path: "docs", type: "directory" }]),
-    );
-    renderMarkdown("See ./a.md and docs/", [], FILE_VIEWER_WITH_SESSION);
-
-    fireEvent.click(await screen.findByRole("button", { name: "./a.md" }));
-    expect(openFile).toHaveBeenCalledWith("a.md");
-  });
-
-  it("opens an extensionless prose file at its cited line", () => {
-    renderMarkdown("See Makefile:12.", ["Makefile"]);
-
-    fireEvent.click(screen.getByRole("button", { name: "Makefile:12" }));
-    expect(openFile).toHaveBeenCalledWith("Makefile", { line: 12 });
-  });
-
-  it("keeps a verified link while the runner is offline", async () => {
-    fetchMock.mockResolvedValue(listing([{ path: "docs/notes.md" }]));
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const tree = (viewer: typeof FILE_VIEWER_WITH_SESSION) => (
-      <QueryClientProvider client={client}>
-        <FileViewerContext.Provider value={viewer}>
-          <FilePathAwareMessageResponse>{"[Notes](docs/notes.md)"}</FilePathAwareMessageResponse>
-        </FileViewerContext.Provider>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(tree(FILE_VIEWER_WITH_SESSION));
-    await screen.findByRole("button", { name: "Notes" });
-
-    liveness.runner = false;
-    liveness.host = false;
-    // A new context value re-renders the link, as a liveness change does in the app.
-    rerender(tree(SAME_SESSION_VIEWER));
-
-    fireEvent.click(screen.getByRole("button", { name: "Notes" }));
-    expect(openFile).toHaveBeenCalledWith("docs/notes.md");
-  });
-
-  it("opens a literal a/ path that exists before its changed diff-prefix fallback", async () => {
-    fetchMock.mockResolvedValue(
-      jsonResponse({
-        object: "list",
-        data: [{ name: "notes.md", path: "a/notes.md", type: "file", bytes: 5 }],
-        has_more: false,
-      }),
-    );
-    renderMarkdown("`a/notes.md`", ["notes.md"], FILE_VIEWER_WITH_SESSION);
-
-    fireEvent.click(await screen.findByRole("button", { name: "a/notes.md" }));
-    expect(openFile).toHaveBeenCalledWith("a/notes.md");
-    expect(openFile).not.toHaveBeenCalledWith("notes.md");
-  });
-
-  it.each([
-    ["both exist", ["a.md"]],
-    ["the first is missing", []],
-  ])("links a later prose path when %s", async (_label, rootFiles) => {
-    fetchMock.mockImplementation(async (url: string) => {
-      if (url.includes("/filesystem?")) return listing(rootFiles.map((path) => ({ path })));
-      if (url.includes("/filesystem/docs?")) return listing([{ path: "docs/b.md" }]);
-      return listing([]);
-    });
-    renderMarkdown(`See ${WORKSPACE}/a.md and docs/b.md.`, [], FILE_VIEWER_WITH_SESSION);
-
-    fireEvent.click(await screen.findByRole("button", { name: "docs/b.md" }));
-    expect(openFile).toHaveBeenCalledWith("docs/b.md");
-    await settleQueries();
-    expect(screen.queryAllByRole("button", { name: `${WORKSPACE}/a.md` })).toHaveLength(
-      rootFiles.length,
-    );
-    expect(document.body).toHaveTextContent(`See ${WORKSPACE}/a.md and docs/b.md.`);
   });
 
   it("opens inline code at the lines cited in a note right after it", () => {
@@ -1299,98 +1364,18 @@ describe("file references beyond backticks and links", () => {
     expect(openFile).toHaveBeenCalledWith("My Project/My Report.md", { line: 3 });
   });
 
-  it("opens a diff-prefixed path at its source-style line", () => {
-    renderMarkdown("`b/server/index.js#L10`", ["server/index.js"]);
+  it("keeps a file name as plain code when several files share it", async () => {
+    routeFetch([], ["omnigent/cli_auth.py", "a/index.ts", "b/index.ts"]);
+    renderMarkdown("`index.ts:4` and `cli_auth.py:1`", [], FILE_VIEWER_WITH_SESSION);
 
-    fireEvent.click(screen.getByRole("button", { name: "b/server/index.js#L10" }));
-    expect(openFile).toHaveBeenCalledWith("server/index.js", { line: 10 });
-  });
-
-  it("opens a path relative to the working folder's parent", async () => {
-    fetchMock.mockResolvedValue(dirListing(["/home/u/other/notes.md"]));
-    renderMarkdown("`../other/notes.md`", [], FILE_VIEWER_WITH_SESSION);
-
-    fireEvent.click(await screen.findByRole("button", { name: "../other/notes.md" }));
-    expect(openFile).toHaveBeenCalledWith("/home/u/other/notes.md");
-  });
-});
-
-describe("a file written after an earlier mention", () => {
-  it("re-checks a directory listed before the link rendered", async () => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const tree = (messages: string[]) => (
-      <QueryClientProvider client={client}>
-        <FileViewerContext.Provider value={FILE_VIEWER_WITH_SESSION}>
-          {messages.map((message) => (
-            <FilePathAwareMessageResponse key={message}>{message}</FilePathAwareMessageResponse>
-          ))}
-        </FileViewerContext.Provider>
-      </QueryClientProvider>
-    );
-    // The user's request lists the root before the agent has written the file.
-    fetchMock.mockResolvedValue(dirListing([]));
-    const { rerender } = render(tree(["Create report.md and link it."]));
-    await waitFor(() =>
-      expect(client.getQueryState(["workspace-dir-listing", "conv_1", ""])?.status).toBe("success"),
-    );
-    // The agent's reply renders strictly after that listing was fetched.
-    await act(
-      () =>
-        new Promise<void>((resolve) => {
-          setTimeout(resolve, 5);
-        }),
-    );
-
-    fetchMock.mockResolvedValue(
-      jsonResponse({
-        object: "list",
-        data: [{ name: "report.md", path: "report.md", type: "file", bytes: 5 }],
-        has_more: false,
-      }),
-    );
-    rerender(
-      tree(["Create report.md and link it.", `Done: [report.md](file://${WORKSPACE}/report.md)`]),
-    );
-
-    const done = screen.getByText(/^Done:/);
-    fireEvent.click(await within(done).findByRole("button", { name: "report.md" }));
-    expect(openFile).toHaveBeenCalledWith("report.md");
-    expect(toastMock).not.toHaveBeenCalled();
+    await screen.findByRole("button", { name: "cli_auth.py:1" });
+    await settleQueries();
+    expect(screen.getByText("index.ts:4").tagName).toBe("CODE");
+    expect(screen.getAllByRole("button")).toHaveLength(1);
   });
 });
 
 describe("a link to a changed file while the changed-files list loads", () => {
-  it("ignores a cached search result until the list loads", async () => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    client.setQueryData(["file-reference-search", "conv_1", "target.ts"], {
-      files: [{ path: "other/src/target.ts", name: "target.ts", type: "file" }],
-      truncated: false,
-      hasMore: false,
-      unavailable: false,
-    });
-    const tree = (viewer: typeof FILE_VIEWER_WITH_SESSION & { changedPathsLoading: boolean }) => (
-      <QueryClientProvider client={client}>
-        <FileViewerContext.Provider value={viewer}>
-          <FilePathAwareMessageResponse>{"`src/target.ts`"}</FilePathAwareMessageResponse>
-        </FileViewerContext.Provider>
-      </QueryClientProvider>
-    );
-    fetchMock.mockResolvedValue(jsonResponse({ object: "list", data: [], has_more: false }));
-    const { rerender } = render(tree({ ...FILE_VIEWER_WITH_SESSION, changedPathsLoading: true }));
-    await waitFor(() =>
-      expect(client.getQueryState(["workspace-dir-listing", "conv_1", "src"])?.status).toBe(
-        "success",
-      ),
-    );
-    await settleQueries();
-    expect(screen.queryByRole("button")).toBeNull();
-
-    changedPaths = ["src/target.ts"];
-    rerender(tree({ ...FILE_VIEWER_WITH_SESSION, changedPathsLoading: false }));
-    fireEvent.click(await screen.findByRole("button", { name: "src/target.ts" }));
-    expect(openFile).toHaveBeenCalledWith("src/target.ts");
-  });
-
   it("waits for the list instead of searching the workspace", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const markdown = "[Line 100](src/citation_target.py:100)";

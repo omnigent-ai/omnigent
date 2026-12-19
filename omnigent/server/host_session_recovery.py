@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, ConversationItem
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
+from omnigent.server.runner_session_init import SESSION_HANDSHAKE_DEADLINE_S
 from omnigent.server.schemas import ErrorDetail
 from omnigent.session_recovery import (
     MAX_RECOVERY_ATTEMPTS,
@@ -21,7 +22,7 @@ from omnigent.session_recovery import (
     RECOVERY_RETRY_S,
     SessionRecovery,
 )
-from omnigent.stores.conversation_store import runner_seen_is_fresh
+from omnigent.stores.conversation_store import STARTUP_LABEL, runner_seen_is_fresh
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -29,10 +30,22 @@ if TYPE_CHECKING:
     from omnigent.server.host_registry import HostConnection, HostRegistry
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
     from omnigent.server.runner_session_init import RunnerSessionInitializer
+    from omnigent.server.startup_inputs import ManagedStartupInputs
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.host_store import HostStore
 
 _logger = logging.getLogger(__name__)
+
+
+def turn_evidence_host_id(conv: Conversation, runner_id: str) -> str | None:
+    """
+    The host whose recovery keeps *conv*'s turn evidence, if any.
+
+    :returns: ``conv.host_id`` for a top-level host session on *runner_id*, else ``None``.
+    """
+    if conv.runner_id != runner_id or conv.parent_conversation_id is not None:
+        return None
+    return conv.host_id or None
 
 
 def record_turn(
@@ -42,17 +55,17 @@ def record_turn(
     response_id: str | None,
     *,
     finished: bool,
+    conversation: Conversation | None = None,
 ) -> None:
-    """Keep turn evidence under the input lock, independently of recovery admission."""
+    """
+    Keep turn evidence under the input lock, independently of recovery admission.
+
+    :param conversation: The session's row when the caller has just read it.
+    """
     if not store.supports_session_recovery or not runner_id:
         return
-    conv = store.get_conversation(session_id)
-    if (
-        conv is None
-        or not conv.host_id
-        or conv.runner_id != runner_id
-        or conv.parent_conversation_id is not None
-    ):
+    conv = conversation if conversation is not None else store.get_conversation(session_id)
+    if conv is None or (host_id := turn_evidence_host_id(conv, runner_id)) is None:
         return
     if finished:
         _stop_recovery(store, conv, only_pending=True, response_id=response_id)
@@ -62,19 +75,21 @@ def record_turn(
     previous = store.get_session_recovery(session_id)
     if previous is None:
         state = SessionRecovery(
-            conv.host_id, runner_id, now_epoch(), phase="active", response_id=response_id
+            host_id, runner_id, now_epoch(), phase="active", response_id=response_id
         )
     elif previous.phase in {"dispatching", "submitted"}:
         state = replace(previous, phase="submitted", response_id=response_id)
     elif (
         previous.phase == "stopped"
-        and previous.host_id == conv.host_id
+        and previous.host_id == host_id
         and previous.runner_id == runner_id
         and response_id != previous.response_id
     ):
         # A new native start needs its matching input before it can authorize recovery.
         state = replace(previous, next_response_id=response_id, interrupted_at=now_epoch())
     else:
+        return
+    if state == previous:
         return
     store.replace_session_recovery(session_id, previous, state, expected_conversation=conv)
 
@@ -149,6 +164,9 @@ def _stop_recovery(
             response_id=(previous.next_response_id or previous.response_id) if previous else None,
             next_response_id=None,
         )
+        # Already fenced at this response: rewriting the same row changes nothing.
+        if stopped == previous:
+            return
         # Accepted input clears the episode atomically; output must not defeat its fence.
         if store.replace_session_recovery(
             conv.id, previous, stopped, expected_conversation=conv if previous is None else None
@@ -183,6 +201,8 @@ class HostSessionRecoverer:
         *,
         deployment_gate: DeploymentGate = False,
         recovery_prompt: str | None = None,
+        startup_inputs: ManagedStartupInputs | None = None,
+        app: Any = None,
     ) -> None:
         self.store = store
         self.hosts = hosts
@@ -192,6 +212,9 @@ class HostSessionRecoverer:
         self.sandbox_config = sandbox_config
         self.deployment_gate = deployment_gate
         self.recovery_prompt = recovery_prompt
+        # Saved-input service and app: queued input is delivered through the send path.
+        self.startup_inputs = startup_inputs
+        self.app = app
         self._retirement_tasks: set[asyncio.Task[None]] = set()
         self._validate_prompt(recovery_prompt)
         for config in sandbox_config.configs if sandbox_config is not None else ():
@@ -241,9 +264,22 @@ class HostSessionRecoverer:
             _record_interruption(self.store, conv, interrupted_at=interrupted_at)
 
     def record_turn(
-        self, session_id: str, runner_id: str | None, response_id: str | None, *, finished: bool
+        self,
+        session_id: str,
+        runner_id: str | None,
+        response_id: str | None,
+        *,
+        finished: bool,
+        conversation: Conversation | None = None,
     ) -> None:
-        record_turn(self.store, session_id, runner_id, response_id, finished=finished)
+        record_turn(
+            self.store,
+            session_id,
+            runner_id,
+            response_id,
+            finished=finished,
+            conversation=conversation,
+        )
 
     def stop_recovery(self, conv: Conversation, *, only_pending: bool = False) -> None:
         if self.store.supports_session_recovery:
@@ -373,7 +409,9 @@ class HostSessionRecoverer:
         owner = await asyncio.to_thread(self.store.get_session_owner, session_id, owner_only=True)
         if owner is not None and owner != connection.owner:
             return
-        if await asyncio.to_thread(self.store.list_pending_inputs, session_id):
+        queued = await asyncio.to_thread(self.store.list_pending_inputs, session_id)
+        if queued:
+            await self._deliver_queued_input(conv, queued, live_runners)
             return
         recovery = await asyncio.to_thread(self.store.get_session_recovery, session_id)
         if recovery is not None:
@@ -525,6 +563,29 @@ class HostSessionRecoverer:
             if attempt.attempts >= MAX_RECOVERY_ATTEMPTS:
                 await self._fail(conv, retry, f"Automatic session recovery stopped: {exc}")
 
+    async def _deliver_queued_input(
+        self, conv: Conversation, queued: list[ConversationItem], live_runners: list[str]
+    ) -> None:
+        """Deliver saved input through the send path once its host is back.
+
+        A refused launch fails the input there, so later passes skip it. A submitted head
+        waits for its receipt and is never sent again.
+        """
+        startup = self.startup_inputs
+        if startup is None or self.app is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
+            return
+        head = next((item for item in queued if item.status != "failed"), None)
+        if head is None:
+            return
+        if conv.runner_id and self.runners.runner_is_online(conv.runner_id):
+            await startup.deliver_pending(self.app, conv.id, conv)
+            return
+        if head.status != "in_progress":
+            return
+        if conv.runner_id in live_runners or runner_seen_is_fresh(conv.runner_last_seen):
+            return
+        await startup._deliver(self.app, conv.id, head)
+
     async def _continue(
         self, connection: HostConnection, conv: Conversation, attempt: SessionRecovery
     ) -> None:
@@ -586,7 +647,7 @@ class HostSessionRecoverer:
             response = await self.initializer.initialize(
                 conv,
                 routed.client,
-                timeout=60,
+                timeout=SESSION_HANDSHAKE_DEADLINE_S,
                 resume_interrupted_turn=True,
                 recovery_id=attempt.attempt_id,
                 recovery_prompt=prompt,

@@ -6,6 +6,7 @@ import { useQueries, useQuery } from "@tanstack/react-query";
 import type { FileReference } from "@/lib/fileReferences";
 import { worthSearching } from "@/lib/fileReferences";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
+import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import {
   fetchWorkspaceFileSearch,
   resolveChatFilePath,
@@ -23,6 +24,7 @@ import {
   useChangedPathsLoading,
   useIsChangedPath,
   useWorkspacePaths,
+  useWorkspaceSandboxResumable,
 } from "@/shell/FileViewerContext";
 
 /**
@@ -51,6 +53,8 @@ export interface FileReferenceOptions {
   search?: boolean;
   /** A position cited outside the reference text, e.g. `(lines 10–12)` after it. */
   position?: FilePosition | null;
+  /** Open the first candidate unverified while a resumable sandbox can't list it. */
+  openWhileAsleep?: boolean;
 }
 
 type CandidateResolution = { path: string } | "pending" | null;
@@ -110,6 +114,7 @@ export function useFileReference(
   const conversationId = useFileViewerConversationId();
   const { root, home } = useWorkspacePaths();
   const serveable = useWorkspaceServeable(conversationId);
+  const sandboxResumable = useWorkspaceSandboxResumable();
 
   const candidates = reference?.candidates ?? [];
   // A miss counts only from a listing fetched after this reference first rendered:
@@ -260,6 +265,15 @@ export function useFileReference(
   if (!reference) return { ...base, status: "invalid", open: null };
   if (!openFile) return { ...base, status: "unavailable", open: null };
 
+  const wake = () => {
+    if (sandboxResumable && serveable !== true && conversationId) requestSandboxWake(conversationId);
+  };
+  const openAt = (path: string) => () => {
+    wake();
+    if (position) openFile(path, position);
+    else openFile(path);
+  };
+
   if (foundPath) {
     if (winnerKind === "folder" && winner >= 0) {
       const absolute = absoluteWorkspacePath(foundPath, root);
@@ -269,11 +283,16 @@ export function useFileReference(
         open: openFolder && absolute ? () => openFolder(absolute) : null,
       };
     }
-    return {
-      ...base,
-      status: "file",
-      open: () => (position ? openFile(foundPath, position) : openFile(foundPath)),
-    };
+    return { ...base, status: "file", open: openAt(foundPath) };
+  }
+  if (
+    options.openWhileAsleep &&
+    sandboxResumable &&
+    firstPath !== null &&
+    !reference.folderHint &&
+    (serveable !== true || undecided || searchPending || !checking)
+  ) {
+    return { ...base, status: "file", open: openAt(firstPath) };
   }
   if (undecided || searchPending) return { ...base, status: "pending", open: null };
   if (!anyResolved) return { ...base, status: "invalid", open: null };

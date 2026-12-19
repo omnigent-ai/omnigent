@@ -48,6 +48,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -193,7 +194,11 @@ def configure_host_git(server_url: str, host_id: str) -> None:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return
-    data = _fetch(server_url, host_id, token)
+    _apply_host_git(server_url, host_id, token, _fetch(server_url, host_id, token))
+
+
+def _apply_host_git(server_url: str, host_id: str, token: str, data: dict | None) -> None:
+    """Apply one broker response (``None`` when inconclusive) to the global git config."""
     if data is not None and not data.get("connected"):
         # Confirmed not linked: actively clear any broker helper a prior
         # (inconclusive) clone probe installed. Just returning would leave that
@@ -300,12 +305,53 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return False
-    data = _fetch(server_url, host_id, token)
+    return _apply_host_gh(_fetch(server_url, host_id, token))
+
+
+def _apply_host_gh(data: dict | None) -> bool:
+    """Write one broker response into gh's ``hosts.yml``; ``False`` unless connected."""
     if not data or not data.get("connected") or not data.get("token"):
         return False
     gh_token = str(data["token"])
     login = str(data.get("login") or data.get("username") or "x-access-token")
     return _write_gh_hosts(login, gh_token)
+
+
+def begin_host_github_setup(server_url: str, host_id: str) -> Callable[[], None]:
+    """Start fetching the owner's GitHub credential; the returned call applies it.
+
+    Host startup equivalent of :func:`configure_host_git` followed by
+    :func:`configure_host_gh`, from one broker request instead of two. The
+    request runs on a background thread so the caller can do its other startup
+    work meanwhile; the returned function waits for it and then writes the git
+    and gh configuration on the calling thread. A no-op outside a managed
+    sandbox or without a host token.
+
+    :returns: The function that finishes the setup. Call it exactly once.
+    """
+    token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
+    if not _in_sandbox() or not token:
+        return lambda: None
+    outcome: list[dict | Exception | None] = []
+
+    def fetch() -> None:
+        try:
+            outcome.append(_fetch(server_url, host_id, token))
+        except Exception as exc:  # noqa: BLE001 - re-raised by finish() on the caller's thread
+            outcome.append(exc)
+
+    thread = threading.Thread(target=fetch, name="github-credential-fetch", daemon=True)
+    thread.start()
+
+    def finish() -> None:
+        thread.join()
+        data = outcome[0]
+        if isinstance(data, Exception):
+            raise data
+        _apply_host_git(server_url, host_id, token, data)
+        _apply_host_gh(data)
+
+    return finish
 
 
 # How often the background refresher re-materializes gh's hosts.yml, in seconds.

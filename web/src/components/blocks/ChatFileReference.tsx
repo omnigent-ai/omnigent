@@ -25,6 +25,7 @@ import {
   type ResolvedFileReference,
   useFileReference,
 } from "@/hooks/useFileReference";
+import { looksLikeWorkspaceFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { copyText } from "@/lib/clipboard";
 import {
   findProseFileReferences,
@@ -86,7 +87,11 @@ export function InlineCodeFileReference({
     () => (reference?.citation.hasPosition ? null : lineNotePosition(lineNote)),
     [reference, lineNote],
   );
-  const { open } = useFileReference(reference, { position });
+  const cited = reference?.citation.path ?? "";
+  const { open } = useFileReference(reference, {
+    position,
+    openWhileAsleep: looksLikeWorkspaceFilePath(cited) || isVideoFile(cited) || /^[~/]/.test(cited),
+  });
 
   if (open) {
     const shortLabel = shortFileCitationLabel(text);
@@ -231,7 +236,7 @@ export function MarkdownFileLink({
   ...props
 }: Omit<React.ComponentPropsWithoutRef<"a">, "href"> & { path: string }) {
   const reference = useMemo(() => parseFileReference(path, "link"), [path]);
-  const resolved = useFileReference(reference);
+  const resolved = useFileReference(reference, { openWhileAsleep: true });
   // A destination the parser rejects (`/`, `..`) is still copied as written.
   const copyPath = resolved.copyPath || path;
   // File actions need a path the resolver accepted; anything else only copies the text.
@@ -354,7 +359,7 @@ function citesSamePlace(
 /** Opens a tagged file or folder from a sent message's mention pill. */
 export function useMentionedFile(path: string): (() => void) | null {
   const reference = useMemo(() => parseFileReference(path, "link"), [path]);
-  return useFileReference(reference).open;
+  return useFileReference(reference, { openWhileAsleep: true }).open;
 }
 
 /** Right-click menu for a file link: the shared file actions, or Copy path without them. */

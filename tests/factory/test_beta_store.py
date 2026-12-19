@@ -1,4 +1,4 @@
-"""Document/event journeys and connection-pool isolation run against real storage."""
+"""Document/event journeys and shared-engine lifetime run against real storage."""
 
 from __future__ import annotations
 
@@ -18,12 +18,12 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import slack_reply
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.store import (
-    POOL_SIZE,
     BetaStoreError,
     SqlAlchemyBetaFactoryStore,
     WorkerLease,
     day_of,
 )
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_beta_factory_tables import _imported_modules
 from tests.factory._beta_helpers import FakeClock
@@ -145,22 +145,21 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
     )
 
 
-def test_beta_pool_saturation_leaves_the_core_pool_free(
+def test_beta_and_main_store_share_an_engine_that_survives_beta_close(
     store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str
 ) -> None:
-    """Saturating beta connections leaves the independent core database pool available."""
-    core = get_or_create_engine(db_uri)
-    pool: Any = store._engine.pool
-    assert store._engine is not core and pool.size() == POOL_SIZE
-    held = [store._engine.connect() for _ in range(POOL_SIZE)]
-    try:
-        with pytest.raises(sa.exc.TimeoutError):
-            store.get_doc(project, "note", "k")
-        with core.connect() as connection:
-            assert connection.execute(sa.text("SELECT 1")).scalar() == 1
-    finally:
-        for connection in held:
-            connection.close()
+    """Sharing preserves deployment connection settings and other stores' live pool."""
+    main = SqlAlchemyProjectStore(db_uri)
+    assert store._engine is main._engine
+    main.create(project, "Shared engine", None)
+    assert store.put_doc(project, "note", "k", {"v": 1}) is True
+    pool = main._engine.pool
+
+    store.close()
+
+    assert main._engine.pool is pool
+    saved = main.get(project, user_id=None)
+    assert saved is not None and saved.name == "Shared engine"
 
 
 def test_a_closed_gate_drops_every_call_without_a_query(

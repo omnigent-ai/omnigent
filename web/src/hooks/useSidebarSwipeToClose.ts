@@ -17,6 +17,8 @@ export const FLICK_MAX_IDLE_MS = 100;
 // Flick speed is the finger's travel over this trailing window, so one jittery
 // or coalesced touchmove can't read as a flick on its own.
 const VELOCITY_WINDOW_MS = 100;
+const OWN_TOUCH_SELECTOR =
+  'input, textarea, select, [contenteditable]:not([contenteditable="false"]), .xterm';
 
 /** Append a touch sample, keeping the newest one at or before the velocity window start. */
 export function recordTouchSample(samples: TouchSample[], x: number, time: number): void {
@@ -63,6 +65,16 @@ export function startsInHorizontalScroller(target: EventTarget | null, boundary:
   return false;
 }
 
+/** True when content within `surface` owns the touch gesture. */
+export function ignoresSidebarSwipeTouch(target: Element, surface: Element): boolean {
+  if (!surface.contains(target)) return true;
+  if (target.closest(OWN_TOUCH_SELECTOR)) return true;
+  for (let node: Element | null = target; node && node !== surface; node = node.parentElement) {
+    if (getComputedStyle(node).position === "fixed") return true;
+  }
+  return startsInHorizontalScroller(target, surface);
+}
+
 export interface SidebarSwipeToCloseOptions {
   /** Listen only while the drawer is open in the mobile drawer layout. */
   enabled: boolean;
@@ -70,6 +82,10 @@ export interface SidebarSwipeToCloseOptions {
   drawerRef: RefObject<HTMLElement | null>;
   /** The scrim over the exposed chat strip, which a swipe may also start on. */
   scrimRef: RefObject<HTMLElement | null>;
+  /** Ancestor containing the surface immediately beside the docked drawer. */
+  surfaceSelector?: string;
+  /** Extra CSS pixels beyond the drawer edge that may start a close swipe. */
+  adjacentEdgeHitPx?: number;
   /**
    * A touch held this long (ms) before moving belongs to the row's long-press
    * gestures (drag-to-reorder, context menu), not to this swipe.
@@ -86,6 +102,8 @@ export function useSidebarSwipeToClose({
   enabled,
   drawerRef,
   scrimRef,
+  surfaceSelector,
+  adjacentEdgeHitPx = 0,
   holdMs,
   onDragProgress,
   onSettle,
@@ -122,20 +140,36 @@ export function useSidebarSwipeToClose({
       reset();
       if (event.touches.length !== 1) return;
       const drawer = drawerRef.current;
-      const target = event.target instanceof Node ? event.target : null;
+      const target =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
       if (!drawer || !target) return;
+      const touch = event.touches[0];
       const onDrawer = drawer.contains(target);
-      if (!onDrawer && !scrimRef.current?.contains(target)) return;
+      const onScrim = scrimRef.current?.contains(target) ?? false;
+      const bounds = drawer.getBoundingClientRect();
+      const surface = surfaceSelector ? drawer.closest(surfaceSelector) : null;
+      const besideDrawer =
+        !onDrawer &&
+        !onScrim &&
+        adjacentEdgeHitPx > 0 &&
+        surface?.contains(target) === true &&
+        touch.clientX >= bounds.right &&
+        touch.clientX <= bounds.right + adjacentEdgeHitPx;
+      if (!onDrawer && !onScrim && !besideDrawer) return;
       if (onDrawer && startsInHorizontalScroller(target, drawer)) return;
       // Dragging the docked sidebar's resize handle leftward narrows it rather than closing it.
-      if (target instanceof Element && target.closest("[data-sidebar-resize-handle]")) return;
-      const touch = event.touches[0];
+      if (onDrawer && target.closest("[data-sidebar-resize-handle]")) return;
+      if (besideDrawer && surface && ignoresSidebarSwipeTouch(target, surface)) return;
       tracking = true;
       startX = touch.clientX;
       startY = touch.clientY;
       startTime = event.timeStamp;
       recordSample(startX, startTime);
-      drawerWidth = Math.max(1, drawer.getBoundingClientRect().width);
+      drawerWidth = Math.max(1, bounds.width);
       progress = 1;
     };
 
@@ -194,5 +228,5 @@ export function useSidebarSwipeToClose({
       document.removeEventListener("touchcancel", onTouchCancel);
       if (dragging) callbacks.current.onDragProgress(null);
     };
-  }, [enabled, drawerRef, scrimRef, holdMs]);
+  }, [enabled, drawerRef, scrimRef, surfaceSelector, adjacentEdgeHitPx, holdMs]);
 }
