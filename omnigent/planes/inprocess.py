@@ -115,7 +115,7 @@ class InProcessTurnDelivery:
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
-            return None
+            return False
         label_keys = request.label_keys
         if label_keys is not None:
             label_keys = tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
@@ -125,7 +125,7 @@ class InProcessTurnDelivery:
         if conv is None or conv.archived or is_session_closed(conv.labels, conv.title):
             return False
         if conv.project_id != request.project_id:
-            return None
+            return False
         try:
             return await deliver_turn(
                 self._app,
@@ -137,6 +137,7 @@ class InProcessTurnDelivery:
                 automatic=request.automatic,
                 label_keys=request.label_keys,
                 delivery_claim=request.delivery_claim,
+                factory_delivery=True,
             )
         except FactoryDeliveryRefused:
             return False

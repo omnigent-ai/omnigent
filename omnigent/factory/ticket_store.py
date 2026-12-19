@@ -2854,6 +2854,8 @@ class SqlAlchemyProjectTicketStore:
         self,
         event: TicketEvent | PendingNotification,
         recover_state: Callable[[TicketEvent], int],
+        *,
+        record_retry_reason: bool = True,
     ) -> int | None:
         """Return the committed recovery state, or None if the handoff no longer needs recovery."""
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
@@ -2863,6 +2865,7 @@ class SqlAlchemyProjectTicketStore:
             NOTIFICATION_HANDOFF_PENDING,
             worker_session_ids=None,
             recover_state=recover_state,
+            record_retry_reason=record_retry_reason,
         )
 
     def _set_notification_handoff(
@@ -2872,6 +2875,7 @@ class SqlAlchemyProjectTicketStore:
         *,
         worker_session_ids: Sequence[str] | None,
         recover_state: Callable[[TicketEvent], int] | None = None,
+        record_retry_reason: bool = True,
     ) -> int | None:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification handoff requires its workspace scope")
@@ -2888,7 +2892,11 @@ class SqlAlchemyProjectTicketStore:
             next_state = recover_state(_event(row, self._session_ids)) if recover_state else state
             _require_state(next_state)
             payload = row.payload
-            if recover_state is not None and next_state == NOTIFICATION_SKIPPED:
+            if (
+                record_retry_reason
+                and recover_state is not None
+                and next_state == NOTIFICATION_SKIPPED
+            ):
                 metadata = payload.get(BATCH_PAYLOAD_KEY, {})
                 route = {
                     **metadata.get("immediate_route", {}),

@@ -64,9 +64,12 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.factory_delivery import (
+    DELIVERY_AUTHOR_MAX_CHARS,
+    DELIVERY_TEXT_MAX_CHARS,
     FactoryDeliveryDeferred,
     FactoryDeliveryRefused,
     delivery_fingerprint,
+    delivery_matches,
 )
 from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
@@ -508,6 +511,7 @@ async def deliver_turn(
     automatic: str | None = None,
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
+    factory_delivery: bool = False,
 ) -> bool | None:
     """Accept a turn, preserving the delivered/saved, drop and retry results."""
     result = await deliver_turn_result(
@@ -520,6 +524,7 @@ async def deliver_turn(
         automatic=automatic,
         label_keys=label_keys,
         delivery_claim=delivery_claim,
+        factory_delivery=factory_delivery,
     )
     return True if isinstance(result, str) else result
 
@@ -535,6 +540,7 @@ async def deliver_turn_result(
     automatic: str | None = None,
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
+    factory_delivery: bool = False,
 ) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
@@ -544,19 +550,24 @@ async def deliver_turn_result(
 
     :returns: The accepted state, False to drop, or None to retry later.
     """
+    if factory_delivery and (
+        len(text) > DELIVERY_TEXT_MAX_CHARS
+        or (user_id is not None and len(user_id) > DELIVERY_AUTHOR_MAX_CHARS)
+    ):
+        return False
+    candidate = NewConversationItem(
+        type="message",
+        response_id=PENDING_INPUT_RESPONSE_ID,
+        created_by=user_id,
+        data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+    )
     local = inputs.drains_here(app, conv)
     if not local:
         if conv.archived or conv.agent_id is None:
-            return None
+            return False
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
-            candidate = NewConversationItem(
-                type="message",
-                response_id=PENDING_INPUT_RESPONSE_ID,
-                created_by=user_id,
-                data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
-            )
-            if delivery_fingerprint(saved) != delivery_fingerprint(candidate):
+            if factory_delivery and not delivery_matches(saved, candidate):
                 raise FactoryDeliveryRefused()
             return "saved"
         flags = getattr(app.state, "feature_flags", None)
@@ -578,6 +589,13 @@ async def deliver_turn_result(
                 and runner_seen_is_fresh(liveness[1])
             )
         if not remote:
+            if factory_delivery and await asyncio.to_thread(
+                inputs.conversations.factory_delivery_saved,
+                conv.id,
+                stable_id,
+                fingerprint=delivery_fingerprint(candidate),
+            ):
+                return "saved"
             return None
     event = SessionEventInput(
         type="message",
@@ -596,7 +614,7 @@ async def deliver_turn_result(
             first=False,
             automatic=automatic,
             delivery_claim=delivery_claim,
-            factory_delivery=True,
+            factory_delivery=factory_delivery,
         )
     except FactoryDeliveryRefused:
         raise
@@ -606,9 +624,13 @@ async def deliver_turn_result(
     except OmnigentError as exc:
         if exc.code != ErrorCode.CONFLICT:
             raise
-        _logger.warning("Factory delivery deferred: %s", exc)
-        return None
-    if saved.deduplicated or not local:
+        if factory_delivery:
+            _logger.warning("Factory delivery deferred: %s", exc)
+            return None
+        # Legacy callers retry by id, including after their text or author changed.
+        if await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id) is None:
+            return None
+    if not local:
         return "saved"
     started = await inputs.deliver_pending(
         app, conv.id, conv if label_keys is not None else None, label_keys=label_keys

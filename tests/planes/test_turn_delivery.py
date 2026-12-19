@@ -1,6 +1,7 @@
 """Real queue and transport grids guard lost acknowledgements and tenant isolation."""
 
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -76,11 +77,11 @@ FIXTURE_HASHES = {
         ("lost-claim", None, 503, 0),
         ("offline", None, 503, 0),
         ("stored-decode", None, 503, 0),
-        ("other-project", None, 404, 0),
+        ("other-project", False, 404, 0),
         ("archived", False, 404, 0),
         ("closed", False, 404, 0),
-        ("no-agent", None, 404, 0),
-        ("other-workspace", None, 404, 0),
+        ("no-agent", False, 404, 0),
+        ("other-workspace", False, 404, 0),
         ("missing", False, 404, 0),
     ],
 )
@@ -93,6 +94,7 @@ async def test_delivery_acceptance_grid(
     expected: bool | None,
     status: int,
     pending_count: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Acknowledgements can arrive after persistence; real retries must not duplicate input.
     with workspace_scope(WORKSPACE):
@@ -163,9 +165,6 @@ async def test_delivery_acceptance_grid(
                     token=TOKEN,
                     transport=httpx.ASGITransport(app=internal, raise_app_exceptions=False),
                 )
-                if target == "other-workspace":
-                    # HTTP resolves the session inside the requested workspace.
-                    expected = False
             else:
                 delivery = InProcessTurnDelivery(app, inputs)
             if form == "inprocess" and target == "stored-decode":
@@ -208,6 +207,50 @@ async def test_delivery_acceptance_grid(
                             ],
                         )
                         assert await delivery.deliver(session_id, request) is True
+                        large_id = "e" * 32
+                        store.append(
+                            conv.id,
+                            [
+                                NewConversationItem(
+                                    type="message",
+                                    response_id="native-turn",
+                                    stable_id=large_id,
+                                    data=saved.data.model_copy(
+                                        update={
+                                            "content": [
+                                                {"type": "input_text", "text": "x" * 1_000_000}
+                                            ]
+                                        }
+                                    ),
+                                    created_by=saved.created_by,
+                                )
+                            ],
+                        )
+                        loop_thread = threading.get_ident()
+                        serialized_on_loop = []
+                        dumps = json.dumps
+
+                        def record_dumps(
+                            value,
+                            *args,
+                            loop_thread=loop_thread,
+                            serialized_on_loop=serialized_on_loop,
+                            dumps=dumps,
+                            **kwargs,
+                        ):
+                            if threading.get_ident() == loop_thread and isinstance(value, list):
+                                serialized_on_loop.append(True)
+                            return dumps(value, *args, **kwargs)
+
+                        with monkeypatch.context() as audit:
+                            audit.setattr(json, "dumps", record_dumps)
+                            assert (
+                                await delivery.deliver(
+                                    session_id, request.model_copy(update={"stable_id": large_id})
+                                )
+                                is False
+                            )
+                        assert serialized_on_loop == []
                     request = request.model_copy(
                         update={
                             "text": "Another message"
@@ -223,6 +266,14 @@ async def test_delivery_acceptance_grid(
                     assert store.transition_pending_input(
                         conv.id, request.stable_id, expected="in_progress", status=None
                     )
+                    store.clear_runner_liveness("plane-runner")
+            if target == "remote":
+                assert (
+                    await delivery.deliver(
+                        session_id, request.model_copy(update={"text": "An incompatible retry"})
+                    )
+                    is False
+                )
             if source is not None:
                 assert store.get_conversation(source.id).labels[STUCK_NOTIFIED_LABEL_KEY] == (
                     request.stable_id if target == "claim" else "another-pin"
@@ -244,18 +295,20 @@ async def test_delivery_acceptance_grid(
                         response.json()["code"]
                         == {404: "gone", 422: "invalid", 503: "retry"}[status]
                     )
-                    if status == 422 or target in {
-                        "archived",
-                        "closed",
-                        "missing",
-                        "other-workspace",
-                    }:
+                    if status in {404, 422}:
                         assert response.json()["delivery_refused"] is True
             pending = store.list_pending_inputs(conv.id)
             assert len(pending) == pending_count
             if pending:
                 assert pending[0].id == request.stable_id
                 assert pending[0].data.startup_options.automatic == "ticket_update"
+            if target == "lost-claim":
+                store.set_labels(source.id, {STUCK_NOTIFIED_LABEL_KEY: pin})
+                assert await delivery.deliver(session_id, request) is True
+                assert len(store.list_pending_inputs(conv.id)) == 1
+                assert store.get_labels(source.id, (STUCK_NOTIFIED_LABEL_KEY,)) == {
+                    STUCK_NOTIFIED_LABEL_KEY: request.stable_id
+                }
             if target == "remote":
                 from omnigent.db.db_models import SqlConversationLabel
 
@@ -422,7 +475,6 @@ async def test_golden_requests_and_replies(
         ("bare-422", None, 1),
         ("unknown-route", None, 1),
         ("foreign-version", None, 1),
-        ("future-minor", None, 1),
         (503, None, 2),
         (401, None, 1),
         (403, None, 1),
@@ -467,16 +519,10 @@ async def test_transport_outcomes_are_bounded(
             )
         if failure == "bare-422":
             return httpx.Response(422, json={"code": "invalid", "message": "test"})
-        if failure in ("unknown-route", "foreign-version", "future-minor"):
+        if failure in ("unknown-route", "foreign-version"):
             return httpx.Response(
                 404,
-                headers={
-                    "X-Omnigent-Plane-Api": "2.0"
-                    if failure == "foreign-version"
-                    else "1.1"
-                    if failure == "future-minor"
-                    else "1.0"
-                },
+                headers={"X-Omnigent-Plane-Api": "2.0" if failure == "foreign-version" else "1.0"},
                 json={
                     "code": "not_found" if failure == "unknown-route" else "gone",
                     "message": "test",

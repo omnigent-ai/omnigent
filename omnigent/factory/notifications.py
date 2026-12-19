@@ -1419,7 +1419,11 @@ class FactoryNotifications:
                 return None
             event = remaining
         roles = load_roles or self._pass_roles_for(project)
-        route = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
+        route = (
+            event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
+            if await asyncio.to_thread(self._batch_writes_enabled)
+            else {}
+        )
         current = route.get("current")
         if current:
             # Resume the reservation before resolving its unfinished recipients.
@@ -1446,7 +1450,7 @@ class FactoryNotifications:
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
             if not tier and not current:
                 continue
-            proposed = {
+            proposed: dict[str, Any] = {
                 "deliveries": [
                     {
                         "session": delivery.session.id,
@@ -1459,20 +1463,23 @@ class FactoryNotifications:
                 "relay": plan.relay,
                 "hold": plan.hold,
             }
-            reserved = await to_thread_joined(
-                self._runtime.tickets.reserve_notification_route, event, proposed
-            )
-            if reserved is None:
-                return None
-            event = reserved
-            route = event.payload[BATCH_PAYLOAD_KEY].get("immediate_route", {})
-            current = route.get("current")
-            if not current:
-                continue
-            known = route.get("done", {})
-            tier, outcomes = await asyncio.to_thread(
-                self._route_deliveries, project, current, known, tier
-            )
+            if await asyncio.to_thread(self._batch_writes_enabled):
+                reserved = await to_thread_joined(
+                    self._runtime.tickets.reserve_notification_route, event, proposed
+                )
+                if reserved is None:
+                    return None
+                event = reserved
+                route = event.payload[BATCH_PAYLOAD_KEY].get("immediate_route", {})
+                current = route.get("current")
+                if not current:
+                    continue
+                known = route.get("done", {})
+                tier, outcomes = await asyncio.to_thread(
+                    self._route_deliveries, project, current, known, tier
+                )
+            else:
+                current, known, outcomes = proposed, {}, {}
             taken = {
                 item["session"]
                 for item in current["deliveries"]
@@ -1486,18 +1493,19 @@ class FactoryNotifications:
                     if item["worker"]
                     and outcomes.get(item["session"], known.get(item["session"])) is not False
                 ]
-                claimed_state = (
-                    NOTIFICATION_HANDOFF_PENDING if workers else NOTIFICATION_ROUTER_PENDING
-                )
-                handoff_started = await to_thread_joined(
-                    self._runtime.tickets.set_notification_state,
-                    event,
-                    claimed_state,
-                    worker_session_ids=workers or None,
-                )
-                if not handoff_started:
-                    return None
-                event = replace(event, notification_state=claimed_state)
+                if workers or await asyncio.to_thread(self._batch_writes_enabled):
+                    claimed_state = (
+                        NOTIFICATION_HANDOFF_PENDING if workers else NOTIFICATION_ROUTER_PENDING
+                    )
+                    handoff_started = await to_thread_joined(
+                        self._runtime.tickets.set_notification_state,
+                        event,
+                        claimed_state,
+                        worker_session_ids=workers or None,
+                    )
+                    if not handoff_started:
+                        return None
+                    event = replace(event, notification_state=claimed_state)
             pending = False
             for delivery in tier:
                 if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
@@ -1556,7 +1564,7 @@ class FactoryNotifications:
                             self._held_deliveries[stable_id] = None
                             while len(self._held_deliveries) > CANDIDATE_CURSORS_MAX:
                                 self._held_deliveries.popitem(last=False)
-            if outcomes:
+            if outcomes and await asyncio.to_thread(self._batch_writes_enabled):
                 recorded = await to_thread_joined(
                     self._runtime.tickets.record_notification_route_outcomes,
                     event,
@@ -1577,7 +1585,11 @@ class FactoryNotifications:
                     item["worker"] and item["session"] in taken for item in current["deliveries"]
                 )
                 return event, NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
-        done = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {}).get("done", {})
+        done = (
+            event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {}).get("done", {})
+            if await asyncio.to_thread(self._batch_writes_enabled)
+            else {}
+        )
         if any(done.values()) and not plan.hold:
             return event, NOTIFICATION_QUEUED
         return None
@@ -1609,6 +1621,8 @@ class FactoryNotifications:
         self, project: Project, event: TicketEvent | PendingNotification
     ) -> int | None:
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
+            if not await asyncio.to_thread(self._batch_writes_enabled):
+                return NOTIFICATION_SKIPPED
             opened = event if isinstance(event, TicketEvent) else await self._current(event)
             if opened is None:
                 return None
@@ -1642,7 +1656,10 @@ class FactoryNotifications:
 
         try:
             recovered_state = await asyncio.to_thread(
-                self._runtime.tickets.recover_notification_handoff, event, recover_state
+                self._runtime.tickets.recover_notification_handoff,
+                event,
+                recover_state,
+                record_retry_reason=await asyncio.to_thread(self._batch_writes_enabled),
             )
             if recovered_state == NOTIFICATION_SKIPPED:
                 _record_outcome("skipped")

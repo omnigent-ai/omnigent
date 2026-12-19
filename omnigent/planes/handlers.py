@@ -86,7 +86,7 @@ def _create_internal_app(
             if request.url.path.rstrip("/") in (ROLE_SESSION_PATH, DELEGATED_ROLE_SESSION_PATH):
                 return _error(503, "retry", "Role session creation is unavailable")
             if disabled_is_gone:
-                return _error(404, "gone", "Factory delivery is disabled")
+                return _error(404, "gone", "Factory delivery is disabled", delivery_refused=True)
             return _error(503, "retry", f"{operation} is unavailable")
         response = await call_next(request)
         response.headers[PLANE_API_HEADER] = PLANE_API_VERSION
@@ -123,7 +123,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
     async def turn(session_id: str, body: TurnDeliveryRequest) -> Any:
         with workspace_scope(body.workspace_id):
             if not factory_may_be_enabled(session_app.state.feature_flags):
-                return _error(404, "gone", "Factory delivery is disabled")
+                return _error(404, "gone", "Factory delivery is disabled", delivery_refused=True)
             inputs = session_inputs(session_app)
             if inputs is None:
                 return _error(503, "retry", "Turn delivery is unavailable")
@@ -139,13 +139,17 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                         404, "gone", "Session cannot accept this turn", delivery_refused=True
                     )
                 if conv.agent_id is None or conv.project_id != body.project_id:
-                    return _error(404, "gone", "Session cannot accept this turn")
+                    return _error(
+                        404, "gone", "Session cannot accept this turn", delivery_refused=True
+                    )
                 factory = getattr(session_app.state, "factory", None)
                 # The runtime resolves this project's owner, including shared-session policy.
                 if factory is None or not await asyncio.to_thread(
                     factory.session_active, conv, None
                 ):
-                    return _error(404, "gone", "Factory delivery is disabled")
+                    return _error(
+                        404, "gone", "Factory delivery is disabled", delivery_refused=True
+                    )
                 result = await deliver_turn_result(
                     session_app,
                     inputs,
@@ -156,6 +160,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     automatic=body.automatic,
                     label_keys=body.label_keys,
                     delivery_claim=body.delivery_claim,
+                    factory_delivery=True,
                 )
             except FactoryDeliveryDeferred:
                 return _error(429, "retry", "Receipt capacity unavailable; retry on the next pass")
@@ -170,7 +175,9 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             if result is None:
                 return _error(503, "retry", "No live delivery target")
             if result is False:
-                return _error(404, "gone", "Session cannot accept this turn")
+                return _error(
+                    404, "gone", "Session cannot accept this turn", delivery_refused=True
+                )
             return TurnDeliveryReply(result=result)
 
     @app.post("/internal/v1/turns/withdraw-forwards")

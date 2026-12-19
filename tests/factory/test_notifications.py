@@ -2263,6 +2263,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     inputs = ManagedStartupInputs(board.conversations, HostRegistry())
     attempts: list[str] = []
     duplicate_inputs: list[bool] = []
+    writer_enabled = [recovery != "router-writer-off"]
 
     async def save_input(session: Any, text: str, options: dict[str, Any]) -> None:
         saved = await inputs.enqueue(
@@ -2283,6 +2284,9 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         duplicate_inputs.append(saved.deduplicated)
 
     async def remote(session: Any, text: str, **options: Any) -> bool | None:
+        if recovery == "router-writer-off" and writer_enabled[0]:
+            writer_enabled[0] = False
+            return await board.sent(session, text, **options)
         if session.id == responder:
             if first_save:
                 claimed.set()
@@ -2334,7 +2338,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         board.factory,
         remote,
         clock=board.worker._clock,
-        batch_writes_enabled=lambda: recovery != "router-writer-off",
+        batch_writes_enabled=lambda: writer_enabled[0],
     )
     receiver = FactoryNotifications(
         other.factory,
@@ -2353,6 +2357,19 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
     monkeypatch.setattr(receiver, "run_pass", scan)
     try:
+        if recovery == "router-writer-off":
+            writer_enabled[0] = True
+            switched = board.ticket(project)
+            board.comment(project, switched, "@Lead turn the writer off during delivery")
+            await writer.run_pass()
+            switched_event = board.factory.tickets.first_event(project.id, switched, "comment")
+            assert switched_event is not None
+            switched_event = board.factory.tickets.notification_event(switched_event)
+            assert switched_event is not None
+            frozen = switched_event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
+            assert frozen["current"] and "done" not in frozen
+            assert switched_event.notification_state == NOTIFICATION_QUEUED
+            board.sent.turns.clear()
         if first_save:
             if recovery == "worker-dead-claim":
                 monkeypatch.setattr(notifications, "DELIVERY_TIMEOUT_SECONDS", 0.01)
@@ -2546,7 +2563,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
             assert await writer.run_pass()
         assert board.states(project, ticket) == [
             NOTIFICATION_PENDING
-            if legacy_inflight
+            if legacy_inflight or recovery == "router-writer-off"
             else NOTIFICATION_ROUTER_PENDING
             if router_inflight
             else NOTIFICATION_HANDOFF_PENDING
@@ -2646,6 +2663,7 @@ async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bo
         board.factory,
         deliver,
         owned_projects=AsyncMock(return_value={project.id}) if hook else None,
+        batch_writes_enabled=lambda: True,
     )
     await worker.run_pass()
     assert rejected == ([ErrorCode.UNAUTHORIZED] if revoke else [])
@@ -3407,8 +3425,10 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
             return None
         return True if result else result
 
-    current = FactoryNotifications(board.factory, deliver, elect_scanner=lambda: True)
-    legacy = FactoryNotifications(board.factory, deliver)
+    current = FactoryNotifications(
+        board.factory, deliver, elect_scanner=lambda: True, batch_writes_enabled=lambda: True
+    )
+    legacy = FactoryNotifications(board.factory, deliver, batch_writes_enabled=lambda: True)
     try:
         live = None
         if interruption in {"closed-recipient", "done-recipient"}:
@@ -3546,7 +3566,7 @@ async def test_old_sink_conflicts_retry_the_frozen_tier(board: _Board, status: i
             ),
         )
 
-    worker = FactoryNotifications(board.factory, deliver)
+    worker = FactoryNotifications(board.factory, deliver, batch_writes_enabled=lambda: True)
     try:
         await worker.run_pass()
         await worker.run_pass()

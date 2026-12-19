@@ -13,6 +13,9 @@ RECEIPT_LABEL_PREFIX = RECOVERY_LABEL_PREFIX + "factory_receipts."
 # Five receipts fit one label; the fixed mapping caps a busy session at 5,120 entries.
 RECEIPT_BUCKETS = 1024
 RECEIPT_MAX_AGE = 24 * 60 * 60
+# Allow immediate turns and 8 KiB digests while bounding duplicate comparisons.
+DELIVERY_TEXT_MAX_CHARS = 64 * 1024
+DELIVERY_AUTHOR_MAX_CHARS = 256
 _ENTRY = struct.Struct(">16s16sI")
 
 
@@ -47,19 +50,59 @@ def delivery_fingerprint(item: NewConversationItem | ConversationItem) -> bytes:
     return hashlib.sha256(encoded.encode()).digest()[:16]
 
 
+def delivery_matches(saved: ConversationItem, candidate: NewConversationItem) -> bool:
+    """Compare only a bounded plain-text turn, without serializing stored content."""
+    if saved.type != candidate.type or not isinstance(saved.data, MessageData):
+        return False
+    expected = candidate.data
+    if not isinstance(expected, MessageData) or saved.data.role != expected.role:
+        return False
+    author, expected_author = saved.created_by, candidate.created_by
+    if expected_author is None:
+        if author is not None:
+            return False
+    elif (
+        len(expected_author) > DELIVERY_AUTHOR_MAX_CHARS
+        or author is None
+        or len(author) != len(expected_author)
+        or author != expected_author
+    ):
+        return False
+    if len(saved.data.content) != 1 or len(expected.content) != 1:
+        return False
+    block, expected_block = saved.data.content[0], expected.content[0]
+    if len(block) != 2 or len(expected_block) != 2:
+        return False
+    text, expected_text = block.get("text"), expected_block.get("text")
+    return (
+        expected_block.get("type") == "input_text"
+        and block.get("type") == "input_text"
+        and isinstance(text, str)
+        and isinstance(expected_text, str)
+        and len(expected_text) <= DELIVERY_TEXT_MAX_CHARS
+        and len(text) == len(expected_text)
+        and text == expected_text
+    )
+
+
 def receipt_bucket(delivery_id: str) -> str:
     """Map an input id to one bounded primary-key read, without a prefix scan."""
     bucket = int.from_bytes(hashlib.sha256(delivery_id.encode()).digest()[:4]) % RECEIPT_BUCKETS
     return f"{RECEIPT_LABEL_PREFIX}{bucket:03x}"
 
 
-def receipt_exists(value: str | None, delivery_id: str) -> bool:
+def receipt_exists(value: str | None, delivery_id: str, fingerprint: bytes | None = None) -> bool:
     """Whether the bounded bucket still proves that this input was saved."""
     if not value:
         return False
     token = hashlib.sha256(delivery_id.encode()).digest()[:16]
     entries = _ENTRY.iter_unpack(base64.b64decode(value, validate=True))
-    return any(entry[0] == token for entry in entries)
+    for saved_id, saved_fingerprint, _ in entries:
+        if saved_id == token:
+            if fingerprint is not None and fingerprint != saved_fingerprint:
+                raise FactoryDeliveryRefused()
+            return True
+    return False
 
 
 def reserve_receipt(

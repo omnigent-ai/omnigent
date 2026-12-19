@@ -1415,9 +1415,11 @@ class ConversationStore(ABC):
         """
         ...
 
-    def factory_delivery_saved(self, conversation_id: str, item_id: str) -> bool:
+    def factory_delivery_saved(
+        self, conversation_id: str, item_id: str, *, fingerprint: bytes | None = None
+    ) -> bool:
         """Server-only receipt evidence for a Factory input that no longer has an item."""
-        del conversation_id, item_id
+        del conversation_id, item_id, fingerprint
         return False
 
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:

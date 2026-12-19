@@ -202,6 +202,7 @@ from omnigent.stores.conversation_store.overrides import (
 from omnigent.stores.factory_delivery import (
     FactoryDeliveryRefused,
     delivery_fingerprint,
+    delivery_matches,
     receipt_bucket,
     receipt_exists,
     reserve_receipt,
@@ -5016,13 +5017,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         [data] = self._decode_item_data_batch([row.data])
         return _to_item(row, data)
 
-    def factory_delivery_saved(self, conversation_id: str, item_id: str) -> bool:
+    def factory_delivery_saved(
+        self, conversation_id: str, item_id: str, *, fingerprint: bytes | None = None
+    ) -> bool:
         with self._conv_session("check_factory_delivery_receipt") as session:
             row = session.get(
                 SqlConversationLabel,
                 (current_workspace_id(), conversation_id, receipt_bucket(item_id)),
             )
-            return receipt_exists(row.value if row else None, item_id)
+            return receipt_exists(row.value if row else None, item_id, fingerprint)
 
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         with self._conv_session("capture_transcript_boundary") as session:
@@ -5466,7 +5469,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if (
                         saved_at is None
                         and existing is not None
-                        and delivery_fingerprint(existing) != fingerprint
+                        and not delivery_matches(existing, item)
                     ):
                         raise FactoryDeliveryRefused()
                     if saved_at is not None and item.stable_id not in reserved_here:
