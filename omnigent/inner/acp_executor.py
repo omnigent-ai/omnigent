@@ -188,6 +188,8 @@ if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
 
 # Idle timeout for the initial ACP handshake (initialize / session setup).
 _INIT_TIMEOUT_SECONDS = 30.0
+# How long one stdin write may wait for the agent to read before it is treated as gone.
+_STDIN_WRITE_TIMEOUT_SECONDS = 10.0
 
 # Agent stderr kept for diagnostics: how many trailing lines to retain, how many
 # to quote in a turn error, and the per-line cap (a chatty CLI can emit one
@@ -804,9 +806,19 @@ class AcpExecutor(Executor):
         """Write one newline-terminated JSON message to the agent's stdin."""
         assert self._proc and self._proc.stdin
         encoded = (json.dumps(msg) + "\n").encode("utf-8")
+        stdin = self._proc.stdin
         async with self._write_lock:
-            self._proc.stdin.write(encoded)
-            await self._proc.stdin.drain()
+            stdin.write(encoded)
+            try:
+                await asyncio.wait_for(stdin.drain(), timeout=_STDIN_WRITE_TIMEOUT_SECONDS)
+            except TimeoutError as exc:
+                # An agent that stopped reading would hold the write lock forever,
+                # so later writes such as session/cancel could never go out.
+                stdin.transport.abort()
+                raise BrokenPipeError(
+                    f"ACP agent {self._config.name!r} stopped reading stdin "
+                    f"for {_STDIN_WRITE_TIMEOUT_SECONDS:g}s"
+                ) from exc
 
     async def _rpc(
         self,
