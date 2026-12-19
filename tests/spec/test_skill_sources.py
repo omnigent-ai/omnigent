@@ -282,15 +282,22 @@ def test_claude_provider_sources_user_skills_from_config_dir(
 def test_claude_sdk_keeps_generic_walk_native_matches_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both modes include portable skills; only native honors the config-dir tier."""
+    """Both modes include portable skills; only native honors the config-dir tier.
+
+    Claude Code skips namespace folders in its own ``.claude/skills`` tiers, so
+    native lists those only from ``.agents``, which Omnigent bridges flat.
+    """
     home = tmp_path / "home"
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     (home / ".claude" / "skills").mkdir(parents=True)  # empty default user tier
     workspace = tmp_path / "ws"
     _write_skill(workspace / ".claude" / "skills", "claude-dir-skill")
+    _write_skill(workspace / ".claude" / "skills" / "pack", "claude-pack-skill")
     _write_skill(workspace / ".agents" / "skills", "agents-only-skill")
+    _write_skill(workspace / ".agents" / "skills" / "pack", "agents-pack-skill")
     cfg = tmp_path / "claude-config"
     _write_skill(cfg / "skills", "user-cfg-skill")
+    _write_skill(cfg / "skills" / "pack", "user-cfg-pack-skill")
     ctx = _ctx(workspace, home, claude_config_dir=cfg)
 
     sdk = {s.name for s in resolve_harness_skills(ctx, "claude-sdk")}
@@ -299,8 +306,14 @@ def test_claude_sdk_keeps_generic_walk_native_matches_terminal(
     # SDK (unchanged): generic walk lists the .agents entry, ignores config-dir.
     assert "agents-only-skill" in sdk
     assert "claude-dir-skill" in sdk
+    assert "claude-pack-skill" in sdk
     assert "user-cfg-skill" not in sdk
-    assert native == {"claude-dir-skill", "agents-only-skill", "user-cfg-skill"}
+    assert native == {
+        "claude-dir-skill",
+        "agents-only-skill",
+        "agents-pack-skill",
+        "user-cfg-skill",
+    }
 
 
 def test_codex_native_and_sdk_agree_without_a_configured_codex_home(

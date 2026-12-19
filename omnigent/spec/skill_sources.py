@@ -207,9 +207,10 @@ def _claude_code_skills(
     """
     Discover standalone skills for Claude, workspace-first then user-global.
 
-    Claude reads ``.claude/skills`` itself; Omnigent exposes ``.agents/skills``
-    through a session-local additional directory at launch. Both use this
-    scanner so launch selection and the menu agree.
+    Claude reads ``.claude/skills`` itself, without descending into namespace
+    folders; Omnigent exposes ``.agents/skills``, namespaced or not, through a
+    session-local additional directory at launch. Both use this scanner so
+    launch selection and the menu agree.
 
     :param ctx: Discovery roots, user home and skill filter.
     :param dotdir: Native Claude skills or portable skills to bridge.
@@ -247,7 +248,7 @@ def _claude_code_skills(
     out: list[SkillSpec] = []
     for skills_dir in dirs:
         skipped: list[str] = []
-        for spec in _discover_skills(skills_dir, skipped=skipped):
+        for spec in _discover_skills(skills_dir, skipped=skipped, namespaces=dotdir == ".agents"):
             # Portable command names become directory names in the launch overlay.
             if dotdir == ".agents" and not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", spec.name):
                 _log.warning(
