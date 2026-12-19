@@ -64,6 +64,50 @@ _SESSION_LABELS = {
 }
 
 
+@dataclass(frozen=True)
+class NativeHarnessIdentity:
+    """The harness-specific seams the native launch machinery keys on.
+
+    The daemon-runner launch path (session create/resume, terminal ensure,
+    tmux attach) is protocol-generic: a harness that speaks pi's RPC protocol
+    rides the exact same extension and terminal mechanics. What differs per
+    harness is identity — the agent/bundle name, the wrapper label the resume
+    picker filters on, the terminal resource name, and the display name in
+    progress/error text. This descriptor carries those seams so a second
+    pi-protocol harness (omp) can reuse the machinery instead of duplicating
+    it. ``PI_IDENTITY`` is the default, so every existing call is unchanged.
+    """
+
+    agent_name: str
+    wrapper_label: str
+    terminal_name: str
+    terminal_session_key: str
+    display_name: str
+
+    @property
+    def session_labels(self) -> dict[str, str]:
+        """The session metadata labels marking a session as this harness."""
+        return {"omnigent.ui": "terminal", _WRAPPER_LABEL_KEY: self.wrapper_label}
+
+    @property
+    def bundle_filename(self) -> str:
+        """The gzipped bundle part filename for ``POST /v1/sessions``."""
+        return f"{self.agent_name}.tar.gz"
+
+    def terminal_resource_id(self) -> str:
+        """The deterministic terminal resource id for this harness."""
+        return terminal_resource_id(self.terminal_name, self.terminal_session_key)
+
+
+PI_IDENTITY = NativeHarnessIdentity(
+    agent_name=_AGENT_NAME,
+    wrapper_label=_WRAPPER_LABEL_VALUE,
+    terminal_name=_TERMINAL_NAME,
+    terminal_session_key=_TERMINAL_SESSION_KEY,
+    display_name="Pi",
+)
+
+
 class PiNativeCliOutdatedError(RuntimeError):
     """The installed Pi CLI is below Omnigent's supported floor.
 
@@ -339,16 +383,19 @@ def _run_with_remote_server(
     resume_picker: bool,
     pi_args: tuple[str, ...],
     auto_open_conversation: bool = False,
+    identity: NativeHarnessIdentity = PI_IDENTITY,
 ) -> None:
     """
-    Launch Pi on an Omnigent server via a daemon-spawned runner.
+    Launch a native pi-protocol harness on an Omnigent server via a
+    daemon-spawned runner.
 
     :param base_url: Omnigent server base URL.
-    :param spec_path: Generated Pi wrapper agent spec.
+    :param spec_path: Generated wrapper agent spec.
     :param session_id: Optional existing Omnigent session id.
-    :param resume_picker: When ``True``, run the Pi-native picker.
-    :param pi_args: Raw Pi CLI args.
+    :param resume_picker: When ``True``, run the harness resume picker.
+    :param pi_args: Raw CLI args.
     :param auto_open_conversation: Whether to open the web conversation URL.
+    :param identity: The harness identity seams (default pi).
     """
     from omnigent.chat import _bundle_agent, _remote_headers
     from omnigent.cli import _ensure_host_daemon
@@ -361,12 +408,15 @@ def _run_with_remote_server(
             headers=headers,
             session_id=session_id,
             resume_picker=resume_picker,
+            identity=identity,
         )
         if resolved_session_id is None and resume_picker and session_id is None:
             return
 
         async def _drive() -> None:
-            with runner_startup_progress(initial_message="Preparing Pi...") as progress:
+            with runner_startup_progress(
+                initial_message=f"Preparing {identity.display_name}..."
+            ) as progress:
                 _update_startup_progress(progress, "Connecting to local daemon...")
                 _ensure_host_daemon(base_url)
                 host_id = load_or_create_host_identity().host_id
@@ -380,6 +430,7 @@ def _run_with_remote_server(
                     host_id=host_id,
                     workspace=str(Path.cwd().resolve()),
                     startup_progress=progress,
+                    identity=identity,
                 )
             click.echo(f"Web UI: {conversation_url(base_url, prepared.session_id)}", err=True)
             open_conversation_link_if_enabled(
@@ -391,7 +442,7 @@ def _run_with_remote_server(
             await _attach_terminal_resource(prepared)
             if resolved_session_id is None:
                 echo_native_resume_hint(
-                    native_command="pi",
+                    native_command=identity.terminal_name,
                     session_id=prepared.session_id,
                     server=base_url,
                 )
@@ -415,20 +466,23 @@ async def _prepare_pi_terminal_via_daemon(
     host_id: str,
     workspace: str,
     startup_progress: RunnerStartupProgress | None = None,
+    identity: NativeHarnessIdentity = PI_IDENTITY,
 ) -> PreparedPiTerminal:
     """
-    Create or resume a Pi-native session through a daemon runner.
+    Create or resume a native pi-protocol session through a daemon runner.
 
     :param base_url: Omnigent server base URL.
     :param headers: HTTP auth headers for Omnigent requests.
     :param session_id: Existing session id to resume, or ``None``.
-    :param session_bundle: Gzipped Pi wrapper bundle for fresh sessions.
-    :param pi_args: User pass-through Pi args.
+    :param session_bundle: Gzipped wrapper bundle for fresh sessions.
+    :param pi_args: User pass-through CLI args.
     :param host_id: Local host daemon id.
     :param workspace: Absolute workspace path for the runner cwd.
     :param startup_progress: Optional user-visible progress renderer.
+    :param identity: The harness identity seams (default pi).
     :returns: Prepared terminal details for attaching.
     """
+    display = identity.display_name
     persist_args = list(pi_args)
     timeout = httpx.Timeout(30.0, read=120.0)
     async with open_daemon_client(base_url, headers, host_id, timeout=timeout) as client:
@@ -436,36 +490,39 @@ async def _prepare_pi_terminal_via_daemon(
         fresh_session = session_id is None
         if session_id is None:
             if session_bundle is None:
-                raise click.ClickException("Creating a Pi session requires a session bundle.")
-            _update_startup_progress(startup_progress, "Creating Pi session...")
+                raise click.ClickException(
+                    f"Creating a {display} session requires a session bundle."
+                )
+            _update_startup_progress(startup_progress, f"Creating {display} session...")
             session_id, _ = await asyncio.gather(
                 _create_pi_session(
                     client,
                     session_bundle,
                     terminal_launch_args=persist_args or None,
+                    identity=identity,
                 ),
                 wait_for_host_online(client, host_id, timeout_s=_DAEMON_HOST_ONLINE_TIMEOUT_S),
             )
         else:
-            _update_startup_progress(startup_progress, "Loading Pi session...")
+            _update_startup_progress(startup_progress, f"Loading {display} session...")
             payload = await _fetch_pi_session(client, session_id)
             labels = payload.get("labels") if isinstance(payload, dict) else None
             if (
                 not isinstance(labels, dict)
-                or labels.get(_WRAPPER_LABEL_KEY) != _WRAPPER_LABEL_VALUE
+                or labels.get(_WRAPPER_LABEL_KEY) != identity.wrapper_label
             ):
                 raise click.ClickException(
-                    f"Conversation {session_id!r} is not a pi-native session."
+                    f"Conversation {session_id!r} is not a {identity.wrapper_label} session."
                 )
-            existing_terminal = await _find_running_pi_terminal(client, session_id)
+            existing_terminal = await _find_running_pi_terminal(client, session_id, identity=identity)
             if existing_terminal is not None:
                 if persist_args:
                     click.echo(
-                        "Ignoring Pi launch args for an already-running terminal; "
+                        f"Ignoring {display} launch args for an already-running terminal; "
                         "restart the session terminal to apply them.",
                         err=True,
                     )
-                _update_startup_progress(startup_progress, "Pi terminal ready.")
+                _update_startup_progress(startup_progress, f"{display} terminal ready.")
                 return PreparedPiTerminal(
                     session_id=session_id,
                     terminal_id=existing_terminal.terminal_id,
@@ -474,14 +531,14 @@ async def _prepare_pi_terminal_via_daemon(
                     reattached=True,
                 )
             if persist_args:
-                _update_startup_progress(startup_progress, "Updating Pi session...")
+                _update_startup_progress(startup_progress, f"Updating {display} session...")
                 resp = await client.patch(
                     f"/v1/sessions/{url_component(session_id)}",
                     json={"terminal_launch_args": persist_args},
                 )
                 if resp.status_code >= 400:
                     raise click.ClickException(
-                        f"Pi session launch config update failed "
+                        f"{display} session launch config update failed "
                         f"({resp.status_code}): {error_text(resp)}"
                     )
 
@@ -498,14 +555,15 @@ async def _prepare_pi_terminal_via_daemon(
         _update_startup_progress(startup_progress, "Waiting for runner...")
         await wait_for_runner_online(client, runner_id, timeout_s=_DAEMON_RUNNER_ONLINE_TIMEOUT_S)
         await _bind_session_runner(client, session_id, runner_id)
-        _update_startup_progress(startup_progress, "Starting Pi terminal...")
-        await _ensure_pi_terminal_on_runner(client, session_id)
+        _update_startup_progress(startup_progress, f"Starting {display} terminal...")
+        await _ensure_pi_terminal_on_runner(client, session_id, identity=identity)
         terminal = await _wait_for_pi_terminal_ready(
             client,
             session_id,
             timeout_s=_DAEMON_TERMINAL_READY_TIMEOUT_S,
+            identity=identity,
         )
-        _update_startup_progress(startup_progress, "Pi terminal ready.")
+        _update_startup_progress(startup_progress, f"{display} terminal ready.")
     return PreparedPiTerminal(
         session_id=session_id,
         terminal_id=terminal.terminal_id,
@@ -520,32 +578,37 @@ async def _create_pi_session(
     bundle: bytes,
     *,
     terminal_launch_args: list[str] | None = None,
+    identity: NativeHarnessIdentity = PI_IDENTITY,
 ) -> str:
     """
-    Create a bundled terminal-first Pi session.
+    Create a bundled terminal-first native session.
 
     :param client: HTTP client pointed at Omnigent.
     :param bundle: Gzipped agent bundle.
-    :param terminal_launch_args: Pass-through Pi CLI args to persist.
+    :param terminal_launch_args: Pass-through CLI args to persist.
+    :param identity: The harness identity seams (default pi).
     :returns: New Omnigent session id.
     """
-    metadata: _JsonObject = {"labels": dict(_SESSION_LABELS)}
+    metadata: _JsonObject = {"labels": dict(identity.session_labels)}
     if terminal_launch_args:
         metadata["terminal_launch_args"] = terminal_launch_args
     resp = await client.post(
         "/v1/sessions",
         data={"metadata": json.dumps(metadata)},
-        files={"bundle": ("pi-native-ui.tar.gz", bundle, "application/gzip")},
+        files={"bundle": (identity.bundle_filename, bundle, "application/gzip")},
         timeout=120.0,
     )
     if resp.status_code >= 400:
         raise click.ClickException(
-            f"Pi session creation failed ({resp.status_code}): {error_text(resp)}"
+            f"{identity.display_name} session creation failed "
+            f"({resp.status_code}): {error_text(resp)}"
         )
     body = resp.json()
     new_session_id = body.get("session_id")
     if not isinstance(new_session_id, str) or not new_session_id:
-        raise click.ClickException("Pi session creation response did not include session_id.")
+        raise click.ClickException(
+            f"{identity.display_name} session creation response did not include session_id."
+        )
     return new_session_id
 
 
@@ -564,20 +627,26 @@ async def _fetch_pi_session(client: httpx.AsyncClient, session_id: str) -> _Json
     return payload
 
 
-async def _ensure_pi_terminal_on_runner(client: httpx.AsyncClient, session_id: str) -> None:
-    """Ask the bound runner to ensure the Pi terminal exists."""
+async def _ensure_pi_terminal_on_runner(
+    client: httpx.AsyncClient,
+    session_id: str,
+    *,
+    identity: NativeHarnessIdentity = PI_IDENTITY,
+) -> None:
+    """Ask the bound runner to ensure the native terminal exists."""
     resp = await client.post(
         f"/v1/sessions/{url_component(session_id)}/resources/terminals",
         json={
-            "terminal": _TERMINAL_NAME,
-            "session_key": _TERMINAL_SESSION_KEY,
+            "terminal": identity.terminal_name,
+            "session_key": identity.terminal_session_key,
             "ensure_native_terminal": True,
         },
         timeout=60.0,
     )
     if resp.status_code >= 400:
         raise click.ClickException(
-            f"Pi terminal ensure failed ({resp.status_code}): {error_text(resp)}"
+            f"{identity.display_name} terminal ensure failed "
+            f"({resp.status_code}): {error_text(resp)}"
         )
 
 
@@ -586,26 +655,30 @@ async def _wait_for_pi_terminal_ready(
     session_id: str,
     *,
     timeout_s: float,
+    identity: NativeHarnessIdentity = PI_IDENTITY,
 ) -> LaunchedPiTerminal:
-    """Wait until the runner exposes the Pi terminal resource."""
+    """Wait until the runner exposes the native terminal resource."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     while loop.time() < deadline:
-        terminal = await _find_running_pi_terminal(client, session_id)
+        terminal = await _find_running_pi_terminal(client, session_id, identity=identity)
         if terminal is not None:
             return terminal
         await asyncio.sleep(0.2)
     raise click.ClickException(
-        f"The runner did not create the Pi terminal for {session_id!r} within {timeout_s:.0f}s."
+        f"The runner did not create the {identity.display_name} terminal for "
+        f"{session_id!r} within {timeout_s:.0f}s."
     )
 
 
 async def _find_running_pi_terminal(
     client: httpx.AsyncClient,
     session_id: str,
+    *,
+    identity: NativeHarnessIdentity = PI_IDENTITY,
 ) -> LaunchedPiTerminal | None:
-    """Return the existing running Pi terminal id if present."""
-    terminal_id = pi_terminal_resource_id()
+    """Return the existing running native terminal id if present."""
+    terminal_id = identity.terminal_resource_id()
     resp = await client.get(
         f"/v1/sessions/{url_component(session_id)}"
         f"/resources/terminals/{url_component(terminal_id)}"
@@ -618,7 +691,9 @@ async def _find_running_pi_terminal(
             "not bound to a runner" in text or "offline" in text
         ):
             return None
-        raise click.ClickException(f"Failed to fetch Pi terminal ({resp.status_code}): {text}")
+        raise click.ClickException(
+            f"Failed to fetch {identity.display_name} terminal ({resp.status_code}): {text}"
+        )
     payload = resp.json()
     metadata = payload.get("metadata") if isinstance(payload, dict) else None
     if isinstance(metadata, dict) and metadata.get("running") is False:
@@ -699,8 +774,9 @@ def _resolve_session_id_for_resume(
     headers: dict[str, str],
     session_id: str | None,
     resume_picker: bool,
+    identity: NativeHarnessIdentity = PI_IDENTITY,
 ) -> str | None:
-    """Translate resume inputs into a concrete Pi-native session id."""
+    """Translate resume inputs into a concrete native-harness session id."""
     if session_id is not None:
         return session_id
     if not resume_picker:
@@ -709,22 +785,23 @@ def _resolve_session_id_for_resume(
     from omnigent.host.identity import load_host_identity_if_present
     from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
 
-    # Pi state is host-local, so scope the picker to this machine's host id.
-    # A machine that never registered as a host lists top-level rows unfiltered.
+    # Native harness state is host-local, so scope the picker to this machine's
+    # host id. A machine that never registered as a host lists top-level rows
+    # unfiltered.
     try:
-        identity = load_host_identity_if_present()
+        host_identity = load_host_identity_if_present()
     except ValueError as exc:
         raise click.ClickException(
             f"Could not resolve this machine's host identity: {exc}"
         ) from exc
-    invoking_host_id = identity.host_id if identity is not None else None
+    invoking_host_id = host_identity.host_id if host_identity is not None else None
 
     async def _drive() -> str | None:
         async with open_sdk_client(base_url, headers=headers if headers else None) as client:
             return await pick_conversation_by_wrapper_label_from_sdk(
                 client,
-                wrapper_value=_WRAPPER_LABEL_VALUE,
-                agent_name=_AGENT_NAME,
+                wrapper_value=identity.wrapper_label,
+                agent_name=identity.agent_name,
                 host_id=invoking_host_id,
             )
 

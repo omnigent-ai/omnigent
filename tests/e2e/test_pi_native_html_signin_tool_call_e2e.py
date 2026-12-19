@@ -150,10 +150,8 @@ def _drive_tool_call(tmp_path: Path, *, extension_path: Path, config_path: Path)
     script.write_text(
         textwrap.dedent(
             r"""
-            import { createRequire } from "module";
             import fs from "fs";
 
-            const require = createRequire(import.meta.url);
             const extensionPath = process.env.PI_NATIVE_EXTENSION_PATH;
             const toolName = process.env.PI_NATIVE_TOOL_NAME;
             const signinHtml = process.env.PI_NATIVE_SIGNIN_HTML;
@@ -184,7 +182,7 @@ def _drive_tool_call(tmp_path: Path, *, extension_path: Path, config_path: Path)
               },
             };
 
-            require(extensionPath)(pi);
+            (await import(extensionPath)).default(pi);
 
             const tool = registered.get(toolName);
             if (!tool || typeof tool.execute !== "function") {

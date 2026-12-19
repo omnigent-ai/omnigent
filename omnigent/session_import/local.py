@@ -582,16 +582,29 @@ def _recent_unique_session_ids(
 
 
 def _pi_session_id_from_path(path: Path) -> str | None:
-    """Read a safe native session id from a Pi transcript header."""
+    """Read a safe native session id from a Pi transcript header.
+
+    omp transcripts lead with a ``title`` record instead of the ``session``
+    header Pi writes first, so scan past non-``session`` records for it.
+    """
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
-            header = json.loads(handle.readline())
-    except (OSError, ValueError):
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    header = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(header, dict) and header.get("type") == "session":
+                    session_id = header.get("id")
+                    if isinstance(session_id, str) and _is_safe_pi_import_session_id(session_id):
+                        return session_id
+                    return None
+    except OSError:
         return None
-    session_id = header.get("id") if isinstance(header, dict) else None
-    if not isinstance(session_id, str) or not _is_safe_pi_import_session_id(session_id):
-        return None
-    return session_id
+    return None
 
 
 def _is_safe_pi_import_session_id(session_id: str) -> bool:
@@ -877,6 +890,21 @@ def _recent_local_sessions_with_recency(
             else Path.home() / ".pi" / "agent"
         )
         # Pi stores ids in the header, so discovery intentionally reads one line per file.
+        candidates = [
+            (path, session_id)
+            for path in (home / "sessions").rglob("*.jsonl")
+            if path.is_file() and (session_id := _pi_session_id_from_path(path)) is not None
+        ]
+        return _recent_unique_sessions_with_recency(candidates, limit=limit)
+
+    if source == "omp":
+        configured_home = os.environ.get("OMP_CODING_AGENT_DIR")
+        home = (
+            Path(configured_home).expanduser()
+            if configured_home
+            else Path.home() / ".omp" / "agent"
+        )
+        # omp shares Pi's transcript format; discovery reads one header line per file.
         candidates = [
             (path, session_id)
             for path in (home / "sessions").rglob("*.jsonl")
@@ -2657,6 +2685,17 @@ def load_pi_session(
         raise SessionImportNotFoundError(
             f"Pi session {session_id!r} has mismatched transcript metadata"
         )
+    native_title = None
+    title_record = next(
+        (
+            record
+            for record in records
+            if record.get("type") == "title" and isinstance(record.get("title"), str)
+        ),
+        None,
+    )
+    if title_record is not None:
+        native_title = title_record["title"]
     workspace_value = header.get("cwd")
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
     branch = _pi_active_branch(records, read, starts_mid_file=bool(byte_offset))
@@ -2688,6 +2727,79 @@ def load_pi_session(
         workspace=workspace or None,
         items=items,
         earlier_history_omitted=read.earlier_history_omitted,
+        native_title=native_title,
+    )
+
+
+def load_omp_session(
+    session_id: str,
+    *,
+    omp_home: Path | None = None,
+) -> LocalSessionImport:
+    """Load the active branch of one omp (oh-my-pi) JSONL session.
+
+    omp writes the same transcript format Pi does, so the Pi readers handle
+    every record; the only differences are the home directory and the leading
+    ``title`` record (already handled by :func:`_pi_session_id_from_path` and
+    :func:`load_pi_session`'s title scan).
+    """
+    configured_home = os.environ.get("OMP_CODING_AGENT_DIR")
+    home = omp_home or (Path(configured_home).expanduser() if configured_home else None)
+    root = (home or Path.home() / ".omp" / "agent") / "sessions"
+    if not _is_safe_pi_import_session_id(session_id):
+        raise SessionImportNotFoundError(f"omp session {session_id!r} was not found")
+    matches = [
+        path
+        for path in root.rglob("*.jsonl")
+        if path.is_file() and _pi_session_id_from_path(path) == session_id
+    ]
+    if not matches:
+        raise SessionImportNotFoundError(f"omp session {session_id!r} was not found")
+    if len(matches) > 1:
+        raise SessionImportNotFoundError(f"omp session {session_id!r} is ambiguous across projects")
+    transcript_path = matches[0]
+    read = TranscriptRead()
+    records: list[dict[str, object]] = []
+    for _, record in _transcript_records(transcript_path, read):
+        records.append(record)
+    header = next((record for record in records if record.get("type") == "session"), {})
+    if header.get("id") != session_id:
+        raise SessionImportNotFoundError(
+            f"omp session {session_id!r} has mismatched transcript metadata"
+        )
+    native_title = None
+    title_record = next(
+        (
+            record
+            for record in records
+            if record.get("type") == "title" and isinstance(record.get("title"), str)
+        ),
+        None,
+    )
+    if title_record is not None:
+        native_title = title_record["title"]
+    workspace_value = header.get("cwd")
+    workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
+    branch = _pi_active_branch(records, read)
+    entry_positions: dict[str, int] = {}
+    items = tuple(
+        item
+        for index, record in enumerate(branch)
+        for item in (
+            _pi_compaction_item(branch, index, entry_positions)
+            if record.get("type") == "compaction"
+            else _pi_message_items(record)
+        )
+    )
+    if not items:
+        raise_without_history("omp", session_id, read)
+    return LocalSessionImport(
+        source="omp",
+        external_session_id=session_id,
+        workspace=workspace or None,
+        items=items,
+        earlier_history_omitted=read.earlier_history_omitted,
+        native_title=native_title,
     )
 
 
@@ -3012,6 +3124,8 @@ def _load_uncapped_local_session(
         return load_kiro_session(session_id)
     if source == "pi":
         return load_pi_session(session_id)
+    if source == "omp":
+        return load_omp_session(session_id)
     if source == "kimi":
         return load_kimi_session(session_id)
     if source == "opencode":
@@ -3031,6 +3145,7 @@ __all__ = [
     "load_kiro_session",
     "load_local_session",
     "load_opencode_session",
+    "load_omp_session",
     "load_pi_session",
     "load_qwen_session",
 ]

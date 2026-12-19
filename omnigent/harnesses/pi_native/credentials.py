@@ -1735,6 +1735,7 @@ def resolve_pi_native_provider(
     model: str | None = None,
     config_loader: Callable[[], dict[str, object]] = load_config,
     auth: ExecutorAuth | None = None,
+    harness: str = "pi-native",
 ) -> PiProviderConfig | None:
     """Resolve the omnigent-configured provider for a native Pi session.
 
@@ -1744,10 +1745,20 @@ def resolve_pi_native_provider(
     usable provider is configured, or the default is a subscription / CLI-login
     provider (a CLI's own login can't be reused outside that CLI).
 
+    omp (oh-my-pi) speaks pi's RPC protocol, so the omp-native launch passes
+    ``harness="omp-native"``: the inference binding and the default-provider
+    fallback then resolve through omp's own scope (so a deployment can default
+    omp independently of pi) instead of silently inheriting pi's. The rendered
+    ``models.json`` shape is identical because omp consumes the same
+    anthropic/openai families.
+
     :param model: Session model override (``model_override``), or ``None`` to
         use the provider's default model.
     :param config_loader: Injection seam for tests; defaults to
         :func:`load_config`.
+    :param harness: The native harness to resolve for — ``"pi-native"``
+        (default) or ``"omp-native"``. Only affects binding + default-scope
+        resolution, not the rendered config.
     :returns: The resolved provider config, or ``None`` to fall back to Pi's
         own credentials.
     """
@@ -1769,7 +1780,7 @@ def resolve_pi_native_provider(
         _LOGGER.warning("pi-native: failed to read provider configuration", exc_info=True)
         return None
     config = load_runtime_inference_config(base_config)
-    binding = binding_for_harness(config, "pi-native")
+    binding = binding_for_harness(config, harness)
     selection = _split_pi_native_model_selection(model)
     if selection is not None:
         _, stripped = selection
@@ -1778,8 +1789,8 @@ def resolve_pi_native_provider(
         if allowlist is None or stripped in allowlist or model not in allowlist:
             model = stripped
     if binding is not None:
-        entry = resolve_bound_provider(config, "pi-native", auth)
-        selected = resolve_bound_model(config, "pi-native", model)
+        entry = resolve_bound_provider(config, harness, auth)
+        selected = resolve_bound_model(config, harness, model)
         if entry is None:
             raise ValueError("The Pi inference binding has no configured provider.")
         resolved = _inline_family_pi_provider(entry, model=selected, preserve_model_ids=True)
@@ -1850,8 +1861,12 @@ def resolve_pi_native_provider(
         # default, skipping kinds that can't drive pi. Crucially this now lets a
         # cli-config Databricks Unity Gateway through (it is pi-consumable via
         # ``_cli_config_pi_provider``), so an unrelated anthropic-family default
-        # no longer shadows it.
-        entry = default_provider_for_harness(config, PI_SURFACE)
+        # no longer shadows it. The omp-native launch passes ``harness`` so the
+        # fallback resolves through omp's own scope (an explicit omp default
+        # wins) instead of silently inheriting pi's.
+        entry = default_provider_for_harness(
+            config, PI_SURFACE if harness == "pi-native" else harness
+        )
         if entry is None:
             # A global ApiKeyAuth means "use Pi's own login", not "route Pi
             # through the owner's gateway" — so don't let the managed-connect
