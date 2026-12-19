@@ -27,18 +27,18 @@ export interface AutomationTemplateCard {
   testId: string;
 }
 
-const EXTENSION_TEMPLATE_ICONS: Record<string, LucideIcon> = {
-  bell: BellIcon,
-  bot: BotIcon,
-  bug: BugIcon,
-  calendar: CalendarIcon,
-  clock: ClockIcon,
-  "git-pull-request": GitPullRequestIcon,
-  mail: MailIcon,
-  puzzle: PuzzleIcon,
-  sparkles: SparklesIcon,
-  terminal: TerminalIcon,
-};
+const EXTENSION_TEMPLATE_ICONS = new Map<string, LucideIcon>([
+  ["bell", BellIcon],
+  ["bot", BotIcon],
+  ["bug", BugIcon],
+  ["calendar", CalendarIcon],
+  ["clock", ClockIcon],
+  ["git-pull-request", GitPullRequestIcon],
+  ["mail", MailIcon],
+  ["puzzle", PuzzleIcon],
+  ["sparkles", SparklesIcon],
+  ["terminal", TerminalIcon],
+]);
 
 // Shared by the full gallery and the empty-state preview.
 export const AUTOMATION_TEMPLATES: AutomationTemplateCard[] = TRIGGER_SOURCES.map((source) => ({
@@ -71,21 +71,15 @@ export function resolveAutomationTemplates(
     ? AUTOMATION_TEMPLATES.filter((template) => !hiddenBuiltins.has(template.id))
     : [];
 
-  const seen = new Set<string>(builtins.map((template) => template.id));
   const contributed = extensions
     .flatMap((extension) => extension.automation_templates ?? [])
     .sort((left, right) => left.order - right.order || left.id.localeCompare(right.id))
-    .filter((item) => {
-      if (seen.has(item.id)) return false;
-      seen.add(item.id);
-      return true;
-    })
     .map<AutomationTemplateCard>((item) => ({
       id: item.id,
       title: item.title,
       description: item.description,
       needs: item.needs,
-      icon: EXTENSION_TEMPLATE_ICONS[item.icon ?? ""] ?? SparklesIcon,
+      icon: EXTENSION_TEMPLATE_ICONS.get(item.icon ?? "") ?? SparklesIcon,
       iconClassName: "text-foreground",
       prefill: {
         name: item.name ?? item.title,

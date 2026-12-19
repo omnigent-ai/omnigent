@@ -778,6 +778,24 @@ def test_load_errors_are_a_stably_ordered_dict(monkeypatch: pytest.MonkeyPatch) 
     assert list(errors) == ["a-bad", "z-bad"]
 
 
+def _template(
+    template_id: str = "acme.review.gitlab-mr",
+    **overrides: object,
+) -> AutomationTemplateContribution:
+    base = AutomationTemplateContribution(
+        id=template_id,
+        title="GitLab merge requests",
+        description="Review open merge requests assigned to you.",
+        prompt="Check open GitLab MRs.\nSummarize blocking comments.",
+        name="GitLab MR review",
+        schedule="FREQ=HOURLY;INTERVAL=1",
+        needs="Requires a GitLab MCP server.",
+        icon="git-pull-request",
+        order=100,
+    )
+    return replace(base, **overrides) if overrides else base
+
+
 def test_accepts_automation_template_contributions_without_browser_bundle() -> None:
     manifest = replace(
         _manifest(),
@@ -785,19 +803,7 @@ def test_accepts_automation_template_contributions_without_browser_bundle() -> N
         activation_events=(),
         pages=(),
         primary_navigation=(),
-        automation_templates=(
-            AutomationTemplateContribution(
-                id="acme.review.gitlab-mr",
-                title="GitLab merge requests",
-                description="Review open merge requests assigned to you.",
-                prompt="Check open GitLab MRs.\nSummarize blocking comments.",
-                name="GitLab MR review",
-                schedule="FREQ=HOURLY;INTERVAL=1",
-                needs="Requires a GitLab MCP server.",
-                icon="git-pull-request",
-                order=100,
-            ),
-        ),
+        automation_templates=(_template(),),
         hidden_automation_templates=("linear", "google_calendar"),
     )
 
@@ -808,48 +814,31 @@ def test_accepts_automation_template_contributions_without_browser_bundle() -> N
     ("patch", "match"),
     [
         (
-            {
-                "automation_templates": (
-                    AutomationTemplateContribution(
-                        id="other.pack.mr",
-                        title="GitLab MRs",
-                        description="Review MRs.",
-                        prompt="Check open MRs.",
-                    ),
-                )
-            },
+            {"automation_templates": (_template("other.pack.mr"),)},
             r"namespaced under 'acme\.review'",
         ),
+        ({"automation_templates": (_template(prompt="   "),)}, "prompt must be non-empty"),
+        ({"automation_templates": (_template(prompt="x" * 16_001),)}, "at most 16000 characters"),
+        ({"automation_templates": (_template(schedule="every monday"),)}, "schedule is invalid"),
+        ({"automation_templates": (_template(order=True),)}, "order must be an integer"),
+        ({"automation_templates": (_template(order=2**80),)}, "order must be an integer between"),
         (
-            {
-                "automation_templates": (
-                    AutomationTemplateContribution(
-                        id="acme.review.mr",
-                        title="GitLab MRs",
-                        description="Review MRs.",
-                        prompt="   ",
-                    ),
-                )
-            },
-            "prompt must be non-empty",
+            {"automation_templates": (_template(), _template())},
+            "duplicate automation template ids",
+        ),
+        (
+            {"automation_templates": tuple(_template(f"acme.review.t-{i}") for i in range(21))},
+            "maximum is 20",
         ),
         (
             {
-                "automation_templates": (
-                    AutomationTemplateContribution(
-                        id="acme.review.mr",
-                        title="GitLab MRs",
-                        description="Review MRs.",
-                        prompt="x" * 16_001,
-                    ),
+                "automation_templates": tuple(
+                    _template(f"acme.review.big-{i}", prompt="x" * 14_000) for i in range(5)
                 )
             },
-            "at most 16000 characters",
+            "exceed 65536 total characters",
         ),
-        (
-            {"hidden_automation_templates": ("not_a_builtin",)},
-            "is not a built-in template",
-        ),
+        ({"hidden_automation_templates": ("not_a_builtin",)}, "is not a built-in template"),
         (
             {"hidden_automation_templates": ("linear", "linear")},
             "duplicate hidden automation template ids",
@@ -863,18 +852,23 @@ def test_rejects_invalid_automation_template_contributions(
         registry.validate_manifest(replace(_manifest(), **patch))
 
 
-def test_rejects_automation_template_id_colliding_with_page_id() -> None:
-    manifest = replace(
-        _manifest(),
-        automation_templates=(
-            AutomationTemplateContribution(
-                id="acme.review.dashboard",
-                title="Duplicate id",
-                description="Collides with page id.",
-                prompt="Run check.",
-            ),
-        ),
-    )
-
+def test_rejects_automation_template_id_collisions(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(registry.ExtensionValidationError, match="duplicate contribution ids"):
-        registry.validate_manifest(manifest)
+        registry.validate_manifest(
+            replace(_manifest(), automation_templates=(_template("acme.review.dashboard"),))
+        )
+
+    first = replace(
+        _manifest("acme.review"),
+        automation_templates=(_template("acme.review.sub.open"),),
+    )
+    second = _manifest("acme.review.sub")
+    _install_entry_points(
+        monkeypatch,
+        _EntryPoint("review", first),
+        _EntryPoint("sub", second),
+    )
+    state = registry.plugin_state()
+    assert state.manifests == ()
+    assert "contribution:acme.review.sub.open" in state.load_errors["review"]
+    assert "contribution:acme.review.sub.open" in state.load_errors["sub"]

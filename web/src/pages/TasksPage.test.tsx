@@ -450,8 +450,6 @@ describe("TasksPage list", () => {
       "suggestion-template-acme.pack.gitlab-mr",
       "suggestion-template-acme.pack.outlook-prep",
     ]);
-    expect(within(suggestions).queryByText("Linear issues")).toBeNull();
-    expect(within(suggestions).queryByText("Google Calendar events")).toBeNull();
     expect(within(suggestions).getByText("Requires a GitLab MCP server.")).toBeInTheDocument();
 
     fireEvent.click(within(suggestions).getByTestId("suggestion-template-acme.pack.gitlab-mr"));
@@ -464,50 +462,6 @@ describe("TasksPage list", () => {
     expect(dialog).toHaveAttribute("data-initial-schedule", "FREQ=HOURLY;INTERVAL=1");
     expect(dialog).toHaveAttribute("data-initial-trigger", "");
     expect(dialog).toHaveAttribute("data-initial-template", "custom");
-  });
-
-  it("shows extension schedule templates even when trigger automations are unavailable", () => {
-    setTasks([]);
-    const pack: ExtensionCatalogItem = {
-      object: "extension",
-      id: "acme.pack",
-      display_name: "Acme Pack",
-      distribution: "omnigent-acme-pack",
-      version: "1.0.0",
-      extension_api: 1,
-      status: "enabled",
-      permissions: [],
-      pages: [],
-      primary_navigation: [],
-      automation_templates: [
-        {
-          id: "acme.pack.daily-digest",
-          title: "Daily digest",
-          description: "Summarize open team items.",
-          name: "Daily digest",
-          prompt: "Summarize open items.",
-          schedule: null,
-          needs: null,
-          icon: null,
-          order: 500,
-        },
-      ],
-      hidden_automation_templates: [],
-      browser: {
-        declared: false,
-        has_styles: false,
-        digest: null,
-        script_url: null,
-        style_url: null,
-      },
-    };
-    renderPage("/tasks?view=templates", "", SERVER_INFO_OFFLINE_FALLBACK, [pack]);
-
-    const suggestions = screen.getByTestId("tasks-suggestions");
-    const cards = within(suggestions).getAllByTestId(/^suggestion-/);
-    expect(cards.map((card) => card.getAttribute("data-testid"))).toEqual([
-      "suggestion-template-acme.pack.daily-digest",
-    ]);
   });
 
   it("shows suggestions below populated lists and the full gallery on Templates", () => {

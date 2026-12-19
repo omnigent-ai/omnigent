@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Literal
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.extensions import ExtensionManifest, ExtensionPluginState
@@ -74,8 +74,8 @@ class ExtensionResponse(BaseModel):
     permissions: list[str]
     pages: list[ExtensionPageResponse]
     primary_navigation: list[ExtensionPrimaryNavigationResponse]
-    automation_templates: list[ExtensionAutomationTemplateResponse] = Field(default_factory=list)
-    hidden_automation_templates: list[str] = Field(default_factory=list)
+    automation_templates: list[ExtensionAutomationTemplateResponse]
+    hidden_automation_templates: list[str]
     browser: ExtensionBrowserBundleResponse
 
 

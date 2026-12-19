@@ -69,6 +69,16 @@ def get_manifest() -> ExtensionManifest:
 - `automation_templates` declare suggested automation cards (`id`, `title`,
   `description`, `prompt`, plus optional `name`, `schedule`, `needs`, `icon`,
   and `order`) and do not require a browser bundle.
+  - `name` defaults to `title` when omitted.
+  - `schedule` must be a valid RFC 5545 RRULE (for example,
+    `FREQ=HOURLY;INTERVAL=1` or `FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0`).
+  - `icon` accepts `bell`, `bot`, `bug`, `calendar`, `clock`,
+    `git-pull-request`, `mail`, `puzzle`, `sparkles`, or `terminal`
+    (omitted or unrecognized values fall back to `sparkles`).
+  - `order` sorts contributed cards ascending with `id` tie-breaking.
+  - Each extension may contribute at most 20 templates and 65,536 total prompt
+    characters. Do not put secrets in template prompts; `/v1/extensions` is
+    readable by all authenticated users.
 - `hidden_automation_templates` accepts built-in template IDs (`jira`, `slack`,
   `github`, `linear`, `pagerduty`, `google_calendar`) to omit from the
   Automations Suggested gallery.

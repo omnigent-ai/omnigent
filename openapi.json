@@ -4090,6 +4090,8 @@
           "permissions",
           "pages",
           "primary_navigation",
+          "automation_templates",
+          "hidden_automation_templates",
           "browser"
         ],
         "title": "ExtensionResponse",

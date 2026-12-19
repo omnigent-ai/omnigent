@@ -27,6 +27,7 @@ from omnigent.extensions.api import (
     PageContribution,
     PrimaryNavigationContribution,
 )
+from omnigent.server.scheduled.rrule import RRuleValidationError, validate_rrule
 from omnigent.version import VERSION
 
 ENTRY_POINT_GROUP = "omnigent.extensions"
@@ -46,6 +47,10 @@ _SYMBOL_RE = _ASSET_SEGMENT_RE
 _ACTIVATION_EVENT_RE = re.compile(r"^(onPage|onCommand):(.+)$")
 _MAX_TEXT_LENGTH = 512
 _MAX_PROMPT_LENGTH = 16_000
+_MAX_AUTOMATION_TEMPLATES_PER_EXTENSION = 20
+_MAX_AUTOMATION_TEMPLATE_PROMPTS_TOTAL = 65_536
+_MIN_ORDER = -(2**31)
+_MAX_ORDER = 2**31 - 1
 _MAX_ASSET_DEPTH = 16
 
 
@@ -221,13 +226,24 @@ def _validate_automation_template(
         _require_text(template.name, f"automation template {template.id!r} name")
     if template.schedule is not None:
         _require_text(template.schedule, f"automation template {template.id!r} schedule")
+        try:
+            validate_rrule(template.schedule)
+        except RRuleValidationError as exc:
+            raise ExtensionValidationError(
+                f"automation template {template.id!r} schedule is invalid: {exc}"
+            ) from exc
     if template.needs is not None:
         _require_text(template.needs, f"automation template {template.id!r} needs")
     if template.icon is not None:
         _require_symbol(template.icon, f"automation template {template.id!r} icon")
-    if isinstance(template.order, bool) or not isinstance(template.order, int):
+    if (
+        isinstance(template.order, bool)
+        or not isinstance(template.order, int)
+        or not (_MIN_ORDER <= template.order <= _MAX_ORDER)
+    ):
         raise ExtensionValidationError(
-            f"automation template {template.id!r} order must be an integer"
+            f"automation template {template.id!r} order must be an integer between "
+            f"{_MIN_ORDER} and {_MAX_ORDER}"
         )
 
 
@@ -357,8 +373,19 @@ def validate_manifest(manifest: ExtensionManifest) -> None:
         _validate_page(manifest.id, page)
     for command in manifest.commands:
         _validate_command(manifest.id, command)
+    if len(manifest.automation_templates) > _MAX_AUTOMATION_TEMPLATES_PER_EXTENSION:
+        raise ExtensionValidationError(
+            f"extension {manifest.id!r} declares {len(manifest.automation_templates)} "
+            f"automation templates; maximum is {_MAX_AUTOMATION_TEMPLATES_PER_EXTENSION}"
+        )
     for template in manifest.automation_templates:
         _validate_automation_template(manifest.id, template)
+    total_prompt_length = sum(len(template.prompt) for template in manifest.automation_templates)
+    if total_prompt_length > _MAX_AUTOMATION_TEMPLATE_PROMPTS_TOTAL:
+        raise ExtensionValidationError(
+            f"extension {manifest.id!r} automation template prompts exceed "
+            f"{_MAX_AUTOMATION_TEMPLATE_PROMPTS_TOTAL} total characters"
+        )
     for hidden_id in manifest.hidden_automation_templates:
         if hidden_id not in BUILTIN_AUTOMATION_TEMPLATE_IDS:
             allowed = ", ".join(sorted(BUILTIN_AUTOMATION_TEMPLATE_IDS))
