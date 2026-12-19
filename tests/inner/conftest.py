@@ -5,6 +5,7 @@ Pytest fixtures shared across ``tests/inner/`` test files.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import inspect
 import json
@@ -12,6 +13,7 @@ import logging
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -213,6 +215,53 @@ async def _hang_diagnostic_task_dumper() -> asyncio.AsyncGenerator[None, None]:
     finally:
         if handle is not None:
             handle.cancel()
+
+
+_PROCESS_TREE_SCRIPT = """
+import pathlib, subprocess, sys, threading
+out = pathlib.Path(sys.argv[1])
+pids = []
+def spawn_from_worker_thread():
+    pids.append(subprocess.Popen(["sleep", "60"]).pid)
+    threading.Event().wait()
+worker = threading.Thread(target=spawn_from_worker_thread, daemon=True)
+worker.start()
+shell = subprocess.Popen(["sh", "-c", "sleep 60 & echo $! > " + sys.argv[2] + "; wait"])
+pids.append(shell.pid)
+grandchild = pathlib.Path(sys.argv[2])
+while len(pids) < 2 or not grandchild.exists() or not grandchild.read_text().strip():
+    threading.Event().wait(0.01)
+pids.append(int(grandchild.read_text()))
+out.with_suffix(".tmp").write_text(" ".join(map(str, pids)))
+out.with_suffix(".tmp").replace(out)
+threading.Event().wait()
+"""
+
+
+@pytest.fixture
+def process_tree(tmp_path: pathlib.Path) -> Iterator[tuple[subprocess.Popen[bytes], set[int]]]:
+    """A live tree: one child forked by a worker thread, one by the main thread
+    with a grandchild below it. Yields the root and its descendant PIDs."""
+    import psutil
+
+    pids_path = tmp_path / "tree.pids"
+    root = subprocess.Popen(
+        [sys.executable, "-c", _PROCESS_TREE_SCRIPT, str(pids_path), str(tmp_path / "gc.pid")]
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not pids_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        yield root, {int(pid) for pid in pids_path.read_text().split()}
+    finally:
+        descendants: list[psutil.Process] = []
+        with contextlib.suppress(psutil.Error):
+            descendants = psutil.Process(root.pid).children(recursive=True)
+        for process in descendants:
+            with contextlib.suppress(psutil.Error):
+                process.kill()
+        root.kill()
+        root.wait(timeout=5)
 
 
 def advertise_router(

@@ -118,6 +118,20 @@ def test_refresh_census_records_live_descendants_by_identity() -> None:
         child.wait(timeout=5)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc children lists")
+def test_refresh_census_records_children_of_every_thread(
+    process_tree: tuple[subprocess.Popen[bytes], set[int]],
+) -> None:
+    root, descendants = process_tree
+    census: dict[int, float] = {}
+
+    _liveness_exec._refresh_census(root, census)
+
+    assert set(census) == {root.pid, *descendants}
+    for pid, create_time in census.items():
+        assert create_time == _liveness_exec._start_stamp(psutil.Process(pid))
+
+
 @posix_only
 def test_refresh_census_tolerates_a_vanished_child() -> None:
     child = _sleeper()

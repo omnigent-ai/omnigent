@@ -402,6 +402,61 @@ def test_killpg_refuses_the_broadcast_group(monkeypatch: pytest.MonkeyPatch) -> 
     assert sent == []
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc children lists")
+def test_walk_descendants_finds_children_of_every_thread(
+    process_tree: tuple[subprocess.Popen[bytes], set[int]],
+) -> None:
+    root, descendants = process_tree
+    assert _proc._proc_children_root() is not None
+
+    walked = {process.pid for process in _proc._walk_descendants(root.pid)}
+
+    psutil_tree = {child.pid for child in psutil.Process(root.pid).children(recursive=True)}
+    assert walked == {root.pid, *descendants} == {root.pid, *psutil_tree}
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("unreadable", ["kernel", "descendant"])
+def test_walk_descendants_falls_back_to_psutil(
+    process_tree: tuple[subprocess.Popen[bytes], set[int]],
+    monkeypatch: pytest.MonkeyPatch,
+    unreadable: str,
+) -> None:
+    root, descendants = process_tree
+    if unreadable == "kernel":
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: None)
+    else:
+        real_child_pids = _proc._proc_child_pids
+        monkeypatch.setattr(
+            _proc,
+            "_proc_child_pids",
+            lambda procfs, pid: real_child_pids(procfs, pid) if pid == root.pid else None,
+        )
+
+    walked = {process.pid for process in _proc._walk_descendants(root.pid)}
+
+    assert walked == {root.pid, *descendants}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc children lists")
+def test_walk_descendants_drops_a_child_older_than_its_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listed "child" that predates the root holds a reused PID, as psutil treats it."""
+    root = subprocess.Popen(_spin_cmd())
+    try:
+        monkeypatch.setattr(
+            _proc,
+            "_proc_child_pids",
+            lambda procfs, pid: [os.getpid()] if pid == root.pid else [],
+        )
+
+        assert [process.pid for process in _proc._walk_descendants(root.pid)] == [root.pid]
+    finally:
+        root.kill()
+        root.wait(timeout=5)
+
+
 def test_identity_census_skips_reused_pid(monkeypatch: pytest.MonkeyPatch) -> None:
     reused = Mock()
     reused.create_time.return_value = 200.0

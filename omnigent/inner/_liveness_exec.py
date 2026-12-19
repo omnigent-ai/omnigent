@@ -51,6 +51,60 @@ def _start_stamp(proc: psutil.Process) -> float:
     return proc.create_time()
 
 
+def _descendants(root: psutil.Process) -> list[psutil.Process]:
+    """``root``'s live descendants; mirrors ``_proc._proc_children_descendants``.
+
+    psutil's recursive ``children()`` reads every ``/proc/<pid>/stat`` on the
+    machine, and the census runs every 100 ms, so walk the kernel's per-thread
+    children lists instead. psutil remains the fallback off Linux, without
+    ``CONFIG_PROC_CHILDREN`` and on read errors.
+    """
+    procfs = getattr(psutil, "PROCFS_PATH", "/proc")
+    if not os.path.exists(f"{procfs}/{os.getpid()}/task/{os.getpid()}/children"):
+        return root.children(recursive=True)
+    root_create_time = root.create_time()
+    found: list[psutil.Process] = []
+    seen = {root.pid}
+    pending = _child_pids(procfs, root.pid)
+    while pending:
+        child_pid = pending.pop()
+        if child_pid in seen:
+            continue
+        seen.add(child_pid)
+        try:
+            child = psutil.Process(child_pid)
+            if child.create_time() < root_create_time:
+                continue  # A reused PID, as psutil's children() treats it.
+        except psutil.NoSuchProcess:
+            continue
+        grandchildren = _child_pids(procfs, child_pid)
+        if grandchildren is None:
+            return root.children(recursive=True)
+        found.append(child)
+        pending.extend(grandchildren)
+    return found
+
+
+def _child_pids(procfs: str, pid: int) -> list[int] | None:
+    """Direct children of every thread of ``pid``; ``None`` on a read error."""
+    try:
+        thread_ids = os.listdir(f"{procfs}/{pid}/task")
+    except (FileNotFoundError, ProcessLookupError):
+        return []
+    except OSError:
+        return None
+    child_pids: list[int] = []
+    for thread_id in thread_ids:
+        try:
+            with open(f"{procfs}/{pid}/task/{thread_id}/children", "rb") as children_file:
+                child_pids.extend(int(field) for field in children_file.read().split())
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # The thread exited after it was listed.
+        except (OSError, ValueError):
+            return None
+    return child_pids
+
+
 def _refresh_census(
     child: subprocess.Popen[bytes],
     census: dict[int, float],
@@ -62,7 +116,7 @@ def _refresh_census(
         expected_root = census.get(child.pid)
         if expected_root is not None and root_create_time != expected_root:
             return
-        processes = [root, *root.children(recursive=True)]
+        processes = [root, *_descendants(root)]
     except (psutil.NoSuchProcess, psutil.AccessDenied, TypeError):
         return
     for proc in processes:
