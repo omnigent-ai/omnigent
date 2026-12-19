@@ -21,14 +21,19 @@ export type PlaceViewAction =
 const NONE: PlaceViewAction = { type: "none" };
 const USER: OpenOptions = { opener: "user" };
 
-/** A file chosen in the Files tab's own tree: shown there, or in a new tab when asked. */
-export function treeFileChosen(path: string, options: { newTab?: boolean } = {}): PlaceViewAction {
+/** A file chosen in a Files tab's own tree: shown in that tab, or in a new tab when asked. */
+export function treeFileChosen(
+  path: string,
+  options: { newTab?: boolean; tabId?: string } = {},
+): PlaceViewAction {
+  const place: WorkspacePlace = { kind: "files", path };
+  if (options.newTab) {
+    return { type: "open", link: { place }, options: { opener: "user", disposition: "new" } };
+  }
   return {
     type: "open",
-    link: { place: { kind: "files", path } },
-    options: options.newTab
-      ? { opener: "user", disposition: "new" }
-      : { opener: "user", origin: "files-tree" },
+    link: { place, ...(options.tabId !== undefined ? { tab: options.tabId } : {}) },
+    options: { opener: "user", origin: "files-tree" },
   };
 }
 
@@ -78,8 +83,7 @@ export function changedFileViewed(path: string): PlaceViewAction {
 export function changesComparisonShown(
   current: ChangesPlace,
   comparison: ComparisonChoice,
-  step: boolean,
-  root: string | null = null,
+  { step, root }: { step: boolean; root: string | null },
 ): PlaceViewAction {
   // The recorded comparison replaces a link's range, which would otherwise outlive it.
   const { range: _range, comparisonRoot: _root, ...rest } = current;
@@ -150,7 +154,7 @@ export function pullRequestChosen(
 export function allPullRequestsChosen(): PlaceViewAction {
   return {
     type: "open",
-    link: { place: { kind: "pulls" } },
+    link: { place: { kind: "pulls", chosen: true } },
     options: { opener: "user", disposition: "focus" },
   };
 }
@@ -162,7 +166,12 @@ export function pullRequestSectionChosen(
   if (section === current.view) return NONE;
   return {
     type: "navigate",
-    place: { kind: "pull", url: current.url, view: section },
+    place: {
+      kind: "pull",
+      url: current.url,
+      view: section,
+      ...(current.app ? { app: true as const } : {}),
+    },
     replace: false,
   };
 }

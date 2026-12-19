@@ -111,7 +111,7 @@ describe("MissingTerminalPane", () => {
         reason: "No runner.",
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Close Pane" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close pane" }));
     expect(isFailedPaneStart(split.conversationId, FAILED)).toBe(false);
     expect(split.read()).toBeUndefined();
   });
