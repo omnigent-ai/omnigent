@@ -8,10 +8,15 @@ import pytest
 import sqlalchemy as sa
 from pydantic import BaseModel, ValidationError
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import (
+    SqlProjectTicket,
+    SqlProjectTicketEvent,
+    current_workspace_id,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import agent_caller
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.intake import read_audit
 from omnigent.factory.runtime import TicketActivityChange, collect_ticket_writes
 from omnigent.factory.ticket_store import EventActor
 from omnigent.factory.tickets import get_ticket
@@ -30,7 +35,8 @@ from omnigent.planes.api import (
     TicketWrites,
 )
 from omnigent.planes.inprocess import InProcessTicketWrites
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from tests.factory.test_notifications import OWNER, _Board
 
@@ -41,7 +47,17 @@ def _json[Model: BaseModel](value: Model) -> Model:
 
 
 @pytest.mark.asyncio
-async def test_ticket_write_contract(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("turn_user", "claimed_user"),
+    [(None, None), ("asker@example.com", None), ("asker@example.com", "asker@example.com")],
+    ids=["owner-fallback", "stored-actor", "matching-claim"],
+)
+async def test_ticket_write_contract(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    turn_user: str | None,
+    claimed_user: str | None,
+) -> None:
     board = _Board(db_uri)
     factory = board.factory
     receiver: TicketWrites = InProcessTicketWrites(factory)
@@ -52,9 +68,12 @@ async def test_ticket_write_contract(db_uri: str, monkeypatch: pytest.MonkeyPatc
             target.id, actor_user_id=OWNER, changes={"board_readers": [own.id]}
         )
         session_id = board.lead(own)
+        if turn_user is not None:
+            board.conversations.set_labels(session_id, {_TURN_ACTOR_LABEL: turn_user})
+        derived_user = turn_user or OWNER
         actor = TicketWriteActor(
             session_id=session_id,
-            user_id="asker@example.com",
+            user_id=claimed_user,
             agent_identity_id=LEAD_IDENTITY_UUID,
         )
         scope = {"workspace_id": current_workspace_id(), "project_id": own.id, "actor": actor}
@@ -103,6 +122,8 @@ async def test_ticket_write_contract(db_uri: str, monkeypatch: pytest.MonkeyPatc
         assert set(created.model_dump()) == receipt_keys
         assert created.title == "Investigate" and created.last_position == 0
         assert created.labels == [{"key": "priority", "value": "low"}]
+        ticket = factory.tickets.get_ticket(own.id, created.id)
+        assert ticket is not None and ticket.requested_by == derived_user
         update = _json(TicketUpdateRequest(**scope, ticket_id=created.id, title="Investigated"))
         assert update.related_ids is None
         assert _json(update.model_copy(update={"related_ids": []})).related_ids == []
@@ -126,11 +147,11 @@ async def test_ticket_write_contract(db_uri: str, monkeypatch: pytest.MonkeyPatc
         assert [event.position for event in events] == [0, 1, 2]
         assert [event.kind for event in events] == ["created", "updated", "comment"]
         assert all(
-            event.actor == EventActor(user_id=actor.user_id, session_id=session_id)
+            event.actor == EventActor(user_id=derived_user, session_id=session_id)
             for event in events
         )
         assert events[-1].id == commented.comment.id
-        caller = agent_caller(factory, own, session_id, actor.user_id)
+        caller = agent_caller(factory, own, session_id, derived_user)
         assert commented.ticket.model_dump() == _write_receipt(
             get_ticket(factory, caller, created.id)
         )
@@ -157,7 +178,11 @@ async def test_ticket_write_contract(db_uri: str, monkeypatch: pytest.MonkeyPatc
         }
         intake_events = factory.tickets.list_events(target.id, filed.id).items
         assert intake_events[0].position == 0
-        assert intake_events[0].actor == EventActor(user_id=actor.user_id)
+        assert intake_events[0].actor == EventActor(user_id=derived_user)
+        intake_ticket = factory.tickets.get_ticket(target.id, filed.id)
+        assert intake_ticket is not None and intake_ticket.requested_by == derived_user
+        audit = read_audit(factory, target, after=None, limit=10)
+        assert [event["filed_for"] for event in audit["data"]] == [derived_user]
 
         missing = _json(
             await receiver.update(
@@ -230,5 +255,58 @@ async def test_ticket_write_contract(db_uri: str, monkeypatch: pytest.MonkeyPatc
         assert enriched.code == "outcome_unknown"
         stored = factory.tickets.get_ticket(own.id, created.id)
         assert stored is not None and stored.stage_id == "done"
+    finally:
+        factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "authority",
+    ["forged-user", "missing-session", "archived-session", "agent-identity", "project"],
+)
+async def test_ticket_write_refuses_changed_authority(db_uri: str, authority: str) -> None:
+    board = _Board(db_uri)
+    factory = board.factory
+    try:
+        own = board.project()
+        destination = own
+        session_id = board.lead(own)
+        user_id = OWNER
+        identity_id = LEAD_IDENTITY_UUID
+        if authority == "forged-user":
+            user_id = "member@example.com"
+            board.share(own, user_id, LEVEL_EDIT)
+        elif authority == "missing-session":
+            session_id = "e" * 32
+        elif authority == "archived-session":
+            board.conversations.update_conversation(session_id, archived=True)
+        elif authority == "agent-identity":
+            identity_id = "f" * 32
+        elif authority == "project":
+            destination = board.project()
+
+        refused = _json(
+            await InProcessTicketWrites(factory).create(
+                _json(
+                    TicketCreateRequest(
+                        workspace_id=current_workspace_id(),
+                        project_id=destination.id,
+                        actor=TicketWriteActor(
+                            session_id=session_id, user_id=user_id, agent_identity_id=identity_id
+                        ),
+                        title="Refused write",
+                    )
+                )
+            )
+        )
+        with factory.tickets._engine.connect() as connection:
+            for model in (SqlProjectTicket, SqlProjectTicketEvent):
+                assert connection.scalar(sa.select(sa.func.count()).select_from(model)) == 0
+        assert isinstance(refused, TicketWriteError), refused
+        assert (refused.code, refused.status_code) == (
+            ("resource_not_found", 404) if authority == "project" else ("refused", 403)
+        )
+        if authority in {"missing-session", "archived-session"}:
+            assert refused.message == "The source session is unavailable"
     finally:
         factory.close()

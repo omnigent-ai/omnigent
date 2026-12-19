@@ -40,6 +40,7 @@ from omnigent.planes.api import (
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import _record_kept_role_session
+from omnigent.server.mcp_identity import session_turn_user
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 from omnigent.stores import ConversationStore
@@ -126,7 +127,8 @@ class InProcessTicketWrites:
                 "The session's effective cap cannot be read", code=ErrorCode.FORBIDDEN
             ) from exc
         if source is None or source.archived:
-            raise not_found()
+            # Refuse unavailable sessions uniformly so callers cannot probe session IDs.
+            raise OmnigentError("The source session is unavailable", code=ErrorCode.FORBIDDEN)
         try:
             # Always include outstanding inputs: the receiver cannot trust a sender's gate.
             cap = effective_level_cap(source.labels, forwarded=True)
@@ -163,6 +165,9 @@ class InProcessTicketWrites:
             previous_changes = len(changes)
             try:
                 source, cap = self._source(request)
+                user_id = session_turn_user(source, factory.owner_of_session(source))
+                if request.actor.user_id is not None and request.actor.user_id != user_id:
+                    raise OmnigentError("The session user has changed", code=ErrorCode.FORBIDDEN)
                 values = request.model_dump(exclude={"workspace_id", "project_id", "actor"})
                 if isinstance(request, TicketIntakeRequest):
                     if cap is not None:
@@ -171,7 +176,7 @@ class InProcessTicketWrites:
                             code=ErrorCode.FORBIDDEN,
                         )
                     values.pop("source_project_id")
-                    actor = {"run_as": request.actor.user_id} if request.actor.user_id else None
+                    actor = {"run_as": user_id} if user_id else None
                     result = intake.file_ticket(
                         factory,
                         source,
@@ -186,7 +191,7 @@ class InProcessTicketWrites:
                         factory,
                         project,
                         source.id,
-                        request.actor.user_id,
+                        user_id,
                         cap,
                         conversation=source,
                     )
