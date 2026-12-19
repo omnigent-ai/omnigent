@@ -8567,3 +8567,28 @@ def test_runner_online_map_keys_status_by_runner_host(
 
     assert result == {"runner_a": True, "runner_b": True, "runner_c": True}
     assert seen == {"runner_a": "host_1", "runner_b": "host_2", "runner_c": None}
+
+
+def test_run_no_agent_cleans_up_launcher_dir_on_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No-AGENT ``omnigent run`` removes its generated launcher directory on exit."""
+    import omnigent.chat as chat
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    seen_targets: list[Path] = []
+
+    def _fake_run_chat(*, target: str, **_kw: object) -> None:
+        target_path = Path(target)
+        assert target_path.is_file()
+        seen_targets.append(target_path)
+
+    monkeypatch.setattr(chat, "run_chat", _fake_run_chat)
+
+    runner = CliRunner()
+    result = runner.invoke(cli, ["run", "--harness", "claude-sdk", "--server", "local"])
+    assert result.exit_code == 0, result.output
+    assert len(seen_targets) == 1
+    assert not seen_targets[0].parent.exists()
+    assert list(tmp_path.glob("omnigent-harness-launcher-*")) == []
