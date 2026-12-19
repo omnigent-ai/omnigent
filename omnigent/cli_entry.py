@@ -29,7 +29,6 @@ def _is_launched_host_start(argv: Sequence[str]) -> bool:
 
 def main() -> None:
     """Run the CLI, first starting a launched host's runner zygote."""
-    # Best-effort: the host command starts the zygote itself when this did not.
     with contextlib.suppress(Exception):
         if _is_launched_host_start(sys.argv[1:]):
             from omnigent.host.runner_zygote import prestart_runner_zygote
