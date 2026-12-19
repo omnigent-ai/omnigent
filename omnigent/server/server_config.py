@@ -576,15 +576,21 @@ def resolve_allowed_harnesses(request: Any) -> frozenset[str] | None:
     return resolved
 
 
-def filter_allowed_harnesses(request: Any, candidates: Iterable[str]) -> tuple[str, ...]:
-    """Filter *candidates* to those permitted by *request*'s harness allowlist."""
-    allowed = resolve_allowed_harnesses(request)
+def filter_harnesses_in_allowlist(
+    allowed: frozenset[str] | None, candidates: Iterable[str]
+) -> tuple[str, ...]:
+    """Filter *candidates* to those permitted by *allowed* (``None`` admits all)."""
     if allowed is None:
         return tuple(candidates)
 
     return tuple(
         candidate for candidate in candidates if _normalize_harness_id(candidate) in allowed
     )
+
+
+def filter_allowed_harnesses(request: Any, candidates: Iterable[str]) -> tuple[str, ...]:
+    """Filter *candidates* to those permitted by *request*'s harness allowlist."""
+    return filter_harnesses_in_allowlist(resolve_allowed_harnesses(request), candidates)
 
 
 def effective_spec_harness(spec: Any, root_spec: Any | None = None) -> str | None:

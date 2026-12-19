@@ -2547,7 +2547,39 @@ async def require_session_harness_admitted(
     agent_cache: AgentCache | None = None,
     agent: Agent | None = None,
 ) -> Agent | None:
-    """Refuse a launch of *conv*'s harness unless the server's allowlist admits it.
+    """Admit *conv*'s launch against the allowlist carried by *request*.
+
+    See :func:`admit_session_harness` for the checks and return value.
+
+    :param request: The incoming request, which carries the allowlist.
+    :param conv: The session being launched.
+    :param agent_store: Store used to resolve the session's agent.
+    :param agent_cache: Cache used to load the agent's spec.
+    :param agent: The session's agent row when the caller already holds it.
+    :returns: The session's agent row when it was passed in or read here, else ``None``.
+    :raises OmnigentError: ``INVALID_INPUT`` (HTTP 400) if the harness is not allowed
+        or cannot be determined while an allowlist is active.
+    """
+    from omnigent.server.server_config import resolve_allowed_harnesses
+
+    return await admit_session_harness(
+        resolve_allowed_harnesses(request),
+        conv,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        agent=agent,
+    )
+
+
+async def admit_session_harness(
+    allowed: frozenset[str] | None,
+    conv: Conversation,
+    *,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+    agent: Agent | None = None,
+) -> Agent | None:
+    """Refuse a launch of *conv*'s harness unless the resolved allowlist admits it.
 
     Call after authorization and before any side effect of starting the
     session's harness: a runner bind, a live model wake, a runner launch, or a
@@ -2561,7 +2593,7 @@ async def require_session_harness_admitted(
     returned, so the caller can pass it to later launch steps instead of reading
     it again.
 
-    :param request: The incoming request, which carries the allowlist.
+    :param allowed: The resolved allowlist, or ``None`` when unrestricted.
     :param conv: The session being launched. Its labels and override are used as loaded.
     :param agent_store: Store used to resolve the session's agent.
     :param agent_cache: Cache used to load the agent's spec.
@@ -2573,13 +2605,11 @@ async def require_session_harness_admitted(
     from dataclasses import replace
 
     from omnigent.server.server_config import (
-        filter_allowed_harnesses,
+        filter_harnesses_in_allowlist,
         require_harness_in_allowlist,
         require_wrapper_label_allowed,
-        resolve_allowed_harnesses,
     )
 
-    allowed = resolve_allowed_harnesses(request)
     if allowed is None:
         return agent
     require_wrapper_label_allowed(allowed, conv.labels)
@@ -2587,7 +2617,7 @@ async def require_session_harness_admitted(
     if routes_auto:
         from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
 
-        if not filter_allowed_harnesses(request, _AUTO_ROUTING_HARNESSES):
+        if not filter_harnesses_in_allowlist(allowed, _AUTO_ROUTING_HARNESSES):
             raise OmnigentError(
                 "No harness allowed on this server is available for auto harness selection",
                 code=ErrorCode.INVALID_INPUT,

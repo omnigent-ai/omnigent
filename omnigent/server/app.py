@@ -227,6 +227,7 @@ from omnigent.server.seeded_agents import (
 from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
+    resolve_allowed_harnesses_from_state,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
@@ -3075,6 +3076,8 @@ def create_app(
         file_store=file_store,
         agent_store=agent_store,
         agent_cache=agent_cache,
+        # Read per recovery, so the restore path sees the same allowlist as requests.
+        allowed_harnesses=lambda: resolve_allowed_harnesses_from_state(app.state),
     )
     user_settings_store = open_user_settings_store(conversation_store)
     background_title_coordinator = BackgroundSessionTitleCoordinator(

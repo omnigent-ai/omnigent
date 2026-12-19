@@ -5071,3 +5071,44 @@ async def test_pending_startup_with_a_missing_agent_settles(
     else:
         assert after.labels.get(STARTUP_LABEL) == "pending"
         assert failures == []
+
+
+async def test_patch_continuing_task_onto_disallowed_agent_is_refused(tmp_path: Path) -> None:
+    """Changing a continuing task's agent is checked even though it clears the bound session.
+
+    The save-time check for the old session is skipped while that session is
+    still bound, so the new agent must be admitted once the binding is cleared.
+    """
+    app = _build_app(tmp_path, allowed_harnesses=["codex"], scheduled=True)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        session = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agents["polly"], "harness_override": "codex"},
+        )
+        assert session.status_code == 201, session.text
+        task = await client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": "continue-codex",
+                "agent_id": agents["polly"],
+                "session_id": session.json()["id"],
+                "session_mode": "continue",
+                "prompt": "check progress",
+                "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+            },
+        )
+        assert task.status_code == 200, task.text
+        task_id = task.json()["id"]
+
+        patched = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"agent_id": agents["cursor-native-ui"]},
+        )
+        assert patched.status_code == 400, patched.text
+        assert "not allowed" in patched.text
+
+        stored = (await client.get(f"/v1/scheduled-tasks/{task_id}")).json()
+        assert stored["agent_id"] == agents["polly"]
+        assert stored["session_id"] == session.json()["id"]

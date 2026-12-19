@@ -3404,6 +3404,18 @@ def create_scheduled_tasks_router(
             for name in _SESSION_BOUND_FIELDS
         ):
             fields["session_id"] = None
+        if (
+            fields.get("session_id") is None
+            and existing.session_id is not None
+            and resolve_allowed_harnesses(request) is not None
+        ):
+            # Validation above skipped the target agent while the old session was still bound.
+            cleared_agent = (
+                agent
+                if agent is not None and agent.id == target_agent_id
+                else await asyncio.to_thread(agent_store.get, target_agent_id)
+            )
+            await _require_scheduled_request_harness_allowed(request, cleared_agent, agent_cache)
         # The task as this update leaves it, for checks against the session it continues.
         continuing = replace(
             existing,
