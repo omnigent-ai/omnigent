@@ -141,19 +141,28 @@ def spawn_kwargs() -> SpawnKwargs:
     return {"creationflags": _CREATE_NEW_PROCESS_GROUP}
 
 
-def pipe_supervised_command(command: str, *args: str) -> tuple[str, ...]:
+def pipe_supervised_command(
+    command: str,
+    *args: str,
+    discard_stderr: bool = False,
+) -> tuple[str, ...]:
     """Retain a POSIX group leader while descendants hold captured output pipes.
 
-    Use with ``spawn_kwargs()`` and captured stdout/stderr. The supervisor
-    inherits stdin, cwd and env, and buffers output until EOF, like communicate.
-    Windows retains direct execution and its existing tree-cleanup behavior.
+    Use with ``spawn_kwargs()`` and captured stdout/stderr. Pass
+    ``discard_stderr=True`` when the outer process sets ``stderr=DEVNULL`` so
+    background children that inherit stderr cannot keep the supervisor alive
+    after stdout reaches EOF. The supervisor inherits stdin, cwd and env, and
+    buffers output until EOF, like communicate. Windows retains direct execution
+    and its existing tree-cleanup behavior.
     """
     if not IS_POSIX:
         return (command, *args)
+    flags = ("--discard-stderr", "--") if discard_stderr else ("--",)
     return (
         sys.executable,
         "-I",
         str(Path(__file__).with_name("_pipe_supervisor.py")),
+        *flags,
         command,
         *args,
     )
@@ -244,6 +253,40 @@ def _walk_descendants(pid: int) -> list[psutil.Process]:
     with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
         procs.extend(root.children(recursive=True))
     return procs
+
+
+def process_age_ms() -> int | None:
+    """Milliseconds since this process was created, or ``None`` if unknown.
+
+    On Linux both readings come from the kernel's boot-relative clock, so the
+    age is exact to a clock tick. psutil's creation time there is built on a
+    whole-second boot timestamp, which can be off by up to a second.
+    """
+    linux_age = linux_process_age_ms()
+    if linux_age is not None:
+        return linux_age
+    try:
+        created_at = psutil.Process().create_time()
+    except psutil.Error:
+        return None
+    return round((time.time() - created_at) * 1000)
+
+
+def linux_process_age_ms(proc_root: str = "/proc") -> int | None:
+    """Process age from ``/proc/uptime`` and ``/proc/self/stat``; ``None`` off Linux.
+
+    :param proc_root: The procfs mount, e.g. ``"/proc"``; tests point it elsewhere.
+    """
+    try:
+        with open(f"{proc_root}/uptime", encoding="ascii") as uptime_file:
+            uptime_s = float(uptime_file.read().split()[0])
+        with open(f"{proc_root}/self/stat", encoding="ascii") as stat_file:
+            # Field 22 (starttime), counted after the parenthesized command name.
+            start_ticks = int(stat_file.read().rsplit(")", 1)[1].split()[19])
+        ticks_per_s = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+    return round((uptime_s - start_ticks / ticks_per_s) * 1000)
 
 
 def process_create_time(pid: int) -> float | None:

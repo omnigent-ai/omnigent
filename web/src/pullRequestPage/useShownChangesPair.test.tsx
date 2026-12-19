@@ -138,7 +138,7 @@ describe("useShownChangesPair", () => {
     expect(shown.prDiff.data).toBe(first.patch);
     expect(shown.changes.isLoading).toBe(false);
     expect(shown.prDiff.status).toBe("success");
-    // Try Again still asks the latest push's reads.
+    // Try again still asks the latest push's reads.
     shown.changes.refetch();
     shown.prDiff.refetch();
     expect(reading.files.refetch).toHaveBeenCalledOnce();

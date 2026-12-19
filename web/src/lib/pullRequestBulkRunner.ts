@@ -2,7 +2,7 @@
 // sent by its own call, which decides at that moment where it goes and as whom, so support or
 // the account going away mid-batch blocks the rest rather than sending them elsewhere.
 
-/** How one PR's change ended: made, refused, unknown (held for Check Again), or not sent. */
+/** How one PR's change ended: made, refused, unknown (held for Check again), or not sent. */
 export type BulkOutcome = "applied" | "refused" | "uncertain" | "skipped";
 
 export interface BulkProgress {

@@ -24,12 +24,14 @@ const MAX_WIDTH_RATIO = 0.5;
 // matching how far a close swipe has to travel.
 const COLLAPSE_BELOW_PX = MIN_WIDTH_PX * (1 - SWIPE_SETTLE_FRACTION);
 
-function clamp(w: number): number {
+function ceiling(): number {
   // No viewport available off the DOM (SSR / node test env) — this runs during
   // render, so guard before reading ``window`` to avoid a hard throw.
-  if (typeof window === "undefined") return Math.max(MIN_WIDTH_PX, w);
-  const ceiling = window.innerWidth * MAX_WIDTH_RATIO;
-  return Math.max(MIN_WIDTH_PX, Math.min(w, ceiling));
+  return typeof window === "undefined" ? Infinity : window.innerWidth * MAX_WIDTH_RATIO;
+}
+
+function clamp(w: number): number {
+  return Math.max(MIN_WIDTH_PX, Math.min(w, ceiling()));
 }
 
 // ---------------------------------------------------------------------------
@@ -115,9 +117,12 @@ export function useResizableSidebar({ onCollapse }: { onCollapse?: () => void } 
   // Re-clamp on viewport resize so a shrunken window pulls the sidebar back
   // under the ceiling; widening re-derives from the persisted preference so the
   // user's chosen width springs back when space returns.
+  // Re-renders on every resize, so the separator's maximum follows the viewport.
+  const [, setViewportVersion] = useState(0);
   useEffect(() => {
     function onResize() {
       setStoredWidth((prev) => clamp(preferredWidth ?? prev ?? DEFAULT_WIDTH_PX));
+      setViewportVersion((version) => version + 1);
     }
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
@@ -234,6 +239,9 @@ export function useResizableSidebar({ onCollapse }: { onCollapse?: () => void } 
       role: "separator" as const,
       "aria-orientation": "vertical" as const,
       "aria-label": "Resize sidebar",
+      "aria-valuenow": Math.round(width),
+      "aria-valuemin": MIN_WIDTH_PX,
+      "aria-valuemax": Math.round(ceiling()),
       tabIndex: 0,
     },
   };

@@ -20,6 +20,8 @@ export interface TerminalPaneSurfaceProps {
   readOnly: boolean;
   /** Shown and the split's focused pane: becoming it gives the terminal the keyboard. */
   active: boolean;
+  /** On screen, focused or not; a drop on a shown pane is for it. Defaults to `active`. */
+  shown?: boolean;
   /** Asked as the terminal connects: whether it takes the keyboard then. */
   focusOnConnect: () => boolean;
   /** An explicit request to focus this pane, taken once the terminal can take the keyboard. */
@@ -37,6 +39,7 @@ export function TerminalPaneSurface({
   terminal,
   readOnly,
   active,
+  shown = active,
   focusOnConnect,
   focusRequest,
   onFocusRequestTaken,
@@ -98,6 +101,7 @@ export function TerminalPaneSurface({
           terminalId={terminal.id}
           readOnly={readOnly}
           active={active}
+          shown={shown}
           // Connect focus is decided here, when it connects, by the split's own rules.
           focusOnConnect={false}
           directAttachUrl={terminal.directAttachUrl}

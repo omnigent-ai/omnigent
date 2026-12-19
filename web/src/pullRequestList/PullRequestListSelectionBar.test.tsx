@@ -152,8 +152,8 @@ describe("PullRequestListSelectionBar", () => {
       "Approve… (1 of 3)",
       "Remove Me as Reviewer",
       "Convert to Draft",
-      "More Actions",
-      "Clear Selection",
+      "More actions",
+      "Clear selection",
     ]);
     resize(500);
     // Short labels keep the full one as the name and tooltip; a share shows as a badge.
@@ -170,12 +170,12 @@ describe("PullRequestListSelectionBar", () => {
     expect(barButtons()).toEqual([
       "Approve… (1 of 3)",
       "Remove Me as Reviewer",
-      "More Actions",
-      "Clear Selection",
+      "More actions",
+      "Clear selection",
     ]);
     resize(250);
     resize(150);
-    expect(barButtons()).toEqual(["More Actions", "Clear Selection"]);
+    expect(barButtons()).toEqual(["More actions", "Clear selection"]);
     expect(bar()).toHaveTextContent(/^3 selected/);
     resize(100);
     // The count keeps its number; its words stay for screen readers.
@@ -184,7 +184,7 @@ describe("PullRequestListSelectionBar", () => {
     );
     // What folded leads More, in the bar's order, before what More always lists.
     await userEvent.click(
-      within(bar()).getByRole("button", { name: "More Actions", hidden: true }),
+      within(bar()).getByRole("button", { name: "More actions", hidden: true }),
     );
     expect(menuItems()).toEqual([
       "Approve… (1 of 3)",
@@ -203,7 +203,7 @@ describe("PullRequestListSelectionBar", () => {
     const busy = { ...removeMe(), unavailableReason: "Another change is still being made." };
     renderBar({ actions: [approve(), busy, draft] });
     await userEvent.click(
-      within(bar()).getByRole("button", { name: "More Actions", hidden: true }),
+      within(bar()).getByRole("button", { name: "More actions", hidden: true }),
     );
     const removeItem = screen.getByRole("menuitem", { name: /Remove Me as Reviewer/ });
     expect(removeItem).toHaveAttribute("aria-disabled", "true");
@@ -227,7 +227,7 @@ describe("PullRequestListSelectionBar", () => {
     within(bar()).getByRole("button", { name: "Convert to Draft", hidden: true }).focus();
     resize(350);
     expect(document.activeElement).toBe(
-      within(bar()).getByRole("button", { name: "More Actions", hidden: true }),
+      within(bar()).getByRole("button", { name: "More actions", hidden: true }),
     );
     // A button that stays keeps its focus while another folds.
     within(bar()).getByRole("button", { name: "Approve… (1 of 3)", hidden: true }).focus();
@@ -236,7 +236,7 @@ describe("PullRequestListSelectionBar", () => {
       within(bar()).getByRole("button", { name: "Approve… (1 of 3)", hidden: true }),
     );
     // Clear never folds, so it keeps its focus as everything else does.
-    const clear = within(bar()).getByRole("button", { name: "Clear Selection", hidden: true });
+    const clear = within(bar()).getByRole("button", { name: "Clear selection", hidden: true });
     clear.focus();
     resize(100);
     expect(document.activeElement).toBe(clear);
@@ -246,13 +246,13 @@ describe("PullRequestListSelectionBar", () => {
     listWidth = 600;
     const { rerender } = renderBar();
     await userEvent.click(
-      within(bar()).getByRole("button", { name: "More Actions", hidden: true }),
+      within(bar()).getByRole("button", { name: "More actions", hidden: true }),
     );
     expect(menuItems()).toEqual(["Open"]);
     const focused = document.activeElement;
     resize(250);
     // The bar still fits; what folded joins the open menu in the bar's order.
-    expect(barButtons()).toEqual(["Approve… (1 of 3)", "More Actions", "Clear Selection"]);
+    expect(barButtons()).toEqual(["Approve… (1 of 3)", "More actions", "Clear selection"]);
     expect(menuItems()).toEqual(["Remove Me as Reviewer", "Convert to Draft", "Open"]);
     expect(document.activeElement).toBe(focused);
     resize(600);
@@ -265,7 +265,7 @@ describe("PullRequestListSelectionBar", () => {
     await userEvent.click(screen.getByRole("menuitem", { name: "Remove Me as Reviewer" }));
     expect(remove.run).toHaveBeenCalledOnce();
     await userEvent.click(
-      within(bar()).getByRole("button", { name: "More Actions", hidden: true }),
+      within(bar()).getByRole("button", { name: "More actions", hidden: true }),
     );
     expect(menuItems()).toEqual(["Open"]);
   });
@@ -275,7 +275,7 @@ describe("PullRequestListSelectionBar", () => {
     const draft = convert();
     const { rerender } = renderBar({ actions: [approve(), removeMe(), draft] });
     await userEvent.click(
-      within(bar()).getByRole("button", { name: "More Actions", hidden: true }),
+      within(bar()).getByRole("button", { name: "More actions", hidden: true }),
     );
     rerender({ actions: [approve(), removeMe()] });
     const gone = screen.getByRole("menuitem", { name: "Convert to Draft" });
@@ -289,13 +289,13 @@ describe("PullRequestListSelectionBar", () => {
     listWidth = 320;
     renderBar({ moreGroups: [] });
     await userEvent.click(
-      within(bar()).getByRole("button", { name: "More Actions", hidden: true }),
+      within(bar()).getByRole("button", { name: "More actions", hidden: true }),
     );
     resize(1000);
     await userEvent.keyboard("{Escape}");
-    expect(within(bar()).queryByRole("button", { name: "More Actions", hidden: true })).toBeNull();
+    expect(within(bar()).queryByRole("button", { name: "More actions", hidden: true })).toBeNull();
     expect(document.activeElement).toBe(
-      within(bar()).getByRole("button", { name: "Clear Selection", hidden: true }),
+      within(bar()).getByRole("button", { name: "Clear selection", hidden: true }),
     );
   });
 
@@ -365,8 +365,8 @@ describe("PullRequestListSelectionBar", () => {
     expect(barButtons()).toEqual([
       "Approve… (1 of 3)",
       "Remove Me as Reviewer",
-      "More Actions",
-      "Clear Selection",
+      "More actions",
+      "Clear selection",
     ]);
   });
 
@@ -386,7 +386,7 @@ describe("PullRequestListSelectionBar", () => {
     });
     rerender({ actions: [approve(), close, removeMe()] });
     expect(document.activeElement).toBe(
-      within(bar()).getByRole("button", { name: "More Actions", hidden: true }),
+      within(bar()).getByRole("button", { name: "More actions", hidden: true }),
     );
   });
 
@@ -394,12 +394,12 @@ describe("PullRequestListSelectionBar", () => {
     listWidth = 320;
     renderBar({ moreGroups: [] });
     await userEvent.click(
-      within(bar()).getByRole("button", { name: "More Actions", hidden: true }),
+      within(bar()).getByRole("button", { name: "More actions", hidden: true }),
     );
     resize(530);
     const parts = [...bar().children].filter((part) => !part.matches("[data-bar-sizers]"));
     expect(parts.reduce((total, part) => total + widthOf(part), 0)).toBeLessThanOrEqual(listWidth);
-    expect(within(bar()).getByRole("button", { name: "More Actions", hidden: true })).toBeTruthy();
+    expect(within(bar()).getByRole("button", { name: "More actions", hidden: true })).toBeTruthy();
   });
 
   it("measures copies nobody can reach: inert, hidden, with no controls or text", () => {
@@ -409,16 +409,16 @@ describe("PullRequestListSelectionBar", () => {
     expect(sizers).toHaveAttribute("aria-hidden", "true");
     expect(sizers.querySelectorAll("button, [tabindex], a, input")).toHaveLength(0);
     expect(sizers.textContent).toBe("");
-    // Select All is the only "Select All 12" a query finds.
-    expect(screen.getAllByText("Select All 12")).toHaveLength(1);
+    // Select all is the only "Select all 12" a query finds.
+    expect(screen.getAllByText("Select all 12")).toHaveLength(1);
   });
 
-  it("shortens Select All to All, keeping its name, before any action moves", () => {
-    // Select All 12 (90) and All 12 (54) join the bar: 464 short, 428 with "All".
+  it("shortens Select all to All, keeping its name, before any action moves", () => {
+    // Select all 12 (90) and All 12 (54) join the bar: 464 short, 428 with "All".
     listWidth = 430;
     renderBar({ selectAllCount: 12 });
     expect(
-      within(bar()).getByRole("button", { name: "Select All 12", hidden: true }),
+      within(bar()).getByRole("button", { name: "Select all 12", hidden: true }),
     ).toHaveTextContent(/^All 12$/);
     expect(barButtons()).toContain("Convert to Draft");
   });
@@ -448,7 +448,7 @@ it("says how many of a selection removal acts on when some rows stay linked", as
   renderBar({
     remove: { reason: undefined, keys: "⌫", share: { acting: 2, of: 3 }, run },
   });
-  const remove = screen.getByTitle("Remove from This Session (2 of 3)");
+  const remove = screen.getByTitle("Remove from this session (2 of 3)");
   expect(remove).toHaveTextContent("Remove");
   expect(remove).toHaveTextContent("(2 of 3)");
   await userEvent.click(remove);

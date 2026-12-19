@@ -7,6 +7,7 @@ input box is read over the read-only attach stream, as a viewer sees it.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -26,6 +27,8 @@ _log = logging.getLogger(__name__)
 
 _COMPOSER_LABEL = "Message the agent"
 _PROMPT_GLYPH = "❯"
+# An empty input box can show one of Claude Code's suggestions, such as `❯ Try "fix lint errors"`.
+_EMPTY_INPUT_LINE = re.compile(rf'{_PROMPT_GLYPH}(\s+Try ".*")?')
 _TUI_READY_TIMEOUT_S = 90.0
 _OBSERVATION_WINDOW_S = 10.0
 
@@ -45,7 +48,7 @@ def _wait_for_screen(
 
 
 def _shows_empty_input_box(screen: str) -> bool:
-    return any(line.strip() == _PROMPT_GLYPH for line in screen.splitlines())
+    return any(_EMPTY_INPUT_LINE.fullmatch(line.strip()) for line in screen.splitlines())
 
 
 def _assert_input_box_emptied(base_url: str, session_id: str, draft: str) -> None:

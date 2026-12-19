@@ -174,7 +174,7 @@ export function useSelectionBarFit({
         resizes.observe(part);
       }
     };
-    // Labels and counts change as the selection does ("Remove Me 9/20", "Approving 1 of 3…"):
+    // Labels and counts change as the selection does ("Remove me 9/20", "Approving 1 of 3…"):
     // the copies hold them in `data-text`. Parts come and go too.
     const mutations =
       typeof MutationObserver === "undefined"

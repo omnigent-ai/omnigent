@@ -10,8 +10,14 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+DEFAULT_LANDING_KINDS = ("fix", "perf", "ux", "feature")
 DEFAULT_KINDS = ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux")
 _KIND_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+
+
+def normalize_kind(value: str) -> str:
+    """Canonical policy classification; indexing and raw labels retain their legacy spelling."""
+    return value.strip().lower()
 
 
 def is_kind_id(value: str) -> bool:
@@ -20,9 +26,15 @@ def is_kind_id(value: str) -> bool:
 
 
 def project_kinds(config: Mapping[str, Any]) -> frozenset[str]:
-    """Ids from kind entries (or legacy strings), with defaults when absent."""
-    settings = config.get("factory")
-    values = settings.get("kinds", DEFAULT_KINDS) if isinstance(settings, dict) else DEFAULT_KINDS
+    """Validated rule kinds, or the exact legacy allowlist when rules are absent."""
+    # The policy validator imports this module's identifier rules.
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.work_rules import project_work_rules
+
+    settings = factory_settings(config)
+    if "work_rules" in settings:
+        return frozenset(kind.id for kind in project_work_rules(settings).kinds)
+    values = settings.get("kinds", DEFAULT_KINDS)
     if not isinstance(values, (list, tuple)):
         return frozenset()
     identifiers = (value.get("id") if isinstance(value, Mapping) else value for value in values)

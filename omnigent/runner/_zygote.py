@@ -56,6 +56,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -205,15 +206,19 @@ def _import_runner_graph() -> None:
     from omnigent.runtime.harnesses import _runner as _harness_runner  # noqa: F401
 
 
+# How long no launch (anything but an exit-status poll) may arrive before the deferred import runs.
+_DEFERRED_IMPORT_IDLE_S: float = 3.0
+
+
 def _import_deferred_graph() -> None:
     """Import what only some runner boots need, once the zygote is serving.
 
     A runner whose server declines to mint its token (no auth provider,
     header/proxy mode) falls through to Databricks credential discovery, which
-    imports the SDK (~0.45s) on every launch. Loading it once the zygote is
-    serving, after any request already waiting (a cold host's first fork),
-    keeps it out of each later fork. ``databricks-sdk`` is an optional
-    dependency.
+    imports the SDK (~0.45s) on every launch. Loading it once the zygote has
+    been idle for :data:`_DEFERRED_IMPORT_IDLE_S` keeps it out of each later
+    fork without holding up a cold host's first one. ``databricks-sdk`` is an
+    optional dependency.
     """
     try:
         import databricks.sdk.config  # noqa: F401
@@ -481,22 +486,29 @@ class _ZygoteServer:
         self._control_socks: set[socket.socket] = {control_sock}
         self._buffers: dict[int, bytearray] = {}
         self._deferred_imported = False
+        # Exit-status polls arrive all the time a runner lives, so they don't count.
+        self._last_launch_traffic_at = time.monotonic()
         self._forking_disabled = False
         self._sel.register(control_sock, selectors.EVENT_READ, "daemon")
         self._buffers[control_sock.fileno()] = bytearray()
 
     def serve(self) -> None:
         """Run the select loop until the daemon socket closes (daemon exit)."""
+        self._last_launch_traffic_at = time.monotonic()
         try:
             while True:
                 self._reap()
                 # Timeout so idle periods still reap exited children promptly.
-                # Until the deferred graph is loaded, only peek: pending requests
-                # are served first, and the import runs once nothing is waiting.
-                events = self._sel.select(timeout=1.0 if self._deferred_imported else 0)
-                if not events and not self._deferred_imported:
-                    self._import_deferred()
-                    continue
+                timeout = 1.0
+                if not self._deferred_imported:
+                    # The import blocks the loop, so it waits for a quiet spell: a
+                    # cold host's first fork arrives right after the startup ping.
+                    quiet_for = time.monotonic() - self._last_launch_traffic_at
+                    if quiet_for >= _DEFERRED_IMPORT_IDLE_S:
+                        self._import_deferred()
+                        continue
+                    timeout = min(timeout, _DEFERRED_IMPORT_IDLE_S - quiet_for)
+                events = self._sel.select(timeout=timeout)
                 for key, _mask in events:
                     # Only sockets are ever registered, so key.fileobj (typed
                     # HasFileno | int by selectors) is always a socket here.
@@ -506,7 +518,7 @@ class _ZygoteServer:
             self._sel.close()
 
     def _import_deferred(self) -> None:
-        """Load :func:`_import_deferred_graph` once, when no request is pending."""
+        """Load :func:`_import_deferred_graph` once, after the sockets have been quiet."""
         self._deferred_imported = True
         _import_deferred_graph()
         gc.freeze()
@@ -624,6 +636,8 @@ class _ZygoteServer:
             _send(conn, {"error": "request must be a JSON object"})
             return
         cmd = request.get("cmd")
+        if cmd != "poll":
+            self._last_launch_traffic_at = time.monotonic()
         if cmd == "ping":
             _send(conn, {"pong": True})
         elif cmd == "poll":

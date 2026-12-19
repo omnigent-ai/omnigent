@@ -42,7 +42,7 @@ describe("stateChangeHeldReason", () => {
     expect(stateChangeHeldReason(idle, true)).toBe(STATE_CHANGE_BUSY_REASON);
   });
 
-  it("asks for Check Again after an unknown outcome, but not after a refusal", () => {
+  it("asks for Check again after an unknown outcome, but not after a refusal", () => {
     const unknown: StateChainState = {
       running: null,
       notice: {

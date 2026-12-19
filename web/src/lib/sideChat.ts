@@ -1,3 +1,5 @@
+import type { Bubble } from "@/lib/renderItems";
+
 /**
  * `/side` side-chat helpers.
  *
@@ -73,4 +75,26 @@ export function isSideChatCommand(text: string): boolean {
 export interface SideChatModelSettings {
   modelOverride?: string;
   reasoningEffort?: string | null;
+}
+
+/** Whether the side chat has said something worth summarising: a final-answer text reply. */
+export function sideChatHasAnswer(bubbles: readonly Bubble[]): boolean {
+  return bubbles.some(
+    (bubble) =>
+      bubble.kind === "assistant" &&
+      bubble.items.some(
+        (item) => item.kind === "text" && item.phase !== "commentary" && item.text.trim() !== "",
+      ),
+  );
+}
+
+/**
+ * The message "Send to main chat" puts in the side chat. The agent does the summarising and
+ * delivery, so the main session is named explicitly: a side chat's agent is not told its source.
+ */
+export function sideChatSendToMainPrompt(mainSessionId: string): string {
+  return (
+    "Please write a short summary of this side chat and send it to the main chat " +
+    `(session ${mainSessionId}) with sys_session_message.`
+  );
 }

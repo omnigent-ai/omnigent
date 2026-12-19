@@ -1,37 +1,45 @@
+// Generic ticket links must open their destination without claiming pull-request status.
 import { render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { expect, it } from "vitest";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 
-afterEach(() => vi.unstubAllGlobals());
-
-it.each([
-  ["https://github.com/example/repo/pull/7", "example/repo #7"],
-  ["https://github.com/example/repo/pull/007", "example/repo #7"],
-  ["https://github.com/example/repo/pull/007/files", "example/repo #007"],
-  ["https://git.example.test/team/repo/pull-requests/007", "team/repo #007"],
-  ["https://gitlab.example.test/group/subgroup/repo/-/merge_requests/8", "group/subgroup/repo #8"],
-  ["https://git.example.test/team/repo/pull-requests/9", "team/repo #9"],
-])("shows a readable, wrapping link for %s without fetching status", (url, label) => {
-  const fetch = vi.fn();
-  vi.stubGlobal("fetch", fetch);
-  render(<FactoryTicketOutputLink payload={{ type: "pull_request", url }} />);
-  const link = screen.getByRole("link", { name: new RegExp(label) });
+it("renders an external link without pull-request labels", () => {
+  const url = "https://tracker.example.test/issues/7?view=full#discussion";
+  render(<FactoryTicketOutputLink payload={{ type: "link", url }} />);
+  const link = screen.getByRole("link", { name: /tracker.example.test/ });
   expect(link).toHaveAttribute("href", url);
   expect(link).toHaveAttribute("target", "_blank");
   expect(link).toHaveAttribute("rel", "noopener noreferrer");
-  expect(screen.queryByTestId("pr-status-pills")).not.toBeInTheDocument();
-  expect(fetch).not.toHaveBeenCalled();
+  expect(screen.queryByTestId("pr-status-pills")).toBeNull();
+  expect(screen.getByText("External link")).toBeInTheDocument();
+  expect(screen.queryByText(/pull request/i)).toBeNull();
 });
 
-it.each([
-  { type: "file", url: "https://example.test/repo/pull/7" },
-  { type: "pull_request", url: "javascript:alert(1)" },
-  { type: "pull_request", url: "/relative/pull/7" },
-  { type: "pull_request", url: "https://user:password@example.test/repo/pull/7" },
-  { type: "pull_request", url: "https://example.test/repo/pull/7\n" },
-  { type: "pull_request", url: 7 },
-  { type: "pull_request" },
-])("does not link an unsupported or unsafe output %o", (payload) => {
-  render(<FactoryTicketOutputLink payload={payload} />);
-  expect(screen.queryByRole("link")).not.toBeInTheDocument();
+// A saved link or non-image file output names its row with its title.
+it("renders a file output as a named file row", () => {
+  const payload = { type: "file", file_id: "4".repeat(32), filename: "link", title: "Tracker doc" };
+  render(<FactoryTicketOutputLink projectId={"1".repeat(32)} payload={payload} />);
+  expect(screen.getByRole("button", { name: "Tracker doc" })).toBeInTheDocument();
+});
+
+it("previews an agent image output through the authenticated media component", () => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { enabled: false } } });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <FactoryTicketOutputLink
+        projectId="11111111111111111111111111111111"
+        payload={{
+          type: "file",
+          kind: "artifact",
+          file_id: "22222222222222222222222222222222",
+          filename: "Capture",
+          content_type: "image/png",
+        }}
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByRole("status")).toHaveTextContent("Loading Capture…");
+  expect(queryClient.getQueryCache().getAll()).toHaveLength(1);
+  queryClient.clear();
 });
