@@ -6005,7 +6005,12 @@ describe("Factory team session panel", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Lead chat" })).toHaveFocus());
 
     fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
-    composer = await screen.findByRole("textbox", { name: "Message" });
+    const reopened = await screen.findByRole("complementary", { name: "Lead chat" });
+    // Let React run the board's effect that attaches the Escape listener after the panel mounts.
+    await act(async () => {});
+    composer = within(reopened).getByRole("textbox", { name: "Message" });
+    composer.focus();
+    expect(composer).toHaveFocus();
     fireEvent.keyDown(composer, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
