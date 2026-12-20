@@ -42,6 +42,7 @@ from omnigent.inner.executor import (
     Message,
     ModelOptionsReported,
     ReasoningChunk,
+    SessionTodosReported,
     SubAgentCompleted,
     SubAgentStarted,
     SubAgentToolCall,
@@ -1478,6 +1479,10 @@ class ExecutorAdapter(HarnessApp):
                     models=[NativeModelOption.model_validate(row) for row in event.models],
                 )
             )
+        elif isinstance(event, SessionTodosReported):
+            from omnigent.server.schemas import HarnessTodosEvent
+
+            ctx.emit(HarnessTodosEvent(type="harness.todos", todos=event.todos))
         elif isinstance(event, SubAgentStarted):
             from omnigent.server.schemas import SubagentStartedEvent
 

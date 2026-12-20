@@ -128,6 +128,7 @@ from omnigent.runner.bounded_queue import (
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.claude_native_mcp_controls import ClaudeNativeMcpControls
 from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.runner.harness_todos import report_session_todos
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
@@ -8825,6 +8826,20 @@ def create_runner_app(
                                             server_client,
                                             session_id=conv_id,
                                             models=_advertised,
+                                            background=_background_tasks,
+                                        )
+                                    continue
+
+                                if _evt_type == "harness.todos":
+                                    # An in-process agent's todo checklist, shown in the
+                                    # session's todo panel. Never relayed.
+                                    _todos = event.get("todos")
+                                    if isinstance(_todos, list):
+                                        # Detached: the turn does not wait for it.
+                                        report_session_todos(
+                                            server_client,
+                                            session_id=conv_id,
+                                            todos=_todos,
                                             background=_background_tasks,
                                         )
                                     continue
