@@ -31,6 +31,8 @@ class _OpeningInput:
     boundary: Mapping[str, object] | None = None
     ended: bool = False
     status_pending: bool = False
+    # One expired wait means no receipt is coming; later calls don't wait again.
+    wait_expired: bool = False
 
     def matches(self, content: list[dict[str, Any]]) -> bool:
         text = _content_text(content)
@@ -209,10 +211,11 @@ class NativeTurnOpeners:
         current = self._turns.get(session_id)
         if current is None:
             return None
-        if not current.ready.is_set() and timeout_s:
+        if not current.ready.is_set() and timeout_s and not current.wait_expired:
             try:
                 await asyncio.wait_for(current.ready.wait(), timeout_s)
             except TimeoutError:
+                current.wait_expired = True
                 return None
         if not current.ready.is_set():
             return None

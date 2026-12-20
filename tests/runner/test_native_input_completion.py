@@ -80,6 +80,8 @@ async def test_native_opener_without_a_saved_receipt_times_out(identity):
         },
     )
     assert await openers.context("session", timeout_s=0.001) is None
+    # Later writes in the same turn don't wait again for a receipt that never came.
+    assert await asyncio.wait_for(openers.context("session", timeout_s=30), 1) is None
     openers.forget("session")
     assert await openers.context("session") is None
 
