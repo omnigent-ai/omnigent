@@ -11,13 +11,27 @@ import sys
 
 def main() -> int:
     """Relay a command's output and status, including pipes inherited by children."""
+    argv = sys.argv[1:]
+    discard_stderr = False
+    if argv[:1] == ["--discard-stderr"]:
+        discard_stderr = True
+        argv = argv[1:]
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
     try:
-        result = subprocess.run(sys.argv[1:], capture_output=True, check=False)
+        result = subprocess.run(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL if discard_stderr else subprocess.PIPE,
+            check=False,
+        )
     except OSError as exc:
-        print(str(exc), file=sys.stderr)
+        if not discard_stderr:
+            print(str(exc), file=sys.stderr)
         return 127
     sys.stdout.buffer.write(result.stdout)
-    sys.stderr.buffer.write(result.stderr)
+    if result.stderr:
+        sys.stderr.buffer.write(result.stderr)
     return result.returncode if result.returncode >= 0 else 128 - result.returncode
 
 

@@ -33,16 +33,18 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from typing import Any, Literal
 
 import httpx
 import pytest
+from omnigent_client import OmnigentClient
 from omnigent_client._errors import OmnigentError
 from omnigent_client._sessions import (
     Session,
     SessionsNamespace,
 )
+from omnigent_client._timeouts import _HELD_INPUT_READ_TIMEOUT_S
 
 from omnigent.server.routes._host_launch import _MAX_LAUNCH_TIMEOUT_S
 from omnigent.server.schemas import (
@@ -528,6 +530,57 @@ async def test_post_event_posts_body_to_events_url() -> None:
     assert captured["url"] == "http://srv/v1/sessions/conv_abc/events"
     assert captured["body"] == event
     assert ack == {"queued": True, "item_id": "ci_123"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_timeout", "expected_read"),
+    [(None, _HELD_INPUT_READ_TIMEOUT_S), (5.0, 5.0)],
+    ids=["default-waits-out-a-held-input", "caller-timeout-wins"],
+)
+async def test_post_event_waits_out_a_held_input_unless_the_caller_set_a_timeout(
+    client_timeout: float | None, expected_read: float
+) -> None:
+    """The server holds an input while the session's runner reconnects or is relaunched."""
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["timeout"] = request.extensions["timeout"]
+        return httpx.Response(202, json={"queued": True, "item_id": "ci_123"})
+
+    options = {} if client_timeout is None else {"timeout": client_timeout}
+    event = {"type": "message", "data": {"role": "user", "content": []}}
+    async with OmnigentClient(
+        "http://srv", transport=httpx.MockTransport(handler), **options
+    ) as client:
+        await client.sessions.post_event("conv_abc", event)
+        ordinary = client._http.timeout
+
+    ordinary_s = 30.0 if client_timeout is None else client_timeout
+    assert captured["timeout"] == {
+        "connect": ordinary_s,
+        "read": expected_read,
+        "write": ordinary_s,
+        "pool": ordinary_s,
+    }
+    assert ordinary.read == ordinary_s
+
+
+def test_the_held_input_wait_outlasts_the_servers_holds() -> None:
+    """The SDK's bound stays above each way the server holds a posted input."""
+    from omnigent.server.managed_hosts import MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
+    from omnigent.server.routes._sessions.common import (
+        _HOST_LAUNCH_RESULT_TIMEOUT_S,
+        _HOST_RECONNECT_GRACE_S,
+    )
+    from omnigent.server.routes.sessions.routes_events import _relaunch_connect_timeout_s
+
+    runner_wait = max(_relaunch_connect_timeout_s(acknowledged=True), _HOST_RECONNECT_GRACE_S)
+    relaunch = _HOST_LAUNCH_RESULT_TIMEOUT_S + _relaunch_connect_timeout_s(acknowledged=True)
+    assert runner_wait + relaunch < _HELD_INPUT_READ_TIMEOUT_S
+    assert _HELD_INPUT_READ_TIMEOUT_S > MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
+    # Minutes, not an hour: a hung server still surfaces.
+    assert _HELD_INPUT_READ_TIMEOUT_S < 600
 
 
 @pytest.mark.asyncio
@@ -1755,6 +1808,268 @@ async def test_list_preserves_host_id_on_rows() -> None:
     assert by_id["conv_child"].parent_session_id == "conv_host_bound"
 
 
+# ── session metadata: cost / usage / lineage / kind ──────────────────
+
+
+@pytest.mark.asyncio
+async def test_get_parses_cost_usage_and_lineage_metadata() -> None:
+    usage_by_model = {
+        "claude-sonnet-4-6": {
+            "input_tokens": 12000,
+            "output_tokens": 800,
+            "total_tokens": 12800,
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json=_session_response_body()
+            | {
+                "total_cost_usd": 0.42,
+                "usage_included": True,
+                "usage_by_model": usage_by_model,
+                "parent_session_id": "conv_parent",
+                "root_conversation_id": "conv_root",
+                "kind": "sub_agent",
+                "sub_agent_name": "summarizer",
+            },
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        session = await ns.get("conv_abc")
+    finally:
+        await client.aclose()
+
+    assert session.total_cost_usd == 0.42
+    assert session.usage_included is True
+    assert session.usage_by_model == usage_by_model
+    assert session.parent_session_id == "conv_parent"
+    assert session.root_conversation_id == "conv_root"
+    assert session.kind == "sub_agent"
+    assert session.sub_agent_name == "summarizer"
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_usage_included"),
+    [
+        # An older server omits the metadata keys entirely.
+        pytest.param({}, True, id="keys-omitted"),
+        # include_usage=false: usage is unknown rather than zero.
+        pytest.param(
+            {"usage_included": False, "total_cost_usd": None, "usage_by_model": None},
+            False,
+            id="usage-not-included",
+        ),
+    ],
+)
+def test_session_from_dict_metadata_compatibility(
+    extra: dict[str, Any], expected_usage_included: bool
+) -> None:
+    session = Session.from_dict(_session_response_body() | extra)
+
+    assert session.total_cost_usd is None
+    assert session.usage_included is expected_usage_included
+    assert session.usage_by_model is None
+    assert session.parent_session_id is None
+    assert session.root_conversation_id is None
+    assert session.kind == "default"
+    assert session.sub_agent_name is None
+
+
+# ── set_labels() ─────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_set_labels_patches_labels_and_returns_snapshot() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["method"] = request.method
+        captured["body"] = json.loads(request.content.decode())
+        # The server upserts: a key the patch omits survives and an
+        # empty value is stored rather than deleting its key.
+        return httpx.Response(
+            200,
+            json=_session_response_body(status="idle")
+            | {"labels": {"env": "test", "team": "platform", "note": ""}},
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        session = await ns.set_labels("conv_abc", {"team": "platform", "note": ""})
+    finally:
+        await client.aclose()
+
+    assert captured == {
+        "url": "http://srv/v1/sessions/conv_abc",
+        "method": "PATCH",
+        "body": {"labels": {"team": "platform", "note": ""}},
+    }
+    assert session.labels == {"env": "test", "team": "platform", "note": ""}
+
+
+# ── delete() ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delete_branch", "expected_url"),
+    [
+        (False, "http://srv/v1/sessions/conv_abc"),
+        (True, "http://srv/v1/sessions/conv_abc?delete_branch=true"),
+    ],
+)
+async def test_delete_sends_delete_request(delete_branch: bool, expected_url: str) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url}")
+        return httpx.Response(
+            200,
+            json={"id": "conv_abc", "object": "conversation.deleted", "deleted": True},
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        await ns.delete("conv_abc", delete_branch=delete_branch)
+    finally:
+        await client.aclose()
+
+    assert calls == [f"DELETE {expected_url}"]
+
+
+@pytest.mark.asyncio
+async def test_delete_omits_branch_cleanup_by_default() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url}")
+        return httpx.Response(
+            200,
+            json={"id": "conv_abc", "object": "conversation.deleted", "deleted": True},
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        await ns.delete("conv_abc")
+    finally:
+        await client.aclose()
+
+    assert calls == ["DELETE http://srv/v1/sessions/conv_abc"]
+
+
+@pytest.mark.asyncio
+async def test_delete_404_raises_omnigent_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            404,
+            json={"error": {"code": "not_found", "message": "Session not found"}},
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        with pytest.raises(OmnigentError) as exc_info:
+            await ns.delete("conv_missing")
+    finally:
+        await client.aclose()
+
+    assert "Session not found" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_set_labels_forbidden_raises_omnigent_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            403,
+            json={
+                "error": {"code": "forbidden", "message": "cost_control labels are runner-owned"}
+            },
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        with pytest.raises(OmnigentError) as exc_info:
+            await ns.set_labels("conv_abc", {"cost_control.mode": "on"})
+    finally:
+        await client.aclose()
+
+    assert exc_info.value.status_code == 403
+    assert "runner-owned" in str(exc_info.value)
+
+
+# ── caller-supplied ids stay inside the session path ─────────────────
+
+
+async def _drain(events: AsyncIterator[Any]) -> None:
+    async for _ in events:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_delete_keeps_reserved_characters_inside_the_session_id() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # raw_path keeps the wire encoding and would carry any query string.
+        captured["raw_path"] = request.url.raw_path
+        return httpx.Response(
+            200,
+            json={"id": "conv_x", "object": "conversation.deleted", "deleted": True},
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        await ns.delete("conv_x?delete_branch=true")
+    finally:
+        await client.aclose()
+
+    assert captured == {"raw_path": b"/v1/sessions/conv_x%3Fdelete_branch%3Dtrue"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda ns, sid: ns.get(sid), id="get"),
+        pytest.param(lambda ns, sid: ns.set_labels(sid, {"team": "platform"}), id="set_labels"),
+        pytest.param(lambda ns, sid: ns.delete(sid), id="delete"),
+        pytest.param(lambda ns, sid: ns.set_archived(sid, archived=True), id="set_archived"),
+        pytest.param(
+            lambda ns, sid: ns.post_event(sid, {"type": "interrupt", "data": {}}),
+            id="post_event",
+        ),
+        pytest.param(
+            lambda ns, sid: ns.resolve_elicitation("conv_abc", sid, {"action": "accept"}),
+            id="elicitation_id",
+        ),
+        pytest.param(lambda ns, sid: _drain(ns.stream(sid)), id="stream"),
+    ],
+)
+async def test_session_routes_reject_ids_that_escape_the_session_path(
+    call: Callable[[SessionsNamespace, str], Awaitable[Any]],
+) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        return httpx.Response(200, json=_session_response_body())
+
+    ns, client = _make_namespace(handler)
+    try:
+        with pytest.raises(ValueError):
+            await call(ns, "conv_abc/permissions/alice")
+    finally:
+        await client.aclose()
+
+    assert calls == []
+
+
 # ── create_from_agent_id() / list_launch_hosts() ──────────────────────
 
 
@@ -1887,7 +2202,7 @@ async def _launch_hosts(
 
 @pytest.mark.asyncio
 async def test_list_launch_hosts_flags_hosts_that_cannot_launch() -> None:
-    """Readiness follows the server's launch check; auth is advisory."""
+    """Readiness follows the server's launch check; auth and unresponsive CLIs are advisory."""
     hosts = [
         _host("offline", status="offline", harnesses={"claude-sdk": True}),
         _host("sandbox", sandbox_provider="modal", harnesses={"claude-sdk": True}),
@@ -1896,6 +2211,7 @@ async def test_list_launch_hosts_flags_hosts_that_cannot_launch() -> None:
         _host("disabled", harnesses={"claude-sdk": False}),
         _host("absent", harnesses={"codex": True}),
         _host("needs_auth", harnesses={"claude-sdk": "needs-auth"}),
+        _host("unresponsive", harnesses={"claude-sdk": "cli-unresponsive"}),
         _host("ready", harnesses={"claude-sdk": True}),
         _host("unknown", harnesses=None),
         _host("future", harnesses={"claude-sdk": {"state": "future"}}),
@@ -1909,6 +2225,7 @@ async def test_list_launch_hosts_flags_hosts_that_cannot_launch() -> None:
         ("disabled", False, "unconfigured"),
         ("absent", False, "unconfigured"),
         ("needs_auth", True, None),
+        ("unresponsive", True, None),
         ("ready", True, None),
         ("unknown", True, None),
         ("future", True, None),

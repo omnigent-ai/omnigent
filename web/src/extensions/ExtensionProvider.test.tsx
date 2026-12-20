@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { ApiError } from "@/lib/sessionsApi";
 import { fetchExtensionCatalog } from "./catalog";
 import {
   ExtensionProvider,
@@ -63,6 +64,28 @@ describe("ExtensionProvider", () => {
     expect(failingFetcher).toHaveBeenCalledOnce();
     expect(warning).toHaveBeenCalledOnce();
     warning.mockRestore();
+  });
+
+  it("fails a rate-limited or server-error read so it is read again, and degrades the rest", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    onTestFinished(() => warning.mockRestore());
+    const refusal = new ApiError("Failed to load extensions (429)", 429, null);
+    await expect(
+      loadExtensionCatalog(undefined, async () => {
+        throw refusal;
+      }),
+    ).rejects.toBe(refusal);
+    await expect(
+      loadExtensionCatalog(undefined, async () => {
+        throw new ApiError("Failed to load extensions (503)", 503, null);
+      }),
+    ).rejects.toBeInstanceOf(ApiError);
+    await expect(
+      loadExtensionCatalog(undefined, async () => {
+        throw new ApiError("Failed to load extensions (404)", 404, null);
+      }),
+    ).resolves.toEqual([]);
+    expect(warning).toHaveBeenCalledOnce();
   });
 
   it("preserves query cancellation so a remount can retry", async () => {

@@ -34,7 +34,9 @@ describe("browserUrlPolicy — agent navigation allowlist", () => {
         true,
       );
       assert.equal(isAgentNavigationAllowed(`https://${host}/`, { allowLocalhost: true }).ok, true);
-      assert.equal(isAgentNavigationAllowed(`http://${host}/`).ok, false);
+      const blocked = isAgentNavigationAllowed(`http://${host}/`);
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.localhostBlocked, true);
     }
     assert.equal(
       isAgentNavigationAllowed("https://SPOG.dev.localhost:23090/one?view=1", {
@@ -61,6 +63,7 @@ describe("browserUrlPolicy — agent navigation allowlist", () => {
       "data:text/html,test",
     ]) {
       assert.equal(isAgentNavigationAllowed(url, { allowLocalhost: true }).ok, false, url);
+      assert.equal(isAgentNavigationAllowed(url).localhostBlocked, undefined, url);
     }
   });
   it("allows ordinary public http(s) URLs", () => {
@@ -388,6 +391,94 @@ describe("browserUrlPolicy — loopback preview URLs", () => {
     ]) {
       assert.equal(isLoopbackPreviewUrl(url), false, String(url));
     }
+  });
+});
+
+describe("browserUrlPolicy — the Mac's own loopback (allowLoopback, Mac Chrome only)", () => {
+  const dns = {
+    "fastpass.authenticatorlocalprod.com": ["127.0.0.1"],
+    "127.0.0.1.nip.io": ["127.0.0.1"],
+    "v6.example": ["::1"],
+    "10.0.0.1.nip.io": ["10.0.0.1"],
+    "mixed.example": ["127.0.0.1", "10.0.0.1"],
+    "half.example": ["127.0.0.1", "93.184.215.14"],
+  };
+  const resolveHost = async (hostname) => dns[hostname] ?? [];
+
+  it("allows loopback names and every loopback literal, and nothing else private", () => {
+    for (const url of [
+      "http://localhost:3000/",
+      "http://127.0.0.1:65151/",
+      "http://127.0.0.2/",
+      "http://127.255.255.254/",
+      "http://[::1]/",
+      "http://[::ffff:127.0.0.1]/",
+      "http://app.localhost/",
+    ]) {
+      assert.deepEqual(isAgentNavigationAllowed(url, { allowLoopback: true }), { ok: true }, url);
+      // The in-app browser, without it, is unchanged.
+      assert.equal(isAgentNavigationAllowed(url).ok, false, url);
+    }
+    for (const url of [
+      "http://10.0.0.1/",
+      "http://172.16.0.1/",
+      "http://192.168.1.1/",
+      "http://169.254.169.254/",
+      "http://100.64.0.1/",
+      "http://0.0.0.0/",
+      "http://[fe80::1]/",
+      "http://[fc00::1]/",
+    ]) {
+      assert.equal(isAgentNavigationAllowed(url, { allowLoopback: true }).ok, false, url);
+    }
+  });
+
+  it("allows a name whose every address is loopback, and refuses one that mixes in others", async () => {
+    for (const url of [
+      "https://fastpass.authenticatorlocalprod.com:65151/",
+      "http://127.0.0.1.nip.io/",
+      "http://v6.example/",
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one name at a time
+      const verdict = await checkAgentNavigation(url, { allowLoopback: true, resolveHost });
+      assert.deepEqual(verdict, { ok: true }, url);
+      // oxlint-disable-next-line no-await-in-loop -- the in-app browser, unchanged
+      assert.equal((await checkAgentNavigation(url, { resolveHost })).ok, false, url);
+    }
+    for (const url of [
+      "http://10.0.0.1.nip.io/",
+      "http://mixed.example/",
+      "http://half.example/",
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one name at a time
+      const verdict = await checkAgentNavigation(url, { allowLoopback: true, resolveHost });
+      assert.equal(verdict.ok, false, url);
+    }
+  });
+
+  it("allows a connection to loopback under any name, and to no other private address", () => {
+    for (const ip of ["127.0.0.1", "127.0.0.9", "::1", "::ffff:127.0.0.1"]) {
+      assert.deepEqual(
+        isAgentConnectionAllowed("https://fastpass.authenticatorlocalprod.com/", ip, {
+          allowLoopback: true,
+        }),
+        { ok: true },
+        ip,
+      );
+      assert.equal(isAgentConnectionAllowed("https://public.example/", ip).ok, false, ip);
+    }
+    for (const ip of ["10.0.0.1", "192.168.1.9", "169.254.169.254", "100.64.0.1", "fe80::1"]) {
+      assert.equal(
+        isAgentConnectionAllowed("https://public.example/", ip, { allowLoopback: true }).ok,
+        false,
+        ip,
+      );
+    }
+    // `*.localhost` still has to land on loopback.
+    assert.equal(
+      isAgentConnectionAllowed("http://app.localhost/", "10.0.0.1", { allowLoopback: true }).ok,
+      false,
+    );
   });
 });
 
