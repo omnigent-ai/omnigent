@@ -1100,98 +1100,34 @@ async def test_automation_workflows_cannot_wait_for_user_input(
     ]
 
 
-async def test_a_workflow_question_before_replay_is_not_an_answered_duplicate(
+async def test_workflow_question_before_replay_is_not_an_answered_duplicate(
     client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.entities.workflow_questions import workflow_elicitation_id
     from tests.server.integration.test_sessions_harness_override import _stub_runner_client
 
-    # A client can still have the card while this server has no local state for it.
-    session_id = _session(db_uri)
-    elicitation_id = workflow_elicitation_id(session_id, "tool:ask")
+    sid = _session(db_uri)
+    eid = workflow_elicitation_id(sid, "tool:ask")
     runner = _stub_runner_client(monkeypatch)
-    answer = {"action": "accept", "content": {"Approve the deploy to prod?": "Hold"}}
-    card = f"/v1/sessions/{session_id}/elicitations/{elicitation_id}"
-    event = {"type": "approval", "data": {"elicitation_id": elicitation_id, **answer}}
-    reply = await client.post(f"{card}/resolve", json=answer, headers=_headers())
-    via_event = await client.post(
-        f"/v1/sessions/{session_id}/events", json=event, headers=_headers()
-    )
-    assert (reply.status_code, via_event.status_code) == (503, 503)
+    card = f"/v1/sessions/{sid}/elicitations/{eid}/resolve"
+    answer = {"action": "decline"}
+    event = {"type": "approval", "data": {"elicitation_id": eid, **answer}}
+    via_card = await client.post(card, json=answer, headers=_headers())
+    via_event = await client.post(f"/v1/sessions/{sid}/events", json=event, headers=_headers())
+    assert (via_card.status_code, via_event.status_code) == (503, 503)
     assert not runner.get("posts")
 
 
-@pytest.mark.parametrize("failure", ["older_runner", "rejection", "timeout"])
-async def test_a_workflow_question_stays_open_without_a_receipt(
+@pytest.mark.parametrize("failure", ["offline", "rejection", "timeout", "older_runner"])
+async def test_a_retried_workflow_question_reuses_its_status_and_question(
     client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    import asyncio
     from unittest.mock import AsyncMock
 
     from omnigent.entities.workflow_questions import CAP_WORKFLOW_ANSWER_RECEIPTS
-    from omnigent.runner.transports.ws_tunnel.frames import (
-        HelloFrame,
-        ResponseEndFrame,
-        ResponseHeadFrame,
-    )
-    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
-    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+    from omnigent.runner.transports.ws_tunnel import frames, registry, transport
     from omnigent.server.routes import sessions
-    from omnigent.server.routes._sessions import helpers
-
-    session_id = _session(db_uri)
-    journal = f"/v1/sessions/{session_id}/journal"
-    plan = await client.post(
-        journal, json=_write("plan", _ONE_TASK_PLAN, "tool:plan"), headers=_runner(session_id)
-    )
-    assert plan.status_code == 200, plan.text
-    body = {"step": "deploy", "questions": [_DEPLOY_QUESTION], "idempotency_key": "tool:ask"}
-    asked = await client.post(f"{journal}/input-requests", json=body, headers=_runner(session_id))
-    assert asked.status_code == 200, asked.text
-    card = f"/v1/sessions/{session_id}/elicitations/{asked.json()['elicitation_id']}"
-
-    registry = TunnelRegistry()
-    hello = HelloFrame(runner_version="test", frame_protocol_version=1)
-    if failure != "older_runner":
-        hello.capabilities.append(CAP_WORKFLOW_ANSWER_RECEIPTS)
-    tunnel = registry.register("runner", AsyncMock(), hello)
-    sent = []
-
-    async def send(*_: object, request_id: str | None = None) -> None:
-        assert request_id is not None  # The tunnel can withdraw an abandoned answer.
-        sent.append(request_id)
-        if failure == "timeout":
-            # Yield once so the real deadline cancels this request before a response.
-            await asyncio.sleep(0)
-            pytest.fail("the workflow answer had no deadline")
-        registry.route_response_frame(
-            "runner", ResponseHeadFrame(id=request_id, status=409, headers=[])
-        )
-        registry.route_response_frame("runner", ResponseEndFrame(id=request_id))
-
-    monkeypatch.setattr(registry, "send_text", send)
-    if failure == "timeout":
-        monkeypatch.setattr(helpers, "_WORKFLOW_ANSWER_TIMEOUT_S", 0.0)
-    async with httpx.AsyncClient(
-        transport=WSTunnelTransport(registry, "runner"), base_url="http://runner"
-    ) as runner:
-        monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner))
-        answer = {"action": "accept", "content": {"Approve the deploy to prod?": "Hold"}}
-        reply = await client.post(f"{card}/resolve", json=answer, headers=_headers())
-    assert reply.status_code == 503, reply.text
-    assert (await client.get(card, headers=_headers())).json()["status"] == "pending"
-    assert not tunnel.in_flight
-    if failure == "older_runner":
-        # Older runners can consume an answer and still respond with no_live_harness.
-        assert not sent
-        assert "runner_capability_mismatch" in reply.text
-    else:
-        assert len(sent) == 1
-
-
-async def test_a_retried_workflow_question_reuses_its_status_and_question(
-    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+    from omnigent.server.routes._sessions import orchestration
     from tests.server.integration.test_sessions_harness_override import _stub_runner_client
 
     session_id = _session(db_uri)
@@ -1211,19 +1147,34 @@ async def test_a_retried_workflow_question_reuses_its_status_and_question(
     refused = await client.post(url, json=body, headers=_headers())
     assert refused.status_code == 403, refused.text
 
-    # The request is still in the Inbox, but the session has no connected runner.
-    card = f"/v1/sessions/{session_id}/elicitations/{first.json()['elicitation_id']}"
+    eid = first.json()["elicitation_id"]
+    card = f"/v1/sessions/{session_id}/elicitations/{eid}"
     answer = {"action": "accept", "content": {"Approve the deploy to prod?": "Hold"}}
-    reply = await client.post(f"{card}/resolve", json=answer, headers=_headers())
-    state = await client.get(card, headers=_headers())
-    assert (reply.status_code, state.json()["status"]) == (503, "pending")
+
+    # The tunnel has no reader. A capable runner times out while an older one gets no frame.
+    tunnels = registry.TunnelRegistry()
+    hello = frames.HelloFrame(runner_version="test", frame_protocol_version=1)
+    if failure == "timeout":
+        hello.capabilities.append(CAP_WORKFLOW_ANSWER_RECEIPTS)
+    connection = tunnels.register("runner", AsyncMock(), hello)
+    tunnel = transport.WSTunnelTransport(tunnels, "runner")
+    monkeypatch.setattr(orchestration, "_WORKFLOW_ANSWER_TIMEOUT_S", 0.0)
+    async with httpx.AsyncClient(transport=tunnel, base_url="http://runner") as api:
+        if failure == "rejection":
+            monkeypatch.setattr(api, "post", AsyncMock(return_value=httpx.Response(409)))
+        if failure != "offline":
+            monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=api))
+        reply = await client.post(f"{card}/resolve", json=answer, headers=_headers())
+    assert reply.status_code == 503, reply.text
+    assert (await client.get(card, headers=_headers())).json()["status"] == "pending"
+    assert not connection.in_flight
+    assert connection.outbound_queue.empty() == (failure != "timeout")
+    if failure == "older_runner":
+        assert "runner_capability_mismatch" in reply.text
 
     # Retry via the other entry point. A late click must not send a second verdict.
     runner = _stub_runner_client(monkeypatch)
-    event = {
-        "type": "approval",
-        "data": {"elicitation_id": first.json()["elicitation_id"], **answer},
-    }
+    event = {"type": "approval", "data": {"elicitation_id": eid, **answer}}
     events = f"/v1/sessions/{session_id}/events"
     retry = await client.post(events, json=event, headers=_headers())
     assert retry.status_code == 202, retry.text

@@ -68,7 +68,6 @@ from omnigent.entities.conversation import (
     parse_item_data,
 )
 from omnigent.entities.permission import SessionPermission
-from omnigent.entities.workflow_questions import CAP_WORKFLOW_ANSWER_RECEIPTS
 from omnigent.errors import (
     SESSION_AGENT_MISSING_MESSAGE,
     ErrorCategory,
@@ -117,11 +116,6 @@ from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
-from omnigent.runner.transports.ws_tunnel.transport import (
-    CANCEL_ON_ABANDON,
-    REQUIRED_CAPABILITY,
-    MissingRunnerCapability,
-)
 from omnigent.runtime import (
     get_policy_store,
     inflight_text,
@@ -4005,16 +3999,11 @@ def _publish_elicitation_resolved(
     session_stream.publish(session_id, payload)
 
 
-_WORKFLOW_ANSWER_TIMEOUT_S = 10.0
-
-
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
-    *,
-    require_receipt: bool = False,
-) -> httpx.Response | None:
+) -> None:
     """
     Forward an approval verdict to the session's bound runner.
 
@@ -4024,8 +4013,8 @@ async def _forward_approval_to_runner(
     server↔runner contract stays the ``approval`` event regardless of
     how the verdict arrived at the server (resolve URL or approval
     event). No-op when no runner is bound (in-process setups). HTTP
-    errors are logged, not raised. Only runner-owned questions need
-    the response; a server-side Future may already have been set.
+    errors are logged, not raised — a dead runner must not fail the
+    caller's resolution (the server-side Future was already set).
 
     :param session_id: Session/conversation identifier, e.g.
         ``"conv_abc123"``.
@@ -4034,44 +4023,25 @@ async def _forward_approval_to_runner(
         "action": "accept"}``.
     :param runner_router: Router used to resolve the bound runner, or
         ``None`` in in-process setups (forward skipped).
-    :param require_receipt: Require workflow receipts and withdraw unsent answers on timeout.
-    :raises OmnigentError: The runner is too old to acknowledge workflow answers.
-    :returns: The runner response, or ``None`` if it could not be reached.
     """
     if data.get("action") in ("decline", "cancel"):
         runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
     else:
         runner_client = await _get_runner_client(session_id, runner_router)
     if runner_client is None:
-        return None
-    path = f"/v1/sessions/{session_id}/events"
-    event = {"type": _APPROVAL_TYPE, "data": data}
+        return
     try:
-        if require_receipt:
-            # The tunnel waits for a response head outside httpx's read timeout.
-            async with asyncio.timeout(_WORKFLOW_ANSWER_TIMEOUT_S):
-                return await runner_client.post(
-                    path,
-                    json=event,
-                    timeout=_WORKFLOW_ANSWER_TIMEOUT_S,
-                    extensions={
-                        CANCEL_ON_ABANDON: True,
-                        REQUIRED_CAPABILITY: CAP_WORKFLOW_ANSWER_RECEIPTS,
-                    },
-                )
-        return await runner_client.post(path, json=event, timeout=10.0)
-    except MissingRunnerCapability as exc:
-        raise OmnigentError(
-            "Your answer wasn't sent. Update the runner before answering workflow questions.",
-            code=ErrorCode.RUNNER_CAPABILITY_MISMATCH,
-        ) from exc
-    except (httpx.HTTPError, ConnectionError, TimeoutError):
+        await runner_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": _APPROVAL_TYPE, "data": data},
+            timeout=10.0,
+        )
+    except (httpx.HTTPError, ConnectionError):
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
             extra={"session_id": session_id},
         )
-        return None
 
 
 # ``conversation_items.response_id`` is ``String(64)``; a longer id fails the insert.
