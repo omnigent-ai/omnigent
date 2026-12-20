@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import {
   DndContext,
@@ -20,6 +21,8 @@ import {
   useSensors,
 } from "@dnd-kit/core";
 import {
+  type InfiniteData,
+  type UseInfiniteQueryResult,
   skipToken,
   useInfiniteQuery,
   useMutation,
@@ -37,6 +40,7 @@ import {
   ScrollTextIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
@@ -1951,8 +1955,9 @@ function TicketLane({
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
+  const laneKey = [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id];
   const lane = useInfiniteQuery({
-    queryKey: [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id],
+    queryKey: laneKey,
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
@@ -2026,33 +2031,159 @@ function TicketLane({
       scrollReady={lane.data !== undefined}
       overlayClearance={overlayClearance}
     >
-      {content}
-      {lane.isError && lane.data !== undefined && (
+      {(scrollRoot) => (
+        <>
+          {content}
+          <LanePageLoader key={JSON.stringify(laneKey)} query={lane} scrollRoot={scrollRoot} />
+        </>
+      )}
+    </LaneShell>
+  );
+}
+
+function LanePageLoader({
+  query,
+  scrollRoot,
+}: {
+  query: UseInfiniteQueryResult<InfiniteData<LanePage>>;
+  scrollRoot: RefObject<HTMLDivElement | null>;
+}) {
+  // Each user scroll toward the end permits one page, even if the sentinel stays visible.
+  const budget = useRef<AutoLoadBudget>({ scope: "lane", count: 0 });
+  const [scrollEpoch, setScrollEpoch] = useState(0);
+  const [controlFocused, setControlFocused] = useState(false);
+  const [continuationFailed, setContinuationFailed] = useState(false);
+  const [scrollMeasurement, setScrollMeasurement] = useState<{
+    data: typeof query.data;
+    updatedAt: number;
+    canScroll: boolean;
+    atBottom: boolean;
+  } | null>(null);
+  // Measure the new page before the fallback can add its own height to the scroll box.
+  const canScroll =
+    scrollMeasurement === null ||
+    scrollMeasurement.data !== query.data ||
+    scrollMeasurement.updatedAt !== query.dataUpdatedAt ||
+    scrollMeasurement.canScroll;
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (root && !query.isFetching) {
+      setScrollMeasurement({
+        data: query.data,
+        updatedAt: query.dataUpdatedAt,
+        canScroll: root.scrollHeight > root.clientHeight,
+        atBottom: root.scrollTop + root.clientHeight >= root.scrollHeight - 1,
+      });
+    }
+  }, [scrollRoot, query.data, query.dataUpdatedAt, query.isFetching]);
+  const fetchNextPage = query.fetchNextPage;
+  const fetchMore = useCallback(async () => {
+    try {
+      const result = await fetchNextPage();
+      if (result.isError) setContinuationFailed(true);
+      return result;
+    } catch (error) {
+      setContinuationFailed(true);
+      throw error;
+    }
+  }, [fetchNextPage]);
+  const paused = query.isError || continuationFailed;
+  const { sentinelRef, load } = useLoadMoreWhenVisible<HTMLDivElement>({
+    hasMore: query.hasNextPage,
+    isFetching: query.isFetching,
+    fetchMore,
+    scrollRoot,
+    budget,
+    limit: 1,
+    scopeKey: String(scrollEpoch),
+    paused,
+  });
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || !query.hasNextPage || paused) return;
+    let previousScrollTop = root.scrollTop;
+    let userInputAt: number | null = null;
+    const inputEvents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+    const recordUserInput = () => {
+      userInputAt = performance.now();
+    };
+    const resumeLoading = () => {
+      const movedTowardEnd = root.scrollTop > previousScrollTop;
+      previousScrollTop = root.scrollTop;
+      const followsUserInput = userInputAt !== null && performance.now() - userInputAt < 1000;
+      userInputAt = null;
+      if (
+        !movedTowardEnd ||
+        !followsUserInput ||
+        query.isFetchingNextPage ||
+        budget.current.count === 0
+      )
+        return;
+      budget.current.count = 0;
+      setScrollEpoch((value) => value + 1);
+    };
+    for (const event of inputEvents) {
+      root.addEventListener(event, recordUserInput, { passive: true });
+    }
+    root.addEventListener("scroll", resumeLoading, { passive: true });
+    return () => {
+      for (const event of inputEvents) root.removeEventListener(event, recordUserInput);
+      root.removeEventListener("scroll", resumeLoading);
+    };
+  }, [scrollRoot, query.hasNextPage, paused, query.isFetchingNextPage]);
+  const actionAvailable = query.hasNextPage && !query.isFetching && !paused;
+  const atBottom =
+    scrollMeasurement?.data === query.data &&
+    scrollMeasurement?.updatedAt === query.dataUpdatedAt &&
+    scrollMeasurement?.atBottom;
+  const visibleFallback = (!canScroll || atBottom) && actionAvailable && budget.current.count > 0;
+  return (
+    <>
+      {paused && query.data !== undefined && (
         <div role="alert" className="px-1.5 text-sm text-muted-foreground">
-          {lane.isFetchNextPageError
+          {continuationFailed || query.isFetchNextPageError
             ? "Couldn’t load more tickets."
             : "Couldn’t refresh these tickets."}
           <Button
             variant="ghost"
             size="xs"
-            onClick={() => void (lane.isFetchNextPageError ? lane.fetchNextPage() : lane.refetch())}
+            onClick={() => {
+              budget.current.count = 1;
+              setContinuationFailed(false);
+              if (continuationFailed || query.isFetchNextPageError) load(false);
+              else void query.refetch();
+            }}
           >
             Try again
           </Button>
         </div>
       )}
-      {lane.hasNextPage && (
-        <Button
-          variant="ghost"
-          size="xs"
-          className="mt-1 self-start text-muted-foreground"
-          disabled={lane.isFetchingNextPage}
-          onClick={() => void lane.fetchNextPage()}
-        >
-          {lane.isFetchingNextPage ? "Loading…" : "Load more"}
-        </Button>
+      {query.isFetchingNextPage && (
+        <p role="status" className="px-1.5 text-sm text-muted-foreground">
+          Loading more tickets…
+        </p>
       )}
-    </LaneShell>
+      {query.hasNextPage && !paused && (
+        <div ref={sentinelRef} aria-hidden="true" className="h-px shrink-0" />
+      )}
+      {(query.hasNextPage || controlFocused) && (
+        <button
+          type="button"
+          className={`${visibleFallback ? "mt-1 underline underline-offset-2 " : "sr-only "}self-start rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+          aria-disabled={!actionAvailable}
+          aria-busy={query.isFetching}
+          onFocus={() => setControlFocused(true)}
+          onBlur={() => setControlFocused(false)}
+          onClick={() => {
+            if (!actionAvailable) return;
+            budget.current.count = 1;
+            load(false);
+          }}
+        >
+          {query.hasNextPage ? "Show more tickets" : "All tickets shown"}
+        </button>
+      )}
+    </>
   );
 }
 
@@ -2086,7 +2217,7 @@ function LaneShell({
   inTab?: boolean;
   scrollKey?: string | null;
   scrollReady?: boolean;
-  children: ReactNode;
+  children: ReactNode | ((scrollRoot: RefObject<HTMLDivElement | null>) => ReactNode);
   overlayClearance?: string;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -2196,7 +2327,7 @@ function LaneShell({
         className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
       >
-        {children}
+        {typeof children === "function" ? children(scrollRef) : children}
       </div>
     </section>
   );
