@@ -5,6 +5,7 @@
  */
 
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import type { BrowserHostOptions } from "@/lib/nativeBridge";
 
 export interface MacChromeAgentRequest {
   sessionId: string;
@@ -17,6 +18,8 @@ export interface MacChromeAgentRequest {
   step?: number;
   op: "navigate" | "screenshot" | "perform" | "tabs";
   deadlineAt: number;
+  /** The session's host, only for a shell without `loopbackAnyHost`, which decides localhost by it. */
+  hostOptions?: BrowserHostOptions;
   url?: string;
   action?: string;
   params?: Record<string, unknown>;
@@ -50,6 +53,11 @@ export interface MacChromeBridge {
   agent: (request: MacChromeAgentRequest) => Promise<MacChromeAgentResult>;
   /** Whether Chrome can run here, without launching it; absent in the first shells with the bridge. */
   available?: () => Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * The Mac's loopback is open to every session, and main needs nothing of the session's host.
+   * Absent in older shells, which decide localhost by the host the relay sends.
+   */
+  loopbackAnyHost?: boolean;
 }
 
 function isMacChromeBridge(value: unknown): value is MacChromeBridge {

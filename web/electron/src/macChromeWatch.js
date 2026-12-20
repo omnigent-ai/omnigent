@@ -37,6 +37,7 @@ const {
   isDirectOnly,
   isLocalhostSubdomain,
   isProxyAddress,
+  relativeHostname,
 } = require("./browserUrlPolicy");
 const { withTimeout } = require("./withTimeout");
 
@@ -102,7 +103,8 @@ async function requestVerdict(url, { resolveHost, resolveProxy } = {}) {
     VERDICT_TIMEOUT_MS,
     tooLong,
   ).catch((error) => ({ ok: false, error: error.message }));
-  if (verdict.ok && isLocalhostSubdomain(hostname)) {
+  // "app.localhost." is "app.localhost", whose route must be direct too.
+  if (verdict.ok && isLocalhostSubdomain(relativeHostname(hostname))) {
     return directLocalhostRoute(url, hostname, resolveProxy);
   }
   return verdict;
@@ -133,7 +135,7 @@ async function responseVerdict(response, { hop = false, resolveProxy, resolveHos
   const url = String(response?.url ?? "");
   const ip = response?.remoteIPAddress || null;
   const hostname = hostnameOf(url);
-  const localhostSubdomain = isLocalhostSubdomain(hostname);
+  const localhostSubdomain = isLocalhostSubdomain(relativeHostname(hostname));
   let verdict =
     hop && !ip && isInternalRedirect(response)
       ? isAgentNavigationAllowed(url, { allowLoopback: true })

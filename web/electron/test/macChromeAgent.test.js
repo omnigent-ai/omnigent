@@ -997,8 +997,9 @@ describe("macChrome agent — the Mac's own loopback, for any session", () => {
     "mixed.example": ["127.0.0.1", "10.0.0.1"],
   };
   const resolveHost = async (hostname) => LOOPBACK_DNS[hostname] ?? ADDRESSES[hostname] ?? [];
-  // A remote host's session (an SSH or managed host's): nothing of its host reaches main.
-  const remote = { hostOptions: { sourceHostId: "remote-host", sourceSshTarget: "devbox" } };
+  // A remote host's session (an SSH or managed host's): a newer web app sends main nothing of
+  // its host, whichever it is.
+  const remote = {};
 
   it("grants Chrome's loopback permission, and no other local network one, before the agent loads anything", async () => {
     const { agent, allow, browsers } = setup();
@@ -1012,6 +1013,28 @@ describe("macChrome agent — the Mac's own loopback, for any session", () => {
     );
     const granted = browser.sent.indexOf(grants[0]);
     assert.ok(granted < browser.sent.findIndex((m) => m.method === "Page.navigate"));
+  });
+
+  it("runs an older web app's localhost navigation in its embedded browser, so it learns no host", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    // An older web app sends the session's host; it would take a loaded localhost page as
+    // proof that host is its managed one.
+    const legacy = {
+      hostOptions: { sessionHostProtocol: 1, sourceHostId: "remote-host", rememberedHostId: "m" },
+    };
+    const refused = await agent("s1", "navigate", { url: "http://localhost:3000/", ...legacy });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.unavailable, true, "the relay runs it embedded");
+    assert.match(refused.error, /reload it to open localhost there/);
+    assert.equal(browsers[0]?.sent.filter((m) => m.method === "Page.navigate").length ?? 0, 0);
+    // Its other pages run on the Mac's Chrome; a newer web app's localhost does too.
+    assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/", ...legacy }), {
+      ok: true,
+    });
+    assert.deepEqual(await agent("s1", "navigate", { url: "http://localhost:3000/" }), {
+      ok: true,
+    });
   });
 
   it("opens the Mac's localhost for a remote host's session", async () => {

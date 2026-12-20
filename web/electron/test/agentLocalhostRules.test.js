@@ -32,6 +32,8 @@ const CASES = [
   ["http://127.0.0.1:65151/", "127.0.0.1", true, false, true],
   ["http://[::1]:3000/", "::1", true, false, true],
   ["http://app.localhost:3000/", "127.0.0.1", true, false, true],
+  ["http://localhost.:3000/", "127.0.0.1", false, false, true],
+  ["http://app.localhost.:3000/", "127.0.0.1", false, false, true],
   ["ws://localhost:3000/socket", "127.0.0.1", true, false, true],
   ["http://127.0.0.2:3000/", "127.0.0.2", false, false, true],
   ["http://dev.example:3000/", "127.0.0.1", false, false, true],
@@ -116,6 +118,16 @@ describe("agent localhost: the in-app browser by its host's rule, Mac Chrome alw
       });
     }
   }
+
+  it("holds Mac Chrome's absolute *.localhost names to a direct route, as the relative ones", async () => {
+    const proxied = { resolveHost, resolveProxy: async () => "PROXY proxy.example:3128" };
+    for (const url of ["http://app.localhost./", "http://app.localhost/"]) {
+      // oxlint-disable-next-line no-await-in-loop -- one name at a time
+      assert.equal((await requestVerdict(url, proxied)).ok, false, url);
+      // oxlint-disable-next-line no-await-in-loop -- one name at a time
+      assert.equal((await requestVerdict(url, { resolveHost, resolveProxy })).ok, true, url);
+    }
+  });
 
   it("refuses on Mac Chrome a public name whose connection landed on another private address", async () => {
     const mac = macChrome();

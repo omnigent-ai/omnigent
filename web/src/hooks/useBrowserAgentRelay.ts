@@ -259,14 +259,40 @@ export async function runOnMacChrome(
     actionId,
     claimToken,
     deadlineAt,
-  }: { actionId: string; claimToken: string; deadlineAt: number },
+    legacyHost = null,
+  }: {
+    actionId: string;
+    claimToken: string;
+    deadlineAt: number;
+    /**
+     * The session's host, for a desktop that decides localhost by it (one without
+     * `loopbackAnyHost`): sent as the in-app browser gets it. A newer desktop needs none.
+     */
+    legacyHost?: {
+      sourceHostId: string | null;
+      rememberedHostId: string | null;
+      sourceIsManagedHost: boolean;
+    } | null;
+  },
 ): Promise<{ result: ActionResult; unavailable: boolean }> {
   let unavailable = false;
   let step = 0;
   const notices = new Set<string>();
   const userId = getCurrentUserId() ?? "local";
+  const readHostOptions: BrowserHostOptions | undefined = legacyHost
+    ? {
+        sessionHostProtocol: SESSION_HOST_PROTOCOL,
+        sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
+        trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
+        sourceHostId: legacyHost.sourceHostId,
+      }
+    : undefined;
   const call = async (
-    request: Omit<MacChromeAgentRequest, "actionId" | "claimToken" | "userId" | "deadlineAt">,
+    request: Omit<
+      MacChromeAgentRequest,
+      "actionId" | "claimToken" | "userId" | "deadlineAt" | "hostOptions"
+    >,
+    hostOptions: BrowserHostOptions | undefined = readHostOptions,
   ) => {
     step += 1;
     const answer = await mac.agent({
@@ -276,6 +302,7 @@ export async function runOnMacChrome(
       userId,
       step,
       deadlineAt,
+      ...(hostOptions ? { hostOptions } : {}),
     });
     if (answer.unavailable) unavailable = true;
     if (answer.notice) notices.add(answer.notice);
@@ -285,9 +312,23 @@ export async function runOnMacChrome(
     const perform = (name: string, params?: Record<string, unknown>) =>
       call({ sessionId, op: "perform", action: name, params: params ?? {} });
     // The desktop primitives `dispatch` calls, pointed at the Mac's Chrome. Its policy needs
-    // nothing of the session's host: the Mac's loopback is always allowed there.
+    // nothing of the session's host (the Mac's loopback is always allowed), unless the desktop
+    // predates that and decides localhost by the host, as the in-app browser does.
     const macDesktop: BrowserDesktopBridge = {
-      browserOpenOrNavigate: (_id, url) => call({ sessionId, op: "navigate", url }),
+      browserOpenOrNavigate: (_id, url, _bounds, options) =>
+        call(
+          { sessionId, op: "navigate", url },
+          legacyHost && readHostOptions
+            ? {
+                ...readHostOptions,
+                ...options,
+                ...(legacyHost.rememberedHostId
+                  ? { rememberedHostId: legacyHost.rememberedHostId }
+                  : {}),
+                ...(legacyHost.sourceIsManagedHost ? { sourceIsManagedHost: true } : {}),
+              }
+            : undefined,
+        ),
       browserScreenshot: () => call({ sessionId, op: "screenshot" }),
       browserPerformAction: (_id, name, params) => perform(name, params),
     };
@@ -298,8 +339,20 @@ export async function runOnMacChrome(
     if (MAC_CHROME_CORE_ACTIONS.has(action)) {
       const sent =
         action === "click" || action === "type" ? { ...modelArgs, provenance } : modelArgs;
-      // No session host: nothing of it applies on the Mac, and nothing is remembered from it.
-      result = await dispatch(sessionId, action, sent, macDesktop, null, null, false);
+      // No session host for a newer desktop: nothing of it applies on the Mac, and nothing is
+      // remembered from it.
+      result = legacyHost
+        ? await dispatch(
+            sessionId,
+            action,
+            sent,
+            macDesktop,
+            legacyHost.sourceHostId,
+            legacyHost.rememberedHostId,
+            legacyHost.sourceIsManagedHost,
+            readHostOptions,
+          )
+        : await dispatch(sessionId, action, sent, macDesktop, null, null, false);
     } else if (action === "tabs") {
       const r = await call({ sessionId, op: "tabs", params: modelArgs });
       result = r.ok
@@ -617,7 +670,16 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
         ...call: Parameters<typeof dispatch>
       ): Promise<ActionResult> => {
         if (!mac || !runsOnMac) return agentDispatch(...call);
-        const [id, action, args] = call;
+        const [id, action, args, , hostId, rememberedHostId, sourceIsManagedHost] = call;
+        // A desktop that decides localhost by the session's host gets it, as before.
+        const legacyHost =
+          mac.loopbackAnyHost === true
+            ? null
+            : {
+                sourceHostId: hostId ?? (await fetchSessionHostId(id, { queryClient })),
+                rememberedHostId,
+                sourceIsManagedHost,
+              };
         // As embedded: nothing runs once the relay's context is gone.
         if (cancelled) return { ok: false, error: "browser relay context changed" };
         // Turned off while the session's host was looked up: an advanced action doesn't run.
@@ -627,6 +689,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
           actionId: evt.actionId,
           claimToken,
           deadlineAt,
+          legacyHost,
         });
         if (!unavailable) return result;
         runsOnMac = false;

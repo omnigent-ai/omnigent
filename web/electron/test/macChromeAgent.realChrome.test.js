@@ -558,8 +558,8 @@ describe(
     after(() => {
       for (const server of servers) server.close();
     });
-    // A session on another machine: main gets nothing of its host, and needs nothing.
-    const remote = { hostOptions: { sourceHostId: "elsewhere" } };
+    // A session on another machine: a newer web app sends main nothing of its host.
+    const remote = {};
 
     it("opens the Mac's localhost for a remote host's session", async () => {
       const port = await devServer("mac-dev");
