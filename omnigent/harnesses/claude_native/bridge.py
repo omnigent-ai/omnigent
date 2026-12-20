@@ -103,6 +103,7 @@ from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
+from omnigent.native.session_todos import CLAUDE_TODO_WRITE_TOOL, claude_todo_write_todos
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -2918,7 +2919,7 @@ def build_hook_settings(
         # into the new cwd's ``~/.claude/projects/<slug>/`` dir; observing
         # them hands the forwarder the moved path now, not at the turn's Stop.
         "PostToolUse": [
-            {"matcher": "TodoWrite", "hooks": [hook]},
+            {"matcher": CLAUDE_TODO_WRITE_TOOL, "hooks": [hook]},
             {"matcher": "TaskUpdate", "hooks": [hook]},
             {"matcher": "EnterWorktree|ExitWorktree", "hooks": [hook]},
         ],
@@ -5266,12 +5267,8 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
     task_status: str | None = None
     if event_name == "PostToolUse" and isinstance(payload, dict):
         raw_tool_name = payload.get("tool_name")
-        if raw_tool_name == "TodoWrite":
-            raw_tool_input = payload.get("tool_input")
-            if isinstance(raw_tool_input, dict):
-                raw_todos = raw_tool_input.get("todos")
-                if isinstance(raw_todos, list):
-                    todos = [t for t in raw_todos if isinstance(t, dict)]
+        if raw_tool_name == CLAUDE_TODO_WRITE_TOOL:
+            todos = claude_todo_write_todos(payload.get("tool_input"))
         elif raw_tool_name == "TaskUpdate":
             raw_tool_input = payload.get("tool_input")
             if isinstance(raw_tool_input, dict):

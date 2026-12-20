@@ -80,6 +80,7 @@ from omnigent.models.claude_model_vocabulary import (
 )
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
+from omnigent.native.session_todos import CLAUDE_TODO_WRITE_TOOL, claude_todo_write_todos
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
@@ -115,6 +116,7 @@ from .executor import (
     LiveMcpServerUnknown,
     Message,
     ReasoningChunk,
+    SessionTodosReported,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -164,6 +166,8 @@ logger = logging.getLogger(__name__)
 _GATEWAY_AUTH_REFRESH_MS = 900_000
 _CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH"
 _CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
+# Claude Code hides ``TodoWrite`` while its Task tools are on; the SDK offers only ``TodoWrite``.
+_CLAUDE_CODE_ENABLE_TASKS_ENV = "CLAUDE_CODE_ENABLE_TASKS"
 # Claude Code floors a thinking budget at this size and requires max_tokens above it.
 _CLAUDE_CODE_MIN_THINKING_BUDGET_TOKENS = 1024
 
@@ -1707,6 +1711,25 @@ def _tool_call_metadata(tool_block: _ToolUseBlockObj) -> dict[str, object]:
         "call_id": tool_block.id,
         "internally_executed": not tool_block.name.startswith(_OMNIGENT_MCP_PREFIX),
     }
+
+
+def _track_todo_write(
+    pending_todo_writes: dict[str, list[dict[str, Any]]],
+    tool_block: _ToolUseBlockObj,
+    assistant_msg: object,
+) -> None:
+    """Remember the list a main-agent ``TodoWrite`` call sets until its result arrives.
+
+    A subagent's checklist (``parent_tool_use_id`` set) is its own and does not
+    replace the session's.
+    """
+    if tool_block.name != CLAUDE_TODO_WRITE_TOOL:
+        return
+    if getattr(assistant_msg, "parent_tool_use_id", None) is not None:
+        return
+    todos = claude_todo_write_todos(tool_block.input)
+    if todos is not None:
+        pending_todo_writes[tool_block.id] = todos
 
 
 def _mark_mcp_error(response: McpResponse) -> McpResponse:
@@ -4246,9 +4269,9 @@ class ClaudeSDKExecutor(Executor):
         headless without the PreToolUse intercept, so it's never exposed
         without the bridge that answers it. OS-environment operations route
         through Omnigent ``sys_os_*`` MCP tools, not the SDK's native
-        Bash/Read/Edit/Write.
+        Bash/Read/Edit/Write. ``TodoWrite`` keeps the checklist the todo panel shows.
         """
-        tools = ["Skill", "ToolSearch"]
+        tools = ["Skill", "ToolSearch", CLAUDE_TODO_WRITE_TOOL]
         if self._ask_user_question_enabled(sdk):
             tools.append("AskUserQuestion")
         return tools
@@ -4771,6 +4794,7 @@ class ClaudeSDKExecutor(Executor):
         # ``""`` here would still leave an empty key in the child env.
         env = dict(self._extra_env)
         env["CLAUDE_AGENT_SDK_CLIENT_APP"] = "omnigent"
+        env[_CLAUDE_CODE_ENABLE_TASKS_ENV] = "0"
         api_key_helper = self._model_auth_helper
         env.pop(_CLAUDE_API_KEY_HELPER_ENV_KEY, None)
         brokered = self._prepared_cli is not None and self._prepared_cli.model_access is not None
@@ -4992,6 +5016,8 @@ class ClaudeSDKExecutor(Executor):
         # Track in-flight tool calls so we can emit ToolCallComplete
         # with the tool name and duration when results arrive.
         pending_tools: dict[str, tuple[str, float]] = {}  # id → (name, start_mono)
+        # Lists set by the main agent's in-flight ``TodoWrite`` calls, reported once each succeeds.
+        pending_todo_writes: dict[str, list[dict[str, Any]]] = {}
 
         # Track whether we've received any StreamEvent messages.
         # When True, we skip text/tool events from AssistantMessage to
@@ -5287,6 +5313,9 @@ class ClaudeSDKExecutor(Executor):
                                             tool_block.name,
                                             time.monotonic(),
                                         )
+                                    _track_todo_write(
+                                        pending_todo_writes, tool_block, assistant_msg
+                                    )
                                     yield ToolCallRequest(
                                         name=tool_block.name,
                                         args=tool_block.input,
@@ -5327,6 +5356,9 @@ class ClaudeSDKExecutor(Executor):
                                     pending_tools[tool_block.id] = (
                                         tool_block.name,
                                         time.monotonic(),
+                                    )
+                                    _track_todo_write(
+                                        pending_todo_writes, tool_block, assistant_msg
                                     )
                                     yield ToolCallRequest(
                                         name=tool_block.name,
@@ -5375,6 +5407,9 @@ class ClaudeSDKExecutor(Executor):
                                         # back to its function_call.
                                         metadata={"call_id": result_block.tool_use_id},
                                     )
+                                    todos = pending_todo_writes.pop(result_block.tool_use_id, None)
+                                    if todos is not None and status == ToolCallStatus.SUCCESS:
+                                        yield SessionTodosReported(todos=todos)
 
                     elif isinstance(message, sdk.ResultMessage):
                         result_msg = cast(_ResultMessageObj, message)

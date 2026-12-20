@@ -6657,11 +6657,29 @@ class HarnessModelOptionsEvent(_SSEEventBase):
     models: list[NativeModelOption]
 
 
+class HarnessTodosEvent(_SSEEventBase):
+    """
+    Runner-internal marker: the harness agent replaced its todo checklist.
+
+    Emitted by the adapter from a
+    :class:`~omnigent.inner.executor.SessionTodosReported`. The runner POSTs it
+    to the server as ``external_session_todos``, which broadcasts
+    ``session.todos``. **Never** relayed to external clients.
+
+    :param type: Always ``"harness.todos"``.
+    :param todos: The whole list, in the ``session.todos`` item shape.
+    """
+
+    type: Literal["harness.todos"]
+    todos: list[dict[str, Any]]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
     | HarnessModelOptionsEvent
+    | HarnessTodosEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
