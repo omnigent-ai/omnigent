@@ -1473,18 +1473,36 @@ class _SharedSseEncodings:
         :param event: A published session-stream event dict.
         :param event_type: Its ``type``.
         :param without_bound_device: Encode the view of a browser action for viewers who
-            don't own the session, without its bound desktop; also encoded once, and
-            shared by those viewers.
+            don't own the session, without its bound desktop. A browser action naming a
+            device is encoded once, without it; the owner's view swaps in just the device.
         :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
         """
-        key = (id(event), without_bound_device)
+        device = event.get("bound_device") if event_type == "browser.action_request" else None
+        if device is None:
+            return self._cached(event, False, lambda: self._format(event, event_type))
+        redacted = self._cached(
+            event, True, lambda: self._format(event, event_type, bound_device=None)
+        )
+        if without_bound_device:
+            return redacted
+        return self._cached(
+            event,
+            False,
+            lambda: _with_bound_device(redacted, device) or self._format(event, event_type),
+        )
+
+    @staticmethod
+    def _format(event: dict[str, Any], event_type: str, **overrides: Any) -> str:
+        payload = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump()
+        payload.update(overrides)
+        return _format_sse(event_type, payload)
+
+    def _cached(self, event: dict[str, Any], variant: bool, build: Callable[[], str]) -> str:
+        key = (id(event), variant)
         entry = self._entries.get(key)
         if entry is not None and entry[0] is event:
             return entry[1]
-        payload = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump()
-        if without_bound_device:
-            payload["bound_device"] = None
-        wire = _format_sse(event_type, payload)
+        wire = build()
         if len(wire) <= self._max_chars:
             if entry is not None:
                 self._chars -= len(self._entries.pop(key)[1])
@@ -1493,6 +1511,19 @@ class _SharedSseEncodings:
             while len(self._entries) > self._max_entries or self._chars > self._max_chars:
                 self._chars -= len(self._entries.popitem(last=False)[1][1])
         return wire
+
+
+# ``bound_device`` is the browser action's last field, so its device-free encoding ends
+# with this, and the owner's view replaces only it.
+_UNBOUND_DEVICE_SUFFIX: Final[str] = '"bound_device": null}\n\n'
+
+
+def _with_bound_device(redacted: str, device: str) -> str | None:
+    """The owner's encoding of a browser action, from the one without its device;
+    ``None`` if that encoding doesn't end with the field."""
+    if not redacted.endswith(_UNBOUND_DEVICE_SUFFIX):
+        return None
+    return redacted[: -len(_UNBOUND_DEVICE_SUFFIX)] + f'"bound_device": {json.dumps(device)}}}\n\n'
 
 
 _shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_chars=64 * 1024 * 1024)

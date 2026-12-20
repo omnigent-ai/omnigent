@@ -167,7 +167,8 @@ async def test_shared_sse_encodings_encode_a_published_event_once_for_all_viewer
 async def test_a_browser_actions_view_without_its_device_is_encoded_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every viewer who doesn't own the session shares one encoding of that view."""
+    """The action is encoded once: viewers who don't own the session share it, and the
+    owner's view only swaps in the device."""
     from omnigent.server.routes._sessions import helpers
 
     encoded: list[str] = []
@@ -193,10 +194,14 @@ async def test_a_browser_actions_view_without_its_device_is_encoded_once(
         cache.encode(event, "browser.action_request", without_bound_device=True) for _ in range(3)
     }
 
-    assert "device-1" in owner
+    assert owner == real_format_sse(
+        "browser.action_request",
+        helpers._SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump(),
+    )
     [viewer] = viewers
     assert "device-1" not in viewer and '"bound_device": null' in viewer
-    assert len(encoded) == 2
+    assert cache.encode(event, "browser.action_request") is owner
+    assert len(encoded) == 1
 
 
 async def test_shared_sse_encodings_stay_within_their_bounds() -> None:

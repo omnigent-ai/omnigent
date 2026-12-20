@@ -305,16 +305,28 @@ async def test_no_rest_view_shows_the_chrome_browsers_labels(
     assert "w:kid" in views[2].text
 
 
-@pytest.mark.parametrize("route", ["comments", "events"])
-async def test_an_editor_upgraded_on_another_replica_still_marks_the_session(
+@pytest.mark.parametrize(
+    ("change", "route", "accepted"),
+    [
+        # The route's authorization decides, as on main; only the mark now follows it.
+        ("upgraded", "comments", True),
+        ("upgraded", "events", False),
+        ("revoked", "comments", False),
+        ("revoked", "events", True),
+    ],
+)
+async def test_a_write_accepted_from_someone_else_is_marked_whatever_the_replica_cache(
     auth_client: httpx.AsyncClient,
     session_id: str,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    change: str,
     route: str,
+    accepted: bool,
 ) -> None:
-    """This replica's short-lived access cache still holds the reader's old standing; the
-    mark mustn't come from it, or a write the route lets through goes unmarked for good."""
+    """Another replica changes an editor's grant; this replica's short-lived access cache
+    still holds the old one. Whichever the route goes by, a write it accepts is marked and
+    one it refuses isn't."""
     from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
     from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
 
@@ -322,11 +334,14 @@ async def test_an_editor_upgraded_on_another_replica_still_marks_the_session(
     other_replica = SqlAlchemyPermissionStore(db_uri)
     editor = _EDITOR["X-Forwarded-Email"]
     other_replica.ensure_user(editor)
-    other_replica.grant(editor, session_id, LEVEL_READ)
-    # Viewing the session caches the reader's standing on this replica.
+    other_replica.grant(editor, session_id, LEVEL_READ if change == "upgraded" else LEVEL_EDIT)
+    # Viewing the session caches the editor's standing on this replica.
     viewed = await auth_client.get(f"/v1/sessions/{session_id}", headers=_EDITOR)
     assert viewed.status_code == 200, viewed.text
-    other_replica.grant(editor, session_id, LEVEL_EDIT)
+    if change == "upgraded":
+        other_replica.grant(editor, session_id, LEVEL_EDIT)
+    else:
+        other_replica.revoke(editor, session_id)
     _stub_late_runner_bind(monkeypatch)
     if route == "comments":
         written = await auth_client.post(
@@ -334,9 +349,8 @@ async def test_an_editor_upgraded_on_another_replica_still_marks_the_session(
             json={"path": "a.md", "body": "do X", "start_index": 0, "end_index": 1},
             headers=_EDITOR,
         )
-        assert written.status_code == 200, written.text
     else:
-        await auth_client.post(
+        written = await auth_client.post(
             f"/v1/sessions/{session_id}/events",
             json={
                 "type": "message",
@@ -345,8 +359,9 @@ async def test_an_editor_upgraded_on_another_replica_still_marks_the_session(
             headers=_EDITOR,
         )
 
+    assert (written.status_code < 300) is accepted, written.text
     labels = SqlAlchemyConversationStore(db_uri).get_labels(session_id, (FOREIGN_INPUT_LABEL_KEY,))
-    assert FOREIGN_INPUT_LABEL_KEY in labels
+    assert (FOREIGN_INPUT_LABEL_KEY in labels) is accepted
 
 
 async def test_a_binding_racing_a_session_delete_answers_404_and_leaves_no_label(

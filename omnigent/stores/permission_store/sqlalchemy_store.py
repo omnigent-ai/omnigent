@@ -1400,8 +1400,6 @@ class SqlAlchemyPermissionStore(PermissionStore):
         self,
         user_id: str | None,
         conversation_id: str,
-        *,
-        fresh: bool = False,
     ) -> ResolvedAccess:
         """Resolve admin flag + user + public grants together. See base class."""
         if user_id is None:
@@ -1411,7 +1409,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 public_grant_level=None,
             )
         workspace_id = current_workspace_id()
-        cache_enabled = self._resolve_cache_ttl_s > 0 and not fresh
+        cache_enabled = self._resolve_cache_ttl_s > 0
         generation = 0
         if cache_enabled:
             cached = self._resolve_cache_lookup(conversation_id, user_id)

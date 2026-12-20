@@ -37,6 +37,7 @@ from omnigent.server.auth import (
 from omnigent.server.permissions import (
     check_session_access,
     project_level,
+    report_authorized,
     resolved_allows,
     resolved_level,
 )
@@ -395,6 +396,7 @@ def require_access_and_level_sync(
         # conversation). A missing conversation is left for the snapshot builder
         # to 404 on, exactly as today.
         if effective_admin(access.is_admin):
+            report_authorized(user_id, conversation_id, required_level)
             return SessionAccess(
                 level=level, conversation=None, user_grant_level=access.user_grant_level
             )
@@ -436,6 +438,7 @@ def require_access_and_level_sync(
                 ancestry=ancestry,
             )
         if allowed:
+            report_authorized(user_id, conversation_id, required_level)
             return SessionAccess(
                 level=level, conversation=conv, user_grant_level=access.user_grant_level
             )
