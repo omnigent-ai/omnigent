@@ -1,0 +1,11 @@
+[
+  {"expect_count": {"selector": "#list li", "min": 2}},
+  {"fill": {"selector": "#title", "text": "Sample idea three"}},
+  {"press": {"selector": "#title", "key": "Enter"}},
+  {"wait_ms": 300},
+  {"expect_count": {"selector": "#list li", "min": 3}},
+  {"screenshot": "after-add"},
+  {"click": "#summarize"},
+  {"expect_text": {"selector": "#status", "contains": "done: Two sample ideas."}},
+  {"screenshot": "after-summarize"}
+]
