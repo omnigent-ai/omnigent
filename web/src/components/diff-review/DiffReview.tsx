@@ -165,6 +165,7 @@ import {
   type ReviewScrollAnchor,
 } from "./reviewNavigation";
 import {
+  DIFF_REVIEW_SCROLLBAR,
   reviewCanSplit,
   reviewShowsTreeColumn,
   reviewToolbarIsCompact,
@@ -2504,7 +2505,12 @@ export function DiffReview<A = undefined>({
         selectedLines={selectedLines}
         onScroll={handleScroll}
       />
-      <TranscriptScrollbar scroller={overlayScroller} topInset={4} />
+      <TranscriptScrollbar
+        scroller={overlayScroller}
+        topInset={4}
+        marker={DIFF_REVIEW_SCROLLBAR.marker}
+        testId={DIFF_REVIEW_SCROLLBAR.testId}
+      />
     </div>
   );
   let body;
