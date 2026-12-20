@@ -87,6 +87,9 @@ export interface FactorySettings {
   approval_defaults?: ApprovalRule[];
   work_rules?: FactoryWorkRules | null;
   work_rules_fingerprint?: string;
+  /** Present only for owners on servers supporting inline kind creation and removal. */
+  custom_kind_ids?: string[];
+  kind_limit_reached?: boolean;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
@@ -865,7 +868,7 @@ export function listFactoryLineStats(
 
 export async function updateWorkRules(
   projectId: string,
-  rules: FactoryWorkRules,
+  rules: FactoryWorkRules | { action: "add" | "remove"; value: string },
   fingerprint: string | undefined,
 ): Promise<FactorySettings> {
   const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {

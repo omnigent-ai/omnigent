@@ -41,6 +41,7 @@ _logger = logging.getLogger(__name__)
 WORK_RULES_SETTING = "work_rules"
 # Storage only. A legacy settings writer replaces work_rules but preserves its siblings.
 _APPROVALS_KEY = "work_rules_approvals"
+RETIRED_KINDS_KEY = "work_rules_retired_kinds"
 WORK_RULES_MAX_KINDS = 32
 WORK_RULES_MAX_STORED = 12_000
 START_INSTRUCTIONS_MAX_BYTES = 512
@@ -346,6 +347,8 @@ def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
     document = settings.get(WORK_RULES_SETTING)
     if _APPROVALS_KEY in settings:
         document = [document, settings[_APPROVALS_KEY]]
+    if RETIRED_KINDS_KEY in settings:
+        document = [document, settings[RETIRED_KINDS_KEY]]
     return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
 
 
@@ -355,16 +358,18 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
         return default_work_rules()
     try:
         stored = validate_work_rules(settings.get(WORK_RULES_SETTING))
-        if _APPROVALS_KEY not in settings:
-            return stored
-        document = stored.document()
-        # The v1 requirements are for legacy readers only. An empty list is authoritative.
-        document.update(format=2, approvals=settings[_APPROVALS_KEY])
-        for kind in document["kinds"]:
-            for profile in kind["land"].values():
-                if profile:
-                    profile["requires"] = []
-        return validate_work_rules(document)
+        if _APPROVALS_KEY in settings:
+            document = stored.document()
+            # The v1 requirements are for legacy readers only. An empty list is authoritative.
+            document.update(format=2, approvals=settings[_APPROVALS_KEY])
+            for kind in document["kinds"]:
+                for profile in kind["land"].values():
+                    if profile:
+                        profile["requires"] = []
+            stored = validate_work_rules(document)
+        if retired := settings.get(RETIRED_KINDS_KEY):
+            return _active_rules(stored, set(retired))
+        return stored
     except OmnigentError as exc:
         _log_invalid(work_rules_fingerprint(settings)[:16])
         return InvalidWorkRules(
@@ -372,6 +377,24 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
             "Without a valid prior policy, every profile must be blocked, require all four "
             "sign-offs, and use file_by=owner; relaxing requirements needs the later reset flow"
         )
+
+
+def _active_rules(stored: WorkRules, retired: set[str]) -> WorkRules:
+    """Older editors can reference the blocked rows they see. Never widen a filter to all kinds."""
+    document = stored.document()
+    document["kinds"] = [kind for kind in document["kinds"] if kind["id"] not in retired]
+    for rule in document.get("approvals", []):
+        conditions = []
+        for condition in rule["when"]:
+            if condition["kinds"]:
+                condition["kinds"] = [key for key in condition["kinds"] if key not in retired]
+                if not condition["kinds"]:
+                    continue
+            conditions.append(condition)
+        if not conditions:
+            rule["enabled"] = False
+        rule["when"] = conditions or [{}]
+    return validate_work_rules(document)
 
 
 def check_work_rules_change(
@@ -387,6 +410,14 @@ def check_work_rules_change(
         )
     before = project_work_rules(settings)
     after = validate_work_rules(document, draft=True)
+    retired = set(settings.get(RETIRED_KINDS_KEY, ()))
+    if retired.intersection(kind.id for kind in after.kinds):
+        raise OmnigentError("Removed ticket kind IDs cannot be reused", code=ErrorCode.CONFLICT)
+    if len(after.kinds) + len(retired) > WORK_RULES_MAX_KINDS:
+        raise OmnigentError(
+            f"The {WORK_RULES_MAX_KINDS}-kind limit includes removed kinds.",
+            code=ErrorCode.INVALID_INPUT,
+        )
     if isinstance(before, WorkRules) and before.approvals is not None and after.approvals is None:
         raise OmnigentError("Keep the current approval rules", code=ErrorCode.CONFLICT)
     if after.approvals is not None:
@@ -450,6 +481,8 @@ def landing_policy(
     blocked = LandingProfile(allowed=False, requires=["approved"])
     if isinstance(rules, InvalidWorkRules):
         return blocked, rules.error
+    if normalize_kind(kind_id) in settings.get(RETIRED_KINDS_KEY, ()):
+        return blocked, "This ticket kind was removed. Choose an active kind before landing."
     explicit = WORK_RULES_SETTING in settings and not has_default_landing(settings)
     try:
         kind = rules.kind(kind_id)
@@ -520,8 +553,73 @@ def _repair_approvals(settings: dict[str, Any], kinds: set[str]) -> None:
         )
 
 
+class TicketKindChange(_Rule):
+    """Add by display name or explicitly remove by stable ID under the work rules lock."""
+
+    action: Literal["add", "remove"]
+    value: str = Field(min_length=1, max_length=80)
+
+
+def _change_kind(settings: dict[str, Any], change: TicketKindChange) -> None:
+    rules = project_work_rules(settings)
+    if isinstance(rules, InvalidWorkRules):
+        raise OmnigentError(rules.error, code=ErrorCode.CONFLICT)
+    document = rules.document()
+    kinds = document["kinds"]
+    if change.action == "add":
+        name = change.value.strip()
+        if not name or any(
+            kind.name.strip().casefold() == name.casefold() for kind in rules.kinds
+        ):
+            raise OmnigentError("Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT)
+        # Kind IDs can appear in the plain filter column. Keep user text out of them.
+        kind = KindRule(id=f"kind-{uuid4().hex}", name=name).model_dump(mode="json")
+        if rules.format == 2:
+            kind["land"]["owner"]["requires"] = []
+        kinds.append(kind)
+        store_work_rules(settings, document)
+        return
+
+    target = change.value
+    if target in V1_KINDS or not any(kind.id == target for kind in rules.kinds):
+        raise OmnigentError("Only custom ticket kinds can be removed", code=ErrorCode.CONFLICT)
+    affected = [
+        rule.name
+        for rule in rules.approvals or ()
+        if any(target in condition.kinds for condition in rule.when)
+    ]
+    if affected:
+        raise OmnigentError(
+            "Remove this kind from these approvals first: " + ", ".join(affected),
+            code=ErrorCode.CONFLICT,
+        )
+    # Old servers allow default owner landing on unknown kinds. Keep a blocked row
+    # that their normal no-relaxation checks protect across full settings writes.
+    registry = validate_work_rules(settings[WORK_RULES_SETTING]).document()
+    registry["kinds"] = [
+        _blocked_kind(target) if kind["id"] == target else kind for kind in registry["kinds"]
+    ]
+    settings[WORK_RULES_SETTING] = validate_work_rules(registry).document()
+    settings[RETIRED_KINDS_KEY] = [*settings.get(RETIRED_KINDS_KEY, ()), target]
+
+
+def _blocked_kind(kind_id: str) -> dict[str, Any]:
+    blocked = LandingProfile(
+        allowed=False, requires=["approved", "product-ok", "risk-ok", "owner-ok"]
+    )
+    return KindRule(
+        id=kind_id,
+        name="Removed kind",
+        file_by="owner",
+        land=LandingRules(owner=blocked, non_owner=blocked),
+    ).model_dump(mode="json")
+
+
 def store_work_rules(settings: dict[str, Any], document: object) -> None:
     """Persist one owner edit atomically while keeping a readable legacy registry."""
+    if isinstance(document, TicketKindChange):
+        _change_kind(settings, document)
+        return
     saved = check_work_rules_change(settings, document)
     if saved is None:
         return
@@ -551,4 +649,7 @@ def store_work_rules(settings: dict[str, Any], document: object) -> None:
         settings[_APPROVALS_KEY] = approvals
     elif _APPROVALS_KEY in settings:
         _repair_approvals(settings, {kind["id"] for kind in saved["kinds"]})
+    if retired := settings.get(RETIRED_KINDS_KEY):
+        saved["kinds"].extend(_blocked_kind(kind_id) for kind_id in retired)
+        validate_work_rules(saved)
     settings[WORK_RULES_SETTING] = saved

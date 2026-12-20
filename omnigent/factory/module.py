@@ -41,6 +41,10 @@ from omnigent.factory.stages import (
     stage_settings_fingerprint,
 )
 from omnigent.factory.work_rules import (
+    RETIRED_KINDS_KEY,
+    V1_KINDS,
+    WORK_RULES_MAX_KINDS,
+    TicketKindChange,
     WorkRules,
     default_work_rules,
     project_work_rules,
@@ -92,7 +96,7 @@ class FactorySettingsChange(BaseModel):
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
-    work_rules: WorkRules | None = None
+    work_rules: WorkRules | TicketKindChange | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
 
@@ -136,6 +140,10 @@ def settings_view(
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner:
+        view["kind_limit_reached"] = (
+            len(rules.kinds) + len(settings.get(RETIRED_KINDS_KEY, ())) >= WORK_RULES_MAX_KINDS
+        )
+        view["custom_kind_ids"] = [kind.id for kind in rules.kinds if kind.id not in V1_KINDS]
         view["work_rules_fingerprint"] = work_rules_fingerprint(settings)
         view["board_readers"] = list(settings.get("board_readers") or [])
         home_space_id = settings.get(HOME_SPACE_SETTING)
@@ -320,6 +328,8 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         """Change the mandate or helper limit (Manager or owner), or board readers, review stage,
         home space or work rules (owner), in person. If-Match checks the work rules ETag."""
         changes = body.model_dump(exclude_unset=True)
+        if isinstance(body.work_rules, TicketKindChange):
+            changes["work_rules"] = body.work_rules
         factory = factory_for(request, caller.project.user_id)
         if not changes:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)

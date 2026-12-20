@@ -22,7 +22,7 @@ identity/share pages. Only project owners can edit work rules inline under
   cover the main view. Rules scroll is retained per project and section.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows filing permissions,
-  start guidance and landing profiles. Approvals shows approval rules, reviewers and routing.
+  start guidance and landing profiles. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and permitted sharing details;
   Advanced holds Session defaults: Managers pick Default model and Default effort
   from dropdowns filled from the project agent's model list and its supported
@@ -59,8 +59,8 @@ identity/share pages. Only project owners can edit work rules inline under
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here. Rules opens Share and Team from the board’s own state
-  (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
+  owner-only here. Config opens Share from Ownership & access. Agent teams shows the routing
+  summary above the team editor.
   Rules hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
 - In **Rules → Approvals → Approval rules**, the owner can edit, disable
@@ -69,7 +69,7 @@ identity/share pages. Only project owners can edit work rules inline under
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
   Custom approvals belong to the project owner and survive edits until withdrawn.
   Landing guidance does not block Done or confer permission to merge.
-- Only owners can use **Edit work rules**. Previously saved filing restrictions
+- Only owners can add kinds by name, edit a kind inline or remove a custom kind after clearing its approval references. Previously saved filing restrictions
   and blocked landing profiles remain protected.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
@@ -85,7 +85,7 @@ identity/share pages. Only project owners can edit work rules inline under
 Open an enabled Factory project and select Rules. Choose a section in Rules'
 navigation, or use Copy URL in Ownership & access to share that section. A role's
 **Edit** on the Lead's team card in chat opens that role in Agent teams.
-Under **Ticket kinds**, owners can choose **Edit work rules**. Switch views with an
+Under **Ticket kinds**, owners can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 

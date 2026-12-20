@@ -3,7 +3,13 @@
 // Controls follow the caller's level; anything the server refuses shows inline.
 
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
 import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
@@ -333,6 +339,13 @@ export function FactoryTeamEditor({
           </Button>
         </div>
       )}
+      {active && rulesRefusal && identities.isSuccess && (
+        <TeamRoutingSummary
+          projectId={projectId}
+          page={identities.data}
+          updatedAt={identities.dataUpdatedAt}
+        />
+      )}
       {active && !accessDenied && identities.data !== undefined && (
         <div className="flex flex-col gap-4 @min-[36rem]/team:flex-row">
           <nav aria-label="Team" className="flex shrink-0 flex-col gap-1 @min-[36rem]/team:w-48">
@@ -562,6 +575,74 @@ function useIdentityWriteState(projectId: string, identityId: string) {
 
 export const REVIEWER_HANDOFF_MISSING_MESSAGE = "Automatic review handoffs need a configured role.";
 const REVIEWER_EDIT_ACCESS_MESSAGE = "Only project owners and Managers can edit reviewers.";
+
+function TeamRoutingSummary({
+  projectId,
+  page,
+  updatedAt,
+}: {
+  projectId: string;
+  page: IdentityPage;
+  updatedAt: number;
+}) {
+  const client = useQueryClient();
+  const more = useInfiniteQuery({
+    // Extra pages belong to one roster snapshot, even when the cursor is unchanged.
+    queryKey: [
+      ...factoryKeys.identities(projectId),
+      "routing-summary",
+      page.next_cursor,
+      updatedAt,
+    ],
+    gcTime: 0,
+    enabled: false,
+    initialPageParam: page.next_cursor,
+    queryFn: ({ pageParam, signal }) => listIdentities(projectId, { after: pageParam, signal }),
+    getNextPageParam: (last, _pages, _last, cursors) =>
+      last.next_cursor && !cursors.includes(last.next_cursor) ? last.next_cursor : undefined,
+  });
+  const refused = more.error instanceof ApiError && [401, 403, 404].includes(more.error.status);
+  useEffect(() => {
+    if (refused) client.setQueryData(["factory", projectId, "rules-refused"], true);
+  }, [refused, client, projectId]);
+  if (refused) return null;
+  const extra = more.data?.pages.flatMap((item) => item.data) ?? [];
+  const name = (id: string) => [...page.data, ...extra].find((role) => role.id === id)?.name ?? id;
+  const reviewers =
+    page.reviewer_identity_ids ??
+    (page.reviewer_identity_id ? [page.reviewer_identity_id] : undefined);
+  return (
+    <div className="space-y-1 rounded-lg border p-3 text-sm">
+      <p>
+        Router:{" "}
+        {page.router_identity_id === undefined
+          ? "Not available yet"
+          : page.router_identity_id === null
+            ? "Not configured"
+            : name(page.router_identity_id)}
+      </p>
+      <p>
+        Ordered reviewers:{" "}
+        {reviewers
+          ? reviewers.map(name).join(" → ") || "None configured"
+          : page.reviewer_identity_id === null
+            ? "None configured"
+            : "Not available yet"}
+      </p>
+      {extra.length > 0 && <p>Additional roles: {extra.map((role) => role.name).join(", ")}</p>}
+      {page.next_cursor && (!more.data || more.hasNextPage) && (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={more.isFetching}
+          onClick={() => void more.fetchNextPage()}
+        >
+          {more.isError ? "Retry roles" : "Load more roles"}
+        </Button>
+      )}
+    </div>
+  );
+}
 
 export function reviewerAssignmentSupported(page: IdentityPage | undefined): boolean {
   return (

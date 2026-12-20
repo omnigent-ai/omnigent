@@ -95,6 +95,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
+    TicketKindChange,
     store_work_rules,
     validate_work_rules,
     work_rules_fingerprint,
@@ -332,6 +333,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "mandate":
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
+        if isinstance(value, TicketKindChange):
+            return value
         return validate_work_rules(value, draft=True).document()
     if key == REVIEWER_CHOICE_OPEN_SETTING:
         # Only turning Factory on opens it; a change can only remove it.
@@ -649,10 +652,9 @@ class SqlAlchemyFactorySettingsStore:
             for key, value in checked.items():
                 if key == WORK_RULES_SETTING:
                     if (
-                        isinstance(value, dict)
-                        and value["format"] == 2
-                        and expected_config is None
-                    ):
+                        isinstance(value, TicketKindChange)
+                        or (isinstance(value, dict) and value["format"] == 2)
+                    ) and not isinstance(expected_config, str):
                         raise OmnigentError(
                             "Reload work rules before saving", code=ErrorCode.CONFLICT
                         )

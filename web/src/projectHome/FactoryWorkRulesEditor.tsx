@@ -1,3 +1,4 @@
+import { FactoryRuleMenu } from "./FactoryRuleMenu";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -22,13 +23,14 @@ const workRuleSignOffs = [
 ] as const;
 
 type Kind = FactoryWorkRules["kinds"][number];
-const selectStyle = "min-w-0 rounded-md border bg-background p-2 disabled:opacity-60";
+function describeProfile(value: FactoryLandingProfile | null | undefined, unified: boolean) {
+  if (value === undefined) return "Not available yet";
+  if (value === null) return "Not configured; no landing allowance is configured";
+  if (unified) return value.allowed ? "Allowed" : "Not allowed";
+  return `${value.allowed ? "Allowed" : "Not allowed"}; configured requirements: ${value.requires.join(", ")}`;
+}
 
-function kindProblem(kind: Kind, existing: Kind[], isNew: boolean, bytes: number) {
-  if (isNew && !/^[a-z][a-z0-9_-]{0,63}$/.test(kind.id))
-    return "Use 1–64 lowercase letters, digits, underscores or hyphens. Start with a letter.";
-  if (isNew && existing.some((item) => item.id === kind.id))
-    return "That kind ID is already registered.";
+function kindProblem(kind: Kind, bytes: number) {
   if (!kind.name.trim() || [...kind.name].length > 80)
     return "Enter a nonblank name of up to 80 characters.";
   if (bytes > 512) return "Shorten the start guidance to 512 UTF-8 bytes.";
@@ -53,27 +55,27 @@ function LandingFields({
   return (
     <fieldset className="min-w-0 space-y-3 rounded-lg border p-3">
       <legend className="px-1 font-medium">{title}</legend>
-      <select
-        aria-label={title}
-        className={selectStyle + " w-full"}
+      <FactoryRuleMenu
+        label={title}
         value={profile === null ? "unset" : profile.allowed ? "allowed" : "blocked"}
+        options={{
+          ...(saved === null ? { unset: "Unconfigured (blocked)" } : {}),
+          allowed: "Allowed",
+          blocked: "Blocked",
+        }}
         disabled={saved?.allowed === false}
-        onChange={({ target }) =>
+        onChange={(value) =>
           onChange(
-            target.value === "unset"
+            value === "unset"
               ? null
               : {
                   requires: format === 2 ? [] : ["approved"],
                   ...profile,
-                  allowed: target.value === "allowed",
+                  allowed: value === "allowed",
                 },
           )
         }
-      >
-        {saved === null && <option value="unset">Unconfigured (blocked)</option>}
-        <option value="allowed">Allowed</option>
-        <option value="blocked">Blocked</option>
-      </select>
+      />
       {profile && !unified && (
         <>
           <p className="text-muted-foreground">Required sign-offs</p>
@@ -103,27 +105,35 @@ function LandingFields({
 export function FactoryWorkRulesEditor({
   projectId,
   rules,
+  owner,
+  customIds,
+  limitReached,
   unified,
   active,
 }: {
   projectId: string;
   rules: FactoryWorkRules;
+  owner: boolean;
+  customIds?: string[];
+  limitReached?: boolean;
   unified: boolean;
   active: boolean;
 }) {
   const client = useQueryClient();
   // Factory settings expand defaults. Only the owner's project config distinguishes a saved registry.
-  const config = useProjectConfig(active ? projectId : null);
+  const config = useProjectConfig(owner && active ? projectId : null);
   const factory = config.data && "factory" in config.data ? config.data.factory : null;
-  const [loadState, setLoadState] = useState<"idle" | "loading" | "error">("idle");
+  const [loading, setLoading] = useState(false);
+  const [retry, setRetry] = useState<{ id: string; remove: boolean } | null>(null);
   const [draft, setDraft] = useState<{
-    index: number;
+    remove: boolean;
     kind: Kind;
     original: FactoryWorkRules;
     fingerprint: string | undefined;
   } | null>(null);
   const save = useMutation({
-    mutationFn: (next: FactoryWorkRules) => updateWorkRules(projectId, next, draft?.fingerprint),
+    mutationFn: (next: Parameters<typeof updateWorkRules>[1]) =>
+      updateWorkRules(projectId, next, draft?.fingerprint),
     onSuccess: async (settings) => {
       const queryKey = factoryKeys.settings(projectId);
       await client.cancelQueries({ queryKey, exact: true });
@@ -133,13 +143,11 @@ export function FactoryWorkRulesEditor({
     },
   });
 
-  function select(original: FactoryWorkRules, index: number, fingerprint: string | undefined) {
-    if (save.isError) save.reset();
-    setDraft({ index, original, fingerprint, kind: original.kinds[index] ?? { id: "", name: "" } });
-  }
-
-  async function openEditor() {
-    setLoadState("loading");
+  async function openEditor(id = "", remove = false) {
+    setDraft(null);
+    setLoading(true);
+    setRetry(null);
+    save.reset();
     try {
       // Saving replaces the entire registry, so every edit starts with a fresh read.
       const settings = await client.fetchQuery({
@@ -147,14 +155,14 @@ export function FactoryWorkRulesEditor({
         queryFn: () => readFactorySettings(projectId),
         staleTime: 0,
       });
-      if (
-        (settings.work_rules?.format === 1 || settings.work_rules?.format === 2) &&
-        !settings.work_rules_error
-      )
-        select(settings.work_rules, 0, settings.work_rules_fingerprint);
-      setLoadState("idle");
+      const original = settings.work_rules;
+      if (!original || settings.work_rules_error) return;
+      const kind = id ? original.kinds.find((item) => item.id === id) : { id: "", name: "" };
+      if (kind) setDraft({ original, kind, remove, fingerprint: settings.work_rules_fingerprint });
     } catch {
-      setLoadState("error");
+      setRetry({ id, remove });
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -169,152 +177,217 @@ export function FactoryWorkRulesEditor({
             : "Work rule source unavailable"}
     </p>
   );
-  if (!draft)
+  const busy = loading || save.isPending;
+  const locked = busy || !!(draft && (draft.kind.id || draft.kind.name.trim()));
+  function form({ kind, original, remove, fingerprint }: NonNullable<typeof draft>) {
+    const saved = original.kinds.find((item) => item.id === kind.id);
+    const changed = remove || JSON.stringify(kind) !== JSON.stringify(saved);
+    const instructions = kind.start?.instructions ?? "";
+    const bytes = new TextEncoder().encode(instructions).length;
+    const problem =
+      JSON.stringify(original) !== JSON.stringify(rules)
+        ? "Work rules changed elsewhere. Cancel and reopen to see the latest rules."
+        : kindProblem(kind, bytes);
+    function edit(change: Partial<Kind>) {
+      if (save.isError) save.reset();
+      setDraft({ original, fingerprint, remove, kind: { ...kind, ...change } });
+    }
     return (
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {source}
-        {loadState === "error" && (
+      <fieldset disabled={busy} className="min-w-0 space-y-4 py-2">
+        {remove ? (
+          <p>
+            Remove {kind.name} from the project? Existing tickets keep their labels. Removed kinds
+            still count toward the limit of 32.
+          </p>
+        ) : (
+          <>
+            <label className="grid gap-1">
+              Kind name
+              <Input value={kind.name} onChange={(event) => edit({ name: event.target.value })} />
+            </label>
+            {saved && (
+              <>
+                <label className="flex items-center gap-2">
+                  <Checkbox
+                    checked={kind.file_by === "owner"}
+                    disabled={saved?.file_by === "owner"}
+                    onCheckedChange={(checked) =>
+                      edit({ file_by: checked ? "owner" : "existing_editors" })
+                    }
+                  />
+                  Owner-only filing
+                </label>
+                <label className="grid gap-1">
+                  Start guidance
+                  <Textarea
+                    value={instructions}
+                    onChange={(event) =>
+                      edit({ start: { ...kind.start, instructions: event.target.value } })
+                    }
+                  />
+                </label>
+                <p className="text-muted-foreground">
+                  {bytes}/512 UTF-8 bytes. Filing and start guidance do not change ticket
+                  permissions.
+                </p>
+                <div className="grid gap-3 @min-[36rem]/rules:grid-cols-2">
+                  <LandingFields
+                    format={original.format}
+                    unified={unified}
+                    title="Owner landing"
+                    saved={saved?.land?.owner}
+                    profile={
+                      kind.land?.owner ?? {
+                        allowed: true,
+                        requires: original.format === 2 ? [] : ["approved"],
+                      }
+                    }
+                    onChange={(profile) => edit({ land: { ...kind.land, owner: profile } })}
+                  />
+                  <LandingFields
+                    format={original.format}
+                    unified={unified}
+                    title="Non-owner landing"
+                    saved={saved?.land?.non_owner ?? null}
+                    profile={kind.land?.non_owner ?? null}
+                    onChange={(non_owner) => edit({ land: { ...kind.land, non_owner } })}
+                  />
+                </div>
+                <p className="text-muted-foreground">
+                  {unified
+                    ? "Edit sign-offs under Approvals."
+                    : "Review (approved) is always required."}{" "}
+                  Once saved, owner-only filing and blocked landing cannot be relaxed here. An
+                  unconfigured profile blocks landing until you choose a policy.
+                </p>
+              </>
+            )}
+          </>
+        )}
+        {problem && (kind.id || kind.name) && (
           <p role="alert" className="text-destructive">
-            Couldn’t load work rules.
+            {problem}
           </p>
         )}
-        <Button variant="outline" size="sm" disabled={loadState === "loading"} onClick={openEditor}>
-          {loadState === "loading"
-            ? "Loading work rules…"
-            : loadState === "error"
-              ? "Try again"
-              : "Edit work rules"}
-        </Button>
-      </div>
+        {save.isError && (
+          <p role="alert" className="text-destructive">
+            {writeErrorMessage(save.error)}
+          </p>
+        )}
+        <div className="flex gap-2">
+          <Button
+            size="sm"
+            variant={remove ? "destructive" : "default"}
+            disabled={!changed || !!problem || busy}
+            onClick={() => {
+              if (remove) save.mutate({ action: "remove", value: kind.id });
+              else if (!saved) save.mutate({ action: "add", value: kind.name.trim() });
+              else
+                save.mutate({
+                  ...original,
+                  kinds: original.kinds.map((item) => (item.id === kind.id ? kind : item)),
+                });
+            }}
+          >
+            {remove ? "Confirm removal" : saved ? "Save changes" : "Create kind"}
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => setDraft(null)}>
+            Cancel
+          </Button>
+        </div>
+      </fieldset>
     );
-
-  const { kind, index, original, fingerprint } = draft;
-  const saved = original.kinds[index];
-  const changed = JSON.stringify(kind) !== JSON.stringify(saved);
-  const stale = JSON.stringify(original) !== JSON.stringify(rules);
-  const instructions = kind.start?.instructions ?? "";
-  const bytes = new TextEncoder().encode(instructions).length;
-  const problem = stale
-    ? "Work rules changed elsewhere. Cancel and reopen to see the latest rules."
-    : kindProblem(kind, original.kinds, !saved, bytes);
-
-  function edit(change: Partial<Kind>) {
-    if (save.isError) save.reset();
-    setDraft({ index, original, fingerprint, kind: { ...kind, ...change } });
   }
   return (
-    <fieldset disabled={save.isPending} className="min-w-0 space-y-4 border-t py-3">
-      {source}
-      <label className="flex flex-col gap-1">
-        Ticket kind
-        <select
-          className={selectStyle}
-          value={index}
-          disabled={changed || stale}
-          onChange={(event) => select(original, Number(event.target.value), fingerprint)}
-        >
-          {original.kinds.map((item, position) => (
-            <option key={item.id} value={position}>
-              {item.name} ({item.id})
-            </option>
-          ))}
-          <option value={original.kinds.length} disabled={original.kinds.length >= 32}>
-            {original.kinds.length >= 32 ? "Kind limit reached (32)" : "Register custom kind"}
-          </option>
-        </select>
-      </label>
-      <p className="text-muted-foreground">
-        Choose a kind or register a custom kind. Save or cancel before switching. Registered IDs
-        cannot be changed or removed.
-      </p>
-      {!saved && (
-        <label className="grid gap-1">
-          Kind ID
-          <Input value={kind.id} onChange={(event) => edit({ id: event.target.value })} />
-        </label>
+    <>
+      {owner && (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {source}
+            {customIds && draft?.kind.id !== "" && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={locked || limitReached}
+                onClick={() => openEditor()}
+              >
+                {limitReached ? "Kind limit reached (32 including removed kinds)" : "Add kind"}
+              </Button>
+            )}
+          </div>
+          {loading && <p role="status">Loading work rules…</p>}
+          {retry && (
+            <div role="alert">
+              Couldn’t load work rules.{" "}
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => openEditor(retry.id, retry.remove)}
+              >
+                Try again
+              </Button>
+            </div>
+          )}
+          {draft?.kind.id === "" && form(draft)}
+        </>
       )}
-      <label className="grid gap-1">
-        Kind name
-        <Input value={kind.name} onChange={(event) => edit({ name: event.target.value })} />
-      </label>
-      <label className="flex items-center gap-2">
-        <Checkbox
-          checked={kind.file_by === "owner"}
-          disabled={saved?.file_by === "owner"}
-          onCheckedChange={(checked) => edit({ file_by: checked ? "owner" : "existing_editors" })}
-        />
-        Owner-only filing
-      </label>
-      <label className="grid gap-1">
-        Start guidance
-        <Textarea
-          value={instructions}
-          onChange={(event) => edit({ start: { ...kind.start, instructions: event.target.value } })}
-        />
-      </label>
-      <p className="text-muted-foreground">
-        {bytes}/512 UTF-8 bytes. Filing and start guidance do not change ticket permissions.
-      </p>
-      <div className="grid gap-3 @min-[36rem]/rules:grid-cols-2">
-        <LandingFields
-          format={original.format}
-          unified={unified}
-          title="Owner landing"
-          saved={saved?.land?.owner}
-          profile={
-            kind.land?.owner ?? {
-              allowed: true,
-              requires: original.format === 2 ? [] : ["approved"],
-            }
-          }
-          onChange={(owner) => edit({ land: { ...kind.land, owner } })}
-        />
-        <LandingFields
-          format={original.format}
-          unified={unified}
-          title="Non-owner landing"
-          saved={saved?.land?.non_owner ?? null}
-          profile={kind.land?.non_owner ?? null}
-          onChange={(non_owner) => edit({ land: { ...kind.land, non_owner } })}
-        />
-      </div>
-      <p className="text-muted-foreground">
-        {unified ? "Edit sign-offs under Approvals." : "Review (approved) is always required."} Once
-        saved, owner-only filing and blocked landing cannot be relaxed here. An unconfigured profile
-        blocks landing until you choose a policy.
-      </p>
-      {problem && (
-        <p role="alert" className="text-destructive">
-          {problem}
-        </p>
-      )}
-      {save.isError && (
-        <p role="alert" className="text-destructive">
-          {writeErrorMessage(save.error)}
-        </p>
-      )}
-      <div className="flex gap-2">
-        <Button
-          size="sm"
-          disabled={!changed || !!problem || save.isPending}
-          onClick={() => {
-            const kinds = [...original.kinds];
-            kinds[index] =
-              original.format === 2 && !saved
-                ? {
-                    ...kind,
-                    land: { owner: { allowed: true, requires: [] }, non_owner: null, ...kind.land },
-                  }
-                : kind;
-            save.mutate({ ...original, kinds });
-          }}
-        >
-          Save work rules
-        </Button>
-        <Button size="sm" variant="outline" onClick={() => setDraft(null)}>
-          Cancel
-        </Button>
-      </div>
-    </fieldset>
+      {(owner && draft ? draft.original : rules).kinds.map((kind) => (
+        <div key={kind.id} className="space-y-1 border-t pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="font-medium break-words">{kind.name}</h4>
+            {owner && draft?.kind.id !== kind.id && (
+              <div className="flex gap-1">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  aria-label={`Edit ${kind.name}`}
+                  disabled={locked}
+                  onClick={() => openEditor(kind.id)}
+                >
+                  Edit
+                </Button>
+                {customIds?.includes(kind.id) && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Remove ${kind.name}`}
+                    disabled={locked}
+                    onClick={() => openEditor(kind.id, true)}
+                  >
+                    Remove
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+          {owner && draft?.kind.id === kind.id ? (
+            form(draft)
+          ) : (
+            <>
+              <p>
+                Filing:{" "}
+                {kind.file_by === "owner"
+                  ? "Owner"
+                  : kind.file_by === "existing_editors"
+                    ? "Existing Editors"
+                    : "Not available yet"}
+              </p>
+              <p className="whitespace-pre-wrap">
+                {kind.start?.instructions === undefined
+                  ? "Start guidance: Not available yet"
+                  : kind.start.instructions || "No start guidance configured."}
+              </p>
+              <p>
+                Owner landing profile (configured): {describeProfile(kind.land?.owner, unified)}
+              </p>
+              <p>
+                Non-owner landing profile (configured):{" "}
+                {describeProfile(kind.land?.non_owner, unified)}
+              </p>
+            </>
+          )}
+        </div>
+      ))}
+    </>
   );
 }

@@ -6,9 +6,7 @@ import {
   factoryKeys,
   factorySharesKey,
   listFactoryShares,
-  listIdentities,
   type FactorySettings,
-  type FactoryLandingProfile,
 } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
@@ -59,21 +57,13 @@ function Section({
     </section>
   );
 }
-function profile(value: FactoryLandingProfile | null | undefined, unified: boolean) {
-  if (value === undefined) return "Not available yet";
-  if (value === null) return "Not configured; no landing allowance is configured";
-  if (unified) return value.allowed ? "Allowed" : "Not allowed";
-  return `${value.allowed ? "Allowed" : "Not allowed"}; configured requirements: ${value.requires.join(", ")}`;
-}
-
-/** Existing settings plus bounded roster/share pages; never a resolved policy engine. */
+/** Existing settings plus bounded share pages; never a resolved policy engine. */
 export function FactoryRulesOverview({
   projectId,
   settings,
   owner,
   active,
   onMandate,
-  onTeam,
   onStages,
   onShare,
   onSettings,
@@ -84,7 +74,6 @@ export function FactoryRulesOverview({
   owner: boolean;
   active: boolean;
   onMandate: () => void;
-  onTeam: () => void;
   onStages?: () => void;
   onShare: () => void;
   onSettings?: () => void;
@@ -107,7 +96,6 @@ export function FactoryRulesOverview({
     initialData: null,
     gcTime: Infinity,
   });
-  const identitiesKey = [...factoryKeys.identities(projectId), "rules"] as const;
   const manage = settings.permission_level >= LEVEL_MANAGE;
   const pendingProposals = usePendingMandateProposals(
     projectId,
@@ -120,44 +108,24 @@ export function FactoryRulesOverview({
     () => client.getQueryState(factoryKeys.identities(projectId))?.error,
     () => undefined,
   );
-  async function read<T>(fetch: () => Promise<T>, sharing = false): Promise<T> {
-    try {
-      return await fetch();
-    } catch (error) {
-      if (!sharing && denied(error)) client.setQueryData(refusalKey, true);
-      throw error;
-    }
-  }
   const options = {
     retry: false,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   } as const;
-  const identities = useInfiniteQuery({
-    ...options,
-    queryKey: identitiesKey,
-    queryFn:
-      active && !refusal.data
-        ? ({ pageParam, signal }) =>
-            read(() => listIdentities(projectId, { after: pageParam, signal }))
-        : skipToken,
-    initialPageParam: null as string | null,
-    getNextPageParam: (page, _pages, _last, cursors) =>
-      page.next_cursor && !cursors.includes(page.next_cursor) ? page.next_cursor : undefined,
-  });
   const shares = useInfiniteQuery({
     ...options,
     queryKey: factorySharesKey(projectId),
     queryFn:
       active && manage && !refusal.data && !sharesRefusal.data
-        ? ({ pageParam }) => read(() => listFactoryShares(projectId, pageParam), true)
+        ? ({ pageParam }) => listFactoryShares(projectId, pageParam)
         : skipToken,
     initialPageParam: null as string | null,
     getNextPageParam: (page, _pages, _last, cursors) =>
       page.next_cursor && !cursors.includes(page.next_cursor) ? page.next_cursor : undefined,
   });
-  const refused = refusal.data || denied(identities.error) || denied(teamError);
+  const refused = refusal.data || denied(teamError);
   const shareUnsupported = manage && sharingUnsupported(shares.error);
   const shareDenied = manage && denied(shares.error) && !shareUnsupported;
   useEffect(() => {
@@ -179,18 +147,9 @@ export function FactoryRulesOverview({
     return active ? (
       <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
-  const pages = identities.isError ? [] : (identities.data?.pages ?? []);
-  const roles = [
-    ...new Map(pages.flatMap((page) => page.data).map((role) => [role.id, role])).values(),
-  ];
   const sharedPeople = new Set(
     shares.data?.pages.flatMap((page) => page.data.map((share) => share.user_id)),
   ).size;
-  const head = pages[0];
-  const name = (id: string) => roles.find((role) => role.id === id)?.name ?? id;
-  const reviewers =
-    head?.reviewer_identity_ids ??
-    (head?.reviewer_identity_id ? [head.reviewer_identity_id] : undefined);
   const work =
     settings.work_rules?.format === 1 || settings.work_rules?.format === 2
       ? settings.work_rules
@@ -282,15 +241,6 @@ export function FactoryRulesOverview({
             Configured values only. This view does not calculate filing permissions, landing
             decisions or the effective sign-off policy for a ticket.
           </p>
-          {owner && work && !settings.work_rules_error && (
-            <FactoryWorkRulesEditor
-              key={projectId}
-              projectId={projectId}
-              rules={work}
-              unified={approvals !== undefined}
-              active={active && selected === "kinds"}
-            />
-          )}
           {!work ? (
             <p>
               {settings.work_rules_error
@@ -300,31 +250,16 @@ export function FactoryRulesOverview({
                 : "Work rules are not available on this server."}
             </p>
           ) : (
-            work.kinds.map((kind) => (
-              <div key={kind.id} className="space-y-1 border-t pt-3">
-                <h4 className="font-medium">
-                  {kind.name} <span className="font-normal text-muted-foreground">({kind.id})</span>
-                </h4>
-                <p>
-                  Filing:{" "}
-                  {kind.file_by === "owner"
-                    ? "Owner"
-                    : kind.file_by === "existing_editors"
-                      ? "Existing Editors"
-                      : "Not available yet"}
-                </p>
-                <p className="whitespace-pre-wrap">
-                  {kind.start?.instructions === undefined
-                    ? "Start guidance: Not available yet"
-                    : kind.start.instructions || "No start guidance configured."}
-                </p>
-                <p>Owner landing profile (configured): {profile(kind.land?.owner, !!approvals)}</p>
-                <p>
-                  Non-owner landing profile (configured):{" "}
-                  {profile(kind.land?.non_owner, !!approvals)}
-                </p>
-              </div>
-            ))
+            <FactoryWorkRulesEditor
+              key={projectId + String(owner)}
+              projectId={projectId}
+              rules={work}
+              owner={owner && !settings.work_rules_error}
+              customIds={settings.custom_kind_ids}
+              limitReached={settings.kind_limit_reached}
+              unified={approvals !== undefined}
+              active={active && selected === "kinds"}
+            />
           )}
         </Section>
       </div>
@@ -346,68 +281,6 @@ export function FactoryRulesOverview({
             Effective sign-off policy: Not available yet. Check the ticket for current requirements.
           </p>
         )}
-        <Section
-          title="Reviewers, roles and routing"
-          edit={manage ? { label: "Edit team and routing", open: onTeam } : undefined}
-        >
-          {identities.isError ? (
-            <p role="status">
-              Roles are not available.{" "}
-              <Button variant="outline" size="sm" onClick={() => void identities.refetch()}>
-                Retry roles
-              </Button>
-            </p>
-          ) : identities.isPending ? (
-            <p role="status">Loading roles…</p>
-          ) : (
-            <>
-              <p>Loaded roles only; additional pages may contain more names.</p>
-              <ul className="list-inside list-disc">
-                {roles.map((role) => (
-                  <li key={role.id}>
-                    {role.name}
-                    {role.is_lead ? " · Lead" : ""}
-                    {role.retired ? " · Retired" : ""}
-                  </li>
-                ))}
-              </ul>
-              <p>
-                Router:{" "}
-                {head?.router_identity_id === undefined
-                  ? "Not available yet"
-                  : head.router_identity_id === null
-                    ? "Not configured"
-                    : name(head.router_identity_id)}
-              </p>
-              <p>
-                Ordered reviewers:{" "}
-                {reviewers
-                  ? reviewers.map(name).join(" → ") || "None configured"
-                  : head?.reviewer_identity_id === null
-                    ? "None configured"
-                    : "Not available yet"}
-              </p>
-              {identities.hasNextPage && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={!active || identities.isFetching}
-                  onClick={() => void identities.fetchNextPage()}
-                >
-                  Load more roles
-                </Button>
-              )}
-            </>
-          )}
-          <p className="text-muted-foreground">
-            Full role instructions stay in Team. Owners and Managers can change reviewers.
-          </p>
-          {!manage && (
-            <Button variant="outline" size="sm" onClick={onTeam}>
-              Open Team
-            </Button>
-          )}
-        </Section>
       </div>
       <div hidden={selected !== "people"} className="space-y-4">
         <Section
