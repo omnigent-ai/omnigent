@@ -41,6 +41,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { loadOnce } from "@/lib/loadOnce";
 import { isArcaHost, readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
 import { navigatesAgentBrowser } from "@/components/BrowserPane/agentTools/actionKinds";
+import { actionData } from "@/components/BrowserPane/agentTools/actionData";
 import {
   AGENT_ACTION_EXPIRED_ERROR,
   agentActionDeadlineBeforeClaim,
@@ -341,6 +342,8 @@ export async function runOnMacChrome(
         action === "click" || action === "type" ? { ...modelArgs, provenance } : modelArgs;
       // No session host for a newer desktop: nothing of it applies on the Mac, and nothing is
       // remembered from it.
+      // An older desktop gets the session's host, but nothing is remembered from what the Mac
+      // opened either: its localhost is the Mac's, which says nothing of the session's host.
       result = legacyHost
         ? await dispatch(
             sessionId,
@@ -348,7 +351,7 @@ export async function runOnMacChrome(
             sent,
             macDesktop,
             legacyHost.sourceHostId,
-            legacyHost.rememberedHostId,
+            null,
             legacyHost.sourceIsManagedHost,
             readHostOptions,
           )
@@ -363,16 +366,9 @@ export async function runOnMacChrome(
       if (!r?.ok) {
         result = { ok: false, error: r?.error ?? `${action} failed` };
       } else {
-        let data: unknown = null;
-        try {
-          data = r.result ? JSON.parse(r.result) : null;
-        } catch {
-          data = null;
-        }
-        result =
-          data && typeof data === "object" && !Array.isArray(data)
-            ? { ok: true, data: data as Record<string, unknown> }
-            : { ok: true };
+        // Shaped as the embedded browser's results are.
+        const data = actionData(r.result);
+        result = data ? { ok: true, data } : { ok: true };
       }
     }
     const notice = [...notices].join(" ");

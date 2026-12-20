@@ -186,6 +186,37 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     assert.equal(navigations(), 1);
   });
 
+  it("reports a history step only once the tab is at its entry, or a reload's new page, and loaded", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    await agent("s1", "navigate", { url: "https://second.example/" });
+    const [browser] = browsers;
+    // Chrome takes the commands, and the tab stays where it was.
+    browser.ignoreHistory = true;
+    for (const action of ["go_back", "reload"]) {
+      // oxlint-disable-next-line no-await-in-loop -- one step at a time
+      const stayed = await agent("s1", "perform", { action });
+      assert.deepEqual(
+        stayed,
+        { ok: false, error: "the page stayed where it was; take a snapshot to see where it is" },
+        action,
+      );
+    }
+    browser.ignoreHistory = false;
+    const back = await agent("s1", "perform", { action: "go_back" });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(JSON.parse(back.result).url, "https://public.example/");
+    assert.equal((await agent("s1", "perform", { action: "reload" })).ok, true);
+    // A load that never finishes isn't a step that happened.
+    browser.hangLoads = true;
+    const slow = await agent("s1", "perform", { action: "reload", deadlineAt: Date.now() + 1500 });
+    assert.deepEqual(slow, {
+      ok: false,
+      error: "the page didn't finish loading in time; take a snapshot to see where it is",
+    });
+  });
+
   it("brings the session's tab to the front only when it is hidden, as a hidden tab is throttled", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
@@ -1061,7 +1092,7 @@ describe("macChrome agent — the Mac's own loopback, for any session", () => {
     assert.equal(opened.ok, true, JSON.stringify(opened));
   });
 
-  it("lets an agent tab's page fetch 127.0.0.1:65151 and a name that resolves only to loopback", async () => {
+  it("lets an agent tab's page and its worker fetch the Mac's loopback, by address or by a name that resolves only to it", async () => {
     const { agent, allow, browsers } = setup({ resolveHost });
     await allow("s1");
     await agent("s1", "navigate", { url: "https://public.example/", ...remote });
@@ -1079,6 +1110,13 @@ describe("macChrome agent — the Mac's own loopback, for any session", () => {
     // Its response from the Mac's loopback leaves the page readable.
     const snapshot = await agent("s1", "perform", { action: "snapshot", ...remote });
     assert.equal(snapshot.ok, true);
+    // Its worker's too, and no other private address.
+    announceWorker(browser, "SW", { url: "https://public.example/sw.js" });
+    await tick();
+    await tick();
+    const ask = async (url) => (await browser.request("SW-T", url, { sessionId: "SW" })).method;
+    assert.equal(await ask("http://127.0.0.1:65151/probe"), "Fetch.continueRequest");
+    assert.equal(await ask("http://192.168.1.1/"), "Fetch.failRequest");
   });
 
   it("refuses other private and metadata addresses, and names that resolve to them", async () => {
@@ -1102,19 +1140,6 @@ describe("macChrome agent — the Mac's own loopback, for any session", () => {
       assert.equal((await browser.request(tab.targetId, url)).method, "Fetch.failRequest", url);
     }
     assert.equal(browser.sent.filter((m) => m.method === "Page.navigate").length, 1);
-  });
-
-  it("lets a page's worker reach the Mac's loopback, but no other private address", async () => {
-    const { agent, allow, browsers } = setup({ resolveHost });
-    await allow("s1");
-    await agent("s1", "navigate", { url: "https://public.example/", ...remote });
-    const [browser] = browsers;
-    announceWorker(browser, "SW", { url: "https://public.example/sw.js" });
-    await tick();
-    await tick();
-    const ask = async (url) => (await browser.request("SW-T", url, { sessionId: "SW" })).method;
-    assert.equal(await ask("http://127.0.0.1:65151/probe"), "Fetch.continueRequest");
-    assert.equal(await ask("http://192.168.1.1/"), "Fetch.failRequest");
   });
 
   it("refuses a history move to a private address before Chrome loads it", async () => {
@@ -1207,6 +1232,33 @@ describe("macChrome agent — page data only from a document the agent may read"
         `${name}: ${JSON.stringify(result)}`,
       );
     }
+  });
+
+  it("withholds what a read found when the page changed more than once during it", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const read = (navigations) => {
+      browser.evaluate = (expression, page) => {
+        // The snapshot's script, during which the page goes elsewhere.
+        if (expression.includes("__omni_snapshot_id__")) {
+          for (const url of navigations) browser.navigateTo(page, url);
+        }
+        return { result: { type: "string", value: JSON.stringify({ tree: SECRET }) } };
+      };
+      return agent("s1", "perform", { action: "snapshot" });
+    };
+    // Once: the documents before and after are both checked, and readable.
+    const once = await read(["https://second.example/"]);
+    assert.equal(once.ok, true, JSON.stringify(once));
+    // Twice: the one in between was never checked.
+    const twice = await read(["https://public.example/a", "https://second.example/b"]);
+    assert.deepEqual(twice, {
+      ok: false,
+      error:
+        "the page changed more than once while the action read it; take a snapshot to see where it is",
+    });
   });
 
   it("refuses a history move that loads a withheld page, naming nothing of it", async () => {
@@ -1419,6 +1471,36 @@ describe("macChrome agent — a step's guard, checked as each command goes out",
     assert.equal(sentOf(browsers[0], "Target.createTarget").length, before);
   });
 
+  it("still lets go of a key the step pressed when it's revoked mid-input, and presses nothing more", async () => {
+    const { agent, allow, invoke, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const shiftDown = (params) => params.type === "rawKeyDown" && params.key === "Shift";
+    const release = browser.holdNext("Input.dispatchKeyEvent", shiftDown);
+    const pending = agent("s1", "perform", { action: "press_key", params: { key: "Shift+a" } });
+    await until(() => !browser.held.has("Input.dispatchKeyEvent"));
+    await revoke(invoke);
+    const before = browser.sent.length;
+    release();
+    assert.deepEqual(await pending, { ok: false, error: NO_CONSENT });
+    const after = browser.sent.slice(before).filter((m) => m.method.startsWith("Input."));
+    assert.ok(
+      after.some((m) => m.params.type === "keyUp" && m.params.key === "Shift"),
+      JSON.stringify(after.map((m) => m.params)),
+    );
+    assert.equal(
+      after.some((m) => m.params.key === "a" && m.params.type !== "keyUp"),
+      false,
+      "the key itself is never pressed",
+    );
+    // A release of what the step never pressed is still refused.
+    assert.equal(
+      after.filter((m) => m.params.type === "keyUp" && m.params.key !== "Shift").length,
+      0,
+    );
+  });
+
   // Every DevTools method name in the agent's code, read from its source (an event's name too:
   // Chrome sends those, so checking them changes nothing).
   const SOURCES = [
@@ -1462,6 +1544,7 @@ describe("macChrome agent — a step's guard, checked as each command goes out",
         "Page.getNavigationHistory",
         "Page.handleJavaScriptDialog",
         "Runtime.enable",
+        "Runtime.releaseObjectGroup",
         "ServiceWorker.enable",
         "ServiceWorker.stopAllWorkers",
         "ServiceWorker.stopWorker",

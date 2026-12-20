@@ -235,7 +235,11 @@ server or the host. The Mac needs the desktop app and Google Chrome in
   session runs on, so sign-in checks that call a local agent (such as Okta
   FastPass) work. They never open other private or metadata addresses, or names
   that resolve to them. Once the agent has used a tab, that tab's rule holds for
-  your own browsing in it too, and the tab says when it blocked a page.
+  your own browsing in it too, and the tab says when it blocked a page. The
+  Mac's Chrome grants Chrome's own loopback permission to every page in it, your
+  own included, since Chrome would otherwise refuse public pages the Mac's
+  loopback; its checks for other private addresses stay on. Answers you gave
+  before this rule stay valid: a session you allowed isn't asked again.
   Agents with a limited network, and a session you share with others, always use
   the app's own browser.
 - **Whose Chrome.** Only the session's owner sees it: anyone else, or a desktop

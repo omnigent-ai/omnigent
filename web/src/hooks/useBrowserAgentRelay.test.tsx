@@ -433,12 +433,19 @@ describe("useBrowserAgentRelay — action dispatch", () => {
     },
     // On Mac Chrome, localhost is the Mac's own: nothing of the session's host is remembered.
     { name: "on Mac Chrome", response: { ok: true }, remembersHost: false, onMacChrome: true },
+    // An older desktop's Mac Chrome (no loopbackAnyHost) opens the Mac's localhost as well.
+    {
+      name: "on an older desktop's Mac Chrome",
+      response: { ok: true },
+      remembersHost: false,
+      onMacChrome: "older",
+    },
   ])("isolates preview identity: $name", async ({ response, remembersHost, onMacChrome }) => {
     // The Mac Chrome suite's device: this desktop's id is read once per page.
     const device = "mac-11111111-2222-3333-4444-555555555555";
     const macChrome = {
       version: 1,
-      loopbackAnyHost: true,
+      loopbackAnyHost: onMacChrome === "older" ? undefined : true,
       deviceId: vi.fn().mockResolvedValue(device),
       consent: vi.fn().mockResolvedValue(true),
       agent: vi.fn().mockResolvedValue(response),
@@ -478,7 +485,16 @@ describe("useBrowserAgentRelay — action dispatch", () => {
       expect(macChrome.agent).toHaveBeenCalledWith(
         expect.objectContaining({ op: "navigate", url: "http://localhost:5173" }),
       );
-      expect(macChrome.agent.mock.calls[0][0]).not.toHaveProperty("hostOptions");
+      const [request] = macChrome.agent.mock.calls[0];
+      if (onMacChrome === "older") {
+        // It gets the session's host, the remembered one included, as before.
+        expect(request.hostOptions).toMatchObject({
+          sourceHostId: expect.any(String),
+          rememberedHostId: "remembered-host-a",
+        });
+      } else {
+        expect(request).not.toHaveProperty("hostOptions");
+      }
       expect({ ...localStorage }).toEqual(storageBefore);
       return;
     }
@@ -1255,27 +1271,6 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     });
   });
 
-  it("opens the Mac's localhost for a remote host's session, sending main nothing of its host", async () => {
-    getSessionSlim.mockImplementation(async (id: string) => ({
-      id,
-      hostId: "devbox-host",
-      parentSessionId: null,
-    }));
-    const { macChrome } = installMacChrome(true);
-    authenticatedFetch
-      .mockResolvedValueOnce(WON)
-      .mockResolvedValue(jsonResponse({ resolved: true }));
-    await runAction(macEvent("navigate", { url: "http://localhost:3000/" }, DEVICE));
-    expect(macChrome.agent).toHaveBeenCalledTimes(1);
-    const [request] = macChrome.agent.mock.calls.map((call) => call[0]);
-    expect(request).toMatchObject({ op: "navigate", url: "http://localhost:3000/" });
-    expect(request).not.toHaveProperty("hostOptions");
-    expect(postedResult().result).toEqual({
-      ok: true,
-      data: { final_url: "http://localhost:3000/" },
-    });
-  });
-
   it("keeps sending the session's host to an older desktop, which decides localhost by it", async () => {
     getSessionSlim.mockImplementation(async (id: string) => ({
       id,
@@ -1546,6 +1541,37 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     });
   });
 
+  it.each([
+    { action: "hover", args: { ref: 1 }, answer: '{"ok":true}', expected: { ok: true } },
+    {
+      action: "scroll",
+      args: { direction: "down" },
+      answer: '{"ok":true,"scroll_y":40,"at_end":false}',
+      expected: { ok: true, data: { scroll_y: 40, at_end: false } },
+    },
+  ])(
+    "shapes $action's result as the embedded browser does",
+    async ({ action, args, answer, expected }) => {
+      const { macChrome } = installMacChrome(true, { ok: true, result: answer });
+      getSessionSlim.mockImplementation(async (id: string) => ({
+        id,
+        hostId: null,
+        parentSessionId: null,
+        labels: { "omnigent.browser_agent_tools": "on" },
+      }));
+      authenticatedFetch
+        .mockResolvedValueOnce(WON)
+        .mockResolvedValue(jsonResponse({ resolved: true }));
+      await runAction(macEvent(action, args, DEVICE, `baction_shape_${action}`), {
+        source: `conv_shape_${action}`,
+      });
+      expect(macChrome.agent).toHaveBeenCalledWith(
+        expect.objectContaining({ op: "perform", action }),
+      );
+      expect(postedResult().result).toEqual(expected);
+    },
+  );
+
   it("sends the lease and the user with each call, and tells listeners first", async () => {
     const { macChrome } = installMacChrome(true);
     const heard: string[] = [];
@@ -1589,15 +1615,25 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
   });
 
   it("holds the Mac's Chrome to the window's advanced-tools switch, as the embedded browser is", async () => {
+    // A session started with the advanced tools, so only the window's switch can refuse it.
+    writeBrowserAgentToolsEnabled(false);
     const { macChrome } = installMacChrome(true);
+    getSessionSlim.mockImplementation(async (id: string) => ({
+      id,
+      hostId: null,
+      parentSessionId: null,
+      labels: { "omnigent.browser_agent_tools": "on" },
+    }));
     authenticatedFetch
       .mockResolvedValueOnce(WON)
       .mockResolvedValue(jsonResponse({ resolved: true }));
-    await runAction(macEvent("drag", { from: "#a", to: "#b" }, DEVICE, "baction_drag"));
+    await runAction(macEvent("hover", { ref: 1 }, DEVICE, "baction_switch_off"), {
+      source: "conv_switch_off_at_start",
+    });
     expect(macChrome.agent).not.toHaveBeenCalled();
     const { result } = postedResult() as { result: { ok: boolean; error?: string } };
     expect(result.ok).toBe(false);
-    expect(result.error).toBeTruthy();
+    expect(result.error).toContain("browser_hover is turned off");
   });
 
   it("runs no advanced action on the Mac's Chrome when the switch goes off during its tools lookup", async () => {

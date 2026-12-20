@@ -39,13 +39,51 @@ const UNCHECKED_METHODS = new Set([
   "ServiceWorker.enable",
   "ServiceWorker.stopAllWorkers",
   "ServiceWorker.stopWorker",
+  // Letting go of the step's own handles in the page.
+  "Runtime.releaseObjectGroup",
 ]);
 
 class StepRefusal extends Error {}
 
 /** Run `fn` as one step: `refusal()` says why its next side effect may not go out, or null. */
 function runStep(refusal, fn) {
-  return steps.run({ refusal }, fn);
+  return steps.run({ refusal, held: new Set() }, fn);
+}
+
+// What a command of the step starts holding on the page (a key or button down, an
+// interception on), and what one lets go of. A release still goes out once the step may not
+// act, but only of what this step itself pressed or turned on: a revoke mid-input mustn't
+// leave a key or button down, or the page intercepting.
+function holdStartedBy(method, params) {
+  const type = params?.type;
+  if (method === "Input.dispatchKeyEvent" && (type === "keyDown" || type === "rawKeyDown")) {
+    return `key:${params.code || params.key}`;
+  }
+  if (method === "Input.dispatchMouseEvent" && type === "mousePressed" && params?.button) {
+    return `mouse:${params.button}`;
+  }
+  if (method === "Input.setInterceptDrags" && params?.enabled === true) return "drags";
+  if (method === "Page.setInterceptFileChooserDialog" && params?.enabled === true) {
+    return "file-chooser";
+  }
+  return null;
+}
+
+function holdEndedBy(method, params) {
+  const type = params?.type;
+  if (method === "Input.dispatchKeyEvent" && type === "keyUp") {
+    return `key:${params.code || params.key}`;
+  }
+  if (method === "Input.dispatchMouseEvent" && type === "mouseReleased" && params?.button) {
+    return `mouse:${params.button}`;
+  }
+  // A drag the page started with interception on ends by cancelling it, never by dropping.
+  if (method === "Input.dispatchDragEvent" && type === "dragCancel") return "drags";
+  if (method === "Input.setInterceptDrags" && params?.enabled === false) return "drags";
+  if (method === "Page.setInterceptFileChooserDialog" && params?.enabled === false) {
+    return "file-chooser";
+  }
+  return null;
 }
 
 /** Run `fn` outside any step, for work a step only set off (a viewer following its tab). */
@@ -54,10 +92,15 @@ function outsideStep(fn) {
 }
 
 /** Why the current step may not send `method` now, or null (outside a step, always null). */
-function stepRefusal(method) {
+function stepRefusal(method, params) {
   const step = steps.getStore();
   if (!step || UNCHECKED_METHODS.has(method)) return null;
-  return step.refusal();
+  const released = holdEndedBy(method, params);
+  if (released && step.held.has(released)) return null;
+  const refused = step.refusal();
+  const held = refused ? null : holdStartedBy(method, params);
+  if (held) step.held.add(held);
+  return refused;
 }
 
 module.exports = { StepRefusal, UNCHECKED_METHODS, outsideStep, runStep, stepRefusal };

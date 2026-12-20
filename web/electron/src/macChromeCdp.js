@@ -25,12 +25,15 @@ class CdpError extends Error {
   }
 }
 
-// Listener faults must not stop the reader, the other listeners or the lifecycle that emitted them.
+// Listener faults must not stop the reader, the other listeners or the lifecycle that emitted
+// them: each listener is called on its own (a once listener's wrapper still removes it).
 function emitSafely(emitter, event, ...args) {
-  try {
-    emitter.emit(event, ...args);
-  } catch {
-    /* a listener's own bug */
+  for (const listener of emitter.rawListeners(event)) {
+    try {
+      listener.apply(emitter, args);
+    } catch {
+      /* a listener's own bug */
+    }
   }
 }
 
@@ -56,7 +59,11 @@ function createPipeTransport({
   const deliver = (text) => {
     for (const listener of messageListeners) {
       if (closed) return;
-      listener(text);
+      try {
+        listener(text);
+      } catch {
+        /* a listener's own bug: the others still hear it */
+      }
     }
   };
   const finish = (reason) => {
@@ -230,7 +237,7 @@ class CdpConnection extends EventEmitter {
       return Promise.reject(new Error(`DevTools connection closed: ${this.closeReason}`));
     }
     // An agent step's side effect goes out only while the step may still act (macChromeStep.js).
-    const refused = stepRefusal(method);
+    const refused = stepRefusal(method, params);
     if (refused) return Promise.reject(new StepRefusal(refused));
     const id = this.nextId++;
     const message = { id, method, params };
