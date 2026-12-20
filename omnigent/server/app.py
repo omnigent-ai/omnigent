@@ -77,6 +77,7 @@ from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.background import OwnedProjects
 from omnigent.factory.board_scan import BoardScanDelivery
+from omnigent.factory.home_router import home_space_router_session
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -169,6 +170,7 @@ from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvi
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
+from omnigent.server.routes.chrome_browser_desktop import create_chrome_browser_desktop_router
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -4003,6 +4005,8 @@ def create_app(
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
+    # Read by the Lead's home_space_set tool to check a Space before linking it.
+    app.state.space_store = space_store
     app.state.spaces_available = lambda: (
         space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
     )
@@ -5744,6 +5748,25 @@ def create_app(
         prefix="/v1",
         tags=["chrome-browser"],
     )
+    app.include_router(
+        create_chrome_browser_desktop_router(
+            conversation_store=conversation_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ),
+        prefix="/v1",
+        tags=["chrome-browser"],
+    )
+    # Inside the auth and project middlewares added later, so identity and project
+    # shares are in place; inert while chrome_browser is off.
+    from omnigent.server.routes._mac_chrome_input import ForeignSessionWriteMiddleware
+
+    app.add_middleware(
+        ForeignSessionWriteMiddleware,
+        auth_provider=auth_provider,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER):
         app.include_router(
             create_chrome_browser_attach_router(
@@ -5890,6 +5913,14 @@ def create_app(
                 space_store, resolved_space_access, enabled=app.state.spaces_available
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
+
+        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+            # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
+            factory_runtime = getattr(app.state, "factory", None)
+            if factory_runtime is None or not app.state.spaces_available():
+                return None
+            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+
         app.include_router(
             spaces.create_spaces_router(
                 space_store,
@@ -5900,6 +5931,7 @@ def create_app(
                 space_ownership=space_ownership,
                 user_invalidations=app.state.space_socket_invalidations,
                 owner_cache_single_process=owner_cache_single_process,
+                home_router=_home_router,
             ),
             prefix="/v1",
             tags=["spaces"],

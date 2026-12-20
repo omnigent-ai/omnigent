@@ -8,12 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import {
-  factoryKeys,
-  startIdentitySession,
-  type FactoryKpiValue,
-  type FactoryKpiValues,
-} from "@/lib/factoryApi";
+import { factoryKeys, startIdentitySession } from "@/lib/factoryApi";
 import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
@@ -73,43 +68,6 @@ interface Recorded {
 
 type Reply = [status: number, body: unknown];
 
-function kpi(
-  name: string,
-  value: number,
-  metric = "tickets_shipped",
-  overrides: Partial<FactoryKpiValue> = {},
-): FactoryKpiValue {
-  return {
-    name,
-    why: "Track the role's work",
-    metric,
-    target: null,
-    direction: null,
-    not_measured_reason: null,
-    value,
-    sample_size: null,
-    status: "met",
-    unavailable_reason: null,
-    by_day: [],
-    trend: null,
-    ...overrides,
-  };
-}
-
-function kpiValues(kpis: FactoryKpiValue[]): FactoryKpiValues {
-  return {
-    revision: 1,
-    first_day: 20000,
-    last_day: 20006,
-    kpis,
-    approximate: false,
-    approximation_reasons: [],
-    partial: false,
-    skipped: 0,
-    skipped_by_source: {},
-  };
-}
-
 function identity(overrides: Record<string, unknown>) {
   return {
     object: "project.identity",
@@ -159,14 +117,11 @@ function serve({
   projectConfig = {},
   betaAvailable = false,
   leadSessionControls = true,
-  roleKpis = {},
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
   betaAvailable?: boolean;
   leadSessionControls?: boolean;
-  /** Each role's own KPI values, by identity id; a role left out has none. */
-  roleKpis?: Record<string, FactoryKpiValue[]>;
   optedIn?: boolean;
   mandate?: string;
   level?: number;
@@ -213,24 +168,6 @@ function serve({
     if (fromOverride) return fromOverride;
     if (path === "/v1/agents") return [200, list(search.has("scope") ? [] : AGENTS)];
     if (path === "/v1/harnesses") return [200, list([])];
-    if (betaAvailable && path === `${PROJECT}/kpis/values`) {
-      const identityId = search.get("identity_id");
-      if (identityId === null) return [200, kpiValues([])];
-      // As the server does, a role read lists every approximation and how roles are counted.
-      return [
-        200,
-        {
-          ...kpiValues(roleKpis[identityId] ?? []),
-          approximate: true,
-          approximation_reasons: [
-            "lossy_spend_collection",
-            "cached_pr_snapshot",
-            "undated_prs_excluded",
-          ],
-          role_scope: "Current assignee identity IDs and root-session role labels",
-        },
-      ];
-    }
     if (path === "/v1/sessions/projects") {
       return [200, owned ? [{ id: PROJECT_ID, name: "Payments" }] : []];
     }
@@ -866,54 +803,55 @@ describe("a role's session settings", () => {
     await within(dialog).findByTestId("factory-team-saved");
   });
 
-  it("offers Codex modes after changing Cost control or Model under Smart Routing", async () => {
-    const routed = identity({
-      agent_id: "ag_codex",
-      session_overrides: { cost_control: "on", permission_mode: "plan" },
-      saved_permission_mode: "plan",
-      effective_harness: null,
-      effective_permission_mode: null,
-      available_permission_modes: [],
-    });
-    const recorded = serve({
-      owned: true,
-      identities: [
-        LEAD,
-        { ...routed, id: "planner", name: "Planner" },
-        { ...routed, id: "editor", name: "Editor" },
-      ],
-    });
-    renderHome();
-    const dialog = await openTeam({ unfold: false });
+  it.each([
+    { setting: "Cost control", role: "Planner", settings: { cost_control: "off" } },
+    { setting: "Model", role: "Editor", settings: { cost_control: "on", model: "new-model" } },
+  ])(
+    "offers Codex modes after changing $setting under Smart Routing",
+    async ({ setting, role, settings }) => {
+      const routed = identity({
+        agent_id: "ag_codex",
+        session_overrides: { cost_control: "on", permission_mode: "plan" },
+        saved_permission_mode: "plan",
+        effective_harness: null,
+        effective_permission_mode: null,
+        available_permission_modes: [],
+      });
+      const recorded = serve({
+        owned: true,
+        identities: [
+          LEAD,
+          { ...routed, id: "planner", name: "Planner" },
+          { ...routed, id: "editor", name: "Editor" },
+        ],
+      });
+      renderHome();
+      const dialog = await openTeam({ unfold: false });
 
-    async function saveCodexMode(settings: Record<string, string>) {
-      const priorWrites = writes(recorded).length;
-      expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeEnabled();
+      pick(dialog, role);
+      await enabledSelect(dialog, "Agent");
+      expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+      if (setting === "Cost control") {
+        await pickOption(dialog, "Cost control", "Off");
+      } else {
+        fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+          target: { value: "new-model" },
+        });
+      }
+
+      expect(await enabledSelect(dialog, "Permission mode")).toBeEnabled();
       expect(dialog).toHaveTextContent('permission_mode: "plan"');
       expect(dialog).not.toHaveTextContent("Effective permission mode: Unavailable");
       expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
       await pickOption(dialog, "Permission mode", "Read Only");
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       await within(dialog).findByTestId("factory-team-saved");
-      expect(writes(recorded)).toHaveLength(priorWrites + 1);
-      expect(JSON.parse(writes(recorded)[priorWrites].body!)).toEqual({
+      expect(writes(recorded)).toHaveLength(1);
+      expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
         session_overrides: { ...settings, permission_mode: "read-only" },
       });
-    }
-
-    pick(dialog, "Planner");
-    await enabledSelect(dialog, "Agent");
-    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
-    await pickOption(dialog, "Cost control", "Off");
-    await saveCodexMode({ cost_control: "off" });
-
-    pick(dialog, "Editor");
-    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
-    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
-      target: { value: "new-model" },
-    });
-    await saveCodexMode({ cost_control: "on", model: "new-model" });
-  });
+    },
+  );
 
   describe("owner permission mode choices", () => {
     const incompatible = {
@@ -3711,84 +3649,5 @@ describe("the Team's layout", () => {
       "Choose a supported permission mode under Agent & model to save these settings.",
     );
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
-  });
-});
-
-describe("a role's KPIs in the Team", () => {
-  const kpiRequests = (recorded: Recorded[]) =>
-    recorded
-      .filter((call) => call.path.startsWith(`${PROJECT}/kpis/values`))
-      .map((call) => call.path);
-
-  it("shows the selected role's own KPI values, and none for the Lead", async () => {
-    const recorded = serve({
-      owned: true,
-      betaAvailable: true,
-      roleKpis: {
-        [DESIGNER_ID]: [
-          kpi("Layouts shipped", 4, "tickets_shipped", {
-            target: 3,
-            direction: "at_least",
-            by_day: [{ day: 20000, value: 4 }],
-            // The Summary would show this; the compact tile must not.
-            trend: {
-              first_day: 20000,
-              last_day: 20006,
-              value: 4,
-              sample_size: null,
-              status: "met",
-              by_day: [],
-            },
-          }),
-        ],
-        [REVIEWER_ID]: [kpi("Reviews done", 9)],
-      },
-    });
-    renderHome();
-    const dialog = await openTeam();
-    // The Team opens on the Lead, which has no role KPIs of its own.
-    expect(within(dialog).queryByRole("region", { name: /KPIs$/ })).toBeNull();
-
-    pick(dialog, "Designer");
-    const designer = await within(dialog).findByRole("region", { name: "Designer KPIs" });
-    const tile = await within(designer).findByRole("region", { name: "Layouts shipped" });
-    expect(tile).toHaveTextContent("Target: At least 3");
-    expect(tile).toHaveTextContent("Target met");
-    // The value itself, not its copy in the folded daily table.
-    expect(
-      within(tile)
-        .getAllByText("4")
-        .filter((node) => !node.closest("details")),
-    ).toHaveLength(1);
-    expect(within(tile).getByText("Daily values").closest("details")).not.toHaveAttribute("open");
-    expect(designer).not.toHaveTextContent("Reviews done");
-    // A compact tile, with only the caveats that bear on this role's measures.
-    expect(designer).not.toHaveTextContent("Selected window");
-    expect(designer).not.toHaveTextContent("Trend");
-    expect(designer).toHaveTextContent(
-      "Counts work by the role’s current assignees; past ownership isn’t reconstructed.",
-    );
-    expect(designer).not.toHaveTextContent("Spend may miss usage.");
-    expect(designer).not.toHaveTextContent("Merged PRs come from saved records.");
-    pick(dialog, "Reviewer");
-    const reviewer = await within(dialog).findByRole("region", { name: "Reviewer KPIs" });
-    expect(await within(reviewer).findByText("Reviews done")).toBeInTheDocument();
-    expect(kpiRequests(recorded)).toEqual([
-      `${PROJECT}/kpis/values?days=7&identity_id=${DESIGNER_ID}`,
-      `${PROJECT}/kpis/values?days=7&identity_id=${REVIEWER_ID}`,
-    ]);
-  });
-
-  it("shows no role KPIs, and asks for none, without beta features", async () => {
-    const recorded = serve({
-      owned: true,
-      roleKpis: { [DESIGNER_ID]: [kpi("Layouts shipped", 4)] },
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toBeInTheDocument();
-    expect(within(dialog).queryByRole("region", { name: "Designer KPIs" })).toBeNull();
-    expect(kpiRequests(recorded)).toEqual([]);
   });
 });

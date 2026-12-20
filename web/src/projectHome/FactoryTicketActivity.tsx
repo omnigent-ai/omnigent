@@ -29,6 +29,10 @@ import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
+import {
+  useLoadedTicketPullRequests,
+  type LoadedTicketPullRequests,
+} from "./FactoryTicketPullRequests";
 import { rolesBySession, useFactoryIdentities } from "./FactoryTicketRoles";
 import {
   agentNoteFoldKeys,
@@ -122,6 +126,7 @@ export function FactoryTicketActivity({
   scrollRequest?: { position: number; count: number } | null;
 }) {
   const query = useFactoryTicketActivity(projectId, ticketId);
+  const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
   const roleMentions = useMemo(
@@ -297,6 +302,7 @@ export function FactoryTicketActivity({
               roleMentions={roleMentions}
               viewerId={viewerId}
               fileSessionId={fileSessionId}
+              linkedPullRequests={linkedPullRequests}
               current={entry.position === shownTarget}
             />
           );
@@ -344,6 +350,7 @@ function ActivityEntry({
   roleMentions,
   viewerId,
   fileSessionId,
+  linkedPullRequests,
   current,
 }: {
   projectId: string;
@@ -355,6 +362,7 @@ function ActivityEntry({
   roleMentions: readonly RoleMentionForm[];
   viewerId: string | null;
   fileSessionId: string | null;
+  linkedPullRequests: LoadedTicketPullRequests;
   current: boolean;
 }) {
   const body = eventBody(event);
@@ -410,6 +418,7 @@ function ActivityEntry({
           <FoldedTicketMarkdown
             sessionId={fileSessionId}
             projectId={projectId}
+            linkedPullRequests={linkedPullRequests}
             personMentions={personMentions}
             roleMentions={body.includes("@") ? roleMentions : undefined}
           >

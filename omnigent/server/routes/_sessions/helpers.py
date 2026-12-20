@@ -9515,7 +9515,7 @@ def _build_new_item(
         item_data["startup_options"] = {
             key: value
             for key, value in item_data["startup_options"].items()
-            if key not in {"factory_level_cap", "factory_source_session_id"}
+            if key not in {"factory_level_cap", "factory_source_session_id", "factory_delivery"}
         }
 
     if body.type == "terminal_command":
@@ -12475,7 +12475,9 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
     from omnigent.stores.conversation_store import (
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
         STUCK_LABEL_KEY,
         STUCK_NOTIFIED_LABEL_KEY,
     )
@@ -12486,6 +12488,18 @@ def _reject_server_reserved_label_seed(
             if not at_creation:
                 raise OmnigentError("Startup state is server-owned", code=ErrorCode.INVALID_INPUT)
             # Native /clear copies its predecessor's snapshot labels.
+            del labels[key]
+        elif normalized_key.startswith(SERVER_OWNED_LABEL_PREFIX):
+            # The Chrome browser's labels (binding, provenance marks and stamps) are all
+            # server-owned.
+            if not at_creation:
+                raise OmnigentError(
+                    "The Chrome browser's desktop binding is set through its own route"
+                    if key == CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+                    else f"label {key!r} is server-internal and cannot be set by clients",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # A /clear copies the source's labels; the server sets these on a new session.
             del labels[key]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
