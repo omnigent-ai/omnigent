@@ -2315,6 +2315,7 @@ function ProjectFolder({
     shared ? projectId : null,
     expanded,
     shared?.ownerId ?? null,
+    windowConversations,
   );
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
@@ -2346,18 +2347,7 @@ function ProjectFolder({
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
   const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
-  const visibleRows = useMemo(() => {
-    if (!shared) return ownedRows;
-    const byId = new Map(mergedRows.map((row) => [row.id, row]));
-    return sharedRows.sessions.map((row) => {
-      const listed = byId.get(row.id);
-      return {
-        ...(listed && !isFactorySessionSummary(listed) ? listed : row),
-        family: undefined,
-        parent_session_id: null,
-      };
-    });
-  }, [shared, ownedRows, sharedRows, mergedRows]);
+  const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
     // Pins take precedence over live folders.
     return orderSessionFamilies(
@@ -2401,7 +2391,7 @@ function ProjectFolder({
     conversations,
     listScope,
     pageSize,
-    query.hasNextPage,
+    !shared && query.hasNextPage,
     query.fetchNextPage,
     expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
     isListed,
@@ -2562,7 +2552,7 @@ function ProjectFolder({
         </p>
       </div>
     );
-  } else if (query.isError) {
+  } else if (!shared && query.isError) {
     footer = (
       <div className="pl-6">
         <p className={cn(SIDEBAR_ROW, "flex w-full items-center gap-1 text-left text-destructive")}>
@@ -2578,7 +2568,7 @@ function ProjectFolder({
         </p>
       </div>
     );
-  } else if (pageSize === undefined) {
+  } else if (!shared && pageSize === undefined) {
     footer = (
       <InfiniteScrollSentinel
         hasMore={query.hasNextPage}
@@ -2592,7 +2582,7 @@ function ProjectFolder({
   } else if (display.hasMore) {
     footer = (
       <ProjectShowMoreRow
-        loading={query.isFetchingNextPage}
+        loading={!shared && query.isFetchingNextPage}
         marker={hiddenMarker}
         onShowMore={showMore}
         alignTitleWithFamilies={collapsedFamilies !== EVERY_SESSION_FAMILY_COLLAPSED}
@@ -2684,7 +2674,7 @@ function ProjectFolder({
           onProjectAssigned={onProjectAssigned}
           reorderGroup={reorderable ? `project:${name}` : undefined}
           emptyMessage={
-            loadingFirstPage || query.isError ? undefined : archived ? (
+            loadingFirstPage || (!shared && query.isError) ? undefined : archived ? (
               "No archived sessions"
             ) : placeholder ? (
               "No sessions"
@@ -4965,7 +4955,7 @@ function ConversationList({
                               onOpenProjectHome={onOpenProjectHome}
                               toggleExpanded={toggleProjectExpanded}
                               includeSharedRuns={false}
-                              windowConversations={allWithPinned.filter(
+                              windowConversations={mergedRows.filter(
                                 (row) => row.project_id === project.id,
                               )}
                               archived={false}

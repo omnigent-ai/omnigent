@@ -236,6 +236,7 @@ export function useSidebarSharedTeamSessions(
   projectId: string | null,
   expanded: boolean,
   ownerId: string | null,
+  loadedSessions?: Conversation[],
 ) {
   const featureOn = useFactoryFeature();
   const projects = useMemo(() => (projectId ? [projectId] : []), [projectId]);
@@ -247,19 +248,26 @@ export function useSidebarSharedTeamSessions(
   });
   const sessions = useMemo<Conversation[]>(() => {
     if (!featureOn || !projectId || roster.isError || refused.has(projectId)) return [];
+    const loaded = new Map(
+      loadedSessions?.filter((row) => !isFactorySessionSummary(row)).map((row) => [row.id, row]),
+    );
     const byId = new Map<string, Conversation>();
     for (const role of roster.data?.data ?? []) {
-      const session = role.active_session;
+      const session =
+        loaded.get(role.active_session_id ?? "") ??
+        (role.active_session && identitySessionRow(role.active_session, projectId, ownerId ?? ""));
       if (
         role.retired ||
         !session ||
-        (!role.is_lead && role.id !== LEAD_IDENTITY_ID && !identitySessionAwaiting(session))
+        (!role.is_lead &&
+          role.id !== LEAD_IDENTITY_ID &&
+          getSessionState(session)?.kind !== "awaiting")
       )
         continue;
-      byId.set(session.id, identitySessionRow(session, projectId, ownerId ?? ""));
+      byId.set(session.id, { ...session, family: undefined, parent_session_id: null });
     }
     return [...byId.values()];
-  }, [featureOn, projectId, ownerId, roster.data, roster.isError, refused]);
+  }, [featureOn, projectId, ownerId, loadedSessions, roster.data, roster.isError, refused]);
   return useMemo(() => ({ sessions, isLoading: roster.isLoading }), [sessions, roster.isLoading]);
 }
 

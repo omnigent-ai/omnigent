@@ -10,6 +10,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import type { Conversation } from "@/hooks/useConversations";
+import { writeProjectFolderCollapse } from "@/lib/projectFolderPaginationPreferences";
 import { sidebarConfig } from "@/lib/sidebarConfig";
 import { projectByIdKey } from "@/lib/projectsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
@@ -69,6 +71,9 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
     sessionDetailRequests: [] as string[],
     sessionRequests: [] as string[],
     identities: [] as unknown[],
+    loadedSharedSessions: [] as Conversation[],
+    ownedProjectSessions: [] as unknown[],
+    ownedProjectCursor: null as string | null,
     identityWait: null as Promise<void> | null,
     moves: [] as { id: string; project_id: string }[],
   };
@@ -116,12 +121,20 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
       else if (url.pathname === `/v1/sessions/${mine.id}` && init?.method === "PATCH") {
         const update = JSON.parse(String(init.body));
         sharing.moves.push({ id: mine.id, project_id: update.project_id });
-        body = { ...mine, ...update };
+        body = Object.assign(mine, update);
       } else if (url.pathname === "/v1/sessions") {
         sharing.sessionRequests.push(url.pathname + url.search);
         const visibility = url.searchParams.get("visibility");
         if (url.searchParams.has("project"))
-          return new Response(JSON.stringify(page([])), { status: 200 });
+          return Response.json(
+            url.searchParams.get("project") === namesake.name
+              ? {
+                  ...page(sharing.ownedProjectSessions),
+                  has_more: sharing.ownedProjectCursor !== null,
+                  last_id: sharing.ownedProjectCursor,
+                }
+              : page([]),
+          );
         body = page(
           visibility === "archived"
             ? []
@@ -129,10 +142,10 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
               ? [mine]
               : visibility === "shared"
                 ? sharing.shared
-                  ? [theirs]
+                  ? [theirs, ...sharing.loadedSharedSessions]
                   : []
                 : sharing.shared
-                  ? [mine, theirs]
+                  ? [mine, theirs, ...sharing.loadedSharedSessions]
                   : [mine],
         );
       } else if (url.pathname === "/v1/sessions/projects") body = [own, namesake];
@@ -231,7 +244,7 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
 it.each([true, false])(
   "loads shared role rows only on expansion (session summaries: %s)",
   async (summaries) => {
-    const { other, own, sharing, remount } = renderSharedProjects("all", true);
+    const { other, own, theirs, sharing, remount } = renderSharedProjects("all", true);
     const identity = (id: string, state: string, pending = 0, blocked: string | null = null) => ({
       id: id === "lead" ? "orchestrator" : id,
       name: id,
@@ -258,11 +271,39 @@ it.each([true, false])(
       identity("idle", "running"),
       { ...identity("approval", "waiting for approval", 0, "permission"), id: "duplicate-role" },
       identity("blocked-idle", "idle", 0, "permission"),
+      identity("resolved", "waiting for approval", 1),
+      identity("newly-awaiting", "idle"),
       {
         ...identity("retired", "waiting for approval", 1),
         retired: { retired_at: 1, reason: "Retired" },
       },
     ];
+    sharing.loadedSharedSessions = [
+      {
+        ...theirs,
+        id: "resolved",
+        object: "conversation",
+        title: "Loaded resolved role",
+        labels: { "omnigent.project_identity_id": "resolved" },
+        project_id: other.id,
+        status: "idle",
+        pending_elicitations_count: 0,
+      },
+      {
+        ...theirs,
+        id: "newly-awaiting",
+        object: "conversation",
+        title: "Loaded awaiting role",
+        project_id: other.id,
+        status: "running",
+        blocked_on: "permission",
+        pending_elicitations_count: 0,
+      },
+    ];
+    await screen.findByText(theirs.title);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["conversations"] });
+    });
     const projectLink = await screen.findByTitle(`Shared project: ${other.name}`);
     let release!: () => void;
     sharing.identityWait = new Promise<void>((resolve) => {
@@ -304,9 +345,14 @@ it.each([true, false])(
       expect(lead.closest("ul")).toHaveClass("pl-6");
       await waitFor(() => expect(ownedFolder.querySelector(".pl-6")).not.toBeNull());
     } else {
-      await within(folder).findByText("No sessions");
+      await within(folder).findByText("Loaded awaiting role");
       expect(within(folder).queryByRole("link", { name: /Team/ })).toBeNull();
     }
+    const awaitingRow = within(folder).getByText("Loaded awaiting role").closest("li")!;
+    expect(within(awaitingRow).getByText("Needs response")).toBeVisible();
+    expect(within(awaitingRow).getByRole("link")).toHaveAttribute("href", "/c/newly-awaiting");
+    expect(within(folder).queryByText("Loaded resolved role")).toBeNull();
+    expect(within(folder).queryByText("Team resolved")).toBeNull();
     expect(
       sharing.sessionRequests.some(
         (path) => new URL(path, location.origin).searchParams.get("project") === other.name,
@@ -389,10 +435,47 @@ it("drops a session on its owned folder when a shared folder has the same name",
     fireEvent.mouseMove(document, { clientX: 100, clientY: 75 });
     fireEvent.mouseUp(document);
     await waitFor(() => expect(sharing.moves).toEqual([{ id: mine.id, project_id: namesake.id }]));
+    const sharedFolder = screen.getByTitle(`Shared project: ${other.name}`).closest("section")!;
+    fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
+    await within(sharedFolder).findByText(/No sessions/);
+    expect(await within(ownedFolder).findByText(mine.title)).toBeVisible();
+    expect(within(sharedFolder).queryByText(mine.title)).toBeNull();
   } finally {
     fireEvent.mouseUp(document);
   }
 });
+
+it.each([true, false])(
+  "does not paginate an owned namesake through a shared folder (display pages: %s)",
+  async (displayPages) => {
+    const { other, namesake, mine, sharing } = renderSharedProjects("all", true);
+    act(() => writeProjectFolderCollapse(displayPages));
+    sharing.ownedProjectSessions = Array.from({ length: 21 }, (_, index) => ({
+      ...mine,
+      id: `owned-page-${index}`,
+      title: `Owned page session ${index}`,
+      project_id: namesake.id,
+    }));
+    sharing.ownedProjectCursor = "owned-next-page";
+    await screen.findByTitle(`Shared project: ${other.name}`);
+    const ownedHeader = screen.getByRole("button", { name: namesake.name });
+    const ownedFolder = ownedHeader.closest("section")!;
+    fireEvent.click(ownedHeader.querySelector("[data-section-toggle]")!);
+    await within(ownedFolder).findAllByText(/Owned page session/);
+    expect(
+      within(ownedFolder).getByRole("button", { name: displayPages ? /Show more/ : "Load more" }),
+    ).toBeVisible();
+    fireEvent.click(ownedHeader.querySelector("[data-section-toggle]")!);
+    const before = [...sharing.sessionRequests];
+    fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
+    const sharedFolder = screen.getByTitle(`Shared project: ${other.name}`).closest("section")!;
+    await within(sharedFolder).findByText(/No sessions/);
+    expect(within(sharedFolder).queryByRole("button", { name: /Show more|Load more/ })).toBeNull();
+    expect(within(sharedFolder).queryByText(/Owned page session/)).toBeNull();
+    expect(sharing.sessionRequests).toEqual(before);
+    expect(sharing.sessionRequests.some((path) => path.includes("owned-next-page"))).toBe(false);
+  },
+);
 
 it.each([true, false])("defaults to mine with Factory enabled=%s", async (factoryOn) => {
   const projects = renderSharedProjects(undefined, factoryOn);
