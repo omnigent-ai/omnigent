@@ -13224,6 +13224,45 @@ describe("Config contents", () => {
       expect(writes()[2]).toMatchObject({ work_rules: { format: 2, approvals: [] } });
     });
 
+    it("keeps converted owner confirmation outside the ordinary approval limit", async () => {
+      const { server, writes } = serveWorkRules();
+      const confirmation = {
+        ...template.approvals[0],
+        key: "f".repeat(32),
+        name: "Owner confirmation",
+      };
+      server.saved = {
+        ...defaults,
+        approvals: [
+          confirmation,
+          ...Array.from({ length: 19 }, (_, i) => ({
+            ...template.approvals[0],
+            key: String(i).padStart(32, "0"),
+            name: `Review ${i}`,
+          })),
+        ],
+      };
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approval rules" }));
+      fireEvent.click(section.getByText("Edit approvals"));
+      const add = section.getByText("Add approval");
+      expect(add).toBeEnabled();
+      fireEvent.click(add);
+      expect(add).toBeDisabled();
+      fireEvent.change(section.getAllByLabelText("Approval name")[20], {
+        target: { value: "Legal" },
+      });
+      fireEvent.click(section.getByText("Save approvals"));
+      await section.findByText("Edit approvals");
+      const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
+      expect(saved).toHaveLength(21);
+      expect(saved?.[0]).toMatchObject(confirmation);
+      expect(saved?.[20]).toMatchObject({ name: "Legal", key: "" });
+      fireEvent.click(section.getByText("Edit approvals"));
+      fireEvent.click(section.getAllByText("Remove approval")[0]);
+      expect(section.getByText("Add approval")).toBeDisabled();
+    });
+
     async function chooseRule(trigger: HTMLElement, name: string) {
       fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse", ctrlKey: false });
       fireEvent.click(await screen.findByRole("menuitemradio", { name }));
@@ -13242,6 +13281,7 @@ describe("Config contents", () => {
         extraSettings: () => ({
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
+          approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
@@ -13286,6 +13326,7 @@ describe("Config contents", () => {
                 mandate: "",
                 work_rules: server.saved,
                 software_template: software,
+                approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
                 work_rules_fingerprint: String(server.revision),
               },
             ];

@@ -42,6 +42,8 @@ from omnigent.factory.stages import (
     stage_settings_fingerprint,
 )
 from omnigent.factory.work_rules import (
+    MAX_APPROVALS,
+    OWNER_CONFIRMATION_KEY,
     WORK_RULES_MAX_KINDS,
     TicketKindChange,
     WorkRules,
@@ -134,6 +136,10 @@ def settings_view(
         "ticket_filter_groups": list(filter_groups()),
     }
     if caller.is_owner and isinstance(rules, WorkRules):
+        view["approval_limits"] = {
+            "ordinary": MAX_APPROVALS,
+            "confirmation_key": OWNER_CONFIRMATION_KEY,
+        }
         view["software_template"] = software_template().document()
     if error := rules.error:
         view["work_rules_error"] = error

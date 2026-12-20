@@ -20,6 +20,7 @@ import {
   type ApprovalRule,
   type ApprovalCondition,
   type FactoryWorkRules,
+  type FactorySettings,
 } from "@/lib/factoryApi";
 
 const requesters = {
@@ -137,11 +138,13 @@ function SoftwareTemplate({
   work,
   template,
   apply,
+  remaining,
   busy,
 }: {
   work: FactoryWorkRules;
   template: FactoryWorkRules;
   apply: (next: FactoryWorkRules) => void;
+  remaining: number;
   busy: boolean;
 }) {
   const [excluded, setExcluded] = useState<string[]>([]);
@@ -237,9 +240,12 @@ function SoftwareTemplate({
         These approvals ask before completing and reuse existing sign-off labels. You can edit or
         remove them later.
       </p>
+      {selected.length > remaining && (
+        <p role="alert">Select at most {remaining} more approvals.</p>
+      )}
       <Button
         size="sm"
-        disabled={!additions.length && !selected.length}
+        disabled={selected.length > remaining || (!additions.length && !selected.length)}
         onClick={() =>
           apply({ ...work, kinds, approvals: [...(work.approvals ?? []), ...selected] })
         }
@@ -254,12 +260,14 @@ export function FactoryApprovalRules({
   projectId,
   work,
   template,
+  limits,
   rules,
   fingerprint,
 }: {
   projectId: string;
   work: FactoryWorkRules;
   template?: FactoryWorkRules;
+  limits?: FactorySettings["approval_limits"];
   rules: ApprovalRule[];
   fingerprint?: string;
 }) {
@@ -279,6 +287,9 @@ export function FactoryApprovalRules({
       setDraft(null);
     },
   });
+  const remaining =
+    (limits?.ordinary ?? 20) -
+    (draft?.rules ?? rules).filter((rule) => rule.key !== limits?.confirmation_key).length;
   if (!draft || !fingerprint)
     return (
       <>
@@ -308,6 +319,7 @@ export function FactoryApprovalRules({
                 <SoftwareTemplate
                   work={work}
                   template={template}
+                  remaining={remaining}
                   busy={save.isPending || preview !== fingerprint}
                   apply={(next) => save.mutate({ next, revision: preview })}
                 />
@@ -470,7 +482,7 @@ export function FactoryApprovalRules({
         <Button
           size="sm"
           variant="outline"
-          disabled={draft.rules.length >= 20}
+          disabled={remaining <= 0}
           onClick={() =>
             change([
               ...draft.rules,

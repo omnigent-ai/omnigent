@@ -264,6 +264,7 @@ export function FactoryRulesOverview({
               work={work}
               rules={approvals}
               template={settings.software_template}
+              limits={settings.approval_limits}
               fingerprint={owner ? settings.work_rules_fingerprint : undefined}
             />
           </Section>

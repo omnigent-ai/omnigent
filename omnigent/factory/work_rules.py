@@ -40,8 +40,8 @@ WORK_RULES_SETTING = "work_rules"
 _APPROVALS_KEY = "work_rules_approvals"
 RETIRED_KINDS_KEY = "work_rules_retired_kinds"
 WORK_RULES_MAX_KINDS = 32
-_MAX_APPROVALS = 20
-_OWNER_CONFIRMATION = hashlib.sha256(b"factory-saved-requester-restrictions").hexdigest()[:32]
+MAX_APPROVALS = 20
+OWNER_CONFIRMATION_KEY = hashlib.sha256(b"factory-saved-requester-restrictions").hexdigest()[:32]
 WORK_RULES_MAX_STORED = 12_000
 START_INSTRUCTIONS_MAX_BYTES = 512
 
@@ -87,13 +87,13 @@ def _distinct_approvals(rules: list[ApprovalRule]) -> list[ApprovalRule]:
             raise ValueError("give each approval a distinct name and key")
         names.add(name)
         keys.add(rule.key)
-    if len(rules) > _MAX_APPROVALS and _OWNER_CONFIRMATION not in keys:
+    if len(rules) > MAX_APPROVALS and OWNER_CONFIRMATION_KEY not in keys:
         raise ValueError("at most 20 approvals plus converted owner confirmation")
     return rules
 
 
 ApprovalList = Annotated[
-    list[ApprovalRule], Field(max_length=_MAX_APPROVALS + 1), AfterValidator(_distinct_approvals)
+    list[ApprovalRule], Field(max_length=MAX_APPROVALS + 1), AfterValidator(_distinct_approvals)
 ]
 
 
@@ -184,7 +184,7 @@ def _approvals_too_large(rules: list[ApprovalRule]) -> bool:
     # Measure the original payload without the fixed timing and No-kind defaults.
     regular = []
     for rule in rules:
-        if rule.key == _OWNER_CONFIRMATION:
+        if rule.key == OWNER_CONFIRMATION_KEY:
             if _exceeds_storage_limit(rule.model_dump()):
                 return True
             continue
@@ -345,7 +345,7 @@ def _saved_profiles(stored: dict[str, Any], settings: Mapping[str, Any]) -> dict
                 name = f"Project owner confirmation ({suffix})"
             approvals.append(
                 ApprovalRule(
-                    key=_OWNER_CONFIRMATION,
+                    key=OWNER_CONFIRMATION_KEY,
                     name=name,
                     required=True,
                     when=restrictions,

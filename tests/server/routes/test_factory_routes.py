@@ -1058,6 +1058,8 @@ async def test_work_rules_settings_keep_approval_authority(server: Any, db_uri: 
     assert defaults == default_work_rules().document()
     config = (await client.get(project_url, headers=AS_ALICE)).json()["config"]
     assert "work_rules" not in config["factory"]
+    limits = opened.json()["approval_limits"]
+    assert limits["ordinary"] == 20 and limits["confirmation_key"]
     rules = opened.json()["software_template"]
     headers = {"If-Match": opened.headers["ETag"]}
     for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
