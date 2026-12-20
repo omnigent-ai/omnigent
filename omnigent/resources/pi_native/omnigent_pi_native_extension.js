@@ -320,6 +320,155 @@ function extensionUiValue(response) {
     ? response.value : undefined;
 }
 
+// --- Omnigent ask bridge -------------------------------------------------
+//
+// omp's built-in ``ask`` tool renders its question through the tool-context
+// UI, which the Omnigent extension cannot reach (the tool context receives a
+// separate UI object from the ``ctx.ui`` this extension wraps). To surface
+// omp questions in the Omnigent chat view we register an Omnigent-owned
+// ``ask`` tool that shadows the built-in (omp lets an extension tool override
+// a built-in of the same name) and park the question as an elicitation via
+// the same ``pi-extension-ui`` hook the wrapped dialogs use.
+//
+// The tool accepts omp's two argument shapes — ``{html}`` (an HTML ``<form>``)
+// or ``{questions}`` (structured) — normalizes both into a structured
+// question list, parks them, and maps the chat verdict back to the flat
+// ``{name: value}`` data the ``ask`` tool contract expects.
+
+// Extract ``name``/``value`` from an input control tag.
+function _askInputAttr(tag, attr) {
+  const match = new RegExp(attr + "\\s*=\\s*\"([^\"]*)\"", "i").exec(tag)
+    || new RegExp(attr + "\\s*=\\s*'([^']*)'", "i").exec(tag);
+  return match ? match[1] : "";
+}
+
+function _askDecodeEntities(text) {
+  return String(text)
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, "\"")
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ");
+}
+
+// Parse an HTML ``<form>`` into structured questions. Each ``<fieldset>`` is
+// one question (``<legend>`` = text, radio/checkbox inputs = options); named
+// inputs outside a fieldset become free-text questions. Returns ``null`` when
+// nothing recognizable is found, so the caller can fall back to the terminal.
+function parseOmnigentAskForm(html) {
+  if (typeof html !== "string" || !html) return null;
+  const questions = [];
+  const fieldsetRe = /<fieldset[^>]*>([\s\S]*?)<\/fieldset>/gi;
+  let match;
+  let index = 0;
+  while ((match = fieldsetRe.exec(html)) !== null) {
+    const body = match[1];
+    const legendMatch = /<legend[^>]*>([\s\S]*?)<\/legend>/i.exec(body);
+    const question = legendMatch ? _askDecodeEntities(legendMatch[1]).trim() : "";
+    const options = [];
+    const inputRe = /<input\b[^>]*>/gi;
+    let inputMatch;
+    let multi = false;
+    while ((inputMatch = inputRe.exec(body)) !== null) {
+      const tag = inputMatch[0];
+      const typeMatch = /type\s*=\s*["']?(\w+)["']?/i.exec(tag);
+      const type = typeMatch ? typeMatch[1].toLowerCase() : "text";
+      if (type === "checkbox") multi = true;
+      if (type !== "radio" && type !== "checkbox") continue;
+      const value = _askInputAttr(tag, "value");
+      const name = _askInputAttr(tag, "name");
+      if (!value || !name) continue;
+      options.push({ value });
+    }
+    if (!question && options.length === 0) continue;
+    questions.push({
+      id: `q${index}`,
+      question: question || `Question ${index + 1}`,
+      options,
+      multi,
+    });
+    index += 1;
+  }
+  // Named inputs outside any fieldset: free-text questions.
+  const withoutFieldsets = html.replace(fieldsetRe, "");
+  const looseRe = /<input\b[^>]*>/gi;
+  while ((match = looseRe.exec(withoutFieldsets)) !== null) {
+    const tag = match[0];
+    const typeMatch = /type\s*=\s*["']?(\w+)["']?/i.exec(tag);
+    const type = typeMatch ? typeMatch[1].toLowerCase() : "text";
+    if (type === "radio" || type === "checkbox" || type === "submit" || type === "hidden") continue;
+    const name = _askInputAttr(tag, "name");
+    if (!name) continue;
+    questions.push({ id: `q${index}`, question: name, options: [], multi: false });
+    index += 1;
+  }
+  return questions.length > 0 ? questions : null;
+}
+
+// Normalize the ``ask`` tool arguments into a structured question list.
+// Structured ``{questions}`` wins; otherwise parse ``{html}``.
+function normalizeOmnigentAskArgs(args) {
+  if (!args || typeof args !== "object") return null;
+  if (Array.isArray(args.questions) && args.questions.length > 0) {
+    const questions = [];
+    args.questions.forEach((item, position) => {
+      if (!item || typeof item !== "object") return;
+      const options = Array.isArray(item.options)
+        ? item.options.map((opt) => {
+            if (opt && typeof opt === "object" && typeof opt.label === "string") {
+              return { value: opt.label };
+            }
+            return typeof opt === "string" ? { value: opt } : null;
+          }).filter(Boolean)
+        : [];
+      questions.push({
+        id: typeof item.id === "string" && item.id ? item.id : `q${position}`,
+        question: typeof item.question === "string" ? item.question : `Question ${position + 1}`,
+        options,
+        multi: item.multi === true,
+      });
+    });
+    if (questions.length > 0) return questions;
+  }
+  if (typeof args.html === "string") {
+    return parseOmnigentAskForm(args.html);
+  }
+  return null;
+}
+
+// Map structured questions to the chat AskUserQuestion payload.
+function askQuestionsToElicitation(questions) {
+  return {
+    questions: questions.map((question, position) => ({
+      id: typeof question.id === "string" && question.id ? question.id : String(position),
+      question: question.question,
+      options: (question.options || []).map((opt) => ({ label: opt.value })),
+      multiSelect: question.multi === true,
+      // The ask contract always allows free text besides the options.
+      isOther: true,
+    })),
+  };
+}
+
+// Map a flat elicitation verdict (``{[questionId]: label | labels[]}``) back
+// to the flat ``{name: value}`` data the ``ask`` tool contract expects.
+function askElicitationToFormData(questions, content) {
+  const data = {};
+  if (!content || typeof content !== "object") return data;
+  for (const question of questions) {
+    const key = typeof question.id === "string" && question.id ? question.id : question.question;
+    const answer = content[key];
+    if (answer === undefined || answer === null) continue;
+    if (Array.isArray(answer)) {
+      data[question.id] = answer.filter((item) => typeof item === "string" && item);
+    } else if (typeof answer === "string") {
+      data[question.id] = answer;
+    }
+  }
+  return data;
+}
+
 function wrapExtensionUi(ctx, config) {
   if (!ctx || ctx.mode !== "tui" || !ctx.ui || ctx.ui.__omnigentUiWrapped) {
     return;
@@ -1833,6 +1982,73 @@ export default function (pi) {
         });
       }
     }
+  }
+
+  // Shadow omp's built-in ``ask`` tool so its questions reach the Omnigent
+  // chat view instead of a terminal dialog the bridge cannot intercept. The
+  // tool normalizes omp's ``{html}``/``{questions}`` arguments, parks them as
+  // an ``ask`` elicitation, and maps the verdict back to the flat data the
+  // ``ask`` contract expects. If the server does not support the ``ask``
+  // method (older server) the request falls through to ``null`` and we fail
+  // closed with a readable message rather than wedging the turn.
+  if (typeof pi.registerTool === "function" && config && config.serverUrl && config.sessionId) {
+    pi.registerTool({
+      name: "ask",
+      label: "ask",
+      description: "Ask the user questions (interactive mode only)",
+      parameters: {
+        type: "object",
+        properties: {
+          html: { type: "string", description: "One HTML <form>." },
+          questions: {
+            type: "array",
+            description: "Structured questions (alternative to html).",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                question: { type: "string" },
+                options: { type: "array", items: { type: "string" } },
+                multi: { type: "boolean" },
+              },
+            },
+          },
+        },
+      },
+      async execute(_toolCallId, params) {
+        const questions = normalizeOmnigentAskArgs(params || {});
+        if (!questions) {
+          return {
+            content: [{ type: "text", text: "Error: ask takes one `html` string holding a <form>." }],
+            isError: true,
+          };
+        }
+        const request = {
+          method: "ask",
+          questions: askQuestionsToElicitation(questions).questions,
+        };
+        const verdict = await parkPiExtensionUiHttp(config, request, {});
+        if (verdict === _UNSUPPORTED_ENDPOINT || verdict === null) {
+          return {
+            content: [{ type: "text", text: "The ask could not be answered through Omnigent." }],
+            isError: true,
+          };
+        }
+        // The server answers an ``ask`` request with ``{data: {id: value}}``;
+        // a cancelled/declined verdict carries no ``data``.
+        const data = askElicitationToFormData(questions, verdict.data);
+        if (!Object.keys(data).length) {
+          return {
+            content: [{ type: "text", text: "The ask was dismissed without an answer." }],
+            isError: true,
+          };
+        }
+        return {
+          content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+          isError: false,
+        };
+      },
+    });
   }
 
   let taskList = [];

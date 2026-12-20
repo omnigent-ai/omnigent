@@ -651,6 +651,69 @@ async function testActiveDialogCancellation() {
   }
 }
 
+async function testAskToolShadowsBuiltinAndParksQuestions() {
+  const h = await makeHarness({ captureEvents: true });
+  const tool = h.registeredTools.ask;
+  assert("ask tool is registered to shadow the built-in", !!tool);
+  assert("ask exposes html + questions parameters", tool &&
+    tool.parameters.properties.html.type === "string" &&
+    tool.parameters.properties.questions.type === "array");
+  dialogFetch((opts) => {
+    const body = JSON.parse(opts.body);
+    const request = body.request;
+    assert("ask parks with the ask method", request.method === "ask");
+    assert("html form becomes structured questions",
+      JSON.stringify(request.questions) === JSON.stringify([
+        { id: "q0", question: "Which color do you prefer?", options: [{ label: "Red" }, { label: "Green" }, { label: "Blue" }], multiSelect: false, isOther: true },
+      ]));
+    return dialogResponse({ type: "extension_ui_response", id: body.elicitation_id, data: { q0: "Green" } });
+  });
+  const result = await tool.execute("call_1", {
+    html: "<form><fieldset><legend>Which color do you prefer?</legend>" +
+      "<label><input type=\"radio\" name=\"color\" value=\"Red\"> Red</label>" +
+      "<label><input type=\"radio\" name=\"color\" value=\"Green\"> Green</label>" +
+      "<label><input type=\"radio\" name=\"color\" value=\"Blue\"> Blue</label>" +
+      "</fieldset></form>",
+  });
+  assert("ask returns the chat answer to the model", result.isError === false &&
+    JSON.parse(result.content[0].text).q0 === "Green", JSON.stringify(result));
+}
+
+async function testAskToolStructuredQuestionsAndFailureModes() {
+  const h = await makeHarness({ captureEvents: true });
+  const tool = h.registeredTools.ask;
+  assert("ask tool registered for structured/failure tests", !!tool);
+
+  // Structured {questions} input parks as-is.
+  dialogFetch((opts) => {
+    const request = JSON.parse(opts.body).request;
+    assert("structured questions reach chat",
+      JSON.stringify(request.questions) === JSON.stringify([
+        { id: "q0", question: "Pick toppings", options: [{ label: "Cheese" }], multiSelect: true, isOther: true },
+      ]));
+    return dialogResponse({ data: { q0: ["Cheese", "Olive"] } });
+  });
+  const structured = await tool.execute("call_2", {
+    questions: [{ id: "q0", question: "Pick toppings", options: ["Cheese"], multi: true }],
+  });
+  assert("multi answers return as a list", structured.isError === false &&
+    JSON.parse(structured.content[0].text).q0.length === 2, JSON.stringify(structured));
+
+  // Dismissed (empty data) fails closed, never wedges.
+  dialogFetch(() => dialogResponse({ cancelled: true }));
+  const dismissed = await tool.execute("call_3", { questions: [{ id: "q0", question: "X", options: [] }] });
+  assert("dismissed ask fails closed", dismissed.isError === true, JSON.stringify(dismissed));
+
+  // Unsupported endpoint (older server) fails closed.
+  dialogFetch(() => ({ ok: false, status: 404 }));
+  const unsupported = await tool.execute("call_4", { questions: [{ id: "q0", question: "X", options: [] }] });
+  assert("unsupported ask fails closed", unsupported.isError === true, JSON.stringify(unsupported));
+
+  // Unparseable args fail closed.
+  const invalid = await tool.execute("call_5", {});
+  assert("invalid ask args fail closed", invalid.isError === true, JSON.stringify(invalid));
+}
+
 async function testProjectTrustPromptParksInChat() {
   const { ctx, originalCalls, startResult } = await uiSession("tui", [], "project_trust");
   assert("trust stays with Pi's saved decisions and settings", startResult?.trusted === "undecided");
@@ -790,6 +853,8 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
     await testTuiWrapReparksSameElicitationId();
     await testPartialUiStillInitializes();
     await testActiveDialogCancellation();
+    await testAskToolShadowsBuiltinAndParksQuestions();
+    await testAskToolStructuredQuestionsAndFailureModes();
     await testProjectTrustPromptParksInChat();
     await testRpcModeDoesNotWrapUi();
   } finally {
