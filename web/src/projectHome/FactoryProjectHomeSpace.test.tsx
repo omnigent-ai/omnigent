@@ -358,16 +358,16 @@ describe("Factory Home Space", () => {
         owned: true,
         linked: null,
         omit: false,
-        tabs: ["Board", "Summary", "Rules"],
+        tabs: ["Board", "Summary", "Config"],
       },
       {
         spaces: true,
         owned: false,
         linked: null,
         omit: false,
-        tabs: ["Board", "Summary", "Rules"],
+        tabs: ["Board", "Summary", "Config"],
       },
-      { spaces: true, owned: true, linked: null, omit: true, tabs: ["Board", "Summary", "Rules"] },
+      { spaces: true, owned: true, linked: null, omit: true, tabs: ["Board", "Summary", "Config"] },
     ];
     const check = async (scenario: (typeof scenarios)[number]) => {
       ownership.owned = scenario.owned;

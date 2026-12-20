@@ -12682,7 +12682,7 @@ describe("Config contents", () => {
       select("Approvals");
       await within(rules).findByText(/Router: helper/);
       select("Ownership & access");
-      await within(rules).findByText(/viewer@example.test/);
+      await within(rules).findByText("Shared with at least 1 person.");
       await Promise.all(
         (
           [
