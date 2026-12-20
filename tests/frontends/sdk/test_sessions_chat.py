@@ -200,7 +200,11 @@ class _FakeNamespace(SessionsNamespace):
     def stream(  # type: ignore[override]
         self,
         session_id: str,
+        *,
+        opened: asyncio.Event | None = None,
     ) -> AsyncIterator[ServerStreamEvent]:
+        if opened is not None:
+            opened.set()
         if not self._stream_scripts:
             raise AssertionError(
                 f"_FakeNamespace.stream({session_id!r}) called but no "
@@ -273,11 +277,14 @@ class _GatedReadyNamespace(_FakeNamespace):
     def stream(  # type: ignore[override]
         self,
         session_id: str,
+        *,
+        opened: asyncio.Event | None = None,
     ) -> AsyncIterator[ServerStreamEvent]:
         """
         Mark the stream open only when the returned iterator is advanced.
 
         :param session_id: Session id to stream.
+        :param opened: Set once the stream is open.
         :returns: Async iterator of events visible after ``post_event``.
         """
 
@@ -293,6 +300,8 @@ class _GatedReadyNamespace(_FakeNamespace):
                     f"stream() targeted {session_id!r}; expected {self._session_obj.id!r}"
                 )
             self.stream_opened = True
+            if opened is not None:
+                opened.set()
             self.ready_requested.set()
             await self.release_ready.wait()
             self.ready_delivered = True
@@ -949,6 +958,58 @@ async def test_query_opens_stream_before_posting_message() -> None:
 
     assert ns.stream_opened is True
     assert result.text == "fast reply"
+
+
+class _SlowOpenNamespace(_FakeNamespace):
+    """Fake namespace whose stream opens well after the ready window, as a stream
+    whose rate-limited open the client waits out does."""
+
+    def __init__(self, *, session_obj: Session, open_after_s: float) -> None:
+        super().__init__(stream_scripts=[], session_obj=session_obj)
+        self._open_after_s = open_after_s
+        self.opened_at: float | None = None
+        self.posted_at: float | None = None
+
+    async def post_event(  # type: ignore[override]
+        self, session_id: str, event: dict[str, Any]
+    ) -> None:
+        self.posted_at = asyncio.get_running_loop().time()
+        await super().post_event(session_id, event)
+
+    def stream(  # type: ignore[override]
+        self, session_id: str, *, opened: asyncio.Event | None = None
+    ) -> AsyncIterator[ServerStreamEvent]:
+        async def _stream() -> AsyncIterator[ServerStreamEvent]:
+            await asyncio.sleep(self._open_after_s)
+            self.opened_at = asyncio.get_running_loop().time()
+            if opened is not None:
+                opened.set()
+            # An older server: no ready heartbeat, only the turn's events once posted.
+            while not self.post_event_calls:
+                await asyncio.sleep(0)
+            yield OutputTextDeltaEvent(type="response.output_text.delta", delta="late open")
+            yield _completed_event()
+
+        return _stream()
+
+
+@pytest.mark.asyncio
+async def test_query_posts_only_once_a_slow_stream_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message waits for its stream to open, even past the short ready window."""
+    from omnigent_client import _sessions_chat
+
+    monkeypatch.setattr(_sessions_chat, "_STREAM_READY_TIMEOUT_S", 0.05)
+    session = _make_session()
+    ns = _SlowOpenNamespace(session_obj=session, open_after_s=0.3)
+    chat = SessionsChat(namespace=ns, files_uploader=None, files_getter=None, session=session)
+
+    result = await asyncio.wait_for(chat.query("hi"), timeout=5.0)
+
+    assert ns.opened_at is not None and ns.posted_at is not None
+    assert ns.posted_at >= ns.opened_at, "the message was posted before its stream opened"
+    assert result.text == "late open"
 
 
 @pytest.mark.asyncio

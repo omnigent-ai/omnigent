@@ -10,18 +10,26 @@ sentinel — rather than tripping the ``require_access`` unauthenticated guard.
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import httpx
 import pytest
 
+from omnigent.db.utils import generate_agent_id
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes._session_create_validation import validate_session_agent
+from omnigent.spec import ExtractionError
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from tests._helpers.session import bundle_files
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.fixture()
@@ -66,7 +74,7 @@ async def test_single_user_none_authorizes_session_scoped_agent(
 
     The scheduled-task path persists the local owner as ``None``; grants are
     keyed by the ``local`` sentinel. On a single-user server that ``None`` must
-    resolve to ``local`` so the owning-session READ check passes, instead of the
+    resolve to ``local`` so the owning-session check passes, instead of the
     old 401.
     """
     monkeypatch.setattr(
@@ -163,16 +171,16 @@ def _owners_session_and_fork(conv_store: SqlAlchemyConversationStore) -> tuple[s
 
 
 @pytest.mark.asyncio
-async def test_read_on_any_session_sharing_an_agent_authorizes_it(
+async def test_edit_on_any_session_sharing_an_agent_authorizes_it(
     agent_store: SqlAlchemyAgentStore,
     conv_store: SqlAlchemyConversationStore,
     perm_store: SqlAlchemyPermissionStore,
 ) -> None:
-    """Bob can read only the fork; the reverse lookup may pick the other root."""
+    """Bob can edit only the fork; the reverse lookup may pick the other root."""
     agent_id, source_id, fork_id = _owners_session_and_fork(conv_store)
     perm_store.ensure_user("bob@example.com")
-    perm_store.grant("bob@example.com", fork_id, LEVEL_READ)
-    # Worst case for Bob: the lookup returns the session he cannot read.
+    perm_store.grant("bob@example.com", fork_id, LEVEL_EDIT)
+    # Worst case for Bob: the lookup returns the session he cannot edit.
     agent_store._session_id_for_agent = lambda _agent_id: source_id  # type: ignore[method-assign]
 
     result = await validate_session_agent(
@@ -188,6 +196,29 @@ async def test_read_on_any_session_sharing_an_agent_authorizes_it(
     with pytest.raises(OmnigentError) as excinfo:
         await validate_session_agent(
             user_id="carol@example.com",
+            agent_id=agent_id,
+            agent_store=agent_store,
+            permission_store=perm_store,
+            conversation_store=conv_store,
+        )
+    assert excinfo.value.code in (ErrorCode.FORBIDDEN, ErrorCode.NOT_FOUND)
+
+
+@pytest.mark.asyncio
+async def test_read_on_sessions_sharing_an_agent_does_not_authorize_it(
+    agent_store: SqlAlchemyAgentStore,
+    conv_store: SqlAlchemyConversationStore,
+    perm_store: SqlAlchemyPermissionStore,
+) -> None:
+    """READ on the owning session or a fork is not enough to bind the shared agent."""
+    agent_id, source_id, fork_id = _owners_session_and_fork(conv_store)
+    perm_store.ensure_user("bob@example.com")
+    perm_store.grant("bob@example.com", source_id, LEVEL_READ)
+    perm_store.grant("bob@example.com", fork_id, LEVEL_READ)
+
+    with pytest.raises(OmnigentError) as excinfo:
+        await validate_session_agent(
+            user_id="bob@example.com",
             agent_id=agent_id,
             agent_store=agent_store,
             permission_store=perm_store,
@@ -214,6 +245,64 @@ async def test_an_agents_owner_can_always_use_it(
         conversation_store=conv_store,
     )
     assert result.id == agent_id
+
+
+@pytest.mark.parametrize(
+    ("damage", "options", "expected_status"),
+    [
+        pytest.param("invalid-spec", {}, 400, id="invalid-spec"),
+        pytest.param("corrupt-archive", {}, None, id="corrupt-archive"),
+        pytest.param("invalid-key", {}, 201, id="invalid-key"),
+        pytest.param(
+            "invalid-key", {"model_override": "test-model"}, 400, id="invalid-key-model-override"
+        ),
+    ],
+)
+async def test_hostless_create_rejects_an_owners_invalid_bundle(
+    auth_client: httpx.AsyncClient,
+    agent_store: SqlAlchemyAgentStore,
+    conv_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    tmp_path: Path,
+    damage: str,
+    options: dict[str, str],
+    expected_status: int | None,
+) -> None:
+    owner = "alice@example.com"
+    agent_id = generate_agent_id()
+    if damage == "invalid-key":
+        location = "../bad"
+    else:
+        location = f"{agent_id}/bundle"
+        bundle = (
+            bundle_files({"config.yaml": b"name: broken\n"})
+            if damage == "invalid-spec"
+            else b"not a tarball"
+        )
+        LocalArtifactStore(str(tmp_path / "artifacts")).put(location, bundle)
+    agent_store.create_user_agent(agent_id, "broken", location, owner=owner)
+
+    create = auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent_id, **options},
+        headers={"X-Forwarded-Email": owner},
+    )
+    with recorded_statements(db_uri) as statements:
+        if damage == "corrupt-archive":
+            with pytest.raises(ExtractionError, match="invalid tarball"):
+                await create
+        else:
+            response = await create
+            assert response.status_code == expected_status, response.text
+            if expected_status == 201:
+                return
+            if damage == "invalid-spec":
+                assert "spec_version" in response.text
+            else:
+                assert "Cannot load the agent to validate" in response.text
+    # A later snapshot failure can undo an insert, hiding a late rejection.
+    assert not any("INSERT INTO conversations " in statement for statement in statements)
+    assert not conv_store.list_conversations(limit=1, include_archived=True).data
 
 
 def test_session_roots_for_an_agent_are_distinct_and_bounded(
@@ -253,7 +342,7 @@ async def test_sandbox_preview_authorizes_a_shared_agent_like_binding(
     conv_store: SqlAlchemyConversationStore,
     perm_store: SqlAlchemyPermissionStore,
 ) -> None:
-    """The model-options preview accepts READ on any session sharing the agent,
+    """The model-options preview accepts EDIT on any session sharing the agent,
     exactly as session binding does, instead of 404ing on the lookup's root."""
     from types import SimpleNamespace
 
@@ -266,7 +355,7 @@ async def test_sandbox_preview_authorizes_a_shared_agent_like_binding(
 
     agent_id, source_id, fork_id = _owners_session_and_fork(conv_store)
     perm_store.ensure_user("bob@example.com")
-    perm_store.grant("bob@example.com", fork_id, LEVEL_READ)
+    perm_store.grant("bob@example.com", fork_id, LEVEL_EDIT)
     agent_store._session_id_for_agent = lambda _agent_id: source_id  # type: ignore[method-assign]
     spec = SimpleNamespace(
         executor=SimpleNamespace(
