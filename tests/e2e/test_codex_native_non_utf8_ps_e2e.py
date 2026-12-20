@@ -151,7 +151,7 @@ def _online_host_id(client: httpx.Client, timeout: float = 45.0) -> str:
 
 def _codex_native_agent_id(client: httpx.Client) -> str:
     """Return the durable id of the auto-registered ``codex-native-ui``."""
-    resp = client.get("/v1/agents")
+    resp = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     for agent in resp.json()["data"]:
         if agent["name"] == CODEX_NATIVE_AGENT_NAME:

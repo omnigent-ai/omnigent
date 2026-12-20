@@ -134,7 +134,7 @@ def test_codex_first_message_held_while_starting_is_not_marked_undelivered(
 async def _drive(rig: ManagedReplicas) -> None:
     gate = write_gated_codex(rig.logs)
     async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-        agents = (await client.get(f"{rig.a}/v1/agents")).json()["data"]
+        agents = (await client.get(f"{rig.a}/v1/agents", params={"limit": 100})).json()["data"]
         agent_id = next(a["id"] for a in agents if a["name"] == CODEX_NATIVE_AGENT_NAME)
         created = await client.post(
             f"{rig.ingress}/v1/sessions",

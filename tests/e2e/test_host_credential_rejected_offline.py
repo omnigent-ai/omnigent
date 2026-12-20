@@ -128,7 +128,7 @@ def test_host_goes_offline_when_its_credential_is_rejected_and_recovers(tmp_path
         _edge_host(tmp_path / "host", edge, host_id) as host,
     ):
         poll_until(lambda: _host_status(client, host_id) == "online", timeout_s=60)
-        agents = client.get("/v1/agents").json()["data"]
+        agents = client.get("/v1/agents", params={"limit": 100}).json()["data"]
         agent_id = next(agent["id"] for agent in agents if agent["name"] == agent_name)
         _, healthy = _launch_runner(client, host.log_path, agent_id, host_id, workspace)
         poll_until(lambda: _runner_online(client, healthy), timeout_s=60)

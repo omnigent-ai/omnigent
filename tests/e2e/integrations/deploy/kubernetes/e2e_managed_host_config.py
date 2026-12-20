@@ -58,7 +58,7 @@ def check_server(base: str) -> None:
 
 
 def pick_agent(base: str, agent_id: str | None) -> str:
-    resp = httpx.get(f"{base}/v1/agents", timeout=10.0)
+    resp = httpx.get(f"{base}/v1/agents", params={"limit": 100}, timeout=10.0)
     resp.raise_for_status()
     agents = resp.json()["data"]
     if not agents:
