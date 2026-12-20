@@ -416,6 +416,19 @@ describe("MessageResponse", () => {
     expect(container.firstElementChild).toHaveClass("wrap-anywhere");
   });
 
+  it("closes unfinished emphasis only while the text streams", () => {
+    const { container, rerender } = render(
+      <MessageResponse isStreaming>{"Some **bold"}</MessageResponse>,
+    );
+    expect(container.querySelector("[data-streamdown=strong]")?.textContent).toBe("bold");
+
+    // The reply settles with the text its last delta already showed.
+    const text = 'The stray "__" mark.\n\nLast line.';
+    rerender(<MessageResponse isStreaming>{text}</MessageResponse>);
+    rerender(<MessageResponse>{text}</MessageResponse>);
+    expect(container.textContent).toMatch(/Last line\.$/);
+  });
+
   it("keeps wrap-anywhere alongside a caller-supplied className", () => {
     const { container } = render(
       <MessageResponse className="math-config-a">same text</MessageResponse>,
@@ -631,9 +644,12 @@ it("leaves Escape to the fullscreen diagram while a question waits", async () =>
         />
       </>,
     );
-    await waitFor(() => expect(document.querySelector('svg[id^="mermaid-"]')).not.toBeNull(), {
-      timeout: 10_000,
-    });
+    await waitFor(
+      () => expect(document.querySelector('.chat-mermaid svg[id^="mermaid-"]')).not.toBeNull(),
+      {
+        timeout: 10_000,
+      },
+    );
     fireEvent.click(screen.getByTitle("View fullscreen"));
     expect(screen.getByTitle("Exit fullscreen")).toBeInTheDocument();
     // Focus stays on the page, outside the overlay.
@@ -932,18 +948,18 @@ describe("MessageResponse shell drafts", () => {
       </ShellCommandContext.Provider>
     );
     const { rerender } = render(response(false));
-    expect(screen.queryByRole("button", { name: "Open in a new shell" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run in a new shell" })).toBeNull();
 
     rerender(response(true));
-    const button = await screen.findByRole("button", { name: "Open in a new shell" });
+    const button = await screen.findByRole("button", { name: "Run in a new shell" });
     expect(button.textContent).toBe("");
-    expect(button).toHaveAttribute("title", "Open in a new shell");
+    expect(button).toHaveAttribute("title", "Run in a new shell");
     fireEvent.click(button);
     expect(open).toHaveBeenCalledExactlyOnceWith(command, "bash");
     expect(screen.getByRole("button", { name: "Copy Code" })).toBeInTheDocument();
 
     rerender(response(true, "python"));
-    expect(screen.queryByRole("button", { name: "Open in a new shell" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run in a new shell" })).toBeNull();
   });
 
   it("disables the action for streaming, incomplete, empty, or unavailable shell drafts", async () => {
@@ -963,7 +979,7 @@ describe("MessageResponse shell drafts", () => {
           </MessageResponse>
         </ShellCommandContext.Provider>,
       );
-      const button = await screen.findByRole("button", { name: "Open in a new shell" });
+      const button = await screen.findByRole("button", { name: "Run in a new shell" });
       expect(button).toBeDisabled();
       fireEvent.click(button);
     }

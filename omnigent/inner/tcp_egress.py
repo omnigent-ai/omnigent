@@ -18,12 +18,15 @@ import struct
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from . import tcp_egress_wire
-from .datamodel import TcpEgressRoute
+from .datamodel import TcpEgressLoopbackBinding, TcpEgressRoute
+from .sandbox import cleanup_private_tmpdir, create_private_tmpdir
 from .tcp_egress_policy import (
     is_blocked_tcp_address,
     is_public_tcp_address,
@@ -33,10 +36,13 @@ from .tcp_egress_wire import read_exact as _read_exact
 from .tcp_egress_wire import read_frame as _read_frame
 from .tcp_egress_wire import write_frame as _write_frame
 
+if TYPE_CHECKING:
+    from .sandbox import SandboxPolicy
+
 logger = logging.getLogger(__name__)
 
 _SOCKET_NAME = ".tcp-egress.sock"
-_MAX_REQUEST = 2048
+_MAX_REQUEST = tcp_egress_wire.HANDSHAKE_MAX_REQUEST
 _HANDSHAKE_SECONDS = 10
 _MAX_CONNECTIONS = 8
 _MAX_BYTES = 2 * 1024 * 1024 * 1024
@@ -44,6 +50,13 @@ _SESSION_SECONDS = 1800
 _IDLE_SECONDS = 300
 _MAX_FRAME = tcp_egress_wire.MAX_FRAME
 _DNS_SLOTS = threading.BoundedSemaphore(16)
+_MIN_UNPRIVILEGED_PORT = 1024
+_RESERVED_LOOPBACK_HOSTS = frozenset(
+    {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
+)
+_LOOPBACK_POOL = ipaddress.IPv4Network("127.254.0.0/16")
+_DEFAULT_ETC_HOSTS = Path("/etc/hosts")
+_HOSTS_HEADER = "# omnigent tcp_egress loopback redirects"
 
 
 class TcpEgressDenied(ValueError):
@@ -204,11 +217,17 @@ class TcpEgressBroker:
         self._connections: set[socket.socket] = set()
         self._slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
         self._closed = False
+        self._hosts_tmpdir: Path | None = None
+        self.hosts_path: Path | None = None
         self._server = _TcpServer(str(socket_path), _TcpHandler)
         self._server.broker = self
         try:
             os.chmod(socket_path, 0o600)
-            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._thread = threading.Thread(
+                target=self._server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+            )
             self._thread.start()
         except BaseException:
             self._server.server_close()
@@ -343,6 +362,38 @@ class TcpEgressBroker:
                 client.shutdown(socket.SHUT_RD)
             reader.join(timeout=2)
 
+    def materialize_hosts_file(
+        self,
+        bindings: Sequence[TcpEgressLoopbackBinding],
+        *,
+        original_text: str,
+    ) -> Path:
+        """Write a parent-owned merged /etc/hosts overlay for Linux bwrap sandboxes."""
+        host_to_ip: dict[str, str] = {}
+        for binding in bindings:
+            host_to_ip.setdefault(binding.host, binding.loopback_ip)
+        rendered = render_sandbox_hosts(original_text, host_to_ip)
+        tmpdir = create_private_tmpdir()
+        try:
+            hosts_file = tmpdir / "hosts"
+            hosts_file.write_text(rendered, encoding="utf-8")
+            os.chmod(hosts_file, 0o600)
+        except BaseException:
+            cleanup_private_tmpdir(tmpdir)
+            raise
+        previous = self._hosts_tmpdir
+        self._hosts_tmpdir = tmpdir
+        self.hosts_path = hosts_file
+        if previous is not None:
+            cleanup_private_tmpdir(previous)
+        return hosts_file
+
+    def _clear_hosts_overlay(self) -> None:
+        if self._hosts_tmpdir is not None:
+            cleanup_private_tmpdir(self._hosts_tmpdir)
+            self._hosts_tmpdir = None
+            self.hosts_path = None
+
     def stop(self) -> None:
         with self._condition:
             if self._closed:
@@ -356,10 +407,171 @@ class TcpEgressBroker:
         self._server.server_close()
         with contextlib.suppress(OSError):
             self.socket_path.unlink(missing_ok=True)
+        self._clear_hosts_overlay()
         self._thread.join(timeout=3)
         with self._condition:
             if not self._condition.wait_for(lambda: not self._connections, timeout=5):
                 logger.error("TCP egress broker handlers did not stop")
+
+
+def _read_base_hosts(path: Path) -> str:
+    # Minimal containers may lack /etc/hosts; keep localhost resolving inside the overlay.
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "127.0.0.1 localhost\n"
+
+
+def extract_hosts_ips(hosts_text: str) -> set[str]:
+    """Collect valid IP addresses already present in an /etc/hosts file."""
+    ips: set[str] = set()
+    for line in hosts_text.splitlines():
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        token = body.split()[0]
+        with contextlib.suppress(ValueError):
+            ips.add(str(ipaddress.ip_address(token.split("%", 1)[0])))
+    return ips
+
+
+def _free_loopback_ips(reserved: set[str]) -> Iterator[str]:
+    # Skip .0 and .255 host octets so every assigned IP is a conventional unicast host address.
+    for address in _LOOPBACK_POOL.hosts():
+        if address.packed[-1] in (0, 255):
+            continue
+        ip_str = str(address)
+        if ip_str in reserved:
+            continue
+        reserved.add(ip_str)
+        yield ip_str
+
+
+def build_tcp_egress_loopback_bindings(
+    routes: Sequence[TcpEgressRoute],
+    *,
+    reserved_ips: Iterable[str] = (),
+) -> list[TcpEgressLoopbackBinding]:
+    """Assign Linux loopback IPv4 listeners for hostname routes on unprivileged ports."""
+    reserved = set(reserved_ips)
+    eligible: list[tuple[TcpEgressRoute, str]] = []
+    for route in routes:
+        if route.port < _MIN_UNPRIVILEGED_PORT:
+            continue
+        host = route.host.lower()
+        if host in _RESERVED_LOOPBACK_HOSTS:
+            continue
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            eligible.append((route, host))
+
+    route_count_by_target = Counter((host, route.port) for route, host in eligible)
+    host_to_ip: dict[str, str] = {}
+    free_ips = _free_loopback_ips(reserved)
+    bindings: list[TcpEgressLoopbackBinding] = []
+    for route, host in eligible:
+        if route_count_by_target[(host, route.port)] > 1:
+            logger.warning(
+                "Skipping Linux loopback redirect for ambiguous TCP egress target %s:%d "
+                "(route %r); use omnigent-egress-connect to select a route explicitly.",
+                host,
+                route.port,
+                route.name,
+            )
+            continue
+        loopback_ip = host_to_ip.get(host)
+        if loopback_ip is None:
+            loopback_ip = next(free_ips, None)
+            if loopback_ip is None:
+                raise ValueError("Exhausted Linux loopback addresses for tcp_egress routes")
+            host_to_ip[host] = loopback_ip
+        bindings.append(
+            TcpEgressLoopbackBinding(
+                name=route.name,
+                host=host,
+                loopback_ip=loopback_ip,
+                port=route.port,
+            )
+        )
+    return bindings
+
+
+def render_sandbox_hosts(original_text: str, host_to_ip: Mapping[str, str]) -> str:
+    """Strip redirected hostnames from existing lines and append loopback mappings."""
+    if not host_to_ip:
+        return original_text
+    redirected = {host.lower(): ip for host, ip in host_to_ip.items()}
+    preserved_lines: list[str] = []
+    for raw_line in original_text.splitlines(keepends=True):
+        content = raw_line.rstrip("\r\n")
+        newline = raw_line[len(content) :]
+        hash_index = content.find("#")
+        if hash_index == -1:
+            body, comment = content, ""
+        else:
+            body, comment = content[:hash_index], content[hash_index:]
+        tokens = body.split()
+        if len(tokens) < 2:
+            preserved_lines.append(raw_line)
+            continue
+        ip_token, host_tokens = tokens[0], tokens[1:]
+        remaining = [token for token in host_tokens if token.lower() not in redirected]
+        if len(remaining) == len(host_tokens):
+            preserved_lines.append(raw_line)
+        elif remaining:
+            rebuilt = f"{ip_token} {' '.join(remaining)}"
+            if comment:
+                rebuilt = f"{rebuilt} {comment}"
+            preserved_lines.append(rebuilt + newline)
+        # Drop lines whose only hostnames were redirected so stale entries cannot shadow loopback.
+    merged = "".join(preserved_lines)
+    if merged and not merged.endswith("\n"):
+        merged += "\n"
+    redirect_lines = [f"{ip} {host}\n" for host, ip in redirected.items()]
+    return f"{merged}{_HOSTS_HEADER}\n{''.join(redirect_lines)}"
+
+
+def attach_tcp_egress_to_policy(
+    policy: SandboxPolicy,
+    broker: TcpEgressBroker,
+    *,
+    base_hosts_path: Path = _DEFAULT_ETC_HOSTS,
+) -> SandboxPolicy:
+    """Attach the TCP broker socket and, on linux_bwrap, loopback /etc/hosts redirects."""
+    hosts_path: str | None = None
+    bindings: list[TcpEgressLoopbackBinding] | None = None
+    if policy.backend_type == "linux_bwrap":
+        original_text = _read_base_hosts(base_hosts_path)
+        candidate_bindings = build_tcp_egress_loopback_bindings(
+            tuple(broker.routes.values()),
+            reserved_ips=extract_hosts_ips(original_text),
+        )
+        if candidate_bindings:
+            materialized = broker.materialize_hosts_file(
+                candidate_bindings, original_text=original_text
+            )
+            resolved_hosts = materialized.resolve(strict=False)
+            if any(
+                resolved_hosts.is_relative_to(write_root.resolve(strict=False))
+                for write_root in policy.write_roots
+            ):
+                # Fall back to omnigent-egress-connect when a write grant covers the temp dir
+                # so existing configs (e.g. write_paths: ["/tmp"]) still launch safely.
+                broker._clear_hosts_overlay()
+                logger.warning(
+                    "Skipping Linux /etc/hosts loopback redirect because sandbox write_roots "
+                    "cover the overlay temp directory; use omnigent-egress-connect instead."
+                )
+            else:
+                hosts_path = str(materialized)
+                bindings = candidate_bindings
+    return replace(
+        policy,
+        tcp_egress_socket_path=str(broker.socket_path),
+        tcp_egress_hosts_path=hosts_path,
+        tcp_egress_loopback_bindings=bindings,
+    )
 
 
 def start_tcp_egress_broker(routes: Sequence[TcpEgressRoute], tmpdir: Path) -> TcpEgressBroker:

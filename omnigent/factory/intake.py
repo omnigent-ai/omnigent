@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -73,6 +73,19 @@ def authorize_person(
 def intake_requester(filed_for: str | None) -> str | None:
     """Keep the same requester and approval rules as a ticket filed by this person."""
     return filed_for
+
+
+def ticket_write_limit_error(
+    error: Exception,
+) -> tuple[Literal["rate_limited", "conflict"], str, int | None] | None:
+    """Describe write limits without exposing storage-specific exception types."""
+    from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
+
+    if isinstance(error, BetaRateLimitError):
+        return "rate_limited", str(error), error.retry_after_seconds
+    if isinstance(error, BetaCapError):
+        return "conflict", str(error), None
+    return None
 
 
 def reserve_admission(
@@ -165,7 +178,8 @@ def file_ticket(
 
     payload["source"]["request_id"] = reserve_admission(factory, own, target, source, filed_for)
     with tickets._store_errors():
-        ticket = factory.tickets.create_ticket(
+        # Keep the created event, so the intake route can push it.
+        ticket, recorded = factory.tickets.create_ticket_recording(
             target.id,
             title=title,
             description=description,
@@ -175,7 +189,7 @@ def file_ticket(
             payload=payload,
         )
     # Use the normal created-event path, with its saved author and delivery rules.
-    factory.ticket_events_written(ticket)
+    factory.ticket_events_written(ticket, recorded)
     redaction.log_stored_redactions(target.id, found)
     return {"object": "project.intake_ticket", "project_id": target.id, "id": ticket.id}
 

@@ -29,6 +29,7 @@ from omnigent.factory.helper_limit import (
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     LEAD_IDENTITY_UUID,
+    REVIEWER_CHOICE_OPEN_SETTING,
     REVIEWER_SETTING,
     SqlAlchemyProjectIdentityStore,
 )
@@ -133,12 +134,11 @@ def test_generic_config_writes_keep_the_factory_namespace(
         user_id=OWNER,
         config={"model": "m2", "factory": {"enabled": False, "mandate": "stale"}},
     )
-    assert replaced is not None and replaced.config == {
-        "model": "m2",
-        "factory": {"enabled": True, "mandate": "M"},
-    }
+    # Turning Factory on first also opens the Lead's one choice of reviewers.
+    stored = {"enabled": True, "mandate": "M", REVIEWER_CHOICE_OPEN_SETTING: True}
+    assert replaced is not None and replaced.config == {"model": "m2", "factory": stored}
     cleared = projects.update(project_id, user_id=OWNER, config={})
-    assert cleared is not None and cleared.config == {"factory": {"enabled": True, "mandate": "M"}}
+    assert cleared is not None and cleared.config == {"factory": stored}
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
     from threading import Event
@@ -253,7 +253,10 @@ def test_identity_settings_name_the_projects_identities_and_stay_bounded(
         assert identities.delete_identity(project_id, identity_id, actor_user_id=OWNER)
         assert not identities.identity_exists(project_id, identity_id)
     stored = projects.get(project_id, user_id=OWNER)
-    assert stored is not None and stored.config["factory"] == {"enabled": True}
+    assert stored is not None and stored.config["factory"] == {
+        "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
+    }
 
 
 def test_a_retired_identity_keeps_its_name_and_slot_and_needs_room_to_be_recorded(
@@ -720,7 +723,10 @@ def test_writes_change_only_the_keys_they_name(
         settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
     assert refused.value.code == ErrorCode.INVALID_INPUT
     cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
-    assert cleared is not None and factory_settings(cleared.config) == {"enabled": True}
+    assert cleared is not None and factory_settings(cleared.config) == {
+        "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
+    }
     # A key only another server knows can't be written here, by anyone.
     for actor in (OWNER, MANAGER):
         with pytest.raises(OmnigentError) as unknown:
@@ -754,6 +760,7 @@ def test_writes_change_only_the_keys_they_name(
     )
     assert edited is not None and factory_settings(edited.config) == {
         "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
         "from_a_newer_server": {"keep": 1},
         "mandate": "Be.",
     }
@@ -789,6 +796,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
         "router_identity": LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
+        REVIEWER_CHOICE_OPEN_SETTING: LEVEL_MANAGE,
         "retired_roles": LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
@@ -808,6 +816,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
             }
         },
         {MAX_CONCURRENT_HELPERS_SETTING: 4},
+        {REVIEWER_CHOICE_OPEN_SETTING: None},
     ):
         if allowed:
             assert settings.update(
@@ -953,18 +962,17 @@ def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
         else:
             assert "extra_reviewer_identities" not in stored
         assert identity_store.reviewer_identities(stored) == tuple(ids)
-    # A person-created role keeps the older server's agent-edit protection even
-    # when that server ignores the extra-reviewer setting.
-    with pytest.raises(OmnigentError) as refused:
-        identities.update_identity(
-            project_id, second, actor_user_id=OWNER, by_agent=True, instructions="Changed"
-        )
-    assert refused.value.code == ErrorCode.FORBIDDEN
     settings.update(
         project_id,
         actor_user_id=OWNER,
         changes={"extra_reviewer_identities": {"first": first, "ids": [second, third]}},
     )
+    # An extra reviewer is protected from agent edits by the setting, whoever created it.
+    with pytest.raises(OmnigentError) as refused:
+        identities.update_identity(
+            project_id, second, actor_user_id=OWNER, by_agent=True, instructions="Changed"
+        )
+    assert refused.value.code == ErrorCode.FORBIDDEN
     identities.delete_identity(project_id, first, actor_user_id=OWNER)
     project = projects.get(project_id, user_id=OWNER)
     assert project is not None
@@ -983,10 +991,12 @@ def test_work_rules_settings_validation_grid(
     # Guards atomic, fail-closed policy validation across schema, limits and owner authority.
     from copy import deepcopy
 
+    from omnigent.factory.signoffs import land_gate
     from omnigent.factory.work_rules import (
         check_work_rules_change,
         default_work_rules,
         project_work_rules,
+        store_work_rules,
         validate_work_rules,
     )
 
@@ -1066,6 +1076,24 @@ def test_work_rules_settings_validation_grid(
     for bad_stored in (None, {}, {"format": 2, "kinds": []}):
         assert project_work_rules({"work_rules": bad_stored}).error
 
+    # A v1 server can fill its registry independently of existing approval rules.
+    legacy = deepcopy(document)
+    legacy["kinds"] += [{"id": f"kind_{n}", "name": "Custom"} for n in range(8)]
+    for kind in legacy["kinds"]:
+        kind["start"] = {"instructions": "x" * 512}
+    stored: dict[str, Any] = {}
+    unified = deepcopy(document)
+    unified.update(format=2, approvals=[rule.model_dump() for rule in rules.approval_rules()])
+    for kind in unified["kinds"]:
+        for profile in kind["land"].values():
+            profile["requires"] = []
+    store_work_rules(stored, unified)
+    stored["work_rules"] = validate_work_rules(legacy).document()
+    reopened = project_work_rules(stored).document()
+    assert reopened and reopened["approvals"] == unified["approvals"]
+    store_work_rules(stored, reopened)
+    assert stored["work_rules"] == validate_work_rules(legacy).document()
+
     # Each independent relaxation must fail even when every other repair safeguard holds.
     strict = deepcopy(document)
     requirements = ["approved", "product-ok", "risk-ok", "owner-ok"]
@@ -1075,6 +1103,42 @@ def test_work_rules_settings_validation_grid(
             who: {"allowed": False, "requires": requirements} for who in ("owner", "non_owner")
         }
     strict["kinds"].append({**deepcopy(strict["kinds"][0]), "id": "incident"})
+    # A strict owner repair must replace corrupt approvals without opening landing.
+    with pytest.raises(OmnigentError, match="Keep the current approval rules"):
+        store_work_rules(stored, strict)
+    unified["approvals"].append(
+        {
+            "key": "a" * 32,
+            "name": "Incident sign-off",
+            "enabled": True,
+            "required": False,
+            "when": [{"kinds": ["incident"], "requester": "any", "risk": None}],
+        }
+    )
+    stored["work_rules_approvals"] = deepcopy(unified["approvals"])
+    stored["work_rules"] = {"format": 99}
+    damaged = deepcopy(stored)
+    without_incident = {**strict, "kinds": strict["kinds"][:-1]}
+    with pytest.raises(OmnigentError, match=r"Incident sign-off.*incident") as conflict:
+        store_work_rules(stored, without_incident)
+    assert conflict.value.code == ErrorCode.CONFLICT and stored == damaged
+    store_work_rules(stored, strict)
+    restored = project_work_rules(stored).document()
+    assert restored and restored["approvals"] == unified["approvals"]
+    # No registry can contain 24 custom kinds alongside the nine mandatory ones.
+    stored["work_rules_approvals"][-1]["when"][0]["kinds"] = [f"kind_{n}" for n in range(24)]
+    store_work_rules(stored, strict)
+    assert project_work_rules(stored).document() == strict
+    stored["work_rules_approvals"] = [{"unknown": True}]
+    labels = [{"key": "kind", "value": "feature"}]
+    stage = default_stages().initial
+    blocked = land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER, settings=stored)
+    assert not blocked.may_land and "repair work_rules" in blocked.reasons[0]
+    store_work_rules(stored, strict)
+    assert project_work_rules(stored).document() == strict
+    repaired = land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER, settings=stored)
+    assert not repaired.may_land and any("Work rules block landing" in r for r in repaired.reasons)
+
     relaxations = [
         (("kinds", -1, "file_by"), "existing_editors"),
         (("kinds", -1, "land", "non_owner"), None),
@@ -1223,7 +1287,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "bd24dcccaf8c6b1d82dbbc2b029038f5bbb6a361577eedade5dc40105cbb205a"
+    assert digest == "53b8b54781265480f841b8454cb58f6de4965139721b3fa4ec2d013e1dfb3465"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):

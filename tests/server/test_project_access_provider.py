@@ -202,6 +202,9 @@ def _build_app(
     *,
     project_store: SqlAlchemyProjectStore | None = None,
     plane: str | None = None,
+    scheduled_task_store: Any = None,
+    scheduled_task_dispatch: Any = None,
+    without_project_store: bool = False,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -210,8 +213,12 @@ def _build_app(
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        project_store=project_store or SqlAlchemyProjectStore(db_uri),
+        project_store=None
+        if without_project_store
+        else project_store or SqlAlchemyProjectStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
+        scheduled_task_store=scheduled_task_store,
+        scheduled_task_dispatch=scheduled_task_dispatch,
         auth_provider=UnifiedAuthProvider(source="header"),
         feature_flags=(
             features
@@ -235,16 +242,34 @@ def _build_app(
         (lambda owner_id: 1 / 0, True),
     ],
 )
+@pytest.mark.parametrize(
+    ("actor", "message"),
+    [
+        (
+            "owner@example.com",
+            "Sharing isn't available for your projects yet. You aren't in the sharing pilot.",
+        ),
+        (
+            "manager@example.com",
+            "Sharing isn't available for this project yet. Its owner isn't in the sharing pilot.",
+        ),
+        (
+            None,
+            "Sharing isn't available for this project yet. Its owner isn't in the sharing pilot.",
+        ),
+    ],
+)
 def test_pilot_hook_refuses_unless_it_answers_true(
-    hook: Callable[..., Any] | None, refused: bool
+    hook: Callable[..., Any] | None, refused: bool, actor: str | None, message: str
 ) -> None:
     state = SimpleNamespace(factory_sharing_allowed=hook)
     if refused:
         with pytest.raises(OmnigentError) as caught:
-            require_factory_sharing_allowed(state, "owner@example.com")
+            require_factory_sharing_allowed(state, "owner@example.com", actor=actor)
         assert caught.value.code == ErrorCode.FORBIDDEN
+        assert caught.value.message == message
     else:
-        require_factory_sharing_allowed(state, "owner@example.com")
+        require_factory_sharing_allowed(state, "owner@example.com", actor=actor)
 
 
 def test_create_app_caps_the_project_shares_provider_or_an_injected_one(

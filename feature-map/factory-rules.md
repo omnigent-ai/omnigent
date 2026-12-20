@@ -2,13 +2,14 @@
 
 Factory projects with explicit beta availability show Rules beside Board and
 Summary. Board stays the default. Rules reads existing settings and bounded
-identity/share pages; edits remain in the existing dialogs.
+identity/share pages. Only project owners can edit work rules inline under
+**Ticket kinds** and **Approvals**.
 
 ## Sub-features
 
-- `navigation`: `tab=rules` selects Rules. Its five sections are Mandate (the
-  default), Stages, Who approves what, Ownership & access, and Advanced. The
-  `rules_section` values are `mandate`, `stages`, `approvals`, `people`, and
+- `navigation`: `tab=rules` selects Rules. Its seven sections are Mandate (the
+  default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
+  `rules_section` values are `mandate`, `stages`, `kinds`, `approvals`, `team`, `people`, and
   `advanced`; the legacy `tools` value opens Advanced, and absent/unknown values
   select Mandate. There is no Project tools tab. This key is independent of
   Summary's `section`. View and section links push normal browser history and
@@ -20,8 +21,8 @@ identity/share pages; edits remain in the existing dialogs.
   chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
   cover the main view. Rules scroll is retained per project and section.
 - `contents`: Only the selected section is visible. Mandate shows the agent
-  instructions; Stages shows the stages/review stage; Who approves what shows
-  configured ticket kinds, start guidance, landing profiles and team routing.
+  instructions; Stages shows the stages/review stage; Ticket kinds shows filing permissions,
+  start guidance and landing profiles. Approvals shows approval rules, reviewers and routing.
   Ownership & access shows the caller's access and permitted sharing details;
   Advanced holds Session defaults: Managers pick Default model and Default effort
   from dropdowns filled from the project agent's model list and its supported
@@ -36,7 +37,10 @@ identity/share pages; edits remain in the existing dialogs.
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
 - `role-placement`: In Team → Edit team (or a role's No session entry) →
-  Agent & model, human Managers choose the project's
+  Agent & model, Team shows the effective harness and permission mode when
+  available. The owner can pick a supported mode, inherit the default, or
+  remove an unsupported mode with **Remove permission_mode**.
+  Human Managers choose the project's
   placement or another active role's placement on an owner-owned host, and an
   authorized project, role or server agent. Server agents load in pages of at most
   100 with an explicit Load more agents control. Role-derived placements and agents
@@ -58,8 +62,15 @@ identity/share pages; edits remain in the existing dialogs.
   owner-only here. Rules opens Share and Team from the board’s own state
   (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
   Rules hosts the existing Stages, project settings and dedicated Mandate
-  dialogs; the header also opens the Mandate dialog. Work-rule editing and
-  effective-policy explanations are unavailable.
+  dialogs. The header also opens the Mandate dialog.
+- In **Rules → Approvals → Approval rules**, the owner can edit, disable
+  or remove any approval and add custom ones. All filters within a condition
+  must match. Alternatives are combined with OR. Empty rules require nothing.
+- **Approvals** on a ticket shows applicable rules and recorded decisions.
+  Custom approvals belong to the project owner and survive edits until withdrawn.
+  Landing guidance does not block Done or confer permission to merge.
+- Only owners can use **Edit work rules**. Previously saved filing restrictions
+  and blocked landing profiles remain protected.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
@@ -72,8 +83,9 @@ identity/share pages; edits remain in the existing dialogs.
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Rules. Choose a section in Rules'
-navigation, or use Copy URL in Ownership & access to share that section.
-An authorized Edit link opens the existing dialog. Switch views with an
+navigation, or use Copy URL in Ownership & access to share that section. A role's
+**Edit** on the Lead's team card in chat opens that role in Agent teams.
+Under **Ticket kinds**, owners can choose **Edit work rules**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 
@@ -83,6 +95,14 @@ Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while B
 the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
 `/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
 Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role) when the project has no other editors and that session is the viewer's own and not shared. Delivery registers that session as the viewer's space session, replacing its earlier registration, so later actions from the Space's other surfaces also go to it, including after the Home link is removed or Factory is turned off.
+**Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
+selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
+closes it. That draft is the one the session's chat panel on the board keeps, not the session
+page's; a message the session still holds unsent comes back into it before the quote. A send that
+fails after it closed opens it again: a failed upload says **Open session to retry** (its Retry
+and Remove are in the session), and a failed text send says the message is back in the draft. A Space with no session opens New session with the quote, as from the Space's own page,
+and **Ask in side chat** opens the session.
 Inside Home, the Space may read this project's tickets (stage counts and a page of tickets) through
 its `tickets.read` capability; the host reads them as the viewer, shares identical reads for about
 5 seconds, and refuses a call that names no project when the Space is opened outside Home. Any Space with
@@ -96,10 +116,18 @@ page load, and Not now (closing the prompt) refuses that call and asks again on 
 
 When Spaces are on and the project has no other editors (no Edit or Manage grant to
 another user), the Lead offers a "<project name> overview" Space for the Home tab. It builds the
-Space when none is linked, declares `tickets.read` so the Space reads tickets live, publishes
-it, and asks the owner to link it through **⋯ → Home space**. Once `home_space_id` is set,
-the Lead keeps that Space current and doesn't replace it unless the owner asks. A shared
-project gets no Home space guidance from the Lead.
+Space when none is linked, declares `tickets.read` only if the page needs ticket data, publishes
+it, and links it itself with `home_space_set`, then tells the owner in one sentence that the
+overview is on the Home tab. The tool is the Lead's own session only (whichever role routes
+events), for the project's owner: the Space must be the owner's, published and not a template,
+and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ → Home space**. Once
+`home_space_id` is set, the Lead keeps that Space current with new revisions and replaces it
+with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
+Space; it never deletes it. An open board without a Home space re-reads the project's settings
+on its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about
+30 seconds without a reload. A shared project gets no Home space guidance from the Lead.
+
+The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 
 ## Driving it with the repro environment
 

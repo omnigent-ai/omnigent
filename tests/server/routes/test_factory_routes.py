@@ -30,6 +30,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.factory.work_rules import default_work_rules
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -47,6 +48,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     SqlAlchemyProjectStore,
     decode_config,
 )
+from tests._helpers.factory_key import factory_row_open_audit  # noqa: F401
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _RecordingShares
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _PilotOnlyFlags
@@ -132,6 +134,126 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
 
 
+@pytest.mark.asyncio
+async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
+    server: Any, db_uri: str
+) -> None:
+    client, _, _ = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    root = f"/v1/projects/{project}"
+    settings = root + "/factory/settings"
+    opened = await _view(client, project)
+    rules = opened["work_rules"]
+    defaults = opened["approval_defaults"]
+    assert {rule["key"] for rule in defaults} == {"product-ok", "risk-ok", "owner-ok", "approved"}
+    rules["format"] = 2
+    for kind in rules["kinds"]:
+        for profile in kind["land"].values():
+            if profile:
+                profile["requires"] = []
+    rules["approvals"] = [
+        {"name": "Legal", "when": [{"risk": True, "kinds": ["feature"], "requester": "owner"}]},
+        {"name": "Editorial", "when": [{}], "required": True},
+    ]
+    agent = _from_agent(db_uri, ALICE)
+
+    async def save(headers: dict[str, str] = AS_ALICE) -> httpx.Response:
+        return await client.patch(
+            settings,
+            headers={**headers, "If-Match": f'"{opened["work_rules_fingerprint"]}"'},
+            json={"work_rules": rules},
+        )
+
+    for headers in (AS_BOB, agent):
+        assert (await save(headers)).status_code == 403
+    saved = await save()
+    assert saved.status_code == 200, saved.text
+    assert (await save()).status_code == 409
+    opened = saved.json()
+    rules = opened["work_rules"]
+    created = await client.post(
+        root + "/tickets",
+        headers=AS_ALICE,
+        json={"title": "Launch", "labels": [{"key": "kind", "value": "feature"}, {"key": "risk"}]},
+    )
+    ticket = root + "/tickets/" + created.json()["id"]
+    url = ticket + "/sign-offs"
+
+    async def view() -> dict[str, Any]:
+        response = await client.get(url, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    state = await view()
+    assert [r["name"] for r in state["approvals"]] == ["Legal", "Editorial"]
+    assert [r["name"] for r in state["pending"]] == ["Editorial"]
+    legal = rules["approvals"][0]
+    decision = {"key": legal["key"], "snapshot": state["snapshot"]}
+    for headers in (AS_BOB, agent):
+        assert (await client.post(url, json=decision, headers=headers)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    # An old server recognizes the registry and can edit its own fields. It
+    # rewrites only work_rules, preserving the owner's rules and decision IDs.
+    stored = _stored_config(db_uri, project)
+    mirror = stored["factory"]["work_rules"]
+    assert mirror == default_work_rules().document()
+    mirror["kinds"][0]["start"]["instructions"] = "Read the brief"
+    _write_stored_config(db_uri, project, stored)
+    assert (await save()).status_code == 409
+    opened = await _view(client, project)
+    assert opened["work_rules"]["approvals"] == rules["approvals"]
+    rules = opened["work_rules"]
+    assert rules["kinds"][0]["start"]["instructions"] == "Read the brief"
+    assert (await view())["approvals"][0]["recorded"]
+    legal = rules["approvals"][0]
+    moved = await client.patch(
+        ticket,
+        headers=AS_ALICE,
+        json={"title": "New launch", "remove_labels": ["risk"], "stage_id": "done"},
+    )
+    assert moved.status_code == 200, moved.text
+    state = await view()
+    assert state["approvals"][0]["recorded"] and not state["approvals"][0]["applies"]
+    legal["name"] = "Counsel"
+    renamed = await save()
+    assert renamed.status_code == 200, renamed.text
+    opened = renamed.json()
+    decision.update(withdraw=True, snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    state = await view()
+    assert state["approvals"][0]["name"] == "Counsel"
+    decision.update(snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_BOB)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert [row["name"] for row in (await view())["approvals"]] == ["Editorial"]
+    restored = await client.patch(ticket, headers=AS_ALICE, json={"add_labels": [{"key": "risk"}]})
+    assert restored.status_code == 200
+    assert not (await view())["approvals"][0]["recorded"]
+    rules["approvals"] = []
+    cleared = await save()
+    assert cleared.status_code == 200
+    assert (await view())["approvals"] == []
+    opened = cleared.json()
+    rules["approvals"] = [legal]
+    assert (await save()).status_code == 400
+    # Restored built-ins use their existing signer policy and audit label changes.
+    risk = next(item for item in opened["approval_defaults"] if item["key"] == "risk-ok")
+    rules["approvals"] = [{**risk, "required": False}]
+    assert (await save()).status_code == 200
+    for withdraw in (False, True):
+        state = await view()
+        assert not state["pending"]
+        action = {"key": "risk-ok", "withdraw": withdraw, "snapshot": state["snapshot"]}
+        response = await client.post(url, json=action, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        events = (await client.get(ticket + "/events", headers=AS_ALICE)).json()["data"]
+        payload = events[-1]["payload"]
+        assert payload["sign_off"]["key"] == "risk-ok"
+        assert ("risk-ok" in {label["key"] for label in payload["changes"]["labels"]}) != withdraw
+
+
 def _share(db_uri: str, project_id: str, level: int) -> None:
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
@@ -159,8 +281,9 @@ def _factory_routes(app: FastAPI) -> list[tuple[str, str]]:
     """Every route Factory mounts, as ``(method, path)``."""
     return sorted(
         (method, route.path)
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.endpoint.__module__.startswith("omnigent.factory")
+        for route in iter_effective_routes(app.routes)
+        if isinstance(original_route(route), APIRoute)
+        and original_route(route).endpoint.__module__.startswith("omnigent.factory")
         for method in route.methods
     )
 
@@ -258,7 +381,11 @@ async def test_shared_projects_past_the_first_page_are_reachable(
     ).json()
     assert rest["next_cursor"] is None
     assert sorted(first + [entry["id"] for entry in rest["data"]]) == sorted(shared)
-    assert rest["data"][0]["permission_level"] == LEVEL_READ
+    # Shared listings preserve owner identity and access levels.
+    assert {
+        (entry["permission_level"], entry.get("owner_id"))
+        for entry in listing["shared_projects"] + rest["data"]
+    } == {(LEVEL_READ, ALICE)}
     # Alice owns them all, so she sees none as shared and gets no cursor.
     own = (await client.get("/v1/projects", headers=AS_ALICE)).json()
     assert "shared_next_cursor" not in own and len(own["data"]) == 3
@@ -892,15 +1019,51 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     project_id = await _project(client, db_uri)
     _share(db_uri, project_id, LEVEL_MANAGE)
     url = f"/v1/projects/{project_id}/factory/settings"
-    kinds = default_work_rules().document()["kinds"]
+    project_url = f"/v1/projects/{project_id}"
+    opened = await client.get(f"{project_url}/factory", headers=AS_ALICE)
+    assert opened.headers["ETag"] == f'"{opened.json()["work_rules_fingerprint"]}"'
+    defaults = opened.json()["work_rules"]
+    assert defaults == default_work_rules().document()
+    config = (await client.get(project_url, headers=AS_ALICE)).json()["config"]
+    assert "work_rules" not in config["factory"]
+    kinds = defaults["kinds"]
+    kinds[0].update(name="Enhancement", file_by="owner", start={"instructions": "Plan first"})
+    kinds[0]["land"]["owner"]["requires"].append("risk-ok")
     document = {"format": 1, "kinds": [*kinds, {"id": "incident", "name": "Incident"}]}
-    saved = await client.patch(url, json={"work_rules": document}, headers=AS_ALICE)
+    saved = await client.patch(
+        url,
+        json={"work_rules": document},
+        headers={**AS_ALICE, "If-Match": opened.headers["ETag"]},
+    )
     assert saved.status_code == 200, saved.text
     rules = saved.json()["work_rules"]
+    assert rules["kinds"][:-1] == kinds
     assert rules["kinds"][-1]["land"]["non_owner"] is None
+    config["factory"]["work_rules"] = rules
+    assert (await client.get(project_url, headers=AS_ALICE)).json()["config"] == config
     assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).json()[
         "work_rules"
     ] == rules
+    # A client without a precondition can still save. Its edit invalidates an open draft.
+    draft = saved.json()["work_rules"]
+    rules["kinds"][0]["start"]["instructions"] = "Plan and verify"
+    legacy = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["work_rules"] == rules
+    fingerprint = saved.json()["work_rules_fingerprint"]
+    assert legacy.json()["work_rules_fingerprint"] != fingerprint
+
+    draft["kinds"][1]["name"] = "Defect"
+    stale = await client.patch(
+        url,
+        json={"work_rules": draft},
+        headers={**AS_ALICE, "If-Match": f'"{fingerprint}"'},
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "conflict"
+    assert "Work rules changed elsewhere. Reload before saving." in stale.text
+    assert (await client.get(project_url, headers=AS_ALICE)).json()["config"] == config
+
     chosen = {"allowed": True, "requires": ["approved", "product-ok"]}
     rules["kinds"][-1]["land"]["non_owner"] = chosen
     for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
@@ -1103,6 +1266,7 @@ async def test_without_a_cipher_factory_settings_are_stored_in_plain_text(
     assert _stored_config(db_uri, project_id)["factory"] == {
         "enabled": True,
         "mandate": "Plain mandate.",
+        "reviewer_choice_open": True,
     }
 
 
@@ -1434,7 +1598,9 @@ async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls
     assert key_service.batch_sizes == batch_sizes
     factory = {item["id"]: item["config"]["factory"] for item in listed.json()["data"]}
     expected = {
-        project_id: {"enabled": True} if outage else {"enabled": True, "mandate": mandate}
+        project_id: {"enabled": True}
+        if outage
+        else {"enabled": True, "mandate": mandate, "reviewer_choice_open": True}
         for project_id, mandate in mandates.items()
     }
     assert {project_id: factory[project_id] for project_id in mandates} == expected
@@ -1466,6 +1632,48 @@ async def test_a_cold_factory_settings_read_opens_the_seal_off_the_event_loop(
         response = await client.patch(f"{url}/settings", json={}, headers=AS_ALICE)
     assert response.status_code == 200, response.text
     assert key_service.threads and loop_thread not in key_service.threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("factory_row_open_audit")
+async def test_factory_row_decrypts_run_off_the_event_loop(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri, opted_in=False)
+    enabled = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": True}, headers=AS_ALICE
+    )
+    assert enabled.status_code == 200, enabled.text
+    loop_thread = threading.get_ident()
+    key_service.threads.clear()
+    identities = f"/v1/projects/{project_id}/identities"
+    created_identity = await client.post(
+        identities, json={"name": "Reviewer", "instructions": "Review changes."}, headers=AS_ALICE
+    )
+    assert created_identity.status_code == 200, created_identity.text
+    assert key_service.threads and loop_thread not in key_service.threads
+    identity_id = created_identity.json()["id"]
+    key_service.threads.clear()
+    tickets = f"/v1/projects/{project_id}/tickets"
+    created_ticket = await client.post(
+        tickets,
+        json={"title": "Review change", "labels": [{"key": "assignee", "value": "Reviewer"}]},
+        headers=AS_ALICE,
+    )
+    assert created_ticket.status_code == 200, created_ticket.text
+    assert key_service.threads and loop_thread not in key_service.threads
+    ticket = f"{tickets}/{created_ticket.json()['id']}"
+    for method, url, body in (
+        ("GET", ticket, None),
+        ("POST", f"{ticket}/comments", {"text": "Ready for review."}),
+        ("GET", identities, None),
+        ("GET", f"{identities}/{identity_id}", None),
+    ):
+        key_service.threads.clear()
+        response = await client.request(method, url, json=body, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        assert key_service.threads and loop_thread not in key_service.threads, url
 
 
 @pytest.mark.asyncio

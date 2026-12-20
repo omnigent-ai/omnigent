@@ -52,6 +52,9 @@ from tests.e2e.conftest import (
 )
 from tests.e2e.helpers import final_assistant_text
 
+# The runner-compat CI pins an older runner; this needs 0.26.0's rate-limited policy-check wait.
+pytestmark = pytest.mark.min_runner_version("0.26.0")
+
 # How long the session's policy check stays rate limited, from its first limited POST.
 _LIMIT_WINDOW_S = 10.0
 _RETRY_AFTER_S = 2

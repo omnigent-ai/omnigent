@@ -323,6 +323,8 @@ export function FilesPageTree({
       if (searching) void search.refetch();
     },
   });
+  // The header steps up a folder as its ⋯ does.
+  const parentFolder = folderActions.find((action) => action.key === "parent-folder");
   // Typing keeps the previous matches in view, but a new root's search starts from none:
   // matches from the old folder would open the wrong paths. Switching ignored files off
   // starts from none too, so the old search's ignored matches don't linger.
@@ -424,6 +426,16 @@ export function FilesPageTree({
       >
         <LocateFixedIcon />
       </HeaderButton>
+      {parentFolder ? (
+        <HeaderButton
+          label={parentFolder.label}
+          tooltip={parentFolder.label}
+          disabled={parentFolder.disabled}
+          onClick={parentFolder.onSelect}
+        >
+          {parentFolder.icon}
+        </HeaderButton>
+      ) : null}
       <HeaderButton
         label={GO_TO_FILE_LABEL}
         tooltip={fileFinderAvailable ? GO_TO_FILE_LABEL : GO_TO_FILE_UNAVAILABLE}

@@ -48,6 +48,7 @@ from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
     ASK_MEMBERS_MAX,
+    QUESTION,
     Ask,
     answers,
     needs_human,
@@ -821,6 +822,15 @@ def _settle(
         )
         stored_question = comment if comment is not None else needs_human(after)
         ask = replace(ask, question=normalize_question(stored_question))
+        if (
+            caller.source_session_id is not None
+            and ask.reason == QUESTION
+            and ask.question is None
+        ):
+            raise _invalid(
+                "A needs-human ask needs the exact question: put it in `comment`, "
+                "with an @mention of the person who decides."
+            )
         return _Settled(after, raised=ask, previous=current)
     acted = current is not None and answers(caller, current)
     if explicit or not acted:
@@ -884,6 +894,8 @@ def create_ticket(
     labels: Sequence[Mapping[str, Any]] = (),
     related_ids: Sequence[str] = (),
     external_ref: str | None = None,
+    source_ticket_id: str | None = None,
+    follow_up_for: str | None = None,
 ) -> dict[str, Any]:
     """File a ticket, in the project's initial stage unless *stage_id* names another.
 
@@ -916,29 +928,63 @@ def create_ticket(
     if found:
         created["redacted"] = found
     related = _related(None, related_ids)
-    settled = _settle(
-        caller,
-        _reads(factory, caller, stored),
-        before=[],
-        after=stored,
-        requested_by=caller.user_id,
-        latest_ask=None,
-        comment=None,
-        explicit=True,
-        original_labels=validated_labels,
-    )
+    if follow_up_for not in (None, "source_owner", "caller"):
+        raise _invalid("Choose source_owner or caller for follow-up attribution")
+    if follow_up_for is not None and source_ticket_id is None:
+        raise _invalid("Follow-up attribution requires a source ticket")
+    if follow_up_for == "source_owner" and caller.source_session_id is None:
+        raise _invalid("Direct human follow-ups use the caller as requester and owner")
+    attribution = follow_up_for or ("source_owner" if caller.source_session_id else "caller")
+    source_id = parse_id(source_ticket_id) if source_ticket_id is not None else None
+    if source_ticket_id is not None:
+        if source_id is None:
+            raise _ticket_not_found()
+        related = _related(None, list(dict.fromkeys([*related, source_id])))
+        created["source_ticket_id"] = source_id
     current = caller
+    current_reads: _Reads | None = None
+
+    def settle_creation(requester: str | None, reads: _Reads) -> list[tuple[str, dict[str, Any]]]:
+        settled = _settle(
+            current,
+            reads,
+            before=[],
+            after=stored,
+            requested_by=requester,
+            latest_ask=None,
+            comment=None,
+            explicit=True,
+            original_labels=validated_labels,
+        )
+        return [*_ask_events(settled), *linked]
+
+    events = (
+        settle_creation(caller.user_id, _reads(factory, caller, stored))
+        if source_id is None
+        else []
+    )
 
     def check_project(session: Session, project: Project) -> None:
-        nonlocal current
-        current, reads = _approval_context(factory, caller, project, session, stored)
+        nonlocal current, current_reads
+        current, current_reads = _approval_context(factory, caller, project, session, stored)
         given_sign_offs(
             current,
             (),
             stored,
-            from_reviewer=reads.from_reviewer,
-            from_router=reads.from_router,
+            from_reviewer=current_reads.from_reviewer,
+            from_router=current_reads.from_router,
         )
+
+    def choose_requester(
+        session: Session,
+    ) -> tuple[str | None, Sequence[tuple[str, dict[str, Any]]], dict[str, Any]]:
+        assert source_id is not None and current_reads is not None
+        source = factory.tickets.get_ticket(caller.project.id, source_id, session=session)
+        if source is None:
+            raise _ticket_not_found()
+        audit = {"follow_up_for": attribution}
+        requester = source.owner_id if attribution == "source_owner" else caller.user_id
+        return requester, settle_creation(requester, current_reads), audit
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
@@ -948,22 +994,24 @@ def create_ticket(
         return stage.id, {"stage": stage.snapshot()}
 
     with _store_errors():
-        ticket = factory.tickets.create_ticket(
+        ticket, recorded = factory.tickets.create_ticket_recording(
             caller.project.id,
             title=title,
             description=description,
             choose_stage=choose,
             check_project=check_project
-            if APPROVED_LABEL in {label["key"] for label in stored}
+            if source_id is not None or APPROVED_LABEL in {label["key"] for label in stored}
             else None,
             actor=caller.actor,
             labels=stored,
             related_ids=related,
             requested_by=caller.user_id,
+            choose_requester=choose_requester if source_id is not None else None,
             payload=created,
-            events=[*_ask_events(settled), *linked],
+            events=events,
         )
-    factory.ticket_events_written(ticket)
+    # Published as soon as the commit returns, before any read that could still fail.
+    factory.ticket_events_written(ticket, recorded)
     factory.queue_usage(
         "ticket.filed",
         project_id=caller.project.id,
@@ -1132,7 +1180,7 @@ def update_ticket(
         raise _ticket_not_found()
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
-    factory.ticket_events_written(ticket)
+    factory.ticket_events_written(ticket, events)
     return _with_ask(factory, current, ticket, asked)
 
 
@@ -1203,7 +1251,7 @@ def comment_on_ticket(
         raise _ticket_not_found()
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
-    factory.ticket_events_written(ticket)
+    factory.ticket_events_written(ticket, events)
     return {
         "ticket": _with_ask(factory, caller, ticket),
         "comment": _event_views(factory, caller, ticket, [event])[0],
@@ -1321,7 +1369,7 @@ def reassign_owner(
     if result is None:
         raise _ticket_not_found()
     if result[1]:
-        factory.ticket_events_written(result[0])
+        factory.ticket_events_written(result[0], result[1])
     return ticket_view(result[0], _roles_for(factory, caller.project, [result[0].labels]))
 
 
@@ -2019,6 +2067,7 @@ def list_events(
     *,
     after: str | None = None,
     since_position: int | None = None,
+    before_position: int | None = None,
     limit: int = 50,
     newest_first: bool = False,
 ) -> dict[str, Any]:
@@ -2031,6 +2080,7 @@ def list_events(
             ticket.id,
             after=after,
             since_position=since_position,
+            before_position=before_position,
             limit=_page(limit),
             newest_first=newest_first,
         )
