@@ -319,53 +319,85 @@ async def test_project_lifespan_starts_no_application_workers(
     assert caplog.messages.count("Starting server plane: project") == 1
 
 
-@pytest.mark.asyncio
-async def test_project_lifespan_runs_factory_loops_behind_the_background_gate(
-    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.factory.notifications import FactoryNotifications
+def _fast_project_factory_loops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten the outbox poll and retention tick so loop exits happen within a test."""
+    from omnigent.factory import notifications
     from omnigent.factory.runtime import FactoryRuntime
-    from tests._helpers.polling import poll_until_async
-    from tests.server.test_factory_lifecycle import FACTORY_TABLES
 
-    started: dict[str, Any] = {}
-    real_outbox_start = FactoryNotifications.start
+    monkeypatch.setattr(notifications, "LEASE_POLL_SECONDS", 0.01)
     real_retention_start = FactoryRuntime.start_beta_retention
 
-    def record_outbox(self, *, turn_end_enabled):
-        started["outbox_gate"] = turn_end_enabled
-        real_outbox_start(self, turn_end_enabled=turn_end_enabled)
-        started["outbox_task"] = self._task
+    def fast_retention_start(self, **kwargs):
+        return real_retention_start(self, **{**kwargs, "interval_seconds": 0.01})
 
-    def record_retention(self, *, enabled, **kwargs):
-        started["retention_gate"] = enabled
-        return real_retention_start(self, enabled=enabled, **kwargs)
+    monkeypatch.setattr(FactoryRuntime, "start_beta_retention", fast_retention_start)
 
-    monkeypatch.setattr(FactoryNotifications, "start", record_outbox)
-    monkeypatch.setattr(FactoryRuntime, "start_beta_retention", record_retention)
+
+@pytest.mark.asyncio
+async def test_project_lifespan_with_the_gate_closed_starts_no_factory_loops(
+    plane_app, db_uri: str
+) -> None:
+    from tests.server.test_factory_lifecycle import FACTORY_TABLES
+
     app = plane_app("project")
-    gate_reads = []
-    gate_open = False
-
-    def background_gate() -> bool:
-        gate_reads.append(1)
-        return gate_open
-
-    app.state.factory_background_gate = background_gate
+    app.state.factory_background_gate = lambda: False
     with recorded_statements(db_uri) as statements:
         async with app.router.lifespan_context(app):
-            # The outbox's first pass reads the gate before any work, so wait for that read.
-            await poll_until_async(lambda: len(gate_reads) >= 1)
-            assert not started["outbox_gate"]() and not started["retention_gate"]()
-            assert app.state.factory_retention_task is not None
-            gate_open = True
-            assert started["outbox_gate"]() and started["retention_gate"]()
-            gate_open = False
-            retention_task = app.state.factory_retention_task
-    # With the gate closed, neither loop reads Factory tables, the ticket event outbox included.
-    factory_tables = (*FACTORY_TABLES, "beta_factory_events")
-    assert not any(table in sql for sql in statements for table in factory_tables)
-    assert started["outbox_task"].done() and retention_task.done()
+            # Startup alone decides: no outbox task, no retention task, and no Factory SQL.
+            assert not app.state.project_factory_notifications.running
+            assert app.state.factory_retention_task is None
+    assert not any(table in sql for sql in statements for table in FACTORY_TABLES)
+
+
+@pytest.mark.asyncio
+async def test_a_push_after_the_gate_opens_starts_the_loops_and_reaches_the_outbox(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+    from tests._helpers.polling import poll_until_async
+
+    _fast_project_factory_loops(monkeypatch)
+    passes: list[int] = []
+    real_pending = SqlAlchemyProjectTicketStore.pending_notifications
+
+    def spy_pending(self, *args, **kwargs):
+        passes.append(1)
+        return real_pending(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyProjectTicketStore, "pending_notifications", spy_pending)
+    app = plane_app("project")
+    gate_open = False
+    app.state.factory_background_gate = lambda: gate_open
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        outbox = app.state.project_factory_notifications
+        assert not outbox.running and app.state.factory_retention_task is None
+        gate_open = True
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+        assert outbox.running
+        assert app.state.factory_retention_task is not None
+        await poll_until_async(lambda: len(passes) >= 1)
+
+
+@pytest.mark.asyncio
+async def test_closing_the_gate_makes_the_project_loops_exit(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests._helpers.polling import poll_until_async
+
+    _fast_project_factory_loops(monkeypatch)
+    app = plane_app("project")
+    gate_open = True
+    app.state.factory_background_gate = lambda: gate_open
+    async with app.router.lifespan_context(app):
+        outbox = app.state.project_factory_notifications
+        retention_task = app.state.factory_retention_task
+        await poll_until_async(lambda: outbox.running and not retention_task.done())
+        gate_open = False
+        await poll_until_async(lambda: not outbox.running and retention_task.done())
 
 
 @pytest.mark.asyncio

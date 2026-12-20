@@ -2341,6 +2341,7 @@ class FactoryRuntime:
         enabled: Callable[[], bool],
         owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
+        stop_when_closed: bool = False,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
 
@@ -2348,7 +2349,10 @@ class FactoryRuntime:
         """
         return asyncio.create_task(
             self.run_beta_retention(
-                enabled=enabled, owned_projects=owned_projects, interval_seconds=interval_seconds
+                enabled=enabled,
+                owned_projects=owned_projects,
+                interval_seconds=interval_seconds,
+                stop_when_closed=stop_when_closed,
             )
         )
 
@@ -2358,11 +2362,13 @@ class FactoryRuntime:
         enabled: Callable[[], bool],
         owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
+        stop_when_closed: bool = False,
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
         The loop always runs, but each tick does nothing while *enabled*, the server's
-        background gate, is closed. The default interval is ten minutes.
+        background gate, is closed. The default interval is ten minutes. With
+        *stop_when_closed*, the loop instead ends at the first tick that finds the gate closed.
         Purge and claims always use global leases. Each pod with an ownership hook
         walks its own project cursor. Cancellation waits for the bounded run to
         finish and release its lease.
@@ -2371,6 +2377,8 @@ class FactoryRuntime:
         while True:
             await asyncio.sleep(interval_seconds)
             if not enabled():
+                if stop_when_closed:
+                    return
                 continue
             filter_projects = (
                 self.project_ownership.for_sweep(owned_projects)

@@ -3113,12 +3113,14 @@ def create_app(
             app.state.factory_background_gate, "factory_background_gate"
         )
 
-    def start_factory_retention() -> asyncio.Task[None] | None:
+    def start_factory_retention(*, stop_when_closed: bool = False) -> asyncio.Task[None] | None:
         """The retention loop; each tick checks the background gate before any work."""
         if app.state.factory is None:
             return None
         return app.state.factory.start_beta_retention(
-            enabled=factory_background_open, owned_projects=factory_owned_projects
+            enabled=factory_background_open,
+            owned_projects=factory_owned_projects,
+            stop_when_closed=stop_when_closed,
         )
 
     async def stop_factory_retention() -> None:
@@ -3128,8 +3130,26 @@ def create_app(
             with suppress(asyncio.CancelledError):
                 await task
 
-    def build_factory_notifications() -> FactoryNotifications | None:
-        """The Factory outbox worker for this plane's owned projects; None without Factory."""
+    def ensure_project_factory_loops() -> None:
+        """Project plane: start the outbox and retention loops while the gate is open.
+
+        Idempotent, and a gate read with no I/O. Each loop ends once the gate closes, and the
+        next call or startup with the gate open starts it again.
+        """
+        outbox = getattr(app.state, "project_factory_notifications", None)
+        if outbox is None or not factory_background_open():
+            return
+        if not outbox.running:
+            outbox.start(turn_end_enabled=factory_background_open, stop_when_closed=True)
+        retention = app.state.factory_retention_task
+        if retention is None or retention.done():
+            app.state.factory_retention_task = start_factory_retention(stop_when_closed=True)
+
+    def build_factory_notifications(*, project_plane: bool = False) -> FactoryNotifications | None:
+        """The Factory outbox worker for this plane's owned projects; None without Factory.
+
+        A project plane's conversation store is read-only, so it does not count expired digests.
+        """
         if app.state.factory is None:
             return None
         return FactoryNotifications(
@@ -3137,6 +3157,7 @@ def create_app(
             deliver_factory_turn,
             owner_scope=factory_owner_scope,
             owned_projects=factory_owned_projects,
+            counts_expired=not project_plane,
             board_scan_delivery=factory_board_scan_delivery,
             elect_scanner=lambda: (
                 host_sharded
@@ -3229,13 +3250,14 @@ def create_app(
                         scheduled_task_dispatch or ScheduledTaskDispatchHooks()
                     ).groups_events,
                 )
-            # The same outbox and retention loops as the other planes, scoped to the projects
-            # this pod owns; each pass reads the background gate before any work.
-            factory_notifications = build_factory_notifications()
-            if factory_notifications is not None:
-                factory_notifications.start(turn_end_enabled=factory_background_open)
-            app_inst.state.factory_retention_task = start_factory_retention()
+            # The outbox and retention loops run only while the background gate is open. They
+            # start here when it is open, and again on a ticket push once it opens.
+            app_inst.state.project_factory_notifications = build_factory_notifications(
+                project_plane=True
+            )
+            app_inst.state.factory_retention_task = None
             try:
+                ensure_project_factory_loops()
                 with monitor_event_loop():
                     yield
             finally:
@@ -3243,8 +3265,11 @@ def create_app(
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await metrics_publish_task
-                if factory_notifications is not None:
-                    await factory_notifications.stop()
+                # Cleared first, so a push arriving during shutdown cannot start a loop.
+                outbox = app_inst.state.project_factory_notifications
+                app_inst.state.project_factory_notifications = None
+                if outbox is not None:
+                    await outbox.stop()
                 await stop_factory_retention()
                 if app_inst.state.factory is not None:
                     await app_inst.state.factory.stop_role_starts()
@@ -4019,6 +4044,9 @@ def create_app(
             background_enabled=lambda: deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"
             ),
+            # Only the project plane's push starts its loops, once a write opens the gate.
+            counts_expired=plane != "project",
+            on_write=ensure_project_factory_loops if plane == "project" else None,
         )
         if plane != "session" and app.state.factory is not None
         else None
