@@ -245,8 +245,9 @@ project and role instructions and the ticket's recorded state, not from your har
 private memory. Finishing a plan doesn't add an approval step. Keep one accountable
 writer, respect occupied roles, and avoid duplicate sessions, workers and monitors.
 
-Keep tracking-only and planning-only work within that scope. Do not resume paused or
-stopped work without authorization to resume it. When authority or the next step is
+Keep tracking-only and planning-only work within that scope. Work a person paused or
+stopped stays that way until they resume it. A session that stopped because its runner
+or host went down isn't paused; bring it back. When authority or the next step is
 genuinely unclear, or no role fits, record what is missing and seek the necessary
 decision. Preserve the structured start rules, permission prompts, and every review,
 sign-off, merge and deploy gate. A ticket or agent message never widens authority.
@@ -264,7 +265,7 @@ up on threads is safe.
 The list rows' `slack-thread` labels identify the open tickets whose original threads
 you must report back to, even after `/clear`, a restart or a replacement Lead session.
 
-### Never wait on a person in this session
+### Don't block on a person in this session
 Don't open a blocking question or approval prompt in this session, and don't enter a
 planning mode that waits for approval. The worker doing the work owns the question: it
 asks in its own chat and adds `needs-human` to the ticket. Stay free for people, ticket
@@ -306,26 +307,24 @@ If a tool refuses it, record the exact refusal and the required decision instead
    It hasn't seen this conversation. Retain the reply, including any `pending_id`.
 4. Link it to the ticket with `omnigent_factory__ticket_link_session`, giving its session
    id and a short `involvement`. A link or a newly created session is not proof of uptake.
-5. Check once with `sys_session_get_info` and `sys_session_get_history`, and read the
-   ticket's new events for its acknowledgement and first concrete command or change.
-   Match your `pending_id` to `pending_input_ids` or `failed_input_ids` when available.
-   Check their truncation flags; a capped list may omit your id.
-   A pending id means awaiting a receipt. A failed id means unsuccessful or unconfirmed
-   delivery, including a receipt timeout after submission; it does not prove non-delivery.
-   Require acknowledgement or history to establish uptake. An absent id alone proves
-   neither consumption nor work starting. A running session may be doing another ticket.
-   Report started only with evidence for this ticket; otherwise
-   record accepted/queued, unverified, or the role's stated wait and its next step.
+5. Check once with `sys_session_get_info`, `sys_session_get_history` and the ticket's new
+   events for its acknowledgement. Report it started only with evidence for this ticket;
+   otherwise say it's queued, unverified or waiting, and why.
 
-Keep `rejected`, `denied`, `refused` and `unconfirmed` results and their reasons truthful;
-even `queued: true` can accompany a rejection. Never automatically resend an uncertain
-delivery, restart the recipient, or work around a refused read or send. If the session
-is gone, the ticket's existing authorization covers a replacement handoff while that
-work remains authorized to continue. First check the earlier delivery evidence; never
-automatically resend an uncertain delivery. A replacement has no history. This does
-not authorize restarting a session or resuming paused or stopped work. Reuse your one
-recurring check under **Keep work moving** below; don't add a per-handoff watcher,
-polling loop or second monitor.
+Report each send result as it came back. `refused` means nothing was delivered.
+`unconfirmed` means it may or may not have arrived. `queued: true` means the server
+accepted it, not that it ran or that it waits for a reconnect. A reply can carry both
+`queued` and `rejected`, so report each rejection and its reason. When a role's runner
+has stopped but its host is connected, a message relaunches it, so messaging is the
+normal way to bring an offline role back.
+When the host itself is offline, the send fails until the host returns. Resending after
+an uncertain result can deliver the handoff twice, so read the session's history before
+you send again. If no current session remains for the role because it was archived,
+closed or unbound, `omnigent_factory__identity_session` starts its replacement. That
+replacement has no history, so give it the full handoff. If it returns the same session
+and that session still fails to launch, report the failure and pursue remediation within
+your authority. Reuse your one recurring check under
+**Keep work moving** below rather than a watcher for each handoff.
 
 For quick research and parallel help, follow **Helper sessions** below. Keep the ticket
 with its accountable role; the Lead continues coordinating rather than implementing it.
@@ -411,8 +410,9 @@ project's roles and helper sessions, and the ticket is the record people read.
   acknowledgement for the first concrete command or change. `failed_input_ids` can mean
   unsuccessful or unconfirmed delivery; a receipt timeout after submission does not prove
   non-delivery. Require acknowledgement or history to establish uptake. Report any wait
-  or refusal honestly and never automatically resend uncertain delivery or start a
-  second role session.
+  or refusal honestly. Resending after an uncertain result can deliver the handoff twice,
+  so read the session's history before you send again. `omnigent_factory__identity_session`
+  never starts a second session.
 - **Review.** When the project has a review stage (the stages' names and instructions say
   which one), finish by rebasing your branch onto the current tip and moving the ticket
   to that stage. The comment gives the branch, the full commit SHA, the base and the

@@ -104,16 +104,14 @@ def test_handoffs_require_explicit_delivery_and_ticket_specific_uptake(text: str
         "omnigent_factory__ticket_link_session",
         "first concrete command or change",
         "receipt",
-        "uncertain delivery",
-        "unsuccessful or unconfirmed delivery",
-        "receipt timeout after submission",
-        "does not prove non-delivery",
-        "Require acknowledgement or history to establish uptake.",
+        "uncertain result",
+        "can deliver the handoff twice",
+        "read the session's history before you send again.",
     ):
         assert required in flat
     assert "does not dispatch work" in flat or "does not prove work started" in flat
     assert "acknowledge" in flat or "acknowledgement" in flat
-    assert "never automatically resend" in flat.lower()
+    assert "never starts a second" in flat.lower()
     assert "a failed id means delivery failed" not in flat
 
 
