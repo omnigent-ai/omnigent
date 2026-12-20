@@ -26,8 +26,12 @@ from tests._helpers.providers import isolate_provider_resolution
     ("helper", "subscription_auth"),
     [(None, False), ("", False), ("printf test-token", False), (None, True)],
 )
+@pytest.mark.parametrize("stream_input", [True, False])
 def test_model_probe_uses_configured_auth_helper(
-    monkeypatch: pytest.MonkeyPatch, helper: str | None, subscription_auth: bool
+    monkeypatch: pytest.MonkeyPatch,
+    helper: str | None,
+    subscription_auth: bool,
+    stream_input: bool,
 ) -> None:
     for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
         monkeypatch.setenv(name, "ambient-credential")
@@ -42,7 +46,7 @@ def test_model_probe_uses_configured_auth_helper(
         else None
     )
 
-    _, args, env = claude_native._claude_model_probe_invocation(config)
+    _, args, env = claude_native._claude_model_probe_invocation(config, stream_input=stream_input)
 
     for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         if helper or subscription_auth:
@@ -50,8 +54,12 @@ def test_model_probe_uses_configured_auth_helper(
         else:
             assert env[name] == "ambient-credential"
     assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "ambient-credential"
+    assert args.count("--settings") == 1
+    settings = json.loads(args[args.index("--settings") + 1])
+    expected: dict[str, object] = {"disableAllHooks": True}
     if helper:
-        assert json.loads(args[args.index("--settings") + 1])["apiKeyHelper"] == helper
+        expected["apiKeyHelper"] = helper
+    assert settings == expected
 
 
 @pytest.mark.posix_only
@@ -225,7 +233,26 @@ async def test_model_probe_interrupt_terminates_wrapper_children(
     monkeypatch.setattr(
         claude_native, "_claude_model_probe_invocation", lambda *_args, **_kwargs: invocation
     )
-    monkeypatch.setattr(claude_native, "_CLAUDE_MODEL_PROBE_TIMEOUT_S", 60.0 if cancel else 1.0)
+    # Arm the timeout-variant deadline only after the wrapper publishes its
+    # child, so a loaded machine cannot reap the wrapper before it is ready.
+    # The gate is keyed on the probe's own timeout value; the module's asyncio
+    # binding is swapped wholesale so the real asyncio module stays untouched.
+    real_timeout = asyncio.timeout
+
+    @contextlib.asynccontextmanager
+    async def deadline_after_readiness(delay: float):
+        if delay != 0.5:
+            async with real_timeout(delay):
+                yield
+            return
+        await poll_until_async(child_pid_path.exists, timeout_s=3)
+        async with real_timeout(delay):
+            yield
+
+    probe_asyncio = SimpleNamespace(**vars(asyncio))
+    probe_asyncio.timeout = deadline_after_readiness
+    monkeypatch.setattr(claude_native, "asyncio", probe_asyncio)
+    monkeypatch.setattr(claude_native, "_CLAUDE_MODEL_PROBE_TIMEOUT_S", 60.0 if cancel else 0.5)
     task = asyncio.create_task(
         claude_native._run_claude_model_probe(None, stream_input=False)
         if probe == "enumeration"

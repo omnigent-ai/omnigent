@@ -90,11 +90,65 @@ describe("HtmlPassthrough", () => {
   });
 
   it("renders a summary block as a visible disclosure line, comments as nothing", () => {
-    editor = makeEditor("<details>\n<summary>Gateway base URLs</summary>\n\nbody\n\n</details>");
-    const summary = editor.view.dom.querySelector('[data-html-passthrough="summary"]');
+    editor = makeEditor(
+      "<!-- note -->\n\n<details>\n<summary>Gateway base URLs</summary>\n\nbody\n\n</details>",
+    );
+    const summary = editor.view.dom.querySelector(".md-html-passthrough-summary");
     expect(summary?.textContent).toContain("Gateway base URLs");
+    const hidden = editor.view.dom.querySelectorAll('[data-html-passthrough="hidden"]');
+    expect(Array.from(hidden, (block) => block.textContent)).toEqual(["", ""]);
     // The raw HTML must NOT be injected into the DOM (no real <details> tag).
     expect(editor.view.dom.querySelector("details")).toBeNull();
+  });
+
+  it.each([
+    [
+      "prose inside a <div align> wrapper",
+      '<div align="center">\nDelta Kernel is a fast block store.\n</div>',
+      ["Delta Kernel is a fast block store."],
+    ],
+    [
+      "text after a comment on the same line",
+      "<!-- keep -->Blocks are stored on disk in order.",
+      ["Blocks are stored on disk in order."],
+    ],
+    [
+      "a <details> body right after its summary",
+      "<details>\n<summary>Storage</summary>\nEach block is immutable.\n</details>",
+      ["▸ Storage", "Each block is immutable."],
+    ],
+    ["text on the line after a <br>", "intro\n\n<br>\nblock", ["block"]],
+    [
+      "preformatted lines",
+      "<pre>\nfirst\n  second\n\nthird\n</pre>",
+      ["first", "  second", "", "third"],
+    ],
+    [
+      "text around content a browser hides",
+      "<div>\n<noscript>Enable JavaScript.</noscript><title>Page</title><p hidden>Draft</p>Kept.\n</div>",
+      ["Kept."],
+    ],
+    [
+      "table cells and line breaks",
+      "<table><tr><td>a</td><td>b</td></tr></table>\n<p>x<br>y</p>",
+      ["a b", "x", "y"],
+    ],
+  ])("shows the text of %s without changing the saved bytes", (_label, markdown, lines) => {
+    editor = makeEditor(markdown);
+    const block = editor.view.dom.querySelector('[data-html-passthrough="text"]');
+    expect(Array.from(block?.children ?? [], (line) => line.textContent)).toEqual(lines);
+    expect(editor.getMarkdown().trim()).toBe(markdown);
+  });
+
+  it("shows HTML block text without injecting the markup", () => {
+    editor = makeEditor(
+      '<div align="center">\n<script>alert(1)</script><style>p{}</style><b>bold</b> &amp; text\n</div>',
+    );
+    const block = editor.view.dom.querySelector('[data-html-passthrough="text"]');
+    expect(block?.textContent).toBe("bold & text");
+    for (const tag of ["div[align]", "script", "style", "b"]) {
+      expect(editor.view.dom.querySelector(tag)).toBeNull();
+    }
   });
 
   it("leaves <img>-bearing HTML blocks to the image pipeline", () => {
