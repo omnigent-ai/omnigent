@@ -2346,7 +2346,11 @@ function ProjectFolder({
     }
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
-  const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
+  const ownedRows = useSidebarTeamSessions(
+    shared ? EMPTY_CONVERSATIONS : mergedRows,
+    viewerId,
+    expanded && !shared && !placeholder && !archived ? projectId : null,
+  );
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
     // Pins take precedence over live folders.
