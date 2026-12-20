@@ -286,6 +286,14 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const replaceSearchParams = useReplaceSearchParams();
+  // Old Summary links open the Board, so drop their Summary-only parameters.
+  useEffect(() => {
+    if (searchParams.get("tab") !== "summary") return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("tab");
+    next.delete("section");
+    replaceSearchParams(next);
+  }, [searchParams, replaceSearchParams]);
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.

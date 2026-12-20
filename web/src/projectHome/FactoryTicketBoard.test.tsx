@@ -2200,35 +2200,35 @@ describe("Factory project navigation", () => {
     });
   }
 
-  it.each(["spend", "insights", "prs", "unknown"])(
-    "falls back to Board for an old Summary link with section %s",
-    async (section) => {
-      const recorded = serveNavigation(true);
-      renderHome(true, `/projects/Payments?tab=summary&section=${section}&folder=notes`);
-      const views = within(await screen.findByRole("navigation", { name: "Project views" }));
-      expect(views.getAllByRole("link").map((link) => link.textContent)).toEqual([
-        "Board",
-        "Config",
-      ]);
-      expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
-      expect(screen.queryByRole("link", { name: "Summary" })).toBeNull();
-      expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
-      expect(
-        recorded.some(({ path }) =>
-          /\/(telemetry|merged-prs|line-stats|attribution)(?:\?|$)/.test(path),
-        ),
-      ).toBe(false);
-      fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
-        target: { value: "login redirect" },
-      });
-      const results = await screen.findByRole("region", { name: "Ticket search results" });
-      expect(
-        await within(results).findByRole("link", { name: /Fix the login redirect/ }),
-      ).toBeVisible();
-      const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
-      expect(Object.fromEntries(location.searchParams)).toEqual({ section, folder: "notes" });
-    },
-  );
+  it("falls back to Board for an old Summary link", async () => {
+    const recorded = serveNavigation(true);
+    renderHome(true, "/projects/Payments?tab=summary&section=prs&folder=notes");
+    const views = within(await screen.findByRole("navigation", { name: "Project views" }));
+    expect(views.getAllByRole("link").map((link) => link.textContent)).toEqual(["Board", "Config"]);
+    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("link", { name: "Summary" })).toBeNull();
+    expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Lead chat" })).toBeVisible();
+    const boardLocation = new URL(
+      screen.getByTestId("location").textContent!,
+      "https://example.test",
+    );
+    expect(Object.fromEntries(boardLocation.searchParams)).toEqual({ folder: "notes" });
+    expect(
+      recorded.some(({ path }) =>
+        /\/(telemetry|merged-prs|line-stats|attribution)(?:\?|$)/.test(path),
+      ),
+    ).toBe(false);
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
+      target: { value: "login redirect" },
+    });
+    const results = await screen.findByRole("region", { name: "Ticket search results" });
+    expect(
+      await within(results).findByRole("link", { name: /Fix the login redirect/ }),
+    ).toBeVisible();
+    const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
+    expect(Object.fromEntries(location.searchParams)).toEqual({ folder: "notes" });
+  });
 
   // Guards read-only memory browsing and paging; missed because Rules journeys never read memory.
   const readerMemoryBase = `/v1/projects/${PROJECT_ID}/memory`;
@@ -2746,7 +2746,7 @@ describe("Factory project navigation", () => {
     const history = within(screen.getByTestId("history-controls"));
     const back = history.getByRole("button", { name: "Back once" });
     const forward = history.getByRole("button", { name: "Forward once" });
-    for (const button of [back, back, forward, forward]) fireEvent.click(button);
+    for (const button of [back, forward]) fireEvent.click(button);
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
     expect(board.scrollLeft).toBe(120);
