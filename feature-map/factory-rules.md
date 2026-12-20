@@ -1,7 +1,7 @@
 # Factory project Config
 
-Factory projects with explicit beta availability show Config beside Board and
-Summary. Board stays the default. Config reads existing settings and bounded
+Factory projects with explicit beta availability show Config beside Board.
+Board stays the default. Config reads existing settings and bounded
 identity/share pages. Only project owners can edit work rules inline under
 **Ticket kinds** and **Approvals**.
 
@@ -11,14 +11,14 @@ identity/share pages. Only project owners can edit work rules inline under
   default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
   `rules_section` values are `mandate`, `stages`, `kinds`, `approvals`, `team`, `people`, and
   `advanced`; the legacy `tools` value opens Advanced, and absent/unknown values
-  select Mandate. There is no Project tools tab. This key is independent of
-  Summary's `section`. View and section links push normal browser history and
-  preserve unrelated query parameters.
+  select Mandate. There is no Project tools tab. View and section links push
+  normal browser history and preserve unrelated query parameters. Old
+  `tab=summary` links show Board.
   Ticket search in the board controls row leaves Config for Board, removes `tab`,
   and keeps the other URL parameters, including an open ticket and chat.
-- `mounted-state`: Board and Summary stay mounted; Config contents mount on the first
+- `mounted-state`: Board stays mounted; Config contents mount on the first
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
-  chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
+  chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows filing permissions,
@@ -151,6 +151,6 @@ Configured landing profiles do not resolve a particular ticket's current sign-of
 policy. Missing fields are not empty policy. Board readers are owner-only and
 shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
 configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
-`spaces` are enabled) sits beside Board, Summary and Config and clears `tab=home`
+`spaces` are enabled) sits beside Board and Config and clears `tab=home`
 when searching tickets; the global shell, the right rail, a new editor,
 product-approver management and ownership transfer remain outside Config.
