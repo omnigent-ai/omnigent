@@ -691,6 +691,7 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 }
 
 const PAGE = 50;
+export const TICKET_EVENTS_PAGE_SIZE = PAGE;
 /** Linked sessions an agent tooltip names; the server's largest ticket page. */
 const TICKET_SESSION_NAMES = 100;
 
@@ -1170,12 +1171,13 @@ export function listTicketEvents(
   after: string | null,
   newestFirst = false,
   sincePosition?: number,
+  beforePosition?: number,
 ): Promise<Page<TicketEvent>> {
   return request(
     ticketPath(
       projectId,
       ticketId,
-      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition })}`,
+      `/events${query({ after, limit: TICKET_EVENTS_PAGE_SIZE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition, before_position: beforePosition })}`,
     ),
   );
 }

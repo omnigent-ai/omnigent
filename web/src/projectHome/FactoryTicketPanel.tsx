@@ -315,6 +315,15 @@ function FactoryTicketPanelBody({
   }, [accessLost, setEditing]);
   const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
+  const ask = ticket?.ask;
+  const loadedAskText =
+    typeof ask?.position === "number" ? askCommentText(loadedEvents, ask.position) : null;
+  const askKey = JSON.stringify([ticketKey, ask?.position, ask?.raised_at, ask?.question]);
+  // Retain only the readable ticket's current ask text when historical window pages expire.
+  const [retainedAsk, setRetainedAsk] = useState({ key: askKey, text: loadedAskText });
+  if (retainedAsk.key !== askKey || (loadedAskText !== null && loadedAskText !== retainedAsk.text))
+    setRetainedAsk({ key: askKey, text: loadedAskText });
+  const fullAskText = loadedAskText ?? (retainedAsk.key === askKey ? retainedAsk.text : null);
   if (!ticket) {
     return (
       <FactoryTicketLayout title="Ticket" {...layout}>
@@ -594,11 +603,7 @@ function FactoryTicketPanelBody({
                 onReply={() => {
                   commentBox.current?.focus({ preventScroll: true });
                 }}
-                askText={
-                  typeof ticket.ask.position === "number"
-                    ? askCommentText(loadedEvents, ticket.ask.position)
-                    : null
-                }
+                askText={fullAskText}
                 onShowAsk={(position) => {
                   // The timeline seeks to, scrolls to and highlights the linked entry, and
                   // scrolls again on each request, even when that entry was already linked.
