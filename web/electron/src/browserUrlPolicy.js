@@ -197,7 +197,13 @@ function isLoopbackAddress(address) {
  * Mac's own addresses, which Mac Chrome always opens (`allowLoopback`).
  */
 function isLoopbackHost(hostname) {
-  return isLoopbackName(hostname) || (isIpLiteral(hostname) && isLoopbackAddress(hostname));
+  const host = relativeHostname(hostname);
+  return isLoopbackName(host) || (isIpLiteral(host) && isLoopbackAddress(host));
+}
+
+/** A hostname without an absolute name's trailing dot: "localhost." is "localhost". */
+function relativeHostname(hostname) {
+  return hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
 }
 
 /**
@@ -269,7 +275,7 @@ async function checkAgentNavigation(
   if ((allowLocalhost && isLoopbackName(hostname)) || isIpLiteral(hostname)) {
     return verdict;
   }
-  if (allowLoopback && isLoopbackName(hostname)) return verdict;
+  if (allowLoopback && isLoopbackName(relativeHostname(hostname))) return verdict;
   let addresses = [];
   try {
     addresses = await resolveHost(hostname);
@@ -310,8 +316,10 @@ function isAgentConnectionAllowed(url, ip, { allowLocalhost = false, allowLoopba
     // Judge the address alone.
   }
   const loopbackNamesAllowed = allowLocalhost || allowLoopback;
-  if (loopbackNamesAllowed && LOOPBACK_HOSTS.has(hostname)) return { ok: true };
-  if (loopbackNamesAllowed && isLocalhostSubdomain(hostname)) {
+  // Mac Chrome takes "localhost." as "localhost"; the in-app browser's names stay as they are.
+  const loopbackName = allowLoopback ? relativeHostname(hostname) : hostname;
+  if (loopbackNamesAllowed && LOOPBACK_HOSTS.has(loopbackName)) return { ok: true };
+  if (loopbackNamesAllowed && isLocalhostSubdomain(loopbackName)) {
     // Chromium connects these names to loopback itself; anything else means a
     // resolver or proxy sent the request elsewhere.
     if (ip && isLoopbackAddress(ip)) return { ok: true };
@@ -398,6 +406,7 @@ module.exports = {
   isDirectOnly,
   isLocalhostSubdomain,
   lookupHostAddresses,
+  relativeHostname,
   // Exported for focused unit tests.
   proxyHosts,
   parseIpv4,

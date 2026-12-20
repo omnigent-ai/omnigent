@@ -433,6 +433,29 @@ describe("browserUrlPolicy — the Mac's own loopback (allowLoopback, Mac Chrome
     }
   });
 
+  it("takes an absolute name's trailing dot as the same loopback name", async () => {
+    for (const url of ["http://localhost.:3000/", "http://app.localhost.:3000/"]) {
+      assert.deepEqual(isAgentNavigationAllowed(url, { allowLoopback: true }), { ok: true }, url);
+      // oxlint-disable-next-line no-await-in-loop -- one name at a time
+      const verdict = await checkAgentNavigation(url, { allowLoopback: true, resolveHost });
+      assert.deepEqual(verdict, { ok: true }, url);
+      // The in-app browser's verdicts are its own.
+      assert.equal(isAgentNavigationAllowed(url).ok, false, url);
+    }
+    const loopback = { allowLoopback: true };
+    assert.deepEqual(isAgentConnectionAllowed("http://localhost./", undefined, loopback), {
+      ok: true,
+    });
+    assert.deepEqual(isAgentConnectionAllowed("http://app.localhost./", "127.0.0.1", loopback), {
+      ok: true,
+    });
+    // `app.localhost.` must land on loopback too.
+    assert.equal(
+      isAgentConnectionAllowed("http://app.localhost./", "10.0.0.1", loopback).ok,
+      false,
+    );
+  });
+
   it("allows a name whose every address is loopback, and refuses one that mixes in others", async () => {
     for (const url of [
       "https://fastpass.authenticatorlocalprod.com:65151/",

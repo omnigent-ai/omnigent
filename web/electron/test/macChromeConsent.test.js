@@ -104,6 +104,57 @@ describe("macChromeConsent", () => {
     assert.match(options.detail, /"T" \(session s1\) on https:\/\/omnigent\.example\.com/);
   });
 
+  it("brings a hidden or minimized window to the front, and bounces the Dock until answered", async () => {
+    const events = [];
+    const window = {
+      isDestroyed: () => false,
+      isMinimized: () => true,
+      restore: () => events.push("restore"),
+      show: () => events.push("show"),
+      focus: () => events.push("focus"),
+    };
+    const app = {
+      focus: (options) => events.push(`app.focus ${JSON.stringify(options)}`),
+      dock: {
+        bounce: (type) => {
+          events.push(`bounce ${type}`);
+          return 7;
+        },
+        cancelBounce: (id) => events.push(`cancelBounce ${id}`),
+      },
+    };
+    const dialog = {
+      showMessageBox: async (parent) => {
+        events.push(parent === window ? "sheet on the window" : "dialog");
+        return { response: 0 };
+      },
+    };
+    const allowed = await macChromeConsentDialog(dialog, { app })({
+      window,
+      server: SERVER,
+      sessionId: "s1",
+    });
+    assert.equal(allowed, true);
+    assert.deepEqual(events, [
+      "restore",
+      "show",
+      "focus",
+      'app.focus {"steal":true}',
+      "bounce critical",
+      "sheet on the window",
+      "cancelBounce 7",
+    ]);
+    // Without a window, the app still comes forward for its own dialog.
+    events.length = 0;
+    await macChromeConsentDialog(dialog, { app })({ server: SERVER, sessionId: "s2" });
+    assert.deepEqual(events, [
+      'app.focus {"steal":true}',
+      "bounce critical",
+      "dialog",
+      "cancelBounce 7",
+    ]);
+  });
+
   it("lets a revoke made while the dialog is open win over its Allow", async () => {
     let answer;
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-consent-")), "c.json");

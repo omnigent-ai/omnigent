@@ -438,6 +438,7 @@ describe("useBrowserAgentRelay — action dispatch", () => {
     const device = "mac-11111111-2222-3333-4444-555555555555";
     const macChrome = {
       version: 1,
+      loopbackAnyHost: true,
       deviceId: vi.fn().mockResolvedValue(device),
       consent: vi.fn().mockResolvedValue(true),
       agent: vi.fn().mockResolvedValue(response),
@@ -1207,6 +1208,7 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
   ) {
     const macChrome = {
       version: 1,
+      loopbackAnyHost: true,
       deviceId: vi.fn().mockResolvedValue(DEVICE),
       consent: vi.fn(async (_session: string, op: string) => {
         if (op === "get") return consent;
@@ -1271,6 +1273,26 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     expect(postedResult().result).toEqual({
       ok: true,
       data: { final_url: "http://localhost:3000/" },
+    });
+  });
+
+  it("keeps sending the session's host to an older desktop, which decides localhost by it", async () => {
+    getSessionSlim.mockImplementation(async (id: string) => ({
+      id,
+      hostId: "devbox-host",
+      parentSessionId: null,
+    }));
+    const { macChrome } = installMacChrome(true, { ok: true }, { loopbackAnyHost: undefined });
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "http://localhost:3000/" }, DEVICE));
+    const [request] = macChrome.agent.mock.calls.map((call) => call[0]);
+    expect(request.hostOptions).toMatchObject({
+      sessionHostProtocol: 1,
+      sshPreviewProtocol: 1,
+      trustedRemotePreviewProtocol: 1,
+      sourceHostId: "devbox-host",
     });
   });
 
