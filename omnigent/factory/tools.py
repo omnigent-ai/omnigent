@@ -54,7 +54,7 @@ from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY, tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.router_source import require_router_source
-from omnigent.factory.runtime import collect_ticket_writes
+from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
 from omnigent.factory.stage_edits import StageEdit, set_stages
 from omnigent.factory.stages import STAGE_EDIT_TICKET_MAX, project_stages
@@ -449,9 +449,12 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
 
 async def _set_stages(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, StageEdit)
-    return await to_thread_joined(
-        set_stages, call.factory, call.caller, arguments, conversation=call.conversation
-    )
+
+    def edit() -> dict[str, Any]:
+        with call.factory.bounded_session_reads(COORDINATION_LABEL_KEYS):
+            return set_stages(call.factory, call.caller, arguments, conversation=call.conversation)
+
+    return await to_thread_joined(edit)
 
 
 async def _link(call: _Call, arguments: BaseModel) -> Any:

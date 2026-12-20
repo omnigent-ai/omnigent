@@ -553,6 +553,15 @@ async def test_stage_tool_uses_the_routes_move_limit_and_committed_edit(
     failed, moved = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
     assert not failed and moved["stage_id"] == "draft", moved
 
+    # With its owner, these grants exceed the creator root's ownership-read cap.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for index in range(100):
+        permissions.grant(f"reader{index}@example.com", _session_of(creator)[0], LEVEL_READ)
+    edit["stages"][0]["name"] = "Ready"
+    failed, output = await _call(client, agent, "stages_set", stages=edit["stages"])
+    assert failed and output == "The session owner cannot be resolved within the grant limit"
+    assert (await client.get(url, headers=HEADERS)).json()["stages"] == saved
+
 
 async def test_tools_use_session_authority_independently_of_the_askers_grant(
     client_for: Any,  # noqa: F811
