@@ -216,7 +216,11 @@ function FactoryTicketPanelBody({
   const editor = useTicketEditor(projectId, ticketId, canEdit && !activityPaused);
   const viewerId = useViewerId();
   const identities = useFactoryIdentities(projectId);
-  const loadedEvents = useLoadedTicketEvents(projectId, ticketId);
+  const loadedEvents = useLoadedTicketEvents(
+    projectId,
+    ticketId,
+    parseEventPosition(search.get("event")),
+  );
   const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const [scrollRequest, setScrollRequest] = useState<{ position: number; count: number } | null>(
     null,

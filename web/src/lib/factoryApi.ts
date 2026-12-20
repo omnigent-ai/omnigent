@@ -1167,12 +1167,13 @@ export function listTicketEvents(
   after: string | null,
   newestFirst = false,
   sincePosition?: number,
+  beforePosition?: number,
 ): Promise<Page<TicketEvent>> {
   return request(
     ticketPath(
       projectId,
       ticketId,
-      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition })}`,
+      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition, before_position: beforePosition })}`,
     ),
   );
 }

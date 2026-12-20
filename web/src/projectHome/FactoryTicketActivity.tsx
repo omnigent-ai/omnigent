@@ -125,7 +125,9 @@ export function FactoryTicketActivity({
   /** A new request each time someone asks to be taken to the entry at *position*. */
   scrollRequest?: { position: number; count: number } | null;
 }) {
-  const query = useFactoryTicketActivity(projectId, ticketId);
+  const [search] = useSearchParams();
+  const target = parseEventPosition(search.get("event"));
+  const query = useFactoryTicketActivity(projectId, ticketId, target);
   const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
@@ -133,8 +135,6 @@ export function FactoryTicketActivity({
     () => identityRoleMentions(identities.isError ? undefined : identities.data),
     [identities.data, identities.isError],
   );
-  const [search] = useSearchParams();
-  const target = parseEventPosition(search.get("event"));
   const regionRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
@@ -206,7 +206,7 @@ export function FactoryTicketActivity({
     entries[0]?.position,
     regionRef,
     recordAdjustment,
-    query.isFetchingNextPage,
+    query.isFetching,
   );
   const { fetchNextPage } = query;
   const loadEarlier = useCallback(() => {
@@ -226,13 +226,14 @@ export function FactoryTicketActivity({
       ? target >= entries[0].position
       : target <= entries[entries.length - 1].position);
   const seeking =
+    !query.windowActive &&
     target !== null &&
     !reached &&
     query.hasNextPage &&
     (lastPosition === undefined || target <= lastPosition);
   useEffect(() => {
     if (seeking && !query.isFetching && !query.isError) void fetchNextPage();
-  }, [seeking, query.isFetching, query.isError, fetchNextPage]);
+  }, [seeking, query.isFetching, query.isError, fetchNextPage, entries]);
   useEffect(() => {
     if (shownTarget === null) {
       lastScrolled.current = null;
@@ -275,6 +276,18 @@ export function FactoryTicketActivity({
           query={query}
           loadMore={loadEarlier}
           programmaticScroll={programmaticScroll}
+          automatic={!query.windowActive}
+        />
+      )}
+      {!query.loadsOlder && query.oppositePage && (
+        <ActivityPageLoader
+          query={query.oppositePage}
+          loadMore={() => {
+            keepPlace();
+            return query.oppositePage!.fetchNextPage();
+          }}
+          programmaticScroll={programmaticScroll}
+          automatic={false}
         />
       )}
       {target !== null &&
@@ -335,6 +348,15 @@ export function FactoryTicketActivity({
           query={query}
           loadMore={query.fetchNextPage}
           programmaticScroll={programmaticScroll}
+          automatic={!query.windowActive}
+        />
+      )}
+      {query.loadsOlder && query.oppositePage && (
+        <ActivityPageLoader
+          query={query.oppositePage}
+          loadMore={query.oppositePage.fetchNextPage}
+          programmaticScroll={programmaticScroll}
+          automatic={false}
         />
       )}
     </section>
@@ -469,11 +491,21 @@ function ActivityPageLoader({
   query,
   loadMore,
   programmaticScroll,
+  automatic = true,
 }: {
-  query: ReturnType<typeof useFactoryTicketActivity>;
+  query: Pick<
+    ReturnType<typeof useFactoryTicketActivity>,
+    | "loadsOlder"
+    | "hasNextPage"
+    | "isFetching"
+    | "isError"
+    | "isFetchNextPageError"
+    | "isFetchingNextPage"
+  >;
   /** Loads the next page; for earlier activity, keeping the reader's place. */
   loadMore: () => unknown;
   programmaticScroll: RefObject<ProgrammaticScroll | null>;
+  automatic?: boolean;
 }) {
   const which = query.loadsOlder ? "earlier" : "more";
   // The panel's own scroll box clips this edge, so it is the observer's root; the margin then
@@ -493,7 +525,7 @@ function ActivityPageLoader({
     budget,
     limit: 1,
     scopeKey: String(scrolls),
-    paused: query.isError,
+    paused: query.isError || !automatic,
     pauseAfterError: true,
   });
   const { hasNextPage } = query;
@@ -528,7 +560,7 @@ function ActivityPageLoader({
       {/* Keep the focused control mounted through loading, failure, and the final page. */}
       <button
         type="button"
-        className={`${failed ? "underline underline-offset-2 " : "sr-only "}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+        className={`${failed ? "underline underline-offset-2 " : automatic ? "sr-only " : ""}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
         aria-disabled={!query.hasNextPage || query.isFetching}
         aria-busy={query.isFetching}
         onFocus={() => setControlFocused(true)}

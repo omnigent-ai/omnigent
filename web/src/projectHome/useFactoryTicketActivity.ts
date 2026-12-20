@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
-import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useQueryClient,
+  type InfiniteData,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   factoryFilesUnsupported,
@@ -7,6 +12,7 @@ import {
   listTicketEvents,
   type Ticket,
   type TicketEvent,
+  type Page,
 } from "@/lib/factoryApi";
 import { readActivityPage, type ActivityData } from "./ticketActivityPages";
 import { useTicketActivityPush } from "./useTicketActivityPush";
@@ -16,8 +22,74 @@ function ticketEventsKey(projectId: string, ticketId: string, loadsOlder: boolea
   return [...factoryKeys.ticket(projectId, ticketId), "events", loadsOlder];
 }
 
+function windowKey(
+  projectId: string,
+  ticketId: string,
+  loadsOlder: boolean,
+  target: number | null,
+) {
+  return [...ticketEventsKey(projectId, ticketId, loadsOlder), "window", target];
+}
+
+interface WindowParam {
+  initial?: boolean;
+  newestFirst: boolean;
+  after?: string;
+  since?: number;
+  before?: number;
+}
+type WindowPage = Page<TicketEvent> & { newestFirst: boolean; trusted: boolean };
+type WindowData = InfiniteData<WindowPage, WindowParam>;
+const JUMP_CONTEXT = 3;
+
+function containsTarget(events: readonly TicketEvent[], target: number) {
+  return (
+    events.some((entry) => entry.position === target) ||
+    (events.length > 0 && events[0].position <= target && events.at(-1)!.position >= target)
+  );
+}
+
+function hasTarget(events: readonly TicketEvent[], target: number | null) {
+  const entry = events.find((event) => event.position === target);
+  return (
+    entry !== undefined &&
+    (entry.kind !== "ask" || events.some((event) => event.position === entry.position - 1))
+  );
+}
+
+function cachedWindowKey(
+  client: QueryClient,
+  projectId: string,
+  ticketId: string,
+  loadsOlder: boolean,
+  target: number | null,
+) {
+  const key = windowKey(projectId, ticketId, loadsOlder, target);
+  if (client.getQueryState(key) || target === null) return key;
+  return (
+    client
+      .getQueryCache()
+      .findAll({ queryKey: ticketEventsKey(projectId, ticketId, loadsOlder) })
+      .find((query) => {
+        if (query.queryKey.at(-2) !== "window") return false;
+        const data = query.state.data as WindowData | undefined;
+        return (
+          data?.pages.every((page) => page.trusted) &&
+          hasTarget(
+            data.pages.flatMap((page) => page.data),
+            target,
+          )
+        );
+      })?.queryKey ?? key
+  );
+}
+
 /** The events the ticket's timeline has loaded, oldest first, read from its cache with no request. */
-export function useLoadedTicketEvents(projectId: string, ticketId: string): readonly TicketEvent[] {
+export function useLoadedTicketEvents(
+  projectId: string,
+  ticketId: string,
+  target: number | null = null,
+): readonly TicketEvent[] {
   const info = useServerInfo();
   const loadsOlder = info !== "loading" && info.factory_ticket_events_newest_first === true;
   const client = useQueryClient();
@@ -28,14 +100,27 @@ export function useLoadedTicketEvents(projectId: string, ticketId: string): read
   const data = useSyncExternalStore(subscribe, () =>
     client.getQueryData<ActivityData>(ticketEventsKey(projectId, ticketId, loadsOlder)),
   );
+  const window = useSyncExternalStore(subscribe, () =>
+    target === null
+      ? undefined
+      : client.getQueryData<WindowData>(
+          cachedWindowKey(client, projectId, ticketId, loadsOlder, target),
+        ),
+  );
   return useMemo(() => {
+    if (window?.pages.every((page) => page.trusted))
+      return window.pages.flatMap((page) => page.data);
     const entries = data?.pages.flatMap((page) => page.data) ?? [];
     return loadsOlder ? entries.reverse() : entries;
-  }, [data, loadsOlder]);
+  }, [data, loadsOlder, window]);
 }
 
 /** Pages keep their history boundaries while the newest end gains committed events. */
-export function useFactoryTicketActivity(projectId: string, ticketId: string) {
+export function useFactoryTicketActivity(
+  projectId: string,
+  ticketId: string,
+  target: number | null = null,
+) {
   const info = useServerInfo();
   const loadsOlder = info !== "loading" && info.factory_ticket_events_newest_first === true;
   const incremental = info !== "loading" && info.ticket_activity_push === true;
@@ -43,6 +128,67 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
   const client = useQueryClient();
   const queryKey = ticketEventsKey(projectId, ticketId, loadsOlder);
   const cached = client.getQueryData<ActivityData>(queryKey);
+  const cachedEntries = cached?.pages.flatMap((page) => page.data) ?? [];
+  const needsWindow = target !== null && !hasTarget(cachedEntries, target);
+  // Keep a middle window separate from the normally refreshed history and page only on request.
+  const window = useInfiniteQuery({
+    queryKey: cachedWindowKey(client, projectId, ticketId, loadsOlder, target),
+    initialPageParam: (loadsOlder
+      ? {
+          initial: true,
+          newestFirst: true,
+          before: Math.min(2 ** 31 - 1, (target ?? 0) + JUMP_CONTEXT + 1),
+        }
+      : {
+          initial: true,
+          newestFirst: false,
+          since: target !== null && target > JUMP_CONTEXT ? target - JUMP_CONTEXT - 1 : undefined,
+        }) as WindowParam,
+    queryFn: async ({ pageParam }): Promise<WindowPage> => {
+      const page = await listTicketEvents(
+        projectId,
+        ticketId,
+        pageParam.after ?? null,
+        pageParam.newestFirst,
+        pageParam.since,
+        pageParam.before,
+      );
+      const data = pageParam.newestFirst ? [...page.data].reverse() : page.data;
+      return {
+        ...page,
+        data,
+        newestFirst: pageParam.newestFirst,
+        trusted: pageParam.initial
+          ? target !== null && containsTarget(data, target)
+          : data.every(
+              (event) =>
+                (pageParam.before === undefined || event.position < pageParam.before) &&
+                (pageParam.since === undefined || event.position > pageParam.since),
+            ),
+      };
+    },
+    getNextPageParam: (page, _pages, param): WindowParam | undefined => {
+      if (!page.trusted || page.data.length === 0) return undefined;
+      if (!page.newestFirst)
+        return page.next_cursor && page.next_cursor !== param.after
+          ? { newestFirst: false, after: page.next_cursor }
+          : undefined;
+      return { newestFirst: false, since: page.data.at(-1)!.position };
+    },
+    getPreviousPageParam: (page, _pages, param): WindowParam | undefined => {
+      if (!page.trusted || page.data.length === 0 || page.data[0].position === 0) return undefined;
+      if (page.newestFirst)
+        return page.next_cursor && page.next_cursor !== param.after
+          ? { newestFirst: true, after: page.next_cursor }
+          : undefined;
+      return { newestFirst: true, before: page.data[0].position };
+    },
+    enabled: info !== "loading" && !push.removed && needsWindow,
+    staleTime: Infinity,
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
+  });
+  const windowActive = needsWindow && window.data?.pages.every((page) => page.trusted) !== false;
   const latest =
     cached?.pages.reduce(
       (position, page) =>
@@ -63,9 +209,10 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
           : undefined,
       }),
     initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.next_cursor,
-    enabled: info !== "loading" && !push.removed,
-    refetchInterval: caughtUp ? false : 5000,
+    getNextPageParam: (page, _pages, _param, params) =>
+      page.data.length > 0 && !params.includes(page.next_cursor) ? page.next_cursor : null,
+    enabled: info !== "loading" && !push.removed && !windowActive,
+    refetchInterval: caughtUp || windowActive ? false : 5000,
     refetchOnWindowFocus: false,
     refetchOnMount: true,
   });
@@ -73,6 +220,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
   const { refetch, isFetching } = query;
   useEffect(() => {
     if (
+      windowActive ||
       !incremental ||
       !push.live ||
       push.position === null ||
@@ -100,6 +248,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
     latest,
     isFetching,
     refetch,
+    windowActive,
   ]);
   useEffect(() => {
     if (latest < 0 || push.removed) return;
@@ -138,10 +287,26 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
     }
   }, [latest, latestOutput, client, projectId, ticketId, push.removed]);
   const pages = query.data?.pages;
+  const windowPages = window.data?.pages;
   const events = useMemo(() => {
     if (push.removed) return [];
+    if (windowActive) return windowPages?.flatMap((page) => page.data) ?? [];
     const entries = pages?.flatMap((page) => page.data) ?? [];
     return loadsOlder ? entries.reverse() : entries;
-  }, [pages, loadsOlder, push.removed]);
-  return { ...query, events, loadsOlder };
+  }, [pages, loadsOlder, push.removed, windowActive, windowPages]);
+  const windowDirection = (older: boolean) => ({
+    hasNextPage: older ? window.hasPreviousPage : window.hasNextPage,
+    fetchNextPage: older ? window.fetchPreviousPage : window.fetchNextPage,
+    isFetchingNextPage: older ? window.isFetchingPreviousPage : window.isFetchingNextPage,
+    isFetchNextPageError: older ? window.isFetchPreviousPageError : window.isFetchNextPageError,
+  });
+  return {
+    ...(windowActive ? { ...window, ...windowDirection(loadsOlder) } : query),
+    events,
+    loadsOlder,
+    windowActive,
+    oppositePage: windowActive
+      ? { ...window, ...windowDirection(!loadsOlder), loadsOlder: !loadsOlder }
+      : null,
+  };
 }

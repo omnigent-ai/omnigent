@@ -3,7 +3,7 @@ import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
@@ -179,6 +179,11 @@ function serve({
     ticket: newTicket(),
     stages: structuredClone(STAGES),
     events: [comment(0, "Initial report")],
+    eventPageSize: 50,
+    eventQueries: [] as URLSearchParams[],
+    eventGate: null as Promise<void> | null,
+    ignoreBeforePosition: false,
+    repeatEventCursor: false,
     outputs: [] as { url: string }[],
     statuses: null as TicketPullRequestRead[] | null,
     shares: [] as FactoryShare[],
@@ -367,14 +372,30 @@ function serve({
         stored_commits: [],
       });
     if (path === `${TICKET}/events`) {
-      const offset = Number(requestUrl.searchParams.get("after") ?? 0);
-      const events = [...state.events].reverse();
-      return json(
-        page(
-          events.slice(offset, offset + 2),
-          offset + 2 < events.length ? String(offset + 2) : null,
-        ),
+      const params = requestUrl.searchParams;
+      state.eventQueries.push(new URLSearchParams(params));
+      if (state.eventGate) await state.eventGate;
+      const descending = params.get("newest_first") === "true";
+      const after = params.get("after");
+      const since = params.get("since_position");
+      const before = state.ignoreBeforePosition ? null : params.get("before_position");
+      const events = state.events.filter(
+        (entry) =>
+          (since === null || entry.position > Number(since)) &&
+          (before === null || entry.position < Number(before)) &&
+          (after === null ||
+            (descending ? entry.position < Number(after) : entry.position > Number(after))),
       );
+      if (descending) events.reverse();
+      const limit = Math.min(state.eventPageSize, Number(params.get("limit")));
+      const data = events.slice(0, limit);
+      const cursor =
+        state.repeatEventCursor && after !== null
+          ? after
+          : events.length > limit
+            ? String(data.at(-1)!.position)
+            : null;
+      return json(page(data, cursor));
     }
     if (path === `${TICKET}/comments` && method === "POST") {
       if (state.commentGate) await state.commentGate;
@@ -1465,6 +1486,7 @@ it.each([
 it("reads activity, loads earlier history and follows an output link", async () => {
   // Paging through rendered Markdown and outputs exercises the real activity/query composition.
   const server = serve();
+  server.eventPageSize = 2;
   server.events.push(
     comment(1, "Earlier **diagnosis**"),
     {
@@ -1518,6 +1540,199 @@ it("reads activity, loads earlier history and follows an output link", async () 
   ).toEqual(["0", "1", "2", "3", "4", "5"]);
 });
 
+function ActivityLinks({ loadedPosition }: { loadedPosition: number }) {
+  const navigate = useNavigate();
+  return (
+    <>
+      {[100, 101, loadedPosition].map((position) => (
+        <button type="button" key={position} onClick={() => navigate(`?event=${position}`)}>
+          Event {position}
+        </button>
+      ))}
+      <button type="button" onClick={() => navigate("?")}>
+        Clear event link
+      </button>
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={null}
+      />
+    </>
+  );
+}
+
+it.each([true, false])(
+  "jumps in one request and pages contiguously from both window edges (newest first: %s)",
+  async (newestFirst) => {
+    const server = serve();
+    server.events = Array.from({ length: 241 }, (_, position) =>
+      comment(position, `Update ${position}`),
+    );
+    server.ticket.last_position = 240;
+    let release!: () => void;
+    server.eventGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const loadedPosition = newestFirst ? 220 : 20;
+    mount(<ActivityLinks loadedPosition={loadedPosition} />, `?event=100`, {
+      ...INFO,
+      factory_ticket_events_newest_first: newestFirst,
+    });
+    expect(await screen.findByRole("status", { name: "Loading activity" })).toBeVisible();
+    expect(server.eventQueries.map((params) => Object.fromEntries(params))).toEqual([
+      newestFirst
+        ? { limit: "50", newest_first: "true", before_position: "104" }
+        : { limit: "50", since_position: "96" },
+    ]);
+    await act(async () => {
+      release();
+    });
+    const positions = () =>
+      screen
+        .getAllByTestId("factory-ticket-event")
+        .map((entry) => Number(entry.dataset.ticketEventPosition));
+    const current = (position: number) =>
+      document.querySelector(`[data-ticket-event-position="${position}"]`);
+    await waitFor(() => expect(current(100)).toHaveAttribute("aria-current", "true"));
+    expect(screen.queryByRole("status", { name: "Loading activity" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Event 101" }));
+    await waitFor(() => expect(current(101)).toHaveAttribute("aria-current", "true"));
+    expect(server.eventQueries).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Event 100" }));
+    await waitFor(() => expect(current(100)).toHaveAttribute("aria-current", "true"));
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+    await waitFor(() => expect(positions()).toHaveLength(100));
+    fireEvent.click(screen.getByRole("button", { name: "Load more activity" }));
+    await waitFor(() => expect(positions()).toHaveLength(150));
+    const first = newestFirst ? 4 : 47;
+    expect(positions()).toEqual(Array.from({ length: 150 }, (_, index) => first + index));
+    expect(server.eventQueries.slice(1).map((params) => Object.fromEntries(params))).toEqual(
+      newestFirst
+        ? [
+            { limit: "50", newest_first: "true", after: "54" },
+            { limit: "50", since_position: "103" },
+          ]
+        : [
+            { limit: "50", newest_first: "true", before_position: "97" },
+            { limit: "50", after: "146" },
+          ],
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Clear event link" }));
+    await waitFor(() =>
+      expect(positions()).toEqual(
+        Array.from({ length: 50 }, (_, index) => (newestFirst ? 191 : 0) + index),
+      ),
+    );
+    expect(server.eventQueries).toHaveLength(4);
+    fireEvent.click(screen.getByRole("button", { name: `Event ${loadedPosition}` }));
+    await waitFor(() => expect(current(loadedPosition)).toHaveAttribute("aria-current", "true"));
+    expect(server.eventQueries).toHaveLength(4);
+  },
+);
+
+it.each([false, true])(
+  "falls back once when the server ignores the window bound (repeated cursor: %s)",
+  async (repeatedCursor) => {
+    const server = serve();
+    server.events = Array.from({ length: 160 }, (_, position) =>
+      comment(position, `Update ${position}`),
+    );
+    server.ignoreBeforePosition = true;
+    server.repeatEventCursor = repeatedCursor;
+    mount(
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={null}
+      />,
+      "?event=10",
+    );
+    if (repeatedCursor) {
+      await waitFor(() =>
+        expect(screen.getByRole("status")).toHaveTextContent("This activity item is unavailable."),
+      );
+    } else {
+      await waitFor(() =>
+        expect(document.querySelector('[data-ticket-event-position="10"]')).toHaveAttribute(
+          "aria-current",
+          "true",
+        ),
+      );
+    }
+    expect(server.eventQueries.map((params) => Object.fromEntries(params))).toEqual([
+      { limit: "50", newest_first: "true", before_position: "14" },
+      { limit: "50", newest_first: "true" },
+      { limit: "50", newest_first: "true", after: "110" },
+      ...(!repeatedCursor ? [{ limit: "50", newest_first: "true", after: "60" }] : []),
+    ]);
+  },
+);
+
+it.each([true, false])(
+  "accepts a window bounding an unavailable event without seeking (newest first: %s)",
+  async (newestFirst) => {
+    const server = serve();
+    server.events = Array.from({ length: 241 }, (_, position) =>
+      comment(position, `Update ${position}`),
+    ).filter((entry) => entry.position !== 100);
+    mount(
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={null}
+      />,
+      "?event=100",
+      {
+        ...INFO,
+        factory_ticket_events_newest_first: newestFirst,
+      },
+    );
+    await screen.findByText("This activity item is unavailable.");
+    expect(server.eventQueries).toHaveLength(1);
+    expect(document.querySelector('[aria-current="true"]')).toBeNull();
+  },
+);
+
+it("falls back without overlapping entries when an older server ignores the older edge of a forward window", async () => {
+  const server = serve();
+  server.events = Array.from({ length: 241 }, (_, position) =>
+    comment(position, `Update ${position}`),
+  );
+  server.ignoreBeforePosition = true;
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={null}
+    />,
+    "?event=100",
+    {
+      ...INFO,
+      factory_ticket_events_newest_first: false,
+    },
+  );
+  await waitFor(() =>
+    expect(document.querySelector('[data-ticket-event-position="100"]')).toHaveAttribute(
+      "aria-current",
+      "true",
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+  await waitFor(() => expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(150));
+  expect(
+    screen
+      .getAllByTestId("factory-ticket-event")
+      .map((entry) => Number(entry.dataset.ticketEventPosition)),
+  ).toEqual(Array.from({ length: 150 }, (_, position) => position));
+  expect(server.eventQueries.map((params) => Object.fromEntries(params))).toEqual([
+    { limit: "50", since_position: "96" },
+    { limit: "50", newest_first: "true", before_position: "97" },
+    { limit: "50" },
+    { limit: "50", after: "49" },
+    { limit: "50", after: "99" },
+  ]);
+});
+
 it("shows a question once, as its full comment, and lands a link and unread mark there", async () => {
   // The ask's question is the comment capped at 500 characters, so only the comment has it all.
   const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
@@ -1548,7 +1763,7 @@ it("shows a question once, as its full comment, and lands a link and unread mark
     screen
       .getAllByTestId("factory-ticket-event")
       .find((item) => item.dataset.ticketEventPosition === position)!;
-  // The link targets the ask, whose comment is on the next page, so that page loads on its own.
+  // The window includes both the ask and the comment that supplies its full text.
   await screen.findByText("Initial report");
   expect(
     screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
@@ -1655,12 +1870,12 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
       kind: "ask",
       payload: { reason: "question", question: text.slice(0, 500) },
     },
-    // Pages hold two entries, so the first page is [3, 2]: the ask without its comment.
-    comment(3, "Noted"),
+    ...Array.from({ length: 58 }, (_, index) => comment(index + 3, `Later update ${index}`)),
+    comment(61, "Noted"),
   );
   server.ticket = {
     ...server.ticket,
-    last_position: 3,
+    last_position: 61,
     ask: { reason: "question", question: text.slice(0, 500), responders: [OWNER], position: 2 },
   };
   await resolveIdentity();
@@ -1677,13 +1892,17 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   expect(fold).toHaveAttribute("aria-expanded", "true");
   expect(card).toHaveTextContent("The rest of this question hasn’t loaded here.");
   const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+  const beforeJump = server.eventQueries.length;
   fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
   const entry = (position: string) =>
     screen
       .getAllByTestId("factory-ticket-event")
       .find((item) => item.dataset.ticketEventPosition === position);
   await waitFor(() => expect(entry("1")).toHaveAttribute("aria-current", "true"));
-  // The comment arrived on a later page, and the timeline scrolls to it once it shows.
+  expect(server.eventQueries.slice(beforeJump).map((params) => Object.fromEntries(params))).toEqual(
+    [{ limit: "50", newest_first: "true", before_position: "6" }],
+  );
+  // The window supplies the full comment, and the timeline scrolls to it once it shows.
   await waitFor(() => expect(scroll.mock.contexts).toContain(entry("1")));
   expect(card).toHaveTextContent("Reply by Friday.");
   expect(card).not.toHaveTextContent("hasn’t loaded");
@@ -1692,6 +1911,7 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
   expect(scroll.mock.calls.length).toBeGreaterThan(scrolled);
   expect(scroll.mock.contexts.at(-1)).toBe(entry("1"));
+  expect(server.eventQueries).toHaveLength(beforeJump + 1);
   scroll.mockRestore();
   fireEvent.click(within(card).getByRole("button", { name: "Show less" }));
   expect(fold).toHaveAttribute("aria-expanded", "false");
