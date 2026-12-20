@@ -85,8 +85,8 @@ class NativeTurnOpeners:
         submitted.ended = True
         submitted.ready.set()
         if self._turns.get(session_id) is submitted:
-            self.forget(session_id)
-        elif submitted in self._submitted.get(session_id, ()):
+            self._turns.pop(session_id)
+        if submitted in self._submitted.get(session_id, ()):
             self._submitted[session_id].remove(submitted)
 
     def pane_status(
@@ -115,11 +115,6 @@ class NativeTurnOpeners:
         )
         self.observe(session_id, "native_status", {"status": status, "response_id": response_id})
         return response_id
-
-    def owner_fallback(self, session_id: str) -> bool:
-        """Keep person-started inputs on their recorded actor when proof is unavailable."""
-        current = self._turns.get(session_id)
-        return current is None or current.ended or not current.user_authored
 
     def accept(self, session_id: str, response_id: str) -> None:
         current = self._turns.get(session_id)

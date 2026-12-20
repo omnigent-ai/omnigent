@@ -250,13 +250,6 @@ class McpPolicyAdapter:
                 and params.get("arguments", {}).get("action") == "list"
             )
         )
-        if (
-            uses_opening_actor
-            and request.headers.get("X-Omnigent-Turn-Attribution") == "opener-or-owner"
-        ):
-            owner = getattr(request.state, "factory_credential_owner", None)
-            if owner is not None:
-                actor = {**(actor or {}), "run_as": owner}
         tool_error = context.tool_error
         if (
             tool_error is None

@@ -1065,6 +1065,7 @@ def register_core_routes(
         user_id: str | None,
         *,
         first: bool = True,
+        user_authored: bool = True,
     ) -> None:
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
@@ -1117,7 +1118,12 @@ def register_core_routes(
                 }
             )
         await startup.enqueue(
-            session_id, event, user_id=user_id, headers=request.headers, first=first
+            session_id,
+            event,
+            user_id=user_id,
+            headers=request.headers,
+            first=first,
+            user_authored=user_authored,
         )
         if not first:
             await startup.deliver_pending(request.app, session_id)
@@ -2472,6 +2478,13 @@ def register_core_routes(
             the server.
         """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
+        user_authored = (
+            role_session is None
+            and source is None
+            and launching_task is None
+            and running_task is None
+            and identity_source is None
+        )
         # A create that stops before it is seeded leaves no session. Only a child
         # create stops with its request; a cancelled top-level create runs to its end.
         try:
@@ -2657,7 +2670,13 @@ def register_core_routes(
                         conversation_store=conversation_store,
                         policy_store=getattr(request.app.state, "policy_store", None),
                     )
-                await _accept_initial_input(request, resp.id, body.initial_input, user_id)
+                await _accept_initial_input(
+                    request,
+                    resp.id,
+                    body.initial_input,
+                    user_id,
+                    user_authored=user_authored,
+                )
                 if (
                     role_session is None
                     and conv is not None
@@ -2711,7 +2730,12 @@ def register_core_routes(
 
         except IdentitySessionTaken as taken:
             await _accept_initial_input(
-                request, taken.winner_id, body.initial_input, user_id, first=False
+                request,
+                taken.winner_id,
+                body.initial_input,
+                user_id,
+                first=False,
+                user_authored=user_authored,
             )
             if propagate_identity_race:
                 from omnigent.factory.runtime import IdentitySessionLive

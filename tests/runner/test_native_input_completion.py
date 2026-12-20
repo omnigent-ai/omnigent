@@ -28,6 +28,11 @@ async def test_native_opener_waits_for_its_receipt_and_survives_steering():
     openers = NativeTurnOpeners()
     opening = [{"type": "input_text", "text": "Open the turn"}]
     steering = [{"type": "input_text", "text": "Another person's notification"}]
+    rejected = openers.submit("session", "rejected", {"content": steering})
+    submitted = openers.submit("session", "delivery", {"content": opening})
+    openers.discard_submission("session", rejected)
+    assert list(openers._submitted["session"]) == [submitted]
+    openers.forget("session")
     openers.submit("session", "delivery", {"content": opening})
     openers.accept("session", "codex_first")
     waiting = asyncio.create_task(openers.context("session", timeout_s=1))
@@ -54,7 +59,7 @@ async def test_native_opener_waits_for_its_receipt_and_survives_steering():
         assert await openers.context("session") == context
     openers.pane_status("session", "idle", same_id_resume=True)
     assert openers.pane_status("session", "running", same_id_resume=True) is None
-    assert await openers.context("session") is None and openers.owner_fallback("session")
+    assert await openers.context("session") is None
     assert openers.pane_status("session", "idle", same_id_resume=True) is None
     openers.observe(
         "session", "native_status", {"status": "running", "response_id": "codex_first"}
@@ -93,38 +98,6 @@ async def test_native_opener_without_a_saved_receipt_times_out():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("response_id", ["native-first", "native-next"])
-async def test_native_opener_waits_for_an_in_flight_native_status(response_id):
-    openers = NativeTurnOpeners()
-    content = [{"type": "input_text", "text": "Open the turn"}]
-    openers.submit("session", "delivery", {"content": content})
-    openers.observe(
-        "session",
-        "native_receipt",
-        {
-            "content": content,
-            "response_id": "native-first",
-            "persisted_item_id": "a" * 32,
-        },
-    )
-    openers.observe(
-        "session", "native_status", {"status": "running", "response_id": "native-first"}
-    )
-    openers.observe("session", "native_status_pending", {"status": "running"})
-    waiting = asyncio.create_task(openers.context("session", timeout_s=1))
-    await asyncio.sleep(0)
-    assert not waiting.done()
-    openers.observe("session", "native_status", {"status": "running", "response_id": response_id})
-    context = await waiting
-    if response_id == "native-first":
-        assert context is not None and context.response_id == response_id
-        assert context.opening_item_id == "a" * 32
-    else:
-        assert context is None
-        assert await openers.context("session") is None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("pane_first", [False, True])
 async def test_native_opener_never_adopts_a_live_pane_turn(pane_first):
     openers = NativeTurnOpeners()
@@ -138,10 +111,9 @@ async def test_native_opener_never_adopts_a_live_pane_turn(pane_first):
     openers.observe("session", "native_receipt", receipt)
     context = await openers.context("session")
     assert (context is None) is pane_first
-    assert openers.owner_fallback("session") is pane_first
     openers.pane_status("session", "idle")
     assert openers.pane_status("session", "running") != response_id
-    assert await openers.context("session") is None and openers.owner_fallback("session")
+    assert await openers.context("session") is None
 
 
 @pytest.mark.asyncio

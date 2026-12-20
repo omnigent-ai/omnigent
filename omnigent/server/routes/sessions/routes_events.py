@@ -2016,6 +2016,9 @@ def register_events_routes(
                 or body.type == _SLASH_COMMAND_TYPE
             )
         )
+        user_authored = human_input or (
+            isinstance(request, StartupInputContext) and request.user_authored
+        )
         interactive_run_id = (
             conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
@@ -2529,6 +2532,7 @@ def register_events_routes(
                 user_id=factory_message_actor if factory_message_actor is not None else user_id,
                 headers=request.headers,
                 first=False,
+                user_authored=user_authored,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
             )
@@ -5059,6 +5063,7 @@ def register_events_routes(
                 user_id=factory_message_actor if factory_message_actor is not None else user_id,
                 headers=request.headers,
                 first=False,
+                user_authored=user_authored,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
             )
@@ -5079,8 +5084,7 @@ def register_events_routes(
             has_mcp_servers=_has_mcp_servers,
             created_by=created_by,
             native_shell_authorized=native_shell_authorized,
-            user_authored=human_input
-            or (isinstance(request, StartupInputContext) and request.user_authored),
+            user_authored=user_authored,
             runner_router=runner_router,
             native_terminal_ready=native_terminal_ready,
             agent_revision=mcp_selection_revision(_agent.bundle_location, conv.labels)

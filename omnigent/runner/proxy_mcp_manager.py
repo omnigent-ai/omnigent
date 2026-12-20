@@ -34,7 +34,7 @@ from typing import cast
 import httpx
 
 from omnigent.debug_logging import debug_event
-from omnigent.mcp_selection import FACTORY_MCP_SERVICE, mcp_service_path
+from omnigent.mcp_selection import mcp_service_path
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_execution_registry import (
@@ -197,7 +197,6 @@ class ProxyMcpManager:
         reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         compaction_admission_guard: Callable[[], bool] | None = None,
         turn_context: McpTurnContext | None = None,
-        native_opener_attribution: bool = False,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -216,7 +215,6 @@ class ProxyMcpManager:
         :param compaction_admission_guard: Check the originating request after policy
             evaluation, before a deferred self-compaction request is admitted.
         :param turn_context: Immutable opening input identity, retained across retries.
-        :param native_opener_attribution: Use owner fallback when native opener proof is absent.
         """
         self._session_id = session_id
         self._omnigent_client = ap_client
@@ -225,7 +223,6 @@ class ProxyMcpManager:
         self._reattach_client_factory = reattach_client_factory
         self._compaction_admission_guard = compaction_admission_guard
         self._turn_context = turn_context
-        self._native_opener_attribution = native_opener_attribution
         self._registry_services: set[str] = set()
 
     @property
@@ -435,9 +432,6 @@ class ProxyMcpManager:
         wire_name = upstream_name if managed else tool_name
         url = mcp_service_path(service) if managed else self._mcp_url
         headers = self._turn_context.headers() if self._turn_context is not None else {}
-        # This opt-in is present even when no opening receipt is available.
-        if self._native_opener_attribution and managed and service == FACTORY_MCP_SERVICE:
-            headers["X-Omnigent-Turn-Attribution"] = "opener-or-owner"
         if managed:
             headers["X-Omnigent-Session-Id"] = self._session_id
 

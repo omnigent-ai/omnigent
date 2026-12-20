@@ -6980,10 +6980,6 @@ def create_runner_app(
                 reattach_client_factory=mcp_reattach_client_factory,
                 compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
                 turn_context=turn_context,
-                native_opener_attribution=(
-                    _captured_session_id in native_factory_sessions
-                    and native_turn_openers.owner_fallback(_captured_session_id)
-                ),
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))

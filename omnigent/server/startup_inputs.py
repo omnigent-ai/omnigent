@@ -648,6 +648,7 @@ async def deliver_turn_result(
             headers=Headers(),
             first=False,
             automatic=automatic,
+            user_authored=False,
             # A held turn isn't delivered yet, so its caller's claim stays retryable.
             delivery_claim=(
                 replace(delivery_claim, complete=False)
@@ -808,6 +809,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        user_authored: bool = True,
         factory_level_cap: int | None = None,
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
@@ -854,8 +856,10 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
-                    user_authored=not (
-                        headers.get(ORCHESTRATION_SOURCE_HEADER)
+                    user_authored=user_authored
+                    and not (
+                        factory_delivery
+                        or headers.get(ORCHESTRATION_SOURCE_HEADER)
                         or headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
                         or event.workflow_run_id is not None
                     ),
@@ -2002,6 +2006,7 @@ class ManagedStartupInputs:
                         user_id=user_id,
                         headers=Headers(),
                         first=False,
+                        user_authored=False,
                         delivery_claim=DeliveryClaim(
                             session_id, EXPIRED_AUTOMATIC_LABEL, raw, input_id
                         ),
