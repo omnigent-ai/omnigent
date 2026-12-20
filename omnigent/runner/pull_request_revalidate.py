@@ -113,11 +113,13 @@ def request_slot(
     """Hold a slot for one GitHub request as ``account``, or raise :class:`Deferred`.
 
     The slot waits for the account's and the host's concurrency caps, at most until
-    ``deadline``. The minute's cap of its ``kind`` (``rest`` or ``graphql``) is checked under
-    the same lock before and after every wait, and the request counts toward it when it gets
-    its slot, so waiters never overshoot it. Nothing is kept for an account once its minute
-    has passed. ``stopped`` is checked under the lock before and after every wait too: once it
-    says so, as a rate limit does, a waiting request is deferred instead of sent.
+    ``deadline``. A request whose deadline has passed is deferred before it takes capacity or
+    counts toward the minute, even when a slot is free. The minute's cap of its ``kind``
+    (``rest`` or ``graphql``) is checked under the same lock before and after every wait, and
+    the request counts toward it when it gets its slot, so waiters never overshoot it. Nothing
+    is kept for an account once its minute has passed. ``stopped`` is checked under the lock
+    before and after every wait too: once it says so, as a rate limit does, a waiting request
+    is deferred instead of sent.
     """
     per_minute = caps[
         "rest_requests_per_minute" if kind == "rest" else "graphql_queries_per_minute"
@@ -125,10 +127,12 @@ def request_slot(
     window_key = (*account, kind)
     with _slots:
         while True:
+            now = time.monotonic()
+            if now >= deadline:
+                raise Deferred
             # Checked again after every wait: requests that got slots meanwhile were counted.
             if stopped():
                 raise Deferred
-            now = time.monotonic()
             window = _sent.setdefault(window_key, deque())
             while window and now - window[0] >= _WINDOW_SECONDS:
                 window.popleft()
@@ -139,8 +143,7 @@ def request_slot(
                 and _in_flight.get(_ALL_ACCOUNTS, 0) < caps["gh_processes"]
             ):
                 break
-            remaining = deadline - now
-            if remaining <= 0 or not _slots.wait(remaining):
+            if not _slots.wait(deadline - now):
                 raise Deferred
         window.append(now)
         for key in (account, _ALL_ACCOUNTS):
@@ -245,26 +248,28 @@ def _get(
             raise Deferred
         result = github._gh(argv, cwd=call.root, token=account.token, timeout=timeout)
         answer = github._http_answer(result)
-        if answer is None:
-            # The host's gh wrapper refuses a rate-limited call with no HTTP answer at all.
-            if github_rate_limit.classify(*result) is None:
-                return None
-        else:
+        if answer is not None:
             call.note_rate_limit(answer.headers)
-        if (
-            answer is None
-            or answer.code == 429
-            or (
-                answer.code == 403
-                and (
-                    answer.headers.get("x-ratelimit-remaining") == "0"
-                    or "retry-after" in answer.headers
+        # gh names a limit the status and headers may not: a secondary limit's 403 can leave
+        # quota and send no Retry-After, and the host's gh wrapper sends no HTTP answer at all.
+        if github_rate_limit.classify(*result) is not None or (
+            answer is not None
+            and (
+                answer.code == 429
+                or (
+                    answer.code == 403
+                    and (
+                        answer.headers.get("x-ratelimit-remaining") == "0"
+                        or "retry-after" in answer.headers
+                    )
                 )
             )
         ):
             with call.lock:
                 call.rate_limited.add(account.key)
             raise RateLimited
+    if answer is None:
+        return None
     if answer.code == 200 and result[0] != 0:
         return None
     return answer

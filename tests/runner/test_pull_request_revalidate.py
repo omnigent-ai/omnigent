@@ -625,7 +625,7 @@ def test_a_rate_limit_stops_the_accounts_requests_and_says_so(
     assert "ci" not in row(answer) and gh.graphql_calls() == 0
 
 
-@pytest.mark.parametrize("limit", ["http 403", "wrapper exit 75"])
+@pytest.mark.parametrize("limit", ["http 403", "secondary 403", "wrapper exit 75"])
 def test_a_row_queued_behind_a_rate_limit_is_deferred_not_sent(
     tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch, limit: str
 ) -> None:
@@ -643,6 +643,15 @@ def test_a_row_queued_behind_a_rate_limit_is_deferred_not_sent(
             {"message": "API rate limit exceeded"},
             code=403,
             headers=limited,
+        )
+    elif limit == "secondary 403":
+        # Quota left and no Retry-After: only gh's message names the secondary limit.
+        secondary = "You have exceeded a secondary rate limit. Please wait a few minutes."
+        gh.raw[pull_endpoint(number=8)] = (
+            1,
+            "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 4999\r\nX-RateLimit-Limit: 5000"
+            f'\r\n\r\n{{"message": "{secondary}"}}',
+            f"gh: {secondary} (HTTP 403)",
         )
     else:
         # A rate-limiting gh wrapper on the host: no HTTP answer, only an exit code and stderr.
@@ -735,6 +744,65 @@ def test_a_pulls_fields_are_capped_on_the_host(tmp_path: Path, gh: FakeGitHub) -
     assert fields["reviewers_truncated"] is True
     assert fields["requested_teams"] == ["example-org/core"]
     assert fields["author"] == "dependabot[bot]"
+
+
+class FakeClock:
+    """``time`` as the revalidation reads it: ``monotonic()`` moves only when a test says so.
+
+    It starts at the real clock, so deadlines ``gh`` itself checks are never already past.
+    """
+
+    def __init__(self) -> None:
+        self.now = time.monotonic()
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    fake = FakeClock()
+    monkeypatch.setattr(revalidate, "time", fake)
+    return fake
+
+
+def test_an_expired_request_is_deferred_without_using_capacity_or_budget(
+    clock: FakeClock,
+) -> None:
+    caps = revalidate.DEFAULT_LIMITS
+    account = ("github.com", "active-user")
+
+    # Every slot is free, but the deadline has passed.
+    with pytest.raises(revalidate.Deferred):
+        with revalidate.request_slot(account, "graphql", caps, clock.now):
+            raise AssertionError("an expired request got a slot")
+
+    assert (*account, "graphql") not in revalidate._sent
+    assert revalidate._in_flight == {}
+
+
+def test_ci_is_deferred_when_the_call_runs_out_of_time_before_graphql(
+    tmp_path: Path, gh: FakeGitHub, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh.graphql[PR] = ("SUCCESS", HEAD)
+    answer_rest = gh._answer
+
+    def slow_pull(args: list[str], token: str | None) -> tuple[int | None, str, str]:
+        result = answer_rest(args, token)
+        if pull_endpoint() in args:
+            # The pull's answer took the rest of the call's time.
+            clock.now += revalidate._CALL_SECONDS + 1
+        return result
+
+    monkeypatch.setattr(gh, "_answer", slow_pull)
+
+    item = row(ask(tmp_path, {PR: known(gh, read_ci=True)}))
+
+    assert item["pull"]["unchanged"] is True
+    # Deferred, never failed, so the web asks again; and no query counted toward the minute.
+    assert item["ci"] == {"head_sha": HEAD, "reason": "asked", "deferred": True}
+    assert gh.graphql_calls() == 0
+    assert ("github.com", "active-user", "graphql") not in revalidate._sent
 
 
 def test_a_request_waiting_for_a_slot_is_deferred_once_the_holder_stops_the_account() -> None:
