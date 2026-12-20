@@ -273,6 +273,56 @@ def _active_approvals(saved: object, retired: set[str]) -> list[ApprovalRule]:
     return active
 
 
+def _saved_profiles(stored: dict[str, Any], settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate saved requester restrictions once, without changing unsaved projects."""
+    retired = set(settings.get(RETIRED_KINDS_KEY, ()))
+    active = [kind for kind in stored["kinds"] if kind["id"] not in retired]
+    kinds = [{k: v for k, v in kind.items() if k not in ("land", "file_by")} for kind in active]
+    if _APPROVALS_KEY in settings:
+        approvals = _active_approvals(settings[_APPROVALS_KEY], retired)
+    else:
+        approvals = software_template().approvals
+        for rule in approvals[1:]:
+            if rule.key == "product-ok":
+                rule.when.clear()
+            for requester in ("owner", "non_owner"):
+                ids = [
+                    kind["id"]
+                    for kind in active
+                    if rule.key in (kind["land"][requester] or {}).get("requires", [])
+                ]
+                if ids:
+                    rule.when.append(ApprovalCondition(requester=requester, kinds=ids))
+
+    restrictions = []
+    for requester in ("owner", "non_owner"):
+        blocked = [
+            kind["id"] for kind in active if not (kind["land"][requester] or {}).get("allowed")
+        ]
+        if blocked:
+            restrictions.append(ApprovalCondition(requester=requester, kinds=blocked))
+    if restrictions:
+        owner_rule = next((rule for rule in approvals if rule.key == "owner-ok"), None)
+        if (
+            owner_rule
+            and owner_rule.required
+            and owner_rule.enabled
+            and len(owner_rule.when) + len(restrictions) <= 8
+        ):
+            owner_rule.when.extend(restrictions)
+        else:
+            # Keep any separately configured commit rule and its decisions intact.
+            approvals.append(
+                ApprovalRule(
+                    key=hashlib.sha256(b"factory-saved-requester-restrictions").hexdigest()[:32],
+                    name="Project owner confirmation",
+                    required=True,
+                    when=restrictions,
+                )
+            )
+    return {"format": 2, "kinds": kinds, "approvals": [rule.model_dump() for rule in approvals]}
+
+
 def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRules:
     """Read versioned policy without breaking project reads or granting fallback authority."""
     if WORK_RULES_SETTING not in settings and _APPROVALS_KEY not in settings:
@@ -280,29 +330,7 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
     try:
         stored = settings.get(WORK_RULES_SETTING)
         if isinstance(stored, dict) and stored.get("format") == 1:
-            # Preserve already saved kinds and decisions without exposing obsolete profiles.
-            kinds = [
-                {k: v for k, v in kind.items() if k not in ("land", "file_by")}
-                for kind in stored["kinds"]
-                if kind["id"] not in settings.get(RETIRED_KINDS_KEY, ())
-            ]
-            approvals = settings.get(_APPROVALS_KEY)
-            if _APPROVALS_KEY not in settings:
-                approvals = software_template().document()["approvals"]
-                for rule in approvals[1:]:
-                    rule["when"] = [] if rule["key"] == "product-ok" else rule["when"]
-                    for requester in ("owner", "non_owner"):
-                        ids = [
-                            kind["id"]
-                            for kind in stored["kinds"]
-                            if kind["id"] not in settings.get(RETIRED_KINDS_KEY, ())
-                            and rule["key"] in (kind["land"][requester] or {}).get("requires", [])
-                        ]
-                        if ids:
-                            rule["when"].append({"requester": requester, "kinds": ids})
-            elif retired := settings.get(RETIRED_KINDS_KEY):
-                approvals = _active_approvals(approvals, set(retired))
-            stored = {"format": 2, "kinds": kinds, "approvals": approvals}
+            stored = _saved_profiles(stored, settings)
         return validate_work_rules(stored)
     except (OmnigentError, ValidationError, KeyError, TypeError, AttributeError):
         _log_invalid(work_rules_fingerprint(settings)[:16])

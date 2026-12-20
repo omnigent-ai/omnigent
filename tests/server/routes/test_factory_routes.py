@@ -1096,9 +1096,11 @@ async def test_work_rules_settings_keep_approval_authority(server: Any, db_uri: 
     )
     assert removed.status_code == 200, removed.text
     reused = await client.patch(
-        url, json={"work_rules": added.json()["work_rules"]}, headers=AS_ALICE
+        url,
+        json={"work_rules": added.json()["work_rules"]},
+        headers={**AS_ALICE, "If-Match": f'"{removed.json()["work_rules_fingerprint"]}"'},
     )
-    assert reused.status_code == 409
+    assert reused.status_code == 400 and "Add a ticket kind by name" in reused.text
 
 
 class _CountingKeyService:

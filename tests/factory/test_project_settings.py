@@ -1043,6 +1043,47 @@ def test_work_rules_settings_validation_grid(
         store_work_rules(stored, TicketKindChange(action="remove", value="feature"))
     store_work_rules(stored, TicketKindChange(action="remove", value="bug"))
     assert len(stored["work_rules"]["kinds"]) == 8
+    # A Manager's first kind edit must preserve saved restrictions as explicit rules.
+    from omnigent.factory.signoffs import pending_sign_offs
+
+    saved_profiles = []
+    for kind in template["kinds"]:
+        key = kind["id"]
+        saved_profiles.append(
+            {
+                **kind,
+                "land": {
+                    "owner": {"allowed": True, "requires": ["approved"]},
+                    "non_owner": {
+                        "allowed": key in ("feature", "fix", "perf", "ux"),
+                        "requires": ["approved", "product-ok"]
+                        if key == "feature"
+                        else ["approved"],
+                    },
+                },
+            }
+        )
+    saved_profiles.append(
+        {
+            "id": "brief",
+            "name": "Brief",
+            "land": {"owner": {"allowed": True, "requires": ["approved"]}, "non_owner": None},
+        }
+    )
+    configured = {"work_rules": {"format": 1, "kinds": saved_profiles}}
+    before = project_work_rules(configured).document()
+    assert before
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    assert configured["work_rules"]["approvals"] == before["approvals"]
+    for key in ("bug", "brief"):
+        assert pending_sign_offs(
+            [{"key": "kind", "value": key}], requested_by=MANAGER, owner=OWNER, settings=configured
+        ) == ["owner-ok"]
+    configured = {"work_rules": {"format": 1, "kinds": saved_profiles}, "work_rules_approvals": []}
+    explicit = project_work_rules(configured).document()
+    assert explicit and explicit["approvals"][0]["required"]
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    assert configured["work_rules"]["approvals"] == explicit["approvals"]
     # A saved registry must not lose explicit decisions or acquire fresh defaults.
     previous = {
         "work_rules": {
@@ -1054,7 +1095,7 @@ def test_work_rules_settings_validation_grid(
                     "file_by": "owner",
                     "land": {
                         "owner": {"allowed": True, "requires": ["approved"]},
-                        "non_owner": {"allowed": False, "requires": ["approved", "product-ok"]},
+                        "non_owner": {"allowed": True, "requires": ["approved", "product-ok"]},
                     },
                 }
             ],
@@ -1068,7 +1109,10 @@ def test_work_rules_settings_validation_grid(
         "approvals": [],
     }
     previous["work_rules"]["kinds"].extend(
-        [{"id": "removed", "name": "Removed kind"}, {"id": "brief", "name": "feature"}]
+        [
+            {"id": "removed", "name": "Removed kind"},
+            {"id": "brief", "name": "feature", "land": previous["work_rules"]["kinds"][0]["land"]},
+        ]
     )
     previous["work_rules_retired_kinds"] = ["removed"]
     previous["work_rules_approvals"] = [
