@@ -86,8 +86,18 @@ async def test_forwarder_posts_compaction_in_progress_on_precompact_hook(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal_content",
+    [
+        "<local-command-stdout>Not enough messages to compact.</local-command-stdout>",
+        "<local-command-stderr>Compaction blocked by PreCompact hook: "
+        "compaction is paused</local-command-stderr>",
+    ],
+    ids=["too-small", "blocked-by-hook"],
+)
 async def test_compact_refusal_in_progress_precedes_failed_same_poll(
     tmp_path: Path,
+    refusal_content: str,
 ) -> None:
     """
     A same-poll ``/compact`` refusal posts ``in_progress`` BEFORE ``failed``.
@@ -104,7 +114,7 @@ async def test_compact_refusal_in_progress_precedes_failed_same_poll(
     bridge_dir = tmp_path / "bridge"
     transcript_path = tmp_path / "session.jsonl"
     # The two records Claude writes for a declined /compact: the command echo
-    # and the standalone refusal stdout.
+    # and the standalone refusal output.
     transcript_path.write_text(
         "\n".join(
             [
@@ -126,10 +136,7 @@ async def test_compact_refusal_in_progress_precedes_failed_same_poll(
                         "subtype": "local_command",
                         "uuid": "compact-stdout",
                         "isMeta": False,
-                        "content": (
-                            "<local-command-stdout>Not enough messages to compact."
-                            "</local-command-stdout>"
-                        ),
+                        "content": refusal_content,
                     }
                 ),
             ]

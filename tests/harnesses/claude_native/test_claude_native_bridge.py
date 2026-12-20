@@ -1835,20 +1835,37 @@ def test_read_transcript_items_since_flags_compact_summary(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize(
-    "stdout",
+    ("content", "refusal"),
     [
-        "Not enough messages to compact.",
-        "not enough messages to compact",
-        "Nothing to compact.",
+        (
+            "<local-command-stdout>Not enough messages to compact.</local-command-stdout>",
+            "Not enough messages to compact.",
+        ),
+        (
+            "<local-command-stdout>not enough messages to compact</local-command-stdout>",
+            "not enough messages to compact",
+        ),
+        (
+            "<local-command-stdout>Nothing to compact.</local-command-stdout>",
+            "Nothing to compact.",
+        ),
+        (
+            "<local-command-stderr>Compaction blocked by PreCompact hook: "
+            "compaction is paused</local-command-stderr>",
+            "Compaction blocked by PreCompact hook: compaction is paused",
+        ),
     ],
+    ids=["not-enough-messages", "lowercase", "nothing-to-compact", "blocked-by-hook"],
 )
-def test_read_transcript_items_since_flags_compact_noop(tmp_path: Path, stdout: str) -> None:
+def test_read_transcript_items_since_flags_compact_noop(
+    tmp_path: Path, content: str, refusal: str
+) -> None:
     """
-    A ``/compact`` refusal stdout record is surfaced with its text.
+    A ``/compact`` refusal record is surfaced with its text.
 
-    When Claude declines ``/compact`` (context too small), it writes the
-    refusal to a standalone ``local_command`` stdout record — separate from
-    the ``/compact`` command echo. The bridge must surface it as a
+    When Claude declines ``/compact`` (context too small, or a PreCompact hook
+    blocked it), it writes the refusal to a standalone ``local_command`` record
+    — separate from the ``/compact`` command echo. The bridge must surface it as a
     ``slash_command`` item flagged ``is_compact_noop=True`` (so the forwarder
     dismisses the stranded "Compacting…" spinner) carrying the refusal text as
     ``output`` (so the web shows the same message Claude did).
@@ -1877,7 +1894,7 @@ def test_read_transcript_items_since_flags_compact_noop(tmp_path: Path, stdout: 
                         "subtype": "local_command",
                         "uuid": "compact-stdout",
                         "isMeta": False,
-                        "content": f"<local-command-stdout>{stdout}</local-command-stdout>",
+                        "content": content,
                     }
                 ),
             ]
@@ -1901,7 +1918,7 @@ def test_read_transcript_items_since_flags_compact_noop(tmp_path: Path, stdout: 
     assert noop.is_compact_noop is True
     assert noop.item_type == "slash_command"
     assert noop.data["kind"] == "command"
-    assert noop.data["output"] == stdout.strip()
+    assert noop.data["output"] == refusal
 
     byte_result = read_transcript_items_from_offset(
         transcript_path,
@@ -1913,12 +1930,22 @@ def test_read_transcript_items_since_flags_compact_noop(tmp_path: Path, stdout: 
     assert record_items == byte_result.items
 
 
-def test_read_transcript_items_since_keeps_real_bash_local_command(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<bash-input>echo hi</bash-input>\n<bash-stdout>hi</bash-stdout>",
+        "<local-command-stderr>Unknown model: example</local-command-stderr>",
+    ],
+    ids=["shell-command", "other-command-error"],
+)
+def test_read_transcript_items_since_keeps_real_bash_local_command(
+    tmp_path: Path, content: str
+) -> None:
     """
-    A non-refusal ``local_command`` stdout is not mistaken for a compact noop.
+    A non-refusal ``local_command`` record is not mistaken for a compact noop.
 
-    A shell ``!cmd`` record still surfaces as a terminal command, never a
-    flagged compact-noop item.
+    A shell ``!cmd`` record still surfaces as a terminal command, and another
+    command's error output is never a flagged compact-noop item.
     """
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.write_text(
@@ -1927,7 +1954,7 @@ def test_read_transcript_items_since_keeps_real_bash_local_command(tmp_path: Pat
                 "type": "system",
                 "subtype": "local_command",
                 "uuid": "bash-1",
-                "content": ("<bash-input>echo hi</bash-input>\n<bash-stdout>hi</bash-stdout>"),
+                "content": content,
             }
         )
         + "\n",
