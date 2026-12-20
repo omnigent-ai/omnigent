@@ -357,7 +357,7 @@ export function ProjectSettingsDialog({
       }
       const url = repositoryDraft.url.trim();
       const branch = catalogMode ? "" : repositoryDraft.branch.trim();
-      if (catalogMode && unsupportedRepository) {
+      if (catalogMode && unsupportedRepository && repositoryUrlEdited) {
         setRepositoryProblem(unsupportedRepositoryMessage);
         return;
       }
@@ -500,15 +500,16 @@ export function ProjectSettingsDialog({
     catalogMode &&
     repositoryDraft.url !== "" &&
     !isSandboxRepoInCatalog(repositoryDraft.url, repositoryCatalog);
+  const repositoryUrlEdited = repositoryDraft.url !== (stored?.repository?.url ?? "");
   const repositoryEdited = catalogMode
-    ? repositoryDraft.url !== (stored?.repository?.url ?? "")
+    ? repositoryUrlEdited || repositoryDraft.branch !== (stored?.repository?.branch ?? "")
     : repositoryChanged;
-  const unusedRepositoryBranch =
+  const savedRepositoryBranch =
     catalogMode && !repositoryEdited ? stored?.repository?.branch : undefined;
   const repositoryDescription =
     [
       unsupportedRepository && !repositoryProblem && "project-settings-repo-note",
-      unusedRepositoryBranch && "project-settings-repo-branch-note",
+      savedRepositoryBranch && "project-settings-repo-branch-note",
     ]
       .filter(Boolean)
       .join(" ") || undefined;
@@ -748,13 +749,27 @@ export function ProjectSettingsDialog({
                   {unsupportedRepositoryMessage}
                 </p>
               )}
-              {unusedRepositoryBranch && (
+              {savedRepositoryBranch && (
                 <p
                   id="project-settings-repo-branch-note"
                   className="mt-1.5 text-sm text-muted-foreground"
                 >
-                  {sandboxOptionLabel(effectiveProvider)} checks out the default branch, so the
-                  saved branch {unusedRepositoryBranch} isn't used.
+                  {sandboxOptionLabel(effectiveProvider)} can't start roles on a saved branch yet,
+                  so roles won't start while {savedRepositoryBranch} is saved.{" "}
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="xs"
+                    className="h-auto p-0"
+                    disabled={isLoading}
+                    onClick={() => {
+                      setRepositories([{ url: repositoryDraft.url, branch: "" }]);
+                      setRepositoryChanged(true);
+                      setRepositoryProblem(null);
+                    }}
+                  >
+                    Clear branch
+                  </Button>
                 </p>
               )}
             </Field>

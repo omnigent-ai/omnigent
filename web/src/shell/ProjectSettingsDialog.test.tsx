@@ -1495,7 +1495,7 @@ describe("ProjectSettingsDialog", () => {
         "runtime",
       ]);
       fireEvent.click(screen.getByRole("option", { name: "runtime" }));
-      expect(screen.queryByText(/checks out the default branch/)).toBeNull();
+      expect(screen.queryByText(/can't start roles on a saved branch/)).toBeNull();
       fireEvent.click(screen.getByTestId("project-settings-save"));
       await waitFor(() =>
         expect(projectPatch).toHaveBeenCalledWith("p_1", {
@@ -1517,12 +1517,12 @@ describe("ProjectSettingsDialog", () => {
         const repository = { url: supported ? catalog[0].url : repoUrl, branch: "dev" };
         await openSettings({ host_id: "__sandbox__", repository });
         const branchNote =
-          "Modal Sandbox checks out the default branch, so the saved branch dev isn't used.";
+          "Modal Sandbox can't start roles on a saved branch yet, so roles won't start while dev is saved.";
         expect(screen.getByText(branchNote)).toBeVisible();
         expect(screen.getByRole("combobox", { name: "Repository" })).toHaveAccessibleDescription(
           supported
-            ? branchNote
-            : `Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host. ${branchNote}`,
+            ? `${branchNote} Clear branch`
+            : `Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host. ${branchNote} Clear branch`,
         );
         fireEvent.click(screen.getByTestId("project-settings-worktree"));
         fireEvent.click(screen.getByTestId("project-settings-save"));
@@ -1535,6 +1535,60 @@ describe("ProjectSettingsDialog", () => {
         );
       },
     );
+
+    it.each([true, false])(
+      "clears the saved branch when requested (supported repository: %s)",
+      async (supported) => {
+        factoryEnabledMock.value = true;
+        serverInfoMock.value = {
+          ...serverInfoMock.value,
+          sandbox_provider: "modal",
+          sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+        };
+        const url = supported ? catalog[0].url : repoUrl;
+        await openSettings({
+          host_id: "__sandbox__",
+          repository: { url, branch: "dev" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Clear branch" }));
+        expect(screen.queryByText(/can't start roles on a saved branch/)).toBeNull();
+        expect(screen.queryByRole("button", { name: "Clear branch" })).toBeNull();
+        if (supported) {
+          expect(screen.getByRole("combobox", { name: "Repository" })).not.toHaveAttribute(
+            "aria-describedby",
+          );
+        } else {
+          expect(screen.getByRole("combobox", { name: "Repository" })).toHaveAccessibleDescription(
+            "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host.",
+          );
+        }
+        expect(projectPatch).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            host_id: "__sandbox__",
+            repository: { url },
+          }),
+        );
+      },
+    );
+
+    it("shows no saved branch note on a local host", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({
+        host_id: "h1",
+        workspace: "/work/repo",
+        repository: { url: catalog[0].url, branch: "dev" },
+      });
+      expect(screen.getByLabelText("Branch for universe")).toHaveValue("dev");
+      expect(screen.queryByText(/can't start roles on a saved branch/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Clear branch" })).toBeNull();
+    });
 
     it("clears the repository with Provider default", async () => {
       factoryEnabledMock.value = true;
