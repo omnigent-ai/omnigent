@@ -128,6 +128,7 @@ LEAD_LOOKUP_MAX_EXECUTION_MS = 1000
 NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
     {
         STAGES_SETTING: LEVEL_EDIT,
+        WORK_RULES_SETTING: LEVEL_MANAGE,
         "mandate": LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
@@ -658,7 +659,7 @@ class SqlAlchemyFactorySettingsStore:
                         raise OmnigentError(
                             "Reload work rules before saving", code=ErrorCode.CONFLICT
                         )
-                    store_work_rules(settings, value)
+                    store_work_rules(settings, value, owner=row.user_id == actor_user_id)
                     continue
                 if value is None:
                     settings.pop(key, None)

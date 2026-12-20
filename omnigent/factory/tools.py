@@ -68,7 +68,7 @@ from omnigent.factory.ticket_routes import (
     handle_ticket_writes,
 )
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
-from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
+from omnigent.factory.work_rules import project_work_rules
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import (
     TicketCommentRequest,
@@ -475,11 +475,10 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         ),
     }
 
-    if WORK_RULES_SETTING in settings:
-        rules = project_work_rules(settings)
-        result["work_rules"] = rules.document()
-        if rules.error:
-            result["work_rules_error"] = rules.error
+    rules = project_work_rules(settings)
+    result["work_rules"] = rules.document()
+    if rules.error:
+        result["work_rules_error"] = rules.error
     return result
 
 

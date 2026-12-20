@@ -189,6 +189,14 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
 
 
 async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_uri: str) -> None:
+    from omnigent.factory.work_rules import software_template, work_rules_fingerprint
+
+    board.factory.settings.update(
+        board.project,
+        actor_user_id=ALICE,
+        changes={"work_rules": software_template().document()},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
+    )
     call = board.request
     source = await call(
         "POST",
@@ -332,14 +340,21 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     await call("PATCH", f"/{deliberate['id']}", add_labels=[{"key": "kind", "value": "feature"}])
     deliberate_gates = await call("GET", f"/{deliberate['id']}/sign-offs")
     assert {gate["key"] for gate in deliberate_gates["pending"]} == {"product-ok"}
-    # Legacy policy readers need only the persisted requester and labels, not provenance.
+    # Approval rules need only the persisted requester and labels, not provenance.
     from omnigent.factory.signoffs import pending_sign_offs
 
     for item, expected in ((automatic, {"risk-ok"}), (deliberate, {"product-ok"})):
         stored = board.factory.tickets.get_ticket(board.project, item["id"])
         assert stored is not None
         assert (
-            set(pending_sign_offs(stored.labels, requested_by=stored.requested_by, owner=ALICE))
+            set(
+                pending_sign_offs(
+                    stored.labels,
+                    requested_by=stored.requested_by,
+                    owner=ALICE,
+                    settings={"work_rules": software_template().document()},
+                )
+            )
             == expected
         )
     await call(
@@ -1186,14 +1201,17 @@ async def test_kind_grouping_pages_counts_and_gates(
     )
     store = board.factory.tickets
     settings_path = f"/v1/projects/{board.project}/factory"
-    rules = (await board.client.get(settings_path, headers=AS_ALICE)).json()["work_rules"]
+    opened = await board.client.get(settings_path, headers=AS_ALICE)
+    rules = opened.json()["software_template"]
     for entry in rules["kinds"]:
         if entry["id"] == "bug":
             entry["name"] = "Defect"
-        elif entry["id"] == "feature":
+        if entry["id"] == "feature":
             entry["name"] = "Enhancement"
     configured = await board.client.patch(
-        settings_path + "/settings", headers=AS_ALICE, json={"work_rules": rules}
+        settings_path + "/settings",
+        headers={**AS_ALICE, "If-Match": opened.headers["ETag"]},
+        json={"work_rules": rules},
     )
     assert configured.status_code == 200, configured.text
     seeds = []
@@ -1235,17 +1253,19 @@ async def test_kind_grouping_pages_counts_and_gates(
             actor=ticket_store.EventActor(user_id=ALICE),
         )
         seeds.append((ticket, "feature" if kind == "feature" else None, False))
+    incident = ""
     if scenario == "custom":
-        rules["kinds"].append({"id": "incident", "name": "Incident"})
+        fingerprint = configured.json()["work_rules_fingerprint"]
         configured = await board.client.patch(
-            settings_path + "/settings", headers=AS_ALICE, json={"work_rules": rules}
+            settings_path + "/settings",
+            headers={**AS_ALICE, "If-Match": f'"{fingerprint}"'},
+            json={"work_rules": {"action": "add", "value": "Incident"}},
         )
         assert configured.status_code == 200, configured.text
+        incident = configured.json()["work_rules"]["kinds"][-1]["id"]
         unclassified = seeds[-2][0]
-        await call(
-            "PATCH", "/" + unclassified.id, add_labels=[{"key": "kind", "value": "incident"}]
-        )
-        seeds[-2] = (store.get_ticket(board.project, unclassified.id), "incident", False)
+        await call("PATCH", "/" + unclassified.id, add_labels=[{"key": "kind", "value": incident}])
+        seeds[-2] = (store.get_ticket(board.project, unclassified.id), incident, False)
     if scenario == "malformed":
         with store._session_immediate("seed_legacy_kind_metadata") as session:
             row = session.get(SqlProject, (0, board.project))
@@ -1304,7 +1324,7 @@ async def test_kind_grouping_pages_counts_and_gates(
         {"value": "", "no_value": True},
     ]
     if scenario == "custom":
-        expected_lanes.insert(-1, {"value": "incident", "label": "Incident"})
+        expected_lanes.insert(-1, {"value": incident, "label": "Incident"})
     assert lanes["lanes"] == expected_lanes
     action = {"owner": BOB} if scenario == "yours" else {"needs": needs} if needs else {}
     eligible = [

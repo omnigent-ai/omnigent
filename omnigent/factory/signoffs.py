@@ -25,21 +25,18 @@ from typing import Any
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.stages import Stage
-from omnigent.factory.ticket_kinds import DEFAULT_LANDING_KINDS, normalize_kind
+from omnigent.factory.ticket_kinds import normalize_kind
 from omnigent.factory.work_rules import (
     ApprovalRule,
     WorkRules,
     default_work_rules,
-    has_default_landing,
-    landing_policy,
     project_work_rules,
 )
 from omnigent.server.auth import LEVEL_MANAGE
 
 NEEDS_HUMAN_LABEL = "needs-human"
 KIND_LABEL = "kind"
-KINDS = DEFAULT_LANDING_KINDS
-FEATURE_KIND = "feature"
+
 RISK_LABEL = "risk"
 RISK_OK_LABEL = "risk-ok"
 PRODUCT_OK_LABEL = "product-ok"
@@ -65,7 +62,11 @@ def is_outside_requester(requested_by: str | None) -> bool:
 
 
 def applies(
-    rule: ApprovalRule, values: Mapping[str, str], requested_by: str | None, owner: str | None
+    rules: WorkRules,
+    rule: ApprovalRule,
+    values: Mapping[str, str],
+    requested_by: str | None,
+    owner: str | None,
 ) -> bool:
     """Match one approval once even when multiple conditions apply."""
     kind = normalize_kind(values.get(KIND_LABEL, ""))
@@ -73,7 +74,11 @@ def applies(
     if is_outside_requester(requested_by):
         requesters.add("external")
     return rule.enabled and any(
-        (not condition.kinds or kind in condition.kinds)
+        (
+            all(item.id != kind for item in rules.kinds)
+            if condition.no_kind
+            else not condition.kinds or kind in condition.kinds
+        )
         and condition.requester in requesters
         and (condition.risk is None or condition.risk == (RISK_LABEL in values))
         for condition in rule.when
@@ -95,7 +100,7 @@ def pending_sign_offs(
     required = {
         rule.key
         for rule in rules.approval_rules()
-        if rule.required and applies(rule, values, requested_by, owner)
+        if rule.required and applies(rules, rule, values, requested_by, owner)
     }
     # Landing blocks, review and commit matching never change a human ask's routing.
     return [key for key in GATE_LABELS if key in required and key not in values]
@@ -196,13 +201,10 @@ def land_gate(
     rules = project_work_rules(settings or {})
     if not isinstance(rules, WorkRules):
         return LandDecision(False, (*reasons, rules.error))
-    profile, issue = landing_policy(
-        values.get(KIND_LABEL, ""), requested_by, owner, settings or {}
-    )
     required = {
         rule.key: rule.name
         for rule in rules.approval_rules()
-        if rule.required and applies(rule, values, requested_by, owner)
+        if rule.required and applies(rules, rule, values, requested_by, owner)
     }
     # Preserve the default diagnostic order and wording for existing projects.
     if APPROVED_LABEL in required:
@@ -216,12 +218,6 @@ def land_gate(
     if RISK_OK_LABEL in required and RISK_OK_LABEL not in values and RISK_LABEL in values:
         reasons.append(
             f"It has {RISK_LABEL}: {values[RISK_LABEL]}; a Manager must add {RISK_OK_LABEL}"
-        )
-    if issue:
-        reasons.append(issue)
-    elif not profile.allowed:
-        reasons.append(
-            f"The owner didn't request it, so it needs a {KIND_LABEL} label ({', '.join(KINDS)})"
         )
     granted = set(grants)
     for key, name in required.items():
@@ -238,16 +234,6 @@ def land_gate(
                 continue
         elif key in (PRODUCT_OK_LABEL, RISK_OK_LABEL):
             if key in values:
-                continue
-            if (
-                key == PRODUCT_OK_LABEL
-                and rules.format == 1
-                and has_default_landing(settings or {})
-            ):
-                reasons.append(
-                    f"It's a feature someone other than the owner requested; a Manager must "
-                    f"add {PRODUCT_OK_LABEL}"
-                )
                 continue
         elif key in granted:
             continue

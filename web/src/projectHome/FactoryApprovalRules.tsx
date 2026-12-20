@@ -1,3 +1,12 @@
+import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+  DropdownMenuCheckboxItem,
+  DropdownMenuSeparator,
+} from "@/components/ui/dropdown-menu";
+import { Link } from "@/lib/routing";
 import { FactoryRuleMenu } from "./FactoryRuleMenu";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -40,6 +49,7 @@ function signer(key: string) {
 }
 
 function kindNames(condition: ApprovalCondition, work: FactoryWorkRules) {
+  if (condition.no_kind) return "No kind";
   return condition.kinds
     .map((id) => work.kinds.find((kind) => kind.id === id)?.name ?? id)
     .join(", ");
@@ -58,66 +68,243 @@ function describe(condition: ApprovalCondition, work: FactoryWorkRules) {
 }
 
 function approvalDocument(work: FactoryWorkRules, draft: DraftRule[]): FactoryWorkRules {
-  const approvals = draft.map(({ key, name, enabled, required, when }) => ({
+  const approvals = draft.map(({ key, name, enabled, required, ask_at, when }) => ({
     key,
     name,
     enabled,
     required,
-    when: when.map(({ requester, kinds, risk }) => ({ requester, kinds, risk })),
+    ask_at,
+    when: when.map(({ requester, kinds, no_kind, risk }) => ({ requester, kinds, no_kind, risk })),
   }));
-  if (work.format === 2) return { ...work, approvals };
-  // The server included every legacy profile requirement in the initial rules.
-  return {
-    ...work,
-    format: 2,
-    approvals,
-    kinds: work.kinds.map((kind) => ({
-      ...kind,
-      land: {
-        owner: { allowed: kind.land?.owner?.allowed ?? true, requires: [] },
-        non_owner: kind.land?.non_owner ? { ...kind.land.non_owner, requires: [] } : null,
-      },
-    })),
-  };
+  return { ...work, approvals };
+}
+
+function KindSelector({
+  work,
+  condition,
+  edit,
+}: {
+  work: FactoryWorkRules;
+  condition: ApprovalCondition;
+  edit: (fields: Partial<ApprovalCondition>) => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <ComposerHarnessTrigger
+          label="Ticket kinds"
+          model={kindNames(condition, work) || "All tickets"}
+          className="min-h-9 gap-1.5 text-foreground md:min-h-9"
+        />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="min-w-56">
+        <DropdownMenuCheckboxItem
+          checked={!condition.no_kind && !condition.kinds.length}
+          onSelect={() => edit({ no_kind: false, kinds: [] })}
+        >
+          All tickets
+        </DropdownMenuCheckboxItem>
+        <DropdownMenuCheckboxItem
+          checked={condition.no_kind === true}
+          onSelect={() => edit({ no_kind: true, kinds: [] })}
+        >
+          No kind
+        </DropdownMenuCheckboxItem>
+        {!!work.kinds.length && <DropdownMenuSeparator />}
+        {work.kinds.map((kind) => (
+          <DropdownMenuCheckboxItem
+            key={kind.id}
+            checked={condition.kinds.includes(kind.id)}
+            onSelect={(event) => event.preventDefault()}
+            onCheckedChange={(checked) =>
+              edit({
+                no_kind: false,
+                kinds: checked
+                  ? [...condition.kinds, kind.id]
+                  : condition.kinds.filter((id) => id !== kind.id),
+              })
+            }
+          >
+            {kind.name}
+          </DropdownMenuCheckboxItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function SoftwareTemplate({
+  work,
+  template,
+  apply,
+  busy,
+}: {
+  work: FactoryWorkRules;
+  template: FactoryWorkRules;
+  apply: (next: FactoryWorkRules) => void;
+  busy: boolean;
+}) {
+  const [excluded, setExcluded] = useState<string[]>([]);
+  const toggle = (id: string) =>
+    setExcluded((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
+    );
+  const availableKinds = template.kinds.filter(
+    (kind) =>
+      !work.kinds.some(
+        (item) => item.id === kind.id || item.name.trim().toLowerCase() === kind.name.toLowerCase(),
+      ),
+  );
+  const additions = availableKinds.filter((kind) => !excluded.includes(kind.id));
+  const kinds = [...work.kinds, ...additions];
+  const availableRules = (template.approvals ?? []).filter(
+    (rule) =>
+      !work.approvals?.some(
+        (item) =>
+          item.key === rule.key || item.name.trim().toLowerCase() === rule.name.toLowerCase(),
+      ),
+  );
+  const applicable = (rule: ApprovalRule) =>
+    rule.when.every((condition) =>
+      condition.kinds.every((id) => kinds.some((kind) => kind.id === id)),
+    );
+  const selected = availableRules.filter(
+    (rule) => applicable(rule) && !excluded.includes(rule.key),
+  );
+  return (
+    <fieldset className="space-y-3" disabled={busy}>
+      <p>Choose additions. Existing settings stay unchanged.</p>
+      {!!availableKinds.length && (
+        <div className="flex flex-wrap gap-3">
+          {availableKinds.map((kind) => (
+            <label key={kind.id}>
+              <input
+                type="checkbox"
+                checked={!excluded.includes(kind.id)}
+                onChange={() => toggle(kind.id)}
+              />{" "}
+              {kind.name}
+            </label>
+          ))}
+        </div>
+      )}
+      {availableRules.map((rule) => (
+        <label key={rule.key} className="block">
+          <input
+            type="checkbox"
+            disabled={!applicable(rule)}
+            checked={selected.includes(rule)}
+            onChange={() => toggle(rule.key)}
+          />{" "}
+          <strong>{rule.name}</strong> ·{" "}
+          {rule.when
+            .map((condition) =>
+              describe(condition, {
+                ...template,
+                kinds: template.kinds.map(
+                  (kind) => kinds.find((item) => item.id === kind.id) ?? kind,
+                ),
+              }),
+            )
+            .join(" or ")}{" "}
+          · {signer(rule.key)}
+          {!applicable(rule) && " · Requires the template's Feature kind"}
+        </label>
+      ))}
+      <p>
+        These approvals ask before completing and reuse existing sign-off labels. You can edit or
+        remove them later.
+      </p>
+      <Button
+        size="sm"
+        disabled={!additions.length && !selected.length}
+        onClick={() =>
+          apply({ ...work, kinds, approvals: [...(work.approvals ?? []), ...selected] })
+        }
+      >
+        Apply template
+      </Button>
+    </fieldset>
+  );
 }
 
 export function FactoryApprovalRules({
   projectId,
   work,
-  defaults,
+  template,
   rules,
   fingerprint,
 }: {
   projectId: string;
   work: FactoryWorkRules;
-  defaults: ApprovalRule[];
+  template?: FactoryWorkRules;
   rules: ApprovalRule[];
   fingerprint?: string;
 }) {
   const client = useQueryClient();
+  const [preview, setPreview] = useState<string | null>(null);
   const [draft, setDraft] = useState<{ rules: DraftRule[]; fingerprint: string } | null>(null);
   const save = useMutation({
-    mutationFn: (next: NonNullable<typeof draft>) =>
-      updateWorkRules(projectId, approvalDocument(work, next.rules), next.fingerprint),
+    mutationFn: (next: FactoryWorkRules) => updateWorkRules(projectId, next, fingerprint),
     onError: () => client.invalidateQueries({ queryKey: factoryKeys.settings(projectId) }),
     onSuccess: async (settings) => {
       const queryKey = factoryKeys.settings(projectId);
       await client.cancelQueries({ queryKey, exact: true });
       client.setQueryData(queryKey, settings);
       void client.invalidateQueries({ queryKey: ["project-config", projectId] });
+      setPreview(null);
       setDraft(null);
     },
   });
   if (!draft || !fingerprint)
     return (
       <>
-        <p>Required approvals guide landing. Pending approvals never block Done.</p>
+        <p>Choose when agents should ask for a decision. Pending approvals never block Done.</p>
+        {!work.kinds.length && fingerprint && (
+          <Link className="underline" to="?tab=rules&rules_section=kinds">
+            Create a ticket kind
+          </Link>
+        )}
+        {template && fingerprint && (
+          <div className="space-y-2 rounded-lg border p-3">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setPreview(preview ? null : fingerprint)}
+              disabled={save.isPending}
+            >
+              {preview ? "Close preview" : "Preview Software development template"}
+            </Button>
+            {preview && preview !== fingerprint && (
+              <p role="alert">
+                Settings changed. Close and reopen the preview to review additions.
+              </p>
+            )}
+            {preview === fingerprint && (
+              <>
+                <SoftwareTemplate
+                  work={work}
+                  template={template}
+                  busy={save.isPending}
+                  apply={(next) => save.mutate(next)}
+                />
+                {save.isError && <p role="alert">{writeErrorMessage(save.error)}</p>}
+              </>
+            )}
+          </div>
+        )}
         {rules.length === 0 && <p>No approvals configured.</p>}
         {rules.map((rule) => (
           <div className="space-y-1 border-t pt-3" key={rule.key}>
             <p className="break-words">
               <strong>{rule.name}</strong> ·{" "}
-              {!rule.enabled ? "Disabled" : rule.required ? "Required to land" : "Informational"}
+              {!rule.enabled
+                ? "Disabled"
+                : rule.required
+                  ? rule.ask_at === "start"
+                    ? "Before starting"
+                    : "Before completing"
+                  : "Informational"}
             </p>
             <p>{rule.when.map((condition) => describe(condition, work)).join(" or ")}</p>
             <p className="text-muted-foreground">{signer(rule.key)}</p>
@@ -127,8 +314,10 @@ export function FactoryApprovalRules({
           <Button
             variant="outline"
             size="sm"
+            disabled={save.isPending}
             onClick={() => {
               save.reset();
+              setPreview(null);
               setDraft({ rules: rules.map(editable), fingerprint });
             }}
           >
@@ -140,7 +329,6 @@ export function FactoryApprovalRules({
   const current = draft.rules;
   const change = (next: DraftRule[]) => setDraft({ ...draft, rules: next });
   const stale = fingerprint !== draft.fingerprint;
-  const missing = defaults.filter((rule) => !current.some((item) => item.key === rule.key));
   return (
     <fieldset disabled={save.isPending} className="space-y-3">
       <p>
@@ -173,12 +361,21 @@ export function FactoryApprovalRules({
                 Enabled
               </label>
               <div className="flex items-center gap-1">
-                Effect
+                Ask when
                 <FactoryRuleMenu
-                  label="Effect"
-                  value={rule.required ? "required" : "info"}
-                  options={{ info: "Informational", required: "Required to land" }}
-                  onChange={(value) => update({ required: value === "required" })}
+                  label="Ask when"
+                  value={rule.required ? (rule.ask_at ?? "completion") : "info"}
+                  options={{
+                    info: "Informational",
+                    start: "Before starting",
+                    completion: "Before completing",
+                  }}
+                  onChange={(value) =>
+                    update({
+                      required: value !== "info",
+                      ask_at: value === "start" ? "start" : "completion",
+                    })
+                  }
                 />
               </div>
             </div>
@@ -210,30 +407,8 @@ export function FactoryApprovalRules({
                         edit({ risk: value === "null" ? null : value === "true" })
                       }
                     />
+                    <KindSelector work={work} condition={condition} edit={edit} />
                   </div>
-                  <details>
-                    <summary className="cursor-pointer">
-                      Ticket kinds · {kindNames(condition, work) || "All kinds"}
-                    </summary>
-                    <div className="flex flex-wrap gap-3 py-2">
-                      {work.kinds.map((kind) => (
-                        <label key={kind.id}>
-                          <input
-                            type="checkbox"
-                            checked={condition.kinds.includes(kind.id)}
-                            onChange={(e) =>
-                              edit({
-                                kinds: e.target.checked
-                                  ? [...condition.kinds, kind.id]
-                                  : condition.kinds.filter((k) => k !== kind.id),
-                              })
-                            }
-                          />{" "}
-                          {kind.name}
-                        </label>
-                      ))}
-                    </div>
-                  </details>
                   {rule.when.length > 1 && (
                     <Button
                       size="sm"
@@ -266,26 +441,6 @@ export function FactoryApprovalRules({
           </fieldset>
         );
       })}
-      {missing.length > 0 && (
-        <div className="space-y-2">
-          <p>
-            Restoring a built-in approval reuses its existing ticket labels and signer permissions.
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {missing.map((rule) => (
-              <Button
-                key={rule.key}
-                size="sm"
-                variant="outline"
-                disabled={current.length >= 20}
-                onClick={() => change([...current, editable(rule)])}
-              >
-                Restore {rule.name}
-              </Button>
-            ))}
-          </div>
-        </div>
-      )}
       {stale && <p role="alert">Work rules changed. Cancel and reopen before saving.</p>}
       {save.isError && <p role="alert">{writeErrorMessage(save.error)}</p>}
       <div className="flex flex-wrap gap-2">
@@ -305,7 +460,7 @@ export function FactoryApprovalRules({
         <Button
           size="sm"
           disabled={stale || draft.rules.some((rule) => !rule.name.trim())}
-          onClick={() => save.mutate(draft)}
+          onClick={() => save.mutate(approvalDocument(work, draft.rules))}
         >
           Save approvals
         </Button>
