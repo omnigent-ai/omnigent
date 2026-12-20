@@ -595,9 +595,14 @@ def test_configured_harness_map_covers_all_spellings(
         "qwen-code",
         "qwen-native",
         "native-qwen",
-        # Copilot SDK harness + its user-facing alias.
+        # Copilot SDK harness + its user-facing alias, plus the native TUI
+        # (``copilot-native`` / ``native-copilot`` / ``github-copilot-native``);
+        # all gate on the copilot CLI.
         "copilot",
         "github-copilot",
+        "copilot-native",
+        "native-copilot",
+        "github-copilot-native",
         # Hermes — headless subprocess harness (``hermes``) + native TUI
         # (``hermes-native`` / ``native-hermes``); all gate on the hermes CLI.
         "hermes",
