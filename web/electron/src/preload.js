@@ -144,6 +144,8 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     process.platform === "darwin"
       ? {
           version: 1,
+          // The Mac's loopback is open to every session; the relay sends no session host.
+          loopbackAnyHost: true,
           deviceId: () => ipcRenderer.invoke("omnigent:mac-chrome:device-id"),
           // "get", "ask" (main's own dialog; { again } re-asks after a no) or "revoke".
           consent: (sessionId, op, options = {}) =>

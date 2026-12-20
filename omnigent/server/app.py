@@ -77,6 +77,7 @@ from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.background import OwnedProjects
 from omnigent.factory.board_scan import BoardScanDelivery
+from omnigent.factory.home_router import home_space_router_session
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -275,7 +276,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
-    from omnigent.planes.api import RoleSessions, SessionEvents, TurnDelivery
+    from omnigent.planes.api import RoleSessions, SessionEvents, TicketWrites, TurnDelivery
 
 _logger = logging.getLogger(__name__)
 
@@ -2660,6 +2661,8 @@ def create_app(
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
+    ticket_writes: "TicketWrites | None" = None,
+    ticket_writes_enabled: DeploymentGate = False,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
     chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
@@ -2740,6 +2743,8 @@ def create_app(
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
+    :param ticket_writes: Optional project-plane writer for agent ticket actions.
+    :param ticket_writes_enabled: Live deployment gate; off keeps the existing local actions.
     :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
         invoked per request and per host connection. The callable must be cheap and
         non-blocking (no network, database or filesystem work). Errors disable the
@@ -3932,7 +3937,10 @@ def create_app(
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
+            permission_store=permission_store,
             register_session_delete_hook=plane != "project",
+            ticket_writes=ticket_writes,
+            ticket_writes_enabled=ticket_writes_enabled,
             authenticated=auth_provider is not None,
             project_store=project_store,
             session_ids=lambda: (
@@ -5912,6 +5920,14 @@ def create_app(
                 space_store, resolved_space_access, enabled=app.state.spaces_available
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
+
+        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+            # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
+            factory_runtime = getattr(app.state, "factory", None)
+            if factory_runtime is None or not app.state.spaces_available():
+                return None
+            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+
         app.include_router(
             spaces.create_spaces_router(
                 space_store,
@@ -5922,6 +5938,7 @@ def create_app(
                 space_ownership=space_ownership,
                 user_invalidations=app.state.space_socket_invalidations,
                 owner_cache_single_process=owner_cache_single_process,
+                home_router=_home_router,
             ),
             prefix="/v1",
             tags=["spaces"],

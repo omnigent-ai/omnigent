@@ -33488,7 +33488,7 @@
     },
     "/v1/spaces/{app_id}/session": {
       "get": {
-        "description": "The caller's space session: `{\"session_id\", \"version\"}`.",
+        "description": "The caller's space session: `{\"session_id\", \"version\"}`. With `project_id` (the\nHome tab), also `home_session_id`, the project's router session when it routes this\nspace's actions there. This read changes nothing.",
         "operationId": "get_space_session_v1_spaces__app_id__session_get",
         "parameters": [
           {
@@ -33497,6 +33497,13 @@
             "required": true,
             "schema": {
               "title": "App Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "schema": {
               "type": "string"
             }
           }

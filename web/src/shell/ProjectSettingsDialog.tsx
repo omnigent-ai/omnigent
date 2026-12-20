@@ -19,6 +19,7 @@ import {
   Select,
   SelectContent,
   SelectItem,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -35,6 +36,7 @@ import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
+import { getCliServerUrl } from "@/lib/host";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
 import {
   factoryRuntimeConfigChanged,
@@ -50,11 +52,11 @@ import {
   readProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
-import { AgentHarnessPicker } from "./NewChatDialog";
+import { AgentHarnessPicker, ConnectHostDialog } from "./NewChatDialog";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
-/** Select sentinel for "no default" — Radix Select can't hold an empty value. */
 const NONE = "__none__";
+const CONNECT_HOST = "__connect_host__";
 
 /** A labeled row: label + optional hint on the left, the control on the right. */
 function Field({
@@ -157,6 +159,7 @@ export function ProjectSettingsDialog({
   // effort ladder; NONE stores no default (unset key).
   const [effort, setEffort] = useState<string>(NONE);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
   const [factoryStatus, setFactoryStatus] = useState<{
     projectId: string;
     enabled: boolean;
@@ -176,6 +179,15 @@ export function ProjectSettingsDialog({
   const factoryEnabled =
     isFeatureEnabled(info, "factory") &&
     (factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled);
+  const selectHost = (nextHostId: string, clearWorkspace = factoryEnabled) => {
+    if (nextHostId !== hostId && clearWorkspace) {
+      setWorkspace("");
+      setWorkspaceHostId(null);
+    }
+    setHostId(nextHostId);
+    setPlacementChanged(true);
+    setRuntimeIssue(null);
+  };
 
   // The agent picker and the host Select portal their dropdowns OUTSIDE
   // DialogContent, so their dismiss (pick an option / click the body while
@@ -199,7 +211,7 @@ export function ProjectSettingsDialog({
     target: EventTarget | null;
     preventDefault: () => void;
   }) => {
-    if (workspaceOpen) {
+    if (workspaceOpen || connectOpen) {
       event.preventDefault();
       return;
     }
@@ -230,6 +242,7 @@ export function ProjectSettingsDialog({
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
     setWorkspaceOpen(false);
+    setConnectOpen(false);
     setRuntimeIssue(null);
     setPlacementChanged(false);
   }, [open, stored, loadFailed, launch]);
@@ -443,7 +456,7 @@ export function ProjectSettingsDialog({
           <DialogTitle>Project settings</DialogTitle>
           <DialogDescription>
             Defaults for new sessions in <span className="font-medium">{projectName}</span>. Each is
-            a starting point you can change per session; leave a field blank for no default.
+            a starting point you can change per session.
           </DialogDescription>
           {launch !== null && (
             <p className="text-muted-foreground text-sm" data-testid="project-settings-last-start">
@@ -454,24 +467,31 @@ export function ProjectSettingsDialog({
         <form onSubmit={onSubmit} className="flex flex-col gap-4">
           <Field label="Host" hint="Where new sessions run by default">
             <Select
-              value={hostId}
+              value={factoryEnabled && hostId === NONE ? "" : hostId}
               onValueChange={(nextHostId) => {
-                if (nextHostId !== hostId && factoryEnabled) {
-                  setWorkspace("");
-                  setWorkspaceHostId(null);
+                if (nextHostId === CONNECT_HOST) {
+                  setConnectOpen(true);
+                  return;
                 }
-                setHostId(nextHostId);
-                setPlacementChanged(true);
-                setRuntimeIssue(null);
+                selectHost(nextHostId);
               }}
               onOpenChange={onDropdownOpenChange}
               disabled={isLoading}
             >
-              <SelectTrigger className="w-full" data-testid="project-settings-host">
-                <SelectValue placeholder="No default" />
+              <SelectTrigger
+                className="w-full"
+                data-testid="project-settings-host"
+                aria-invalid={runtimeIssue?.field === "host"}
+                aria-describedby={
+                  runtimeIssue?.field === "host" ? "project-settings-host-error" : undefined
+                }
+              >
+                <SelectValue placeholder="Choose a host" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={NONE}>No default</SelectItem>
+                {!factoryEnabled && (
+                  <SelectItem value={NONE}>None, choose for each session</SelectItem>
+                )}
                 {managedSandboxesEnabled && (
                   <SelectItem value={SANDBOX_HOST_CHOICE}>
                     {sandboxOptionLabel(sandboxProvider)}
@@ -487,10 +507,18 @@ export function ProjectSettingsDialog({
                     {stored?.host_id === hostId ? `${hostId} (unavailable)` : hostId}
                   </SelectItem>
                 )}
+                <SelectSeparator />
+                <SelectItem value={CONNECT_HOST} className="text-muted-foreground">
+                  Connect new host
+                </SelectItem>
               </SelectContent>
             </Select>
             {runtimeIssue?.field === "host" && (
-              <p className="mt-1.5 text-destructive text-sm" role="alert">
+              <p
+                id="project-settings-host-error"
+                className="mt-1.5 text-destructive text-sm"
+                role="alert"
+              >
                 {runtimeIssue.message}
               </p>
             )}
@@ -830,6 +858,15 @@ export function ProjectSettingsDialog({
           </DialogFooter>
         </form>
       </DialogContent>
+      <ConnectHostDialog
+        open={connectOpen}
+        onOpenChange={setConnectOpen}
+        serverUrl={getCliServerUrl()}
+        onSshConnected={(connectedHostId) => {
+          setConnectOpen(false);
+          selectHost(connectedHostId, true);
+        }}
+      />
     </Dialog>
   );
 }

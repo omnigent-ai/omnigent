@@ -87,7 +87,12 @@ import {
   resetChromeBrowser,
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
-import { chooseMacChrome, sessionBoundToThisMac, takeOverOnThisMac } from "./macChromeChoice";
+import {
+  chooseMacChrome,
+  type MacChromeChoice,
+  sessionBoundToThisMac,
+  takeOverOnThisMac,
+} from "./macChromeChoice";
 import { type ChromeBrowserSocket, MacChromeLocalSocket } from "./macChromeLocalSocket";
 import {
   type DeploymentSignInSetting,
@@ -98,9 +103,16 @@ import {
 import {
   agentUsesThisMacChrome,
   forgetAgentUsesThisMacChrome,
+  stopAgentUsesThisMacChrome,
   onAgentUsesThisMacChrome,
 } from "./macChromeAgentSessions";
-import { macChromeBridge, macChromeUser, macChromeViewerBridge } from "@/lib/macChrome";
+import {
+  macChromeBridge,
+  macChromeRevoked,
+  macChromeUser,
+  macChromeViewerBridge,
+  noteMacChromeRevoked,
+} from "@/lib/macChrome";
 import {
   actsOnPage,
   chromeBrowserDesignTabId,
@@ -164,6 +176,13 @@ interface PendingSetup {
   userActions: number;
   /** The chosen start page from the Add sign-ins dialog; absent for the host's configured setup. */
   startUrl?: string;
+  /**
+   * The page shown when it started, on this Mac's Chrome, whose sign-in window replaces every
+   * tab: reopened however it ends, a cancel included. Null on a host, which keeps its tabs.
+   */
+  macPage: string | null;
+  /** Cancelled from the card: nothing signed in, but the Mac's page still comes back. */
+  cancelled?: boolean;
 }
 
 /** Why a setup started at a chosen start page failed, and that page, which Try again reuses. */
@@ -470,6 +489,9 @@ export function ChromeBrowserPane({
   const shownSinceTypedRef = useRef(new Set<string>());
   const cardRef = useRef<HTMLElement | null>(null);
   const pendingSetupRef = useRef<PendingSetup | null>(null);
+  // A page to open again once a setup ends, kept until a live connection takes it; with the
+  // page-action count it was kept at, so the user's own action since cancels it.
+  const pendingReopenRef = useRef<{ url: string; userActions: number } | null>(null);
   // Set while the host's setup runs, so the next ready profile can finish it.
   const setupSeenRef = useRef(false);
   const setupDropsLeftRef = useRef(0);
@@ -644,6 +666,7 @@ export function ChromeBrowserPane({
     typedUrlRef.current = null;
     shownSinceTypedRef.current = new Set();
     pendingSetupRef.current = null;
+    pendingReopenRef.current = null;
     setupSeenRef.current = false;
     setupDropsLeftRef.current = 0;
     setFallbackUrl(null);
@@ -721,6 +744,18 @@ export function ChromeBrowserPane({
     setupDropsLeftRef.current = SETUP_PLAIN_DROPS;
   }, []);
 
+  // Opens the page kept to reopen, once a connection takes it: a setup can end while the next
+  // one is still opening. A page action of the user's since then keeps them where they are.
+  const reopenPage = useCallback(() => {
+    const reopen = pendingReopenRef.current;
+    if (reopen === null) return;
+    if (userActionsRef.current !== reopen.userActions) {
+      pendingReopenRef.current = null;
+      return;
+    }
+    if (send({ type: "navigate", url: reopen.url })) pendingReopenRef.current = null;
+  }, [send]);
+
   // After the host's setup ends: reopen the page asked for, if it signed the browser in.
   const finishSetup = useCallback(async () => {
     // Only a setup started here has a known baseline; otherwise success can't be told.
@@ -734,6 +769,16 @@ export function ChromeBrowserPane({
     // No answer yet: keep it, so the next ready profile asks again.
     if (setup.status === "error" || setup.status === "running") return;
     pendingSetupRef.current = null;
+    const untouched = userActionsRef.current === pending.userActions;
+    if (pending.cancelled) {
+      // The Mac's sign-in window took its tabs with it: the page it was on comes back.
+      const page = pending.returnUrl ?? pending.macPage;
+      if (pending.macPage !== null && page !== null && untouched) {
+        pendingReopenRef.current = { url: page, userActions: pending.userActions };
+        reopenPage();
+      }
+      return;
+    }
     if (setup.status === "failed" && pending.startUrl !== undefined) {
       setSignInFailure({
         message: setup.error ?? "Browser setup didn't finish.",
@@ -746,12 +791,16 @@ export function ChromeBrowserPane({
       setup.setupCompletedAt !== undefined &&
       setup.setupCompletedAt !== pending.baseline;
     if (!signedIn) return;
-    const reopen = pending.returnUrl !== null && userActionsRef.current === pending.userActions;
+    const page = pending.returnUrl ?? pending.macPage;
+    const reopen = page !== null && untouched;
     setNotice(
       reopen ? "The browser is signed in. Opening your page again." : "The browser is signed in.",
     );
-    if (reopen && pending.returnUrl !== null) send({ type: "navigate", url: pending.returnUrl });
-  }, [conversationId, send]);
+    if (reopen && page !== null) {
+      pendingReopenRef.current = { url: page, userActions: pending.userActions };
+      reopenPage();
+    }
+  }, [conversationId, reopenPage]);
 
   useEffect(() => {
     if (!active) return;
@@ -771,8 +820,13 @@ export function ChromeBrowserPane({
     transportRef.current = "host";
     // Shown because the agent acts in this Mac's Chrome, not because the host has none.
     let viaAgent = false;
+    // Set by a fresh look at the session's binding; each attach to this Mac's Chrome spends it,
+    // so a reconnect looks again: another Mac may have taken the session meanwhile.
+    let macChecked = false;
     const switchTransport = (transport: "host" | "mac") => {
       transportRef.current = transport;
+      // The agent's action here was just routed by the binding.
+      macChecked = transport === "mac";
       if (retryTimer !== null) clearTimeout(retryTimer);
       retryTimer = null;
       const shown = socketRef.current;
@@ -833,8 +887,58 @@ export function ChromeBrowserPane({
       onProfile({ status: needs });
     };
 
+    // A session another Mac took, or this Mac can't run, shows that instead; nothing is dialed.
+    const showMacElsewhere = (
+      choice: Extract<MacChromeChoice, { kind: "elsewhere" | "unavailable" }>,
+    ) => {
+      // Another Mac has it now: this window's record of the agent here is stale.
+      forgetAgentUsesThisMacChrome(conversationId);
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      retryTimer = null;
+      fallBackFromLink();
+      setCanTakeOver(choice.kind === "elsewhere" && choice.canTakeOver);
+      setStatus(choice.kind === "elsewhere" ? "mac-elsewhere" : "mac-unavailable");
+      dropNewTabs(true);
+    };
+    // The binding couldn't be read or written: never guess, ask again at a calm pace.
+    const retryMacChoice = () => {
+      if (!bindingWarned) console.warn("[mac-chrome] the session's binding is unavailable");
+      bindingWarned = true;
+      failedAttempts += 1;
+      setStatus("reconnecting");
+      retryTimer = setTimeout(connect, offlineRedialDelay(failedAttempts));
+    };
+
     const connect = () => {
+      if (transportRef.current === "mac" && macBridge !== null && !macChecked) {
+        void chooseMacChrome({ sessionId: conversationId, bridge: macBridge, readOnly }).then(
+          (choice) => {
+            if (disposed || socketRef.current !== null) return;
+            if (choice.kind === "mac") {
+              macChecked = true;
+              connect();
+            } else if (choice.kind === "retry") {
+              retryMacChoice();
+            } else if (viaAgent) {
+              // It came here following the agent, off the host's own Chrome: that one again.
+              forgetAgentUsesThisMacChrome(conversationId);
+              viaAgent = false;
+              transportRef.current = "host";
+              connect();
+            } else if (choice.kind === "elsewhere" || choice.kind === "unavailable") {
+              showMacElsewhere(choice);
+            } else {
+              // Not this Mac's to show any more: the host's Chrome, or its message, stands.
+              viaAgent = false;
+              transportRef.current = "host";
+              connect();
+            }
+          },
+        );
+        return;
+      }
       const onMac = transportRef.current !== "host" && macBridge !== null;
+      if (onMac) macChecked = false;
       const socket: ChromeBrowserSocket = onMac
         ? new MacChromeLocalSocket(conversationId, macBridge, stageSizeRef.current)
         : new WebSocket(attachUrl(conversationId, readOnly, keyless));
@@ -886,6 +990,7 @@ export function ChromeBrowserPane({
           liveRef.current = !message.readOnly;
           if (message.readOnly) fallBackFromLink();
           else openLinkHere();
+          reopenPage();
           if (onMac) {
             stopMacTimers();
             macFrameTimer = setTimeout(() => {
@@ -984,26 +1089,15 @@ export function ChromeBrowserPane({
             if (disposed || socketRef.current !== null) return;
             if (choice.kind === "mac") {
               transportRef.current = "mac";
+              macChecked = true;
               setStatus("connecting");
               connect();
             } else if (choice.kind === "retry") {
               if (!mayShowMac) return;
-              // The binding couldn't be read or written: never guess, ask again at a calm pace.
-              if (!bindingWarned) console.warn("[mac-chrome] the session's binding is unavailable");
-              bindingWarned = true;
               macAsked = false;
-              failedAttempts += 1;
-              setStatus("reconnecting");
-              retryTimer = setTimeout(connect, offlineRedialDelay(failedAttempts));
+              retryMacChoice();
             } else if (choice.kind === "elsewhere" || choice.kind === "unavailable") {
-              // Another Mac has it now: this window's record of the agent here is stale.
-              forgetAgentUsesThisMacChrome(conversationId);
-              if (retryTimer !== null) clearTimeout(retryTimer);
-              retryTimer = null;
-              fallBackFromLink();
-              setCanTakeOver(choice.kind === "elsewhere" && choice.canTakeOver);
-              setStatus(choice.kind === "elsewhere" ? "mac-elsewhere" : "mac-unavailable");
-              dropNewTabs(true);
+              showMacElsewhere(choice);
             } else if (mayShowMac) {
               settleClose(event, stopReason);
             }
@@ -1061,6 +1155,7 @@ export function ChromeBrowserPane({
         if (here) {
           viaAgent = true;
           transportRef.current = "mac";
+          macChecked = true;
         } else {
           forgetAgentUsesThisMacChrome(conversationId);
         }
@@ -1088,6 +1183,7 @@ export function ChromeBrowserPane({
     drawFrame,
     sendViewport,
     finishSetup,
+    reopenPage,
     noteSetupRunning,
     fallBackFromLink,
     openLinkHere,
@@ -1407,11 +1503,13 @@ export function ChromeBrowserPane({
     if (sessionRef.current !== session) return false;
     setSetupBusy(false);
     if (result.status === "started" || result.status === "already_running") {
+      const shownUrl = browserRef.current?.url ?? "";
       pendingSetupRef.current = {
         returnUrl,
         baseline: before.setupCompletedAt ?? null,
         userActions,
         startUrl,
+        macPage: onMacChrome && shownUrl !== "" && shownUrl !== "about:blank" ? shownUrl : null,
       };
       setSignInFailure(null);
       noteSetupRunning();
@@ -1466,8 +1564,13 @@ export function ChromeBrowserPane({
     const result = await setupBackend.cancelSetup(session);
     if (sessionRef.current !== session) return;
     setSetupBusy(false);
-    if (result.status === "ok") pendingSetupRef.current = null;
-    else setSetupError(result.error ?? "Browser setup couldn't be cancelled.");
+    if (result.status !== "ok") {
+      setSetupError(result.error ?? "Browser setup couldn't be cancelled.");
+      return;
+    }
+    const pending = pendingSetupRef.current;
+    // On a host nothing more comes of it; on this Mac the page comes back once Chrome does.
+    pendingSetupRef.current = pending?.macPage ? { ...pending, cancelled: true } : null;
   };
 
   /** This session's answer to letting its agent use the Mac's Chrome, read as the menu opens. */
@@ -1478,7 +1581,9 @@ export function ChromeBrowserPane({
     void mac
       .consent(session, "get")
       .then((answer) => {
-        if (sessionRef.current === session) setMacConsent(answer);
+        // A session stopped here is let again from the menu, as one turned down.
+        if (sessionRef.current === session)
+          setMacConsent(macChromeRevoked(session) ? false : answer);
       })
       .catch(() => {
         if (sessionRef.current === session) setMacConsent(null);
@@ -1492,11 +1597,18 @@ export function ChromeBrowserPane({
     const session = conversationId;
     try {
       const answer = await mac.consent(session, op, op === "ask" ? { again: true } : undefined);
-      if (sessionRef.current !== session) return;
-      setMacConsent(op === "revoke" ? null : answer);
       if (op === "revoke") {
-        forgetAgentUsesThisMacChrome(session);
-        setNotice("This session's agent asks again before it uses your Mac's Chrome.");
+        // Refused at once from now on, not asked: the user lets it again from this menu.
+        noteMacChromeRevoked(session, true);
+        // A tab that moved here for the agent moves back to the host's Chrome.
+        stopAgentUsesThisMacChrome(session);
+      } else if (answer === true) {
+        noteMacChromeRevoked(session, false);
+      }
+      if (sessionRef.current !== session) return;
+      setMacConsent(op === "revoke" ? false : answer);
+      if (op === "revoke") {
+        setNotice("This session's agent can't use your Mac's Chrome until you let it again here.");
       } else if (answer !== true) {
         // Declined again, or asked again too soon after a "Don't Allow".
         setNotice("This session's agent still can't use your Mac's Chrome. Try again in a moment.");
@@ -1518,6 +1630,7 @@ export function ChromeBrowserPane({
       setSignInFailure(null);
       typedUrlRef.current = null;
       pendingSetupRef.current = null;
+      pendingReopenRef.current = null;
       setNotice("The browser was signed out and its profile deleted.");
     } else if (result.status === "not_supported") {
       setNotice(SETUP_NOT_SUPPORTED_TEXT);
@@ -1806,6 +1919,7 @@ export function ChromeBrowserPane({
         {cardProfile !== null && !copyCovers && (
           <ChromeBrowserSetupCard
             profile={cardProfile}
+            place={onMacChrome ? "mac" : "host"}
             startedHere={startedHere}
             startedByTitle={startedByLabel?.title ?? null}
             busy={setupBusy}

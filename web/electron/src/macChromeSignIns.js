@@ -29,12 +29,12 @@ const SAME_SITE_FOR_DEVTOOLS = {
 
 const CANCELLED = Object.freeze({ status: "cancelled", error: "The sign-in was cancelled." });
 
-/** An `https:` start page for the sign-in window, else the default. */
+/** An http(s) start page for the sign-in window, as the host takes, else the default. */
 function signInStartUrl(raw) {
   if (typeof raw !== "string" || raw.length > 8192) return DEFAULT_SIGN_IN_URL;
   try {
     const url = new URL(raw);
-    return url.protocol === "https:" ? url.href : DEFAULT_SIGN_IN_URL;
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : DEFAULT_SIGN_IN_URL;
   } catch {
     return DEFAULT_SIGN_IN_URL;
   }
@@ -411,6 +411,12 @@ class MacChromeSignInWindow {
     // A closed window or a quit Chrome both end setup; the profile keeps whatever was signed in.
     this.completedAt = this.now().toISOString();
     this.log("Mac Chrome sign-in window closed; the next use is headless");
+  }
+
+  /** A reset profile has no sign-in: pages that need one only until the first count again. */
+  forgetCompletion() {
+    this.completedAt = null;
+    this.lastError = null;
   }
 
   /** Close the window and go back to headless, as setup/cancel does on a host. */
