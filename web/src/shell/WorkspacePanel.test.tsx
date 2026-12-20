@@ -3192,6 +3192,42 @@ describe("WorkspacePanel sub-agent tabs", () => {
     return queryClient;
   }
 
+  it("restores the last normal side-chat draft after visiting a subagent without creating tabs", async () => {
+    const drafts = ["pending:a", "pending:b"];
+    writeSessionWorkspaceState("conv_ws", {
+      openSideChats: drafts,
+      selectedSideChatId: drafts[1],
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => host.remove());
+    const { rerender } = renderWorkspace({
+      rightRailTab: "sidechat",
+      toolStripHost: host,
+      queryClient: clientWithSubagent(),
+    });
+    const rail = screen.getByRole("complementary", { name: "Workspace" });
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent(drafts[1]);
+    expect(within(rail).getAllByRole("tab", { name: /^Side chat/ })).toHaveLength(drafts.length);
+
+    act(() => {
+      useChatStore.setState({ sideChatToOpen: { childId: SUBAGENT_TAB, parentId: "conv_ws" } });
+    });
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_child");
+
+    fireEvent.click(within(host).getByRole("button", { name: "Files" }));
+    rerender({ rightRailTab: "files" });
+    await userEvent.click(within(host).getByRole("button", { name: "More tools" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open Side chat" }));
+    rerender({ rightRailTab: "sidechat" });
+
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent(drafts[1]);
+    expect(within(rail).getAllByRole("tab", { name: /^Side chat/ })).toHaveLength(drafts.length);
+    expect(readSessionWorkspaceState("conv_ws")).toMatchObject({
+      openSideChats: drafts,
+      selectedSideChatId: drafts[1],
+    });
+  });
+
   it("bulk closes stop side chats, only hide sub-agent tabs, and ask once about unsaved edits", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
     writeSessionWorkspaceState("conv_ws", {
