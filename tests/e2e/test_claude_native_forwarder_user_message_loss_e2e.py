@@ -33,7 +33,7 @@ mid-session. This test is a **stand-in**: a local single-user ``omnigent server`
 subprocess with the flaky forwarder->server POST injected as a fault at the
 exact production seam. The message-loss BEHAVIOUR being asserted is product code
 and environment-independent, but the triggering flaky POST is induced here
-rather than arising from the real Databricks network -- so this reproduces the
+rather than arising from the real network -- so this reproduces the
 *likely mechanism*, not the reported environment itself.
 
 This drives the REAL user path: a real ``omnigent server`` subprocess (so the
@@ -189,7 +189,7 @@ async def _drive_forwarder_through_a_flaky_user_post(
     flaked_once = {"done": False}
 
     async def _post_with_one_flaky_user_message(
-        client: Any, *, session_id: str, item: Any
+        client: Any, *, session_id: str, item: Any, input_boundaries: Any = None
     ) -> None:
         text = json.dumps(item.data)
         is_user_two = _USER_TWO in text and item.data.get("role") == "user"
@@ -204,7 +204,9 @@ async def _drive_forwarder_through_a_flaky_user_post(
                 "injected flaky forwarder->server POST (request sent, no response seen)",
                 request=request,
             )
-        await real_post(client, session_id=session_id, item=item)
+        await real_post(
+            client, session_id=session_id, item=item, input_boundaries=input_boundaries
+        )
 
     fwd._post_external_conversation_item = _post_with_one_flaky_user_message
     try:

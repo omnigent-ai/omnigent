@@ -10,6 +10,9 @@ outputs:
   database:
     description: Run the full database backend matrix.
     value: ${{ steps.scope.outputs.database }}
+  beta_database:
+    description: Run the beta store tests on PostgreSQL and MySQL.
+    value: ${{ steps.scope.outputs.beta_database }}
   integration:
     description: Run the server and harness integration journeys.
     value: ${{ steps.scope.outputs.integration }}
