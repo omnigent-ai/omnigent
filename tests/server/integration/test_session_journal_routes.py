@@ -1100,6 +1100,27 @@ async def test_automation_workflows_cannot_wait_for_user_input(
     ]
 
 
+async def test_a_workflow_question_before_replay_is_not_an_answered_duplicate(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.entities.workflow_questions import workflow_elicitation_id
+    from tests.server.integration.test_sessions_harness_override import _stub_runner_client
+
+    # A client can still have the card while this server has no local state for it.
+    session_id = _session(db_uri)
+    elicitation_id = workflow_elicitation_id(session_id, "tool:ask")
+    runner = _stub_runner_client(monkeypatch)
+    answer = {"action": "accept", "content": {"Approve the deploy to prod?": "Hold"}}
+    card = f"/v1/sessions/{session_id}/elicitations/{elicitation_id}"
+    event = {"type": "approval", "data": {"elicitation_id": elicitation_id, **answer}}
+    reply = await client.post(f"{card}/resolve", json=answer, headers=_headers())
+    via_event = await client.post(
+        f"/v1/sessions/{session_id}/events", json=event, headers=_headers()
+    )
+    assert (reply.status_code, via_event.status_code) == (503, 503)
+    assert not runner.get("posts")
+
+
 async def test_a_retried_workflow_question_reuses_its_status_and_question(
     client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

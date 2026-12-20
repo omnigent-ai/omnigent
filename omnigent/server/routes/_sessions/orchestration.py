@@ -3250,15 +3250,20 @@ async def _resolve_elicitation(
     )
     if workflow_answer:
         pending = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-        if pending is None:
+        if pending is None and pending_elicitations.has_workflow_receipt(
+            session_id, elicitation_id
+        ):
             return
-        params = pending[1].get("params")
+        params = pending[1].get("params") if pending is not None else None
         if (
             not isinstance(params, dict)
             or params.get("phase") != "workflow_request_input"
             or params.get("target_session_id") not in (None, session_id)
         ):
-            return
+            raise OmnigentError(
+                "Couldn't find this workflow question. Refresh the conversation and try again.",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            )
         response = await _forward_approval_to_runner(
             session_id, data, runner_router, require_receipt=True
         )
@@ -3267,6 +3272,7 @@ async def _resolve_elicitation(
                 "Couldn't confirm your answer. Check the conversation before you try again.",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        pending_elicitations.record_workflow_receipt(session_id, elicitation_id)
     if isinstance(elicitation_id, str) and await _resolve_native_delivery(
         session_id, elicitation_id, data, conversation_store
     ):

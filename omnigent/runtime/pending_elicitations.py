@@ -69,6 +69,10 @@ _roots: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
 )
+# Only an acknowledgement from the waiting runner counts. Never cache answer content.
+_workflow_receipts: WorkspaceScopedCache[tuple[str, str], None] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
 # Per-session pending revision: a value that changes on every park and every
 # resolve, including a resolve followed by a re-park inside one stream tick,
 # where the count alone reads the same. Clients key their snapshot on it.
@@ -184,6 +188,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
+            _workflow_receipts.pop((conversation_id, elicitation_id), None)
             revision = _bump_revision_locked(conversation_id)
             count = len(ids)
         _notify_count_hook(conversation_id, count, revision)
@@ -519,6 +524,18 @@ def lookup(
     return None
 
 
+def record_workflow_receipt(conversation_id: str, elicitation_id: str) -> None:
+    """Remember delivery until the same question is published again or the receipt is evicted."""
+    with _lock:
+        _workflow_receipts[conversation_id, elicitation_id] = None
+
+
+def has_workflow_receipt(conversation_id: str, elicitation_id: str) -> bool:
+    """Distinguish a late click from a first answer before runner replay."""
+    with _lock:
+        return (conversation_id, elicitation_id) in _workflow_receipts
+
+
 def native_resolution_for(
     conversation_id: str, elicitation_id: str
 ) -> Literal["unanswered", "confirmed"] | None:
@@ -542,5 +559,6 @@ def reset_for_tests() -> None:
         _pending.clear()
         _roots.clear()
         _native_resolutions.clear()
+        _workflow_receipts.clear()
         _revisions.clear()
     _observer = None
