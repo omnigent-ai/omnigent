@@ -320,11 +320,12 @@ async def test_project_lifespan_starts_no_application_workers(
 
 
 def _fast_project_factory_loops(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Shorten the outbox poll and retention tick so loop exits happen within a test."""
+    """Shorten every outbox poll and the retention tick so loop exits happen within a test."""
     from omnigent.factory import notifications
     from omnigent.factory.runtime import FactoryRuntime
 
-    monkeypatch.setattr(notifications, "LEASE_POLL_SECONDS", 0.01)
+    for name in ("POLL_SECONDS", "DIGEST_POLL_SECONDS", "LEASE_POLL_SECONDS"):
+        monkeypatch.setattr(notifications, name, 0.01)
     real_retention_start = FactoryRuntime.start_beta_retention
 
     def fast_retention_start(self, **kwargs):
@@ -383,7 +384,7 @@ async def test_a_push_after_the_gate_opens_starts_the_loops_and_reaches_the_outb
 
 
 @pytest.mark.asyncio
-async def test_closing_the_gate_makes_the_project_loops_exit(
+async def test_closing_the_gate_exits_the_project_loops_and_a_push_restarts_them(
     plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests._helpers.polling import poll_until_async
@@ -392,12 +393,21 @@ async def test_closing_the_gate_makes_the_project_loops_exit(
     app = plane_app("project")
     gate_open = True
     app.state.factory_background_gate = lambda: gate_open
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
     async with app.router.lifespan_context(app):
         outbox = app.state.project_factory_notifications
         retention_task = app.state.factory_retention_task
         await poll_until_async(lambda: outbox.running and not retention_task.done())
         gate_open = False
         await poll_until_async(lambda: not outbox.running and retention_task.done())
+        gate_open = True
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+        assert outbox.running
+        restarted = app.state.factory_retention_task
+        assert restarted is not retention_task and not restarted.done()
 
 
 @pytest.mark.asyncio

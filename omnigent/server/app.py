@@ -3131,13 +3131,13 @@ def create_app(
                 await task
 
     def ensure_project_factory_loops() -> None:
-        """Project plane: start the outbox and retention loops while the gate is open.
+        """Project plane: start the outbox and retention loops. Idempotent, with no gate read.
 
-        Idempotent, and a gate read with no I/O. Each loop ends once the gate closes, and the
-        next call or startup with the gate open starts it again.
+        Callers check the background gate first, off the event loop. Each loop ends once the
+        gate closes, and the next call with the gate open starts it again.
         """
         outbox = getattr(app.state, "project_factory_notifications", None)
-        if outbox is None or not factory_background_open():
+        if outbox is None:
             return
         if not outbox.running:
             outbox.start(turn_end_enabled=factory_background_open, stop_when_closed=True)
@@ -3257,7 +3257,8 @@ def create_app(
             )
             app_inst.state.factory_retention_task = None
             try:
-                ensure_project_factory_loops()
+                if await asyncio.to_thread(factory_background_open):
+                    ensure_project_factory_loops()
                 with monitor_event_loop():
                     yield
             finally:

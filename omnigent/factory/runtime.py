@@ -2376,7 +2376,9 @@ class FactoryRuntime:
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         while True:
             await asyncio.sleep(interval_seconds)
-            if not enabled():
+            # The project plane's gate may do I/O, so its read stays off the event loop.
+            gate_open = await asyncio.to_thread(enabled) if stop_when_closed else enabled()
+            if not gate_open:
                 if stop_when_closed:
                     return
                 continue

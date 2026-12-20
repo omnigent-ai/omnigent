@@ -565,13 +565,14 @@ class FactoryNotifications:
         for stop in stops:
             stop()
 
-    def _retire_when_closed(self) -> bool:
+    async def _retire_when_closed(self) -> bool:
         """Project plane: end the loop once the gate is closed; True when it ended.
 
-        Reads the gate synchronously, with no await between the read and the exit, so a push
-        that starts the loop again sees either a running task or a finished one.
+        Nothing awaits between the commit to exit and the return, so the task is done before
+        any push can see it running. A push that reopens the gate during the read is skipped,
+        and its events stay PENDING until the next push or startup.
         """
-        if not self._stop_when_closed or self._enabled():
+        if not self._stop_when_closed or await asyncio.to_thread(self._enabled):
             return False
         self._unsubscribe()
         _logger.info("Stopped the Factory outbox loop: the background gate is closed")
@@ -597,10 +598,10 @@ class FactoryNotifications:
         runs while the background gate is closed is skipped, and its events stay PENDING
         for the outbox.
         """
-        if self._on_write is not None:
-            self._on_write()
         if not await asyncio.to_thread(self._background_enabled):
             return
+        if self._on_write is not None:
+            self._on_write()
         if self._push_admitted >= PUSH_QUEUE_MAX:
             _logger.warning(
                 "Skipped %d ticket activity pushes: the queue is full; the outbox delivers them",
@@ -713,7 +714,7 @@ class FactoryNotifications:
                 await self._board_scan.maybe_scan(leased=False, resolve=resolve)
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
-            if self._retire_when_closed():
+            if await self._retire_when_closed():
                 return
             await asyncio.sleep(LEASE_POLL_SECONDS * self._scale)
 
@@ -745,7 +746,7 @@ class FactoryNotifications:
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
-            if self._retire_when_closed():
+            if await self._retire_when_closed():
                 return
             interval *= self._scale
             now = self._monotonic()
