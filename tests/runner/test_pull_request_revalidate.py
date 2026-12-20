@@ -66,6 +66,8 @@ class FakeGitHub:
         self.resources: dict[str, tuple[int, Any, dict[str, str]]] = {}
         self.etags: dict[str, str] = {}
         self.graphql: dict[str, tuple[str | None, str]] = {}
+        # What gh says for a REST endpoint instead of an HTTP answer, as a local wrapper may.
+        self.raw: dict[str, tuple[int | None, str, str]] = {}
         # What gh says for every GraphQL query instead, as a rate-limited account's does.
         self.graphql_limit: tuple[int, str, str] | None = None
         self.calls: list[tuple[list[str], str | None]] = []
@@ -130,6 +132,8 @@ class FakeGitHub:
             return self._graphql(args)
         assert "--include" in args, args
         endpoint = next(word for word in args if word.startswith("repos/"))
+        if endpoint in self.raw:
+            return self.raw[endpoint]
         code, body, headers = self.resources.get(endpoint, (404, {"message": "Not Found"}, {}))
         etag = self.etags.get(endpoint)
         sent = next((args[i + 1] for i, word in enumerate(args) if word == "-H"), "")
@@ -621,28 +625,49 @@ def test_a_rate_limit_stops_the_accounts_requests_and_says_so(
     assert "ci" not in row(answer) and gh.graphql_calls() == 0
 
 
+@pytest.mark.parametrize("limit", ["http 403", "wrapper exit 75"])
 def test_a_row_queued_behind_a_rate_limit_is_deferred_not_sent(
-    tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch, limit: str
 ) -> None:
     monkeypatch.setattr(
         github._config, "github_pull_request_metadata_limits", lambda: {"gh_processes": 1}
     )
-    limited = {"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000"}
-    gh.put(pull_endpoint(), {"message": "API rate limit exceeded"}, code=403, headers=limited)
-    gh.put(
-        pull_endpoint(number=8), {"message": "API rate limit exceeded"}, code=403, headers=limited
-    )
     second = "https://github.com/example-org/example-repo/pull/8"
-    # The first row holds the only gh slot long enough for the second to queue behind it.
+    third = "https://github.com/example-org/example-repo/pull/9"
+    # Either of the two limited rows may get the slot after PR's; the other queues behind it.
+    for number in (8, 9):
+        if limit == "http 403":
+            limited = {"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000"}
+            gh.put(
+                pull_endpoint(number=number),
+                {"message": "API rate limit exceeded"},
+                code=403,
+                headers=limited,
+            )
+        else:
+            # A rate-limiting gh wrapper on the host: no HTTP answer, only an exit code and stderr.
+            gh.raw[pull_endpoint(number=number)] = (75, "", "gh: rate limit reached, retry in 30s")
+    gh.graphql[PR] = ("SUCCESS", HEAD)
+    # Each row holds the only gh slot long enough for the next to queue behind it.
     gh.delay = 0.1
 
-    answer = ask(tmp_path, urls=[PR, second])
+    answer = ask(tmp_path, {PR: known(gh, read_ci=True)}, urls=[PR, second, third])
 
-    assert len(gh.requests()) == 1
-    statuses = sorted(
-        (row(answer, url)["status"], row(answer, url).get("rate_limited")) for url in (PR, second)
-    )
-    assert statuses == [("deferred", None), ("failed", True)]
+    # PR's pull answered, then one limit stopped the account: the queued row is never sent.
+    sent = [endpoint for endpoint, _ in gh.requests()]
+    assert len(sent) == 2 and sent[0] == pull_endpoint()
+    hit, queued = (second, third) if sent[1] == pull_endpoint(number=8) else (third, second)
+    assert sent[1] in (pull_endpoint(number=8), pull_endpoint(number=9))
+    assert (row(answer, hit)["status"], row(answer, hit)["rate_limited"]) == ("failed", True)
+    assert row(answer, queued)["status"] == "deferred"
+    assert row(answer)["ci"] == {
+        "head_sha": HEAD,
+        "reason": "asked",
+        "deferred": True,
+        "rate_limited": True,
+    }
+    assert answer["rate_limited"] is True
+    assert gh.graphql_calls() == 0
 
 
 def test_a_login_that_cant_be_named_reads_nothing(

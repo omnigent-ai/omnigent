@@ -32,7 +32,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from omnigent.runner import github_etag_reads, github_lookup
+from omnigent.runner import github_etag_reads, github_lookup, github_rate_limit
 from omnigent.runner import github_resource as github
 from omnigent.runner import pull_request_metadata as metadata
 from omnigent.runner.pull_request_errors import PullRequestError
@@ -246,13 +246,20 @@ def _get(
         result = github._gh(argv, cwd=call.root, token=account.token, timeout=timeout)
         answer = github._http_answer(result)
         if answer is None:
-            return None
-        call.note_rate_limit(answer.headers)
-        if answer.code == 429 or (
-            answer.code == 403
-            and (
-                answer.headers.get("x-ratelimit-remaining") == "0"
-                or "retry-after" in answer.headers
+            # The host's gh wrapper refuses a rate-limited call with no HTTP answer at all.
+            if github_rate_limit.classify(*result) is None:
+                return None
+        else:
+            call.note_rate_limit(answer.headers)
+        if (
+            answer is None
+            or answer.code == 429
+            or (
+                answer.code == 403
+                and (
+                    answer.headers.get("x-ratelimit-remaining") == "0"
+                    or "retry-after" in answer.headers
+                )
             )
         ):
             with call.lock:
