@@ -81,8 +81,15 @@ describe("macChromeConsent", () => {
     const { consent, file } = setup([undefined]);
     assert.equal(await consent.ask(SERVER, "s1"), false);
     assert.equal(consent.get(SERVER, "s1"), undefined);
+    // A store opened on a corrupt file, as at the next launch: nothing decided yet.
     fs.writeFileSync(file, "{not json");
-    assert.equal(consent.get(SERVER, "s1"), undefined);
+    const reopened = createMacChromeConsent({ file, showDialog: async () => true });
+    assert.equal(reopened.get(SERVER, "s1"), undefined);
+    assert.equal(await reopened.ask(SERVER, "s1"), true, "it asks, and saves the answer");
+    assert.equal(
+      createMacChromeConsent({ file, showDialog: async () => false }).get(SERVER, "s1"),
+      true,
+    );
   });
 
   it("defaults the native dialog to Don't Allow", async () => {
