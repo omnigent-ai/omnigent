@@ -144,7 +144,13 @@ it.each([true, false])(
     client.setQueryData(factoryKeys.identities(projectId), { data: [] });
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>
-        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        <CapabilitiesProvider
+          info={{
+            ...FALLBACK_SERVER_INFO,
+            factory_available: true,
+            features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+          }}
+        >
           {children}
         </CapabilitiesProvider>
       </QueryClientProvider>

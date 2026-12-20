@@ -10,6 +10,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
+import { factoryKeys } from "@/lib/factoryApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { wireListRow, WIRE_STREAMED_ROW } from "@/test/sessionListWire";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
@@ -324,8 +325,20 @@ it.each(["shared", "owned"] as const)(
     else {
       sharing.ownedFactory = true;
       sharing.ownedIdentities = roles;
-      sharing.loadedOwnedSessions = [ordinary];
-      sharing.ownedProjectSessions = [ordinary];
+      sharing.ownedProjectSessions = [
+        ordinary,
+        wireListRow("known-lead", {
+          project_id: projectId,
+          owner: mine.owner,
+          labels: { "omnigent.project_identity_id": "orchestrator" },
+        }),
+        wireListRow("known-child", {
+          project_id: projectId,
+          owner: mine.owner,
+          parent_session_id: "off-window-role",
+        }),
+      ];
+      sharing.loadedOwnedSessions = sharing.ownedProjectSessions as Conversation[];
       await screen.findByText(mine.title);
       await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
     }
@@ -333,7 +346,7 @@ it.each(["shared", "owned"] as const)(
     await waitFor(() => expect(SidebarSocket.instances).toHaveLength(1));
     const socket = SidebarSocket.instances[0];
     act(() => socket.open());
-    expect(socket.sent.at(-1)?.session_ids).not.toContain("off-window-role");
+    if (shared) expect(socket.sent.at(-1)?.session_ids).not.toContain("off-window-role");
     const ownedHeader = screen.getByRole("button", { name: namesake.name });
     const toggle = () =>
       fireEvent.click(
@@ -349,6 +362,8 @@ it.each(["shared", "owned"] as const)(
     else await within(folder).findByText(ordinary.title!);
     await waitFor(() => expect(socket.sent.at(-1)?.session_ids).toContain("off-window-role"));
     const before = [...sharing.requests];
+    const rosterKey = factoryKeys.identities(projectId);
+    act(() => client.setQueryData(rosterKey, (data) => data, { updatedAt: 1 }));
     const row = {
       ...WIRE_STREAMED_ROW,
       id: "off-window-role",
@@ -369,6 +384,16 @@ it.each(["shared", "owned"] as const)(
     });
     expect(within(folder).queryByText(row.title)).toBeNull();
     const watchMessageCount = socket.sent.length;
+    let rosterPatches = 0;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        event.query.queryKey.every((part: unknown, index: number) => part === rosterKey[index]) &&
+        event.query.queryKey.length === rosterKey.length
+      )
+        rosterPatches += 1;
+    });
     act(() =>
       socket.emit({
         type: "changed",
@@ -378,10 +403,14 @@ it.each(["shared", "owned"] as const)(
     const waiting = await within(folder).findByText(row.title);
     expect(within(waiting.closest("li")!).getByText("Needs response")).toBeVisible();
     expect(socket.sent).toHaveLength(watchMessageCount);
+    expect(rosterPatches).toBe(1);
     act(() => socket.emit({ type: "changed", items: [row] }));
     await waitFor(() => expect(within(folder).queryByText(row.title)).toBeNull());
     expect(socket.sent).toHaveLength(watchMessageCount);
     expect(sharing.requests).toEqual(before);
+    expect(client.getQueryState(rosterKey)?.dataUpdatedAt).toBe(1);
+    expect(rosterPatches).toBe(2);
+    unsubscribe();
     expect(sharing.requests.some((path) => path.startsWith(`/v1/sessions/${row.id}`))).toBe(false);
     expect(
       sharing.requests.filter((path) => path.startsWith(`/v1/projects/${projectId}/identities?`)),
@@ -391,10 +420,76 @@ it.each(["shared", "owned"] as const)(
         ? screen.getByRole("button", { name: `Collapse shared project ${other.name}` })
         : ownedHeader.querySelector("[data-section-toggle]")!,
     );
-    await waitFor(() => expect(socket.sent.at(-1)?.session_ids).not.toContain(row.id));
+    if (shared) await waitFor(() => expect(socket.sent.at(-1)?.session_ids).not.toContain(row.id));
     expect(SidebarSocket.instances).toHaveLength(1);
   },
 );
+
+it.each([false, true])(
+  "does not probe ordinary owned folders after expansion, Expand all or a cold remount (factory: %s)",
+  async (factoryOn) => {
+    const { own, namesake, sharing, remount } = renderSharedProjects("all", factoryOn);
+    const factoryReads = () =>
+      sharing.requests.filter((path) => {
+        const { pathname } = new URL(path, location.origin);
+        return [own.id, namesake.id].some(
+          (id) =>
+            pathname === `/v1/projects/${id}/factory` ||
+            pathname === `/v1/projects/${id}/identities`,
+        );
+      });
+    const header = (name: string) => screen.getByRole("button", { name });
+    const expandedAndEmpty = async (name: string) => {
+      expect(header(name)).toHaveAttribute("aria-expanded", "true");
+      await within(header(name).closest("section")!).findByText(/No sessions/);
+    };
+    await screen.findByRole("button", { name: namesake.name });
+    fireEvent.click(header(namesake.name).querySelector("[data-section-toggle]")!);
+    await expandedAndEmpty(namesake.name);
+    expect(factoryReads()).toEqual([]);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project list actions" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(screen.getByTestId("expand-all-projects"));
+    await expandedAndEmpty(own.name);
+    expect(factoryReads()).toEqual([]);
+    const beforeRemount = sharing.sessionRequests.length;
+    remount(true);
+    await screen.findByRole("button", { name: namesake.name });
+    await expandedAndEmpty(namesake.name);
+    await expandedAndEmpty(own.name);
+    expect(sharing.sessionRequests.length).toBeGreaterThan(beforeRemount);
+    expect(factoryReads()).toEqual([]);
+  },
+);
+
+it("does not read known owned Factory roles while the per-user flag is off", async () => {
+  const { namesake, mine, sharing } = renderSharedProjects("all", false);
+  sharing.ownedFactory = true;
+  sharing.ownedProjectSessions = [
+    wireListRow("known-role", {
+      project_id: namesake.id,
+      owner: mine.owner,
+      labels: { "omnigent.project_identity_id": "orchestrator" },
+    }),
+    wireListRow("known-role-child", {
+      project_id: namesake.id,
+      owner: mine.owner,
+      parent_session_id: "unloaded-parent",
+    }),
+  ];
+  const header = await screen.findByRole("button", { name: namesake.name });
+  fireEvent.click(header.querySelector("[data-section-toggle]")!);
+  await within(header.closest("section")!).findByText("known-role");
+  expect(
+    sharing.requests.filter(
+      (path) =>
+        path.startsWith(`/v1/projects/${namesake.id}/factory`) ||
+        path.startsWith(`/v1/projects/${namesake.id}/identities`),
+    ),
+  ).toEqual([]);
+});
 
 it("shows a retryable roster failure instead of an empty shared folder", async () => {
   const { other, sharing } = renderSharedProjects("all", true);
@@ -410,7 +505,7 @@ it("shows a retryable roster failure instead of an empty shared folder", async (
   expect(sharing.identityRequests).toHaveLength(2);
 });
 
-it.each([false, true, "cold", "legacy"] as const)(
+it.each([false, true, "legacy"] as const)(
   "shows awaiting Factory roles without extra indent (folder: %s)",
   async (folder) => {
     const { namesake, mine, sharing } = renderSharedProjects("all", true);
@@ -435,14 +530,10 @@ it.each([false, true, "cold", "legacy"] as const)(
     const idle = role("idle");
     const ordinary = role("ordinary", { labels: {}, family: undefined });
     const child = role("team-child", { labels: {}, parent_session_id: lead.id });
-    sharing.loadedOwnedSessions =
-      folder === "cold"
-        ? [ordinary]
-        : folder
-          ? [lead, ordinary, idle, child]
-          : [lead, waiting, ordinary, idle, child];
-    sharing.ownedProjectSessions =
-      folder === "cold" ? [ordinary] : [lead, waiting, ordinary, idle, child];
+    sharing.loadedOwnedSessions = folder
+      ? [lead, ordinary, idle, child]
+      : [lead, waiting, ordinary, idle, child];
+    sharing.ownedProjectSessions = [lead, waiting, ordinary, idle, child];
     sharing.ownedIdentities = [lead, waiting, idle].map((row) => ({
       id: row.id === "lead" ? "orchestrator" : row.id,
       name: row.id,
@@ -462,10 +553,6 @@ it.each([false, true, "cold", "legacy"] as const)(
     }));
     await screen.findByText(mine.title);
     await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
-    if (folder === "cold")
-      expect(
-        sharing.requests.filter((path) => path.startsWith(`/v1/projects/${projectId}/identities?`)),
-      ).toHaveLength(0);
     if (folder)
       fireEvent.click(
         screen.getByRole("button", { name: namesake.name }).querySelector("[data-section-toggle]")!,
@@ -485,10 +572,6 @@ it.each([false, true, "cold", "legacy"] as const)(
       within(screen.getByText(waiting.title!).closest("li")!).getByText("Needs response"),
     ).toBeVisible();
     expect(screen.queryByText(child.title!)).toBeNull();
-    if (folder === "cold")
-      expect(
-        sharing.requests.filter((path) => path.startsWith(`/v1/projects/${projectId}/identities?`)),
-      ).toHaveLength(1);
   },
 );
 

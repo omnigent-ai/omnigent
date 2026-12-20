@@ -2346,11 +2346,7 @@ function ProjectFolder({
     }
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
-  const ownedRows = useSidebarTeamSessions(
-    shared ? EMPTY_CONVERSATIONS : mergedRows,
-    viewerId,
-    expanded && !shared && !placeholder && !archived ? projectId : null,
-  );
+  const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
     // Pins take precedence over live folders.
@@ -7796,7 +7792,7 @@ function ConversationRowImpl({
   const factoryRole = useFactorySessionRole({
     sidebar: true,
     sessionId: conversation.id,
-    projectId: conversation.project_id,
+    projectId: !isOwner || isFeatureEnabled(serverInfo, "factory") ? conversation.project_id : null,
     labels: conversation.labels,
   });
   // A row in its own project's folder already sits under that name; pins, other

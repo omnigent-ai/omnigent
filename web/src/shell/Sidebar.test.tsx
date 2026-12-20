@@ -608,7 +608,11 @@ describe("Sidebar session list", () => {
     onTestFinished(() => {
       vi.stubGlobal("fetch", originalFetch);
     });
-    const enabledInfo = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const enabledInfo = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: true,
+      features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+    };
     const sidebar = renderSidebar(true, "/", undefined, enabledInfo);
     const row = (title: string) => screen.getByText(title).closest("li")!;
     const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
@@ -839,7 +843,11 @@ describe("Sidebar session list", () => {
       child("complete", "complete-child"),
       conv("complete-head", "agent", { project_id: "complete" }),
     ];
-    const info = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const info = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: true,
+      features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+    };
     mockConversations(rows);
     const sidebar = renderSidebar(true, "/", undefined, info);
     act(() => {
