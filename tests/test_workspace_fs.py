@@ -13,10 +13,13 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from omnigent import workspace_fs
 from omnigent.workspace_fs import WorkspaceReader, WorkspaceReaderError, read_repository_branches
 
 
@@ -70,6 +73,79 @@ def test_list_dir_returns_entries(tmp_path: Path) -> None:
     assert by_path["a.txt"]["type"] == "file"
     assert by_path["a.txt"]["bytes"] == 5
     assert by_path["sub"]["type"] == "directory"
+
+
+@pytest.mark.parametrize("path", ["", "nested"])
+@pytest.mark.parametrize(
+    ("after_name", "start", "limit"),
+    [
+        (None, 0, 5),
+        (None, 0, 0),
+        ("before-first", 0, 5),
+        ("entry-0049.txt", 50, 5),
+        ("entry-0049.txt.missing", 50, 5),
+        ("entry-0096.txt", 97, 5),
+        ("entry-0099.txt", 100, 5),
+        ("past-the-end", 100, 5),
+    ],
+)
+def test_list_directory_stats_only_the_page_and_one_lookahead(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    after_name: str | None,
+    start: int,
+    limit: int,
+) -> None:
+    directory = tmp_path / path
+    directory.mkdir(exist_ok=True)
+    names = [f"entry-{index:04d}.txt" for index in range(100)]
+    for name in names:
+        (directory / name).touch()
+    reader = WorkspaceReader(tmp_path)
+    original_stat = Path.stat
+    statted: list[str] = []
+
+    def counted_stat(entry: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if entry.parent == directory:
+            statted.append(entry.name)
+        return original_stat(entry, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", counted_stat)
+    after = os.path.join(path, after_name) if after_name else None
+
+    page = reader.list_directory(path, limit=limit, after=after)
+
+    expected = [os.path.join(path, name) for name in names[start : start + limit]]
+    assert [entry["path"] for entry in page.data] == expected
+    assert page.first_id == (expected[0] if expected else None)
+    assert page.last_id == (expected[-1] if expected else None)
+    assert page.has_more is (start + limit < len(names))
+    assert statted == names[start : start + limit + 1]
+
+
+def test_list_directory_reads_past_entries_without_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("a.txt", "b.txt", "c.txt", "d.txt", "e.txt"):
+        (tmp_path / name).touch()
+    reader = WorkspaceReader(tmp_path)
+    original_stat = Path.stat
+
+    def unreadable_stat(entry: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if entry.parent == tmp_path and entry.name in {"b.txt", "e.txt"}:
+            raise PermissionError(entry)
+        return original_stat(entry, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", unreadable_stat)
+
+    first = reader.list_directory("", limit=2, after=None)
+    last = reader.list_directory("", limit=2, after=first.last_id)
+
+    assert [entry["name"] for entry in first.data] == ["a.txt", "c.txt"]
+    assert first.has_more is True
+    assert [entry["name"] for entry in last.data] == ["d.txt"]
+    assert last.has_more is False
 
 
 def test_read_text_file_returns_utf8_content(tmp_path: Path) -> None:
@@ -126,6 +202,41 @@ def test_read_missing_file_raises_not_found(tmp_path: Path) -> None:
     with pytest.raises(WorkspaceReaderError) as excinfo:
         reader.list_or_read("nope.txt")
     assert excinfo.value.status == 404
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+def test_read_fifo_raises_not_found_without_blocking(tmp_path: Path) -> None:
+    """A FIFO with no writer answers 404 instead of hanging the reader thread."""
+    os.mkfifo(tmp_path / "pipe")
+    reader = WorkspaceReader(tmp_path)
+    with pytest.raises(WorkspaceReaderError) as excinfo:
+        reader.read_file_bytes("pipe")
+    assert excinfo.value.status == 404
+
+
+def test_list_directory_skips_a_non_utf8_name_and_pages_past_it(tmp_path: Path) -> None:
+    """A name that isn't valid UTF-8 can't be sent; every other entry stays reachable."""
+    for name in ("a.txt", "z.txt"):
+        (tmp_path / name).write_text("x")
+    try:
+        with open(os.fsencode(tmp_path) + b"/m\xff.txt", "wb"):
+            pass
+    except OSError:
+        pytest.skip("this filesystem rejects non-UTF-8 names")
+    reader = WorkspaceReader(tmp_path)
+
+    names: list[str] = []
+    after: str | None = None
+    while True:
+        page = reader.list_directory("", limit=1, after=after)
+        names += [e["name"] for e in page.data]
+        if not page.has_more:
+            break
+        after = page.last_id
+
+    assert names == ["a.txt", "z.txt"]
+    listing = reader.list_or_read("", limit=10, order="asc")
+    assert [e["name"] for e in listing["data"]] == ["a.txt", "z.txt"]  # type: ignore[union-attr]
 
 
 def test_read_oversize_file_is_capped_and_flagged(tmp_path: Path, monkeypatch) -> None:
@@ -381,13 +492,14 @@ def test_changes_lists_git_working_tree_modifications(tmp_path: Path) -> None:
     by_path = {e["path"]: e for e in result["data"]}
     assert by_path["committed.txt"]["status"] == "modified"
     assert by_path["new.txt"]["status"] == "created"
-    # Line counts come from numstat (git diff HEAD), so the host-served
-    # list surfaces them just like the runner endpoint. The tracked edit
-    # rewrote one line; the untracked file isn't in numstat → no counts.
+    # The host-served list matches the runner: the tracked edit gets numstat
+    # counts (one line rewritten); the untracked file reports untracked_lines.
     assert by_path["committed.txt"]["lines_added"] == 1
     assert by_path["committed.txt"]["lines_removed"] == 1
+    assert by_path["committed.txt"]["untracked_lines"] is None
     assert by_path["new.txt"]["lines_added"] is None
     assert by_path["new.txt"]["lines_removed"] is None
+    assert by_path["new.txt"]["untracked_lines"] == 1
 
 
 def test_diff_returns_before_and_after_for_modified_file(tmp_path: Path) -> None:
@@ -404,6 +516,23 @@ def test_diff_returns_before_and_after_for_modified_file(tmp_path: Path) -> None
 
     assert result["before"] == "original\n"
     assert result["after"] == "modified\n"
+
+
+def test_diff_reports_unavailable_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _git_repo(tmp_path)
+    (tmp_path / "committed.txt").write_text("modified\n")
+    reader = WorkspaceReader(tmp_path)
+
+    def unavailable(path: str) -> str | None:
+        raise workspace_fs.GitStatusUnavailable("baseline unavailable")
+
+    monkeypatch.setattr(reader._registry, "get_baseline", unavailable)
+    with pytest.raises(WorkspaceReaderError) as excinfo:
+        reader.diff("conv_x", "committed.txt")
+    assert excinfo.value.status == 500
+    assert excinfo.value.code == "git_status_failed"
 
 
 def test_diff_unchanged_file_raises_not_found(tmp_path: Path) -> None:
@@ -715,3 +844,192 @@ def test_search_from_filesystem_root_keeps_paths_intact(monkeypatch: pytest.Monk
     paths = [e["path"] for e in result["data"]]
     assert "etc" in paths, paths
     assert all((Path("/") / p).exists() for p in paths), paths
+
+
+def test_listing_and_reading_never_start_the_change_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starting the registry may write Git config, so only changes, diffs and search start it."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "a.txt").write_text("a")
+    started: list[Path] = []
+    real = workspace_fs.create_filesystem_registry
+
+    def recording(root: Path) -> object:
+        started.append(root)
+        return real(root)
+
+    monkeypatch.setattr(workspace_fs, "create_filesystem_registry", recording)
+    reader = WorkspaceReader(tmp_path)
+
+    reader.list_directory("", limit=10, after=None)
+    reader.read_file_bytes("a.txt")
+    assert started == []
+    reader.changes("s1")
+    reader.changes("s1")
+    assert started == [tmp_path.resolve()]
+
+
+@pytest.fixture
+def branch_lookup_repositories(tmp_path: Path) -> tuple[Path, Path, Path]:
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    _git_branch_repo(checkout)
+    remote = tmp_path / "remote.git"
+    other = tmp_path / "other.git"
+    for path in (remote, other):
+        subprocess.run(["git", "init", "--bare", str(path)], check=True, capture_output=True)
+    for path, branches in ((remote, ["main"]), (other, ["main", "feature"])):
+        subprocess.run(
+            ["git", "push", str(path), *branches],
+            cwd=checkout,
+            env=_git_env(),
+            check=True,
+            capture_output=True,
+        )
+    return checkout, remote, other
+
+
+def test_branch_lookup_uses_neutral_directory_and_repository_environment(
+    branch_lookup_repositories: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout, remote, other = branch_lookup_repositories
+    subprocess.run(
+        ["git", "config", f"url.{other}.insteadOf", str(remote)],
+        cwd=checkout,
+        check=True,
+    )
+    monkeypatch.setenv("GIT_DIR", str(checkout / ".git"))
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    original_run = subprocess.run
+
+    def run(args, **kwargs):
+        calls.append((list(args), kwargs))
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = read_repository_branches(
+        checkout.parent, [{"url": str(remote), "path": checkout.name}]
+    )
+
+    assert result == {"repositories": [{"url": str(remote), "branch": "feature", "pushed": False}]}
+    [(args, options)] = calls
+    assert args[1] == "ls-remote"
+    assert args[-1] == "refs/heads/feature"
+    assert not Path(str(options["cwd"])).is_relative_to(checkout)
+    assert "GIT_DIR" not in options["env"]
+    assert options["env"]["GIT_ALLOW_PROTOCOL"] == "https:ssh:file"
+
+
+def test_branch_lookup_reads_linked_worktree_head(
+    branch_lookup_repositories: tuple[Path, Path, Path],
+) -> None:
+    checkout, _, remote = branch_lookup_repositories
+    linked = checkout.parent / "linked"
+    subprocess.run(["git", "branch", "linked"], cwd=checkout, check=True, env=_git_env())
+    subprocess.run(
+        ["git", "worktree", "add", str(linked), "linked"],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    assert read_repository_branches(
+        linked.parent, [{"url": str(remote), "path": linked.name}]
+    ) == {"repositories": [{"url": str(remote), "branch": "linked", "pushed": False}]}
+
+
+def test_a_malformed_git_pointer_leaves_other_checkouts_readable(
+    branch_lookup_repositories: tuple[Path, Path, Path],
+) -> None:
+    """A ``gitdir:`` pointer holding a NUL byte is unknown for that checkout only."""
+    checkout, remote, _ = branch_lookup_repositories
+    malformed = checkout.parent / "malformed"
+    malformed.mkdir()
+    (malformed / ".git").write_bytes(b"gitdir: ../repo/.git\x00/worktrees/x\n")
+
+    assert read_repository_branches(
+        checkout.parent,
+        [
+            {"url": str(remote), "path": malformed.name},
+            {"url": str(remote), "path": checkout.name},
+        ],
+    ) == {
+        "repositories": [
+            {"url": str(remote), "branch": None, "pushed": None},
+            {"url": str(remote), "branch": "feature", "pushed": False},
+        ]
+    }
+
+
+def _reftable_supported() -> bool:
+    probe = subprocess.run(
+        ["git", "init", "--help"], capture_output=True, text=True, check=False, env=_git_env()
+    )
+    return probe.returncode == 0 and "ref-format" in probe.stdout
+
+
+@pytest.mark.skipif(not _reftable_supported(), reason="git lacks the reftable backend")
+def test_branch_lookup_reads_a_reftable_head(tmp_path: Path) -> None:
+    """A reftable repository's placeholder HEAD resolves to its real branch."""
+    env = _git_env()
+    checkout = tmp_path / "repo"
+    subprocess.run(
+        ["git", "init", "--ref-format=reftable", "-b", "feature", str(checkout)],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    (checkout / "app.txt").write_text("base\n")
+    subprocess.run(["git", "add", "."], cwd=checkout, check=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-qm", "base"], cwd=checkout, check=True, capture_output=True, env=env
+    )
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "linked", str(linked)],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "push", "-q", str(remote), "feature"], cwd=checkout, check=True, env=env
+    )
+    assert (checkout / ".git" / "HEAD").read_text().strip() == "ref: refs/heads/.invalid"
+
+    assert read_repository_branches(
+        tmp_path, [{"url": str(remote), "path": "repo"}, {"url": str(remote), "path": "linked"}]
+    ) == {
+        "repositories": [
+            {"url": str(remote), "branch": "feature", "pushed": True},
+            {"url": str(remote), "branch": "linked", "pushed": False},
+        ]
+    }
+
+
+@pytest.mark.parametrize("head", ["ref: refs/heads/.invalid\n", "ref: refs/tags/v1\n", ""])
+def test_branch_lookup_ignores_unusable_heads(tmp_path: Path, head: str) -> None:
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "HEAD").write_text(head)
+    assert workspace_fs._checkout_branch(tmp_path) is None
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires a FIFO")
+def test_branch_lookup_does_not_block_on_non_regular_head(tmp_path: Path) -> None:
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    os.mkfifo(git_dir / "HEAD")
+    finished = threading.Event()
+    results: list[str | None] = []
+
+    def read() -> None:
+        results.append(workspace_fs._checkout_branch(tmp_path))
+        finished.set()
+
+    threading.Thread(target=read, daemon=True).start()
+    assert finished.wait(10)
+    assert results == [None]
