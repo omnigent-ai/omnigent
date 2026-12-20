@@ -6214,10 +6214,10 @@ async def test_codex_cli_version_timeout_stops_wrapper_child_processes(
     wrapper.chmod(0o755)
     monkeypatch.setattr("omnigent.inner.codex_executor._CODEX_VERSION_PROBE_TIMEOUT_SECONDS", 3.0)
 
-    assert await _codex_cli_version(str(wrapper)) is None
-    assert ready.exists(), "the wrapper's listener never started"
-    child_pid, port = map(int, ready.read_text().split())
     try:
+        assert await _codex_cli_version(str(wrapper)) is None
+        assert ready.exists(), "the wrapper's listener never started"
+        child_pid, port = map(int, ready.read_text().split())
         deadline = time.monotonic() + 2.0
         while True:
             with socket.socket() as candidate:
@@ -6231,8 +6231,33 @@ async def test_codex_cli_version_timeout_stops_wrapper_child_processes(
                         )
             await asyncio.sleep(0.05)
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(child_pid, signal.SIGKILL)
+        if ready.exists():
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(ready.read_text().split()[0]), signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell wrapper")
+async def test_codex_cli_version_success_leaves_stderr_holding_child_running(
+    tmp_path: Path,
+) -> None:
+    """A wrapper's background child that keeps stderr open neither stalls nor dies with the probe."""
+    child_pid_file = tmp_path / "child.pid"
+    wrapper = tmp_path / "codex-wrapper.sh"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f'sleep 60 >/dev/null & echo $! > "{child_pid_file}"\n'
+        "echo 'codex-cli 0.154.0'\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    try:
+        assert await _codex_cli_version(str(wrapper)) == (0, 154, 0)
+        assert _proc.process_alive(int(child_pid_file.read_text()))
+    finally:
+        if child_pid_file.exists():
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(child_pid_file.read_text()), signal.SIGKILL)
 
 
 async def test_codex_cli_version_cancellation_reaps_and_closes_probe(
