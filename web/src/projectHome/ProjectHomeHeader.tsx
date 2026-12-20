@@ -172,17 +172,18 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
 // The shell gives wide mobile layouts room for controls starting at 600px.
 const PHONE_HEADER_QUERY = "(max-width: 599.98px)";
 function subscribePhoneHeader(callback: () => void) {
+  if (typeof window === "undefined" || !window.matchMedia) return () => {};
   const query = window.matchMedia(PHONE_HEADER_QUERY);
   query.addEventListener("change", callback);
   return () => query.removeEventListener("change", callback);
 }
+function isPhoneHeaderWidth() {
+  if (typeof window === "undefined" || !window.matchMedia) return false;
+  return window.matchMedia(PHONE_HEADER_QUERY).matches;
+}
 function usePhoneHeader() {
   const isMobile = useIsMobileViewport();
-  const narrow = useSyncExternalStore(
-    subscribePhoneHeader,
-    () => window.matchMedia(PHONE_HEADER_QUERY).matches,
-    () => false,
-  );
+  const narrow = useSyncExternalStore(subscribePhoneHeader, isPhoneHeaderWidth, () => false);
   return isMobile && narrow;
 }
 
