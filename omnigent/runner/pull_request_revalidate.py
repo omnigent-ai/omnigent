@@ -71,10 +71,10 @@ MAX_REVIEWERS = 20
 MAX_LABELS = 10
 MAX_LABEL_CHARACTERS = 100
 # A user's login, or an app's, which REST names with ``[bot]``.
-_ACTOR = re.compile(rf"{metadata._LOGIN.pattern}(?:\[bot\])?")
+ACTOR = re.compile(rf"{metadata._LOGIN.pattern}(?:\[bot\])?")
 # A team reviewer, as ``org/team``.
 TEAM = re.compile(rf"{metadata._LOGIN.pattern}/[A-Za-z0-9][A-Za-z0-9._-]{{0,99}}")
-_LABEL_COLOR = re.compile(r"[0-9a-fA-F]{6}")
+LABEL_COLOR = re.compile(r"[0-9a-fA-F]{6}")
 
 
 class Deferred(Exception):
@@ -192,7 +192,7 @@ def _forget_idle_windows() -> None:
 
 
 @dataclass(frozen=True)
-class _Account:
+class ReadAccount:
     host: str
     login: str
     kind: metadata.Account
@@ -230,7 +230,7 @@ class _Call:
 
 
 def _get(
-    call: _Call, account: _Account, endpoint: str, etag: str | None, jq: str
+    call: _Call, account: ReadAccount, endpoint: str, etag: str | None, jq: str
 ) -> github.HttpAnswer | None:
     """One conditional GET as ``account``; ``None`` when gh printed no HTTP answer."""
     condition = ["-H", f"If-None-Match: {etag}"] if etag else []
@@ -321,7 +321,7 @@ def _labels(items: object) -> list[dict[str, str | None]]:
             continue
         color = _text(label.get("color"))
         labels.append(
-            {"name": name, "color": color if color and _LABEL_COLOR.fullmatch(color) else None}
+            {"name": name, "color": color if color and LABEL_COLOR.fullmatch(color) else None}
         )
     return labels[:MAX_LABELS]
 
@@ -350,7 +350,7 @@ def _pull_fields(reference: PullRequestRef, body: dict[str, Any]) -> dict[str, A
         "title": (_text(body.get("title")) or "")[:MAX_TITLE_CHARACTERS],
         "state": "MERGED" if body.get("merged") is True else (state or "").upper() or None,
         "is_draft": body.get("draft") is True,
-        "author": login if login is not None and _ACTOR.fullmatch(login) else None,
+        "author": login if login is not None and ACTOR.fullmatch(login) else None,
         "additions": _count(body.get("additions")),
         "deletions": _count(body.get("deletions")),
         "changed_files": _count(body.get("changed_files")),
@@ -372,7 +372,7 @@ def _pull_fields(reference: PullRequestRef, body: dict[str, Any]) -> dict[str, A
 @dataclass
 class _Row:
     reference: PullRequestRef
-    account: _Account | None
+    account: ReadAccount | None
     validators: Any
     answer: dict[str, Any] = field(default_factory=dict)
     # The head GraphQL reads CI for in this call, if any.
@@ -470,16 +470,16 @@ def _graphql_ci(call: _Call, rows: list[_Row]) -> None:
             ci |= {"read_at": read_at, "state": state}
 
 
-def _accounts(
+def accounts_for(
     root: str, references: list[PullRequestRef], caps: dict[str, int], deadline: float
-) -> dict[str, _Account | str]:
+) -> dict[str, ReadAccount | str]:
     """Each URL's account, or why none can be named; looked up once per account per call.
 
     Each lookup runs ``gh`` (the token, and ``GET /user`` for the active one) under one of the
     host's process permits. One that can't get a permit by ``deadline`` is ``deferred``.
     """
-    resolved: dict[tuple[str, str | None], _Account | str] = {}
-    accounts: dict[str, _Account | str] = {}
+    resolved: dict[tuple[str, str | None], ReadAccount | str] = {}
+    accounts: dict[str, ReadAccount | str] = {}
     with metadata.resolve_deadline():
         for reference in references:
             saved = github._config.github_account_preference(github._repo_argument(reference))
@@ -489,18 +489,18 @@ def _accounts(
                     with process_slot(caps, deadline):
                         found = metadata.account_for(root, reference)
                 except Deferred:
-                    found = _DEFERRED
+                    found = DEFERRED
                 resolved[key] = (
                     found
                     if isinstance(found, str)
-                    else _Account(reference.host, found[0], found[1], found[2])
+                    else ReadAccount(reference.host, found[0], found[1], found[2])
                 )
             accounts[reference.url] = resolved[key]
     return accounts
 
 
 # An account lookup that found no free process permit in time.
-_DEFERRED = "deferred"
+DEFERRED = "deferred"
 
 
 def _validators_by_url(sent: Any) -> dict[str, Any]:
@@ -535,10 +535,10 @@ def revalidate(root: str, request: Any) -> dict[str, Any]:
         for row in rows:
             row.answer = {"status": "failed", "login_unresolved": "sandbox"}
     else:
-        accounts = _accounts(root, references, call.caps, call.deadline)
+        accounts = accounts_for(root, references, call.caps, call.deadline)
         for row in rows:
             account = accounts[row.reference.url]
-            if account == _DEFERRED:
+            if account == DEFERRED:
                 row.answer = {"status": "deferred"}
             elif isinstance(account, str):
                 row.answer = {"status": "failed", "login_unresolved": account}

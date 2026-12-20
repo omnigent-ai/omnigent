@@ -1463,6 +1463,19 @@ message GetPullRequestListStatsRequest {
   bool revalidate = 3;
   // By a URL in pr_urls; a pull request without an entry is probed with no validators.
   map<string, PullRequestValidators> validators = 4;
+  // Cold fill: list fields to read beside today's, grouped by the account each URL is read
+  // as. Needs pull_request_metadata_sdk, and not revalidate; no field twice.
+  repeated PullRequestListField fields = 5;
+}
+
+// A list field the cold fill can read beside today's stats.
+enum PullRequestListField {
+  PULL_REQUEST_LIST_FIELD_UNSPECIFIED = 0;
+  PULL_REQUEST_LIST_FIELD_TITLE = 1;
+  PULL_REQUEST_LIST_FIELD_AUTHOR = 2;
+  // Requested reviewers and teams, and each reviewer's latest review.
+  PULL_REQUEST_LIST_FIELD_REVIEWERS = 3;
+  PULL_REQUEST_LIST_FIELD_LABELS = 4;
 }
 
 // What the web kept from a pull request's last answers, for one revalidation.

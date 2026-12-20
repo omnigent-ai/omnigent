@@ -1066,19 +1066,13 @@ async def test_capabilities_list_the_served_methods(
         pull_request_metadata.set_host_id(None)
     if metadata_listed and WRITE_ACCOUNT_FEATURE in response.capabilities:
         # Where pull requests are served, the metadata features come with them.
-        assert pull_request_metadata.REVALIDATE_CAPABILITY in response.capabilities
+        assert set(pull_request_metadata.CAPABILITIES) <= set(response.capabilities)
 
     # SearchText is listed exactly where ripgrep is installed, optional features included.
     # Only the server's route serves pull requests, and it lists only what the caller may
     # call; tests/host/test_workspace_api_pull_requests.py covers both.
     pull_requests = {name for name, method in WORKSPACE_METHODS.items() if method.pull_request}
-    pull_requests.update(
-        {
-            WRITE_ACCOUNT_FEATURE,
-            pull_request_metadata.CAPABILITY,
-            pull_request_metadata.REVALIDATE_CAPABILITY,
-        }
-    )
+    pull_requests.update({WRITE_ACCOUNT_FEATURE, *pull_request_metadata.CAPABILITIES})
     listed = set(response.capabilities) - pull_requests
     assert listed ^ (_RG_METHODS - _WITH_RG) == {
         "ListDirectory",

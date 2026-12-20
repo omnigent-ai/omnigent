@@ -127,7 +127,11 @@ def refuse_unserved_request(method: str, request: Any) -> None:
     elif method == "LookupPullRequest":
         reason = _named_url_refusal(request.pr_url)
     elif method == "GetPullRequestListStats":
-        reason = _list_stats_refusal(request.pr_urls) or _revalidate_refusal(request)
+        reason = (
+            _list_stats_refusal(request.pr_urls)
+            or _revalidate_refusal(request)
+            or _fields_refusal(request)
+        )
     elif method == "ListBranchPullRequests":
         reason = _branch_refusal(request.branch)
     elif (
@@ -209,6 +213,33 @@ def _revalidate_refusal(request: Any) -> str | None:
         reason = _validators_refusal(entry)
         if reason is not None:
             return reason
+    return None
+
+
+# The list fields a cold fill can read, by their enum values.
+_LIST_FIELDS = frozenset(
+    {
+        pb.PULL_REQUEST_LIST_FIELD_TITLE,
+        pb.PULL_REQUEST_LIST_FIELD_AUTHOR,
+        pb.PULL_REQUEST_LIST_FIELD_REVIEWERS,
+        pb.PULL_REQUEST_LIST_FIELD_LABELS,
+    }
+)
+
+
+def _fields_refusal(request: Any) -> str | None:
+    """Why a list-stats call's cold-fill ``fields`` are malformed, or ``None``."""
+    fields = list(getattr(request, "fields", None) or [])
+    if not fields:
+        return None
+    if getattr(request, "pull_request_metadata_sdk", False) is not True:
+        return "List fields are only for the pull request metadata client"
+    if getattr(request, "revalidate", False) is True:
+        return "Ask for list fields or revalidate, not both"
+    if any(field not in _LIST_FIELDS for field in fields):
+        return "Expected each list field to be title, author, reviewers or labels"
+    if len(set(fields)) != len(fields):
+        return "Ask for each list field once"
     return None
 
 
