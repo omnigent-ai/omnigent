@@ -8,11 +8,15 @@ import {
   type ImportedSessionRef,
   type LocalImportResult,
 } from "@/lib/sessionsApi";
+import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 import { reloadConversation } from "@/store/chatStore";
 import { useSessionImportStore } from "./sessionImport";
 
-vi.mock("@/lib/sessionsApi", () => ({
+// Only the network call is faked; ApiError / importErrorFromException stay real
+// so the store's mapping of a thrown error to an ImportErrorInfo is exercised.
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApiModule>()),
   importLocalSessions: vi.fn(),
   getSessionSlim: vi.fn(),
 }));
@@ -30,6 +34,11 @@ const DONE: LocalImportResult = {
   failed: 0,
   sessions: [],
   failures: [],
+  skipped: 0,
+  skippedSessions: [],
+  total: null,
+  complete: true,
+  error: null,
 };
 
 /** A stream the test settles by hand, so the in-flight state can be inspected. */
@@ -60,6 +69,8 @@ beforeEach(() => {
   useSessionImportStore.setState({
     importing: false,
     importedCount: 0,
+    streamed: [],
+    progress: null,
     request: null,
     result: null,
     error: null,
@@ -71,7 +82,7 @@ afterEach(() => {
 });
 
 describe("useSessionImportStore", () => {
-  it("exposes the in-flight import and the imported count until the stream settles", async () => {
+  it("exposes the in-flight import and the imported sessions until the stream settles", async () => {
     const stream = pendingImport();
     const queryClient = new QueryClient();
     const invalidate = spyInvalidate(queryClient);
@@ -80,11 +91,22 @@ describe("useSessionImportStore", () => {
       .getState()
       .start({ hostId: "host_1", source: "claude", limit: 25 }, queryClient);
     expect(useSessionImportStore.getState().importing).toBe(true);
-    expect(importMock).toHaveBeenCalledWith("host_1", "claude", 25, expect.any(Function));
+    expect(importMock).toHaveBeenCalledWith(
+      "host_1",
+      "claude",
+      25,
+      expect.any(Function),
+      undefined,
+      { onProgress: expect.any(Function) },
+    );
 
     stream.session({ id: "c1", title: "One" });
     stream.session({ id: "c2", title: null });
     expect(useSessionImportStore.getState().importedCount).toBe(2);
+    expect(useSessionImportStore.getState().streamed).toEqual([
+      { id: "c1", title: "One" },
+      { id: "c2", title: null },
+    ]);
     expect(useSessionImportStore.getState().importing).toBe(true);
 
     stream.resolve(DONE);
@@ -98,7 +120,7 @@ describe("useSessionImportStore", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["conversations"] });
   });
 
-  it("keeps the imported count and records the message when the import fails", async () => {
+  it("keeps the imported count and records a classified error when the import fails", async () => {
     importMock.mockImplementation(async (_host, _source, _limit, onSession) => {
       onSession?.({ id: "c1", title: "One" });
       throw new Error("Host went offline");
@@ -110,7 +132,15 @@ describe("useSessionImportStore", () => {
 
     const state = useSessionImportStore.getState();
     expect(state.importing).toBe(false);
-    expect(state.error).toBe("Host went offline");
+    // A plain Error (no import code) keeps its message and is offered for retry.
+    expect(state.error).toEqual({
+      code: null,
+      message: "Host went offline",
+      retryable: true,
+      errorId: null,
+      fixCommands: [],
+      hostName: null,
+    });
     expect(state.result).toBeNull();
     expect(state.importedCount).toBe(1);
   });
@@ -134,7 +164,7 @@ describe("useSessionImportStore", () => {
       25,
       expect.any(Function),
       "thread-9",
-      false,
+      { onProgress: expect.any(Function) },
     );
     stream.session({ id: "c1", title: "One" });
     expect(reloadMock).not.toHaveBeenCalled();
@@ -166,7 +196,7 @@ describe("useSessionImportStore", () => {
       25,
       expect.any(Function),
       "thread-9",
-      true,
+      { onProgress: expect.any(Function), force: true },
     );
 
     stream.session({ id: "c1", title: "One" });
@@ -196,12 +226,19 @@ describe("useSessionImportStore", () => {
       .getState()
       .start({ hostId: "host_1", source: "claude", limit: 25, force: true }, queryClient);
 
-    expect(importMock).toHaveBeenCalledWith("host_1", "claude", 25, expect.any(Function));
+    expect(importMock).toHaveBeenCalledWith(
+      "host_1",
+      "claude",
+      25,
+      expect.any(Function),
+      undefined,
+      { onProgress: expect.any(Function) },
+    );
     expect(reloadMock).not.toHaveBeenCalled();
     expect(markReadMock).not.toHaveBeenCalled();
   });
 
-  it("refreshes the session list every 5s only while the import is in flight", async () => {
+  it("refreshes only after imported rows arrive, coalescing each batch for 5s", async () => {
     vi.useFakeTimers();
     const stream = pendingImport();
     const queryClient = new QueryClient();
@@ -211,16 +248,107 @@ describe("useSessionImportStore", () => {
       .getState()
       .start({ hostId: "host_1", source: "all", limit: 25 }, queryClient);
     expect(invalidate).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).not.toHaveBeenCalled();
+
+    stream.session({ id: "c1", title: "One" });
+    await vi.advanceTimersByTimeAsync(4000);
+    stream.session({ id: "c2", title: "Two" });
+    await vi.advanceTimersByTimeAsync(1000);
     expect(invalidate).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+
+    stream.session({ id: "c3", title: "Three" });
     await vi.advanceTimersByTimeAsync(5000);
     expect(invalidate).toHaveBeenCalledTimes(2);
 
     stream.resolve(DONE);
     await run;
-    // One final refresh when the stream settles, then the cadence stops.
+    // Completion still refreshes once, including any server writes without a row frame.
     expect(invalidate).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(invalidate).toHaveBeenCalledTimes(3);
+  });
+
+  it("waits for a slow refresh before scheduling rows received during it", async () => {
+    vi.useFakeTimers();
+    const stream = pendingImport();
+    const queryClient = new QueryClient();
+    const invalidate = spyInvalidate(queryClient);
+    let finishRefresh!: () => void;
+    invalidate.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishRefresh = resolve;
+        }),
+    );
+
+    const run = useSessionImportStore
+      .getState()
+      .start({ hostId: "host_1", source: "all", limit: 25 }, queryClient);
+    stream.session({ id: "c1", title: "One" });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+
+    stream.session({ id: "c2", title: "Two" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    finishRefresh();
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(invalidate).toHaveBeenCalledTimes(2);
+
+    stream.resolve(DONE);
+    await run;
+    expect(invalidate).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops pending refreshes when the stream settles", async () => {
+    vi.useFakeTimers();
+    const stream = pendingImport();
+    const queryClient = new QueryClient();
+    const invalidate = spyInvalidate(queryClient);
+
+    const run = useSessionImportStore
+      .getState()
+      .start({ hostId: "host_1", source: "all", limit: 25 }, queryClient);
+    stream.session({ id: "c1", title: "One" });
+    stream.resolve(DONE);
+    await run;
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not restart a pending refresh after the stream settles during a read", async () => {
+    vi.useFakeTimers();
+    const stream = pendingImport();
+    const queryClient = new QueryClient();
+    const invalidate = spyInvalidate(queryClient);
+    let finishRefresh!: () => void;
+    invalidate.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishRefresh = resolve;
+        }),
+    );
+
+    const run = useSessionImportStore
+      .getState()
+      .start({ hostId: "host_1", source: "all", limit: 25 }, queryClient);
+    stream.session({ id: "c1", title: "One" });
+    await vi.advanceTimersByTimeAsync(5000);
+    stream.session({ id: "c2", title: "Two" });
+    stream.resolve(DONE);
+    await run;
+    expect(invalidate).toHaveBeenCalledTimes(2);
+
+    finishRefresh();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

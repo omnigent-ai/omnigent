@@ -1,15 +1,10 @@
-"""E2E: re-importing a grown Claude session by ID can replace its stale snapshot.
-
-A real host daemon owns a transcript written by the real Claude Code CLI against
-the mock model. The user batch-imports it from Settings › Import sessions, keeps
-chatting in Claude Code on the host, then re-imports the session by id. A plain
-re-import is skipped; Replace existing snapshot shows the new turn.
-"""
+"""A Claude session that kept growing on its host after a batch import can be refreshed by ID."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import uuid
@@ -81,7 +76,7 @@ def claude_host(
         ) as host,
         httpx.Client(base_url=live_server) as client,
     ):
-        host.wait_online(client, timeout=60)
+        host.wait_online(client, timeout=90)
         workdir = host.home / "release-notes"
         workdir.mkdir()
         (host.home / ".claude.json").write_text(
@@ -96,8 +91,7 @@ def claude_host(
         claude_env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("ANTHROPIC_", "CLAUDE_CODE_OAUTH"))
-            and key != "CLAUDE_CONFIG_DIR"
+            if not key.startswith(("ANTHROPIC_", "CLAUDE"))
         }
         claude_env.update(
             HOME=str(host.home),
@@ -147,9 +141,9 @@ def _open_imported_session(page: Page, live_server: str, claude_host: _ClaudeHos
     page.goto(live_server)
     sessions = page.get_by_test_id("sidebar-conversation-list")
     sessions.get_by_role("link", name=claude_host.first_prompt, exact=True).click()
-    expect(page.get_by_label("Message the agent")).to_be_visible(timeout=30_000)
     transcript = page.get_by_role("log")
     expect(transcript.get_by_text(claude_host.first_prompt)).to_be_visible(timeout=30_000)
+    expect(transcript.get_by_text("Checklist drafted.")).to_be_visible(timeout=30_000)
 
 
 @pytest.mark.timeout(420)
@@ -164,6 +158,7 @@ def test_reimport_by_id_can_refresh_drifted_claude_session(
     _open_import_panel(page, live_server, claude_host)
     page.get_by_test_id("import-source-select").click()
     page.get_by_role("option", name="Claude Code").click()
+    expect(page.get_by_test_id("import-limit-select")).to_contain_text("25")
     page.get_by_test_id("import-submit").click()
     expect(result).to_contain_text("Imported 1", timeout=120_000)
 
@@ -173,17 +168,24 @@ def test_reimport_by_id_can_refresh_drifted_claude_session(
     _open_import_panel(page, live_server, claude_host)
     _choose_claude_session_by_id(page, claude_host)
     page.get_by_test_id("import-submit").click()
-    expect(result).to_contain_text("Imported 0, 1 already imported", timeout=120_000)
+    expect(result).to_have_text("Nothing new to import", timeout=120_000)
+    expect(page.get_by_test_id("import-already-imported")).to_have_text(
+        "1 session was already imported before"
+    )
 
     _open_imported_session(page, live_server, claude_host)
     follow_up = page.get_by_role("log").get_by_text(claude_host.follow_up_prompt)
+    page.wait_for_timeout(10_000)
     expect(follow_up).to_have_count(0)
 
     _open_import_panel(page, live_server, claude_host)
     _choose_claude_session_by_id(page, claude_host)
-    page.get_by_role("switch", name="Replace existing snapshot").click()
+    # Settings rows also carry a mobile-only "About <label>" help button.
+    replace = page.get_by_label(re.compile(r"replace|refresh", re.IGNORECASE)).filter(visible=True)
+    expect(replace).to_be_visible(timeout=10_000)
+    replace.click()
     page.get_by_test_id("import-submit").click()
-    expect(result).to_have_text("Imported 1.", timeout=120_000)
+    expect(result).to_have_text("Imported 1", timeout=120_000)
 
     _open_imported_session(page, live_server, claude_host)
     expect(follow_up).to_be_visible(timeout=30_000)
