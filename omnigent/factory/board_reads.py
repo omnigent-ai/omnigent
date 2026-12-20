@@ -68,7 +68,7 @@ def require_open(factory: FactoryRuntime) -> None:
 #: A filing refusal the caller can act on, given once its user already has access to both projects.
 NOT_A_BOARD_READER = (
     "The target project doesn't list this project in its board readers, so this project "
-    "can't file there. The target project's owner can add it under Rules, Board readers."
+    "can't file there. The target project's owner can add it in Config, under Ownership & access."
 )
 
 

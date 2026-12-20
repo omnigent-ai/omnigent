@@ -312,7 +312,7 @@ export function FactoryTeamEditor({
       data-testid="factory-team-editor"
     >
       {active && accessDenied && (
-        <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+        <p role="status">Config is unavailable. Reload the page to check access again.</p>
       )}
       {active && !accessDenied && identities.isError && identities.data !== undefined && (
         <div role="alert" className="text-sm text-destructive">
