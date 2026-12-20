@@ -2081,32 +2081,15 @@ body {
   display: none;
 }
 
-/* The diff review's scrollbar: thin, trackless and quiet, shown only while the
- * pointer is over the diff or it scrolls (DiffReview sets data-scrolling). */
-.diff-review-scroll {
-  --diff-review-scrollbar-thumb: color-mix(in oklch, var(--muted-foreground) 45%, transparent);
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
+/* The diff review overlays the chat's scrollbar (TranscriptScrollbar) on its
+ * right edge, shown only while the pointer is over the diff or it scrolls
+ * (DiffReview sets data-scrolling). */
+.diff-review-scroll-host > [data-transcript-scrollbar] {
+  transition: opacity 150ms;
 }
-.diff-review-scroll:is(:hover, [data-scrolling]) {
-  scrollbar-color: var(--diff-review-scrollbar-thumb) transparent;
-}
-.diff-review-scroll::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-.diff-review-scroll::-webkit-scrollbar-track,
-.diff-review-scroll::-webkit-scrollbar-corner {
-  background: transparent;
-}
-.diff-review-scroll::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
-  border-radius: 9999px;
-  background-clip: content-box;
-  background-color: transparent;
-}
-.diff-review-scroll:is(:hover, [data-scrolling])::-webkit-scrollbar-thumb {
-  background-color: var(--diff-review-scrollbar-thumb);
+.diff-review-scroll-host:not(:hover):not(:has(> .diff-review-scroll[data-scrolling]))
+  > [data-transcript-scrollbar] {
+  opacity: 0;
 }
 
 /* The virtualized transcript holds its own read position across history

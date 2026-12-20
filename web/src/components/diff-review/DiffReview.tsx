@@ -66,6 +66,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { cn } from "@/lib/utils";
+import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { useRememberedPaneWidth } from "@/hooks/useRememberedPaneWidth";
 import {
   codeFontFamilyForEditor,
@@ -1679,6 +1680,12 @@ export function DiffReview<A = undefined>({
     [],
   );
   const scrollbarHideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // The chat's overlay scrollbar stands in for the native one, so no gutter is reserved.
+  const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
+  const overlayScroller = useMemo(
+    () => (scrollElement ? { el: scrollElement, stopScroll: () => undefined } : null),
+    [scrollElement],
+  );
   useEffect(() => () => clearTimeout(scrollbarHideTimer.current), []);
   const { onScroll: onTextLayerScroll } = textLayer;
   const handleScroll = useCallback(
@@ -2479,27 +2486,26 @@ export function DiffReview<A = undefined>({
   };
 
   const codeView = (
-    <CodeView
-      ref={viewer}
-      items={items}
-      options={options}
-      className="diff-review-scroll h-full"
-      style={{
-        width: "100%",
-        height: "100%",
-        overflowY: "scroll",
-        scrollbarGutter: "stable",
-      }}
-      disableWorkerPool={workers.kind === "none"}
-      renderHeaderPrefix={renderHeaderPrefix}
-      renderHeaderFilenameSuffix={renderHeaderFilenameSuffix}
-      renderHeaderMetadata={renderHeaderMetadata}
-      renderAnnotation={renderAnnotation}
-      renderGutterUtility={renderGutterUtility}
-      renderCodeViewFooter={renderFooter}
-      selectedLines={selectedLines}
-      onScroll={handleScroll}
-    />
+    <div className="diff-review-scroll-host relative h-full">
+      <CodeView
+        ref={viewer}
+        containerRef={setScrollElement}
+        items={items}
+        options={options}
+        className="diff-review-scroll transcript-hide-native-scrollbar h-full"
+        style={{ width: "100%", height: "100%", overflowY: "scroll" }}
+        disableWorkerPool={workers.kind === "none"}
+        renderHeaderPrefix={renderHeaderPrefix}
+        renderHeaderFilenameSuffix={renderHeaderFilenameSuffix}
+        renderHeaderMetadata={renderHeaderMetadata}
+        renderAnnotation={renderAnnotation}
+        renderGutterUtility={renderGutterUtility}
+        renderCodeViewFooter={renderFooter}
+        selectedLines={selectedLines}
+        onScroll={handleScroll}
+      />
+      <TranscriptScrollbar scroller={overlayScroller} topInset={4} />
+    </div>
   );
   let body;
   if (files.length === 0) {
