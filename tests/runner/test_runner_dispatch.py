@@ -2603,6 +2603,79 @@ def test_build_spawn_env_applies_model_override(
     assert unknown["OMNIGENT_CLIENT_SURFACE"] == "unknown"
 
 
+@pytest.mark.parametrize(
+    ("override", "wire_model"),
+    [("sonnet", "claude-sonnet-4-6"), ("vendor/unlisted-model", "vendor/unlisted-model")],
+    ids=["provider-alias", "unknown-concrete-id"],
+)
+async def test_copilot_model_override_reaches_the_sdk_as_the_providers_model_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str, wire_model: str
+) -> None:
+    """``/model <alias>`` on a compatible provider sends the concrete model id.
+
+    Drives the runner's spawn env and the turn request through the harness
+    adapter into the SDK session: the alias must resolve in the spawn env and
+    survive the per-turn override, while an id the provider does not alias is
+    sent unchanged.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.copilot_harness import _build_copilot_executor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload, TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+    from omnigent.spec.types import ProviderAuth
+    from tests.inner.test_copilot_executor import _ev, _install_fake_copilot
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    (tmp_path / "config.yaml").write_text(
+        "providers:\n"
+        "  router:\n"
+        "    kind: gateway\n"
+        "    anthropic:\n"
+        "      base_url: https://llm.example.com\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+        "      models:\n"
+        "        default: sonnet\n"
+        "        sonnet: claude-sonnet-4-6\n"
+        "    openai:\n"
+        "      base_url: https://llm.example.com/v1\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+    )
+    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="ok")]])
+    spec = AgentSpec(
+        spec_version=1,
+        name="x",
+        executor=ExecutorSpec(
+            type="omnigent", config={"harness": "copilot"}, auth=ProviderAuth(name="router")
+        ),
+    )
+    env = _build_spawn_env_from_spec(spec, "copilot", model_override=override)
+    assert env is not None
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    adapter = ExecutorAdapter(executor_factory=_build_copilot_executor, harness_label="Copilot")
+    ctx = TurnContext(
+        response_id="resp_alias", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+    monkeypatch.setattr(
+        ctx,
+        "evaluate_policy",
+        AsyncMock(return_value=PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")),
+    )
+    try:
+        await adapter.run_turn(
+            CreateResponseRequest(model="x", input="hi", model_override=override), ctx
+        )
+    finally:
+        await adapter.on_shutdown()
+    assert env["HARNESS_COPILOT_MODEL"] == wire_model
+    assert [kwargs["model"] for kwargs in state["create_kwargs"]] == [wire_model]
+
+
 def test_build_spawn_env_routes_hermes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The dispatch chain routes ``hermes`` to its builder.
 
