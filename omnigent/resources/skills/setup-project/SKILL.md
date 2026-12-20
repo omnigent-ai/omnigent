@@ -59,7 +59,8 @@ Add one optional **Workflow** question only when the project's purpose suggests
 the default stages don't fit. Give your proposed ordered stage names, each with
 one line of instructions, as the suggested answer. Otherwise keep the stages.
 Ask anything else only if the mandate can't be written without it. If the
-owner says "looks good", use your defaults. Don't ask the same question twice.
+owner says "looks good", use your defaults, including the proposed custom stages
+if you asked about Workflow. Don't ask the same question twice.
 
 ## 3. Propose the mandate
 

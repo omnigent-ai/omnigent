@@ -57,7 +57,7 @@ from omnigent.factory.router_source import require_router_source
 from omnigent.factory.runtime import collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
 from omnigent.factory.stage_edits import StageEdit, set_stages
-from omnigent.factory.stages import project_stages
+from omnigent.factory.stages import STAGE_EDIT_TICKET_MAX, project_stages
 from omnigent.factory.ticket_routes import (
     COMPLETED_SINCE_MAX,
     CommentCreate,
@@ -449,7 +449,9 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
 
 async def _set_stages(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, StageEdit)
-    return await to_thread_joined(set_stages, call.factory, call.caller, arguments)
+    return await to_thread_joined(
+        set_stages, call.factory, call.caller, arguments, conversation=call.conversation
+    )
 
 
 async def _link(call: _Call, arguments: BaseModel) -> Any:
@@ -788,7 +790,8 @@ TOOLS: tuple[_Tool, ...] = (
         "Replace this project's ordered stages (Editor). Read project_get first and "
         "send the full list, keeping existing ids where possible. For each removed stage "
         "that holds tickets, pass moves from its id to a remaining stage's id. "
-        "An edit can move at most 500 tickets. Unsent completion flags and outcomes are kept; "
+        f"An edit can move at most {STAGE_EDIT_TICKET_MAX} tickets. "
+        "Unsent completion flags and outcomes are kept; "
         "send outcome with is_complete to change end stages." + _SCOPE,
         StageEdit,
         _set_stages,

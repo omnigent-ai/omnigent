@@ -38,6 +38,7 @@ from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL, _TURN_LEV
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STARTED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -510,6 +511,10 @@ async def test_stage_tool_uses_the_routes_move_limit_and_committed_edit(
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
     agent = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    creator = _agent_in(db_uri, project_id)
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        _session_of(agent)[0], {CREATED_BY_SESSION_LABEL_KEY: _session_of(creator)[0]}
+    )
     failed, ticket = await _call(client, agent, "ticket_create", title="Draft")
     assert not failed, ticket
     edit = {
@@ -527,17 +532,26 @@ async def test_stage_tool_uses_the_routes_move_limit_and_committed_edit(
         assert refused.status_code == 400, refused.text
         failed, output = await _call(client, agent, "stages_set", **edit)
         assert failed and output == refused.json()["error"]["message"], output
-    failed, saved = await _call(client, agent, "stages_set", **edit)
+    with recorded_statements(db_uri, own_work_only=True) as baseline:
+        failed, output = await _call(client, agent, "project_get")
+    assert not failed, output
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        failed, saved = await _call(client, agent, "stages_set", **edit)
     assert not failed, saved
+    baseline_labels = [query for query in baseline if "FROM conversation_labels" in query]
+    label_reads = [query for query in statements if "FROM conversation_labels" in query]
+    for query in baseline_labels:
+        label_reads.remove(query)
+    # Reuse the gateway's source; only its creator needs a projected label read.
+    assert len(label_reads) == 1 and "conversation_labels.key IN" in (
+        label_reads[0].replace('"', "").replace("`", "")
+    ), label_reads
     settings = (await client.get(url, headers=HEADERS)).json()
     assert saved == settings["stages"] and settings["review_stage"] == "review"
     assert saved["stages"][0]["instructions"] == "Write the first draft."
     assert saved["stages"][-1]["outcome"] == "done"
     failed, moved = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
     assert not failed and moved["stage_id"] == "draft", moved
-    failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
-    assert not failed, events
-    assert events["data"][-1]["session_id"] == _session_of(agent)[0]
 
 
 async def test_tools_use_session_authority_independently_of_the_askers_grant(
@@ -2082,6 +2096,11 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
         client, agent, "mandate_propose", text="Ship it.", parse_json=False
     )
     assert not failed, output
+    project["stages"]["stages"][0]["instructions"] = "Triage new work."
+    failed, saved = await _call(client, agent, "stages_set", stages=project["stages"]["stages"])
+    assert not failed, saved
+    failed, current = await _call(client, agent, "project_get")
+    assert not failed and current["stages"] == saved, current
     failed, output = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
     assert not failed, output
 

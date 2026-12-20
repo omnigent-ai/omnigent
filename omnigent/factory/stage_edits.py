@@ -6,8 +6,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from omnigent.entities import Conversation
 from omnigent.factory.access import FactoryCaller, not_found
-from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, FactoryRuntime
 from omnigent.factory.stages import STAGES_MAX, Stage
 from omnigent.factory.tickets import require_level
 from omnigent.server.auth import LEVEL_EDIT
@@ -22,10 +23,21 @@ class StageEdit(BaseModel):
     moves: dict[str, str] = Field(default_factory=dict, max_length=STAGES_MAX)
 
 
-def set_stages(factory: FactoryRuntime, caller: FactoryCaller, body: StageEdit) -> dict[str, Any]:
+def set_stages(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    body: StageEdit,
+    *,
+    conversation: Conversation | None = None,
+) -> dict[str, Any]:
     """Replace stages as an Editor, collecting push-only events for moved tickets."""
     require_level(caller, LEVEL_EDIT)
-    factory.require_coordination(caller.source_session_id, "Editing stages")
+    factory.require_coordination(
+        caller.source_session_id,
+        "Editing stages",
+        label_keys=COORDINATION_LABEL_KEYS if conversation is not None else None,
+        conversation=conversation,
+    )
     recorded: list[Any] = []
     stages = factory.settings.update_stages(
         caller.project.id,
