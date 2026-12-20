@@ -409,8 +409,76 @@ def test_reviewer_approval_retains_the_manager_authors_level_cap(
     assert factory.tickets.list_events(project, ticket).items == events
 
 
-def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
-    """A routed question persists its audience and clears only through its recipient's reply."""
+@pytest.mark.parametrize("value", ["", " \t "])
+@pytest.mark.parametrize("write", ["create", "update"])
+def test_agent_ask_needs_a_question(
+    board: tuple[FactoryRuntime, str], db_uri: str, value: str, write: str
+) -> None:
+    # Empty explicit agent asks fail before changing labels or recording activity.
+    from omnigent.errors import ErrorCode
+
+    factory, project = board
+    ticket = tickets.create_ticket(factory, _caller(board, EDITOR), title="Confirm wording")["id"]
+    role = identities.create_identity(factory, _caller(board, OWNER), name="Writer")["id"]
+    agent = _caller(board, OWNER, _working_as(db_uri, project, role))
+    before = tickets.get_ticket(factory, agent, ticket)
+    events = tickets.list_events(factory, agent, ticket)
+    with pytest.raises(OmnigentError) as error:
+        if write == "create":
+            tickets.create_ticket(
+                factory,
+                agent,
+                title="Confirm wording",
+                labels=[{"key": "needs-human", "value": value}],
+            )
+        else:
+            tickets.update_ticket(
+                factory, agent, ticket, add_labels=[{"key": "needs-human", "value": value}]
+            )
+    assert error.value.code == ErrorCode.INVALID_INPUT
+    assert str(error.value) == (
+        "A needs-human ask needs the exact question: put it in `comment`, "
+        "with an @mention of the person who decides."
+    )
+    assert tickets.get_ticket(factory, agent, ticket) == before
+    assert tickets.list_events(factory, agent, ticket) == events
+
+
+def test_person_can_add_a_bare_ask(board: tuple[FactoryRuntime, str]) -> None:
+    # The web label editor's human-authored bare ask remains compatible.
+    factory, _project = board
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(factory, owner, title="Confirm wording")["id"]
+    raised = tickets.update_ticket(factory, owner, ticket, add_labels=[{"key": "needs-human"}])
+    assert raised["ask"]["question"] is None
+    assert raised["ask"]["responders"] == []
+
+
+@pytest.mark.parametrize("write", ["create", "update"])
+def test_agent_can_raise_a_bare_sign_off_ask(
+    board: tuple[FactoryRuntime, str], db_uri: str, write: str
+) -> None:
+    # Policy-routed sign-off asks need no question on either write path.
+    factory, project = board
+    owner = _caller(board, OWNER)
+    role = identities.create_identity(factory, owner, name="Writer")["id"]
+    agent = _caller(board, OWNER, _working_as(db_uri, project, role))
+    labels = [{"key": "risk", "value": "Review the rollout"}]
+    if write == "create":
+        raised = tickets.create_ticket(
+            factory, agent, title="Review rollout", labels=[*labels, {"key": "needs-human"}]
+        )
+    else:
+        ticket = tickets.create_ticket(factory, owner, title="Review rollout", labels=labels)["id"]
+        raised = tickets.update_ticket(factory, agent, ticket, add_labels=[{"key": "needs-human"}])
+    assert raised["ask"]["question"] is None
+    assert raised["ask"]["reason"] == "risk-ok"
+    assert raised["ask"]["responders"] == [OWNER, MANAGER]
+
+
+def test_routed_ask_journey(board: tuple[FactoryRuntime, str], db_uri: str) -> None:
+    """A routed question persists its audience and clears only through its recipient's reply,
+    and answering it leaves unrelated approvals in place."""
     from omnigent.factory.work_rules import default_work_rules
 
     factory, _project = board
@@ -419,9 +487,13 @@ def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
     )
     editor, owner = _caller(board, EDITOR), _caller(board, OWNER)
     ticket = tickets.create_ticket(factory, editor, title="Confirm the wording")["id"]
+    approvals = [{"key": "approved", "value": "a" * 40}, {"key": "risk-ok", "value": ""}]
+    tickets.update_ticket(factory, owner, ticket, add_labels=approvals)
+    role = identities.create_identity(factory, owner, name="Writer")["id"]
+    agent = _caller(board, OWNER, _working_as(db_uri, _project, role))
     raised = tickets.update_ticket(
         factory,
-        owner,
+        agent,
         ticket,
         add_labels=[{"key": "needs-human"}],
         comment="@Editor which wording?",
@@ -437,6 +509,7 @@ def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
     answered = tickets.comment_on_ticket(factory, editor, ticket, text="Use the first version")
     assert answered["ticket"]["ask"] is None
     assert "needs-human" not in {label["key"] for label in answered["ticket"]["labels"]}
+    assert answered["ticket"]["labels"] == approvals
     events = tickets.list_events(factory, editor, ticket)["data"]
     assert events[-2]["payload"]["cleared_by"] == "comment"
     # An unclassified ticket's landing advice must not hold an answered sign-off ask open.
@@ -445,6 +518,7 @@ def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
         owner,
         ticket,
         add_labels=[{"key": "risk", "value": "Check rollout"}, {"key": "needs-human"}],
+        remove_labels=["risk-ok"],
         comment="risk approval please",
     )
     assert raised["ask"]["reason"] == "risk-ok"

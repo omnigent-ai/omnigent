@@ -127,7 +127,7 @@ function registerMacChromeViewerIpc(
     for (const [viewer, shows] of openViewers) {
       if (shows.server === server && shows.sessionId === sessionId) {
         viewer.notice(
-          `${site} didn't load: in a tab the agent has used, pages on private or local addresses are blocked.`,
+          `${site} didn't load: in a tab the agent has used, pages on private network addresses are blocked.`,
         );
       }
     }
@@ -303,9 +303,12 @@ function registerMacChromeViewerIpc(
     try {
       const owner = ownerFor(event, args);
       return await profileWork(owner, async () => {
-        await signInOf(owner).cancel();
+        const signIn = signInOf(owner);
+        await signIn.cancel();
         closeViewers(owner, VIEWER_CLOSE.failed, "The browser was reset");
-        return resetMacChromeProfile(owner);
+        const result = await resetMacChromeProfile(owner);
+        if (result.status === "ok") signIn.forgetCompletion();
+        return result;
       });
     } catch (error) {
       return errorResult(error);

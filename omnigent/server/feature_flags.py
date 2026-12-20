@@ -28,7 +28,6 @@ _RETIRED_FEATURES = frozenset(
         "floating_panes",
         "gadgets",
         "sidebar_saved_views",
-        "sidebar_windowed_rows",
     }
 )
 
@@ -69,6 +68,7 @@ class Feature(StrEnum):
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
+    SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
@@ -489,6 +489,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
+        feature=Feature.SIDEBAR_WINDOWED_ROWS,
+        description="Mount only the sidebar session rows near the viewport",
+        owner="web",
+        # On by default; remove the flag and its off path in 0.29.0.
+        review_by_release="0.29.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
         description="Default the sidebar owner filter to All when no choice is saved",
         owner="web",
@@ -631,8 +639,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     # Sessions created while chrome_browser is on are stamped, and only they can use Mac
     # Chrome. Others' input to a stamped tree is marked whether or not the flag is on, so it
     # can be turned off and on again; sessions from before it was on use the embedded browser.
-    # Known gap, live wherever it's on until the server-only provenance table lands: the
-    # stamp is a label that older servers' label PATCH and agent bundles can forge.
+    # The tracked stamp is a .v2 label key, so stamps forged under the first key, which older
+    # servers let clients write, don't count; only the mixed-fleet rollout window remains.
     FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
         description="Show a Chrome running on the session's host live in the workspace",

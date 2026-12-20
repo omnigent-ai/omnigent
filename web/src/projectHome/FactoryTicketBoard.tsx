@@ -888,7 +888,7 @@ function FactoryProjectHome({
                         ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
                         ["board", "Board", PanelsTopLeftIcon],
                         ["summary", "Summary", AlignLeftIcon],
-                        ["rules", "Rules", ScrollTextIcon],
+                        ["rules", "Config", ScrollTextIcon],
                       ] as const
                     ).map(([view, label, Icon]) => (
                       <Link
@@ -946,7 +946,6 @@ function FactoryProjectHome({
                     key={projectId}
                     projectId={projectId}
                     permissionLevel={level}
-                    owner={owner}
                     active={summaryOpen && mainAreaVisible}
                   />
                 ) : null

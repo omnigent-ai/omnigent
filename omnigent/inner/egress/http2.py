@@ -15,16 +15,13 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
-import h2.config
-import h2.connection
-import h2.errors
-import h2.events
-import h2.exceptions
-import h2.settings
-
 from omnigent.inner.egress.rules import EgressRule, check_request, is_dns_safe_host
+
+if TYPE_CHECKING:
+    import h2.connection
 
 logger = logging.getLogger(__name__)
 
@@ -551,6 +548,13 @@ async def forward_http2_tunnel(
     rewrite_auth: AuthHeaderRewriter,
 ) -> None:
     """Terminate inbound HTTP/2, enforce L7 rules per stream, and relay upstream."""
+    import h2.config
+    import h2.connection
+    import h2.errors
+    import h2.events
+    import h2.exceptions
+    import h2.settings
+
     client_h2 = h2.connection.H2Connection(
         config=h2.config.H2Configuration(client_side=False, header_encoding=None)
     )

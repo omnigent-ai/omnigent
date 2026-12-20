@@ -54,9 +54,10 @@ from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY, tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.router_source import require_router_source
-from omnigent.factory.runtime import collect_ticket_writes
+from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
-from omnigent.factory.stages import project_stages
+from omnigent.factory.stage_edits import StageEdit, set_stages
+from omnigent.factory.stages import STAGE_EDIT_TICKET_MAX, project_stages
 from omnigent.factory.ticket_routes import (
     COMPLETED_SINCE_MAX,
     CommentCreate,
@@ -368,11 +369,18 @@ def _write_receipt(result: Any) -> Any:
     return {key: result[key] for key in _RECEIPT_TICKET_KEYS}
 
 
-def _receipted(action: Callable[..., Any], *names: str) -> _Run:
+def _receipted(action: Callable[..., Any], *names: str, include_ask: bool = False) -> _Run:
     run = _in_thread(action, *names)
 
     async def receipt(call: _Call, arguments: BaseModel) -> Any:
-        return _write_receipt(await run(call, arguments))
+        result = await run(call, arguments)
+        written = _write_receipt(result)
+        if include_ask:
+            ask = result["ask"]
+            written["ask"] = (
+                {key: ask[key] for key in ("reason", "responders")} if ask is not None else None
+            )
+        return written
 
     return receipt
 
@@ -437,6 +445,16 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         if rules.error:
             result["work_rules_error"] = rules.error
     return result
+
+
+async def _set_stages(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, StageEdit)
+
+    def edit() -> dict[str, Any]:
+        with call.factory.bounded_session_reads(COORDINATION_LABEL_KEYS):
+            return set_stages(call.factory, call.caller, arguments, conversation=call.conversation)
+
+    return await to_thread_joined(edit)
 
 
 async def _link(call: _Call, arguments: BaseModel) -> Any:
@@ -771,6 +789,17 @@ TOOLS: tuple[_Tool, ...] = (
         _project,
     ),
     _Tool(
+        "stages_set",
+        "Replace this project's ordered stages (Editor). Read project_get first and "
+        "send the full list, keeping existing ids where possible. For each removed stage "
+        "that holds tickets, pass moves from its id to a remaining stage's id. "
+        f"An edit can move at most {STAGE_EDIT_TICKET_MAX} tickets. "
+        "Unsent completion flags and outcomes are kept; "
+        "send outcome with is_complete to change end stages." + _SCOPE,
+        StageEdit,
+        _set_stages,
+    ),
+    _Tool(
         "ticket_list",
         "List the project's tickets, newest first, optionally in one stage. Pass "
         "next_cursor as after for the next page. With completed_since (Unix seconds), "
@@ -842,14 +871,18 @@ TOOLS: tuple[_Tool, ...] = (
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
         "owner or a current project Reviewer using its own uncapped Manager authority. "
+        "To ask a person, add needs-human with the exact question in comment and an "
+        "@mention of who decides; a plain comment raises no ask. "
         "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
-        "title, stage_id, labels and last_position. ticket_get reads the whole ticket." + _SCOPE,
+        "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
+        "ticket_get reads the whole ticket." + _SCOPE,
         _TicketUpdate,
-        _receipted(tickets.update_ticket, "ticket_id"),
+        _receipted(tickets.update_ticket, "ticket_id", include_ask=True),
     ),
     _Tool(
         "ticket_comment",
-        "Comment on a ticket, listing any pull requests it reports as outputs. A final "
+        "Comment on a ticket, listing any pull requests it reports as outputs; it never "
+        "raises an ask. A final "
         "update, for the human, needs Editor and a ticket in one of its end stages. "
         "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
         "last_position, and the comment's id, position and kind. ticket_get reads the whole "

@@ -68,7 +68,7 @@ def require_open(factory: FactoryRuntime) -> None:
 #: A filing refusal the caller can act on, given once its user already has access to both projects.
 NOT_A_BOARD_READER = (
     "The target project doesn't list this project in its board readers, so this project "
-    "can't file there. The target project's owner can add it under Rules, Board readers."
+    "can't file there. The target project's owner can add it in Config, under Ownership & access."
 )
 
 
@@ -132,7 +132,7 @@ def authorize_lead(
     own, target = preflight(factory, source, target_id)
     # Re-read the session: a cached tool conversation may predate a role rollover.
     store = factory.conversation_store
-    current = store.get_conversation(source.id) if store is not None else None
+    current = factory.session_conversation(source.id) if store is not None else None
     if current is None or current.project_id != own.id or current.archived:
         raise _refused()
     user_id = (actor or {}).get("run_as") or None

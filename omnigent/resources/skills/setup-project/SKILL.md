@@ -19,10 +19,10 @@ a small team of roles to do the work. Draft both with them.
   the role that reviews with `omnigent_factory__reviewer_set`. The owner can
   edit any role afterwards.
 
-Never edit the project's settings, and never accept the proposal for the
-owner. The one exception is the Home tab: when your guidance has a Home space
-section, you link the overview Space it has you build with
-`omnigent_factory__home_space_set`, and don't ask the owner to. Never rename,
+Never accept the proposal for the owner. Never edit the project's settings
+except for the stages the owner confirms below and the Home tab: when your
+guidance has a Home space section, you link the overview Space it has you build
+with `omnigent_factory__home_space_set`, and don't ask the owner to. Never rename,
 rewrite or retire a role the owner already has unless they ask. Creating roles is yours, including one meant to review, and so is
 marking that role as the project's reviewer, once, on a new project. Changing
 the reviewers after that, marking the router, and retiring roles are the
@@ -55,8 +55,12 @@ the owner can reply "looks good" or change only one answer:
 3. **Review:** how work is checked before it lands. For example: who reviews,
    what tests to run, and what needs a person's sign-off.
 
+Add one optional **Workflow** question only when the project's purpose suggests
+the default stages don't fit. Give your proposed ordered stage names, each with
+one line of instructions, as the suggested answer. Otherwise keep the stages.
 Ask anything else only if the mandate can't be written without it. If the
-owner says "looks good", use your defaults. Don't ask the same question twice.
+owner says "looks good", use your defaults, including the proposed custom stages
+if you asked about Workflow. Don't ask the same question twice.
 
 ## 3. Propose the mandate
 
@@ -95,10 +99,17 @@ change, with its name and a line on what it does, so the owner can reply
 and "Orchestrator" are taken. Don't ask again; if they say "looks good", go
 ahead.
 
-## 5. Set up the team
+## 5. Set up the stages and team
 
-Once the owner agrees, set up exactly the roles they agreed to, yourself:
+Once the owner agrees, set up exactly the stages and roles they confirmed, yourself:
 
+- **Stages:** only after the owner confirms a custom workflow, call
+  `omnigent_factory__stages_set` with the full ordered list, keeping existing
+  ids where they fit. Give new stages stable ids and include each stage's
+  instructions. Use `moves` to send tickets from removed stages to remaining
+  ones. If a stage is for review, keep it active, with id `review` or
+  `code_review`, or name it exactly `Review` (any case), so reviewer routing
+  still finds it. Do not change the separate review-stage setting.
 - **Add** each new role, including one meant to review, with
   `omnigent_factory__identity_create`: its name, and complete instructions for
   what it owns and how it works with the rest of the team under the mandate.
@@ -120,15 +131,15 @@ Once the owner agrees, set up exactly the roles they agreed to, yourself:
 - Keep each role's id from the reply, or read them again with
   `omnigent_factory__identity_list`.
 
-If a team tool is missing or refuses, for example because it needs Manager
+If a stage or team tool is missing or refuses, for example because it needs Manager
 access, don't try another way. Note which changes you made and which you
 couldn't, for the summary. If a role's session doesn't start, for example
 because the project has no host or agent set, keep going; note that role and
 the reason the tool gave, for the summary.
 
-If the team you ended with differs from the roles the mandate's `## How we
-work` names, for example because the owner changed one or a role couldn't be
-added, propose a revised mandate that matches it, and keep the newest id.
+If the stages or team you ended with differ from what the mandate's `## How we
+work` names, for example because the owner changed one or a tool refused,
+propose a revised mandate that matches them, and keep the newest id.
 
 ## 6. End with the summary
 
@@ -190,6 +201,8 @@ went through, it has the `factory-mandate-proposal` block too.
    - if you set up the project's Home tab, one short line saying the project's
      overview is on it; nothing more about it, and nothing about your setup
      notes;
+   - if custom stages were confirmed, which workflow you set up or why the
+     tool refused;
    - the first step, after a bold **First step:**, such as the first piece of
      work to file.
 

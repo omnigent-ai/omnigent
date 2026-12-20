@@ -1274,9 +1274,40 @@ it.each([
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
   const server = serve();
+  const linkedPullRequest = "https://github.com/example/repo/pull/18551";
+  server.outputs.push({ url: linkedPullRequest });
+  server.events[0] = comment(
+    0,
+    `Review **#18551**, code \`#18551\`, escaped \\#18551 and [#18551](https://example.test/notes), plus [docs](https://example.test/guide). ${"Background detail. ".repeat(50)}\n\n[notes]: https://example.test/notes`,
+  );
+  server.events.push(comment(1, `${"文".repeat(597)}#18551${"文".repeat(300)}`));
   await resolveIdentity();
   const view = mount(<TicketView />);
   const region = await screen.findByRole("region", { name: server.ticket.title });
+  const [reference] = await screen.findAllByRole("link", { name: "#18551" });
+  expect(reference).toHaveAttribute("href", linkedPullRequest);
+  expect(reference.parentElement?.tagName).toBe("P");
+  expect(reference.parentElement).toHaveTextContent("plus docs.");
+  expect(screen.queryByRole("link", { name: "docs" })).toBeNull();
+  expect(reference.parentElement?.textContent?.match(/#18551/g)).toHaveLength(4);
+  expect(screen.getAllByRole("link", { name: "#18551" })).toHaveLength(1);
+  const partial = screen.getByText(/^文{597}/);
+  expect(partial).toHaveTextContent(/#18…$/);
+  expect(within(partial).queryByRole("link")).toBeNull();
+  const fold = within(reference.closest("p")!.parentElement!.parentElement!).getByRole("button", {
+    name: "Show more",
+  });
+  expect(fold).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(fold);
+  const expandedLinks = await screen.findAllByRole("link", { name: "#18551" });
+  expect(expandedLinks.map((link) => link.getAttribute("href"))).toEqual([
+    linkedPullRequest,
+    "https://example.test/notes",
+  ]);
+  expect(await screen.findByRole("link", { name: "docs" })).toHaveAttribute(
+    "href",
+    "https://example.test/guide",
+  );
   expect(
     within(region).getByText("sign-in", { selector: '[data-streamdown="strong"]' }),
   ).toBeVisible();

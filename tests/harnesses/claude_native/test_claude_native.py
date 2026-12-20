@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -1090,27 +1091,29 @@ def test_ucode_config_refreshes_live_models_and_builds_picker_options(
     assert "system.ai.claude-fable-5" in shown.routable_models
 
 
+@pytest.mark.parametrize("error_type", [OSError, KeyboardInterrupt])
 def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
     monkeypatch: pytest.MonkeyPatch,
+    error_type: type[BaseException],
 ) -> None:
     """Resolutions discover live; the picker's scope reuses a recent success, never a failure."""
     monkeypatch.setattr(
         "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
         lambda profile: SimpleNamespace(host="https://example.com", token="token"),
     )
-    answers: list[DatabricksClaudeCatalog | Exception] = [
+    answers: list[DatabricksClaudeCatalog | BaseException] = [
         DatabricksClaudeCatalog(
             families={"opus": "catalog-opus-a"}, model_ids=("catalog-opus-a",)
         ),
         DatabricksClaudeCatalog(
             families={"opus": "catalog-opus-b"}, model_ids=("catalog-opus-b",)
         ),
-        OSError("model listing unavailable"),
+        error_type("model listing unavailable"),
     ]
 
     def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
         answer = answers.pop(0)
-        if isinstance(answer, Exception):
+        if isinstance(answer, BaseException):
             raise answer
         return answer
 
@@ -1133,9 +1136,14 @@ def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
 
     remembered_at, _ = claude_native._live_claude_discovery[key]
     claude_native._live_claude_discovery[key] = (remembered_at - 301.0, newer)
-    with claude_native.reusing_live_claude_discovery(300.0), pytest.raises(OSError):
+    with claude_native.reusing_live_claude_discovery(300.0), pytest.raises(error_type):
         claude_native._live_claude_catalog(*key)
     assert claude_native._live_claude_discovery[key] == (remembered_at - 301.0, newer)
+    with claude_native.reusing_live_claude_discovery(600.0):
+        assert claude_native._live_claude_catalog(*key) is newer
+    if error_type is KeyboardInterrupt:
+        answers.append(first)
+        assert claude_native._live_claude_catalog(*key) is first
 
 
 def test_live_claude_catalog_keeps_each_profile_and_workspace_apart(
@@ -1569,12 +1577,33 @@ def test_picker_resolutions_keep_each_profiles_workspace_models_apart(
         assert _opus("profile-a") == "system.ai.claude-opus-c"
 
 
-def test_ucode_config_uses_cached_models_when_live_refresh_fails(
+@pytest.mark.parametrize(
+    "discovery_fails,recover,concurrent,blocked_owner",
+    [
+        pytest.param(True, False, False, False, id="failure"),
+        pytest.param(False, False, False, False, id="success"),
+        pytest.param(True, True, False, False, id="recovery"),
+        pytest.param(False, False, True, False, id="single-flight"),
+        pytest.param(False, False, True, True, id="blocked-owner"),
+    ],
+)
+def test_provider_config_marks_cached_models_stale_only_when_live_refresh_fails(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    discovery_fails: bool,
+    recover: bool,
+    concurrent: bool,
+    blocked_owner: bool,
 ) -> None:
-    """A network failure preserves the previously working ucode mapping."""
+    """Only a failed live refresh marks the workspace's model mapping stale."""
     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
+    from tests._helpers.providers import isolate_provider_resolution
 
+    config_home = isolate_provider_resolution(monkeypatch, tmp_path / "config")
+    (config_home / "config.yaml").write_text(
+        "providers:\n  workspace:\n    kind: databricks\n"
+        "    profile: test-profile\n    default: true\n"
+    )
     workspace_state = UcodeWorkspaceState(
         workspace_url="https://example.databricks.com",
         claude_models={"opus": "system.ai.claude-opus-4-8"},
@@ -1599,19 +1628,76 @@ def test_ucode_config_uses_cached_models_when_live_refresh_fails(
         lambda profile: SimpleNamespace(host="https://example.databricks.com", token="token"),
     )
 
-    def _fail(host: str, token: str) -> DatabricksClaudeCatalog:
-        raise httpx.ConnectError("offline")
+    now = 0.0
+    monkeypatch.setattr(claude_native.time, "monotonic", lambda: now)
+    if blocked_owner:
+        monkeypatch.setattr(claude_native, "_LIVE_DISCOVERY_WAIT_TIMEOUT_S", 0.01, raising=False)
+    requests: list[httpx.Request] = []
+    started, release = threading.Event(), threading.Event()
 
-    monkeypatch.setattr(
-        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
-        _fail,
-    )
+    def _send(_client: httpx.Client, request: httpx.Request, **_kwargs: Any) -> httpx.Response:
+        requests.append(request)
+        model = "system.ai.claude-opus-4-8"
+        if concurrent and len(requests) == 1:
+            started.set()
+            assert release.wait(5)
+        elif blocked_owner:
+            model = "system.ai.claude-opus-5"
+        if discovery_fails:
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(
+            200,
+            request=request,
+            json={"model_services": [{"name": model}]},
+        )
 
-    config = claude_native._ucode_config_for_profile("test-profile")
+    monkeypatch.setattr(httpx.Client, "send", _send)
+
+    if concurrent:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(claude_native.resolve_native_claude_config, spec=None)
+            assert started.wait(5)
+            second = pool.submit(claude_native.resolve_native_claude_config, spec=None)
+            try:
+                if blocked_owner:
+                    stale = second.result(timeout=1)
+                    assert stale is not None and stale.catalog_stale
+                    assert stale.model == "system.ai.claude-opus-4-8"
+                    assert len(requests) == 1
+                    now = 60.0
+                    recovered = claude_native.resolve_native_claude_config(spec=None)
+                    assert recovered is not None and not recovered.catalog_stale
+                    assert recovered.model == "system.ai.claude-opus-5"
+                else:
+                    with pytest.raises(TimeoutError):
+                        second.result(timeout=0.1)
+                    assert len(requests) == 1
+            finally:
+                release.set()
+            config = first.result()
+            if blocked_owner:
+                with claude_native.reusing_live_claude_discovery(300.0):
+                    assert claude_native.resolve_native_claude_config(spec=None) == recovered
+                assert len(requests) == 4
+            else:
+                assert second.result() == config
+    else:
+        config = claude_native.resolve_native_claude_config(spec=None)
 
     assert config is not None
+    assert config.catalog_stale is discovery_fails
     assert config.model == "system.ai.claude-opus-4-8"
     assert config.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-4-8"
+    if recover:
+        now = 59.0
+        assert claude_native.resolve_native_claude_config(spec=None) == config
+        assert len(requests) == 2
+        now = 60.0
+        discovery_fails = False
+        recovered = claude_native.resolve_native_claude_config(spec=None)
+        assert len(requests) == 4
+        assert recovered is not None and not recovered.catalog_stale
+        assert recovered.routable_models == ("system.ai.claude-opus-4-8",)
 
 
 def _stage_cached_models_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
