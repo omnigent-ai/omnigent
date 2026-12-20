@@ -124,4 +124,12 @@ describe("supportsEffortControl with a declared effort family", () => {
     ).toBe(false);
     expect(supportsEffortControl(null, "anthropic")).toBe(false);
   });
+
+  it("gives omp the in-chat effort dial like pi (a pi-coding-agent fork)", () => {
+    expect(supportsEffortControl({ labels: { "omnigent.wrapper": "omp-native-ui" } })).toBe(true);
+    // The family is ignored, exactly like the other labelled native wrappers.
+    expect(
+      supportsEffortControl({ labels: { "omnigent.wrapper": "omp-native-ui" } }, "anthropic"),
+    ).toBe(true);
+  });
 });
