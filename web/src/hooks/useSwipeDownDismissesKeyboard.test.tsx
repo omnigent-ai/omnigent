@@ -67,7 +67,7 @@ function drag(target: Element, { x = 100, y = 200, dx = 0, dy = 0, steps = 4, ho
 }
 
 /** Touch down at the first point, move through the rest, then lift; returns each move event. */
-function path(target: Element, points: Array<[number, number]>) {
+function path(target: Element, points: [number, number][]) {
   const [[x, y], ...rest] = points;
   touch(target, "touchstart", x, y, 0);
   const moves = rest.map(([moveX, moveY], index) =>

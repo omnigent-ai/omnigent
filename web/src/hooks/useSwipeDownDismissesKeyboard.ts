@@ -8,7 +8,10 @@ import { DRAG_TOUCH_SENSOR_OPTIONS } from "@/lib/dragSensorOptions";
 import { isTextEntry } from "@/lib/hotkeys";
 import { isIOSShell, onNativeKeyboardViewportChanged } from "@/lib/nativeBridge";
 
-import { getIOSNativeKeyboardInset, KEYBOARD_INSET_THRESHOLD_PX } from "./useIOSNativeKeyboardInset";
+import {
+  getIOSNativeKeyboardInset,
+  KEYBOARD_INSET_THRESHOLD_PX,
+} from "./useIOSNativeKeyboardInset";
 import { EDGE_EXCLUSION_PX } from "./useSidebarSwipeToOpen";
 import { isTouchClient } from "./useTouchClient";
 
