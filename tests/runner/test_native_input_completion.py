@@ -51,6 +51,15 @@ async def test_native_opener_waits_for_its_receipt_and_survives_steering():
     assert context is not None and context.opening_item_id == "a" * 32
     openers.observe("session", "codex_end", {"response_id": "codex_earlier", "status": "idle"})
     assert await openers.context("session") == context
+    openers.pane_status("session", "idle", same_id_resume=True)
+    assert openers.pane_status("session", "running", same_id_resume=True) == "codex_first"
+    assert await openers.context("session") == context
+    openers.pane_status("session", "idle")
+    # Claude's explicit same-response running frame can also restore its proof.
+    openers.observe(
+        "session", "native_status", {"status": "running", "response_id": "codex_first"}
+    )
+    assert await openers.context("session") == context
     openers.observe("session", "codex_end", {"response_id": "codex_first", "status": "idle"})
     assert await openers.context("session") is None
 
@@ -110,17 +119,20 @@ async def test_native_opener_waits_for_an_in_flight_native_status(response_id):
 
 
 @pytest.mark.asyncio
-async def test_native_opener_submitted_input_replaces_a_pane_placeholder():
+@pytest.mark.parametrize("pane_first", [False, True])
+async def test_native_opener_never_adopts_a_live_pane_turn(pane_first):
     openers = NativeTurnOpeners()
-    openers.pane_status("session", "running")
+    if pane_first:
+        openers.pane_status("session", "running")
     content = [{"type": "input_text", "text": "Open the submitted turn"}]
     openers.submit("session", "delivery", {"content": content, "user_authored": True})
     response_id = openers.pane_status("session", "running")
     receipt = {"content": content, "response_id": response_id, "persisted_item_id": "a" * 32}
-    assert openers.receipt_headers("session", receipt) == {"X-Omnigent-Turn-Id": response_id}
+    assert bool(openers.receipt_headers("session", receipt)) is not pane_first
     openers.observe("session", "native_receipt", receipt)
     context = await openers.context("session")
-    assert context is not None and context.opening_item_id == "a" * 32
+    assert (context is None) is pane_first
+    assert openers.owner_fallback("session") is pane_first
     openers.pane_status("session", "idle")
     assert openers.pane_status("session", "running") != response_id
     assert await openers.context("session") is None and openers.owner_fallback("session")

@@ -121,6 +121,7 @@ from omnigent.policies.types import (
     EvaluationContext,
     PolicyResult,
 )
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -10420,7 +10421,7 @@ async def _dispatch_session_event_to_runner_impl(
     native_terminal: _NativeTerminalCheck | None = None,
     factory: FactoryRuntime | None = None,
     sender_context: bool = False,
-    user_authored: bool = True,
+    user_authored: bool = False,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10483,6 +10484,8 @@ async def _dispatch_session_event_to_runner_impl(
         to the item when the forwarder mirrors it back (see
         :func:`_persist_external_conversation_item`).
     :param native_shell_authorized: Owner authorization for this shell delivery.
+    :param user_authored: Trusted person-input provenance from the entry point;
+        an attributed agent or automatic message still leaves this false.
     :param runner_router: Router used to resolve the runner for the
         native-terminal parent-wake forward when a sub-agent fails to
         boot (see :func:`_persist_native_terminal_failure`). ``None``
@@ -10787,17 +10790,18 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
-            # Native delivery bypasses the ordinary forwarder's actor recording.
+            # Native person inputs bypass the ordinary forwarder's actor recording.
             # Recheck Factory live before adding its per-input label write.
             if (
-                created_by is not None
+                user_authored
+                and created_by is not None
                 and factory is not None
                 and conv.project_id is not None
                 and factory.may_be_enabled()
                 and await asyncio.to_thread(factory.session_events_open, conv.project_id)
             ):
                 await _record_turn_actor(conversation_store, session_id, created_by)
-                if pending_id is not None and startup_input is None and user_authored:
+                if pending_id is not None and startup_input is None:
                     pending_inputs.mark_opener_eligible(session_id, pending_id)
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
@@ -16054,6 +16058,17 @@ async def _create_session_from_existing_agent(
                         file_store=file_store,
                         artifact_store=artifact_store,
                         created_by=_attribution_user(user_id),
+                        user_authored=(
+                            created_by is None
+                            and created_by_session_id is None
+                            and identity_source_session_id is None
+                            and role_session is None
+                            and created_by_scheduled_task_id is None
+                            and launched_by_scheduled_task_id is None
+                            and item.workflow_run_id is None
+                            and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+                            and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+                        ),
                         sender_context=sender_context,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),

@@ -5079,6 +5079,8 @@ def register_events_routes(
             has_mcp_servers=_has_mcp_servers,
             created_by=created_by,
             native_shell_authorized=native_shell_authorized,
+            user_authored=human_input
+            or (isinstance(request, StartupInputContext) and request.user_authored),
             runner_router=runner_router,
             native_terminal_ready=native_terminal_ready,
             agent_revision=mcp_selection_revision(_agent.bundle_location, conv.labels)

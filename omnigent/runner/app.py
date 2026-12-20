@@ -2700,7 +2700,11 @@ def create_runner_app(
                 background_agents = resource_registry.session_background_agents(session_id)
         event: dict[str, object] = {"type": "session.status", "status": wire_status}
         if session_id in native_factory_sessions and not inferred:
-            response_id = native_turn_openers.pane_status(session_id, status)
+            response_id = native_turn_openers.pane_status(
+                session_id,
+                status,
+                same_id_resume=_session_harness_name(session_id) == "codex-native",
+            )
             if response_id is not None:
                 event["response_id"] = response_id
         if background_agents:
@@ -8433,6 +8437,14 @@ def create_runner_app(
                 else None
             )
             try:
+                # Register before harness I/O: the pane can run before response.created.
+                if conv_id in native_factory_sessions and harness_name in {
+                    "claude-native",
+                    "codex-native",
+                }:
+                    native_turn_openers.submit(
+                        conv_id, uuid.uuid4().hex, _turn_message_bodies.get(conv_id, body)
+                    )
                 async with client.stream(
                     "POST",
                     f"/v1/sessions/{conv_id}/events",
@@ -8564,15 +8576,6 @@ def create_runner_app(
                                     if _response_id and conv_id:
                                         _resp_to_conv[_response_id] = conv_id
                                         _live_response_id[conv_id] = _response_id
-                                        if conv_id in native_factory_sessions and harness_name in {
-                                            "claude-native",
-                                            "codex-native",
-                                        }:
-                                            native_turn_openers.submit(
-                                                conv_id,
-                                                _response_id,
-                                                _turn_message_bodies.get(conv_id, body),
-                                            )
                                         turn_context = McpTurnContext.from_input(
                                             _response_id, turn_input_identity
                                         )
