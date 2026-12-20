@@ -1084,6 +1084,43 @@ def test_work_rules_settings_validation_grid(
     assert explicit and explicit["approvals"][0]["required"]
     store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
     assert configured["work_rules"]["approvals"] == explicit["approvals"]
+    # A full saved list still has room for the converted owner requirement.
+    full = [
+        {
+            "key": f"{index:032x}",
+            "name": f"Review {index}" if index else "Project owner confirmation",
+            "when": [{}],
+        }
+        for index in range(20)
+    ]
+    configured = {
+        "work_rules": {"format": 1, "kinds": saved_profiles},
+        "work_rules_approvals": full,
+    }
+    converted = project_work_rules(configured).document()
+    assert converted
+    assert [rule["key"] for rule in converted["approvals"][:-1]] == [rule["key"] for rule in full]
+    confirmation = converted["approvals"][-1]
+    assert confirmation["required"] and confirmation["enabled"]
+    assert "bug" in confirmation["when"][0]["kinds"]
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    assert configured["work_rules"]["approvals"] == converted["approvals"]
+    with pytest.raises(OmnigentError):
+        validate_work_rules(
+            {**template, "approvals": [*full, {"key": "approved", "name": "Extra", "when": [{}]}]}
+        )
+    # The old 11,967-character list fits, but extending owner-ok would overflow it.
+    for index, rule in enumerate(full):
+        rule.update(name=f"{index}" + "é" * 77, required=True)
+    full[0]["key"] = "owner-ok"
+    configured = {
+        "work_rules": {"format": 1, "kinds": saved_profiles},
+        "work_rules_approvals": full,
+    }
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    approvals = configured["work_rules"]["approvals"]
+    assert approvals[0]["key"] == "owner-ok" and len(approvals[0]["when"]) == 1
+    assert approvals[-1]["key"] == confirmation["key"]
     # A saved registry must not lose explicit decisions or acquire fresh defaults.
     previous = {
         "work_rules": {

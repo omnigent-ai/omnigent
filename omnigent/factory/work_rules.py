@@ -40,6 +40,8 @@ WORK_RULES_SETTING = "work_rules"
 _APPROVALS_KEY = "work_rules_approvals"
 RETIRED_KINDS_KEY = "work_rules_retired_kinds"
 WORK_RULES_MAX_KINDS = 32
+_MAX_APPROVALS = 20
+_OWNER_CONFIRMATION = hashlib.sha256(b"factory-saved-requester-restrictions").hexdigest()[:32]
 WORK_RULES_MAX_STORED = 12_000
 START_INSTRUCTIONS_MAX_BYTES = 512
 
@@ -85,11 +87,13 @@ def _distinct_approvals(rules: list[ApprovalRule]) -> list[ApprovalRule]:
             raise ValueError("give each approval a distinct name and key")
         names.add(name)
         keys.add(rule.key)
+    if len(rules) > _MAX_APPROVALS and _OWNER_CONFIRMATION not in keys:
+        raise ValueError("at most 20 approvals plus converted owner confirmation")
     return rules
 
 
 ApprovalList = Annotated[
-    list[ApprovalRule], Field(max_length=20), AfterValidator(_distinct_approvals)
+    list[ApprovalRule], Field(max_length=_MAX_APPROVALS + 1), AfterValidator(_distinct_approvals)
 ]
 
 
@@ -176,6 +180,24 @@ def _exceeds_storage_limit(part: object) -> bool:
     return len(json.dumps(part, separators=(",", ":"))) > WORK_RULES_MAX_STORED
 
 
+def _approvals_too_large(rules: list[ApprovalRule]) -> bool:
+    # Measure the original payload without the fixed timing and No-kind defaults.
+    regular = []
+    for rule in rules:
+        if rule.key == _OWNER_CONFIRMATION:
+            if _exceeds_storage_limit(rule.model_dump()):
+                return True
+            continue
+        data = rule.model_dump()
+        if rule.ask_at == "completion":
+            del data["ask_at"]
+        for condition in data["when"]:
+            if not condition["no_kind"]:
+                del condition["no_kind"]
+        regular.append(data)
+    return _exceeds_storage_limit(regular)
+
+
 def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
     """Validate a complete document, naming the field to repair on failure."""
     try:
@@ -190,9 +212,8 @@ def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
         ) from exc
     if not draft and any(not rule.key for rule in rules.approvals or ()):
         raise OmnigentError("Missing stored approval key", code=ErrorCode.INVALID_INPUT)
-    registry = rules.document()
-    approvals = registry.pop("approvals", None)
-    if _exceeds_storage_limit(registry) or _exceeds_storage_limit(approvals):
+    registry = rules.model_dump(exclude={"approvals"})
+    if _exceeds_storage_limit(registry) or _approvals_too_large(rules.approvals):
         raise OmnigentError(
             f"Invalid work_rules: shorten the registry or approval list to fit "
             f"{WORK_RULES_MAX_STORED} stored characters; non-ASCII text takes more room",
@@ -310,12 +331,22 @@ def _saved_profiles(stored: dict[str, Any], settings: Mapping[str, Any]) -> dict
             and len(owner_rule.when) + len(restrictions) <= 8
         ):
             owner_rule.when.extend(restrictions)
-        else:
+            if _approvals_too_large(approvals):
+                del owner_rule.when[-len(restrictions) :]
+            else:
+                restrictions = []
+        if restrictions:
             # Keep any separately configured commit rule and its decisions intact.
+            names = {rule.name.strip().casefold() for rule in approvals}
+            name = "Project owner confirmation"
+            suffix = 1
+            while name.casefold() in names:
+                suffix += 1
+                name = f"Project owner confirmation ({suffix})"
             approvals.append(
                 ApprovalRule(
-                    key=hashlib.sha256(b"factory-saved-requester-restrictions").hexdigest()[:32],
-                    name="Project owner confirmation",
+                    key=_OWNER_CONFIRMATION,
+                    name=name,
                     required=True,
                     when=restrictions,
                 )
