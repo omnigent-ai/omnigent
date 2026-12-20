@@ -56,6 +56,8 @@ interface ProgrammaticScroll {
   top: number;
 }
 
+const LEGACY_SEEK_PAGE_LIMIT = 30;
+
 function sameEntries(left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>) {
   return left.size === right.size && [...left].every(([key, value]) => right.get(key) === value);
 }
@@ -200,7 +202,12 @@ export function FactoryTicketActivity({
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
     programmaticScroll.current = { scroller, top: scroller.scrollTop };
   }, []);
-  useMarkSeen(projectId, ticketId, entries.at(-1)?.position, viewerId);
+  useMarkSeen(
+    projectId,
+    ticketId,
+    query.windowActive ? undefined : entries.at(-1)?.position,
+    viewerId,
+  );
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
     entries[0]?.position,
@@ -225,7 +232,13 @@ export function FactoryTicketActivity({
     (query.loadsOlder
       ? target >= entries[0].position
       : target <= entries[entries.length - 1].position);
+  const seekLimitReached =
+    target !== null &&
+    !reached &&
+    !query.windowActive &&
+    (query.data?.pages.length ?? 0) >= LEGACY_SEEK_PAGE_LIMIT;
   const seeking =
+    !seekLimitReached &&
     !query.windowActive &&
     target !== null &&
     !reached &&
@@ -276,7 +289,7 @@ export function FactoryTicketActivity({
           query={query}
           loadMore={loadEarlier}
           programmaticScroll={programmaticScroll}
-          automatic={!query.windowActive}
+          automatic={!query.windowActive && !seekLimitReached}
         />
       )}
       {!query.loadsOlder && query.oppositePage && (
@@ -296,7 +309,9 @@ export function FactoryTicketActivity({
         !query.isError &&
         !entries.some((entry) => entry.position === target) && (
           <p role="status" className="text-sm text-muted-foreground">
-            This activity item is unavailable.
+            {seekLimitReached && query.hasNextPage
+              ? `This activity item hasn’t loaded yet. Use Load ${query.loadsOlder ? "earlier" : "more"} activity to continue.`
+              : "This activity item is unavailable."}
           </p>
         )}
       <ol
@@ -348,7 +363,7 @@ export function FactoryTicketActivity({
           query={query}
           loadMore={query.fetchNextPage}
           programmaticScroll={programmaticScroll}
-          automatic={!query.windowActive}
+          automatic={!query.windowActive && !seekLimitReached}
         />
       )}
       {query.loadsOlder && query.oppositePage && (

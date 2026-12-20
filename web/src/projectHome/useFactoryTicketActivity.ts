@@ -6,6 +6,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import {
   factoryFilesUnsupported,
   factoryKeys,
@@ -108,9 +109,13 @@ export function useLoadedTicketEvents(
         ),
   );
   return useMemo(() => {
-    if (window?.pages.every((page) => page.trusted))
-      return window.pages.flatMap((page) => page.data);
     const entries = data?.pages.flatMap((page) => page.data) ?? [];
+    if (window?.pages.every((page) => page.trusted)) {
+      const merged = new Map(entries.map((event) => [event.position, event]));
+      for (const page of window.pages)
+        for (const event of page.data) merged.set(event.position, event);
+      return [...merged.values()].sort((left, right) => left.position - right.position);
+    }
     return loadsOlder ? entries.reverse() : entries;
   }, [data, loadsOlder, window]);
 }
@@ -187,6 +192,7 @@ export function useFactoryTicketActivity(
     staleTime: Infinity,
     refetchOnMount: false,
     refetchOnWindowFocus: false,
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const windowActive = needsWindow && window.data?.pages.every((page) => page.trusted) !== false;
   const latest =

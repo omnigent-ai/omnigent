@@ -3,7 +3,7 @@ import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
@@ -184,6 +184,7 @@ function serve({
     eventGate: null as Promise<void> | null,
     ignoreBeforePosition: false,
     repeatEventCursor: false,
+    eventStatus: null as number | null,
     outputs: [] as { url: string }[],
     statuses: null as TicketPullRequestRead[] | null,
     shares: [] as FactoryShare[],
@@ -375,6 +376,8 @@ function serve({
       const params = requestUrl.searchParams;
       state.eventQueries.push(new URLSearchParams(params));
       if (state.eventGate) await state.eventGate;
+      if (state.eventStatus !== null)
+        return json({ detail: "Activity unavailable" }, state.eventStatus);
       const descending = params.get("newest_first") === "true";
       const after = params.get("after");
       const since = params.get("since_position");
@@ -520,9 +523,10 @@ function mount(
   children: ReactNode,
   entry = `/projects/Payments?ticket=${TICKET_ID}`,
   info: ServerInfo = INFO,
+  queryOptions: { retry?: number; retryDelay?: number } = {},
 ) {
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    defaultOptions: { queries: { retry: false, ...queryOptions }, mutations: { retry: false } },
   });
   clients.push(client);
   return {
@@ -1604,6 +1608,7 @@ it.each([true, false])(
     await waitFor(() => expect(positions()).toHaveLength(100));
     fireEvent.click(screen.getByRole("button", { name: "Load more activity" }));
     await waitFor(() => expect(positions()).toHaveLength(150));
+    expect(server.seen).toBe(-1);
     const first = newestFirst ? 4 : 47;
     expect(positions()).toEqual(Array.from({ length: 150 }, (_, index) => first + index));
     expect(server.eventQueries.slice(1).map((params) => Object.fromEntries(params))).toEqual(
@@ -1624,6 +1629,7 @@ it.each([true, false])(
       ),
     );
     expect(server.eventQueries).toHaveLength(4);
+    await waitFor(() => expect(server.seen).toBe(newestFirst ? 240 : 49));
     fireEvent.click(screen.getByRole("button", { name: `Event ${loadedPosition}` }));
     await waitFor(() => expect(current(loadedPosition)).toHaveAttribute("aria-current", "true"));
     expect(server.eventQueries).toHaveLength(4);
@@ -1692,6 +1698,50 @@ it.each([true, false])(
     expect(document.querySelector('[aria-current="true"]')).toBeNull();
   },
 );
+
+it.each([403, 404])("does not retry a refused activity window (%s)", async (status) => {
+  const server = serve();
+  server.eventStatus = status;
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={null}
+    />,
+    "?event=100",
+    INFO,
+    { retry: 3, retryDelay: 0 },
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load activity.");
+  expect(server.eventQueries).toHaveLength(1);
+});
+
+it("caps automatic legacy seeking while keeping manual paging available", async () => {
+  const server = serve();
+  server.events = Array.from({ length: 34 }, (_, position) =>
+    comment(position, `Update ${position}`),
+  );
+  server.eventPageSize = 1;
+  server.ignoreBeforePosition = true;
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={null}
+    />,
+    "?event=0",
+  );
+  await screen.findByText(
+    "This activity item hasn’t loaded yet. Use Load earlier activity to continue.",
+  );
+  expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(30);
+  expect(server.eventQueries).toHaveLength(31);
+  const more = screen.getByRole("button", { name: "Load earlier activity" });
+  expect(more).toBeVisible();
+  fireEvent.click(more);
+  await waitFor(() => expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(31));
+  expect(server.eventQueries).toHaveLength(32);
+});
 
 it("falls back without overlapping entries when an older server ignores the older edge of a forward window", async () => {
   const server = serve();
@@ -1856,6 +1906,47 @@ it("shows an automatic board check as System, not as the project owner who autho
   expect(within(entry("1")).getByText("System")).toBeVisible();
   expect(within(entry("1")).queryByTestId("factory-avatar")).toBeNull();
   expect(within(entry("2")).getByTestId("factory-avatar")).toBeVisible();
+});
+
+it("keeps an already loaded full ask on the decision card after following an unrelated event link", async () => {
+  const server = serve();
+  const text = `${"Which release window should we use? ".repeat(15)}Keep the complete rollout context.`;
+  server.events = [
+    ...Array.from({ length: 499 }, (_, position) => comment(position, `Update ${position}`)),
+    { ...comment(499, text), payload: { text, audience: "human", ask: true } },
+    {
+      ...comment(500, ""),
+      kind: "ask",
+      payload: { reason: "question", question: text.slice(0, 500) },
+    },
+  ];
+  server.ticket = {
+    ...server.ticket,
+    last_position: 500,
+    ask: { reason: "question", question: text.slice(0, 500), responders: [OWNER], position: 500 },
+  };
+  await resolveIdentity();
+  mount(
+    <>
+      <Link to={`?ticket=${TICKET_ID}&event=120`}>Earlier context</Link>
+      <TicketView />
+    </>,
+  );
+  const card = await screen.findByRole("region", { name: "Question for you" });
+  await waitFor(() =>
+    expect(document.querySelector('[data-ticket-event-position="499"]')).toBeInTheDocument(),
+  );
+  fireEvent.click(within(card).getByRole("button", { name: "Show more" }));
+  expect(card).toHaveTextContent("Keep the complete rollout context.");
+  fireEvent.click(screen.getByRole("link", { name: "Earlier context" }));
+  await waitFor(() =>
+    expect(document.querySelector('[data-ticket-event-position="120"]')).toHaveAttribute(
+      "aria-current",
+      "true",
+    ),
+  );
+  expect(card).toHaveTextContent("Keep the complete rollout context.");
+  expect(card).not.toHaveTextContent("The rest of this question hasn’t loaded here.");
 });
 
 it("folds a long ask on its card, then jumps to and expands the whole comment", async () => {
