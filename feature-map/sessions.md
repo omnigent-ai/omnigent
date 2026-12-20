@@ -1388,7 +1388,11 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. For Factory projects recognized from loaded sessions, owned folders show the Lead and roles that need a response as flat session rows, using cached roster summaries for sessions outside the loaded pages. They update when another client requests or resolves input. Owned folders keep their own management actions; shared projects keep a read-only link and a separate expand control. Expansion is remembered
+per shared project. Its expand control toggles the session list without opening the
+project. Expanding a shared folder loads only the role roster, showing the Lead and
+roles that need a response without fetching session pages. Expand all opens owned
+folders only; Collapse all closes both owned and shared folders. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five

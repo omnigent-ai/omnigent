@@ -1,9 +1,36 @@
-import { type Query, queryOptions, useQueries, useQuery } from "@tanstack/react-query";
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import {
+  type Query,
+  replaceEqualDeep,
+  queryOptions,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import type { Conversation } from "@/hooks/useConversations";
-import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
+import { getSessionState } from "@/hooks/useSessionState";
+import {
+  factoryKeys,
+  LEAD_IDENTITY_ID,
+  type ProjectIdentity,
+  type IdentityPage,
+} from "@/lib/factoryApi";
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
 import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
+import { isOwnedByViewer } from "@/shell/sidebarNav";
 import { apiRoleId } from "./factoryTicketLabels";
 import { readFactorySettings, useFactoryFeature } from "./useFactoryProject";
 
@@ -28,11 +55,49 @@ function roleSettings(projectId: string) {
 
 function roleIdentities(projectId: string) {
   return queryOptions({
-    queryKey: factoryKeys.identities(projectId),
-    queryFn: ({ signal }) => listIdentities(projectId, { signal }),
+    ...factoryIdentitiesOptions(projectId),
     staleTime: 30_000,
     retry: false,
   });
+}
+
+function identitySessionAwaiting(session: ProjectIdentity["active_session"]) {
+  return (
+    session?.state === "waiting for approval" || (session?.pending_elicitations_count ?? 0) > 0
+  );
+}
+
+const factorySessionSummary = Symbol("factory session summary");
+
+export function isFactorySessionSummary(session: Conversation) {
+  return factorySessionSummary in session;
+}
+
+function identitySessionRow(
+  session: NonNullable<ProjectIdentity["active_session"]>,
+  projectId: string,
+  ownerId: string | null,
+): Conversation & { [factorySessionSummary]: true } {
+  return {
+    ...session,
+    status:
+      session.state === "running" || session.state === "waiting for approval"
+        ? "running"
+        : session.state === "error" || session.state === "failed"
+          ? "failed"
+          : "idle",
+    pending_elicitations_count:
+      session.state === "waiting for approval" && !session.blocked_on
+        ? Math.max(1, session.pending_elicitations_count)
+        : session.pending_elicitations_count,
+    object: "conversation",
+    [factorySessionSummary]: true,
+    created_at: session.updated_at,
+    project_id: projectId,
+    owner: ownerId,
+    permission_level: 1,
+    labels: {},
+  };
 }
 
 export function teamMembers(roles: ProjectIdentity[]) {
@@ -74,6 +139,92 @@ const sidebarObserver = {
   retryOnMount: false,
 };
 
+function useSidebarRosterSessionUpdates(
+  rosters: { projectId: string; roles: ProjectIdentity[] }[],
+) {
+  const client = useQueryClient();
+  const registerSummarySessions = useContext(SidebarDataContext)?.registerSummarySessions;
+  const watchKey = useId();
+  const rostersRef = useRef(rosters);
+  rostersRef.current = rosters;
+  const watchedIdsKey = [
+    ...new Set(
+      rosters.flatMap(({ roles }) =>
+        roles
+          .slice(0, 100)
+          .flatMap((role) =>
+            !role.retired && role.active_session ? [role.active_session.id] : [],
+          ),
+      ),
+    ),
+  ]
+    .sort()
+    .join(",");
+  const watchedIds = useMemo(
+    () => (watchedIdsKey ? watchedIdsKey.split(",") : []),
+    [watchedIdsKey],
+  );
+  useEffect(() => {
+    if (!watchedIds.length) return;
+    registerSummarySessions?.(watchKey, watchedIds);
+    return () => registerSummarySessions?.(watchKey, null);
+  }, [registerSummarySessions, watchKey, watchedIds]);
+  useEffect(() => {
+    if (!watchedIds.length) return;
+    const watched = new Set(watchedIds);
+    return sessionUpdatesSocket.subscribe((frame) => {
+      if (frame.type !== "snapshot" && frame.type !== "changed" && frame.type !== "removed") return;
+      const items = new Map(
+        frame.type === "removed"
+          ? []
+          : frame.items.filter((item) => watched.has(item.id)).map((item) => [item.id, item]),
+      );
+      const removed = new Set(frame.type === "removed" ? frame.ids : []);
+      if (!items.size && ![...removed].some((id) => watched.has(id))) return;
+      for (const { projectId, roles } of rostersRef.current) {
+        if (
+          !roles.some(
+            (role) =>
+              role.active_session &&
+              (items.has(role.active_session.id) || removed.has(role.active_session.id)),
+          )
+        )
+          continue;
+        const queryKey = factoryKeys.identities(projectId);
+        const previous = client.getQueryData<IdentityPage>(queryKey);
+        if (!previous) continue;
+        const updatedAt = client.getQueryState(queryKey)?.dataUpdatedAt;
+        const next = replaceEqualDeep(previous, {
+          ...previous,
+          data: previous.data.map((role) => {
+            const summary = role.active_session;
+            if (!summary || !watched.has(summary.id)) return role;
+            if (removed.has(summary.id)) return { ...role, active_session: null };
+            const item = items.get(summary.id);
+            if (!item) return role;
+            const row = { ...identitySessionRow(summary, projectId, null), ...item };
+            return {
+              ...role,
+              active_session: {
+                id: row.id,
+                title: row.title ?? null,
+                state:
+                  getSessionState(row)?.kind === "awaiting"
+                    ? "waiting for approval"
+                    : (row.status ?? "idle"),
+                pending_elicitations_count: row.pending_elicitations_count ?? 0,
+                blocked_on: row.blocked_on ?? null,
+                updated_at: row.updated_at,
+              },
+            };
+          }),
+        });
+        if (next !== previous) client.setQueryData(queryKey, next, { updatedAt });
+      }
+    });
+  }, [client, watchedIds]);
+}
+
 function sidebarTeamProjects(rows: Conversation[]) {
   const loaded = new Map(rows.map((row) => [row.id, row]));
   const labelled = new Set<string>();
@@ -93,8 +244,11 @@ function sidebarTeamProjects(rows: Conversation[]) {
 
 /** A missing parent can be a role outside the loaded pages. Look up its
  * roster only when a role label or cached settings already establish Factory. */
-export function useSidebarTeamSessions(rows: Conversation[]) {
-  const enabled = useFactoryFeature();
+export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | null = null) {
+  const flattenedRows = useRef(new WeakMap<Conversation, Conversation>());
+  const info = useServerInfo();
+  const available = useFactoryFeature();
+  const enabled = available && isFeatureEnabled(info, "factory");
   const { projects, labelled, missingHeads, loaded } = useMemo(
     () => sidebarTeamProjects(enabled ? rows : []),
     [enabled, rows],
@@ -121,15 +275,46 @@ export function useSidebarTeamSessions(rows: Conversation[]) {
     })),
     combine: (results) => results.map((result) => result.data?.data),
   });
+  useSidebarRosterSessionUpdates(
+    projects.flatMap((projectId, index) =>
+      settings[index] !== false && !refused.has(projectId) && rosters[index]
+        ? [{ projectId, roles: rosters[index] }]
+        : [],
+    ),
+  );
   return useMemo(() => {
     const hidden = new Set<string>();
+    const visible = new Set<string>();
+    const summaries = new Map<string, Conversation>();
     projects.forEach((id, index) => {
       if (settings[index] === false || refused.has(id)) return;
-      for (const role of teamMembers(rosters[index] ?? [])) {
+      for (const role of rosters[index] ?? []) {
         const sessionId = role.active_session_id;
         if (!sessionId) continue;
         const row = loaded.get(sessionId);
-        if (!row || row.project_id === id) hidden.add(sessionId);
+        if (row && row.project_id !== id) continue;
+        hidden.add(sessionId);
+        if (
+          !role.retired &&
+          (role.is_lead ||
+            role.id === LEAD_IDENTITY_ID ||
+            (row
+              ? getSessionState(row)?.kind === "awaiting"
+              : identitySessionAwaiting(role.active_session)))
+        ) {
+          visible.add(sessionId);
+          if (!row && role.active_session?.id === sessionId) {
+            const peer = rows.find(
+              (session) => session.project_id === id && isOwnedByViewer(session, viewerId),
+            );
+            if (peer)
+              summaries.set(sessionId, {
+                ...identitySessionRow(role.active_session, id, peer.owner ?? null),
+                permission_level: peer.permission_level,
+                labels: { "omnigent.project_identity_id": role.id },
+              });
+          }
+        }
       }
     });
     if (!hidden.size) return rows;
@@ -146,8 +331,73 @@ export function useSidebarTeamSessions(rows: Conversation[]) {
     for (const parent of hidden) {
       for (const child of children.get(parent) ?? []) hidden.add(child);
     }
-    return rows.filter((row) => !hidden.has(row.id));
-  }, [rows, projects, loaded, refused, rosters, settings]);
+    return [
+      ...rows.flatMap((row) => {
+        // Role rows stand alone even when their sessions share a family.
+        if (visible.has(row.id)) {
+          if (!row.family && !row.parent_session_id) return [row];
+          let flattened = flattenedRows.current.get(row);
+          if (!flattened) {
+            flattened = { ...row, family: undefined, parent_session_id: null };
+            flattenedRows.current.set(row, flattened);
+          }
+          return [flattened];
+        }
+        return hidden.has(row.id) ? [] : [row];
+      }),
+      ...summaries.values(),
+    ];
+  }, [rows, viewerId, projects, loaded, refused, rosters, settings]);
+}
+
+/** Shared folders read one roster only while expanded, without fetching sessions. */
+export function useSidebarSharedTeamSessions(
+  projectId: string | null,
+  expanded: boolean,
+  ownerId: string | null,
+  loadedSessions?: Conversation[],
+) {
+  const featureOn = useFactoryFeature();
+  const projects = useMemo(() => (projectId ? [projectId] : []), [projectId]);
+  const refused = useRefusedTeams(projects);
+  const canRead = featureOn && expanded && !!projectId && !refused.has(projectId);
+  const roster = useQuery({
+    ...roleIdentities(projectId ?? ""),
+    ...sidebarObserver,
+    enabled: canRead,
+  });
+  useSidebarRosterSessionUpdates(
+    canRead && !roster.isError && projectId ? [{ projectId, roles: roster.data?.data ?? [] }] : [],
+  );
+  const sessions = useMemo<Conversation[]>(() => {
+    if (!featureOn || !projectId || roster.isError || refused.has(projectId)) return [];
+    const loaded = new Map(
+      loadedSessions?.filter((row) => !isFactorySessionSummary(row)).map((row) => [row.id, row]),
+    );
+    const byId = new Map<string, Conversation>();
+    for (const role of roster.data?.data ?? []) {
+      const session =
+        loaded.get(role.active_session_id ?? "") ??
+        (role.active_session && identitySessionRow(role.active_session, projectId, ownerId ?? ""));
+      if (
+        role.retired ||
+        !session ||
+        (!role.is_lead &&
+          role.id !== LEAD_IDENTITY_ID &&
+          getSessionState(session)?.kind !== "awaiting")
+      )
+        continue;
+      byId.set(session.id, { ...session, family: undefined, parent_session_id: null });
+    }
+    return [...byId.values()];
+  }, [featureOn, projectId, ownerId, loadedSessions, roster.data, roster.isError, refused]);
+  return {
+    sessions,
+    isLoading: roster.isLoading,
+    isError: canRead && roster.isError,
+    isFetching: roster.isFetching,
+    refetch: roster.refetch,
+  };
 }
 
 export function useFactorySessionTeam({
@@ -184,12 +434,14 @@ export function useFactorySessionTeam({
   );
   const settings = useQuery({
     ...roleSettings(projectId ?? ""),
+    ...(sidebar ? sidebarObserver : {}),
     enabled: enabled && !cacheOnly && !(sidebar && settingsRefused),
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });
   const projectEnabled = enabled && !settingsRefused && settings.data?.enabled === true;
   const identities = useQuery({
     ...roleIdentities(projectId ?? ""),
+    ...(sidebar ? sidebarObserver : {}),
     enabled: projectEnabled && !cacheOnly && !(sidebar && identitiesRefused),
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });

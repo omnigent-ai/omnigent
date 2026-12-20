@@ -6244,7 +6244,9 @@ describe("Factory team session panel", () => {
     renderHome(true);
     await screen.findByTestId("factory-ticket-board");
     await waitFor(() =>
-      expect(recorded.some(({ path }) => path.endsWith("/identities?limit=100"))).toBe(true),
+      expect(
+        recorded.some(({ path }) => path.endsWith("/identities?limit=100&include_sessions=true")),
+      ).toBe(true),
     );
     expect(screen.queryByTestId("project-lead-button")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Lead chat/ })).not.toBeInTheDocument();
