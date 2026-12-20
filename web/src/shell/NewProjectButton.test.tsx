@@ -831,9 +831,13 @@ describe("NewProjectButton project repositories", () => {
     );
   });
 
-  it.each([false, true])(
-    "offers only catalog repositories and creates with the picked URL (Factory available: %s)",
-    async (factory) => {
+  it.each([
+    { factory: false, enabled: false },
+    { factory: true, enabled: false },
+    { factory: true, enabled: true },
+  ])(
+    "uses the catalog only with Factory on (available: $factory, enabled: $enabled)",
+    async ({ factory, enabled }) => {
       const catalogUrl = "https://github.com/example-org/catalog-repo";
       mocks.serverInfo = {
         ...projectServerInfo,
@@ -843,12 +847,34 @@ describe("NewProjectButton project repositories", () => {
         },
       };
       renderButton([laptop]);
+      if (factory && !enabled) fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
       nameProject("Garden");
       chooseRepositorySource();
       typeRepository(repoUrl, "dev");
       selectRunOn("Modal Sandbox");
-      expect(screen.queryByLabelText("Repository URL")).toBeNull();
-      expect(screen.queryByLabelText("Branch")).toBeNull();
+      if (enabled) {
+        expect(screen.queryByLabelText("Repository URL")).toBeNull();
+        expect(screen.queryByLabelText("Branch")).toBeNull();
+      } else {
+        expect(screen.getByLabelText("Repository URL")).toHaveValue(repoUrl);
+        expect(screen.getByLabelText("Branch")).toHaveValue("dev");
+        expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
+        fireEvent.click(screen.getByTestId("new-project-confirm"));
+        await waitFor(() =>
+          expect(mocks.createProject).toHaveBeenCalledWith(
+            {
+              name: "Garden",
+              config: {
+                host_id: "__sandbox__",
+                sandbox_provider: "modal",
+                repository: { url: repoUrl, branch: "dev" },
+              },
+            },
+            expect.any(Object),
+          ),
+        );
+        return;
+      }
       fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
       expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
         "Provider default",
@@ -860,7 +886,7 @@ describe("NewProjectButton project repositories", () => {
         expect(mocks.createProject).toHaveBeenCalledWith(
           {
             name: "Garden",
-            ...(factory ? { factoryEnabled: true } : {}),
+            ...(enabled ? { factoryEnabled: true } : {}),
             config: {
               host_id: "__sandbox__",
               sandbox_provider: "modal",
@@ -879,6 +905,7 @@ describe("NewProjectButton project repositories", () => {
     async (selected) => {
       mocks.serverInfo = {
         ...projectServerInfo,
+        features: { ...projectServerInfo.features, factory: true },
         sandbox_provider_capabilities: {
           modal: { repo_catalog: [{ name: "Example repo", url: repoUrl }] },
         },

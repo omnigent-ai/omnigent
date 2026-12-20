@@ -1482,7 +1482,10 @@ describe("ProjectSettingsDialog", () => {
         sandbox_provider: "modal",
         sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
       };
-      await openSettings({ host_id: "__sandbox__" });
+      await openSettings({
+        host_id: "__sandbox__",
+        repository: { url: catalog[0].url, branch: "dev" },
+      });
       expect(screen.queryByLabelText("Repository URL")).toBeNull();
       expect(screen.queryByLabelText(/Branch/)).toBeNull();
       fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
@@ -1492,6 +1495,7 @@ describe("ProjectSettingsDialog", () => {
         "runtime",
       ]);
       fireEvent.click(screen.getByRole("option", { name: "runtime" }));
+      expect(screen.queryByText(/checks out the default branch/)).toBeNull();
       fireEvent.click(screen.getByTestId("project-settings-save"));
       await waitFor(() =>
         expect(projectPatch).toHaveBeenCalledWith("p_1", {
@@ -1500,6 +1504,37 @@ describe("ProjectSettingsDialog", () => {
         }),
       );
     });
+
+    it.each([true, false])(
+      "preserves an unedited saved branch (supported repository: %s)",
+      async (supported) => {
+        factoryEnabledMock.value = true;
+        serverInfoMock.value = {
+          ...serverInfoMock.value,
+          sandbox_provider: "modal",
+          sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+        };
+        const repository = { url: supported ? catalog[0].url : repoUrl, branch: "dev" };
+        await openSettings({ host_id: "__sandbox__", repository });
+        const branchNote =
+          "Modal Sandbox checks out the default branch, so the saved branch dev isn't used.";
+        expect(screen.getByText(branchNote)).toBeVisible();
+        expect(screen.getByRole("combobox", { name: "Repository" })).toHaveAccessibleDescription(
+          supported
+            ? branchNote
+            : `Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host. ${branchNote}`,
+        );
+        fireEvent.click(screen.getByTestId("project-settings-worktree"));
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            host_id: "__sandbox__",
+            repository,
+            use_worktree: true,
+          }),
+        );
+      },
+    );
 
     it("clears the repository with Provider default", async () => {
       factoryEnabledMock.value = true;

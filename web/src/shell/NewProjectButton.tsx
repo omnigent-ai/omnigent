@@ -314,7 +314,8 @@ export const NewProjectButton = memo(function NewProjectButton({
     serverInfo !== "loading" && effectiveProvider
       ? (serverInfo.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
       : [];
-  const catalogMode = runsOnSandbox && repositoryCatalog.length > 0;
+  const catalogMode =
+    factoryAvailable && factoryEnabled && runsOnSandbox && repositoryCatalog.length > 0;
   const selectedRepository = repositories[0];
   const catalogRepository = repositoryCatalog.find((repo) =>
     isSandboxRepoInCatalog(selectedRepository?.url ?? "", [repo]),

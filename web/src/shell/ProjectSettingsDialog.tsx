@@ -347,7 +347,7 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
-    if (factoryEnabled && (repositoryEdited || (catalogMode && !unsupportedRepository))) {
+    if (factoryEnabled && repositoryEdited) {
       if (!catalogMode && repositories.length > 0 && pendingRepoUrl.trim() !== "") {
         setRepositoryProblem(
           sandboxRepoProblem(pendingRepoUrl, "")?.message ??
@@ -503,6 +503,15 @@ export function ProjectSettingsDialog({
   const repositoryEdited = catalogMode
     ? repositoryDraft.url !== (stored?.repository?.url ?? "")
     : repositoryChanged;
+  const unusedRepositoryBranch =
+    catalogMode && !repositoryEdited ? stored?.repository?.branch : undefined;
+  const repositoryDescription =
+    [
+      unsupportedRepository && !repositoryProblem && "project-settings-repo-note",
+      unusedRepositoryBranch && "project-settings-repo-branch-note",
+    ]
+      .filter(Boolean)
+      .join(" ") || undefined;
   const unsupportedRepositoryMessage = `${sandboxOptionLabel(effectiveProvider)} can't open this repository. Pick one above, or choose your own laptop or devbox under Host.`;
 
   return (
@@ -684,7 +693,11 @@ export function ProjectSettingsDialog({
                     }}
                     onOpenChange={onDropdownOpenChange}
                   >
-                    <SelectTrigger aria-label="Repository" className="w-full">
+                    <SelectTrigger
+                      aria-label="Repository"
+                      aria-describedby={repositoryDescription}
+                      className="w-full"
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -729,9 +742,19 @@ export function ProjectSettingsDialog({
               {unsupportedRepository && !repositoryProblem && (
                 <p
                   className="mt-1.5 text-sm text-muted-foreground"
+                  id="project-settings-repo-note"
                   data-testid="project-settings-repo-note"
                 >
                   {unsupportedRepositoryMessage}
+                </p>
+              )}
+              {unusedRepositoryBranch && (
+                <p
+                  id="project-settings-repo-branch-note"
+                  className="mt-1.5 text-sm text-muted-foreground"
+                >
+                  {sandboxOptionLabel(effectiveProvider)} checks out the default branch, so the
+                  saved branch {unusedRepositoryBranch} isn't used.
                 </p>
               )}
             </Field>
