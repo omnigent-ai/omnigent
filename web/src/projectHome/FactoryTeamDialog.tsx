@@ -340,7 +340,11 @@ export function FactoryTeamEditor({
         </div>
       )}
       {active && rulesRefusal && identities.isSuccess && (
-        <TeamRoutingSummary projectId={projectId} page={identities.data} />
+        <TeamRoutingSummary
+          projectId={projectId}
+          page={identities.data}
+          updatedAt={identities.dataUpdatedAt}
+        />
       )}
       {active && !accessDenied && identities.data !== undefined && (
         <div className="flex flex-col gap-4 @min-[36rem]/team:flex-row">
@@ -572,10 +576,25 @@ function useIdentityWriteState(projectId: string, identityId: string) {
 export const REVIEWER_HANDOFF_MISSING_MESSAGE = "Automatic review handoffs need a configured role.";
 const REVIEWER_EDIT_ACCESS_MESSAGE = "Only project owners and Managers can edit reviewers.";
 
-function TeamRoutingSummary({ projectId, page }: { projectId: string; page: IdentityPage }) {
+function TeamRoutingSummary({
+  projectId,
+  page,
+  updatedAt,
+}: {
+  projectId: string;
+  page: IdentityPage;
+  updatedAt: number;
+}) {
   const client = useQueryClient();
   const more = useInfiniteQuery({
-    queryKey: [...factoryKeys.identities(projectId), "routing-summary", page.next_cursor],
+    // Extra pages belong to one roster snapshot, even when the cursor is unchanged.
+    queryKey: [
+      ...factoryKeys.identities(projectId),
+      "routing-summary",
+      page.next_cursor,
+      updatedAt,
+    ],
+    gcTime: 0,
     enabled: false,
     initialPageParam: page.next_cursor,
     queryFn: ({ pageParam, signal }) => listIdentities(projectId, { after: pageParam, signal }),
@@ -587,7 +606,7 @@ function TeamRoutingSummary({ projectId, page }: { projectId: string; page: Iden
     if (refused) client.setQueryData(["factory", projectId, "rules-refused"], true);
   }, [refused, client, projectId]);
   if (refused) return null;
-  const extra = more.isError ? [] : (more.data?.pages.flatMap((item) => item.data) ?? []);
+  const extra = more.data?.pages.flatMap((item) => item.data) ?? [];
   const name = (id: string) => [...page.data, ...extra].find((role) => role.id === id)?.name ?? id;
   const reviewers =
     page.reviewer_identity_ids ??

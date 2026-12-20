@@ -12500,6 +12500,8 @@ describe("Config contents", () => {
         if (path === `${project}/identities`) {
           if (refused) return ["denial" in row ? row.denial! : 403, { detail: "Access refused" }];
           if (rolesUnavailable) return [503, { detail: "Temporarily unavailable" }];
+          if (url.searchParams.get("after") === "last")
+            return [200, { data: [], next_cursor: null }];
           const page = serveLead(method, path)![1] as { data: object[] };
           return [
             200,
@@ -12515,7 +12517,7 @@ describe("Config contents", () => {
                   : page.data,
               router_identity_id: "helper",
               ...(legacy ? {} : { reviewer_identity_ids: ["helper"] }),
-              next_cursor: editing || url.searchParams.has("after") ? null : "next",
+              next_cursor: editing ? null : url.searchParams.has("after") ? "last" : "next",
             },
           ];
         }
@@ -12707,17 +12709,23 @@ describe("Config contents", () => {
     if (scenario === "paging") {
       select("Agent teams");
       await screen.findByText(/Router: helper/);
+      fireEvent.click(screen.getByRole("button", { name: "Load more roles" }));
+      await screen.findByText("Router: Synthetic helper");
       rolesUnavailable = true;
       fireEvent.click(screen.getByRole("button", { name: "Load more roles" }));
       const retry = await screen.findByRole("button", { name: "Retry roles" });
+      expect(screen.getByText("Router: Synthetic helper")).toBeVisible();
       rolesUnavailable = false;
       fireEvent.click(retry);
-      await screen.findByText("Router: Synthetic helper");
+      await waitFor(() => expect(retry).not.toBeInTheDocument());
+      await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+      await screen.findByText("Router: helper");
       select("Ownership & access");
       fireEvent.click(await within(rules).findByRole("button", { name: "Load more access" }));
       await within(rules).findByText("Shared with 2 people.");
       for (const [segment, cursor, count] of [
-        ["/identities", "next", 2],
+        ["/identities", "next", 1],
+        ["/identities", "last", 2],
         ["/factory/shares", "access-next", 1],
       ] as const) {
         const pages = recorded
@@ -12768,7 +12776,7 @@ describe("Config contents", () => {
       setLevel(LEVEL_MANAGE);
       expect(await within(rules).findByRole("button", { name: "Share" })).toBeVisible();
       expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
-      await Promise.all([within(rules).findByText("Shared with 2 people.")]);
+      await within(rules).findByText("Shared with 2 people.");
       expect(ticketPanel().getByRole("textbox", { name: "Comment" })).toHaveValue(
         "Unsent Rules draft",
       );

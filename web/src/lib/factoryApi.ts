@@ -87,6 +87,7 @@ export interface FactorySettings {
   approval_defaults?: ApprovalRule[];
   work_rules?: FactoryWorkRules | null;
   work_rules_fingerprint?: string;
+  /** Present only for owners on servers supporting inline kind creation and removal. */
   custom_kind_ids?: string[];
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
