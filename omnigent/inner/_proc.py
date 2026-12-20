@@ -141,19 +141,28 @@ def spawn_kwargs() -> SpawnKwargs:
     return {"creationflags": _CREATE_NEW_PROCESS_GROUP}
 
 
-def pipe_supervised_command(command: str, *args: str) -> tuple[str, ...]:
+def pipe_supervised_command(
+    command: str,
+    *args: str,
+    discard_stderr: bool = False,
+) -> tuple[str, ...]:
     """Retain a POSIX group leader while descendants hold captured output pipes.
 
-    Use with ``spawn_kwargs()`` and captured stdout/stderr. The supervisor
-    inherits stdin, cwd and env, and buffers output until EOF, like communicate.
-    Windows retains direct execution and its existing tree-cleanup behavior.
+    Use with ``spawn_kwargs()`` and captured stdout/stderr. Pass
+    ``discard_stderr=True`` when the outer process sets ``stderr=DEVNULL`` so
+    background children that inherit stderr cannot keep the supervisor alive
+    after stdout reaches EOF. The supervisor inherits stdin, cwd and env, and
+    buffers output until EOF, like communicate. Windows retains direct execution
+    and its existing tree-cleanup behavior.
     """
     if not IS_POSIX:
         return (command, *args)
+    flags = ("--discard-stderr", "--") if discard_stderr else ("--",)
     return (
         sys.executable,
         "-I",
         str(Path(__file__).with_name("_pipe_supervisor.py")),
+        *flags,
         command,
         *args,
     )

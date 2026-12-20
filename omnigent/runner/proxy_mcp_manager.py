@@ -25,8 +25,9 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext, suppress
+from dataclasses import dataclass
 from time import monotonic
 from typing import cast
 
@@ -34,6 +35,7 @@ import httpx
 
 from omnigent.debug_logging import debug_event
 from omnigent.mcp_selection import mcp_service_path
+from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -145,6 +147,31 @@ def _json_object_list(value: object) -> list[_JsonObject]:
 _PROXY_RATE_LIMIT_BUDGET_S = 60.0
 
 
+@dataclass(frozen=True)
+class McpTurnContext:
+    """The response and persisted input that opened it, captured before dispatch."""
+
+    response_id: str
+    opening_item_id: str
+
+    @classmethod
+    def from_input(
+        cls, response_id: str | None, source: Mapping[str, object]
+    ) -> McpTurnContext | None:
+        """Leave turns without a persisted opener on the server's legacy fallback."""
+        item_id = input_attributes(source).get("persisted_item_id")
+        if not response_id or not isinstance(item_id, str):
+            return None
+        return cls(response_id, item_id)
+
+    def headers(self) -> dict[str, str]:
+        """Carry identifiers only; the server resolves and authorizes their author."""
+        return {
+            "X-Omnigent-Turn-Id": self.response_id,
+            "X-Omnigent-Turn-Item-Id": self.opening_item_id,
+        }
+
+
 class ProxyMcpManager:
     """Routes runner-side MCP calls through the Omnigent server MCP proxy endpoint.
 
@@ -169,6 +196,7 @@ class ProxyMcpManager:
         execution_registry: McpExecutionRegistry | None = None,
         reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         compaction_admission_guard: Callable[[], bool] | None = None,
+        turn_context: McpTurnContext | None = None,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -186,6 +214,7 @@ class ProxyMcpManager:
             reattachment without disturbing requests on the shared client.
         :param compaction_admission_guard: Check the originating request after policy
             evaluation, before a deferred self-compaction request is admitted.
+        :param turn_context: Immutable opening input identity, retained across retries.
         """
         self._session_id = session_id
         self._omnigent_client = ap_client
@@ -193,6 +222,7 @@ class ProxyMcpManager:
         self._execution_registry = execution_registry
         self._reattach_client_factory = reattach_client_factory
         self._compaction_admission_guard = compaction_admission_guard
+        self._turn_context = turn_context
         self._registry_services: set[str] = set()
 
     @property
@@ -401,6 +431,9 @@ class ProxyMcpManager:
         managed = bool(separator and service in self._registry_services)
         wire_name = upstream_name if managed else tool_name
         url = mcp_service_path(service) if managed else self._mcp_url
+        headers = self._turn_context.headers() if self._turn_context is not None else {}
+        if managed:
+            headers["X-Omnigent-Session-Id"] = self._session_id
 
         def _record_failure(
             exc: BaseException | None,
@@ -527,7 +560,7 @@ class ProxyMcpManager:
                         lambda client=request_client, body=payload: client.post(
                             url,
                             json=body,
-                            headers={"X-Omnigent-Session-Id": self._session_id} if managed else {},
+                            headers=headers,
                             # Short connect timeout still fails fast on an unreachable
                             # server; the read timeout covers ordinary proxy request
                             # hangs. Sub-agent dispatch returns an async handle

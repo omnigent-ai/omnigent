@@ -95,7 +95,7 @@ describe("KeyboardShortcutsList composer rows", () => {
     expect(keysFor("New line in message")).toEqual(["↵"]);
   });
 
-  it("does not advertise inactive composer chords in the mobile layout", () => {
+  it("advertises the ⌘↵ composer chords in the mobile layout", () => {
     const matchMedia = window.matchMedia;
     vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
       ...matchMedia(query),
@@ -103,8 +103,9 @@ describe("KeyboardShortcutsList composer rows", () => {
     }));
     render(<KeyboardShortcutsList />);
 
-    expect(screen.queryByText("Send message")).toBeNull();
-    expect(screen.queryByText("New line in message")).toBeNull();
+    // Plain Enter is a newline there and an attached keyboard's Mod+Enter sends.
+    expect(screen.getByText("Send message")).toBeDefined();
+    expect(screen.getByText("New line in message")).toBeDefined();
   });
 });
 
