@@ -50,7 +50,7 @@ import {
   type MetadataTransport,
   type ValidatorsInit,
 } from "./transport";
-import type { CatalogEntry, CatalogField } from "./types";
+import type { CatalogEntry, CatalogField, PullRequestMetadata } from "./types";
 
 export const CALLS_PER_READER_PER_MINUTE = 6;
 /** Per tab, where tabs can't elect a leader to share one window. */
@@ -131,6 +131,8 @@ interface TargetState {
   reviewsAskedAt?: number;
   /** A revalidation showed the requested reviewers change: someone may have reviewed. */
   reviewsDue?: boolean;
+  /** A review re-read that recorded nothing is retried no sooner than this. */
+  reviewsRetryAt?: number;
   coldTriedAt?: number;
   inFlight: boolean;
 }
@@ -240,6 +242,14 @@ const documentActivity = (): ActivitySource => {
     },
   };
 };
+
+/** Requested reviewers as a set: GitHub may list the same ones in another order. */
+function reviewerSet(reviewers: PullRequestMetadata["requestedReviewers"]): string | undefined {
+  return reviewers
+    ?.map(({ kind, login }) => `${kind}:${login.toLowerCase()}`)
+    .sort()
+    .join(",");
+}
 
 export class PullRequestMetadataScheduler {
   private readonly options: SchedulerOptions;
@@ -648,7 +658,9 @@ export class PullRequestMetadataScheduler {
     if (entry.data.state !== "OPEN") return null;
     if (!need.fields.some((field) => field === "reviews" || field === "reviewers")) return null;
     if (!this.serves(state, COLD_FILL_CAPABILITY, now)) return null;
-    if (state.reviewsDue || entry.setAt.reviews === undefined) return now;
+    if (state.reviewsDue || entry.setAt.reviews === undefined)
+      // A re-read that failed, was deferred or found nothing waits as any cold fill does.
+      return Math.max(now, state.reviewsRetryAt ?? now);
     state.reviewsAskedAt ??= now;
     const idle = this.activity.current().idleMs >= IDLE_AFTER_MS;
     return roundDue(state.reviewsAskedAt + REVIEWS_REFRESH_MS * (idle ? IDLE_FACTOR : 1));
@@ -812,7 +824,11 @@ export class PullRequestMetadataScheduler {
           const { init, sent: validators } = this.validators(state, entry, now);
           call.validators[state.target.url] = init;
           sent.set(state.target.url, validators);
-          if (init.readCi) state.ciAskedAt = now;
+          if (init.readCi) {
+            state.ciAskedAt = now;
+            // Owed until an answer records CI: a thrown call or a missing row leaves it owed.
+            state.ciOwed = true;
+          }
         }
       } else {
         for (const field of need?.fields ?? []) {
@@ -825,7 +841,8 @@ export class PullRequestMetadataScheduler {
     if (mode === "cold_fill")
       for (const state of batch) {
         state.reviewsAskedAt = now;
-        state.reviewsDue = false;
+        // Not again before then, unless the answer records the row.
+        state.reviewsRetryAt = now + COLD_RETRY_MS;
       }
     this.inFlight.add(key);
     let answer: unknown = null;
@@ -892,7 +909,7 @@ export class PullRequestMetadataScheduler {
           sentAt,
         );
       } else {
-        const reviewersBefore = JSON.stringify(
+        const reviewersBefore = reviewerSet(
           this.client.lookup(sessionId, githubHost, state.target.url)?.data.requestedReviewers,
         );
         const recorded = recordRevalidateRow(
@@ -908,13 +925,16 @@ export class PullRequestMetadataScheduler {
         outcome = recorded.outcome;
         // A deferred or failed CI read never stands for unchanged: the next one asks again.
         if (outcome === "recorded") state.ciOwed = recorded.ciOwed;
-        else if (sent.get(state.target.url)?.readCi) state.ciOwed = true;
-        const reviewersAfter = JSON.stringify(
+        const reviewersAfter = reviewerSet(
           this.client.lookup(sessionId, githubHost, state.target.url)?.data.requestedReviewers,
         );
         if (reviewersAfter !== reviewersBefore) state.reviewsDue = true;
       }
       outcomes.push(outcome);
+      if (mode === "cold_fill" && outcome === "recorded") {
+        state.reviewsDue = false;
+        state.reviewsRetryAt = undefined;
+      }
       if (outcome === "deferred") continue;
       state.askedAt = this.now();
       if (mode === "cold_fill") state.coldTriedAt = this.now();

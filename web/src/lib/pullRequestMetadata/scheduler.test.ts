@@ -528,6 +528,55 @@ describe("CI owed", () => {
     // Deferred, then two 304s with no CI: still owed each time. Read at last, then settled.
     expect(asks.slice(0, 5)).toEqual([true, true, true, true, false]);
   });
+
+  it.each([
+    [
+      "the call throws",
+      () => {
+        throw new Error("the host went away");
+      },
+    ],
+    [
+      "the answer leaves the row out",
+      () => ({
+        object: "list",
+        mode: "revalidate",
+        data: [],
+        pull_request_metadata: stamp(1000),
+      }),
+    ],
+  ])("is asked for again when %s", async (_name, first) => {
+    const transport = new FakeTransport();
+    transport.answer = (call, index) =>
+      index === 0
+        ? (first as (call: ListStatsCall) => unknown)(call)
+        : revalidation(
+            call,
+            1000 + 1000 * index,
+            () => ({ unchanged: true }),
+            () => ({ reason: "asked", read_at: 1001 + 1000 * index, state: "passing" }),
+          );
+    const { scheduler, client } = await tab({ transport });
+    client.recordRead(READER, URL, {
+      readAt: 500,
+      data: {
+        title: "Seeded",
+        state: "OPEN",
+        isDraft: false,
+        headSha: HEAD,
+        baseRef: "main",
+        ci: { rollup: "passing", headSha: HEAD, source: "graphql" },
+        updatedAt: Date.now(),
+      },
+      fields: ["title", "state", "refs", "ci", "updatedAt"],
+    });
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    await advance(DUE_STEP_MS + 60_000);
+
+    const asks = transport.calls.map(({ call }) => call.validators[URL].readCi);
+    expect(asks.slice(0, 2)).toEqual([true, true]);
+  });
 });
 
 describe("review states", () => {
@@ -537,7 +586,12 @@ describe("review states", () => {
     visibility: "visible" as const,
   };
 
-  async function shown(transport: FakeTransport) {
+  async function shown(
+    transport: FakeTransport,
+    requestedReviewers: { login: string; kind: "user" | "team" }[] = [
+      { login: "reviewer-user", kind: "user" },
+    ],
+  ) {
     const shownTab = await tab({ transport });
     shownTab.client.recordRead(READER, URL, {
       readAt: 500,
@@ -548,7 +602,7 @@ describe("review states", () => {
         headSha: HEAD,
         baseRef: "main",
         ci: { rollup: "passing", headSha: HEAD, source: "graphql" },
-        requestedReviewers: [{ login: "reviewer-user", kind: "user" }],
+        requestedReviewers,
         reviews: [],
         updatedAt: Date.now(),
       },
@@ -597,6 +651,77 @@ describe("review states", () => {
 
     expect(transport.calls[1]?.call.revalidate).toBe(false);
     expect(transport.calls[1]?.call.fields).toContain(PullRequestListField.REVIEWERS);
+  });
+
+  /** The first revalidation shows the reviewer reviewed; each later one is a 304. */
+  function reviewedThen(transport: FakeTransport, coldFill: (call: ListStatsCall) => unknown) {
+    transport.answer = (call, index) => {
+      if (!call.revalidate) return coldFill(call);
+      if (index === 0)
+        return revalidation(call, 1000, (url) => ({
+          etag: 'W/"reviewed"',
+          fields: { ...pullFields(url, "Seeded"), requested_reviewers: [] },
+        }));
+      return revalidation(call, 1000 + index, () => ({ unchanged: true }));
+    };
+  }
+
+  const coldFills = (transport: FakeTransport) =>
+    transport.calls.filter(({ call }) => !call.revalidate).length;
+
+  it.each([
+    [
+      "answers deferred",
+      (call: ListStatsCall) => ({
+        object: "list",
+        mode: "cold_fill",
+        data: call.prUrls.map((url) => ({ url, status: "deferred" })),
+        pull_request_metadata: stamp(2000),
+      }),
+    ],
+    [
+      "throws",
+      () => {
+        throw new Error("the host went away");
+      },
+    ],
+  ])("are read again no sooner than 60 s after a re-read that %s", async (_name, coldFill) => {
+    const transport = new FakeTransport();
+    reviewedThen(transport, coldFill);
+    await shown(transport);
+    await settle();
+    await advance(DUE_STEP_MS);
+    expect(coldFills(transport)).toBe(1);
+
+    await advance(60_000 - 2 * DUE_STEP_MS);
+    expect(coldFills(transport)).toBe(1);
+
+    await advance(2 * DUE_STEP_MS);
+    // Still owed: the reviewer change isn't forgotten because a re-read failed.
+    expect(coldFills(transport)).toBe(2);
+  });
+
+  it("aren't read again when GitHub lists the same requested reviewers in another order", async () => {
+    const transport = new FakeTransport();
+    transport.answer = (call, index) =>
+      call.revalidate
+        ? revalidation(call, 1000 + index, (url) => ({
+            etag: `W/"same-${index}"`,
+            fields: {
+              ...pullFields(url, "Seeded"),
+              requested_reviewers: ["reviewer-user"],
+              requested_teams: ["example-org/core"],
+            },
+          }))
+        : transport.coldFill(call, 1000 + index);
+    await shown(transport, [
+      { login: "example-org/core", kind: "team" },
+      { login: "reviewer-user", kind: "user" },
+    ]);
+    await advance(3 * 60_000);
+
+    expect(transport.calls.length).toBeGreaterThan(1);
+    expect(coldFills(transport)).toBe(0);
   });
 
   it("aren't read on a schedule for a merged pull request", async () => {
