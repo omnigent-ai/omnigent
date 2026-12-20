@@ -79,7 +79,12 @@ function isKeyboardMenuKey(event: KeyboardEvent): boolean {
 export function PromotedNavItemMenu({ to, children }: { to?: string; children: ReactElement }) {
   const openEditSidebar = useContext(EditSidebarContext);
   const rebasePath = useRebasePath();
-  const triggerRef = useRef<HTMLSpanElement | null>(null);
+  // The row the menu opened from, read off the opening event: a `ref` on the trigger is
+  // dropped on React 18, which the app ships.
+  const sourceRef = useRef<HTMLElement | null>(null);
+  const recordSource = (event: { currentTarget: HTMLElement }) => {
+    sourceRef.current = event.currentTarget;
+  };
   // Set when Edit sidebar… opens the dialog, which then owns focus instead of the row.
   const openedDialogRef = useRef(false);
   if (!openEditSidebar) return children;
@@ -103,8 +108,10 @@ export function PromotedNavItemMenu({ to, children }: { to?: string; children: R
     <ContextMenu onOpenChange={(open) => open && (openedDialogRef.current = false)}>
       <ContextMenuTrigger
         asChild
-        ref={triggerRef}
         onKeyDown={onKeyDown}
+        // Right-click and the keys' contextmenu event, and the press a touch long-press starts.
+        onContextMenu={recordSource}
+        onPointerDown={recordSource}
         {...{ [ROW_ATTRIBUTE]: "" }}
       >
         {children}
@@ -131,7 +138,7 @@ export function PromotedNavItemMenu({ to, children }: { to?: string; children: R
         <ContextMenuItem
           onSelect={() => {
             openedDialogRef.current = true;
-            openEditSidebar(triggerRef.current);
+            openEditSidebar(sourceRef.current);
           }}
         >
           <SlidersHorizontalIcon aria-hidden />
@@ -145,7 +152,7 @@ export function PromotedNavItemMenu({ to, children }: { to?: string; children: R
 /** Where focus goes when the dialog closes: its source if still shown, else More, else the first row. */
 function focusAfterEditSidebar(source: HTMLElement | null, more: HTMLElement | null) {
   const target = [source, more].find((element) => element?.isConnected);
-  const fallback = (source ?? more)?.ownerDocument.querySelector<HTMLElement>(`[${ROW_ATTRIBUTE}]`);
+  const fallback = document.querySelector<HTMLElement>(`[${ROW_ATTRIBUTE}]`);
   (target ?? fallback)?.focus();
 }
 
