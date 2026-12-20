@@ -1355,6 +1355,12 @@ export interface SideChatComposerDraft {
   /** Focus the input once it accepts text; set by a `+` that opened the tab,
    *  consumed by the composer. */
   autoFocus?: boolean;
+  /** Send `text` as a pending tab's first message once its pane mounts; set by a typed
+   *  `/side <question>`, consumed by the pane. */
+  autoStart?: boolean;
+  /** The conversation a typed `/side <question>` came from; it opens no other such tab until
+   *  this one's start settles. */
+  sourceId?: string;
   quotes?: ReplyQuote[];
   text: string;
   files: File[];
@@ -1407,11 +1413,11 @@ export interface AppChatState {
   sideChatSelectionTarget: { childId: string; parentId: string } | null;
   /**
    * Initial composer text for a freshly-opened side chat, keyed by its child
-   * conversation id. Set when a generic `/side <question>` opens an empty side
-   * chat (its own managed fork) so the typed question isn't lost — the side
-   * chat's composer seeds from and consumes it on mount rather than firing a
-   * turn at a runner that is still launching. App-global (the side chat lives in
-   * the main chat's rail, not its own entry). Keyed by a `pending:` tab id, it is
+   * conversation id. Set when a pending tab's first message creates its managed
+   * fork so the question isn't lost — the side chat's composer seeds from and
+   * consumes it on mount rather than firing a turn at a runner that is still
+   * launching. App-global (the side chat lives in the main chat's rail, not its
+   * own entry). Keyed by a `pending:` tab id, it is
    * instead the "Ask in side chat" selection that tab's composer quotes.
    */
   sideChatDrafts: Record<string, string>;
