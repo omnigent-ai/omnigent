@@ -283,12 +283,42 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     assert removed.json()["custom_kind_ids"] == []
     factory = _stored_config(db_uri, project)["factory"]
     assert not landing_policy(kind_id, ALICE, ALICE, factory)[0].allowed
-    assert landing_policy("", ALICE, ALICE, factory)[0].allowed
-    rules = opened["work_rules"]
+    assert landing_policy("unknown", ALICE, ALICE, factory)[0].allowed
+
+    # Legacy servers see the v1 registry without retirement metadata. Even after
+    # removing the last custom kind, they must resolve a blocked owner profile.
+    def check_legacy_landing() -> None:
+        legacy = {"work_rules": _stored_config(db_uri, project)["factory"]["work_rules"]}
+        for requester in (ALICE, BOB):
+            profile, issue = landing_policy(kind_id, requester, ALICE, legacy)
+            assert not profile.allowed and issue and "block landing" in issue
+            assert set(profile.requires) == {"approved", "product-ok", "risk-ok", "owner-ok"}
+
+    check_legacy_landing()
+    prior = opened["work_rules"]
     opened = removed.json()
+    rules = opened["work_rules"]
+    assert all(kind["id"] != kind_id for kind in rules["kinds"])
+    rules["kinds"][0]["name"] = "Enhancement"
+    saved = await save()
+    assert saved.status_code == 200, saved.text
+    check_legacy_landing()
+    rules = prior
+    opened = saved.json()
     reused = await save()
     assert reused.status_code == 409 and "cannot be reused" in reused.text
     assert removed.json()["work_rules"]["approvals"] == rules["approvals"]
+
+    # Older approval editors can select the blocked row. Never turn that into "all kinds".
+    stored = _stored_config(db_uri, project)
+    approvals = stored["factory"]["work_rules_approvals"]
+    approvals[0]["when"] = [{"kinds": [kind_id]}]
+    _write_stored_config(db_uri, project, stored)
+    opened = await _view(client, project)
+    rules = opened["work_rules"]
+    assert not rules["approvals"][0]["enabled"]
+    assert (await save()).status_code == 200
+    check_legacy_landing()
 
 
 def _share(db_uri: str, project_id: str, level: int) -> None:

@@ -41,7 +41,9 @@ from omnigent.factory.stages import (
     stage_settings_fingerprint,
 )
 from omnigent.factory.work_rules import (
+    RETIRED_KINDS_KEY,
     V1_KINDS,
+    WORK_RULES_MAX_KINDS,
     TicketKindChange,
     WorkRules,
     default_work_rules,
@@ -138,6 +140,9 @@ def settings_view(
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner:
+        view["kind_limit_reached"] = (
+            len(rules.kinds) + len(settings.get(RETIRED_KINDS_KEY, ())) >= WORK_RULES_MAX_KINDS
+        )
         view["custom_kind_ids"] = [kind.id for kind in rules.kinds if kind.id not in V1_KINDS]
         view["work_rules_fingerprint"] = work_rules_fingerprint(settings)
         view["board_readers"] = list(settings.get("board_readers") or [])

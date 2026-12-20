@@ -89,6 +89,7 @@ export interface FactorySettings {
   work_rules_fingerprint?: string;
   /** Present only for owners on servers supporting inline kind creation and removal. */
   custom_kind_ids?: string[];
+  kind_limit_reached?: boolean;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */

@@ -107,6 +107,7 @@ export function FactoryWorkRulesEditor({
   rules,
   owner,
   customIds,
+  limitReached,
   unified,
   active,
 }: {
@@ -114,6 +115,7 @@ export function FactoryWorkRulesEditor({
   rules: FactoryWorkRules;
   owner: boolean;
   customIds?: string[];
+  limitReached?: boolean;
   unified: boolean;
   active: boolean;
 }) {
@@ -193,7 +195,10 @@ export function FactoryWorkRulesEditor({
     return (
       <fieldset disabled={busy} className="min-w-0 space-y-4 py-2">
         {remove ? (
-          <p>Remove {kind.name} from the project? Existing ticket labels will stay unchanged.</p>
+          <p>
+            Remove {kind.name} from the project? Existing tickets keep their labels. Removed kinds
+            still count toward the limit of 32.
+          </p>
         ) : (
           <>
             <label className="grid gap-1">
@@ -303,10 +308,10 @@ export function FactoryWorkRulesEditor({
               <Button
                 size="sm"
                 variant="outline"
-                disabled={locked || rules.kinds.length >= 32}
+                disabled={locked || limitReached}
                 onClick={() => openEditor()}
               >
-                {rules.kinds.length >= 32 ? "Kind limit reached (32)" : "Add kind"}
+                {limitReached ? "Kind limit reached (32 including removed kinds)" : "Add kind"}
               </Button>
             )}
           </div>

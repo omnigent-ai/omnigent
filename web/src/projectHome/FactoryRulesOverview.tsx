@@ -256,6 +256,7 @@ export function FactoryRulesOverview({
               rules={work}
               owner={owner && !settings.work_rules_error}
               customIds={settings.custom_kind_ids}
+              limitReached={settings.kind_limit_reached}
               unified={approvals !== undefined}
               active={active && selected === "kinds"}
             />
