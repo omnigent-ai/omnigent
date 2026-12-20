@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import threading
 import uuid
 from collections.abc import AsyncIterator
@@ -18,7 +19,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import notifications, project_settings
+from omnigent.factory import identity_routes, notifications, project_settings
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
@@ -30,6 +31,7 @@ from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.runtime import IDENTITY_START_TIMEOUT_SECONDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import (
     NOTIFICATION_PENDING,
@@ -53,10 +55,15 @@ from omnigent.server.routes._session_create_validation import resolve_project_se
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    LATEST_ACTIVITY_ERROR_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
@@ -130,6 +137,106 @@ async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body:
     assert created.status_code == 200, created.text
     await _remove_creation_session(client, created.json())
     return created.json()["id"]
+
+
+async def test_roster_sessions_are_opt_in_readable_and_batched(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Project readers see prompt waits without per-session grants, with batched reads
+    # and no extra labels.
+    client, app, project_id = board
+    url = _url(project_id)
+    assert (await client.get(url, headers=AS_ALICE)).status_code == 200
+    assert (
+        await client.get(url, params={"include_sessions": True}, headers=AS_BOB)
+    ).status_code == 404
+    _share(db_uri, project_id, LEVEL_READ)
+    identities = app.state.factory.identities
+    conversations = SqlAlchemyConversationStore(db_uri)
+
+    def bind(identity_id: str, home: str = project_id) -> str:
+        session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+        conversations.set_conversation_project(session_id, home)
+        conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
+        assert identities.set_active_session(project_id, identity_id, session_id)
+        return session_id
+
+    lead_session = bind(LEAD_IDENTITY_UUID)
+    role = identities.create_identity(project_id, actor_user_id=ALICE, name="Builder")
+    role_session = bind(role.id)
+    conversations.set_pending_elicitation_count(role_session, 2)
+    conversations.set_blocked_on(role_session, "permission prompt")
+    conversations.set_session_live_status(role_session, "waiting")
+    foreign = identities.create_identity(project_id, actor_user_id=ALICE, name="Other")
+    bind(foreign.id, await _project(client, db_uri))
+    closed = identities.create_identity(project_id, actor_user_id=ALICE, name="Closed")
+    closed_session = bind(closed.id)
+    conversations.set_labels(closed_session, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    failed = identities.create_identity(project_id, actor_user_id=ALICE, name="Failed")
+    failed_session = bind(failed.id)
+    conversations.set_labels(failed_session, {LATEST_ACTIVITY_ERROR_LABEL_KEY: "error"})
+    starting = identities.create_identity(project_id, actor_user_id=ALICE, name="Starting")
+    starting_session = bind(starting.id)
+    conversations.set_labels(starting_session, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"})
+
+    extra_counts = []
+    for roster_size in (0, 4):
+        for index in range(roster_size):
+            extra = identities.create_identity(
+                project_id, actor_user_id=ALICE, name=f"Helper {index}"
+            )
+            bind(extra.id)
+        for headers in (AS_ALICE, AS_BOB):
+            with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as plain_sql:
+                plain = await client.get(url, headers=headers)
+            assert plain.status_code == 200, plain.text
+            assert all("active_session" not in row for row in plain.json()["data"])
+            with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as rich_sql:
+                rich = await client.get(url, params={"include_sessions": True}, headers=headers)
+            assert rich.status_code == 200, rich.text
+            label_reads = [sql for sql in rich_sql if "conversation_labels" in sql]
+            key_filter = re.compile(r"conversation_labels\.[\"`]?key[\"`]? IN \(")
+            assert label_reads and all(key_filter.search(sql) for sql in label_reads)
+            rows = {row["id"]: row for row in rich.json()["data"]}
+            session = conversations.get_conversation(role_session)
+            assert session is not None
+            assert rows[role.id]["active_session"] == {
+                "id": role_session,
+                "title": session.title,
+                "state": "waiting for approval",
+                "pending_elicitations_count": 2,
+                "blocked_on": "permission prompt",
+                "updated_at": session.updated_at,
+            }
+            assert rows[LEAD]["active_session"]["id"] == lead_session
+            assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
+            assert rows[foreign.id]["active_session"] is None
+            assert rows[closed.id]["active_session"] is None
+            assert rows[failed.id]["active_session"]["id"] == failed_session
+            assert rows[failed.id]["active_session"]["state"] == "error"
+            assert rows[starting.id]["active_session"]["id"] == starting_session
+            extra_counts.append(len(rich_sql) - len(plain_sql))
+    assert extra_counts[0] > 0
+    assert extra_counts[0] == extra_counts[2]
+    assert extra_counts[1] == extra_counts[3]
+
+    # A start older than the timeout is no longer live, though its label still says pending.
+    stalled = identities.create_identity(project_id, actor_user_id=ALICE, name="Stalled")
+    stalled_session = bind(stalled.id)
+    conversations.set_labels(stalled_session, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"})
+    listed = await client.get(url, params={"include_sessions": True}, headers=AS_ALICE)
+    assert listed.status_code == 200, listed.text
+    listed_row = {row["id"]: row for row in listed.json()["data"]}[stalled.id]
+    assert listed_row["active_session"]["id"] == stalled_session
+    started_at = conversations.get_conversation(stalled_session).created_at
+    monkeypatch.setattr(
+        identity_routes,
+        "now_epoch",
+        lambda: started_at + IDENTITY_START_TIMEOUT_SECONDS + 1,
+    )
+    aged = await client.get(url, params={"include_sessions": True}, headers=AS_ALICE)
+    assert aged.status_code == 200, aged.text
+    assert {row["id"]: row for row in aged.json()["data"]}[stalled.id]["active_session"] is None
 
 
 @pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
@@ -1113,6 +1220,16 @@ async def test_identity_start_inherits_project_launch_defaults(
     assert project is not None
     projects.update(
         project_id, user_id=ALICE, config={**project.config, "permission_mode": ["default"]}
+    )
+    started = await client.post(_url(project_id, f"/{identity_id}/session"), headers=AS_ALICE)
+    assert started.status_code == 200, started.text
+    assert resolved[-1].permission_mode is None
+
+    assert app.state.factory.identities.set_active_session(project_id, identity_id, None)
+    projects.update(
+        project_id,
+        user_id=ALICE,
+        config={**project.config, "harness": "claude-native", "permission_mode": ["default"]},
     )
     refused = await client.post(_url(project_id, f"/{identity_id}/session"), headers=AS_ALICE)
     assert refused.status_code == 400, refused.text

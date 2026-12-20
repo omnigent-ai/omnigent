@@ -465,13 +465,27 @@ async def test_all_plane_pushes_a_write_to_the_lead_without_the_outbox(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [True, False], ids=["receipt-only", "never-saved"])
 async def test_a_failed_push_leaves_the_write_and_its_event_for_the_outbox(
-    plane_app, db_uri: str
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch, saved: bool
 ) -> None:
-    app = plane_app("project")
+    from omnigent.entities.conversation import (
+        MessageData,
+        NewConversationItem,
+        StartupInputOptions,
+    )
+    from omnigent.factory import notifications, ticket_store
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock()))
+    app = plane_app("project", "factory,factory_digest_writes")
+    worker = app.state.factory_push
+    worker._clock = clock
     delivery = _SessionPlane(unreachable=True)
     app.state.turn_delivery = delivery
-    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    project_id, lead = _project_with_lead_session(db_uri, app.state.factory)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -487,6 +501,59 @@ async def test_a_failed_push_leaves_the_write_and_its_event_for_the_outbox(
     assert [e.notification_state for e in comments] in (
         [NOTIFICATION_PENDING],
         [NOTIFICATION_ROUTER_PENDING],
+    )
+    [event] = comments
+    factory = app.state.factory
+    assert factory.tickets.set_notification_state(
+        event, ticket_store.NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[lead]
+    )
+    input_id = notifications.delivery_id(event, lead)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if saved:
+        conversations.append(
+            lead,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    stable_id=input_id,
+                    status="in_progress",
+                    created_by=ALICE,
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": "Saved handoff"}],
+                        startup_options=StartupInputOptions(factory_delivery=True),
+                    ),
+                )
+            ],
+        )
+        assert conversations.transition_pending_input(
+            lead, input_id, expected="in_progress", status=None
+        )
+    assert conversations.get_item(lead, input_id) is None
+    clock.now += (
+        notifications.PENDING_MAX_AGE_SECONDS + notifications.HANDOFF_SAVE_GRACE_SECONDS + 1
+    )
+    await worker.run_pass()
+    assert factory.tickets.notification_event(event).notification_state == (
+        ticket_store.NOTIFICATION_AWAITING_WORKER if saved else ticket_store.NOTIFICATION_SKIPPED
+    )
+    delivery.unreachable = False
+    later = factory.tickets.append_event(
+        project_id,
+        ticket_id,
+        kind="comment",
+        actor=ticket_store.EventActor(ALICE),
+        payload={"text": "Later work"},
+        notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+    )
+    assert later is not None
+    clock.now += 2 * notifications.PERSON_UPDATE_SECONDS
+    await worker.run_pass()
+    assert factory.tickets.notification_event(later).notification_state == NOTIFICATION_QUEUED
+    assert 1 in worker._lane_cursors
+    assert any(
+        session == lead and "Later work" in request.text for session, request in delivery.calls
     )
 
 
@@ -800,7 +867,7 @@ async def test_a_cancelled_write_waits_for_its_commit_and_records_its_changes(
     monkeypatch.setattr(ticket_routes, "_record_triggers", record)
     monkeypatch.setattr(session_triggers, "records_ticket_writes", lambda: True)
     # A bare runtime-shaped object: only the listener bookkeeping the write path touches.
-    fake = SimpleNamespace(_lock=threading.Lock(), _ticket_listeners=[])
+    fake = SimpleNamespace(_lock=threading.Lock(), _ticket_listeners=[], _activity_listeners=[])
     factory = SimpleNamespace(
         ticket_events_written=lambda ticket, events=(): FactoryRuntime.ticket_events_written(
             fake, ticket, events

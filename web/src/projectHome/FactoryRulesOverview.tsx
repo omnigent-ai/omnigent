@@ -12,7 +12,7 @@ import {
 } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
-import { BadgeCheckIcon, FileTextIcon, LinkIcon, Settings2Icon } from "lucide-react";
+import { FileTextIcon, LinkIcon, Settings2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { copyText } from "@/lib/clipboard";
 import { isEndStage } from "@/lib/factoryStages";
@@ -20,13 +20,15 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
-import { FactoryWorkRulesEditor, workRuleSignOffs } from "./FactoryWorkRulesEditor";
+import { FactoryApprovalRules } from "./FactoryApprovalRules";
+import { FactoryWorkRulesEditor } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
 import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
 
-export type RulesSectionKey = "mandate" | "stages" | "approvals" | "team" | "people" | "advanced";
+export type RulesSectionKey =
+  "mandate" | "stages" | "kinds" | "approvals" | "team" | "people" | "advanced";
 
 function denied(error: unknown) {
   return error instanceof ApiError && [401, 403, 404].includes(error.status);
@@ -57,9 +59,10 @@ function Section({
     </section>
   );
 }
-function profile(value: FactoryLandingProfile | null | undefined) {
+function profile(value: FactoryLandingProfile | null | undefined, unified: boolean) {
   if (value === undefined) return "Not available yet";
   if (value === null) return "Not configured; no landing allowance is configured";
+  if (unified) return value.allowed ? "Allowed" : "Not allowed";
   return `${value.allowed ? "Allowed" : "Not allowed"}; configured requirements: ${value.requires.join(", ")}`;
 }
 
@@ -174,18 +177,25 @@ export function FactoryRulesOverview({
   }, [refused, client, projectId]);
   if (refused)
     return active ? (
-      <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+      <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
   const pages = identities.isError ? [] : (identities.data?.pages ?? []);
   const roles = [
     ...new Map(pages.flatMap((page) => page.data).map((role) => [role.id, role])).values(),
   ];
+  const sharedPeople = new Set(
+    shares.data?.pages.flatMap((page) => page.data.map((share) => share.user_id)),
+  ).size;
   const head = pages[0];
   const name = (id: string) => roles.find((role) => role.id === id)?.name ?? id;
   const reviewers =
     head?.reviewer_identity_ids ??
     (head?.reviewer_identity_id ? [head.reviewer_identity_id] : undefined);
-  const work = settings.work_rules?.format === 1 ? settings.work_rules : undefined;
+  const work =
+    settings.work_rules?.format === 1 || settings.work_rules?.format === 2
+      ? settings.work_rules
+      : undefined;
+  const approvals = work?.approvals ?? settings.approval_defaults;
   function copyProjectUrl() {
     const url = getShareableAppLink(
       pathname,
@@ -239,11 +249,11 @@ export function FactoryRulesOverview({
         >
           <ol className="divide-y divide-border/60">
             {settings.stages.stages.map((stage) => (
-              <li key={stage.id} className="flex gap-3 py-4 first:pt-0 last:pb-0">
-                <StageIcon stage={stage} className="mt-1 size-5" />
+              <li key={stage.id} className="py-4 first:pt-0 last:pb-0">
                 <div className="min-w-0 flex-1 space-y-2">
                   <div className="flex flex-wrap items-center gap-2 font-medium">
-                    {stage.name}
+                    <StageIcon stage={stage} className="size-5" />
+                    <span>{stage.name}</span>
                     {stage.id === settings.review_stage && (
                       <span className="rounded-full bg-muted px-2 py-0.5 text-xs">
                         Review stage
@@ -255,7 +265,7 @@ export function FactoryRulesOverview({
                       </span>
                     )}
                   </div>
-                  <p className="whitespace-pre-wrap break-words text-muted-foreground">
+                  <p className="pl-7 whitespace-pre-wrap break-words text-muted-foreground">
                     {stage.instructions}
                   </p>
                 </div>
@@ -266,39 +276,8 @@ export function FactoryRulesOverview({
           {settings.review_stage === null && <p>Review stage: None configured</p>}
         </Section>
       </div>
-      <div hidden={selected !== "approvals"} className="space-y-4">
-        <h3 className="text-lg font-medium">Who approves what</h3>
-        <p className="text-muted-foreground">
-          Effective sign-off policy: Not available yet. The configured requirements below do not
-          resolve the policy for an individual ticket.
-        </p>
-        <dl className="grid gap-4 @min-[36rem]/rules:grid-cols-2">
-          {workRuleSignOffs.map(({ name: title, label }) => (
-            <div
-              key={label}
-              className="space-y-4 rounded-2xl border border-border/60 bg-background p-4 shadow-sm"
-            >
-              <dt className="flex items-center gap-3 font-medium">
-                <BadgeCheckIcon aria-hidden className="size-5 text-brand-accent" />
-                {title}
-              </dt>
-              <dd className="rounded-lg bg-muted/40 p-3">
-                Ticket label: <code>{label}</code>
-              </dd>
-              <dd className="text-muted-foreground">
-                See the configured landing requirements for when this sign-off is needed.
-              </dd>
-            </div>
-          ))}
-        </dl>
-        <details className="rounded-2xl border border-border/60 p-4 shadow-sm">
-          <summary className="cursor-pointer text-muted-foreground">Ticket labels</summary>
-          <p className="mt-2">Each sign-off is recorded as a label on its ticket.</p>
-        </details>
-        <Section title="Product approvers">
-          <p>Product-approver configuration is not available yet in these settings.</p>
-        </Section>
-        <Section title="Ticket kinds and configured work rules">
+      <div hidden={selected !== "kinds"} className="space-y-4">
+        <Section title="Ticket kinds">
           <p className="text-muted-foreground">
             Configured values only. This view does not calculate filing permissions, landing
             decisions or the effective sign-off policy for a ticket.
@@ -308,7 +287,8 @@ export function FactoryRulesOverview({
               key={projectId}
               projectId={projectId}
               rules={work}
-              active={active && selected === "approvals"}
+              unified={approvals !== undefined}
+              active={active && selected === "kinds"}
             />
           )}
           {!work ? (
@@ -338,12 +318,34 @@ export function FactoryRulesOverview({
                     ? "Start guidance: Not available yet"
                     : kind.start.instructions || "No start guidance configured."}
                 </p>
-                <p>Owner landing profile (configured): {profile(kind.land?.owner)}</p>
-                <p>Non-owner landing profile (configured): {profile(kind.land?.non_owner)}</p>
+                <p>Owner landing profile (configured): {profile(kind.land?.owner, !!approvals)}</p>
+                <p>
+                  Non-owner landing profile (configured):{" "}
+                  {profile(kind.land?.non_owner, !!approvals)}
+                </p>
               </div>
             ))
           )}
         </Section>
+      </div>
+      <div hidden={selected !== "approvals"} className="space-y-4">
+        <h3 className="text-lg font-medium">Approvals</h3>
+        {work && approvals ? (
+          <Section title="Approval rules">
+            <FactoryApprovalRules
+              key={projectId}
+              projectId={projectId}
+              work={work}
+              rules={approvals}
+              defaults={settings.approval_defaults ?? []}
+              fingerprint={owner ? settings.work_rules_fingerprint : undefined}
+            />
+          </Section>
+        ) : (
+          <p className="text-muted-foreground">
+            Effective sign-off policy: Not available yet. Check the ticket for current requirements.
+          </p>
+        )}
         <Section
           title="Reviewers, roles and routing"
           edit={manage ? { label: "Edit team and routing", open: onTeam } : undefined}
@@ -410,7 +412,7 @@ export function FactoryRulesOverview({
       <div hidden={selected !== "people"} className="space-y-4">
         <Section
           title="Ownership & access"
-          edit={manage ? { label: "Edit access", open: onShare } : undefined}
+          edit={manage ? { label: "Share", open: onShare } : undefined}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="font-medium">Sharing</h4>
@@ -447,25 +449,15 @@ export function FactoryRulesOverview({
             <p role="status">Loading shared access…</p>
           ) : (
             <>
-              <p>The owner has implicit access and is not listed here.</p>
-              {shares.data?.pages.some((page) => page.data.length > 0) ? (
-                <>
-                  <p>Explicit shared-access grants:</p>
-                  <ul>
-                    {shares.data.pages
-                      .flatMap((page) => page.data)
-                      .map((share) => (
-                        <li key={share.user_id}>
-                          {share.user_id} · {share.level}
-                        </li>
-                      ))}
-                  </ul>
-                </>
-              ) : (
-                <p>
-                  {shares.hasNextPage ? "No explicit shares loaded yet." : "No explicit shares."}
-                </p>
-              )}
+              <p>
+                {shares.hasNextPage
+                  ? sharedPeople === 0
+                    ? "Sharing details are incomplete."
+                    : `Shared with at least ${sharedPeople} ${sharedPeople === 1 ? "person" : "people"}.`
+                  : sharedPeople === 0
+                    ? "Not shared with anyone."
+                    : `Shared with ${sharedPeople} ${sharedPeople === 1 ? "person" : "people"}.`}
+              </p>
               {shares.hasNextPage && (
                 <Button
                   variant="outline"

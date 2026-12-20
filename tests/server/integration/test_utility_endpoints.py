@@ -99,6 +99,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "automations_v2": True,
         "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
+        "sidebar_windowed_rows": True,
         "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
         "workflows": True,
@@ -155,6 +156,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["scheduled_task_default_timezone"] is True
     assert data["scheduled_task_notifications"] is True
     assert data["factory_project_runtime_validation"] is True
+    assert data["factory_project_permission_modes"] is True
     # Gates the palette's grouped session search; older servers omit it.
     assert data["session_search_scope"] is True
     assert data["session_mute"] is True

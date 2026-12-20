@@ -168,6 +168,10 @@ class SqlProjectShareProvider:
             return None
         return self.cleanup_level(project, user_id)
 
+    def level_for_active_project(self, project: Project, user_id: str | None) -> int | None:
+        """Read the grant after the caller verified Factory opt-in and the Lead."""
+        return self.cleanup_level(project, user_id)
+
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Read an existing grant for cleanup without opening encrypted role data."""
         if project.user_id == user_id:

@@ -12,6 +12,9 @@ Settings reads and saves a host's own profile setup setting through
 ``/hosts/{host_id}/chrome_browser/profile_setup``, and turns host-owned Chrome on or
 off through ``/hosts/{host_id}/chrome_browser/host_chrome``, for the host's owner only.
 
+``/chrome_browser/profile_setup`` gives any signed-in user the deployment's profile
+setup setting, with no session or host, for the desktop app's Mac Chrome sign-in.
+
 ``.../chrome_browser/copy_sign_ins`` copies the owner's cookies for chosen sites
 from their everyday Google Chrome on the host into its running Chrome (``POST``),
 or says what a copy would use (``GET``), through ``host.chrome_copy_sign_ins``; a
@@ -489,6 +492,16 @@ def create_chrome_browser_setup_router(
                 "environment": result.get("environment"),
             }
         )
+
+    @router.get("/chrome_browser/profile_setup")
+    async def get_chrome_browser_deployment_profile_setup(
+        request: Request,
+        deployment: dict[str, Any] | None = deployment_dependency,
+    ) -> JSONResponse:
+        """The server's profile setup setting, which wins over a host's own; ``null`` if none
+        or while the deployment gate is off."""
+        require_user(request, auth_provider)
+        return JSONResponse({"deployment": deployment})
 
     @router.get("/hosts/{host_id}/chrome_browser/profile_setup")
     async def get_host_chrome_browser_profile_setup(

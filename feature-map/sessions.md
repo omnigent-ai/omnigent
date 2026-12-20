@@ -173,12 +173,7 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. With beta availability, **Summary → KPIs** lets
-  Viewers read project values, server target results and daily values for the
-  last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
-  from zero; collection limits are shown and permission refusals hide cached
-  values. A lifetime-history limit has its own visible refusal and hides cached
-  metrics (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
+  place of session Kanban.
   With beta availability, **Summary → Pull requests** lets
   Viewers read recorded merged PRs and separate commit line counts; Editors can
   rebuild the PR list. A changed or unproven snapshot requires an explicit reload,
@@ -270,13 +265,11 @@ the header menu), and each place is a separate entry point.
   Human Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
-  With beta available, a selected role other than the Lead also shows its own KPI
-  values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
-  Any selected reviewer can approve changes; tickets entering review go to the
-  first listed role. Additional reviewers must be roles created by a person.
+  Any selected reviewer can approve changes; tickets entering review go to every
+  listed reviewer. Additional reviewers must be roles created by a person.
   On a project whose Factory was first turned on since the Lead could, the Lead's
   own session can also choose them, once, with its `reviewer_set` tool, as
   `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
@@ -558,7 +551,9 @@ the header menu), and each place is a separate entry point.
 - `fork`: fork the whole session or from a message; the fork keeps images and
   their files, elapsed "worked for" time, and can switch agent or host.
   For a native target, the fork dialog also offers model, reasoning effort,
-  and permission mode pickers. Forking onto a new sandbox lists the sandbox's
+  and permission mode pickers; with a model picker (including Cursor) the
+  Model row lists the chosen host's models, and an untouched Model row sends
+  no override, so a failed or missing catalog cannot pin a model. Forking onto a new sandbox lists the sandbox's
   models as New Chat does. A long model list from several creators (Pi)
   shows creator headings; it has no search or collapsible groups.
   Closing the dialog mid-clone keeps the clone running: a toast reports it
@@ -592,6 +587,11 @@ the header menu), and each place is a separate entry point.
   machine is offline can recover onto a new sandbox too. Only providers whose
   `/v1/info` capabilities report `accepts_session_move` are offered (not those
   that manage sandbox profiles), and none once the session has no host.
+- `failed-sandbox-placement`: the **Sandbox launch failed** banner offers
+  **Choose a sandbox** only to the session owner. It opens the existing Switch
+  host dialog for that session, where the owner chooses placement and repositories.
+  Opening or cancelling the dialog provisions nothing; recovery starts only after
+  explicit submission. A refused request stays in the dialog with its error.
 
 - `clone`: copy a session into a new workspace, including a typed `~` path.
   Participating sandbox providers require a [profile selection](sandbox-profiles.md)
@@ -739,7 +739,11 @@ the header menu), and each place is a separate entry point.
   returns. Two remembered modes, kept in this browser, decide how a space opens.
   A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
   or a space link (new tab or in-app) uses the mode last chosen for that space,
-  and fills the screen if none was chosen. A session whose panel shows the space
+  and fills the screen if none was chosen. Opened from the Spaces page or a pin,
+  the page stays while the space's session is looked up (the row shows a
+  spinner), then the session opens with the space loading in its own place: the
+  side panel, or the full-screen space area. On a phone, where a space fills the
+  screen, the space's own page opens at once and shows the wait. A session whose panel shows the space
   uses the mode last chosen for that space in that session, and opens it docked
   if none was. Toggling full screen in a session's panel records the choice for
   that space and that session; the Full screen button of a space beside New
@@ -844,6 +848,33 @@ the header menu), and each place is a separate entry point.
 
 ## How to get to it (user POV)
 
+  With the server's `space_owner_cache` feature on as well, a published space's
+  live records push to the panel over `WS /v1/spaces/{app_id}/updates`: the panel
+  subscribes with its revision and the collections it shows, gets a snapshot of
+  each collection's first records, and then receives a coalesced `changed` frame
+  for each burst of writes, scoped shared or viewer, with a snapshot frame again
+  for a collection with too many changes for one frame. Writes the panel sends
+  itself push back without a re-read. Sockets reconnect (4409, with the space's
+  routing key) when the serving process changes or at a lifetime bound, close
+  with 4404 while the feature is off or the space is gone, and close with
+  `revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
+  the viewer's or the space's cap, where the panel falls back to re-reading on
+  its own. A subscribe naming a revision a republish replaced closes with 4412,
+  naming that revision; the panel subscribes again once it shows the published
+  one. With the feature off, sockets are refused at connect and the panel
+  polls its collections as before.
+  To drive it, run the server with `OMNIGENT_FEATURES` including `spaces` and
+  `space_owner_cache`. For one server with exclusive storage access set
+  `owner_cache_single_process=True`. Custom providers can return true from
+  `writers_publish()` once legacy writes drain and all commits reach the owner.
+  Without that guarantee the server closes with 4404 and clients keep polling.
+  Show a published space beside a session and watch its `updates`
+  socket in the browser's network panel while records change; publish another
+  revision to see the panel reconnect and resubscribe with it. The socket cases
+  in `tests/server/routes/test_spaces_owner_cache.py` and
+  `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
+  browser.
+
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Shared sidebar links include
@@ -865,28 +896,11 @@ the header menu), and each place is a separate entry point.
   Choose **Summary → Insights** when available to view recorded activity and its UTC
   date range. Choose **Board** to return to tickets. Service errors offer
   **Retry insights**; denied reads hide cached data and explain how to reload.
-  Choose **Summary → KPIs** when available, then use **Window** to select the
-  last 7 or 30 completed UTC days. Expand **Daily values** for the daily series.
-  A history-too-large notice means the project's lifetime history exceeds the
-  calculation limit; selecting a shorter window cannot resolve it.
   Choose **Summary → Pull requests** when available to read recorded merged PRs and
   separate commit reports. Use **Load more PRs** or **Load more commit reports**
   for later pages; retry the affected list after a service error. Editors can
   choose **Rebuild PR list**. If the snapshot changes, choose **Reload PR list**
   to restart; denied reads hide cached data and explain how to reload.
-  In **Summary → KPIs**, choose **KPI definitions** to read the project's targets. The owner
-  uses **Add KPIs** or **Edit KPIs** to define up to six targets, then **Save KPIs**;
-  a KPI that is not measured yet needs a reason and may omit its target. Shared
-  Viewers and Managers can read definitions without edit controls. Refused saves
-  show the server's explanation and keep the draft. After a competing edit,
-  **Discard draft and reload** starts from the current definitions; a failed
-  reload keeps the draft. Service errors offer **Retry KPIs**. Unreadable saved
-  definitions are preserved. An unreadable-save refusal keeps the draft and asks
-  you to copy changes before discarding and reloading the saved definitions.
-  Closing and reopening the dialog in the same project
-  keeps the draft; **Cancel** discards it. To clear all definitions, use
-  **Remove KPI** for every row, then **Save KPIs**; the editor warns that saving
-  will clear the current KPI definitions.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
@@ -978,10 +992,11 @@ the header menu), and each place is a separate entry point.
   it. Losing Manager closes the dialog for good
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
-  move it by folder path, or confirm permanent deletion. Select text or PDF
+  move it by folder path, or confirm permanent deletion. Folders, files and links
+  share compact rows with single-line names and full-name tooltips. Select text or PDF
   text to comment; resolve, reopen or reply beside the preview. Toggle Comments,
   reopen the file or refresh to check unsent new comments and edits. Removing a
-  folder placeholder keeps its files and returns to its parent. Tickets and
+  folder keeps its files and subfolders and returns to its parent. Tickets and
   the new-session composer opened from Files return to that folder on close;
   choosing **Files** dismisses the composer. Ticket attachments use the same
   preview and retain an unavailable history row after their file is deleted.
@@ -1971,6 +1986,11 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/server/integration/test_sessions_permissions.py::test_fork_switch_denies_session_scoped_target_without_access`.
   These exercise authenticated routes and stores; the single-user browser
   recipe cannot prove cross-user access rules.
+- **`fork`, model row for a native target:**
+  `web/src/shell/ForkSessionDialog.test.tsx` ("Cursor target") covers the
+  host-resolved Cursor model row next to the mode: an explicit pick is sent as
+  the fork's model override; a failed lookup with only the mode touched sends
+  no model.
 - **`clone`:**
   `tests/e2e_ui/sessions/test_clone_session.py::test_clone_session_copies_transcript_and_navigates`,
   `tests/e2e_ui/fork_session/test_typed_workspace_enables_clone.py::test_typed_tilde_workspace_enables_clone`

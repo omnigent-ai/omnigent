@@ -15,6 +15,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { FoldedTicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
+import type { LoadedTicketPullRequests } from "@/projectHome/FactoryTicketPullRequests";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { FileActionHost } from "@/shell/fileCommands/FileActionHost";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
@@ -143,11 +144,13 @@ function renderMarkdown(
     personMentions = [],
     roleMentions = [],
     folded = false,
+    linkedPullRequests,
   }: {
     host?: boolean;
     personMentions?: readonly PersonMentionForm[];
     roleMentions?: readonly RoleMentionForm[];
     folded?: boolean;
+    linkedPullRequests?: LoadedTicketPullRequests;
   } = {},
 ): void {
   changedPaths = changed;
@@ -162,7 +165,11 @@ function renderMarkdown(
           {host && <FileActionHost />}
           {folded ? (
             <MemoryRouter>
-              <FoldedTicketMarkdown personMentions={personMentions} roleMentions={roleMentions}>
+              <FoldedTicketMarkdown
+                personMentions={personMentions}
+                roleMentions={roleMentions}
+                linkedPullRequests={linkedPullRequests}
+              >
                 {markdown}
               </FoldedTicketMarkdown>
             </MemoryRouter>
@@ -797,24 +804,32 @@ describe("person mention pills", () => {
     expect(document.body).toHaveTextContent("@ß @ẞ @Σ @ς");
   });
 
-  it("keeps role chips in folded and expanded ticket activity", () => {
-    renderMarkdown(
-      `Ask @Engineer.\n\n${"Details. ".repeat(110)}\n\nThen @Engineer.`,
-      [],
-      FILE_VIEWER,
-      "loading",
-      {
-        folded: true,
-        roleMentions: [{ form: "Engineer", label: "Engineer", roleId: "engineer" }],
-      },
-    );
-    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
-    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(2);
-    fireEvent.click(screen.getByRole("button", { name: "Show less" }));
-    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
+  it.each([undefined, [], ["https://github.com/example/repo/pull/12"]])(
+    "keeps role chips in folded and expanded ticket activity with PR cache %j",
+    (urls) => {
+      renderMarkdown(
+        `Ask @PR 12 about PR 12, not \\#12.\n\n${"Details. ".repeat(110)}\n\nThen @PR 12.`,
+        [],
+        FILE_VIEWER,
+        "loading",
+        {
+          folded: true,
+          roleMentions: [{ form: "PR 12", label: "PR 12", roleId: "engineer" }],
+          linkedPullRequests: urls && { complete: true, urls },
+        },
+      );
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+      expect(screen.getByTestId("role-mention-pill")).toHaveTextContent("@PR 12");
+      expect(screen.queryAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(
+        urls ?? [],
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("uses the same safe matcher for role chips and keeps the role's avatar identity", () => {
     renderMarkdown(

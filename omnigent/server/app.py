@@ -77,6 +77,7 @@ from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.background import OwnedProjects
 from omnigent.factory.board_scan import BoardScanDelivery
+from omnigent.factory.home_router import home_space_router_session
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -169,6 +170,7 @@ from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvi
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
+from omnigent.server.routes.chrome_browser_desktop import create_chrome_browser_desktop_router
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -363,6 +365,7 @@ class ServerInfoResponse(BaseModel):
     factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
     ticket_activity_push: bool = False
+    factory_project_updates: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -416,6 +419,8 @@ class ServerInfoResponse(BaseModel):
     project_mute: bool = True
     # Project create accepts Factory intent and validates its runtime target.
     factory_project_runtime_validation: bool = True
+    # Factory roles without their own agent or harness inherit the project mode.
+    factory_project_permission_modes: bool = True
     # GET /v1/sessions applies ``include_archived`` to ``visibility=mine`` and
     # ``shared``; older servers drop archived rows there.
     session_list_scoped_archives: bool = True
@@ -2709,7 +2714,8 @@ def create_app(
         ``wrong_replica`` refusals; ``None`` owns every space (one process).
     :param owner_cache_single_process: With ``space_ownership`` left ``None``, attests that this
         is the only process with access to the space storage. The owner cache serves reads only
-        under such an attestation, or under a provider's own.
+        under such an attestation, or under a provider's own. The flag also enables push.
+        Custom providers must explicitly attest publication with writers_publish().
     :param space_access: Who may do what with a space; ``None`` gives the owner
         everything and everyone else their space grants in ``permission_store``.
     :param project_access_provider: Project access beyond ownership (levels, shares and
@@ -3999,6 +4005,8 @@ def create_app(
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
+    # Read by the Lead's home_space_set tool to check a Space before linking it.
+    app.state.space_store = space_store
     app.state.spaces_available = lambda: (
         space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
     )
@@ -5332,6 +5340,9 @@ def create_app(
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
+                "factory_project_updates": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
@@ -5356,6 +5367,7 @@ def create_app(
                 "session_create_mute": True,
                 "project_mute": True,
                 "factory_project_runtime_validation": True,
+                "factory_project_permission_modes": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
                 "sibling_sessions": frontend_features[Feature.SIBLING_SESSIONS.value],
@@ -5736,6 +5748,25 @@ def create_app(
         prefix="/v1",
         tags=["chrome-browser"],
     )
+    app.include_router(
+        create_chrome_browser_desktop_router(
+            conversation_store=conversation_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ),
+        prefix="/v1",
+        tags=["chrome-browser"],
+    )
+    # Inside the auth and project middlewares added later, so identity and project
+    # shares are in place; inert while chrome_browser is off.
+    from omnigent.server.routes._mac_chrome_input import ForeignSessionWriteMiddleware
+
+    app.add_middleware(
+        ForeignSessionWriteMiddleware,
+        auth_provider=auth_provider,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER):
         app.include_router(
             create_chrome_browser_attach_router(
@@ -5869,6 +5900,8 @@ def create_app(
             prefix="/v1",
             tags=["scheduled_tasks"],
         )
+    # Closed by the account routes when a user's sessions end; the spaces router adds to it.
+    app.state.space_socket_invalidations = []
     if space_store is not None:
         resolved_space_access = space_access or PermissionStoreSpaceAccess(
             space_store, permission_store
@@ -5880,6 +5913,14 @@ def create_app(
                 space_store, resolved_space_access, enabled=app.state.spaces_available
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
+
+        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+            # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
+            factory_runtime = getattr(app.state, "factory", None)
+            if factory_runtime is None or not app.state.spaces_available():
+                return None
+            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+
         app.include_router(
             spaces.create_spaces_router(
                 space_store,
@@ -5888,7 +5929,9 @@ def create_app(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
                 space_ownership=space_ownership,
+                user_invalidations=app.state.space_socket_invalidations,
                 owner_cache_single_process=owner_cache_single_process,
+                home_router=_home_router,
             ),
             prefix="/v1",
             tags=["spaces"],

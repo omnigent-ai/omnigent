@@ -395,11 +395,35 @@ describe("ChatComposer", () => {
     rerender(
       <ChatComposer
         {...props}
-        keyboard={{ submitWithModEnter: true, preventsKeyboardSubmit: true }}
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: true }}
       />,
     );
-    expect(fireEvent.keyDown(input, { key: "Enter", ctrlKey: true })).toBe(true);
+    // Touch or narrow layout: plain Enter stays the browser's newline and never
+    // reaches the controller, while an attached keyboard's chords use the ⌘↵ mapping
+    // whatever the setting.
+    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(true);
     expect(onKeyDown).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
+      shouldSubmitFromKeyboard: true,
+      shouldPreferSendOverCompletion: true,
+      shouldSteerAllFromKeyboard: false,
+      shouldInterruptAndSendFromKeyboard: false,
+    });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true, shiftKey: true });
+    expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
+      shouldSubmitFromKeyboard: false,
+      shouldPreferSendOverCompletion: false,
+      shouldSteerAllFromKeyboard: true,
+      shouldInterruptAndSendFromKeyboard: false,
+    });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true, altKey: true });
+    expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
+      shouldSubmitFromKeyboard: false,
+      shouldPreferSendOverCompletion: false,
+      shouldSteerAllFromKeyboard: false,
+      shouldInterruptAndSendFromKeyboard: true,
+    });
   });
 
   it.each([

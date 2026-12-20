@@ -127,6 +127,7 @@ import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
+import { useFactoryUpdatesProject } from "./useTicketActivityPush";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
@@ -204,6 +205,7 @@ export function FactoryProjectGate({
   overlayClearance?: string;
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
+  useFactoryUpdatesProject(projectId);
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
@@ -259,6 +261,7 @@ function FactoryProjectHome({
   overlayClearance?: string;
 }) {
   const viewerId = useViewerId();
+  const spacesEnabled = useSpacesEnabled();
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
     queryFn: () => readFactorySettings(projectId),
@@ -390,7 +393,6 @@ function FactoryProjectHome({
     },
   );
   const queryClient = useQueryClient();
-  const spacesEnabled = useSpacesEnabled();
   const homeSpaceId =
     owner && spacesEnabled && settings.data?.beta_available === true
       ? (settings.data.home_space_id ?? null)
@@ -831,6 +833,14 @@ function FactoryProjectHome({
           enabled={settings.data.beta_available === true}
           visible={!boardHidden}
           canEdit={canEditBoard(level)}
+          // The Lead links the Home space from its own session, so no event says so: the
+          // board's clock looks again while an owner's project has none.
+          refreshSettings={
+            owner &&
+            spacesEnabled &&
+            "home_space_id" in settings.data &&
+            !settings.data.home_space_id
+          }
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard
@@ -878,7 +888,7 @@ function FactoryProjectHome({
                         ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
                         ["board", "Board", PanelsTopLeftIcon],
                         ["summary", "Summary", AlignLeftIcon],
-                        ["rules", "Rules", ScrollTextIcon],
+                        ["rules", "Config", ScrollTextIcon],
                       ] as const
                     ).map(([view, label, Icon]) => (
                       <Link
@@ -936,7 +946,6 @@ function FactoryProjectHome({
                     key={projectId}
                     projectId={projectId}
                     permissionLevel={level}
-                    owner={owner}
                     active={summaryOpen && mainAreaVisible}
                   />
                 ) : null

@@ -2191,3 +2191,31 @@ async def test_a_negative_scan_interval_turns_the_scan_off_until_it_changes(scan
 def test_only_a_finite_negative_value_turns_a_loop_off(value, expected):
     # Every cadence hook shares this normalization, so a malformed value never stops a loop.
     assert board_scan.seconds_or_off(value, 60.0) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_saved_reminder_hints_open_panels(scan_board):
+    # Reminders reach no ticket listener, so the activity hint is how an open panel learns.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role, stage_id="open")
+    until = datetime.fromtimestamp(clock() + 1, UTC).isoformat() + " Check the import now"
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, role.active_session_id),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": until}],
+    )
+    hints = []
+    stop = board.factory.on_ticket_activity(hints.append)
+    try:
+        hints.clear()
+        clock.now += 2
+        await board.worker._board_scan.maybe_scan(leased=False)
+    finally:
+        stop()
+    assert len(_reminders(board, project, ticket)) == 1
+    assert [(hint.project_id, hint.ticket_ids) for hint in hints] == [
+        (project.id, frozenset({ticket["id"]}))
+    ]

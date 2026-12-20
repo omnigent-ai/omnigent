@@ -27,6 +27,7 @@ from omnigent.runner import (
     github_search,
     pr_actions,
     pr_resource,
+    pull_request_metadata,
 )
 from omnigent.runner.github_images import ImageRefused, PullRequestImage
 from omnigent.runner.pull_request_errors import (
@@ -425,7 +426,17 @@ def run_pull_request_op(
     :raises PullRequestRefused: FAILED_PRECONDITION for a PR the session doesn't link, or
         another refusal with its code and reason; UNKNOWN for a change GitHub never confirmed.
     """
-    return _under_vouch(call, name, lambda: PULL_REQUEST_OPS[name](reader, call, request))
+    operation = PULL_REQUEST_OPS[name]
+    if not pull_request_metadata.marked(name, request):
+        return _under_vouch(call, name, lambda: operation(reader, call, request))
+    # The web's metadata client asked: the answer names when and as whom it was read.
+    return _under_vouch(
+        call,
+        name,
+        lambda: pull_request_metadata.run_marked(
+            name, _root(reader), request, lambda: operation(reader, call, request)
+        ),
+    )
 
 
 def run_pull_request_stream_op(
