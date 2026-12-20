@@ -28,6 +28,7 @@ import {
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
+import { SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY } from "@/lib/sidebarHiddenNavItems";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { CREATED_BY_SESSION_LABEL_KEY } from "./CreatedBySession";
 // Integration tests for the Sidebar's session list. The search box no
@@ -2311,6 +2312,116 @@ describe("Sidebar session list", () => {
     await waitFor(() => {
       expect(screen.getAllByTestId("session-tooltip-location")[0]).toHaveTextContent(expected);
     });
+  });
+});
+
+describe("Sidebar Edit sidebar", () => {
+  const WORKFLOWS_INFO: ServerInfo = { ...AUTOMATIONS_INFO, features: { workflows: true } };
+  const primaryNav = () => screen.getByTestId("sidebar-primary-nav");
+
+  function openEditSidebarFrom(row: HTMLElement) {
+    fireEvent.contextMenu(row);
+    fireEvent.click(
+      within(screen.getByTestId("sidebar-nav-item-menu")).getByRole("menuitem", {
+        name: "Edit sidebar…",
+      }),
+    );
+    return screen.getByRole("dialog", { name: "Edit sidebar" });
+  }
+
+  function openMoreMenu() {
+    fireEvent.pointerDown(screen.getByTestId("sidebar-more-nav"), {
+      button: 0,
+      ctrlKey: false,
+      pointerType: "mouse",
+    });
+    return screen.getByTestId("sidebar-more-nav-menu");
+  }
+
+  it("shows every promoted row and no More row when nothing is hidden", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, WORKFLOWS_INFO);
+
+    for (const id of ["new-chat-button", "scheduled-tasks-nav", "workflows-nav", "inbox-button"])
+      expect(within(primaryNav()).getByTestId(id)).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+  });
+
+  it("hides a row from the dialog, lists it under More, and navigates from there", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, WORKFLOWS_INFO);
+
+    const dialog = openEditSidebarFrom(screen.getByTestId("scheduled-tasks-nav"));
+    // The dialog lists only the rows this viewer has, each shown.
+    expect(
+      within(dialog)
+        .getAllByRole("switch")
+        .map((toggle) => [toggle.getAttribute("aria-label"), toggle.getAttribute("aria-checked")]),
+    ).toEqual([
+      ["New session", "true"],
+      ["Automations", "true"],
+      ["Workflows", "true"],
+      ["Inbox", "true"],
+    ]);
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    expect(within(dialog).getByRole("switch", { name: "Inbox" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    fireEvent.keyDown(dialog, { key: "Escape" });
+
+    expect(screen.queryByTestId("inbox-button")).toBeNull();
+    const menu = openMoreMenu();
+    const inbox = within(menu).getByRole("menuitem", { name: "Inbox" });
+    expect(inbox).toHaveAttribute("href", "/inbox");
+    expect(within(menu).getByRole("menuitem", { name: "Edit sidebar…" })).toBeInTheDocument();
+    expect(screen.getByTestId("new-chat-button")).toHaveClass("bg-[var(--sidebar-active)]");
+    fireEvent.click(inbox);
+    // Leaving "/" for the Inbox takes New session's highlight away.
+    expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
+  });
+
+  it("keeps the hidden rows across a remount", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    const first = renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+    const dialog = openEditSidebarFrom(screen.getByTestId("new-chat-button"));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Automations" }));
+    first.unmount();
+
+    renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+    expect(screen.queryByTestId("scheduled-tasks-nav")).toBeNull();
+    expect(within(openMoreMenu()).getByRole("menuitem", { name: "Automations" })).toHaveAttribute(
+      "href",
+      "/tasks",
+    );
+  });
+
+  it("ignores stored IDs of rows that are unknown or unavailable", () => {
+    localStorage.setItem(
+      SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
+      JSON.stringify(["no-such-row", "workflows", 7]),
+    );
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    // Workflows is off for this server, so its stored hide changes nothing on screen.
+    renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+  });
+
+  it.each([
+    ["Shift+F10", { key: "F10", shiftKey: true }],
+    ["the Menu key", { key: "ContextMenu" }],
+  ])("opens a row's context menu from %s", (_name, keys) => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    fireEvent.keyDown(screen.getByTestId("inbox-button"), keys);
+    expect(
+      within(screen.getByTestId("sidebar-nav-item-menu")).getByRole("menuitem", {
+        name: "Edit sidebar…",
+      }),
+    ).toBeInTheDocument();
   });
 });
 

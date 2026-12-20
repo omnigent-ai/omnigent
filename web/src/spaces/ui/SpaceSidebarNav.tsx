@@ -372,10 +372,13 @@ function SpacesNavRow({
 export function SpaceSidebarNav({
   active,
   onNavigate,
+  hidden = false,
 }: {
   /** Whether a Space page is open. */
   active: boolean;
   onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void;
+  /** The user hid Spaces from the sidebar: its row and pins don't render, but syncing goes on. */
+  hidden?: boolean;
 }) {
   const enabled = useSpacesEnabled();
   const shelf = useSpaceShelf();
@@ -400,7 +403,7 @@ export function SpaceSidebarNav({
     collapsedPreference.write(!collapsed);
   };
   const { open: openInPlace, openingId } = useOpenSpaceInPlace();
-  if (!enabled) return null;
+  if (!enabled || hidden) return null;
   const pinned = shelf.data?.pinned ?? [];
   const isCurrent = (pinId: string) =>
     rebasePath(spaceBoardPath(pinId)) === pathname || fullScreenId === pinId;
