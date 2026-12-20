@@ -1,5 +1,5 @@
 import { createRef } from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { setEmbedRoot } from "@/lib/host";
 import { SelectionPopup, SelectionPopupActions } from "./SelectionPopup";
@@ -9,6 +9,7 @@ afterEach(() => {
   setEmbedRoot(null);
   window.getSelection()?.removeAllRanges();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 it.each([true, false])("portals outside the transcript (embedded: %s)", (embedded) => {
@@ -36,7 +37,7 @@ it.each([true, false])("portals outside the transcript (embedded: %s)", (embedde
   expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
 });
 
-it("sits below the selection on a touch client, where the browser's own menu is above it", () => {
+function renderTouchSelection(rect: DOMRect) {
   vi.spyOn(window, "matchMedia").mockImplementation(
     (query: string) =>
       ({
@@ -46,25 +47,62 @@ it("sits below the selection on a touch client, where the browser's own menu is 
         removeEventListener: () => {},
       }) as unknown as MediaQueryList,
   );
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(44);
   const containerRef = createRef<HTMLDivElement>();
+  const onReply = vi.fn();
   render(
     <>
       <div ref={containerRef}>Selected message</div>
-      <SelectionPopup containerRef={containerRef} onReply={() => undefined} />
+      <SelectionPopup containerRef={containerRef} onReply={onReply} />
     </>,
   );
 
   const range = document.createRange();
   range.selectNodeContents(containerRef.current!);
-  range.getBoundingClientRect = () => new DOMRect(10, 30, 80, 20);
+  range.getBoundingClientRect = () => rect;
   window.getSelection()!.addRange(range);
   fireEvent(document, new Event("selectionchange"));
+  return onReply;
+}
 
-  expect(screen.getByRole("button", { name: "Reply" }).parentElement).toHaveStyle({
-    left: "50px",
-    top: "50px",
-    transform: "translate(-50%, 28px)",
+it("leaves room for the iPhone menu below the selection and passes the selected text to Reply", () => {
+  const rect = new DOMRect(10, 280, 380, 52);
+  const onReply = renderTouchSelection(rect);
+  const reply = screen.getByRole("button", { name: "Reply" });
+  // On iPhone the handle and menu together reached 59px below this two-line selection.
+  const top = parseFloat(reply.parentElement!.style.top);
+  expect(top).toBeGreaterThan(rect.bottom + 59);
+  expect(top + 44).toBeLessThanOrEqual(window.innerHeight);
+  fireEvent.click(reply);
+  expect(onReply).toHaveBeenCalledExactlyOnceWith("Selected message");
+  expect(window.getSelection()!.isCollapsed).toBe(true);
+});
+
+it("moves above the selection when the visible viewport shrinks past its end", () => {
+  const viewport = Object.assign(new EventTarget(), { offsetTop: 40, height: 760 });
+  vi.stubGlobal("visualViewport", viewport);
+  const rect = new DOMRect(10, 420, 280, 170);
+  renderTouchSelection(rect);
+  const row = screen.getByRole("button", { name: "Reply" }).parentElement!;
+  expect(parseFloat(row.style.top)).toBeGreaterThan(rect.bottom);
+  viewport.height = 500;
+  act(() => {
+    viewport.dispatchEvent(new Event("resize"));
   });
+  const top = parseFloat(row.style.top);
+  expect(top).toBeGreaterThanOrEqual(viewport.offsetTop);
+  expect(top + 44).toBeLessThan(rect.top - 59);
+});
+
+it("keeps actions visible for a screen-spanning selection until it scrolls out of view", () => {
+  const rect = new DOMRect(10, 120, 280, 1000);
+  renderTouchSelection(rect);
+  const top = parseFloat(screen.getByRole("button", { name: "Reply" }).parentElement!.style.top);
+  expect(top).toBeGreaterThan(rect.top);
+  expect(top + 44).toBeLessThan(window.innerHeight);
+  rect.y = -1200;
+  fireEvent.scroll(document);
+  expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
 });
 
 it.each([

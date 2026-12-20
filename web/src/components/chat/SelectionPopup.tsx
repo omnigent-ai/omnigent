@@ -68,7 +68,28 @@ export function SelectionPopup({
     };
   }, [updatePopup]);
 
+  // Scrolling a selection or opening the keyboard can change which side has room.
+  const trackViewport = touchClient && popupPos !== null;
+  useEffect(() => {
+    if (!trackViewport) return;
+    const viewport = window.visualViewport;
+    document.addEventListener("scroll", updatePopup, true);
+    window.addEventListener("resize", updatePopup);
+    viewport?.addEventListener("resize", updatePopup);
+    viewport?.addEventListener("scroll", updatePopup);
+    return () => {
+      document.removeEventListener("scroll", updatePopup, true);
+      window.removeEventListener("resize", updatePopup);
+      viewport?.removeEventListener("resize", updatePopup);
+      viewport?.removeEventListener("scroll", updatePopup);
+    };
+  }, [trackViewport, updatePopup]);
+
   if (!popupPos) return null;
+  if (touchClient) {
+    const { start, end } = visibleViewport();
+    if (popupPos.bottom < start || popupPos.top > end) return null;
+  }
 
   const act = (handler: (text: string) => void) => {
     const text = selectedTextRef.current;
@@ -79,10 +100,9 @@ export function SelectionPopup({
     selectedTextRef.current = "";
   };
   return (
-    // A touch browser shows its own selection menu above the selection, so the buttons go below.
     <SelectionPopupActions
-      position={{ x: popupPos.x, y: touchClient ? popupPos.bottom : popupPos.top }}
-      placement={touchClient ? "below" : "above"}
+      position={{ x: popupPos.x, y: popupPos.top }}
+      touchSelectionBottom={touchClient ? popupPos.bottom : undefined}
       onReply={() => act(onReply)}
       onAskInSideChat={onAskInSideChat ? () => act(onAskInSideChat) : undefined}
     />
@@ -93,11 +113,28 @@ export function SelectionPopup({
 const FLOATING_BUTTON_CLASS =
   "mobile-touch-target gap-1 mobile-app:px-3.5 shadow-md hover:bg-secondary hover:brightness-95 dark:hover:brightness-110";
 
-// Clears the handle a touch browser hangs below the end of the selection.
-const BELOW_SELECTION_OFFSET_PX = 28;
-
-// Smallest gap left between the buttons and a side of the viewport.
 const VIEWPORT_MARGIN_PX = 8;
+
+// iOS can put its menu on either side. The handle and menu take about 60 CSS pixels
+// together, and the browser doesn't expose their bounds.
+const TOUCH_MENU_CLEARANCE_PX = 80;
+
+function visibleViewport() {
+  const viewport = window.visualViewport;
+  const start = viewport?.offsetTop ?? 0;
+  return { start, end: start + (viewport?.height ?? window.innerHeight) };
+}
+
+function touchPopupTop(top: number, bottom: number, height: number) {
+  const { start, end } = visibleViewport();
+  const below = bottom + TOUCH_MENU_CLEARANCE_PX;
+  if (below + height <= end - VIEWPORT_MARGIN_PX) return below;
+  const above = top - TOUCH_MENU_CLEARANCE_PX - height;
+  if (above >= start + VIEWPORT_MARGIN_PX) return above;
+
+  // A long selection can span the viewport. Stay between its two handles.
+  return (start + end - height) / 2;
+}
 
 // Prevent the mousedown from clearing the selection before it is read.
 function keepSelection(event: React.MouseEvent) {
@@ -107,18 +144,18 @@ function keepSelection(event: React.MouseEvent) {
 /**
  * The popup's buttons on their own, for a selection tracked elsewhere, such as text selected
  * inside a sandboxed space frame. `position` is the selection's top center in viewport
- * coordinates, or its bottom center when `placement` is "below".
+ * coordinates. Touch selections also pass their bottom edge to allow placement below.
  */
 export function SelectionPopupActions({
   position,
-  placement = "above",
+  touchSelectionBottom,
   onReply,
   onAskInSideChat,
   onAddComment,
   note,
 }: {
   position: { x: number; y: number };
-  placement?: "above" | "below";
+  touchSelectionBottom?: number;
   onReply: () => void;
   onAskInSideChat?: () => void;
   /** Comments on the selection, like a file's Add comment. */
@@ -127,12 +164,17 @@ export function SelectionPopupActions({
   note?: string;
 }) {
   const popupRef = useRef<HTMLDivElement>(null);
-  // `position.x`, moved inward where the buttons would cross a side of the viewport.
   const [left, setLeft] = useState(position.x);
+  const [touchTop, setTouchTop] = useState(position.y);
   useLayoutEffect(() => {
-    const reach = (popupRef.current?.offsetWidth ?? 0) / 2 + VIEWPORT_MARGIN_PX;
+    const popup = popupRef.current;
+    if (!popup) return;
+    const reach = popup.offsetWidth / 2 + VIEWPORT_MARGIN_PX;
     setLeft(Math.max(reach, Math.min(position.x, window.innerWidth - reach)));
-  }, [position.x, note]);
+    if (touchSelectionBottom !== undefined) {
+      setTouchTop(touchPopupTop(position.y, touchSelectionBottom, popup.offsetHeight));
+    }
+  }, [position, touchSelectionBottom, note]);
 
   // Panel containment changes the fixed-position origin; use the viewport.
   return createPortal(
@@ -141,15 +183,12 @@ export function SelectionPopupActions({
       className="flex w-max flex-wrap justify-center mobile-app:gap-2"
       style={{
         position: "fixed",
-        // Translate left by 50% to center the buttons over the midpoint of the
-        // selection, and up by 100% + 6px to sit just above the selection rect,
-        // or down to sit below it.
         left,
-        top: position.y,
+        top: touchSelectionBottom === undefined ? position.y : touchTop,
         transform:
-          placement === "below"
-            ? `translate(-50%, ${BELOW_SELECTION_OFFSET_PX}px)`
-            : "translate(-50%, calc(-100% - 6px))",
+          touchSelectionBottom === undefined
+            ? "translate(-50%, calc(-100% - 6px))"
+            : "translateX(-50%)",
         maxWidth: `calc(100vw - ${2 * VIEWPORT_MARGIN_PX}px)`,
         zIndex: 50,
       }}
