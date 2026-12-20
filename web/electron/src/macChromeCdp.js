@@ -6,7 +6,7 @@
 // same `{ send, close, onMessage, onClose }` shape (for example a WebSocket) fits.
 
 const { EventEmitter } = require("node:events");
-const { StepRefusal, stepRefusal } = require("./macChromeStep");
+const { StepRefusal, stepRefusal, stepTaken } = require("./macChromeStep");
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 30000;
 // A full-page PNG at 2x can run to tens of MB of base64; a frame larger than this is garbage.
@@ -239,6 +239,7 @@ class CdpConnection extends EventEmitter {
     // An agent step's side effect goes out only while the step may still act (macChromeStep.js).
     const refused = stepRefusal(method, params);
     if (refused) return Promise.reject(new StepRefusal(refused));
+    const taken = stepTaken(method, params);
     const id = this.nextId++;
     const message = { id, method, params };
     if (sessionId) message.sessionId = sessionId;
@@ -248,7 +249,17 @@ class CdpConnection extends EventEmitter {
         reject(new Error(`${method} timed out after ${timeoutMs} ms`));
       }, timeoutMs);
       // Registered before writing, so a reply delivered synchronously still finds it.
-      this.pending.set(id, { method, resolve, reject, timer });
+      this.pending.set(id, {
+        method,
+        resolve: taken
+          ? (value) => {
+              taken();
+              resolve(value);
+            }
+          : resolve,
+        reject,
+        timer,
+      });
       try {
         this.transport.send(JSON.stringify(message));
       } catch (error) {

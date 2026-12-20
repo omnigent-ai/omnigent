@@ -1252,13 +1252,61 @@ describe("macChrome agent — page data only from a document the agent may read"
     // Once: the documents before and after are both checked, and readable.
     const once = await read(["https://second.example/"]);
     assert.equal(once.ok, true, JSON.stringify(once));
-    // Twice: the one in between was never checked.
+    // Twice: the one in between was never checked, whatever shape its answer takes (a page's
+    // script can make the snapshot's answer look like a bare acknowledgement).
+    browser.evaluate = (expression, page) => {
+      if (expression.includes("__omni_snapshot_id__")) {
+        browser.navigateTo(page, "https://public.example/w");
+        browser.navigateTo(page, "https://second.example/b2");
+      }
+      return { result: { type: "string", value: JSON.stringify({ ok: SECRET }) } };
+    };
+    const disguised = await agent("s1", "perform", { action: "snapshot" });
+    assert.equal(disguised.ok, false);
+    assert.equal(JSON.stringify(disguised).includes(SECRET), false);
+    // Even an exact acknowledgement from a page script is the page's: the action decides.
+    browser.evaluate = (expression, page) => {
+      if (expression.includes("__omni_snapshot_id__")) {
+        browser.navigateTo(page, "https://public.example/w3");
+        browser.navigateTo(page, "https://second.example/b3");
+      }
+      return { result: { type: "string", value: '{"ok":true}' } };
+    };
+    assert.equal((await agent("s1", "perform", { action: "snapshot" })).ok, false);
     const twice = await read(["https://public.example/a", "https://second.example/b"]);
     assert.deepEqual(twice, {
       ok: false,
       error:
         "the page changed more than once while the action read it; take a snapshot to see where it is",
     });
+  });
+
+  it("keeps an action done when the page changed twice after it, its result saying nothing of the page", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const page = [...browser.targets.values()].find((p) => p.url === "https://public.example/");
+    const handle = browser.handle.bind(browser);
+    let redirected = false;
+    browser.handle = (message) => {
+      // The key goes in; the page goes to one page, then by script to another.
+      if (
+        !redirected &&
+        message.method === "Input.dispatchKeyEvent" &&
+        message.params.type === "keyUp"
+      ) {
+        redirected = true;
+        const answer = handle(message);
+        browser.navigateTo(page, "https://public.example/next");
+        browser.navigateTo(page, "https://second.example/landed");
+        return answer;
+      }
+      return handle(message);
+    };
+    const pressed = await agent("s1", "perform", { action: "press_key", params: { key: "a" } });
+    assert.ok(redirected);
+    assert.deepEqual(pressed, { ok: true, result: '{"ok":true}' });
   });
 
   it("refuses a history move that loads a withheld page, naming nothing of it", async () => {
@@ -1498,6 +1546,52 @@ describe("macChrome agent — a step's guard, checked as each command goes out",
     assert.equal(
       after.filter((m) => m.params.type === "keyUp" && m.params.key !== "Shift").length,
       0,
+    );
+  });
+
+  it("lets go only of what the step still holds: a released key or button is the step's no more", async () => {
+    const browser = new FakeCdpBrowser();
+    const connection = new CdpConnection(browser.transport());
+    let refusal = null;
+    const mouse = (type) =>
+      connection.send("Input.dispatchMouseEvent", {
+        type,
+        x: 1,
+        y: 1,
+        button: "left",
+        clickCount: 1,
+      });
+    await runStep(
+      () => refusal,
+      async () => {
+        // A first click, pressed and released; then the step is revoked before its second.
+        await mouse("mousePressed");
+        await mouse("mouseReleased");
+        refusal = NO_CONSENT;
+        await assert.rejects(mouse("mousePressed"), { message: NO_CONSENT });
+        // The cleanup's release for that refused press: nothing of the step's is held.
+        await assert.rejects(mouse("mouseReleased"), { message: NO_CONSENT });
+      },
+    );
+    assert.deepEqual(
+      browser.sent.filter((m) => m.method === "Input.dispatchMouseEvent").map((m) => m.params.type),
+      ["mousePressed", "mouseReleased"],
+    );
+    // A release Chrome failed leaves the hold, for the cleanup to release again.
+    refusal = null;
+    browser.failOnce.add("Input.dispatchKeyEvent");
+    const key = (type) =>
+      connection.send("Input.dispatchKeyEvent", { type, key: "Shift", code: "ShiftLeft" });
+    await runStep(
+      () => refusal,
+      async () => {
+        await key("rawKeyDown").catch(() => {});
+        await key("rawKeyDown");
+        browser.failOnce.add("Input.dispatchKeyEvent");
+        await assert.rejects(key("keyUp"));
+        refusal = NO_CONSENT;
+        await key("keyUp");
+      },
     );
   });
 
