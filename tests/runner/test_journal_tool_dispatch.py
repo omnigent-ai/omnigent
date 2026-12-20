@@ -674,20 +674,21 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
                 await poll_until_async(lambda: len(asked) == 2, timeout_s=5)
                 assert asked[0] == asked[1]
                 assert not pending_approvals.has_pending(SESSION)
-            # The server forwards the answer to the runner as it does any other.
-            response = await runner_client.post(
-                f"/v1/sessions/{SESSION}/events",
-                json={
-                    "type": "approval",
-                    "data": {
-                        "elicitation_id": elicitation_id,
-                        "action": action,
-                        **({"content": content} if content else {}),
-                    },
+            url = f"/v1/sessions/{SESSION}/events"
+            approval = {
+                "type": "approval",
+                "data": {
+                    "elicitation_id": elicitation_id,
+                    "action": action,
+                    **({"content": content} if content else {}),
                 },
-            )
-            assert response.status_code in (200, 204)
+            }
+            response = await runner_client.post(url, json=approval)
+            assert response.status_code == 204
             await poll_until_async(lambda: messages, timeout_s=5)
+            # A runner without a waiter must not acknowledge or interrupt the harness.
+            stale = await runner_client.post(url, json=approval)
+            assert stale.status_code == 409
         finally:
             await journal_tools.cancel_session_questions(SESSION)
     assert messages == [
@@ -702,8 +703,8 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
             },
         }
     ]
-    # A late dismissal doesn't interrupt what the agent is doing by then.
-    assert [event["type"] for event in harness.patched_events] == ["approval"]
+    # The runner owns this question. Neither a verdict nor a late interrupt goes to the harness.
+    assert not harness.patched_events
     assert published[-1] == {
         "type": "response.elicitation_resolved",
         "elicitation_id": elicitation_id,

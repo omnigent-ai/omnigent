@@ -55,6 +55,7 @@ from omnigent.entities.session_resources import (
     session_resource_view_to_dict,
     terminal_resource_id,
 )
+from omnigent.entities.workflow_questions import WORKFLOW_ELICITATION_PREFIX
 from omnigent.errors import (
     SESSION_AGENT_MISSING_MESSAGE,
     SUB_AGENT_UNRESOLVED_MESSAGE,
@@ -10102,6 +10103,11 @@ def create_runner_app(
                 _elicit_action == "accept",
                 _elicit_content if isinstance(_elicit_content, dict) else None,
             )
+            workflow_question = str(_data.get("elicitation_id", "")).startswith(
+                WORKFLOW_ELICITATION_PREFIX
+            )
+            if workflow_question and not runner_owned_approval:
+                return JSONResponse(status_code=409, content={"error": "no_pending_question"})
             # Ordinary Pi dialog rejection is an answer, not a tool denial.
             pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
             # MCP form verdicts belong to the awaiting tool, including stale replies.
@@ -10127,6 +10133,10 @@ def create_runner_app(
                     )
                 except Exception:  # noqa: BLE001 — best-effort; deny path continues
                     pass
+            if workflow_question:
+                # The runner consumed this answer. A second POST to the harness can fail
+                # even though the waiting tool has already resumed.
+                return Response(status_code=204)
             body = {**_data, "type": "approval"}
 
         try:

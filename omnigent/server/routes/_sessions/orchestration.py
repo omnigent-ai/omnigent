@@ -65,6 +65,7 @@ from omnigent.entities.conversation import (
     without_runtime_origin,
 )
 from omnigent.entities.permission import SessionPermission
+from omnigent.entities.workflow_questions import WORKFLOW_ELICITATION_PREFIX
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_availability import (
@@ -3162,7 +3163,10 @@ async def _resolve_elicitation(
     badge clear, and runner forward — stay identical regardless of
     how the verdict arrived.
 
-    Three effects, in order:
+    Workflow answers go to their runner first. Only the runner waits for them,
+    so a failed forward must leave the question open for a retry.
+
+    For other elicitations there are three effects, in order:
 
     1. **Server-side harness Future.** Claude-native permission
        hooks (and any other server-parked elicitation) register a
@@ -3241,6 +3245,28 @@ async def _resolve_elicitation(
                     "This command approval changed. Refresh it before remembering a rule.",
                     code=ErrorCode.INVALID_INPUT,
                 )
+    workflow_answer = isinstance(elicitation_id, str) and elicitation_id.startswith(
+        WORKFLOW_ELICITATION_PREFIX
+    )
+    if workflow_answer:
+        pending = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+        if pending is None:
+            return
+        params = pending[1].get("params")
+        if (
+            not isinstance(params, dict)
+            or params.get("phase") != "workflow_request_input"
+            or params.get("target_session_id") not in (None, session_id)
+        ):
+            return
+        response = await _forward_approval_to_runner(
+            session_id, data, runner_router, require_receipt=True
+        )
+        if response is None or not response.is_success:
+            raise OmnigentError(
+                "Couldn't confirm your answer. Check the conversation before you try again.",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            )
     if isinstance(elicitation_id, str) and await _resolve_native_delivery(
         session_id, elicitation_id, data, conversation_store
     ):
@@ -3298,7 +3324,12 @@ async def _resolve_elicitation(
                     )
                 )
                 _prune_pre_resolved_harness_elicitations()
-    elif harness_future is None and isinstance(elicitation_id, str) and elicitation_id:
+    elif (
+        not workflow_answer
+        and harness_future is None
+        and isinstance(elicitation_id, str)
+        and elicitation_id
+    ):
         # Nothing parked (severed long-poll mid-retry, or a runner-side
         # id that just ages out) — tombstone the verdict so a re-park
         # returns it; consume is session-checked, so no cross-session use.
@@ -3355,7 +3386,8 @@ async def _resolve_elicitation(
             )
     # Runner-side elicitations (policy approvals, scaffold dispatch)
     # resolve when the canonical approval event reaches the runner.
-    await _forward_approval_to_runner(session_id, data, runner_router)
+    if not workflow_answer:
+        await _forward_approval_to_runner(session_id, data, runner_router)
 
 
 def _spawn_native_approval_popup_forward(

@@ -1101,8 +1101,10 @@ async def test_automation_workflows_cannot_wait_for_user_input(
 
 
 async def test_a_retried_workflow_question_reuses_its_status_and_question(
-    client: httpx.AsyncClient, db_uri: str
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.server.integration.test_sessions_harness_override import _stub_runner_client
+
     session_id = _session(db_uri)
     journal = f"/v1/sessions/{session_id}/journal"
     plan = await client.post(
@@ -1119,6 +1121,27 @@ async def test_a_retried_workflow_question_reuses_its_status_and_question(
     # Only the session's own runner asks.
     refused = await client.post(url, json=body, headers=_headers())
     assert refused.status_code == 403, refused.text
+
+    # The request is still in the Inbox, but the session has no connected runner.
+    card = f"/v1/sessions/{session_id}/elicitations/{first.json()['elicitation_id']}"
+    answer = {"action": "accept", "content": {"Approve the deploy to prod?": "Hold"}}
+    reply = await client.post(f"{card}/resolve", json=answer, headers=_headers())
+    state = await client.get(card, headers=_headers())
+    assert (reply.status_code, state.json()["status"]) == (503, "pending")
+
+    # Retry via the other entry point. A late click must not send a second verdict.
+    runner = _stub_runner_client(monkeypatch)
+    event = {
+        "type": "approval",
+        "data": {"elicitation_id": first.json()["elicitation_id"], **answer},
+    }
+    events = f"/v1/sessions/{session_id}/events"
+    retry = await client.post(events, json=event, headers=_headers())
+    assert retry.status_code == 202, retry.text
+    assert (await client.get(card, headers=_headers())).json()["status"] == "resolved"
+    late = await client.post(f"{card}/resolve", json={"action": "decline"}, headers=_headers())
+    assert late.status_code == 202, late.text
+    assert runner["posts"] == [(events, event)]
 
 
 async def test_the_workflow_tools_save_and_load_through_the_real_routes(

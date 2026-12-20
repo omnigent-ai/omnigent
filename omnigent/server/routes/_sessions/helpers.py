@@ -116,6 +116,7 @@ from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
 from omnigent.runtime import (
     get_policy_store,
     inflight_text,
@@ -4003,7 +4004,9 @@ async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
-) -> None:
+    *,
+    require_receipt: bool = False,
+) -> httpx.Response | None:
     """
     Forward an approval verdict to the session's bound runner.
 
@@ -4013,8 +4016,8 @@ async def _forward_approval_to_runner(
     server↔runner contract stays the ``approval`` event regardless of
     how the verdict arrived at the server (resolve URL or approval
     event). No-op when no runner is bound (in-process setups). HTTP
-    errors are logged, not raised — a dead runner must not fail the
-    caller's resolution (the server-side Future was already set).
+    errors are logged, not raised. Only runner-owned questions need
+    the response; a server-side Future may already have been set.
 
     :param session_id: Session/conversation identifier, e.g.
         ``"conv_abc123"``.
@@ -4023,25 +4026,32 @@ async def _forward_approval_to_runner(
         "action": "accept"}``.
     :param runner_router: Router used to resolve the bound runner, or
         ``None`` in in-process setups (forward skipped).
+    :param require_receipt: Bound the tunnel wait and withdraw an unsent answer on timeout.
+    :returns: The runner response, or ``None`` if it could not be reached.
     """
     if data.get("action") in ("decline", "cancel"):
         runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
     else:
         runner_client = await _get_runner_client(session_id, runner_router)
     if runner_client is None:
-        return
+        return None
+    path = f"/v1/sessions/{session_id}/events"
+    event = {"type": _APPROVAL_TYPE, "data": data}
     try:
-        await runner_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={"type": _APPROVAL_TYPE, "data": data},
-            timeout=10.0,
-        )
-    except (httpx.HTTPError, ConnectionError):
+        if require_receipt:
+            # The tunnel waits for a response head outside httpx's read timeout.
+            async with asyncio.timeout(10.0):
+                return await runner_client.post(
+                    path, json=event, timeout=10.0, extensions={CANCEL_ON_ABANDON: True}
+                )
+        return await runner_client.post(path, json=event, timeout=10.0)
+    except (httpx.HTTPError, ConnectionError, TimeoutError):
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
             extra={"session_id": session_id},
         )
+        return None
 
 
 # ``conversation_items.response_id`` is ``String(64)``; a longer id fails the insert.
