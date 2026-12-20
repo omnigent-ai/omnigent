@@ -36,6 +36,7 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import ALICE, AS_ALICE, AS_BOB, _app
 
 FACTORY_PATH = "/v1/projects/{project_id}/factory"
@@ -290,7 +291,6 @@ def test_unknown_plane_refuses_startup(plane_app) -> None:
 async def test_project_lifespan_starts_no_application_workers(
     plane_app, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
-    from omnigent.factory.notifications import FactoryNotifications
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
     from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
@@ -302,9 +302,7 @@ async def test_project_lifespan_starts_no_application_workers(
         raise AssertionError("Project plane started an application worker or seeder")
 
     monkeypatch.setattr(HarnessProcessManager, "start", forbidden)
-    monkeypatch.setattr(FactoryNotifications, "start", forbidden)
     monkeypatch.setattr(FactoryRuntime, "start_beta_hooks", forbidden)
-    monkeypatch.setattr(FactoryRuntime, "start_beta_retention", forbidden)
     monkeypatch.setattr(ManagedSandboxReaper, "start", forbidden)
     monkeypatch.setattr(app_module, "_ensure_default_agents", forbidden)
     caplog.set_level("INFO", logger=app_module.__name__)
@@ -315,11 +313,59 @@ async def test_project_lifespan_starts_no_application_workers(
             "harness_process_manager",
             "scheduled_task_scheduler",
             "managed_sandbox_reaper",
-            "factory_retention_task",
         ):
             assert getattr(app.state, name, None) is None
     assert started == []
     assert caplog.messages.count("Starting server plane: project") == 1
+
+
+@pytest.mark.asyncio
+async def test_project_lifespan_runs_factory_loops_behind_the_background_gate(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.notifications import FactoryNotifications
+    from omnigent.factory.runtime import FactoryRuntime
+    from tests._helpers.polling import poll_until_async
+    from tests.server.test_factory_lifecycle import FACTORY_TABLES
+
+    started: dict[str, Any] = {}
+    real_outbox_start = FactoryNotifications.start
+    real_retention_start = FactoryRuntime.start_beta_retention
+
+    def record_outbox(self, *, turn_end_enabled):
+        started["outbox_gate"] = turn_end_enabled
+        real_outbox_start(self, turn_end_enabled=turn_end_enabled)
+        started["outbox_task"] = self._task
+
+    def record_retention(self, *, enabled, **kwargs):
+        started["retention_gate"] = enabled
+        return real_retention_start(self, enabled=enabled, **kwargs)
+
+    monkeypatch.setattr(FactoryNotifications, "start", record_outbox)
+    monkeypatch.setattr(FactoryRuntime, "start_beta_retention", record_retention)
+    app = plane_app("project")
+    gate_reads = []
+    gate_open = False
+
+    def background_gate() -> bool:
+        gate_reads.append(1)
+        return gate_open
+
+    app.state.factory_background_gate = background_gate
+    with recorded_statements(db_uri) as statements:
+        async with app.router.lifespan_context(app):
+            # The outbox's first pass reads the gate before any work, so wait for that read.
+            await poll_until_async(lambda: len(gate_reads) >= 1)
+            assert not started["outbox_gate"]() and not started["retention_gate"]()
+            assert app.state.factory_retention_task is not None
+            gate_open = True
+            assert started["outbox_gate"]() and started["retention_gate"]()
+            gate_open = False
+            retention_task = app.state.factory_retention_task
+    # With the gate closed, neither loop reads Factory tables, the ticket event outbox included.
+    factory_tables = (*FACTORY_TABLES, "beta_factory_events")
+    assert not any(table in sql for sql in statements for table in factory_tables)
+    assert started["outbox_task"].done() and retention_task.done()
 
 
 @pytest.mark.asyncio
