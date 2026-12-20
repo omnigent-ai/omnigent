@@ -446,8 +446,12 @@ class ForeignSessionWriteMiddleware:
             return
         # One read of the root gives the caller's grant, the public grant and the admin
         # flag, which is all a session's access turns on but its project. An owner's
-        # writes, the runner's event posts among them, are theirs.
-        access = await asyncio.to_thread(self._permissions.resolve_access, user_id, root_id)
+        # writes, the runner's event posts among them, are theirs. Fresh, not the
+        # short-lived access cache: a grant changed on another replica would otherwise
+        # leave a write this replica lets through unmarked.
+        access = await asyncio.to_thread(
+            self._permissions.resolve_access, user_id, root_id, fresh=True
+        )
         if access.user_grant_level is not None and access.user_grant_level >= LEVEL_OWNER:
             self._owners[(session_id, user_id)] = True
             return
@@ -455,7 +459,9 @@ class ForeignSessionWriteMiddleware:
             edits = True
         elif root_id == session_id:
             # Only a project share is left, which reads no grant again.
-            via_project = project_level(user_id, session, resolved_level(access))
+            via_project = await asyncio.to_thread(
+                project_level, user_id, session, resolved_level(access)
+            )
             edits = via_project is not None and via_project >= LEVEL_EDIT
         else:
             # A sub-agent's project is its root's, whose row this didn't read.

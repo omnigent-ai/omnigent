@@ -803,12 +803,49 @@ async def test_an_editors_write_reads_its_grant_once(
     assert await write() == (0, 0)
 
 
-async def test_a_runner_attributed_authors_grant_is_read_once(
+async def test_a_project_only_editors_write_is_marked_off_the_event_loop(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """A project share is the access left after the grant read; its lookup can query the
+    database, so it runs in a worker thread."""
+    import threading
+
+    from omnigent.server.permissions import project_session_access_scope
+
+    _source, target, _captured = peers
+    SqlAlchemyPermissionStore(db_uri).ensure_user("member")
+    loop_thread = threading.get_ident()
+    lookups: list[int] = []
+
+    class ProjectEditors:
+        """A project giving every member edit access to its sessions."""
+
+        def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
+            lookups.append(threading.get_ident())
+            return {session.id: LEVEL_EDIT for session in sessions} if user_id == "member" else {}
+
+        def shares_input(self, user_id: str, session: Any) -> bool:
+            del user_id, session
+            return True
+
+    middleware = _foreign_write_middleware(db_uri)
+    events = f"/v1/sessions/{target['id']}/events"
+    with project_session_access_scope(ProjectEditors()):
+        await middleware(_session_write_scope(auth_app, events, "member"), None, None)
+
+    assert _marked(db_uri, target["id"])
+    assert lookups and loop_thread not in lookups
+
+
+async def test_a_runner_attributed_owners_grant_is_read_once(
     auth_client: httpx.AsyncClient,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
     db_uri: str,
 ) -> None:
-    """The author's access check settles whether they own the tree; it isn't read again."""
+    """An author the access check showed owns the tree isn't read again; any other author
+    is read fresh, and marks the session."""
     from collections import Counter
 
     from tests._helpers.statements import is_write_statement, recorded_statements
@@ -837,10 +874,11 @@ async def test_a_runner_attributed_authors_grant_is_read_once(
     # Warm the per-process caches with the owner's own posts first.
     await post(None)
     plain = await post(None)
-    attributed = await post("bob")
-
+    by_owner = await post("alice")
+    assert by_owner["grant by key"] == plain["grant by key"], (plain, by_owner)
+    assert not _marked(db_uri, target["id"])
+    await post("bob")
     assert _marked(db_uri, target["id"])
-    assert attributed["grant by key"] == plain["grant by key"], (plain, attributed)
 
 
 @pytest.mark.parametrize("chrome_browser", [True, False])

@@ -44,6 +44,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from starlette.datastructures import UploadFile
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
 from omnigent.db.utils import generate_task_id, now_epoch_us
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -1462,21 +1463,28 @@ class _SharedSseEncodings:
         self._max_entries = max_entries
         self._max_chars = max_chars
         self._chars = 0
-        self._entries: OrderedDict[int, tuple[dict[str, Any], str]] = OrderedDict()
+        self._entries: OrderedDict[tuple[int, bool], tuple[dict[str, Any], str]] = OrderedDict()
 
-    def encode(self, event: dict[str, Any], event_type: str) -> str:
+    def encode(
+        self, event: dict[str, Any], event_type: str, *, without_bound_device: bool = False
+    ) -> str:
         """Validate and format *event* once; return the cached string after that.
 
         :param event: A published session-stream event dict.
         :param event_type: Its ``type``.
+        :param without_bound_device: Encode the view of a browser action for viewers who
+            don't own the session, without its bound desktop; also encoded once, and
+            shared by those viewers.
         :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
         """
-        key = id(event)
+        key = (id(event), without_bound_device)
         entry = self._entries.get(key)
         if entry is not None and entry[0] is event:
             return entry[1]
-        validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-        wire = _format_sse(event_type, validated.model_dump())
+        payload = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump()
+        if without_bound_device:
+            payload["bound_device"] = None
+        wire = _format_sse(event_type, payload)
         if len(wire) <= self._max_chars:
             if entry is not None:
                 self._chars -= len(self._entries.pop(key)[1])
@@ -11783,11 +11791,8 @@ async def _stream_live_events(
                         )
                     if not owns_session:
                         # A read-only viewer or an editor doesn't learn the owner's device.
-                        wire = _format_sse(
-                            event_type,
-                            _SERVER_STREAM_EVENT_ADAPTER.validate_python(
-                                {**event, "bound_device": None}
-                            ).model_dump(),
+                        wire = _shared_sse_encodings.encode(
+                            event, event_type, without_bound_device=True
                         )
                 if event_type == "session.child_session.updated":
                     try:
@@ -13332,7 +13337,10 @@ def _child_session_summary_from_conversation(
     raw_labels = {
         k: v
         for k, v in conv.labels.items()
-        if not k.startswith((f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}."))
+        # Nor the Chrome browser's server-owned labels, the owner's desktop among them.
+        if not k.startswith(
+            (f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}.", SERVER_OWNED_LABEL_PREFIX)
+        )
     }
     labels = labels_with_closed_status(raw_labels, conv.title)
     tool: str | None

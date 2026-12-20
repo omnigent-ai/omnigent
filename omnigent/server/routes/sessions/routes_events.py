@@ -1438,8 +1438,8 @@ def register_events_routes(
         walking the source's sharing, so the off path reads no grant page.
 
         :param conv: The session, read with all labels.
-        :param author_foreign: Whether *author* isn't the tree's owner, when the author's
-            access check already showed it, so it isn't read again.
+        :param author_foreign: ``False`` when the author's access check already showed they
+            own the tree, so their grant isn't read again; otherwise it's read fresh.
         :param source_reads: The rows and owner grants the peer source's check already read
             in this request, so its provenance check doesn't read them again.
         """
@@ -2147,8 +2147,9 @@ def register_events_routes(
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))
         created_by = factory_message_actor or _attribution_user(user_id)
         body_created_by = _attribution_user(body.created_by)
-        # Whether the author isn't the tree's owner, from their access check; only where
-        # is_foreign_author would read a grant.
+        # False when the author's access check already showed they own the tree, so the
+        # provenance check needn't read their grant. Only an owner skips it: ownership
+        # doesn't change, but a cached non-owner result may predate another replica's write.
         author_foreign: bool | None = None
         owner_checked = (
             auth_provider is not None
@@ -2170,14 +2171,16 @@ def register_events_routes(
                     conversation_store,
                 )
             except OmnigentError:
-                # The tree's owner can edit all of it.
-                if owner_checked:
-                    author_foreign = True
+                pass
             else:
                 created_by = body_created_by
-                if owner_checked and conv.root_conversation_id == conv.id:
+                if (
+                    owner_checked
+                    and conv.root_conversation_id == conv.id
+                    and (author_access.user_grant_level or 0) >= LEVEL_OWNER
+                ):
                     # The grant read was on the root itself.
-                    author_foreign = (author_access.user_grant_level or 0) < LEVEL_OWNER
+                    author_foreign = False
         if starts_turn:
             await _mark_foreign_mac_chrome_input(
                 request,
