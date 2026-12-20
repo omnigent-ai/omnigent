@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   MAX_SAVED_SESSIONS,
+  parsePlace,
   readWorkspaceTabsSession,
   saveWorkspaceTabsSession,
   WORKSPACE_TABS_STORAGE_KEY,
@@ -27,7 +28,21 @@ const state: WorkspaceTabsSessionState = {
       place: { kind: "pull", url: "https://github.com/o/r/pull/1", view: "changes" },
       openedBy: "user",
     },
+    {
+      id: "q",
+      place: { kind: "pull", url: "https://github.com/o/r/pull/2", view: "changes", list: true },
+      openedBy: "user",
+    },
     { id: "k", place: { kind: "tasks" }, openedBy: "user" },
+    // A list the person asked for stays the list after a reload, even with one PR.
+    { id: "l", place: { kind: "pulls", chosen: true }, openedBy: "user" },
+    {
+      id: "s",
+      place: { kind: "space", id: "board" },
+      binding: { kind: "space", id: "board" },
+      openedBy: "restore",
+    },
+    { id: "n", place: { kind: "space" }, binding: { kind: "space" }, openedBy: "user" },
   ],
   selectedTabId: "a",
   timeline: [
@@ -48,6 +63,52 @@ describe("workspace tab storage", () => {
     expect(saveWorkspaceTabsSession("s1", state)).toBe("saved");
     expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state });
     expect(readWorkspaceTabsSession("s2")).toEqual({ status: "missing" });
+  });
+
+  it("restores a Changes visit's compared folder in tabs, history and closed tabs", () => {
+    const rooted = {
+      kind: "changes",
+      comparison: { kind: "saved", intent: "head" },
+      comparisonRoot: "/repo/.worktrees/feature",
+    } as const;
+    const withRoots: WorkspaceTabsSessionState = {
+      ...state,
+      tabs: [...state.tabs, { id: "d", place: rooted, openedBy: "user" }],
+      timeline: [...state.timeline, { tabId: "d", place: rooted }],
+      cursor: 2,
+      closed: [{ tab: { id: "e", place: rooted, openedBy: "user" }, index: 0 }],
+    };
+    expect(saveWorkspaceTabsSession("s1", withRoots)).toBe("saved");
+    expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state: withRoots });
+  });
+
+  it("restores every Files tab as a Files tab", () => {
+    const second = { id: "f2", place: { kind: "files", path: "b.ts" }, role: "files" } as const;
+    const withTwo: WorkspaceTabsSessionState = {
+      ...state,
+      tabs: [...state.tabs, { ...second, openedBy: "user" }],
+    };
+    expect(saveWorkspaceTabsSession("s1", withTwo)).toBe("saved");
+    const restored = readWorkspaceTabsSession("s1");
+    expect(restored.status).toBe("saved");
+    const tabs = restored.status === "saved" ? restored.state.tabs : [];
+    expect(tabs.filter((tab) => "role" in tab && tab.role === "files")).toHaveLength(2);
+  });
+
+  it("restores the Workspace settings a strip took, and drops a malformed record", () => {
+    const tabSettings = { pinned: ["files" as const, "tasks" as const], initial: "tasks" as const };
+    expect(saveWorkspaceTabsSession("s1", { ...state, tabSettings })).toBe("saved");
+    expect(readWorkspaceTabsSession("s1")).toEqual({
+      status: "saved",
+      state: { ...state, tabSettings },
+    });
+    expect(
+      saveWorkspaceTabsSession("s2", {
+        ...state,
+        tabSettings: { pinned: "files", initial: null } as never,
+      }),
+    ).toBe("saved");
+    expect(readWorkspaceTabsSession("s2")).toEqual({ status: "saved", state });
   });
 
   it("never overwrites a store a newer version wrote, and reads nothing from it", () => {
@@ -97,6 +158,58 @@ describe("workspace tab storage", () => {
       read.status === "saved" && read.state.tabs.map((tab) => "place" in tab && tab.place),
     ).toEqual([{ kind: "changes", path: "a.go" }, fileTab, { kind: "changes" }]);
   });
+
+  it("keeps a Changes visit's comparison, and drops one this app can't read", () => {
+    const typed = { kind: "typed", base: "v1", head: "" } as const;
+    expect(parsePlace({ kind: "changes", comparison: typed })).toEqual({
+      kind: "changes",
+      comparison: typed,
+    });
+    expect(parsePlace({ kind: "changes", comparison: { kind: "saved", intent: "head" } })).toEqual({
+      kind: "changes",
+      comparison: { kind: "saved", intent: "head" },
+    });
+    expect(
+      parsePlace({ kind: "changes", comparison: { kind: "saved", intent: "sideways" } }),
+    ).toEqual({ kind: "changes" });
+    expect(parsePlace({ kind: "changes", comparison: { kind: "typed", base: "" } })).toEqual({
+      kind: "changes",
+    });
+  });
+
+  it("keeps the folder a Changes visit compared, only with its comparison and absolute", () => {
+    const head = { kind: "saved", intent: "head" } as const;
+    const root = "/repo/.worktrees/feature";
+    expect(parsePlace({ kind: "changes", comparison: head, comparisonRoot: root })).toEqual({
+      kind: "changes",
+      comparison: head,
+      comparisonRoot: root,
+    });
+    expect(parsePlace({ kind: "changes", comparisonRoot: root })).toEqual({ kind: "changes" });
+    // A malformed folder goes alone, and a saved spelling reads as its link would.
+    for (const malformed of ["wt", "/repo\0/wt", "/../wt"]) {
+      expect(parsePlace({ kind: "changes", comparison: head, comparisonRoot: malformed })).toEqual({
+        kind: "changes",
+        comparison: head,
+      });
+    }
+    expect(
+      parsePlace({
+        kind: "changes",
+        comparison: head,
+        comparisonRoot: "/repo/./x/../.worktrees/feature/",
+      }),
+    ).toEqual({ kind: "changes", comparison: head, comparisonRoot: root });
+  });
+
+  it.each([false, "true", 1, null, {}])(
+    "restores a pull request without list mode for list: %j",
+    (list) => {
+      expect(
+        parsePlace({ kind: "pull", url: "https://github.com/o/r/pull/1", view: "changes", list }),
+      ).toEqual({ kind: "pull", url: "https://github.com/o/r/pull/1", view: "changes" });
+    },
+  );
 
   it("drops malformed fields one by one and keeps the rest", () => {
     window.localStorage.setItem(
@@ -160,6 +273,41 @@ describe("workspace tab storage", () => {
     if (read.status !== "saved") throw new Error(read.status);
     expect(read.state.timeline.map((visit) => visit.tabId)).toEqual(["f", "k"]);
     expect(read.state.timeline[read.state.cursor]?.tabId).toBe("f");
+  });
+
+  it("drops a space tab that isn't bound to its own space", () => {
+    const saved = (tab: Record<string, unknown>) =>
+      window.localStorage.setItem(
+        WORKSPACE_TABS_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          sessions: [
+            {
+              id: "s1",
+              tabs: [{ id: "f", place: { kind: "files" }, role: "files", openedBy: "user" }, tab],
+              selectedTabId: "f",
+              timeline: [],
+              cursor: -1,
+              closed: [],
+            },
+          ],
+        }),
+      );
+    const tabIds = () => {
+      const read = readWorkspaceTabsSession("s1");
+      return read.status === "saved" ? read.state.tabs.map((tab) => tab.id) : [];
+    };
+    saved({ id: "x", place: { kind: "space", id: "board" }, openedBy: "user" });
+    expect(tabIds()).toEqual(["f"]);
+    saved({
+      id: "x",
+      place: { kind: "space", id: "board" },
+      binding: { kind: "space", id: "other" },
+      openedBy: "user",
+    });
+    expect(tabIds()).toEqual(["f"]);
+    saved({ id: "x", place: { kind: "files" }, binding: { kind: "space" }, openedBy: "user" });
+    expect(tabIds()).toEqual(["f"]);
   });
 
   it("keeps the most recently saved sessions", () => {

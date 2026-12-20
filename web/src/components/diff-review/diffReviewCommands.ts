@@ -2,13 +2,14 @@
 // definitions, so a control and its command share a label, state, and handler.
 
 import {
+  ArrowDownWideNarrowIcon,
   ChartBarIcon,
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
   Columns2Icon,
-  FilterIcon,
   FlaskConicalIcon,
   FlaskConicalOffIcon,
+  ListFilterIcon,
   ListTreeIcon,
   type LucideIcon,
   PilcrowIcon,
@@ -19,7 +20,12 @@ import {
 } from "lucide-react";
 import { AVAILABLE, unavailableBecause, type PaletteCommand } from "@/store/paletteCommands";
 import { settingCommand } from "@/store/paletteSettings";
-import { nextTestFileView, testFileViewLabel, type DiffTestFileView } from "./diffReviewModel";
+import {
+  nextTestFileView,
+  testFileViewLabel,
+  type DiffFileOrder,
+  type DiffTestFileView,
+} from "./diffReviewModel";
 
 export type DiffReviewCommandId =
   | "toggle-tree"
@@ -28,12 +34,14 @@ export type DiffReviewCommandId =
   | "show-language-breakdown"
   | "show-hidden-matches"
   | "toggle-generated-files"
+  | "toggle-viewed-files"
   | "toggle-owned-files"
   | "filter-languages"
   | "cycle-test-files"
   | "toggle-layout"
   | "toggle-whitespace"
   | "toggle-wrap"
+  | "sort-files"
   | "toggle-collapse-all";
 
 export interface DiffReviewCommand {
@@ -57,16 +65,28 @@ export interface DiffReviewCommand {
 export interface DiffReviewSetting {
   label: string;
   current: string;
-  choices: readonly { value: string; label: string }[];
+  /** `shortLabel` names a choice where space is tight, such as a segmented control. */
+  choices: readonly { value: string; label: string; shortLabel?: string }[];
   choose: (value: string) => void;
 }
 
 /** The view settings as ⌘K names them, in the review and the file viewer alike. */
 export const DIFF_LAYOUT_SETTING_LABEL = "Diff layout";
 export const WRAP_LINES_SETTING_LABEL = "Wrap long lines";
+export const FILE_ORDER_SETTING_LABEL = "Sort changed files";
+/** The file orders as the options popover and ⌘K name them. */
+export const FILE_ORDER_CHOICES: readonly {
+  value: DiffFileOrder;
+  label: string;
+  shortLabel?: string;
+}[] = [
+  { value: "path", label: "By path" },
+  { value: "size", label: "By size, largest first", shortLabel: "By size" },
+];
 export const HIDE_WHITESPACE_SETTING_LABEL = "Hide whitespace changes";
 export const TEST_FILES_SETTING_LABEL = "Test files";
 export const GENERATED_FILES_SETTING_LABEL = "Generated files";
+export const VIEWED_FILES_SETTING_LABEL = "Viewed files";
 export const OWNED_FILES_SETTING_LABEL = "Files you own";
 export const LANGUAGES_SETTING_LABEL = "Languages";
 /** Find in a diff review, its toolbar button and its bar alike. */
@@ -114,6 +134,8 @@ export interface DiffReviewCommandState {
   openLanguageBreakdown: () => void;
   /** Offers showing or hiding generated files as a row of its own; absent leaves it to the filter menu. */
   generatedFiles?: { shown: boolean; count: number; setShown: (shown: boolean) => void };
+  /** Files marked viewed, for a review whose files can be marked. */
+  viewedFiles?: { shown: boolean; count: number; setShown: (shown: boolean) => void };
   /** Offers showing only the files the reader owns; absent while they own none. */
   ownedFiles?: { only: boolean; count: number; setOnly: (only: boolean) => void };
   /** Offers narrowing to one language as a row of its own; absent leaves it to the filter menu. */
@@ -133,6 +155,8 @@ export interface DiffReviewCommandState {
   setIgnoreWhitespace?: (ignore: boolean) => void;
   wrapLines: boolean;
   setWrapLines?: (wrap: boolean) => void;
+  fileOrder: DiffFileOrder;
+  setFileOrder: (order: DiffFileOrder) => void;
   allCollapsed: boolean;
   canCollapse: boolean;
   toggleAllFiles: () => void;
@@ -183,7 +207,7 @@ export function diffReviewCommands(state: DiffReviewCommandState): DiffReviewCom
     {
       id: "filter-files",
       label: "Filter changed files",
-      icon: FilterIcon,
+      icon: ListFilterIcon,
       keywords: ["language", "generated", "tests"],
       pressed: state.filtersActive,
       movesFocus: true,
@@ -199,7 +223,7 @@ export function diffReviewCommands(state: DiffReviewCommandState): DiffReviewCom
       run: state.openLanguageBreakdown,
     },
   ];
-  const { generatedFiles, languages, ownedFiles, hiddenMatches } = state;
+  const { generatedFiles, viewedFiles, languages, ownedFiles, hiddenMatches } = state;
   if (hiddenMatches) {
     commands.push({
       id: "show-hidden-matches",
@@ -220,7 +244,7 @@ export function diffReviewCommands(state: DiffReviewCommandState): DiffReviewCom
     commands.push({
       id: "toggle-generated-files",
       label: generatedFiles.shown ? "Hide generated files" : "Show generated files",
-      icon: FilterIcon,
+      icon: ListFilterIcon,
       keywords: ["generated", "filter", "lockfile", "vendored"],
       pressed: !generatedFiles.shown,
       unavailableReason:
@@ -237,6 +261,26 @@ export function diffReviewCommands(state: DiffReviewCommandState): DiffReviewCom
       run: () => generatedFiles.setShown(!generatedFiles.shown),
     });
   }
+  if (viewedFiles) {
+    commands.push({
+      id: "toggle-viewed-files",
+      label: viewedFiles.shown ? "Hide viewed files" : "Show viewed files",
+      icon: ListFilterIcon,
+      keywords: ["viewed", "reviewed", "seen", "filter", "done"],
+      pressed: !viewedFiles.shown,
+      // Hiding stays offered before anything is marked, so files leave as they're marked.
+      setting: {
+        label: VIEWED_FILES_SETTING_LABEL,
+        current: viewedFiles.shown ? "shown" : "hidden",
+        choices: [
+          { value: "shown", label: "Show" },
+          { value: "hidden", label: "Hide" },
+        ],
+        choose: (value) => viewedFiles.setShown(value === "shown"),
+      },
+      run: () => viewedFiles.setShown(!viewedFiles.shown),
+    });
+  }
   if (languages && languages.counts.length > 1) {
     const { selected } = languages;
     const only = selected?.length === 1 ? selected[0] : null;
@@ -246,7 +290,7 @@ export function diffReviewCommands(state: DiffReviewCommandState): DiffReviewCom
     commands.push({
       id: "filter-languages",
       label: "Show one language",
-      icon: FilterIcon,
+      icon: ListFilterIcon,
       keywords: ["language", "filter"],
       pressed: languages.selected !== null,
       setting: {
@@ -347,6 +391,24 @@ export function diffReviewCommands(state: DiffReviewCommandState): DiffReviewCom
       run: () => setWrapLines(!wrapping),
     });
   }
+  const { fileOrder, setFileOrder } = state;
+  const bySize = fileOrder === "size";
+  commands.push({
+    id: "sort-files",
+    label: bySize ? "Sort files by path" : "Sort files by size",
+    icon: ArrowDownWideNarrowIcon,
+    keywords: ["sort", "order", "size", "largest", "biggest", "lines", "path"],
+    pressed: bySize,
+    setting: {
+      label: FILE_ORDER_SETTING_LABEL,
+      current: fileOrder,
+      choices: FILE_ORDER_CHOICES,
+      choose: (value) => {
+        if (value === "path" || value === "size") setFileOrder(value);
+      },
+    },
+    run: () => setFileOrder(bySize ? "path" : "size"),
+  });
   commands.push({
     id: "toggle-collapse-all",
     label: state.allCollapsed ? "Expand all files" : "Collapse all files",

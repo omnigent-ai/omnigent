@@ -3,6 +3,7 @@
 // each rule is tested without the views; the views only run the result.
 
 import type { OpenOptions } from "../planOpen";
+import type { ComparisonChoice } from "@/lib/comparisonChoice";
 import type { FilePosition } from "@/shell/FileViewerContext";
 
 import { pullRequestTabPlace } from "../pullRequestSubpage";
@@ -20,14 +21,19 @@ export type PlaceViewAction =
 const NONE: PlaceViewAction = { type: "none" };
 const USER: OpenOptions = { opener: "user" };
 
-/** A file chosen in the Files tab's own tree: shown there, or in a new tab when asked. */
-export function treeFileChosen(path: string, options: { newTab?: boolean } = {}): PlaceViewAction {
+/** A file chosen in a Files tab's own tree: shown in that tab, or in a new tab when asked. */
+export function treeFileChosen(
+  path: string,
+  options: { newTab?: boolean; tabId?: string } = {},
+): PlaceViewAction {
+  const place: WorkspacePlace = { kind: "files", path };
+  if (options.newTab) {
+    return { type: "open", link: { place }, options: { opener: "user", disposition: "new" } };
+  }
   return {
     type: "open",
-    link: { place: { kind: "files", path } },
-    options: options.newTab
-      ? { opener: "user", disposition: "new" }
-      : { opener: "user", origin: "files-tree" },
+    link: { place, ...(options.tabId !== undefined ? { tab: options.tabId } : {}) },
+    options: { opener: "user", origin: "files-tree" },
   };
 }
 
@@ -70,6 +76,22 @@ export function changedFileViewed(path: string): PlaceViewAction {
   return { type: "open", link: { place: { kind: "files", path } }, options: USER };
 }
 
+/**
+ * The comparison the session shows, kept on the visit with the folder whose review shows it
+ * (`root`, null for the workspace): a step when the person picked it.
+ */
+export function changesComparisonShown(
+  current: ChangesPlace,
+  comparison: ComparisonChoice,
+  { step, root }: { step: boolean; root: string | null },
+): PlaceViewAction {
+  // The recorded comparison replaces a link's range, which would otherwise outlive it.
+  const { range: _range, comparisonRoot: _root, ...rest } = current;
+  const place: ChangesPlace = { ...rest, comparison };
+  if (root !== null) place.comparisonRoot = root;
+  return { type: "navigate", place, replace: !step };
+}
+
 /** Leaves a comparison a link asked for, for the session's own, keeping the file. */
 export function changesDefaultComparison(current: ChangesPlace): PlaceViewAction {
   if (!current.range) return NONE;
@@ -90,6 +112,8 @@ export function changesFileInNewTab(
 ): PlaceViewAction {
   const place: ChangesPlace = { kind: "changes", path, fileTab: true };
   if (current.range) place.range = current.range;
+  if (current.comparison) place.comparison = current.comparison;
+  if (current.comparisonRoot !== undefined) place.comparisonRoot = current.comparisonRoot;
   return {
     type: "open",
     link: { place },
@@ -107,7 +131,12 @@ export function changesOverview(current: ChangesPlace): PlaceViewAction {
   if (current.path === undefined) return NONE;
   return {
     type: "navigate",
-    place: current.range ? { kind: "changes", range: current.range } : { kind: "changes" },
+    place: {
+      kind: "changes",
+      ...(current.range ? { range: current.range } : {}),
+      ...(current.comparison ? { comparison: current.comparison } : {}),
+      ...(current.comparisonRoot !== undefined ? { comparisonRoot: current.comparisonRoot } : {}),
+    },
     replace: false,
   };
 }
@@ -121,6 +150,15 @@ export function pullRequestChosen(
   return { type: "navigate", place: pullRequestTabPlace(url, section), replace: false };
 }
 
+/** The session's pull request list, asked for from one pull request: its own tab, shown. */
+export function allPullRequestsChosen(): PlaceViewAction {
+  return {
+    type: "open",
+    link: { place: { kind: "pulls", chosen: true } },
+    options: { opener: "user", disposition: "focus" },
+  };
+}
+
 export function pullRequestSectionChosen(
   current: Extract<PullRequestPlace, { kind: "pull" }>,
   section: Extract<PullRequestPlace, { kind: "pull" }>["view"],
@@ -128,7 +166,12 @@ export function pullRequestSectionChosen(
   if (section === current.view) return NONE;
   return {
     type: "navigate",
-    place: { kind: "pull", url: current.url, view: section },
+    place: {
+      kind: "pull",
+      url: current.url,
+      view: section,
+      ...(current.app ? { app: true as const } : {}),
+    },
     replace: false,
   };
 }

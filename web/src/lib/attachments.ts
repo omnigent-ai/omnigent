@@ -151,9 +151,9 @@ const TEXT_CODE_EXTENSIONS = new Set([
   ".ipynb",
 ]);
 
-// Archives, Office documents, databases, and MP4 videos require filesystem tools unless the
-// server reports its own policy. Mirrors DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS
-// in omnigent/inner/native_attachments.py.
+// Archives, Office documents, databases, and MP4, MOV, and WebM videos require
+// filesystem tools unless the server reports its own policy. Mirrors
+// DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS in omnigent/inner/native_attachments.py.
 const DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS = new Set([
   ".zip",
   ".docx",
@@ -163,6 +163,8 @@ const DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS = new Set([
   ".sqlite",
   ".sqlite3",
   ".mp4",
+  ".mov",
+  ".webm",
 ]);
 
 // Text/code extensions a browser may not map to a `text/*` type, which then
@@ -187,9 +189,40 @@ export function attachmentAccept(policy?: FilesystemAttachmentsInfo | null): str
   ].join(",");
 }
 
+/** File-picker filter for Factory uploads, which accept only inline-readable types. */
+export function factoryFileAccept(): string {
+  return [
+    "image/*",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "video/ogg",
+    "video/x-m4v",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".ogv",
+    ".m4v",
+    "application/pdf",
+    "text/*",
+    "application/json",
+    ...TEXT_CODE_EXTENSIONS,
+  ].join(",");
+}
+
 function extensionOf(filename: string): string {
   const dot = filename.lastIndexOf(".");
   return dot >= 0 ? filename.slice(dot).toLowerCase() : "";
+}
+
+/** Only use the filename to recognize text when the stored type is generic. */
+export function isProjectTextFile(mime: string, filename: string): boolean {
+  return (
+    (mime.startsWith("text/") && mime !== "text/html") ||
+    mime === "application/xml" ||
+    TEXT_LIKE_APPLICATION_MIMES.has(mime) ||
+    (mime === "application/octet-stream" && TEXT_CODE_EXTENSIONS.has(extensionOf(filename)))
+  );
 }
 
 /**
@@ -232,7 +265,7 @@ function supportedAttachmentTypes(policy?: FilesystemAttachmentsInfo | null): st
     (extensions.length === DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS.size &&
       extensions.every((ext) => DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS.has(ext)));
   if (isDefault) {
-    return "images, PDF, text/code, archives, office documents, databases, and MP4 videos";
+    return "images, PDF, text/code, archives, office documents, databases, and MP4, MOV, and WebM videos";
   }
   if (extensions.length === 0) return "images, PDF, and text/code files";
   return `images, PDF, text/code, and ${extensions.join(", ")} files`;
