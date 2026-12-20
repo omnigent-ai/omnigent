@@ -368,6 +368,12 @@ struct OmnigentWebView: UIViewRepresentable {
           });
         },
         getKeyboardViewport() { return keyboardViewport; },
+        setInteractiveKeyboardDismiss(padding) {
+          const enabled = typeof padding === "number" && Number.isFinite(padding);
+          window.webkit.messageHandlers.omnigentNative.postMessage({
+            method: "setInteractiveKeyboardDismiss", enabled, padding: enabled ? padding : 0,
+          });
+        },
         onKeyboardViewportChanged(callback) {
           if (typeof callback !== "function") return () => {};
           keyboardViewportCallbacks.add(callback);
@@ -1344,6 +1350,11 @@ struct OmnigentWebView: UIViewRepresentable {
       // stand down the liveness watchdog — the page owns the switcher from here.
       parent.model.cancelServerSwitcherWatchdog()
       switch method {
+      case "setInteractiveKeyboardDismiss":
+        let enabled = (body["enabled"] as? NSNumber)?.boolValue ?? false
+        let padding = (body["padding"] as? NSNumber)?.doubleValue ?? 0
+        (webView as? AccessoryFreeWebView)?.setInteractiveKeyboardDismiss(
+          enabled: enabled, padding: CGFloat(padding))
       case "setDocumentScrollEnabled":
         guard let enabled = body["enabled"] as? Bool else { return }
         webView?.scrollView.isScrollEnabled = enabled
@@ -1956,6 +1967,55 @@ final class AccessoryFreeWebView: WKWebView {
       NotificationCenter.default.addObserver(
         self, selector: #selector(hardwareKeyboardChanged), name: name, object: nil)
     }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(enableInteractiveKeyboardDismissal),
+      name: UIResponder.keyboardWillShowNotification, object: nil)
+  }
+
+  private var interactiveKeyboardDismissEnabled = false
+  private var requestedKeyboardDismissPadding: CGFloat = 0
+  private var keyboardDismissPaddingRetryScheduled = false
+
+  /// WebKit's native scroll views, including those backing overflow scrollers such as the transcript.
+  private func webScrollViews() -> [UIScrollView] {
+    var found: [UIScrollView] = []
+    var pending: [UIView] = [scrollView]
+    while let view = pending.popLast() {
+      if let nested = view as? UIScrollView { found.append(nested) }
+      pending.append(contentsOf: view.subviews)
+    }
+    return found
+  }
+
+  /// While the page asks for it, a downward drag pulls the keyboard down with the finger,
+  /// and back up before release. WebKit adds scroll views as the page changes, so each show rechecks.
+  @objc private func enableInteractiveKeyboardDismissal() {
+    let mode: UIScrollView.KeyboardDismissMode =
+      interactiveKeyboardDismissEnabled ? .interactive : .none
+    for view in webScrollViews() { view.keyboardDismissMode = mode }
+    applyKeyboardDismissPadding()
+  }
+
+  /// Changing the padding mid-drag retargets UIKit's tracking, so a drag applies it once it ends.
+  func setInteractiveKeyboardDismiss(enabled: Bool, padding: CGFloat) {
+    interactiveKeyboardDismissEnabled = enabled
+    requestedKeyboardDismissPadding = enabled ? max(0, padding) : 0
+    enableInteractiveKeyboardDismissal()
+  }
+
+  private func applyKeyboardDismissPadding() {
+    let padding = requestedKeyboardDismissPadding
+    guard keyboardLayoutGuide.keyboardDismissPadding != padding else { return }
+    if webScrollViews().contains(where: { $0.isTracking || $0.isDragging }) {
+      guard !keyboardDismissPaddingRetryScheduled else { return }
+      keyboardDismissPaddingRetryScheduled = true
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+        self?.keyboardDismissPaddingRetryScheduled = false
+        self?.applyKeyboardDismissPadding()
+      }
+      return
+    }
+    keyboardLayoutGuide.keyboardDismissPadding = padding
   }
 
   required init?(coder: NSCoder) {

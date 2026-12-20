@@ -1,12 +1,20 @@
-// While the on-screen keyboard is up, a downward swipe on the transcript closes
-// the keyboard instead of scrolling. The transcript scrolls in an inner element,
-// so UIKit's interactive keyboard dismissal can't reach it.
+// While the on-screen keyboard is up, dragging the transcript down closes it. The iOS app hands
+// the drag to UIKit, so the keyboard follows the finger from the composer down; elsewhere a
+// downward swipe closes it instead of scrolling.
 
 import { useEffect } from "react";
 
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { DRAG_TOUCH_SENSOR_OPTIONS } from "@/lib/dragSensorOptions";
 import { isTextEntry } from "@/lib/hotkeys";
-import { isIOSShell, onNativeKeyboardViewportChanged } from "@/lib/nativeBridge";
+import {
+  getIOSKeyboardViewportHeight,
+  isIOSShell,
+  onNativeKeyboardViewportChanged,
+  setNativeInteractiveKeyboardDismiss,
+  supportsNativeInteractiveKeyboardDismiss,
+} from "@/lib/nativeBridge";
 
 import {
   getIOSNativeKeyboardInset,
@@ -69,10 +77,74 @@ function startsInTextEntry(target: EventTarget | null): boolean {
   return field instanceof HTMLElement && isTextEntry(field);
 }
 
+/** Distance (CSS px) from the composer's top edge down to the top of the keyboard. */
+export function composerDismissPadding(composerTop: number, keyboardTop: number): number {
+  return Math.max(0, Math.round(keyboardTop - composerTop));
+}
+
+/** Keep UIKit's interactive dismissal starting at the composer's top edge, as in native chat apps. */
+function trackNativeDismissPadding(scrollEl: HTMLElement): () => void {
+  let lastPadding = -1;
+  let keyboardWasOpen = false;
+  // A finger is down: the keyboard may be following it, so don't read it as closed or move the padding.
+  let touching = false;
+  let observed: HTMLElement | null = null;
+  const observer = new ResizeObserver(() => sync());
+  const sync = () => {
+    if (touching) return;
+    // The composer may mount later or be portaled out of the chat surface.
+    const composer =
+      scrollEl.closest("[data-chat-surface]")?.querySelector<HTMLElement>("[data-chat-composer]") ??
+      document.querySelector<HTMLElement>("[data-chat-composer]");
+    if (composer !== observed) {
+      observer.disconnect();
+      if (composer) observer.observe(composer);
+      observed = composer;
+    }
+    // UIKit's dismissal leaves the field focused, and a tap on a focused field won't reopen the keyboard.
+    const keyboardOpen = getIOSNativeKeyboardInset() > KEYBOARD_INSET_THRESHOLD_PX;
+    if (keyboardWasOpen && !keyboardOpen) focusedTextEntry()?.blur();
+    keyboardWasOpen = keyboardOpen;
+    const keyboardTop = getIOSKeyboardViewportHeight();
+    const padding =
+      composer && keyboardTop !== null
+        ? composerDismissPadding(composer.getBoundingClientRect().top, keyboardTop)
+        : 0;
+    // Subpixel layout noise while the keyboard moves must not resend the padding.
+    if (Math.abs(padding - lastPadding) < 2) return;
+    lastPadding = padding;
+    setNativeInteractiveKeyboardDismiss(padding);
+  };
+  const onTouchStart = () => {
+    touching = true;
+  };
+  const onTouchEnd = (event: TouchEvent) => {
+    touching = event.touches.length > 0;
+    sync();
+  };
+  const touchOptions: AddEventListenerOptions = { capture: true, passive: true };
+  sync();
+  const unsubscribe = onNativeKeyboardViewportChanged(sync);
+  document.addEventListener("touchstart", onTouchStart, touchOptions);
+  document.addEventListener("touchend", onTouchEnd, touchOptions);
+  document.addEventListener("touchcancel", onTouchEnd, touchOptions);
+  return () => {
+    unsubscribe();
+    document.removeEventListener("touchstart", onTouchStart, touchOptions);
+    document.removeEventListener("touchend", onTouchEnd, touchOptions);
+    document.removeEventListener("touchcancel", onTouchEnd, touchOptions);
+    observer.disconnect();
+    setNativeInteractiveKeyboardDismiss(null);
+  };
+}
+
 /** Make a downward swipe on `scrollEl` close the on-screen keyboard instead of scrolling. */
 export function useSwipeDownDismissesKeyboard(scrollEl: HTMLElement | null): void {
+  const enabled = isFeatureEnabled(useServerInfo(), "swipe_dismiss_keyboard");
   useEffect(() => {
-    if (!scrollEl) return;
+    if (!scrollEl || !enabled) return;
+    // The iOS app dismisses natively: the keyboard follows the finger from the composer down.
+    if (supportsNativeInteractiveKeyboardDismiss()) return trackNativeDismissPadding(scrollEl);
 
     let attached = false;
     // "pending" until the touch passes the slop, then "holding" while it can still dismiss.
@@ -168,5 +240,5 @@ export function useSwipeDownDismissesKeyboard(scrollEl: HTMLElement | null): voi
       window.visualViewport?.removeEventListener("resize", sync);
       if (attached) detach();
     };
-  }, [scrollEl]);
+  }, [scrollEl, enabled]);
 }

@@ -5280,6 +5280,7 @@ function ComposerImpl(
   const form = (
     <form
       ref={composerFormRef}
+      data-chat-composer=""
       onSubmit={handleSubmit}
       {...(runInBackgroundAvailable ? { [RUN_IN_BACKGROUND_KEY_OWNER]: "" } : {})}
       // Over a full screen space, Escape from any of the composer's own controls closes its

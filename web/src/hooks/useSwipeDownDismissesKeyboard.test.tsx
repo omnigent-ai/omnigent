@@ -1,9 +1,13 @@
 import { cleanup, renderHook } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { stubIOSKeyboard } from "@/test/iosKeyboard";
 
 import {
+  composerDismissPadding,
   isKeyboardDismissDirection,
   KEYBOARD_DISMISS_DRAG_PX,
   shouldDismissKeyboardOnDrag,
@@ -103,6 +107,21 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function renderSwipe(enabled = true) {
+  const wrapper = ({ children }: { children: ReactNode }) =>
+    createElement(
+      CapabilitiesContext.Provider,
+      {
+        value: {
+          ...SERVER_INFO_OFFLINE_FALLBACK,
+          features: { swipe_dismiss_keyboard: enabled },
+        },
+      },
+      children,
+    );
+  return renderHook(() => useSwipeDownDismissesKeyboard(scroller), { wrapper });
+}
+
 async function openKeyboard() {
   composer.focus();
   setKeyboardHeight(300);
@@ -111,7 +130,7 @@ async function openKeyboard() {
 
 describe("useSwipeDownDismissesKeyboard", () => {
   it("hides the keyboard on a downward swipe without scrolling the transcript", async () => {
-    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    renderSwipe();
     await openKeyboard();
 
     const moves = drag(scroller, { dy: 60 });
@@ -121,7 +140,7 @@ describe("useSwipeDownDismissesKeyboard", () => {
   });
 
   it("leaves upward and sideways drags to scrolling and the sidebar swipe", async () => {
-    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    renderSwipe();
     await openKeyboard();
 
     const upward = drag(scroller, { dy: -60 });
@@ -132,7 +151,7 @@ describe("useSwipeDownDismissesKeyboard", () => {
   });
 
   it("lets a diagonal drag about 35° off vertical scroll", async () => {
-    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    renderSwipe();
     await openKeyboard();
 
     const moves = drag(scroller, { dx: 42, dy: 60 });
@@ -142,7 +161,7 @@ describe("useSwipeDownDismissesKeyboard", () => {
   });
 
   it("waits past landing jitter before classifying, so a following upward drag scrolls", async () => {
-    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    renderSwipe();
     await openKeyboard();
 
     const moves = path(scroller, [
@@ -161,7 +180,7 @@ describe("useSwipeDownDismissesKeyboard", () => {
   it("leaves a sideways drag over a code block to the block's own scroll", async () => {
     const codeBlock = document.createElement("pre");
     scroller.append(codeBlock);
-    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    renderSwipe();
     await openKeyboard();
 
     const moves = path(codeBlock, [
@@ -180,7 +199,7 @@ describe("useSwipeDownDismissesKeyboard", () => {
     const cardAnswer = document.createElement("textarea");
     const cardInput = document.createElement("input");
     scroller.append(cardAnswer, cardInput);
-    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    renderSwipe();
     cardAnswer.focus();
     setKeyboardHeight(300);
     await settleFocus();
@@ -193,7 +212,7 @@ describe("useSwipeDownDismissesKeyboard", () => {
   });
 
   it("ignores swipes from the left edge and after a long press", async () => {
-    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    renderSwipe();
     await openKeyboard();
 
     const fromEdge = drag(scroller, { x: 10, dy: 60 });
@@ -204,7 +223,7 @@ describe("useSwipeDownDismissesKeyboard", () => {
   });
 
   it("does nothing without a focused field or a docked keyboard", async () => {
-    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    renderSwipe();
     expect(drag(scroller, { dy: 60 }).some((move) => move.defaultPrevented)).toBe(false);
 
     // A hardware keyboard focuses the field without docking the on-screen keyboard.
@@ -215,7 +234,7 @@ describe("useSwipeDownDismissesKeyboard", () => {
   });
 
   it("detaches once the keyboard closes and on unmount", async () => {
-    const { unmount } = renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    const { unmount } = renderSwipe();
     await openKeyboard();
     drag(scroller, { dy: 60 });
     setKeyboardHeight(0);
@@ -236,7 +255,7 @@ describe("useSwipeDownDismissesKeyboard", () => {
       addEventListener: () => {},
       removeEventListener: () => {},
     }));
-    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    renderSwipe();
     composer.focus();
     await settleFocus();
 
@@ -244,5 +263,88 @@ describe("useSwipeDownDismissesKeyboard", () => {
 
     expect(document.activeElement).not.toBe(composer);
     expect(moves.every((move) => move.defaultPrevented)).toBe(true);
+  });
+
+  it("leaves drags to scrolling with swipe_dismiss_keyboard off", async () => {
+    renderSwipe(false);
+    await openKeyboard();
+
+    expect(prevented(drag(scroller, { dy: 60 }))).toBe(false);
+    expect(document.activeElement).toBe(composer);
+  });
+});
+
+describe("composerDismissPadding", () => {
+  it("measures from the composer's top edge down to the keyboard", () => {
+    expect(composerDismissPadding(400.4, 544)).toBe(144);
+    expect(composerDismissPadding(600, 544)).toBe(0);
+  });
+});
+
+describe("useSwipeDownDismissesKeyboard in an iOS app that dismisses natively", () => {
+  let setInteractiveKeyboardDismiss: ReturnType<typeof vi.fn>;
+  let surface: HTMLDivElement;
+
+  beforeEach(() => {
+    setInteractiveKeyboardDismiss = vi.fn();
+    setKeyboardHeight = stubIOSKeyboard({ setInteractiveKeyboardDismiss });
+    surface = document.createElement("div");
+    surface.setAttribute("data-chat-surface", "");
+    const form = document.createElement("form");
+    form.setAttribute("data-chat-composer", "");
+    form.getBoundingClientRect = () => ({ top: 400 }) as DOMRect;
+    surface.append(scroller, form);
+    form.append(composer);
+    document.body.append(surface);
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+  });
+
+  afterEach(() => surface.remove());
+
+  it("starts UIKit's dismissal at the composer and leaves the drag to UIKit", async () => {
+    renderSwipe();
+    await openKeyboard();
+
+    expect(setInteractiveKeyboardDismiss).toHaveBeenLastCalledWith(844 - 300 - 400);
+    expect(prevented(drag(scroller, { dy: 60 }))).toBe(false);
+  });
+
+  it("releases focus once UIKit has closed the keyboard, so a tap reopens it", async () => {
+    renderSwipe();
+    await openKeyboard();
+
+    setKeyboardHeight(0);
+
+    expect(document.activeElement).not.toBe(composer);
+  });
+
+  it("keeps focus while a finger holds the keyboard low, releasing it once the finger lifts", async () => {
+    renderSwipe();
+    await openKeyboard();
+
+    touch(scroller, "touchstart", 200, 300, 0);
+    setKeyboardHeight(40);
+    expect(document.activeElement).toBe(composer);
+
+    setKeyboardHeight(0);
+    touch(scroller, "touchend", 0, 0, 16);
+    expect(document.activeElement).not.toBe(composer);
+  });
+
+  it("turns native dismissal off when unmounted or with swipe_dismiss_keyboard off", async () => {
+    const { unmount } = renderSwipe();
+    unmount();
+    expect(setInteractiveKeyboardDismiss).toHaveBeenLastCalledWith(null);
+
+    setInteractiveKeyboardDismiss.mockClear();
+    renderSwipe(false);
+    await openKeyboard();
+    expect(setInteractiveKeyboardDismiss).not.toHaveBeenCalled();
   });
 });

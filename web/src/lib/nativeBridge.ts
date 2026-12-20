@@ -203,6 +203,11 @@ interface NativeShellApi {
   /** Area above the docked iOS keyboard; floating keyboard controls do not shrink it. */
   getKeyboardViewport?: () => { width: number; height: number } | null;
   onKeyboardViewportChanged?: (callback: () => void) => () => void;
+  /**
+   * Turn UIKit's interactive keyboard dismissal on, beginning `padding` CSS px above the
+   * keyboard, or off with null.
+   */
+  setInteractiveKeyboardDismiss?: (padding: number | null) => void;
 }
 
 export type ThemeSource = "light" | "dark" | "system";
@@ -1653,6 +1658,20 @@ export function setIOSDocumentScrollEnabled(enabled: boolean): void {
     native.setDocumentScrollEnabled?.(enabled);
   } catch (err) {
     console.warn("[nativeBridge] native setDocumentScrollEnabled failed:", err);
+  }
+}
+
+/** Whether the iOS shell can dismiss the keyboard interactively, following the finger. */
+export function supportsNativeInteractiveKeyboardDismiss(): boolean {
+  return isIOSShell() && typeof nativeApi()?.setInteractiveKeyboardDismiss === "function";
+}
+
+/** Dismiss interactively from `padding` CSS px above the keyboard, or stop with null. */
+export function setNativeInteractiveKeyboardDismiss(padding: number | null): void {
+  try {
+    nativeApi()?.setInteractiveKeyboardDismiss?.(padding);
+  } catch (err) {
+    console.warn("[nativeBridge] native setInteractiveKeyboardDismiss failed:", err);
   }
 }
 
