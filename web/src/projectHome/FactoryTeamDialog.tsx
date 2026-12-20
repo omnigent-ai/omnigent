@@ -33,6 +33,7 @@ import {
   createIdentity,
   deleteIdentity,
   factoryKeys,
+  listIdentities,
   restoreIdentity,
   retireIdentity,
   startIdentitySession,
