@@ -116,7 +116,10 @@ describe("promoteHtmlToSpace", () => {
     await promoteHtmlToSpace({
       html: "<html><body><script>window.omnigent.connect()</script></body></html>",
       path: "tracker.html",
-      observedCollections: ["tasks", "invalid name!"],
+      observedCollections: [
+        { name: "tasks", write: true },
+        { name: "invalid name!", write: true },
+      ],
       queryClient,
     });
 
@@ -161,6 +164,7 @@ describe("promoteHtmlToSpace", () => {
       properties: { title: { type: "string" } },
       required: ["title"],
     };
+    let baseCapabilities: string[] = ["data.read"];
     const requests = mockSpaceServer(({ method, path }) => {
       if (method === "GET" && path === "/v1/spaces/sp_existing/revisions/rev_old") {
         return [
@@ -169,7 +173,7 @@ describe("promoteHtmlToSpace", () => {
             revision_id: "rev_old",
             html: "<html><body>v1</body></html>",
             sdk_version: 1,
-            capabilities: ["sessions.read", "data.read", "data.write"],
+            capabilities: baseCapabilities,
             collections: { tasks: tasksSchema },
           },
         ];
@@ -201,13 +205,32 @@ describe("promoteHtmlToSpace", () => {
     expect(plainBody?.base_revision_id).toBe("rev_old");
     expect(plainBody?.collections).toBeUndefined();
 
-    // With newly observed collections, merges them alongside existing schemas and capabilities.
+    // Read-only preview activity on an existing collection must NOT widen a read-only Space to data.write.
     requests.length = 0;
     await promoteHtmlToSpace({
       html,
       path: "app.html",
       targetSpace: existing,
-      observedCollections: ["tasks", "notes"],
+      observedCollections: [{ name: "tasks", write: false }],
+      queryClient,
+    });
+    const readOnlyBody = requests.find((r) => r.path === "/v1/spaces/sp_existing/revisions")?.body;
+    expect(readOnlyBody?.base_revision_id).toBe("rev_old");
+    expect(readOnlyBody?.capabilities).toBeUndefined();
+    expect(readOnlyBody?.collections).toBeUndefined();
+
+    // Newly observed collections (including prototype names like `constructor`) and writes merge cleanly.
+    baseCapabilities = ["sessions.read", "data.read"];
+    requests.length = 0;
+    await promoteHtmlToSpace({
+      html,
+      path: "app.html",
+      targetSpace: existing,
+      observedCollections: [
+        { name: "tasks", write: false },
+        { name: "notes", write: true },
+        { name: "constructor", write: false },
+      ],
       queryClient,
     });
     const mergedBody = requests.find((r) => r.path === "/v1/spaces/sp_existing/revisions")?.body;
@@ -215,6 +238,7 @@ describe("promoteHtmlToSpace", () => {
     expect(mergedBody?.collections).toEqual({
       tasks: tasksSchema,
       notes: { type: "object", additionalProperties: true },
+      constructor: { type: "object", additionalProperties: true },
     });
     expect(mergedBody?.capabilities).toEqual(
       expect.arrayContaining(["sessions.read", "data.read", "data.write"]),

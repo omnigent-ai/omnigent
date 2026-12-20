@@ -616,7 +616,9 @@ export async function getSpaceRevision(
     capabilities: Array.isArray(body.capabilities)
       ? body.capabilities.filter((item): item is string => typeof item === "string")
       : [],
-    collections: parseCollectionSchemas(body.collections),
+    ...(isRecord(body.collections)
+      ? { collections: parseCollectionSchemas(body.collections) }
+      : {}),
     collection_defaults: parseRecordDefaults(body.collection_defaults),
   };
 }

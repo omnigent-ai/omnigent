@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { SpaceFrame } from "@/spaces/host/SpaceFrame";
-import type { SpaceMethod } from "@/spaces/sdk/spaceProtocol";
+import { SPACE_MUTATING_METHODS, type SpaceMethod } from "@/spaces/sdk/spaceProtocol";
 import { deriveHtmlSpaceName, readHtmlSpaceManifest } from "./htmlSpaceMetadata";
 import type { HtmlSpacePromotionState } from "./useHtmlSpacePromotion";
 
@@ -77,7 +77,7 @@ export function HtmlSpaceDraftPreview({ content, path, promotion }: HtmlSpaceDra
       if (!method.startsWith(DATA_METHOD_PREFIX)) return;
       setUsedDataApi(true);
       if (typeof params.collection === "string") {
-        promotion.recordPreviewCollection(params.collection);
+        promotion.recordPreviewCollection(params.collection, SPACE_MUTATING_METHODS.has(method));
       }
     },
     [promotion],
@@ -102,7 +102,27 @@ export function HtmlSpaceDraftPreview({ content, path, promotion }: HtmlSpaceDra
           data-testid="html-space-persist-banner"
           className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/50 px-4 py-2 text-xs text-muted-foreground"
         >
-          {linked && promotion.canPublishToLinked && promotion.hasUnpublishedChanges ? (
+          {promotion.linkStatus === "loading" ? (
+            <>
+              <span>Local preview — checking linked Space…</span>
+              <Button type="button" size="xs" variant="outline" disabled>
+                Checking Space…
+              </Button>
+            </>
+          ) : promotion.linkStatus === "error" ? (
+            <>
+              <span>Local preview — couldn’t check linked Space.</span>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={promotion.busy}
+                onClick={() => void promotion.publishNew()}
+              >
+                Publish as new Space
+              </Button>
+            </>
+          ) : linked && promotion.canPublishToLinked && promotion.hasUnpublishedChanges ? (
             <>
               <span>Local preview — unpublished changes for “{linked.name}”.</span>
               <div className="flex items-center gap-1.5">

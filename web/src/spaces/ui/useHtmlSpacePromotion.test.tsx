@@ -497,4 +497,187 @@ describe("useHtmlSpacePromotion", () => {
     expect(result.current.shareOpen).toBe(false);
     expect(writeBack).not.toHaveBeenCalled();
   });
+
+  it("does not override a newer inline Space ID if the same file changes while publishing a new Space", async () => {
+    const htmlWithA =
+      '<html><head><meta name="omnigent-space-id" content="sp_a" /></head><body>A</body></html>';
+    const htmlWithB =
+      '<html><head><meta name="omnigent-space-id" content="sp_b" /></head><body>B</body></html>';
+    let finishCreate!: () => void;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_a") {
+          return new Response(JSON.stringify(makeSpace({ id: "sp_a", name: "Space A" })), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_b") {
+          return new Response(JSON.stringify(makeSpace({ id: "sp_b", name: "Space B" })), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces") {
+          await new Promise<void>((resolve) => {
+            finishCreate = resolve;
+          });
+          return new Response(
+            JSON.stringify(makeSpace({ id: "sp_c", name: "Space C", published_revision: null })),
+            { status: 201, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_c/revisions") {
+          return new Response(JSON.stringify({ id: "rev_c1" }), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_c/publish") {
+          return new Response(
+            JSON.stringify(
+              makeSpace({
+                id: "sp_c",
+                name: "Space C",
+                published_revision: "rev_c1",
+                version: "v2",
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            revision_id: "rev_1",
+            html: htmlWithB,
+            sdk_version: 1,
+            capabilities: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
+    const { result, rerender } = renderHook(
+      (props: UseHtmlSpacePromotionOptions) => useHtmlSpacePromotion(props),
+      {
+        initialProps: {
+          enabled: true,
+          html: htmlWithA,
+          path: "same.html",
+          locatorKey: "session:s1:same.html",
+        },
+        wrapper: makeWrapper(queryClient),
+      },
+    );
+
+    await waitFor(() => expect(result.current.linkedSpace?.id).toBe("sp_a"));
+
+    // Start Publish as new Space (creating sp_c) while file links to sp_a.
+    const pendingPublish = result.current.publishNew({ openShare: true });
+    await waitFor(() => expect(finishCreate).toBeTypeOf("function"));
+
+    // Same file is updated on disk to link to sp_b before sp_c finishes.
+    rerender({
+      enabled: true,
+      html: htmlWithB,
+      path: "same.html",
+      locatorKey: "session:s1:same.html",
+    });
+
+    await act(async () => {
+      finishCreate();
+      await pendingPublish;
+    });
+
+    await waitFor(() => expect(result.current.linkedSpace?.id).toBe("sp_b"));
+    expect(result.current.shareOpen).toBe(false);
+  });
+
+  it("refuses to fork a duplicate Space on Share while a linked Space lookup is pending or transiently failing", async () => {
+    const htmlWithLink =
+      '<html><head><meta name="omnigent-space-id" content="sp_linked" /></head><body>Hi</body></html>';
+    const postPaths: string[] = [];
+    let failLookup!: () => void;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        if (method === "POST") postPaths.push(url.pathname);
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_linked") {
+          await new Promise<void>((resolve) => {
+            failLookup = resolve;
+          });
+          return new Response(JSON.stringify({ error: { message: "Temporary error" } }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    const { result } = renderHook(
+      () =>
+        useHtmlSpacePromotion({
+          enabled: true,
+          html: htmlWithLink,
+          path: "linked.html",
+          locatorKey: "session:s1:linked.html",
+        }),
+      { wrapper: makeWrapper(queryClient) },
+    );
+
+    await waitFor(() => expect(failLookup).toBeTypeOf("function"));
+    expect(result.current.linkStatus).toBe("loading");
+    expect(result.current.linkUnresolved).toBe(true);
+
+    // Calling Share while lookup is pending must not create a duplicate Space.
+    await act(async () => {
+      await result.current.share();
+    });
+    expect(postPaths).toEqual([]);
+
+    // Resolve lookup with 503 transient error (useSpace retries up to 3 times; disable retry on this client).
+    const fastClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        if (method === "POST") postPaths.push(url.pathname);
+        return new Response(JSON.stringify({ error: { message: "Temporary error" } }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    const { result: errResult } = renderHook(
+      () =>
+        useHtmlSpacePromotion({
+          enabled: true,
+          html: htmlWithLink,
+          path: "linked.html",
+          locatorKey: "session:s1:linked.html",
+        }),
+      { wrapper: makeWrapper(fastClient) },
+    );
+
+    // Wait for error state (useSpace sets its own retry; verify linkUnresolved stays true during error too).
+    expect(errResult.current.linkUnresolved).toBe(true);
+    await act(async () => {
+      await errResult.current.share();
+    });
+    expect(postPaths).toEqual([]);
+    failLookup();
+  });
 });

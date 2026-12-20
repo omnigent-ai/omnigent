@@ -23,6 +23,8 @@ function makePromotion(overrides: Partial<HtmlSpacePromotionState> = {}): HtmlSp
     locatorKey: "session:s1:board.html",
     busy: false,
     linkedSpace: null,
+    linkStatus: "none",
+    linkUnresolved: false,
     checkingLink: false,
     canPublishToLinked: false,
     canReadLinked: false,
@@ -64,7 +66,7 @@ describe("HtmlSpaceDraftPreview", () => {
     act(() => {
       capturedFrameProps?.onPreviewRpc?.("data.v1.create", { collection: "todos" });
     });
-    expect(promotion.recordPreviewCollection).toHaveBeenCalledWith("todos");
+    expect(promotion.recordPreviewCollection).toHaveBeenCalledWith("todos", true);
     expect(screen.getByTestId("html-space-persist-banner")).toHaveTextContent(
       /data isn’t saved yet/,
     );

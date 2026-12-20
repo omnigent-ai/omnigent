@@ -2215,7 +2215,19 @@ function FileViewerBody({
   // as the in-app preview (isolated from the host app) — just full-screen.
   if (lang === "html" && fileQuery.data && viewMode !== "diff") {
     if (htmlSpace.enabled) {
-      if (htmlSpace.linkedSpace && htmlSpace.canPublishToLinked) {
+      if (htmlSpace.linkUnresolved) {
+        const loading = htmlSpace.linkStatus === "loading";
+        toolbarActions.push({
+          key: "space-link-unresolved",
+          label: loading ? "Checking linked Space…" : "Linked Space unavailable",
+          tooltip: loading
+            ? "Checking linked Space…"
+            : "Couldn’t check linked Space. Use Publish as new Space from the menu to fork.",
+          icon: <LayoutGridIcon className="size-4" />,
+          disabled: true,
+          onSelect: () => undefined,
+        });
+      } else if (htmlSpace.linkedSpace && htmlSpace.canPublishToLinked) {
         if (htmlSpace.hasUnpublishedChanges) {
           toolbarActions.push({
             key: "space-update",
@@ -2368,7 +2380,10 @@ function FileViewerBody({
       onSelect: copyFileLink,
     },
   ];
-  if (htmlSpace.enabled && htmlSpace.linkedSpace && htmlSpace.canPublishToLinked) {
+  if (
+    htmlSpace.enabled &&
+    ((htmlSpace.linkedSpace && htmlSpace.canPublishToLinked) || htmlSpace.linkStatus === "error")
+  ) {
     settingsMenu.push({
       key: "space-publish-new",
       label: "Publish as new Space",

@@ -31,8 +31,8 @@ const NON_EXECUTABLE_SCRIPT_TYPES = new Set([
   "text/html",
 ]);
 
-// Elements whose inner text is raw text, RCDATA, or inert markup (never active document metadata).
-const OPAQUE_HTML_CONTAINERS = new Set([
+// HTML elements whose content is raw text, RCDATA, or inert (trailing `/>` does NOT close them).
+const HTML_OPAQUE_CONTAINERS = new Set([
   "script",
   "style",
   "textarea",
@@ -42,9 +42,10 @@ const OPAQUE_HTML_CONTAINERS = new Set([
   "noembed",
   "noframes",
   "noscript",
-  "svg",
-  "math",
 ]);
+
+// Foreign-content roots where a trailing `/>` does self-close the element.
+const FOREIGN_OPAQUE_CONTAINERS = new Set(["svg", "math"]);
 
 const SDK_USAGE_PATTERN =
   /\bwindow\.omnigent\b|\bomnigent\.connect\s*\(|\bomnigent\.isOmnigentError\s*\(/;
@@ -108,7 +109,8 @@ function skipNestedTemplate(html: string, lower: string, startAfterOpen: number)
     const raw = lower.slice(next, end + 1);
     if (/^<\s*\/\s*template(?:\s|>|$)/.test(raw)) {
       depth -= 1;
-    } else if (/^<\s*template(?:\s|\/|>)/.test(raw) && !raw.endsWith("/>")) {
+    } else if (/^<\s*template(?:\s|\/|>)/.test(raw)) {
+      // In HTML `<template/>` still opens a template element; only `</template>` closes it.
       depth += 1;
     }
     cursor = end + 1;
@@ -159,15 +161,17 @@ function findRawHtmlTagRanges(
         ranges.push({ start: open, end: end + 1, tagName });
       }
       if (tagName === "plaintext") break;
-      if (!rawTag.endsWith("/>")) {
-        if (tagName === "template") {
-          index = skipNestedTemplate(html, lower, end + 1);
-          continue;
-        }
-        if (OPAQUE_HTML_CONTAINERS.has(tagName)) {
-          index = findClosingTagEnd(html, lower, tagName, end + 1);
-          continue;
-        }
+      if (tagName === "template") {
+        index = skipNestedTemplate(html, lower, end + 1);
+        continue;
+      }
+      if (HTML_OPAQUE_CONTAINERS.has(tagName)) {
+        index = findClosingTagEnd(html, lower, tagName, end + 1);
+        continue;
+      }
+      if (FOREIGN_OPAQUE_CONTAINERS.has(tagName) && !rawTag.endsWith("/>")) {
+        index = findClosingTagEnd(html, lower, tagName, end + 1);
+        continue;
       }
     }
     index = end + 1;

@@ -38,13 +38,19 @@ export interface RememberedHtmlSpaceLink {
   replacedMetaId: string | null;
 }
 
+export interface ObservedDataCollection {
+  name: string;
+  /** True only when a mutating Data API call (`create`/`replace`/`delete`) was observed. */
+  write: boolean;
+}
+
 export interface PromoteHtmlOptions {
   html: string;
   path: string;
   /** Target Space when updating; omit to create a new Space. */
   targetSpace?: Space;
-  /** Collection names touched in local preview when the HTML carries no manifest. */
-  observedCollections?: readonly string[];
+  /** Collections touched in local preview (with read vs write intent) when no manifest is present. */
+  observedCollections?: readonly ObservedDataCollection[];
   /** Best-effort write-back of HTML carrying the Space ID meta tag; omitted for read-only files. */
   writeBack?: (updatedHtml: string) => Promise<void>;
   /**
@@ -78,10 +84,21 @@ function assertHtmlSize(html: string): void {
   }
 }
 
+function normalizeObservedCollections(
+  observedCollections?: readonly ObservedDataCollection[],
+): Map<string, boolean> {
+  const byName = new Map<string, boolean>();
+  for (const item of observedCollections ?? []) {
+    if (!COLLECTION_NAME_PATTERN.test(item.name)) continue;
+    byName.set(item.name, Boolean(byName.get(item.name)) || item.write);
+  }
+  return byName;
+}
+
 function buildFullRevision(
   html: string,
   manifest: HtmlSpaceManifest | null,
-  observedCollections?: readonly string[],
+  observedCollections?: readonly ObservedDataCollection[],
 ): CreateSpaceRevisionRequest {
   if (manifest) {
     return {
@@ -99,14 +116,16 @@ function buildFullRevision(
       ...(manifest.automation ? { automation: manifest.automation } : {}),
     };
   }
-  const collections: Record<string, Record<string, unknown>> = {};
-  for (const name of observedCollections ?? []) {
-    if (COLLECTION_NAME_PATTERN.test(name)) {
-      collections[name] = PERMISSIVE_COLLECTION_SCHEMA;
-    }
+  const observed = normalizeObservedCollections(observedCollections);
+  const collections: Record<string, Record<string, unknown>> = Object.create(null);
+  let anyWrite = false;
+  for (const [name, write] of observed) {
+    collections[name] = PERMISSIVE_COLLECTION_SCHEMA;
+    if (write) anyWrite = true;
   }
-  const capabilities: SpaceCapability[] =
-    Object.keys(collections).length > 0 ? ["data.read", "data.write"] : [];
+  const capabilities: SpaceCapability[] = [];
+  if (observed.size > 0) capabilities.push("data.read");
+  if (anyWrite) capabilities.push("data.write");
   return {
     html,
     sdk_version: 1,
@@ -122,34 +141,31 @@ const KNOWN_SPACE_CAPABILITIES = new Set<SpaceCapability>([
   "tickets.read",
 ]);
 
-function validObservedCollections(observedCollections?: readonly string[]): string[] {
-  const names: string[] = [];
-  for (const name of observedCollections ?? []) {
-    if (COLLECTION_NAME_PATTERN.test(name) && !names.includes(name)) {
-      names.push(name);
-    }
-  }
-  return names;
-}
-
 async function buildDerivedUpdateRevision(
   targetSpace: Space,
   baseRevisionId: string,
   htmlWithMeta: string,
-  observedCollections?: readonly string[],
+  observedCollections?: readonly ObservedDataCollection[],
 ): Promise<CreateDerivedSpaceRevisionRequest> {
-  const observed = validObservedCollections(observedCollections);
-  if (observed.length === 0) {
+  const observed = normalizeObservedCollections(observedCollections);
+  if (observed.size === 0) {
     return { base_revision_id: baseRevisionId, html: htmlWithMeta };
   }
-  // Preserve existing collection schemas while adding newly observed collections and data caps.
+  // Preserve existing collection schemas and capabilities; add only genuinely new collections
+  // and only the data capabilities that preview activity actually required.
   const base = await getSpaceRevision(targetSpace.id, baseRevisionId);
-  const mergedCollections: Record<string, Record<string, unknown>> = {
-    ...(base.collections ?? {}),
-  };
-  for (const name of observed) {
-    if (!(name in mergedCollections)) {
+  const baseCollections = base.collections ?? {};
+  const mergedCollections: Record<string, Record<string, unknown>> = Object.create(null);
+  for (const [name, schema] of Object.entries(baseCollections)) {
+    mergedCollections[name] = schema;
+  }
+  let hasNewCollection = false;
+  let anyWrite = false;
+  for (const [name, write] of observed) {
+    if (write) anyWrite = true;
+    if (!Object.hasOwn(mergedCollections, name)) {
       mergedCollections[name] = PERMISSIVE_COLLECTION_SCHEMA;
+      hasNewCollection = true;
     }
   }
   const mergedCapabilities = new Set<SpaceCapability>();
@@ -158,8 +174,13 @@ async function buildDerivedUpdateRevision(
       mergedCapabilities.add(cap as SpaceCapability);
     }
   }
-  mergedCapabilities.add("data.read");
-  mergedCapabilities.add("data.write");
+  const needsRead = !mergedCapabilities.has("data.read");
+  const needsWrite = anyWrite && !mergedCapabilities.has("data.write");
+  if (!hasNewCollection && !needsRead && !needsWrite) {
+    return { base_revision_id: baseRevisionId, html: htmlWithMeta };
+  }
+  if (needsRead) mergedCapabilities.add("data.read");
+  if (needsWrite) mergedCapabilities.add("data.write");
   return {
     base_revision_id: baseRevisionId,
     html: htmlWithMeta,
@@ -183,17 +204,16 @@ export function rememberHtmlSpaceLink(
   }
 }
 
-/** Reads the remembered Space ID override for `locatorKey` if it still matches `currentMetaId`. */
-export function getRememberedHtmlSpaceLink(
+/** Reads the full remembered link entry for `locatorKey`, or null if absent/malformed. */
+export function getRememberedHtmlSpaceLinkEntry(
   locatorKey: string,
-  currentMetaId: string | null = null,
-): string | null {
+): RememberedHtmlSpaceLink | null {
   if (!locatorKey) return null;
   try {
     const raw = sessionStorage.getItem(`${FALLBACK_LINK_STORAGE_PREFIX}${locatorKey}`);
     if (!raw) return null;
     if (SPACE_ID_PATTERN.test(raw)) {
-      return currentMetaId === null ? raw : null;
+      return { spaceId: raw, replacedMetaId: null };
     }
     const parsed: unknown = JSON.parse(raw);
     if (
@@ -205,11 +225,23 @@ export function getRememberedHtmlSpaceLink(
       return null;
     }
     const entry = parsed as RememberedHtmlSpaceLink;
-    const replaced = typeof entry.replacedMetaId === "string" ? entry.replacedMetaId : null;
-    return replaced === currentMetaId ? entry.spaceId : null;
+    return {
+      spaceId: entry.spaceId,
+      replacedMetaId: typeof entry.replacedMetaId === "string" ? entry.replacedMetaId : null,
+    };
   } catch {
     return null;
   }
+}
+
+/** Reads the remembered Space ID override for `locatorKey` if it still matches `currentMetaId`. */
+export function getRememberedHtmlSpaceLink(
+  locatorKey: string,
+  currentMetaId: string | null = null,
+): string | null {
+  const entry = getRememberedHtmlSpaceLinkEntry(locatorKey);
+  if (!entry) return null;
+  return entry.replacedMetaId === currentMetaId ? entry.spaceId : null;
 }
 
 export function clearRememberedHtmlSpaceLink(locatorKey: string): void {

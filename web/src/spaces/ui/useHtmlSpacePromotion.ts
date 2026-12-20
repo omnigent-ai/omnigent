@@ -15,8 +15,10 @@ import {
   readHtmlSpaceManifest,
 } from "./htmlSpaceMetadata";
 import {
+  type ObservedDataCollection,
+  type RememberedHtmlSpaceLink,
   clearRememberedHtmlSpaceLink,
-  getRememberedHtmlSpaceLink,
+  getRememberedHtmlSpaceLinkEntry,
   promoteHtmlToSpace,
 } from "./promoteHtmlToSpace";
 import { spaceErrorMessage } from "./spaceNavigation";
@@ -33,13 +35,17 @@ const PLACEHOLDER_SPACE: Space = {
   permissions: { read: false, write_data: false, publish: false, manage: false },
 };
 
+export type HtmlSpaceLinkStatus = "none" | "loading" | "resolved" | "unavailable" | "error";
+
 interface ActionSnapshot {
   enabled: boolean;
   html: string;
+  metaSpaceId: string | null;
   path: string;
   locatorKey: string;
   linkedSpace: Space | null;
-  observedCollections: string[];
+  linkStatus: HtmlSpaceLinkStatus;
+  observedCollections: ObservedDataCollection[];
   writeBack?: (updatedHtml: string) => Promise<void>;
   verifySourceUnchanged?: (expectedHtml: string) => Promise<boolean>;
 }
@@ -51,7 +57,7 @@ export interface UseHtmlSpacePromotionOptions {
   path: string;
   /** Identifies this file location for read-only fallback links across tab switches. */
   locatorKey: string;
-  /** Writes updated HTML (with the Space ID meta tag) back when the file is writable. */
+  /** Writes updated HTML (with the Space ID meta tag) back when atomic write-back is supported. */
   writeBack?: (updatedHtml: string) => Promise<void>;
   /**
    * Re-reads the live source file and rechecks current write eligibility right before write-back.
@@ -64,8 +70,12 @@ export interface HtmlSpacePromotionState {
   enabled: boolean;
   locatorKey: string;
   busy: boolean;
-  /** The linked Space resolved from the server, or null if unlinked / unavailable. */
+  /** The linked Space resolved from the server, or null if unlinked / unavailable / unresolved. */
   linkedSpace: Space | null;
+  /** Distinguishes unlinked or 404/403 Spaces from pending or transiently failed lookups. */
+  linkStatus: HtmlSpaceLinkStatus;
+  /** True while a linked Space lookup is pending or failed transiently (not 404/403). */
+  linkUnresolved: boolean;
   /** True while checking the linked Space's metadata. */
   checkingLink: boolean;
   canPublishToLinked: boolean;
@@ -74,8 +84,8 @@ export interface HtmlSpacePromotionState {
   hasUnpublishedChanges: boolean;
   /** True when the HTML's inline manifest declares data capabilities. */
   declaresData: boolean;
-  /** Collection names touched by the page in local SDK preview. */
-  recordPreviewCollection: (collection: string) => void;
+  /** Records a Data API collection touched in local SDK preview along with read/write intent. */
+  recordPreviewCollection: (collection: string, write?: boolean) => void;
   publishNew: (options?: { openShare?: boolean }) => Promise<Space | null>;
   updateLinked: (options?: { openShare?: boolean }) => Promise<Space | null>;
   share: () => Promise<void>;
@@ -102,28 +112,41 @@ export function useHtmlSpacePromotion({
     () => (enabled && html !== null ? readHtmlSpaceId(html) : null),
     [enabled, html],
   );
-  const [rememberedSpaceId, setRememberedSpaceId] = useState<string | null>(() =>
-    getRememberedHtmlSpaceLink(locatorKey, metaSpaceId),
+  const [rememberedLink, setRememberedLink] = useState<RememberedHtmlSpaceLink | null>(() =>
+    getRememberedHtmlSpaceLinkEntry(locatorKey),
   );
   useEffect(() => {
-    setRememberedSpaceId(getRememberedHtmlSpaceLink(locatorKey, metaSpaceId));
-  }, [locatorKey, metaSpaceId]);
+    setRememberedLink(getRememberedHtmlSpaceLinkEntry(locatorKey));
+  }, [locatorKey]);
 
-  // An explicit local override (for example "Publish as new Space" on a read-only file) takes
-  // precedence over the inline meta ID it replaced, and invalidates if that inline ID changes.
-  const effectiveSpaceId = enabled ? (rememberedSpaceId ?? metaSpaceId) : null;
+  // An explicit local override applies only while the file still carries the inline ID it replaced.
+  const activeRememberedSpaceId =
+    rememberedLink && rememberedLink.replacedMetaId === metaSpaceId ? rememberedLink.spaceId : null;
+  const effectiveSpaceId = enabled ? (activeRememberedSpaceId ?? metaSpaceId) : null;
   const spaceQuery = useSpace(effectiveSpaceId);
 
   // Drop a stale session-fallback link when the server says that Space is gone or inaccessible.
   useEffect(() => {
-    if (rememberedSpaceId && spaceQuery.isError && isSpaceUnavailable(spaceQuery.error)) {
+    if (activeRememberedSpaceId && spaceQuery.isError && isSpaceUnavailable(spaceQuery.error)) {
       clearRememberedHtmlSpaceLink(locatorKey);
-      setRememberedSpaceId(null);
+      setRememberedLink(null);
     }
-  }, [locatorKey, rememberedSpaceId, spaceQuery.error, spaceQuery.isError]);
+  }, [activeRememberedSpaceId, locatorKey, spaceQuery.error, spaceQuery.isError]);
 
   const linkedSpace =
     effectiveSpaceId !== null && spaceQuery.data?.id === effectiveSpaceId ? spaceQuery.data : null;
+
+  const linkStatus: HtmlSpaceLinkStatus = useMemo(() => {
+    if (!enabled || effectiveSpaceId === null) return "none";
+    if (linkedSpace) return "resolved";
+    if (spaceQuery.isError) {
+      return isSpaceUnavailable(spaceQuery.error) ? "unavailable" : "error";
+    }
+    return "loading";
+  }, [effectiveSpaceId, enabled, linkedSpace, spaceQuery.error, spaceQuery.isError]);
+
+  const linkUnresolved = linkStatus === "loading" || linkStatus === "error";
+
   const publishedRevision = linkedSpace?.published_revision ?? null;
   const contentQuery = useQuery({
     ...spaceContentQuery(linkedSpace ?? PLACEHOLDER_SPACE, publishedRevision ?? ""),
@@ -156,51 +179,68 @@ export function useHtmlSpacePromotion({
   useEffect(() => {
     setShareOpen(false);
     setShareTarget(null);
-  }, [locatorKey]);
+  }, [locatorKey, metaSpaceId]);
 
-  const observedCollectionsRef = useRef(new Set<string>());
+  const observedCollectionsRef = useRef(new Map<string, boolean>());
   useEffect(() => {
     observedCollectionsRef.current.clear();
   }, [locatorKey]);
-  const recordPreviewCollection = useCallback((collection: string) => {
-    if (COLLECTION_NAME_PATTERN.test(collection)) {
-      observedCollectionsRef.current.add(collection);
-    }
+  const recordPreviewCollection = useCallback((collection: string, write = false) => {
+    if (!COLLECTION_NAME_PATTERN.test(collection)) return;
+    observedCollectionsRef.current.set(
+      collection,
+      Boolean(observedCollectionsRef.current.get(collection)) || write,
+    );
   }, []);
 
   const latestRef = useRef({
     enabled,
     html,
+    metaSpaceId,
     path,
     locatorKey,
     writeBack,
     verifySourceUnchanged,
     linkedSpace,
+    linkStatus,
   });
   latestRef.current = {
     enabled,
     html,
+    metaSpaceId,
     path,
     locatorKey,
     writeBack,
     verifySourceUnchanged,
     linkedSpace,
+    linkStatus,
   };
 
   const captureSnapshot = useCallback((): ActionSnapshot | null => {
     const current = latestRef.current;
     if (!current.enabled || current.html === null) return null;
+    const observedCollections: ObservedDataCollection[] = [];
+    for (const [name, write] of observedCollectionsRef.current) {
+      observedCollections.push({ name, write });
+    }
     return {
       enabled: current.enabled,
       html: current.html,
+      metaSpaceId: current.metaSpaceId,
       path: current.path,
       locatorKey: current.locatorKey,
       linkedSpace: current.linkedSpace,
-      observedCollections: [...observedCollectionsRef.current],
+      linkStatus: current.linkStatus,
+      observedCollections,
       writeBack: current.writeBack,
       verifySourceUnchanged: current.verifySourceUnchanged,
     };
   }, []);
+
+  const isSameFileContext = (snapshot: ActionSnapshot): boolean =>
+    latestRef.current.enabled &&
+    latestRef.current.locatorKey === snapshot.locatorKey &&
+    latestRef.current.metaSpaceId === snapshot.metaSpaceId;
 
   const executePromotion = useCallback(
     async (
@@ -217,8 +257,7 @@ export function useHtmlSpacePromotion({
           writeBack: snapshot.writeBack,
           verifySourceUnchanged: async () => {
             if (
-              !latestRef.current.enabled ||
-              latestRef.current.locatorKey !== snapshot.locatorKey ||
+              !isSameFileContext(snapshot) ||
               latestRef.current.html !== snapshot.html ||
               !latestRef.current.writeBack
             ) {
@@ -232,16 +271,18 @@ export function useHtmlSpacePromotion({
           locatorKey: snapshot.locatorKey,
           queryClient,
         });
-        const stillSameFile =
-          latestRef.current.enabled && latestRef.current.locatorKey === snapshot.locatorKey;
-        if (stillSameFile) {
+        const stillSameContext = isSameFileContext(snapshot);
+        if (stillSameContext) {
           if (!result.wroteMeta) {
-            setRememberedSpaceId(result.space.id);
+            setRememberedLink({
+              spaceId: result.space.id,
+              replacedMetaId: snapshot.metaSpaceId,
+            });
           } else {
-            setRememberedSpaceId(null);
+            setRememberedLink(null);
           }
         }
-        if (options?.openShare && stillSameFile) {
+        if (options?.openShare && stillSameContext) {
           setShareTarget(result.space);
           setShareOpen(true);
         } else {
@@ -290,7 +331,7 @@ export function useHtmlSpacePromotion({
     (options?: { openShare?: boolean }) =>
       runExclusive(async () => {
         const snapshot = captureSnapshot();
-        if (!snapshot?.linkedSpace) return null;
+        if (!snapshot?.linkedSpace || snapshot.linkStatus !== "resolved") return null;
         return executePromotion(snapshot, snapshot.linkedSpace, options);
       }, null),
     [captureSnapshot, executePromotion, runExclusive],
@@ -300,9 +341,15 @@ export function useHtmlSpacePromotion({
     () =>
       runExclusive(async () => {
         // Bind the file snapshot and target Space together before any await so switching files
-        // during a cold published-content read can never publish another file to this Space.
+        // or changing the inline ID mid-flight can never publish another file to this Space.
         const snapshot = captureSnapshot();
         if (!snapshot) return;
+        // Never silently fork a duplicate Space while an existing link is unresolved.
+        if (snapshot.linkStatus === "loading") return;
+        if (snapshot.linkStatus === "error") {
+          toast.error("Couldn’t check the linked Space. Try again or publish as a new Space.");
+          return;
+        }
         const target = snapshot.linkedSpace;
         if (target && target.permissions.manage) {
           let needsUpdate = !target.published_revision;
@@ -313,10 +360,7 @@ export function useHtmlSpacePromotion({
               );
               needsUpdate = !htmlMatchesPublishedSpace(snapshot.html, published.html);
             } catch (error) {
-              if (
-                latestRef.current.enabled &&
-                latestRef.current.locatorKey === snapshot.locatorKey
-              ) {
+              if (isSameFileContext(snapshot)) {
                 toast.error(
                   `Couldn’t check “${target.name}” before sharing: ${spaceErrorMessage(error)}`,
                 );
@@ -324,7 +368,7 @@ export function useHtmlSpacePromotion({
               return;
             }
           }
-          if (!latestRef.current.enabled || latestRef.current.locatorKey !== snapshot.locatorKey) {
+          if (!isSameFileContext(snapshot)) {
             return;
           }
           if (needsUpdate && target.permissions.publish) {
@@ -350,7 +394,9 @@ export function useHtmlSpacePromotion({
     locatorKey,
     busy,
     linkedSpace,
-    checkingLink: Boolean(effectiveSpaceId !== null && spaceQuery.isPending),
+    linkStatus,
+    linkUnresolved,
+    checkingLink: linkStatus === "loading",
     canPublishToLinked: Boolean(linkedSpace?.permissions.publish),
     canReadLinked: Boolean(linkedSpace?.permissions.read),
     canShare: sharingAvailable,

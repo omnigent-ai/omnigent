@@ -84,13 +84,14 @@ describe("htmlSpaceMetadata", () => {
     expect(htmlMatchesPublishedSpace(fragment, fragmentWithId)).toBe(true);
   });
 
-  it("ignores inert meta-like text inside textarea and template elements", () => {
+  it("ignores inert meta-like text inside textarea, slash-form script, and nested template elements", () => {
     const html = [
       "<!doctype html>",
       "<html>",
       "<body>",
       '<textarea><meta name="omnigent-space-id" content="example"></textarea>',
-      '<template><meta name="omnigent-space-id" content="tmpl_id" /></template>',
+      '<script/>const sample = \'<meta name="omnigent-space-id" content="sp_old" />\';</script>',
+      '<template><template><meta name="omnigent-space-id" content="tmpl_id" /></template></template>',
       "</body>",
       "</html>",
     ].join("\n");
@@ -103,9 +104,14 @@ describe("htmlSpaceMetadata", () => {
       '<textarea><meta name="omnigent-space-id" content="example"></textarea>',
     );
     expect(written).toContain(
-      '<template><meta name="omnigent-space-id" content="tmpl_id" /></template>',
+      '<script/>const sample = \'<meta name="omnigent-space-id" content="sp_old" />\';</script>',
+    );
+    expect(written).toContain(
+      '<template><template><meta name="omnigent-space-id" content="tmpl_id" /></template></template>',
     );
     expect(htmlMatchesPublishedSpace(html, written)).toBe(true);
+    // Changing the script literal is still detected as an unpublished edit.
+    expect(htmlMatchesPublishedSpace(html.replace("sp_old", "sp_changed"), written)).toBe(false);
   });
 
   it("derives Space names from manifest, then title, then file stem", () => {
