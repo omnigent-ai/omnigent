@@ -41,6 +41,7 @@ _logger = logging.getLogger(__name__)
 WORK_RULES_SETTING = "work_rules"
 # Storage only. A legacy settings writer replaces work_rules but preserves its siblings.
 _APPROVALS_KEY = "work_rules_approvals"
+_RETIRED_KINDS_KEY = "work_rules_retired_kinds"
 WORK_RULES_MAX_KINDS = 32
 WORK_RULES_MAX_STORED = 12_000
 START_INSTRUCTIONS_MAX_BYTES = 512
@@ -346,6 +347,8 @@ def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
     document = settings.get(WORK_RULES_SETTING)
     if _APPROVALS_KEY in settings:
         document = [document, settings[_APPROVALS_KEY]]
+    if _RETIRED_KINDS_KEY in settings:
+        document = [document, settings[_RETIRED_KINDS_KEY]]
     return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
 
 
@@ -387,6 +390,8 @@ def check_work_rules_change(
         )
     before = project_work_rules(settings)
     after = validate_work_rules(document, draft=True)
+    if set(settings.get(_RETIRED_KINDS_KEY, ())).intersection(kind.id for kind in after.kinds):
+        raise OmnigentError("Removed ticket kind IDs cannot be reused", code=ErrorCode.CONFLICT)
     if isinstance(before, WorkRules) and before.approvals is not None and after.approvals is None:
         raise OmnigentError("Keep the current approval rules", code=ErrorCode.CONFLICT)
     if after.approvals is not None:
@@ -454,7 +459,8 @@ def landing_policy(
     try:
         kind = rules.kind(kind_id)
     except OmnigentError:
-        if not explicit:
+        # Removing the last custom kind must not grant default landing to its tickets.
+        if not explicit and normalize_kind(kind_id) not in settings.get(_RETIRED_KINDS_KEY, ()):
             return LandingProfile(allowed=requested_by == owner, requires=["approved"]), None
         return (
             blocked,
@@ -520,8 +526,58 @@ def _repair_approvals(settings: dict[str, Any], kinds: set[str]) -> None:
         )
 
 
+class TicketKindChange(_Rule):
+    """Add by display name or explicitly remove by stable ID under the work rules lock."""
+
+    action: Literal["add", "remove"]
+    value: str = Field(min_length=1, max_length=80)
+
+
+def _change_kind(settings: dict[str, Any], change: TicketKindChange) -> None:
+    rules = project_work_rules(settings)
+    if isinstance(rules, InvalidWorkRules):
+        raise OmnigentError(rules.error, code=ErrorCode.CONFLICT)
+    document = rules.document()
+    kinds = document["kinds"]
+    if change.action == "add":
+        name = change.value.strip()
+        if not name or any(
+            kind.name.strip().casefold() == name.casefold() for kind in rules.kinds
+        ):
+            raise OmnigentError("Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT)
+        # Kind IDs can appear in the plain filter column. Keep user text out of them.
+        kind = KindRule(id=f"kind-{uuid4().hex}", name=name).model_dump(mode="json")
+        if rules.format == 2:
+            kind["land"]["owner"]["requires"] = []
+        kinds.append(kind)
+        store_work_rules(settings, document)
+        return
+
+    target = change.value
+    if target in V1_KINDS or not any(kind.id == target for kind in rules.kinds):
+        raise OmnigentError("Only custom ticket kinds can be removed", code=ErrorCode.CONFLICT)
+    affected = [
+        rule.name
+        for rule in rules.approvals or ()
+        if any(target in condition.kinds for condition in rule.when)
+    ]
+    if affected:
+        raise OmnigentError(
+            "Remove this kind from these approvals first: " + ", ".join(affected),
+            code=ErrorCode.CONFLICT,
+        )
+    # Keep the legacy registry and stored approval list intact apart from this kind.
+    registry = validate_work_rules(settings[WORK_RULES_SETTING]).document()
+    registry["kinds"] = [kind for kind in registry["kinds"] if kind["id"] != target]
+    settings[WORK_RULES_SETTING] = validate_work_rules(registry).document()
+    settings[_RETIRED_KINDS_KEY] = [*settings.get(_RETIRED_KINDS_KEY, ()), target]
+
+
 def store_work_rules(settings: dict[str, Any], document: object) -> None:
     """Persist one owner edit atomically while keeping a readable legacy registry."""
+    if isinstance(document, TicketKindChange):
+        _change_kind(settings, document)
+        return
     saved = check_work_rules_change(settings, document)
     if saved is None:
         return

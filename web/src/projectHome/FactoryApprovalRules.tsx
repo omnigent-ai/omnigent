@@ -1,3 +1,4 @@
+import { FactoryRuleMenu } from "./FactoryRuleMenu";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -30,7 +31,7 @@ function editable(rule: ApprovalRule): DraftRule {
 }
 
 const any: ApprovalCondition = { kinds: [], risk: null, requester: "any" };
-const selectStyle = "rounded-md border bg-background p-2";
+
 function signer(key: string) {
   if (key === "approved") return "Owner or reviewer · exact commit";
   if (key === "owner-ok") return "Owner · exact commit";
@@ -38,10 +39,16 @@ function signer(key: string) {
   return "Project owner";
 }
 
-function describe(condition: ApprovalCondition) {
+function kindNames(condition: ApprovalCondition, work: FactoryWorkRules) {
+  return condition.kinds
+    .map((id) => work.kinds.find((kind) => kind.id === id)?.name ?? id)
+    .join(", ");
+}
+
+function describe(condition: ApprovalCondition, work: FactoryWorkRules) {
   return (
     [
-      condition.kinds.join(", "),
+      kindNames(condition, work),
       condition.requester !== "any" && requesters[condition.requester],
       condition.risk !== null && (condition.risk ? "With risk" : "Without risk"),
     ]
@@ -112,7 +119,7 @@ export function FactoryApprovalRules({
               <strong>{rule.name}</strong> ·{" "}
               {!rule.enabled ? "Disabled" : rule.required ? "Required to land" : "Informational"}
             </p>
-            <p>{rule.when.map(describe).join(" or ")}</p>
+            <p>{rule.when.map((condition) => describe(condition, work)).join(" or ")}</p>
             <p className="text-muted-foreground">{signer(rule.key)}</p>
           </div>
         ))}
@@ -165,17 +172,15 @@ export function FactoryApprovalRules({
                 />{" "}
                 Enabled
               </label>
-              <label>
-                Effect{" "}
-                <select
-                  className={selectStyle}
+              <div className="flex items-center gap-1">
+                Effect
+                <FactoryRuleMenu
+                  label="Effect"
                   value={rule.required ? "required" : "info"}
-                  onChange={(e) => update({ required: e.target.value === "required" })}
-                >
-                  <option value="info">Informational</option>
-                  <option value="required">Required to land</option>
-                </select>
-              </label>
+                  options={{ info: "Informational", required: "Required to land" }}
+                  onChange={(value) => update({ required: value === "required" })}
+                />
+              </div>
             </div>
             {rule.when.map((condition, position) => {
               function edit(fields: Partial<ApprovalCondition>) {
@@ -189,36 +194,26 @@ export function FactoryApprovalRules({
                 <div key={condition.rowId} className="space-y-2 border-t pt-2">
                   <p>{position ? "Or when" : "Applies when"}</p>
                   <div className="flex flex-wrap gap-2">
-                    <select
-                      aria-label="Requester"
-                      className={selectStyle}
+                    <FactoryRuleMenu
+                      label="Requester"
                       value={condition.requester}
-                      onChange={(e) =>
-                        edit({ requester: e.target.value as ApprovalCondition["requester"] })
+                      options={requesters}
+                      onChange={(value) =>
+                        edit({ requester: value as ApprovalCondition["requester"] })
                       }
-                    >
-                      {Object.entries(requesters).map(([value, name]) => (
-                        <option key={value} value={value}>
-                          {name}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label="Risk label"
-                      className={selectStyle}
+                    />
+                    <FactoryRuleMenu
+                      label="Risk label"
                       value={String(condition.risk)}
-                      onChange={(e) =>
-                        edit({ risk: e.target.value === "null" ? null : e.target.value === "true" })
+                      options={{ null: "Any risk", true: "With risk", false: "Without risk" }}
+                      onChange={(value) =>
+                        edit({ risk: value === "null" ? null : value === "true" })
                       }
-                    >
-                      <option value="null">Any risk</option>
-                      <option value="true">With risk</option>
-                      <option value="false">Without risk</option>
-                    </select>
+                    />
                   </div>
                   <details>
                     <summary className="cursor-pointer">
-                      Ticket kinds · {condition.kinds.join(", ") || "All kinds"}
+                      Ticket kinds · {kindNames(condition, work) || "All kinds"}
                     </summary>
                     <div className="flex flex-wrap gap-3 py-2">
                       {work.kinds.map((kind) => (

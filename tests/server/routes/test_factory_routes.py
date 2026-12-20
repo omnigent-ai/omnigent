@@ -29,7 +29,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjec
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
-from omnigent.factory.work_rules import default_work_rules
+from omnigent.factory.work_rules import default_work_rules, landing_policy
 from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -252,6 +252,43 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
         payload = events[-1]["payload"]
         assert payload["sign_off"]["key"] == "risk-ok"
         assert ("risk-ok" in {label["key"] for label in payload["changes"]["labels"]}) != withdraw
+
+    opened = await _view(client, project)
+    rules = {"action": "add", "value": "Incident"}
+    assert (await save(AS_BOB)).status_code == 403
+    added = await save()
+    assert added.status_code == 200, added.text
+    assert (await save()).status_code == 409
+    opened = added.json()
+    kind_id = opened["custom_kind_ids"][0]
+    assert kind_id.startswith("kind-") and "incident" not in kind_id
+    rules = opened["work_rules"]
+    assert rules["kinds"][-1]["id"] == kind_id
+    rules["kinds"][-1]["name"] = "Outage"
+    rules["approvals"][0]["when"] = [{"kinds": [kind_id]}]
+    opened = (await save()).json()
+    rules = {"action": "remove", "value": kind_id}
+    refused = await save()
+    assert refused.status_code == 409 and risk["name"] in refused.text
+    assert (await _view(client, project))["work_rules"] == opened["work_rules"]
+    rules = opened["work_rules"]
+    rules["approvals"][0]["when"] = [{}]
+    opened = (await save()).json()
+    rules = {"action": "remove", "value": "feature"}
+    assert (await save()).status_code == 409
+    rules["value"] = kind_id
+    assert (await save(AS_BOB)).status_code == 403
+    removed = await save()
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["custom_kind_ids"] == []
+    factory = _stored_config(db_uri, project)["factory"]
+    assert not landing_policy(kind_id, ALICE, ALICE, factory)[0].allowed
+    assert landing_policy("", ALICE, ALICE, factory)[0].allowed
+    rules = opened["work_rules"]
+    opened = removed.json()
+    reused = await save()
+    assert reused.status_code == 409 and "cannot be reused" in reused.text
+    assert removed.json()["work_rules"]["approvals"] == rules["approvals"]
 
 
 def _share(db_uri: str, project_id: str, level: int) -> None:
@@ -1127,6 +1164,34 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     repaired = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
     assert repaired.status_code == 200, repaired.text
     assert repaired.json()["work_rules"] == rules
+
+    add = {"work_rules": {"action": "add", "value": "Brief"}}
+    assert (await client.patch(url, json=add, headers=AS_ALICE)).status_code == 409
+    added = await client.patch(
+        url,
+        json=add,
+        headers={**AS_ALICE, "If-Match": f'"{repaired.json()["work_rules_fingerprint"]}"'},
+    )
+    assert added.status_code == 200, added.text
+    assert added.json()["work_rules"]["kinds"][:-1] == rules["kinds"]
+    add["work_rules"]["value"] = " brief "
+    duplicate = await client.patch(
+        url,
+        json=add,
+        headers={**AS_ALICE, "If-Match": f'"{added.json()["work_rules_fingerprint"]}"'},
+    )
+    assert duplicate.status_code == 400, duplicate.text
+    kind_id = added.json()["custom_kind_ids"][-1]
+    removed = await client.patch(
+        url,
+        json={"work_rules": {"action": "remove", "value": kind_id}},
+        headers={**AS_ALICE, "If-Match": f'"{added.json()["work_rules_fingerprint"]}"'},
+    )
+    assert removed.status_code == 200, removed.text
+    reused = await client.patch(
+        url, json={"work_rules": added.json()["work_rules"]}, headers=AS_ALICE
+    )
+    assert reused.status_code == 409 and "cannot be reused" in reused.text
 
 
 class _CountingKeyService:
