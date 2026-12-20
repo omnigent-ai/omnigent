@@ -5049,7 +5049,7 @@ def create_runner_app(
 
         forget_spawn_family(session_id)
         forget_session_instructions(session_id)
-        await host_restart_notices.delete(session_id)
+        await host_restart_notices.forget(session_id)
 
         # Increment before clearing caches so in-flight fills see a changed
         # generation and discard rather than repopulating entries for a dead

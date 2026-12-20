@@ -41,6 +41,8 @@ _NOTICE_TEXT = {
     "changed": HOST_CHANGED_NOTICE,
     "unknown": HOST_UNKNOWN_NOTICE,
 }
+# These content-notice and per-turn instruction transports preserve live session context.
+_NOTICE_HARNESSES = frozenset({"claude-native", "claude-sdk", "openai-agents", "open-responses"})
 
 
 def _macos_boot_id() -> str | None:
@@ -125,11 +127,7 @@ class HostRestartNotices:
 
     @staticmethod
     def _can_deliver(harness: str | None) -> bool:
-        return (
-            harness is not None
-            and harness not in {"hermes", "kimi"}
-            and (harness == "claude-native" or not is_native_harness(harness))
-        )
+        return harness in _NOTICE_HARNESSES
 
     async def initialized(
         self, session_id: str, *, harness: str | None, has_prior_turns: bool
@@ -192,15 +190,12 @@ class HostRestartNotices:
         if completed or produced_output:
             await self.accepted(session_id, carried_notice=carried_notice)
 
-    async def delete(self, session_id: str) -> None:
-        """Remove local history after the runner has stopped a deleted session."""
+    async def forget(self, session_id: str) -> None:
+        """Release stopped-session memory while preserving durable host history."""
+        # The lock stays: a queued waiter would otherwise race a newly created one.
         async with self._lock(session_id):
             self._pending.pop(session_id, None)
             self._initialized.discard(session_id)
-            try:
-                await to_thread_joined(self._path(session_id).unlink, missing_ok=True)
-            except OSError:
-                _logger.warning("Could not remove session host history", exc_info=True)
 
     async def apply(
         self, session_id: str, harness: str | None, body: dict[str, Any]

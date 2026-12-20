@@ -328,18 +328,22 @@ async def test_runner_host_notice_grid(
 
     if previous_boot is not None or previous_host is not None:
         previous = HostRestartNotices(tmp_path, host_id=previous_host, boot_id=previous_boot)
-        await previous.initialized("example-session", harness="codex", has_prior_turns=False)
+        await previous.initialized(
+            "example-session", harness="open-responses", has_prior_turns=False
+        )
     if corrupt:
         next(tmp_path.glob("*.json")).write_text("{broken", encoding="utf-8")
     notices = HostRestartNotices(tmp_path, host_id=host, boot_id=boot)
-    await notices.initialized("example-session", harness="codex", has_prior_turns=prior_turns)
+    await notices.initialized(
+        "example-session", harness="open-responses", has_prior_turns=prior_turns
+    )
     notice = {
         "restarted": HOST_RESTARTED_NOTICE,
         "changed": HOST_CHANGED_NOTICE,
         "unknown": HOST_UNKNOWN_NOTICE,
     }.get(expected)
     body = {"instructions": "Agent prompt\n\nRequest prompt", "content": "Continue"}
-    assert (await notices.apply("example-session", "codex", body))[0]["instructions"] == (
+    assert (await notices.apply("example-session", "open-responses", body))[0]["instructions"] == (
         append_framework_instructions(body["instructions"], (notice,) if notice else ())
     )
     assert json.loads(next(tmp_path.glob("*.json")).read_text()) == {
@@ -391,8 +395,22 @@ async def test_runner_host_notice_survives_restart_until_accepted(tmp_path: Path
     await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
     assert notices.instructions("example-session") == ()
     assert await notices.apply("example-session", "claude-native", body) == (body, None)
-    await notices.delete("example-session")
-    assert list(tmp_path.glob("*.json")) == []
+    await notices.forget("example-session")
+    assert len(list(tmp_path.glob("*.json"))) == 1
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    assert notices.instructions("example-session") == ()
+
+
+@pytest.mark.asyncio
+async def test_restart_notice_excludes_copilot(tmp_path: Path) -> None:
+    from omnigent.runtime.host_restart import HostRestartNotices
+
+    notices = HostRestartNotices(tmp_path, host_id=None, boot_id="boot-now")
+    await notices.initialized("example-session", harness="copilot", has_prior_turns=True)
+    body = {"instructions": "Agent prompt", "content": "Continue"}
+    assert notices.instructions("example-session") == ()
+    assert await notices.apply("example-session", "copilot", body) == (body, None)
+    assert "pending" not in json.loads(next(tmp_path.glob("*.json")).read_text())
 
 
 @pytest.mark.asyncio
