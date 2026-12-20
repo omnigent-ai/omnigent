@@ -489,6 +489,9 @@ export function ChromeBrowserPane({
   const shownSinceTypedRef = useRef(new Set<string>());
   const cardRef = useRef<HTMLElement | null>(null);
   const pendingSetupRef = useRef<PendingSetup | null>(null);
+  // A page to open again once a setup ends, kept until a live connection takes it; with the
+  // page-action count it was kept at, so the user's own action since cancels it.
+  const pendingReopenRef = useRef<{ url: string; userActions: number } | null>(null);
   // Set while the host's setup runs, so the next ready profile can finish it.
   const setupSeenRef = useRef(false);
   const setupDropsLeftRef = useRef(0);
@@ -663,6 +666,7 @@ export function ChromeBrowserPane({
     typedUrlRef.current = null;
     shownSinceTypedRef.current = new Set();
     pendingSetupRef.current = null;
+    pendingReopenRef.current = null;
     setupSeenRef.current = false;
     setupDropsLeftRef.current = 0;
     setFallbackUrl(null);
@@ -740,6 +744,18 @@ export function ChromeBrowserPane({
     setupDropsLeftRef.current = SETUP_PLAIN_DROPS;
   }, []);
 
+  // Opens the page kept to reopen, once a connection takes it: a setup can end while the next
+  // one is still opening. A page action of the user's since then keeps them where they are.
+  const reopenPage = useCallback(() => {
+    const reopen = pendingReopenRef.current;
+    if (reopen === null) return;
+    if (userActionsRef.current !== reopen.userActions) {
+      pendingReopenRef.current = null;
+      return;
+    }
+    if (send({ type: "navigate", url: reopen.url })) pendingReopenRef.current = null;
+  }, [send]);
+
   // After the host's setup ends: reopen the page asked for, if it signed the browser in.
   const finishSetup = useCallback(async () => {
     // Only a setup started here has a known baseline; otherwise success can't be told.
@@ -758,7 +774,8 @@ export function ChromeBrowserPane({
       // The Mac's sign-in window took its tabs with it: the page it was on comes back.
       const page = pending.returnUrl ?? pending.macPage;
       if (pending.macPage !== null && page !== null && untouched) {
-        send({ type: "navigate", url: page });
+        pendingReopenRef.current = { url: page, userActions: pending.userActions };
+        reopenPage();
       }
       return;
     }
@@ -779,8 +796,11 @@ export function ChromeBrowserPane({
     setNotice(
       reopen ? "The browser is signed in. Opening your page again." : "The browser is signed in.",
     );
-    if (reopen && page !== null) send({ type: "navigate", url: page });
-  }, [conversationId, send]);
+    if (reopen && page !== null) {
+      pendingReopenRef.current = { url: page, userActions: pending.userActions };
+      reopenPage();
+    }
+  }, [conversationId, reopenPage]);
 
   useEffect(() => {
     if (!active) return;
@@ -899,6 +919,12 @@ export function ChromeBrowserPane({
               connect();
             } else if (choice.kind === "retry") {
               retryMacChoice();
+            } else if (viaAgent) {
+              // It came here following the agent, off the host's own Chrome: that one again.
+              forgetAgentUsesThisMacChrome(conversationId);
+              viaAgent = false;
+              transportRef.current = "host";
+              connect();
             } else if (choice.kind === "elsewhere" || choice.kind === "unavailable") {
               showMacElsewhere(choice);
             } else {
@@ -964,6 +990,7 @@ export function ChromeBrowserPane({
           liveRef.current = !message.readOnly;
           if (message.readOnly) fallBackFromLink();
           else openLinkHere();
+          reopenPage();
           if (onMac) {
             stopMacTimers();
             macFrameTimer = setTimeout(() => {
@@ -1156,6 +1183,7 @@ export function ChromeBrowserPane({
     drawFrame,
     sendViewport,
     finishSetup,
+    reopenPage,
     noteSetupRunning,
     fallBackFromLink,
     openLinkHere,
@@ -1602,6 +1630,7 @@ export function ChromeBrowserPane({
       setSignInFailure(null);
       typedUrlRef.current = null;
       pendingSetupRef.current = null;
+      pendingReopenRef.current = null;
       setNotice("The browser was signed out and its profile deleted.");
     } else if (result.status === "not_supported") {
       setNotice(SETUP_NOT_SUPPORTED_TEXT);
