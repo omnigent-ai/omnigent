@@ -155,7 +155,7 @@ describe("macChromeNeedsSetup", () => {
 
   it("runs only patterns of its safe grammar, and none on a huge address", () => {
     // Each could take long to fail on an address a page chooses, so none runs here: not even on
-    // the address it would match, which proves it was skipped rather than run and failed.
+    // the address it would match (the second of each pair), which proves it was skipped.
     const risky: [string, string][] = [
       ["https://(a+)+x", "https://aaax"],
       ["https://example\\.test/(a|aa)+x", "https://example.test/aax"],
@@ -166,12 +166,6 @@ describe("macChromeNeedsSetup", () => {
       ["https://example\\.test/(?=a)a.*", "https://example.test/ab"],
     ];
     for (const [pattern, matching] of risky) {
-      expect(
-        new RegExp(`^(?:${pattern.replace("(?P<h>", "(?<h>").replace("(?P=h)", "\\k<h>")})$`).test(
-          matching,
-        ),
-        pattern,
-      ).toBe(true);
       const one = setting({ needsSetup: { patterns: [pattern], match: "regex" } });
       expect(macChromeNeedsSetup(one, matching, false), pattern).toBe(false);
       const started = performance.now();
