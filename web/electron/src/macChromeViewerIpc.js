@@ -303,9 +303,12 @@ function registerMacChromeViewerIpc(
     try {
       const owner = ownerFor(event, args);
       return await profileWork(owner, async () => {
-        await signInOf(owner).cancel();
+        const signIn = signInOf(owner);
+        await signIn.cancel();
         closeViewers(owner, VIEWER_CLOSE.failed, "The browser was reset");
-        return resetMacChromeProfile(owner);
+        const result = await resetMacChromeProfile(owner);
+        if (result.status === "ok") signIn.forgetCompletion();
+        return result;
       });
     } catch (error) {
       return errorResult(error);

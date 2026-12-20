@@ -10,8 +10,10 @@
  *  so the relay never claims an action it couldn't fulfill. */
 import {
   bindSession,
+  MAC_CHROME_REVOKED_ERROR,
   macChromeBridge,
   macChromeDeviceId,
+  macChromeRevoked,
   noteEmbeddedFallback,
   notifyMacChromeAction,
   routedByRelay,
@@ -457,6 +459,35 @@ export function macChromeRefusalNotice(reason: string): string {
  * Chrome can't run here), so its head start for the Mac claim ends and an embedded
  * claim wins at once. Best-effort: without it the embedded claim waits out the head start.
  */
+/** What the agent hears when the user hasn't answered the consent dialog before its time is up. */
+export const MAC_CHROME_CONSENT_PENDING_ERROR =
+  "waiting for you to allow this session's agent to use your Mac's Chrome: answer the dialog in the Omnigent desktop app, then try again";
+// Before the server answers the agent with its own timeout, a consent still unanswered is said so.
+const CONSENT_ANSWER_MARGIN_MS = 2_000;
+
+/** The user's answer to the consent dialog, or "pending" when it hasn't come by `by`. */
+async function macConsentBy(
+  mac: MacChromeBridge,
+  sessionId: string,
+  by: number,
+): Promise<boolean | "pending"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<"pending">((resolve) => {
+    timer = setTimeout(() => resolve("pending"), Math.max(0, by - Date.now()));
+  });
+  try {
+    return await Promise.race([
+      mac
+        .consent(sessionId, "ask")
+        .then((answer) => answer === true)
+        .catch(() => false),
+      late,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function declineMacChromeClaim(
   conversationId: string,
   actionId: string,
@@ -561,16 +592,29 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
         );
         if (claimed) {
           macToken = claimed;
-          // Asked once the action is held: the server waits only a moment for a claim.
-          const allowed =
-            (await mac.consent(sourceConversationId, "ask").catch(() => false)) === true;
-          if (!allowed || cancelled) {
+          const post = async (result: ActionResult) => {
+            emitBrowserActionSettled(evt, sourceConversationId, result);
+            await postResult(sourceConversationId, evt.actionId, claimed, result);
+          };
+          // Stopped from the tab's menu: refused at once, with no dialog, until let again there.
+          if (macChromeRevoked(sourceConversationId)) {
+            await post({ ok: false, error: MAC_CHROME_REVOKED_ERROR });
+            return;
+          }
+          // Asked once the action is held: the server waits only a moment for a claim. A dialog
+          // still open as the agent's time runs out is said so, not a bare timeout.
+          const answer = await macConsentBy(
+            mac,
+            sourceConversationId,
+            deadlineAt - CONSENT_ANSWER_MARGIN_MS,
+          );
+          if (answer === "pending") {
+            await post({ ok: false, error: MAC_CHROME_CONSENT_PENDING_ERROR });
+            return;
+          }
+          if (!answer || cancelled) {
             noteEmbeddedFallback(sourceConversationId, evt.action);
           } else {
-            const post = async (result: ActionResult) => {
-              emitBrowserActionSettled(evt, sourceConversationId, result);
-              await postResult(sourceConversationId, evt.actionId, claimed, result);
-            };
             // The answer may have come after the agent was told this timed out: then it doesn't run.
             if (Date.now() >= deadlineAt) {
               await post({ ok: false, error: AGENT_ACTION_EXPIRED_ERROR });

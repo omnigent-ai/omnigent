@@ -147,6 +147,28 @@ export function onEmbeddedFallback(listener: EmbeddedFallbackListener): () => vo
   };
 }
 
+// Sessions whose agent the user stopped using this Mac's Chrome, in this window.
+const revokedSessions = new Set<string>();
+
+/** What the agent hears for an action of a session the user stopped using this Mac's Chrome. */
+export const MAC_CHROME_REVOKED_ERROR =
+  "this session's agent no longer has access to your Mac's Chrome; it can be allowed again from the Chrome browser tab's ⋯ menu";
+
+/**
+ * Record that the user stopped (true) or let again (false) the session's agent use this Mac's
+ * Chrome. A stopped session's actions are refused at once, without asking, until it's let again;
+ * after a reload, its next action asks again.
+ */
+export function noteMacChromeRevoked(sessionId: string, revoked: boolean): void {
+  if (revoked) revokedSessions.add(sessionId);
+  else revokedSessions.delete(sessionId);
+}
+
+/** Whether the user stopped the session's agent using this Mac's Chrome, in this window. */
+export function macChromeRevoked(sessionId: string): boolean {
+  return revokedSessions.has(sessionId);
+}
+
 function bindingPath(sessionId: string): string {
   return `/v1/sessions/${encodeURIComponent(sessionId)}/resources/chrome_browser/desktop`;
 }
