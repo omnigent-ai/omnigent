@@ -11,6 +11,8 @@ import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
 import { stripBasePath, withBasePath } from "@/lib/basePath";
+import { projectHrefWithoutSliceKey } from "@/lib/projectUrl";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
   useLayoutEffect,
@@ -42,7 +44,7 @@ import {
 } from "@/lib/factoryApi";
 import { isProjectTextFile } from "@/lib/attachments";
 import { classifyImage, mimeEssence } from "@/lib/imageSource";
-import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
+import { projectLinkHref } from "@/lib/projectLinkUrl";
 import {
   FileError,
   ProjectFileDelete,
@@ -251,7 +253,7 @@ function projectFileViewerUrl(
 ): URL {
   const link = new URL(
     withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
-    window.location.origin,
+    document.baseURI,
   );
   link.searchParams.set("artifact", fileId);
   return link;
@@ -978,6 +980,7 @@ export function ProjectFileViewerHost({
         setCommentActivation((activation) => activation + 1);
       setSearch((current) => {
         const next = new URLSearchParams(current);
+        next.delete(SLICE_KEY_PARAM);
         next.set("artifact", fileId);
         next.delete("comment");
         next.delete("full");
@@ -992,7 +995,7 @@ export function ProjectFileViewerHost({
       if (!projectId || level === null || href.startsWith("#")) return false;
       let url: URL;
       try {
-        url = new URL(href, window.location.href);
+        url = new URL(href, document.baseURI);
       } catch {
         return false;
       }
@@ -1027,7 +1030,7 @@ export function ProjectFileViewerHost({
           : projectFileViewerUrl(rebasePath, projectName, projectId, fileId);
         if (hosted) viewer.pathname = withBasePath(url.pathname);
         else if (comment) viewer.searchParams.set("comment", comment);
-        window.open(viewer.href, "_blank", "noopener,noreferrer");
+        window.open(projectHrefWithoutSliceKey(viewer), "_blank", "noopener,noreferrer");
       } else void open(fileId, null, comment);
       return true;
     },
@@ -1134,7 +1137,7 @@ function FileBody({
       if (fileReadDenied(error)) void onReadDenied();
     },
   });
-  const linkDestination = safeProjectLinkUrl(file.link_url);
+  const linkDestination = projectLinkHref(file.link_url);
   return (
     <div className="grid gap-4">
       {canEdit && (linkAction === "edit" || linkAction === "rename") ? (

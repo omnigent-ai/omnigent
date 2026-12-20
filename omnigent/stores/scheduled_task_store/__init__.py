@@ -143,8 +143,7 @@ class ScheduledTaskStore(ABC):
     """
     Abstract base for scheduled-task persistence.
 
-    Manages the lifecycle of scheduled tasks (CRUD) and their run history. The
-    ``list_active`` read path returns active tasks ordered by ``(created_at, id)``.
+    Manages the lifecycle of scheduled tasks (CRUD) and their run history.
     """
 
     def __init__(self, storage_location: str) -> None:
@@ -389,25 +388,15 @@ class ScheduledTaskStore(ABC):
         return [], None
 
     @abstractmethod
-    def list_active(self) -> builtins.list[ScheduledTask]:
-        """
-        List active scheduled tasks ordered by ``created_at ASC, id ASC``.
-
-        Returns only tasks in the ``active`` state.
-
-        :returns: List of :class:`ScheduledTask` instances in state ``active``.
-        """
-        ...
-
-    @abstractmethod
     def list_active_all_workspaces(self) -> builtins.list[ScheduledTask]:
         """
         List active scheduled tasks across every workspace.
 
         Scheduler startup runs outside a request workspace scope, so it cannot
         rely on ``current_workspace_id()`` without missing tenant-scoped rows.
+        The scheduler arms each task independently, so the order is unspecified.
 
-        :returns: Active tasks ordered by ``workspace_id, created_at, id``.
+        :returns: Every active task, each once.
         """
         ...
 
@@ -908,12 +897,12 @@ class ScheduledTaskStore(ABC):
         scheduled_task_ids: builtins.list[str],
     ) -> dict[str, str]:
         """
-        Return each task's MOST RECENT run status in one query, reading one run per task.
+        Return each task's MOST RECENT run status, reading one run per task.
 
         Powers the Tasks-list completion badge: the route resolves the owner's
         tasks, then this returns ``{task_id: status}`` for the single latest run
-        per task, so a page of N tasks costs ONE query instead of N per-row
-        ``/runs`` fetches. A task with no runs is simply absent from the map (the
+        per task, so a page of N tasks costs one query per 500 tasks instead of N
+        per-row ``/runs`` fetches. A task with no runs is simply absent from the map (the
         caller renders "never run").
 
         "Latest" uses the same ``(scheduled_at DESC, id DESC)`` ordering as

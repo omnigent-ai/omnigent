@@ -57,6 +57,17 @@ import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
 import { PickerSectionHeader } from "@/components/composer/HarnessMenuRow";
 import { AutomationOverlapField } from "@/components/scheduled/AutomationOverlapField";
 import {
+  EMPTY_POLICY_DRAFT,
+  SLACK_POLICY_HANDLER,
+  changedPolicyDraft,
+  defaultAutomationPolicies,
+  defaultSlackPolicyName,
+  draftPolicies,
+  sameSlackChannels,
+  unlistedServicesWarning,
+  withWatchedSlackChannels,
+} from "@/components/scheduled/automationDefaultPolicies";
+import {
   AutomationPoliciesClearField,
   AutomationPoliciesField,
 } from "@/components/scheduled/AutomationPoliciesField";
@@ -104,6 +115,7 @@ import {
   triggerPromptSource,
   triggerMcpService,
   triggerServiceName,
+  slackTriggerChannels,
   triggerWorkerSettingsOf,
   updateTriggerWorkerPlacement,
   updateTriggerWorkerSettings,
@@ -124,6 +136,7 @@ import {
 } from "@/hooks/useConversations";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
+import { usePolicyRegistry } from "@/hooks/usePolicies";
 import { useHostWorktrees } from "@/hooks/useHostWorktrees";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { McpRegistryPicker } from "@/components/McpRegistry";
@@ -611,9 +624,6 @@ function ScheduledTaskDialogContent({
   // alone, and the row follows the task if it is refreshed while the dialog is open.
   const [policiesTouched, setPoliciesTouched] = useState(false);
   const savedPolicies = editingTask?.policies;
-  useEffect(() => {
-    if (open && !policiesTouched) setPolicies(savedPolicies ?? []);
-  }, [open, policiesTouched, savedPolicies]);
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -650,6 +660,28 @@ function ScheduledTaskDialogContent({
   const typeDrafts = useRef<Partial<Record<AutomationTriggerType, AutomationTypeDraft>>>({});
   const [triggerFields, setTriggerFields] = useState<TriggerFields>(() =>
     emptyTriggerFields("jira"),
+  );
+  useEffect(() => {
+    if (open && !policiesTouched) setPolicies(savedPolicies ?? []);
+  }, [open, policiesTouched, savedPolicies]);
+  // A new automation starts with the registry's default policies, less the ones its
+  // owner removes. A Slack direct-message trigger watches no channel, so the channel
+  // policy applies only while the trigger watches channels.
+  const policyRegistryQuery = usePolicyRegistry(open && policiesSupported);
+  const policyRegistry = policyRegistryQuery.data;
+  const watchesSlackDirectMessages =
+    trigger === "slack" && slackTriggerChannels({ ...triggerFields, source: trigger }) === null;
+  const defaultPolicies = useMemo(() => {
+    if (editingTask) return [];
+    const slackPolicyName = defaultSlackPolicyName(policyRegistry ?? []);
+    return defaultAutomationPolicies(policyRegistry ?? []).filter(
+      (policy) => !(watchesSlackDirectMessages && policy.name === slackPolicyName),
+    );
+  }, [editingTask, policyRegistry, watchesSlackDirectMessages]);
+  const [policyDraft, setPolicyDraft] = useState(EMPTY_POLICY_DRAFT);
+  const shownPolicies = useMemo(
+    () => (editingTask ? policies : draftPolicies(defaultPolicies, policyDraft)),
+    [editingTask, policies, defaultPolicies, policyDraft],
   );
   // Like the model and effort overrides, this choice outlives switching trigger types.
   // A workflow can override it (see `triggerTaskSessionMode`).
@@ -747,8 +779,8 @@ function ScheduledTaskDialogContent({
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       setOverlapMode(editingTask?.overlapMode ?? "allow");
-      setPolicies(editingTask?.policies ?? []);
       setPoliciesTouched(false);
+      setPolicyDraft(EMPTY_POLICY_DRAFT);
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1359,6 +1391,40 @@ function ScheduledTaskDialogContent({
     renderedTriggerPrompt = renderTriggerConfigPrompt(renderedTriggerConfig, triggerPromptContext);
   }
   const effectivePrompt = trigger !== null ? renderedTriggerPrompt : freeTextPrompt;
+  // The default Slack policy reads the channels the trigger watches. A new automation
+  // gets them at save; an edit gets them only when it changes which channels are watched.
+  const watchedSlackChannels =
+    renderedTriggerConfig !== null ? slackTriggerChannels(renderedTriggerConfig) : null;
+  const savedSlackChannels =
+    editingTriggerConfig != null ? slackTriggerChannels(editingTriggerConfig) : null;
+  const slackChannelsChanged =
+    watchedSlackChannels !== null &&
+    (!editingTask || !sameSlackChannels(watchedSlackChannels, savedSlackChannels));
+  const policiesToSave = slackChannelsChanged
+    ? withWatchedSlackChannels(
+        shownPolicies,
+        defaultSlackPolicyName(policyRegistry ?? []),
+        watchedSlackChannels,
+      )
+    : shownPolicies;
+  let sendsPolicies = policiesTouched && policies.length === 0;
+  if (policiesSupported) {
+    sendsPolicies = editingTask
+      ? policiesTouched || policiesToSave !== policies
+      : policiesToSave.length > 0;
+  }
+  // The registry says which policies a new automation starts with and which one follows
+  // the watched channels, so a save that depends on it waits for it.
+  const needsPolicyRegistry =
+    policiesSupported &&
+    (!editingTask ||
+      (slackChannelsChanged && policies.some((policy) => policy.handler === SLACK_POLICY_HANDLER)));
+  let policyRegistryBlockedReason: string | null = null;
+  if (needsPolicyRegistry && policyRegistry === undefined) {
+    policyRegistryBlockedReason = policyRegistryQuery.isError
+      ? "Couldn't load the policies. Retry in the Policies row."
+      : "Loading policies…";
+  }
   // A schedule's saved workflow, sent as itself to a server that stores it: the server
   // writes the prompt, and only workflowId null stops running the workflow.
   const scheduledWorkflowInput = () => {
@@ -1612,6 +1678,15 @@ function ScheduledTaskDialogContent({
           : mcpNeedsSignIn > 0
             ? "Sign in to each selected MCP service, or turn it off."
             : null;
+  // Picking a service attaches it; the default tool allowlist still decides its tools.
+  const unlistedServicesNote =
+    mcpPickerShown && !reusesExistingSession
+      ? unlistedServicesWarning(
+          shownPolicies,
+          policyRegistry ?? [],
+          mcpCatalog.services.filter((service) => offeredMcpServices.includes(service.id)),
+        )
+      : null;
   const mcpServicesChanged =
     editingTask === null
       ? offeredMcpServices.length > 0
@@ -1702,6 +1777,7 @@ function ScheduledTaskDialogContent({
       (agents === undefined ? "Loading agents…" : "Pick an agent."),
     mcpBlockedReason,
     (mcpAuthorizing || mcpSigningIn !== null) && "Finishing MCP sign-in…",
+    policyRegistryBlockedReason,
     scheduleInAdvanced && scheduleReason,
     workspaceWithoutHost && "Pick a host before pinning a workspace.",
     costLimitInvalid && "Enter a cost limit greater than zero, or leave it blank.",
@@ -1905,10 +1981,8 @@ function ScheduledTaskDialogContent({
         ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
           ? { overlapMode }
           : {}),
-        // Sent only when the row changed them: a server without them takes the save,
-        // and a list the dialog never showed edited is never written back. A server
-        // with them turned off takes only the empty list its row can produce.
-        ...(policiesTouched && (policiesSupported || policies.length === 0) ? { policies } : {}),
+        // Only send changed policies; disabled servers accept clears only.
+        ...(sendsPolicies ? { policies: policiesToSave } : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -2511,6 +2585,45 @@ function ScheduledTaskDialogContent({
                       </Select>
                     )}
 
+                    {/* Outside Advanced settings: a new automation starts with policies to review. */}
+                    {(policiesSupported || (savedPolicies?.length ?? 0) > 0) && (
+                      <div className="sm:col-span-6" data-testid="task-policies-section">
+                        {policiesSupported ? (
+                          <AutomationPoliciesField
+                            policies={shownPolicies}
+                            onPoliciesChange={(next) => {
+                              if (editingTask) {
+                                setPolicies(next);
+                                setPoliciesTouched(true);
+                              } else {
+                                setPolicyDraft((draft) =>
+                                  changedPolicyDraft(defaultPolicies, draft, next),
+                                );
+                              }
+                            }}
+                            hint={
+                              [
+                                !editingTask && defaultPolicies.length > 0
+                                  ? "A new automation starts with these. Remove one to lift its limits, or replace it to change them."
+                                  : null,
+                                unlistedServicesNote,
+                              ]
+                                .filter(Boolean)
+                                .join(" ") || undefined
+                            }
+                          />
+                        ) : (
+                          <AutomationPoliciesClearField
+                            policies={policies}
+                            onClear={() => {
+                              setPolicies([]);
+                              setPoliciesTouched(true);
+                            }}
+                          />
+                        )}
+                      </div>
+                    )}
+
                     <Collapsible
                       open={advancedOpen}
                       onOpenChange={setAdvancedOpen}
@@ -2800,26 +2913,6 @@ function ScheduledTaskDialogContent({
                               onChange={setOverlapMode}
                               triggerClassName={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
                             />
-                          )}
-
-                          {policiesSupported ? (
-                            <AutomationPoliciesField
-                              policies={policies}
-                              onPoliciesChange={(next) => {
-                                setPolicies(next);
-                                setPoliciesTouched(true);
-                              }}
-                            />
-                          ) : (
-                            (savedPolicies?.length ?? 0) > 0 && (
-                              <AutomationPoliciesClearField
-                                policies={policies}
-                                onClear={() => {
-                                  setPolicies([]);
-                                  setPoliciesTouched(true);
-                                }}
-                              />
-                            )
                           )}
 
                           {(!sandboxMode || sandboxRepoCatalog.length > 0) && (

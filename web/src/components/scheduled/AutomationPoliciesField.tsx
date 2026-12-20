@@ -8,17 +8,20 @@ import { MAX_SCHEDULED_TASK_POLICIES, type ScheduledTaskPolicy } from "@/lib/sch
 interface AutomationPoliciesFieldProps {
   policies: ScheduledTaskPolicy[];
   onPoliciesChange: (policies: ScheduledTaskPolicy[]) => void;
+  /** Shown under the policies, e.g. to say a new automation starts with them. */
+  hint?: string;
 }
 
 /**
- * Advanced-settings row for the policies every session a run starts is given, picked
+ * Dialog row for the policies every session a run starts is given, picked
  * from the same registry as a session's own policies.
  */
 export function AutomationPoliciesField({
   policies,
   onPoliciesChange,
+  hint,
 }: AutomationPoliciesFieldProps) {
-  const { data: registry = [] } = usePolicyRegistry();
+  const { data: registry = [], isError: registryFailed, refetch } = usePolicyRegistry();
   const [addOpen, setAddOpen] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const full = policies.length >= MAX_SCHEDULED_TASK_POLICIES;
@@ -59,6 +62,19 @@ export function AutomationPoliciesField({
         <p className="text-sm text-muted-foreground">
           None. Each session a run starts, and each session it launches, gets the policies added
           here before its prompt is sent.
+        </p>
+      )}
+      {registryFailed && (
+        <p className="text-sm text-destructive" data-testid="task-policies-load-error">
+          Couldn't load the policies.{" "}
+          <button type="button" className="underline" onClick={() => void refetch()}>
+            Retry
+          </button>
+        </p>
+      )}
+      {hint && policies.length > 0 && (
+        <p className="text-sm text-muted-foreground" data-testid="task-policies-hint">
+          {hint}
         </p>
       )}
       <AddPolicyDialog

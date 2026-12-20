@@ -3,7 +3,7 @@
 from datetime import date
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from omnigent.stores.conversation_store import DeliveryClaim
 
@@ -21,6 +21,7 @@ class PlaneError(BaseModel):
     code: str
     message: str
     retry_after: int | None = None
+    delivery_refused: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 class TurnDeliveryRequest(BaseModel):
@@ -69,7 +70,10 @@ class TurnDelivery(Protocol):
     """Accept a turn without exposing session storage to its caller."""
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
-        """Return True for delivered or saved, False to drop, or None to retry later."""
+        """Return True for saved, False to drop, or None to retry.
+
+        Receipt capacity raises FactoryDeliveryDeferred with the admission wait.
+        """
         ...
 
     async def withdraw_forwards(
@@ -172,6 +176,7 @@ class RoleSessionRequest(BaseModel):
     title: str
     fields: dict[str, Any] = Field(default_factory=dict)
     identity_source: str | None = None
+    stopped_session_id: str | None = None
     authority: RoleSessionAuthority | None = None
     client_surface: str | None = Field(
         default=None, pattern=r"^(web|desktop|ios|android|mobile|cli|unknown)$"
@@ -199,3 +204,157 @@ class RoleSessions(Protocol):
     async def discard(self, session_id: str) -> None:
         """Archive a losing role session without removing its work, when supported."""
         ...
+
+
+class TicketWriteActor(BaseModel):
+    """Audit claims only; the receiver reloads session authority and identity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: str
+    user_id: str | None
+    agent_identity_id: str | None
+
+
+class TicketWriteRequest(BaseModel):
+    """The destination and source session shared by every ticket write."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    project_id: str
+    actor: TicketWriteActor
+
+
+class TicketCreateRequest(TicketWriteRequest):
+    """File a ticket on the destination board."""
+
+    title: str
+    description: str = ""
+    stage_id: str | None = None
+    labels: list[dict[str, JsonValue]] = Field(default_factory=list)
+    related_ids: list[str] = Field(default_factory=list)
+    external_ref: str | None = None
+
+
+class TicketUpdateRequest(TicketWriteRequest):
+    """Edit a ticket; null related_ids keeps links, while an empty list clears them."""
+
+    ticket_id: str
+    title: str | None = None
+    description: str | None = None
+    stage_id: str | None = None
+    add_labels: list[dict[str, JsonValue]] = Field(default_factory=list)
+    remove_labels: list[str] = Field(default_factory=list)
+    related_ids: list[str] | None = None
+    comment: str | None = None
+    audience: str | None = None
+    final: bool = False
+    outputs: list[dict[str, JsonValue]] = Field(default_factory=list)
+
+
+class TicketCommentRequest(TicketWriteRequest):
+    """Post a comment and its reported outputs."""
+
+    ticket_id: str
+    text: str
+    audience: str | None = None
+    final: bool = False
+    outputs: list[dict[str, JsonValue]] = Field(default_factory=list)
+
+
+class TicketIntakeRequest(TicketWriteRequest):
+    """File an attributed request from the source board to the destination."""
+
+    source_project_id: str
+    title: str
+    description: str = ""
+
+
+class TicketReceipt(BaseModel):
+    """The compact ticket keys returned by the current tools."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    id: str
+    number: int | None
+    title: str
+    stage_id: str
+    labels: list[dict[str, JsonValue]]
+    last_position: int
+
+
+class CommentEventReceipt(BaseModel):
+    """The identity and position of the newly published comment."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    id: str
+    position: int
+    kind: Literal["comment"]
+
+
+class CommentReceipt(BaseModel):
+    """A ticket receipt paired with its new comment."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    ticket: TicketReceipt
+    comment: CommentEventReceipt
+
+
+class IntakeReceipt(BaseModel):
+    """The same attributed intake identity the existing filing action returns."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    object: Literal["project.intake_ticket"]
+    project_id: str
+    id: str
+
+
+type TicketWriteErrorCode = Literal[
+    "resource_not_found",
+    "refused",
+    "invalid",
+    "conflict",
+    "outcome_unknown",
+    "rate_limited",
+    "storage_unavailable",
+]
+
+
+class TicketWriteError(BaseModel):
+    """A definite refusal or an ambiguous outcome that must never be retried."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    code: TicketWriteErrorCode
+    message: str
+    retry_after: int | None = None
+
+    @property
+    def status_code(self) -> int:
+        return {
+            "resource_not_found": 404,
+            "refused": 403,
+            "invalid": 422,
+            "conflict": 409,
+            "outcome_unknown": 504,
+            "rate_limited": 429,
+            "storage_unavailable": 503,
+        }[self.code]
+
+
+class TicketWrites(Protocol):
+    """Dispatch each write once; unknown outcomes permit no retry or local fallback."""
+
+    async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError: ...
+
+    async def update(self, request: TicketUpdateRequest) -> TicketReceipt | TicketWriteError: ...
+
+    async def comment(
+        self, request: TicketCommentRequest
+    ) -> CommentReceipt | TicketWriteError: ...
+
+    async def intake(self, request: TicketIntakeRequest) -> IntakeReceipt | TicketWriteError: ...

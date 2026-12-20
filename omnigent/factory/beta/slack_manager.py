@@ -515,15 +515,12 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
 def _prepare_manager_session(
     factory: FactoryRuntime,
     task: ScheduledTask,
-    target: tuple[str, str],
+    project: Project,
 ) -> PreparedManagerSession:
-    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
-
     create = factory.slack_manager_create_session
     if create is None:
         raise OmnigentError("Slack manager preparation is unavailable", code=ErrorCode.CONFLICT)
-    labels = {MANAGER_TARGET_LABEL: ":".join(target)}
-    return create(task, labels)
+    return create(task, project)
 
 
 MANAGER_GRANT_PAGE_SIZE = 100
@@ -1091,9 +1088,7 @@ def ensure_manager(
             if previous is not None and generated:
                 _pause_repair_snapshot(tasks, previous, (project.id, binding_id))
             if not marked:
-                prepared_session = _prepare_manager_session(
-                    factory, created, (project.id, binding_id)
-                )
+                prepared_session = _prepare_manager_session(factory, created, project)
             _require_repair_operation(
                 factory, project.id, binding_id, payload["manager_operation"]
             )
@@ -1304,9 +1299,11 @@ def _refuse_a_start_in_flight(tasks: ScheduledTaskStore, task: ScheduledTask) ->
 
     if task.state != "active" or task.session_id is None:
         return
-    if tasks.get_in_flight_run_for_conversation(
-        task.session_id, running_since=int(time.time()) - STALE_RUN_MAX_AGE_SECONDS
-    ):
+    now = int(time.time())
+    run = tasks.get_in_flight_run_for_conversation(
+        task.session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
+    )
+    if run is not None and (run.fired_at or run.scheduled_at) > now - SETTLE_SECONDS:
         raise OmnigentError(ALREADY_STARTING, code=ErrorCode.CONFLICT)
 
 
@@ -1382,7 +1379,15 @@ def _settled_record(
         now = int(time.time())
         run = tasks.get_in_flight_run_for_conversation(
             session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
-        ) or _unfinished_run(tasks, task.id, now - STALE_RUN_MAX_AGE_SECONDS)
+        )
+        # A continued start may not name the conversation until dispatch finishes.
+        unfinished = _unfinished_run(tasks, task.id, now - STALE_RUN_MAX_AGE_SECONDS)
+        if unfinished is not None and (
+            run is None
+            or (unfinished.fired_at or unfinished.scheduled_at)
+            > (run.fired_at or run.scheduled_at)
+        ):
+            run = unfinished
         if run is not None or session.live_status in ("running", "waiting"):
             began = (run.fired_at or run.scheduled_at) if run is not None else session.updated_at
             if now - began < SETTLE_SECONDS:
