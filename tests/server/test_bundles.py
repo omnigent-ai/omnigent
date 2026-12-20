@@ -188,7 +188,7 @@ def test_validate_bundle_accepts_registered_policy_handler() -> None:
 def test_validate_bundle_rejects_injection_handler_without_executing(
     tmp_path: Path,
 ) -> None:
-    """An uploaded bundle naming an RCE gadget is rejected pre-execution.
+    """An uploaded bundle naming an RCE space is rejected pre-execution.
 
     The handler is a ``subprocess.Popen`` factory whose args would create
     a marker file. The bundle must be rejected as invalid AND the marker
@@ -196,7 +196,7 @@ def test_validate_bundle_rejects_injection_handler_without_executing(
     factory call, not after.
 
     :param tmp_path: Pytest temp dir; the marker path the payload would
-        create if the gadget executed.
+        create if the space executed.
     """
     marker = tmp_path / "pwned"
     bundle = _single_file_yaml_bundle(
@@ -222,7 +222,7 @@ def test_validate_bundle_rejects_injection_via_callable_alias(tmp_path: Path) ->
     The inner loader accepts both keys for the policy callable path, so
     both must be refused on the upload boundary.
 
-    :param tmp_path: Pytest temp dir (unused target path for the gadget).
+    :param tmp_path: Pytest temp dir (unused target path for the space).
     """
     bundle = _single_file_yaml_bundle(
         "name: evil_agent\n"
@@ -352,7 +352,7 @@ def test_validate_agent_bundle_allows_absolute_cwd_for_direct_trusted_caller() -
 
 
 # A omnigent function tool whose ``callable:`` is a dotted import path the
-# runner resolves with ``importlib`` and invokes — the RCE gadget.
+# runner resolves with ``importlib`` and invokes — the RCE space.
 _CALLABLE_TOOL_YAML = (
     "name: {name}\n"
     "prompt: hi\n"
@@ -668,3 +668,96 @@ def test_uploaded_agent_reports_the_rewrite_failure_when_the_store_is_down(
         )
 
     assert excinfo.value is put_error
+
+
+# ── tool groups an older runner doesn't know ───────────────
+
+
+def test_a_runner_that_predates_a_tool_group_gets_a_bundle_it_can_parse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An author's ``tool_groups.spaces: false`` must not stop an older runner starting.
+
+    Such a runner's parser refuses a group it doesn't know, before the session starts; it
+    also has no space tools to offer, so the bundle it gets drops the key and keeps the rest.
+    """
+    from omnigent.server.bundles import bundle_without_tool_groups
+    from omnigent.spec import parser as spec_parser
+
+    config = _MIN_CONFIG.format(name="opted-out") + (
+        "tool_groups:\n  spaces: false\n  browser: false\nguardrails:\n  policies: {}\n"
+    )
+    notes = "notes kept as written\n"
+    bundle = _make_bundle_bytes({"config.yaml": config, "notes.md": notes})
+    # An older runner: its accepted group set lacks spaces.
+    monkeypatch.setattr(
+        spec_parser, "_TOOL_GROUP_NAMES", spec_parser._TOOL_GROUP_NAMES - {"spaces"}
+    )
+    with pytest.raises(OmnigentError, match="unknown group"):
+        validate_agent_bundle(bundle)
+
+    delivered = bundle_without_tool_groups(bundle, frozenset({"spaces"}))
+
+    spec = validate_agent_bundle(delivered)
+    assert spec.tool_groups.browser is False
+    with tarfile.open(fileobj=io.BytesIO(delivered), mode="r:gz") as archive:
+        assert archive.extractfile("notes.md").read().decode() == notes  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("filename", ["worker.yaml", "worker.yml"])
+def test_a_standalone_spec_file_drops_a_tool_group_an_older_runner_lacks(
+    monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    """A single-file bundle's spec may have any ``.yaml``/``.yml`` name; it is rewritten like
+    ``config.yaml``, while a YAML file elsewhere in the bundle is left as written."""
+    import yaml
+
+    from omnigent.server.bundles import bundle_without_tool_groups
+    from omnigent.spec import parser as spec_parser
+
+    spec_text = (
+        "name: standalone\n"
+        "prompt: hi\n"
+        "executor:\n  harness: claude-sdk\n"
+        "tool_groups:\n  spaces: false\n  browser: false\n"
+    )
+    asset = "tool_groups:\n  spaces: false\n"
+    bundle = _make_bundle_bytes({filename: spec_text, "assets/config.yaml": asset})
+    monkeypatch.setattr(
+        spec_parser, "_TOOL_GROUP_NAMES", spec_parser._TOOL_GROUP_NAMES - {"spaces"}
+    )
+
+    delivered = bundle_without_tool_groups(bundle, frozenset({"spaces"}))
+
+    with tarfile.open(fileobj=io.BytesIO(delivered), mode="r:gz") as archive:
+        rewritten = yaml.safe_load(archive.extractfile(filename).read())  # type: ignore[union-attr]
+        kept = archive.extractfile("assets/config.yaml").read().decode()  # type: ignore[union-attr]
+    assert rewritten["tool_groups"] == {"browser": False}
+    assert kept == asset
+    assert validate_agent_bundle(delivered).tool_groups.browser is False
+
+
+def test_a_sub_agents_config_drops_a_tool_group_an_older_runner_lacks() -> None:
+    import yaml
+
+    from omnigent.server.bundles import bundle_without_tool_groups
+
+    sub = _MIN_CONFIG.format(name="child") + "tool_groups:\n  spaces: false\n"
+    bundle = _make_bundle_bytes(
+        {"config.yaml": _MIN_CONFIG.format(name="parent"), "agents/child/config.yaml": sub}
+    )
+
+    delivered = bundle_without_tool_groups(bundle, frozenset({"spaces"}))
+
+    with tarfile.open(fileobj=io.BytesIO(delivered), mode="r:gz") as archive:
+        child = yaml.safe_load(archive.extractfile("agents/child/config.yaml").read())  # type: ignore[union-attr]
+    assert "tool_groups" not in child
+
+
+def test_a_bundle_that_names_no_new_group_is_delivered_as_it_is() -> None:
+    from omnigent.server.bundles import bundle_without_tool_groups
+
+    bundle = _make_bundle_bytes(
+        {"config.yaml": _MIN_CONFIG.format(name="plain") + "tool_groups:\n  browser: false\n"}
+    )
+    assert bundle_without_tool_groups(bundle, frozenset({"spaces"})) is bundle

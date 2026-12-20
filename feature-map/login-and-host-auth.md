@@ -36,7 +36,10 @@ be able to write resources without a separate Omnigent account.
   sign-in finishes or its bounded wait expires. A runner the server refuses on
   credentials before it connects is reported with a sign-in-again instruction
   naming `omnigent login`, not as a runner crash.
-- `proxy-env`: login detects the right mode even with HTTP proxy variables set.
+- `proxy-env`: login detects the right mode and host tunnels connect with HTTP
+  proxy variables set; loopback servers stay direct. Tunnels use CONNECT; if
+  the proxy cannot open it, they log a warning and dial the server directly.
+  Proxied tunnels don't follow WebSocket redirects; use the final server URL.
 - `host-lifecycle`: register in the foreground or background, run as a per-user
   system service, and check status, stop, stop a session, or reset the host ID.
   A machine runs one host per host ID and Databricks workspace, even through
@@ -67,8 +70,22 @@ be able to write resources without a separate Omnigent account.
   (refused, no browser), a window connected to a server on this computer
   (`localhost`; refused in the dialog before connecting), and failures, shown
   only in the app's own window.
-  Hidden where **Run on Arca** is offered (the Databricks-internal flag on a
-  Databricks-managed server).
+  Hidden where **Run on Arca** is offered (the managed-features flag on a
+  managed server).
+- `desktop-join-install-cli`: in desktop onboarding (the V2 server selector,
+  the macOS default), a new user without the `omnigent` CLI who joins a server
+  from the **Join your team** list, or from the managed-server landing when the
+  server has no runner to set up, chooses **Just join** (the default: opens the
+  server, installs nothing) or **Install CLI first** (installs the CLI, signs
+  in, connects this laptop as a host, then opens the server). States: a failed
+  install or host connect (Retry, Back, or Continue anyway without a host),
+  **Cancel** while installing or waiting on the sign-in (returns to the choice;
+  a cancelled sign-in stops and never connects the laptop; the installer and a
+  host connect already underway keep going), no Cancel while starting the local
+  server or connecting a remote environment, no
+  in-app install on Windows/Linux (manual instructions), and no choice for
+  returning users, an installed CLI, the local install, or a server that brings
+  its own host CLI.
 - `embedded-resource-write`: an identity from a custom `AuthProvider` can
   create, rename, and reorder its own projects; unauthenticated and other users
   remain restricted.
@@ -105,7 +122,8 @@ be able to write resources without a separate Omnigent account.
 
 **Host:** `omnigent host <server-url>` (or `--server`), `omnigent host ""` for a
 local server, `--background`, `--no-open`, `--open-in-desktop` (or
-`OMNIGENT_HOST_OPEN_IN_DESKTOP=1`), `--non-interactive`, and the
+`OMNIGENT_HOST_OPEN_IN_DESKTOP=1`), `--non-interactive`, `--chrome-browser`
+(a host-owned Chrome for the Chrome browser tab; foreground only), and the
 management commands `status`, `stop`, `stop-session`, `reset-id`, `enable`,
 and `disable`. With `--open-in-desktop`, a supported desktop app accepts
 the request before navigating or asking for consent. If it cannot accept within
@@ -161,6 +179,12 @@ Never run these commands against the real `~/.omnigent` or `~/.databrickscfg`.
 - **`proxy-env`:**
   `tests/e2e/test_login_accounts_proxy_env.py::test_login_detects_accounts_auth_despite_proxy_env`
   (starts its own accounts server; run with plain `uv run pytest`).
+  `tests/e2e/test_host_tunnel_mandatory_proxy_e2e.py::test_host_comes_online_through_mandatory_proxy`
+  starts its own server and CONNECT proxy and checks host and session-runner
+  connectivity with plain `uv run pytest`. It explicitly opts runners into
+  proxy inheritance through `OMNIGENT_RUNNER_ENV_PASSTHROUGH`; host proxy
+  credentials are excluded from runners by default. List the proxy variable
+  names to forward, including any `NO_PROXY` or empty lowercase overrides.
 - **`profile-selection`:**
   `tests/e2e/test_host_auth_prefers_user_over_m2m_sp_e2e.py::test_resolve_auth_for_host_must_not_select_m2m_sp_over_user_profile`
 - **`workspace-selector-validation`:**
@@ -316,6 +340,11 @@ Never run these commands against the real `~/.omnigent` or `~/.databrickscfg`.
   changing forwarded credentials. `host enable` saves explicitly forwarded values
   in plaintext in the per-user service definition, readable only by its owner
   (0600), so the service can retain them across logins.
+- Under a CLI wrapper (`OMNIGENT_WRAPPER_COMMAND`), `host enable` launches the
+  service through the wrapper's resolved path and the hidden `host-service-entry`
+  command, not the current interpreter, which can live in a cache venv deleted
+  between boots. Re-running `host enable` repairs a service definition that still
+  names a missing cache interpreter.
 - **Find out which credential kind the reporter's host uses before trusting a
   root cause.** A user OAuth login refreshes itself and a personal access
   token does not, so a story about a "stale pinned token" can be true for one

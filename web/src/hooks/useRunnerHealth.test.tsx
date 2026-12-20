@@ -8,6 +8,9 @@
 
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useEffect } from "react";
+import { initialServerInfo, resolveServerInfo } from "@/lib/capabilities";
+import { startVisibleInterval } from "@/lib/visibleInterval";
 import {
   type RunnerHealthInput,
   type SessionLiveness,
@@ -57,9 +60,154 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+// A failed boot probe must release mounted pollers with the polling flag's default.
+it("starts default-on polling after the boot info request fails", async () => {
+  vi.useFakeTimers();
+  let hidden = false;
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+    hidden ? "hidden" : "visible",
+  );
+  let rejectInfo!: (error: Error) => void;
+  const infoResponse = new Promise<Response>((_resolve, reject) => {
+    rejectInfo = reject;
+  });
+  const requests: string[] = [];
+  let bootPending = true;
+  let serverReducedPolling = false;
+  fetchMock.mockImplementation((url: string) => {
+    requests.push(url);
+    if (url === "/v1/info") {
+      if (bootPending) return infoResponse;
+      return Promise.resolve(
+        Response.json({ features: { reduced_ui_polling: serverReducedPolling } }),
+      );
+    }
+    if (url === "/interval") return Promise.resolve(Response.json({}));
+    return Promise.resolve(mockHealth({ conv_boot: { runner_online: true } }));
+  });
+  const boot = resolveServerInfo();
+  const sessions = [input("conv_boot")];
+  renderHook(() => {
+    useRunnerHealth(sessions);
+    useEffect(() => startVisibleInterval(() => void fetch("/interval"), 30_000), []);
+  });
+  await act(async () => {
+    rejectInfo(new Error("offline"));
+    await boot;
+    await initialServerInfo;
+  });
+  const counts = () => [
+    requests.filter((url) => url.startsWith("/health?")).length,
+    requests.filter((url) => url === "/interval").length,
+  ];
+  expect(counts()).toEqual([1, 0]);
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(75_000);
+  });
+  expect(counts()).toEqual([1, 0]);
+  hidden = false;
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(counts()).toEqual([2, 1]);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(counts()).toEqual([5, 2]);
+  expect(requests.filter((url) => url === "/v1/info")).toHaveLength(1);
+  bootPending = false;
+  // The same mounted pollers must also release and restore the hidden-tab pause live.
+  for (const reduced of [false, true]) {
+    serverReducedPolling = reduced;
+    vi.setSystemTime(Date.now() + 300_001);
+    // oxlint-disable-next-line no-await-in-loop
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    const before = counts();
+    // oxlint-disable-next-line no-await-in-loop
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(counts().map((count, index) => count - before[index])).toEqual(
+      reduced ? [0, 0] : [3, 1],
+    );
+    hidden = false;
+  }
 });
 
 describe("useRunnerHealth", () => {
+  it.each(["success", "failure"] as const)(
+    "keeps the %s poll cadence when equivalent session inputs are rebuilt",
+    async (outcome) => {
+      vi.useFakeTimers();
+      fetchMock.mockResolvedValue(
+        outcome === "success"
+          ? mockHealth({ conv_a: { runner_online: true }, conv_b: { runner_online: false } })
+          : ({ ok: false, status: 503 } as Response),
+      );
+      const { result, rerender } = renderHook(({ sessions }) => useRunnerHealth(sessions), {
+        initialProps: { sessions: [input("conv_b"), input("conv_a")] },
+      });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(result.current.size).toBe(outcome === "success" ? 2 : 0);
+      expect(fetchMock).toHaveBeenCalledOnce();
+
+      const intervalMs = outcome === "success" ? 10_000 : 20_000;
+      await act(() => vi.advanceTimersByTimeAsync(intervalMs / 2));
+      rerender({
+        sessions: [input("conv_a", "runner_new"), input("conv_b"), input("conv_a")],
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+
+      await act(() => vi.advanceTimersByTimeAsync(intervalMs / 2));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        `/health?session_ids=${encodeURIComponent("conv_a,conv_b")}`,
+        `/health?session_ids=${encodeURIComponent("conv_a,conv_b")}`,
+      ]);
+      expect(result.current.get("conv_b")?.runner_online).toBe(
+        outcome === "success" ? false : undefined,
+      );
+    },
+  );
+
+  it("retains an in-flight poll until the session IDs actually change", async () => {
+    let finishHealth!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        finishHealth = resolve;
+      }),
+    );
+    const { result, rerender } = renderHook(({ sessions }) => useRunnerHealth(sessions), {
+      initialProps: { sessions: [input("conv_a")] },
+    });
+    rerender({ sessions: [input("conv_a", "runner_new")] });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await act(async () => {
+      finishHealth(mockHealth({ conv_a: { runner_online: true } }));
+    });
+    expect(result.current.get("conv_a")?.runner_online).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(mockHealth({ conv_b: { runner_online: false } }));
+    rerender({ sessions: [input("conv_b")] });
+    await waitFor(() => expect(result.current.has("conv_b")).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.current.has("conv_a")).toBe(false);
+
+    rerender({ sessions: [] });
+    expect(result.current.size).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("polls the given sessions and reflects host-aware server liveness", async () => {
     // runner_id null no longer means offline: a session is sent to /health,
     // and a host-bound session whose runner was reaped reads
