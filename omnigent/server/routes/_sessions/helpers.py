@@ -1972,7 +1972,8 @@ class SessionLiveness:
         (status online and fresh within ``HOST_LIVENESS_TTL_S``).
         ``True`` when the session's ``host_id`` is in the online-hosts
         set, ``False`` when a ``host_id`` is set but not online, and
-        ``None`` when the session has no ``host_id`` (CLI / local).
+        ``None`` when the session has no ``host_id`` (CLI / local). A
+        sub-agent without a ``host_id`` reports its parent's or root's host.
         Used only to choose what the open view shows when
         ``runner_online`` is ``False``; never participates in the
         reachability decision.

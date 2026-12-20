@@ -18,11 +18,19 @@ import {
 } from "@/hooks/useWorkspaceChangedFiles";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as WorkspacePickerModule from "./WorkspacePicker";
+import type * as RunnerHealthModule from "@/hooks/RunnerHealthProvider";
 
 const { copyTextMock } = vi.hoisted(() => ({ copyTextMock: vi.fn(() => Promise.resolve()) }));
 vi.mock("@/hooks/useHostSshTarget", () => ({ useHostSshTarget: () => null }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 
+vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
+  ...(await importOriginal<typeof RunnerHealthModule>()),
+  useSessionRunnerOnline: vi.fn(),
+  useSessionHostOnline: vi.fn(),
+}));
+
+import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useSession } from "@/hooks/useSession";
 import { SANDBOXED_REASON } from "./BrowseLocationBar";
 import { FilesPanel, fileListStatus, revealFolderInFilesPanel } from "./FilesPanel";
@@ -515,6 +523,34 @@ describe("FilesPanel on an asleep sandbox", () => {
     expect(screen.getByText("README.md")).toBeInTheDocument();
     expect(screen.queryByText("Sandbox is offline")).not.toBeInTheDocument();
   });
+});
+
+describe("FilesPanel host-served badge", () => {
+  afterEach(() => {
+    vi.mocked(useSessionRunnerOnline).mockReset();
+    vi.mocked(useSessionHostOnline).mockReset();
+    vi.mocked(useSession).mockReturnValue({
+      session: { hostId: "host_test" },
+    } as unknown as ReturnType<typeof useSession>);
+  });
+
+  it.each([
+    { hostId: "host_test", shown: true },
+    { hostId: null, shown: false },
+  ])(
+    "shows the badge only when the session's own host serves it ($hostId)",
+    ({ hostId, shown }) => {
+      vi.mocked(useSessionRunnerOnline).mockReturnValue(false);
+      vi.mocked(useSessionHostOnline).mockReturnValue(true);
+      vi.mocked(useSession).mockReturnValue({
+        session: { hostId },
+      } as unknown as ReturnType<typeof useSession>);
+
+      renderPanel({ conversationId: "conv_runner_down", files: [file("README.md")] });
+
+      expect(screen.queryByTestId("files-host-served-badge") !== null).toBe(shown);
+    },
+  );
 });
 
 describe("FilesPanel while its sandbox launches", () => {

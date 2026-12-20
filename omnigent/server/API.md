@@ -769,7 +769,8 @@ When liveness is wired, each list item includes two orthogonal signals
   host_online (boolean | null)
     Whether the session's host tunnel is live (status online and fresh
     within the host liveness TTL). `null` when the session has no host
-    binding. Used to distinguish "runner asleep, host alive — send a
+    binding; a sub-agent without one reports its parent's or root's host.
+    Used to distinguish "runner asleep, host alive — send a
     message to relaunch" from "host offline — reconnect/fork"; never
     folded into reachability.
 

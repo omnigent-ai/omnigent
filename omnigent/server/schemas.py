@@ -2501,7 +2501,8 @@ class SessionResponse(BaseModel):
         when the server has no runner liveness lookup wired.
     :param host_online: Whether the session's host tunnel is live
         (status online and fresh within the host liveness TTL).
-        ``None`` when the session has no ``host_id`` (CLI/local).
+        ``None`` when the session has no ``host_id`` (CLI/local). A
+        sub-agent without a ``host_id`` reports its parent's or root's host.
         Used to choose what the open view shows when
         ``runner_online`` is ``False`` — host alive ⇒ "send a
         message to wake the runner"; host dead ⇒ "reconnect /
@@ -4045,7 +4046,8 @@ class SessionListItem(BaseModel):
         liveness lookup wired.
     :param host_online: Whether the session's host tunnel is live
         (status online and fresh within the host liveness TTL).
-        ``None`` when the session has no ``host_id`` (CLI/local).
+        ``None`` when the session has no ``host_id`` (CLI/local). A
+        sub-agent without a ``host_id`` reports its parent's or root's host.
         Distinguishes "runner down but host can relaunch" from
         "host offline" for the open-session view; not used by the
         sidebar.

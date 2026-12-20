@@ -8632,6 +8632,45 @@ def test_get_session_connectivity_batches_runner_and_host(
     assert result[host_bound.id].needs_workspace is False
 
 
+def test_get_session_connectivity_resolves_sub_agent_host_from_ancestors(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+) -> None:
+    """
+    A sub-agent has no ``host_id`` of its own; it shares its parent's runner,
+    so ``inherited_host_id`` reports the parent's host, falling back to the root.
+    Hosts read only to resolve that are not added to the result.
+    """
+    _register_host(db_uri, "a6bfc420101272fcd5906a9eff904dfd")
+    host_bound = conversation_store.create_conversation(
+        host_id="a6bfc420101272fcd5906a9eff904dfd", workspace="/tmp/ws", runner_id="runner_xyz"
+    )
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=host_bound.id, runner_id="runner_xyz"
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id, runner_id="runner_xyz"
+    )
+    runner_bound = conversation_store.create_conversation(runner_id="runner_cli")
+    cli_child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=runner_bound.id, runner_id="runner_cli"
+    )
+    default_child = conversation_store.create_conversation(parent_conversation_id=host_bound.id)
+
+    result = conversation_store.get_session_connectivity(
+        [child.id, grandchild.id, cli_child.id, default_child.id, host_bound.id]
+    )
+
+    assert set(result) == {child.id, grandchild.id, cli_child.id, default_child.id, host_bound.id}
+    assert result[child.id].host_id is None
+    assert result[child.id].inherited_host_id == "a6bfc420101272fcd5906a9eff904dfd"
+    assert result[grandchild.id].inherited_host_id == "a6bfc420101272fcd5906a9eff904dfd"
+    assert result[cli_child.id].inherited_host_id is None
+    assert result[default_child.id].inherited_host_id is None
+    assert result[host_bound.id].inherited_host_id is None
+    assert set(conversation_store.get_session_connectivity([grandchild.id])) == {grandchild.id}
+
+
 def test_get_session_connectivity_reports_needs_workspace_for_fork(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

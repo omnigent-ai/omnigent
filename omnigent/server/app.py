@@ -4902,7 +4902,9 @@ def create_app(
         is populated from the same online-hosts batch: ``True`` when
         the session's ``host_id`` is online and fresh, ``False`` when
         a ``host_id`` is set but offline/stale, and ``None`` when the
-        session has no ``host_id`` (CLI / local). Liveness is purely
+        session has no ``host_id`` (CLI / local). A sub-agent without a
+        ``host_id`` reports the host of the parent or root whose runner it
+        shares (``inherited_host_id``). Liveness is purely
         "is the tunnel up / is the host fresh" — there is no longer a
         deliberate-stop marker that forces a session offline (Stop is
         non-sticky: it drops the runner tunnel, which is reflected here
@@ -4936,9 +4938,10 @@ def create_app(
         # Resolve host liveness for every bound host in one query, so
         # ``host_online`` can be reported even when the runner tunnel is
         # up (the open-session view shows host state regardless).
-        host_ids_to_check = {
-            conn.host_id for conn in connectivity.values() if conn.host_id is not None
+        bound_host_ids = {
+            sid: conn.host_id or conn.inherited_host_id for sid, conn in connectivity.items()
         }
+        host_ids_to_check = {host_id for host_id in bound_host_ids.values() if host_id is not None}
         online_hosts = _bulk_hosts_online(list(host_ids_to_check))
         host_versions = _bulk_host_versions(list(host_ids_to_check))
         result: dict[str, SessionLiveness] = {}
@@ -4949,12 +4952,13 @@ def create_app(
                 # binding, matching the legacy single-session behavior.
                 result[sid] = SessionLiveness(runner_online=True, host_online=None)
                 continue
-            if conn.host_id is None:
+            bound_host_id = bound_host_ids[sid]
+            if bound_host_id is None:
                 host_online: bool | None = None
                 host_version: str | None = None
             else:
-                host_online = conn.host_id in online_hosts
-                host_version = host_versions.get(conn.host_id)
+                host_online = bound_host_id in online_hosts
+                host_version = host_versions.get(bound_host_id)
             if conn.runner_id is None:
                 # No runner binding: an in-process executor (or a session
                 # not yet dispatched) is reachable — EXCEPT sessions that have
