@@ -994,16 +994,47 @@ def test_resolve_cli_binary_windows_fallback_prefers_pathext_match_over_bare_nam
     assert _platform.resolve_cli_binary("codex") == str(fallback_dir / "codex.cmd")
 
 
-def test_resolve_cli_binary_windows_fallback_accepts_explicit_extension(monkeypatch, tmp_path):
-    """A configured ``claude.exe`` still resolves once the ``PATHEXT`` expansion is on."""
-    installed = tmp_path / "claude.exe"
-    installed.write_text("")
-    installed.chmod(0o755)
+def test_resolve_cli_binary_windows_bare_name_never_shadows_a_later_dir(monkeypatch, tmp_path):
+    """A bare ``codex`` shim in an earlier fallback dir must not hide ``codex.cmd`` in a
+    later one: ``shutil.which`` with ``X_OK`` never returns an extensionless file."""
+    early_dir = tmp_path / ".local" / "bin"
+    late_dir = tmp_path / ".npm-global" / "bin"
+    for directory, shim in ((early_dir, "codex"), (late_dir, "codex.cmd")):
+        directory.mkdir(parents=True)
+        (directory / shim).write_text("")
+        (directory / shim).chmod(0o755)
     monkeypatch.setenv("PATHEXT", ".com;.exe;.bat;.cmd")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (early_dir, late_dir))
+    assert _platform.resolve_cli_binary("codex") == str(late_dir / "codex.cmd")
+
+
+def test_resolve_cli_binary_windows_fallback_prefers_explicit_extension(monkeypatch, tmp_path):
+    """A configured ``claude.exe`` resolves to itself, not to a ``claude.exe.EXE`` beside it."""
+    installed = tmp_path / "claude.exe"
+    for path in (installed, tmp_path / "claude.exe.EXE"):
+        path.write_text("")
+        path.chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
     monkeypatch.setattr(_platform, "IS_WINDOWS", True)
     monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
     monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
     assert _platform.resolve_cli_binary("claude.exe") == str(installed)
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_cli_fallback_dirs_skip_drive_root_dirs_on_windows(monkeypatch, tmp_path, windows: bool):
+    """On Windows ``/usr/local/bin`` is ``C:\\usr\\local\\bin``, which any local user can
+    create, so only home-based dirs are probed there; POSIX keeps both system dirs."""
+    monkeypatch.setattr(_platform, "IS_WINDOWS", windows)
+    monkeypatch.setattr(_platform.Path, "home", lambda: tmp_path)
+    dirs = _platform._cli_fallback_dirs()
+    system_dirs = {Path("/usr/local/bin"), Path("/opt/homebrew/bin")}
+    if windows:
+        assert all(directory.is_relative_to(tmp_path) for directory in dirs)
+    else:
+        assert system_dirs <= set(dirs)
 
 
 @pytest.mark.parametrize("pathext", [None, ""])
