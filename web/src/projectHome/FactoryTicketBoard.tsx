@@ -286,7 +286,8 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const replaceSearchParams = useReplaceSearchParams();
-  // Old Summary links open the Board, so drop their Summary-only parameters.
+  // @deprecated Old Summary links open the Board without their Summary-only parameters.
+  // Remove this redirect in 0.29.0.
   useEffect(() => {
     if (searchParams.get("tab") !== "summary") return;
     const next = new URLSearchParams(searchParams);
