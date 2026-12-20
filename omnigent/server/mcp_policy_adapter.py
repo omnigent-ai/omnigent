@@ -286,6 +286,7 @@ class McpPolicyAdapter:
                 "session_interrupt",
                 "reviewer_set",
                 "home_space_set",
+                "stages_set",
                 "slack_thread_reply_slot",
                 "slack_thread_reply_record",
                 "line_stats_record",

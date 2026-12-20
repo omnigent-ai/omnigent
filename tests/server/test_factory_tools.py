@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from omnigent.errors import OmnigentError
+from omnigent.factory import project_settings
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -498,6 +499,45 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
             assert receipt["ask"] == {key: full["ask"][key] for key in ("reason", "responders")}
         else:
             assert receipt["ask"] is None
+
+
+async def test_stage_tool_uses_the_routes_move_limit_and_committed_edit(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    failed, ticket = await _call(client, agent, "ticket_create", title="Draft")
+    assert not failed, ticket
+    edit = {
+        "stages": [
+            {"id": "draft", "name": "Draft", "instructions": "Write the first draft."},
+            {"id": "review", "name": "Review"},
+            {"id": "done", "name": "Published"},
+        ],
+        "moves": {"open": "draft", "in_progress": "draft"},
+    }
+    url = f"/v1/projects/{project_id}/factory"
+    with monkeypatch.context() as limited:
+        limited.setattr(project_settings, "STAGE_EDIT_TICKET_MAX", 0)
+        refused = await client.put(f"{url}/stages", json=edit, headers=agent)
+        assert refused.status_code == 400, refused.text
+        failed, output = await _call(client, agent, "stages_set", **edit)
+        assert failed and output == refused.json()["error"]["message"], output
+    failed, saved = await _call(client, agent, "stages_set", **edit)
+    assert not failed, saved
+    settings = (await client.get(url, headers=HEADERS)).json()
+    assert saved == settings["stages"] and settings["review_stage"] == "review"
+    assert saved["stages"][0]["instructions"] == "Write the first draft."
+    assert saved["stages"][-1]["outcome"] == "done"
+    failed, moved = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
+    assert not failed and moved["stage_id"] == "draft", moved
+    failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
+    assert not failed, events
+    assert events["data"][-1]["session_id"] == _session_of(agent)[0]
 
 
 async def test_tools_use_session_authority_independently_of_the_askers_grant(
@@ -1842,6 +1882,7 @@ async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
             ("ticket_update", {"ticket_id": ticket["id"], "title": "Renamed"}),
             ("identity_session", {"identity_id": identity_id}),
             ("identity_create", {"name": "Helper"}),
+            ("stages_set", {"stages": [{"id": "open", "name": "Open"}]}),
         ):
             failed, output = await _call(client, chat, name, **arguments)
             assert failed and "role's own session" in output, (session.title, name, output)
@@ -2025,6 +2066,8 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
     failed, output = await _call(
         client, viewer, "ticket_comment", ticket_id=ticket["id"], text="Viewer must not write."
     )
+    assert failed and "Editor" in output, output
+    failed, output = await _call(client, viewer, "stages_set", stages=project["stages"]["stages"])
     assert failed and "Editor" in output, output
     failed, after_comment = await _call(client, viewer, "ticket_get", ticket_id=ticket["id"])
     assert not failed and after_comment == before_comment, after_comment
