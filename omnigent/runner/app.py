@@ -1927,7 +1927,7 @@ def create_runner_app(
             async def _load() -> ClaudeNativeUcodeConfig | None:
                 spec = await _resolve_session_agent_spec(session_id)
                 config = await asyncio.to_thread(resolve_native_claude_config, spec=spec)
-                _session_claude_launch_configs[session_id] = config
+                _record_session_claude_launch_config(session_id, config)
                 return config
 
             task = asyncio.create_task(_load())
@@ -1954,9 +1954,12 @@ def create_runner_app(
         session_id: str, config: ClaudeNativeUcodeConfig | None
     ) -> None:
         """
-        Memoize the config a launch resolved; rows listed under the old one retire.
+        Memoize healthy launch configs; rows listed under the old one retire.
         """
-        _session_claude_launch_configs[session_id] = config
+        if config is not None and config.catalog_stale:
+            _session_claude_launch_configs.pop(session_id, None)
+        else:
+            _session_claude_launch_configs[session_id] = config
         _claude_model_options_rows.pop(session_id, None)
 
     _session_agent_ids = _session_agent_ids_ref  # shared with module-level get_session_agent_id
@@ -3505,10 +3508,14 @@ def create_runner_app(
             session_id=session_id,
             agent_id=agent_id,
         )
-        from omnigent.runner.chrome_browser_agent_routing import apply_host_chrome_answer
+        from omnigent.runner.chrome_browser_agent_routing import (
+            apply_host_chrome_answer,
+            record_chrome_browser_answer,
+        )
 
         # Validated: an off answer stops the watches and any action still setting up.
         await apply_host_chrome_answer(server_client, envelope.chrome_browser_agent_tools)
+        record_chrome_browser_answer(server_client, envelope.chrome_browser)
         return context
 
     async def _resolve_session_fs_registry(
@@ -9139,12 +9146,19 @@ def create_runner_app(
                     body["authorized_native_shell_command"] = authorized_command
         body_type = body.get("type") if isinstance(body, dict) else None
         if isinstance(body, dict):
-            from omnigent.runner.chrome_browser_agent_routing import apply_host_chrome_answer
-            from omnigent.tools.browser_agent_tools import HOST_CHROME_AGENT_TOOLS_TURN_KEY
+            from omnigent.runner.chrome_browser_agent_routing import (
+                apply_host_chrome_answer,
+                record_chrome_browser_answer,
+            )
+            from omnigent.tools.browser_agent_tools import (
+                CHROME_BROWSER_TURN_KEY,
+                HOST_CHROME_AGENT_TOOLS_TURN_KEY,
+            )
 
             await apply_host_chrome_answer(
                 server_client, body.get(HOST_CHROME_AGENT_TOOLS_TURN_KEY)
             )
+            record_chrome_browser_answer(server_client, body.get(CHROME_BROWSER_TURN_KEY))
         _logger.info(
             "post_session_events: conv=%s type=%s active=%s buffer_len=%d content_types=%s "
             "model_override=%s",

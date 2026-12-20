@@ -13,7 +13,7 @@ export const WS_CLOSE_WRONG_REPLICA = 4400;
 /** A normal close; before `ready` it means the runner has no Chrome browser route. */
 const WS_CLOSE_NORMAL = 1000;
 /** The host is signing its Chrome profile in; attach again once setup ends. */
-const WS_CLOSE_SETTING_UP = 4409;
+export const WS_CLOSE_SETTING_UP = 4409;
 
 export interface ChromeBrowserFrame {
   seq: number;

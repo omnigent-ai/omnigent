@@ -34,9 +34,8 @@ from omnigent.factory.project_settings import (
 from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
+from omnigent.factory.stage_edits import StageEdit, set_stages
 from omnigent.factory.stages import (
-    STAGES_MAX,
-    Stage,
     project_stages,
     review_stage,
     stage_settings_fingerprint,
@@ -96,15 +95,6 @@ class FactorySettingsChange(BaseModel):
     work_rules: WorkRules | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
-
-
-class StageEdit(BaseModel):
-    """A project's new stages, and where the tickets of removed stages go."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    stages: list[Stage] = Field(min_length=1, max_length=STAGES_MAX)
-    moves: dict[str, str] = Field(default_factory=dict, max_length=STAGES_MAX)
 
 
 def settings_view(
@@ -363,31 +353,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         # Imported here: ticket_routes imports this module's gate.
         from omnigent.factory.ticket_routes import run_write
 
-        def edit(factory: FactoryRuntime, caller: FactoryCaller) -> Any:
-            factory.require_coordination(caller.source_session_id, "Editing stages")
-            recorded: list[Any] = []
-            stages = factory.settings.update_stages(
-                caller.project.id,
-                actor=caller.actor,
-                actor_level=caller.level,
-                authority=caller.authority,
-                # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
-                document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
-                moves=body.moves,
-                recorded=recorded,
-            )
-            for event in recorded:
-                factory.ticket_events_pushed(event, (event,))
-            # Moved tickets reach open panels through the activity hint only.
-            factory.ticket_activity_hinted(
-                caller.project.id, {event.ticket_id for event in recorded}
-            )
-            return stages
-
-        stages = await run_write(background, request, caller, edit)
-        if stages is None:
-            raise not_found()
-        return stages.view()
+        return await run_write(background, request, caller, set_stages, body)
 
     @router.put("/projects/{project_id}/factory/shares/{user_id}")
     async def grant_share(

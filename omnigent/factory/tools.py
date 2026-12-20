@@ -40,6 +40,7 @@ from omnigent.factory.access import FactoryCaller, agent_caller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
+from omnigent.factory.home_space import link_home_space
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import replace_identity_session, start_identity_session
 from omnigent.factory.identity_store import (
@@ -50,12 +51,13 @@ from omnigent.factory.identity_store import (
     identity_key,
 )
 from omnigent.factory.intake import FileTicket, file_ticket
-from omnigent.factory.notifications import tool_turn
+from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY, tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.router_source import require_router_source
-from omnigent.factory.runtime import collect_ticket_writes
+from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
-from omnigent.factory.stages import project_stages
+from omnigent.factory.stage_edits import StageEdit, set_stages
+from omnigent.factory.stages import STAGE_EDIT_TICKET_MAX, project_stages
 from omnigent.factory.ticket_routes import (
     COMPLETED_SINCE_MAX,
     CommentCreate,
@@ -77,6 +79,7 @@ from omnigent.stores.conversation_store import (
 if TYPE_CHECKING:
     from fastapi import Request
 
+    from omnigent.entities import Project
     from omnigent.factory.runtime import FactoryRuntime
 
 _logger = logging.getLogger(__name__)
@@ -184,6 +187,10 @@ class _SessionInterrupt(_Arguments):
 
 class _ReviewerSet(_Arguments):
     identity_ids: list[Annotated[str, Id]] = Field(min_length=1, max_length=REVIEWER_IDENTITY_MAX)
+
+
+class _HomeSpaceSet(_Arguments):
+    space_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$", max_length=_ID_MAX_CHARS)
 
 
 class _IdentityPage(_Arguments):
@@ -309,6 +316,8 @@ class _Call:
     caller: FactoryCaller
     conversation: Conversation
     request: Request | None
+    #: The author of the turn's opening input, when the gateway verified it.
+    opener: str | None = None
 
 
 _Run = Callable[[_Call, Any], Awaitable[Any]]
@@ -360,11 +369,18 @@ def _write_receipt(result: Any) -> Any:
     return {key: result[key] for key in _RECEIPT_TICKET_KEYS}
 
 
-def _receipted(action: Callable[..., Any], *names: str) -> _Run:
+def _receipted(action: Callable[..., Any], *names: str, include_ask: bool = False) -> _Run:
     run = _in_thread(action, *names)
 
     async def receipt(call: _Call, arguments: BaseModel) -> Any:
-        return _write_receipt(await run(call, arguments))
+        result = await run(call, arguments)
+        written = _write_receipt(result)
+        if include_ask:
+            ask = result["ask"]
+            written["ask"] = (
+                {key: ask[key] for key in ("reason", "responders")} if ask is not None else None
+            )
+        return written
 
     return receipt
 
@@ -431,6 +447,16 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     return result
 
 
+async def _set_stages(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, StageEdit)
+
+    def edit() -> dict[str, Any]:
+        with call.factory.bounded_session_reads(COORDINATION_LABEL_KEYS):
+            return set_stages(call.factory, call.caller, arguments, conversation=call.conversation)
+
+    return await to_thread_joined(edit)
+
+
 async def _link(call: _Call, arguments: BaseModel) -> Any:
     assert isinstance(arguments, _SessionLink)
     session_id = arguments.session_id or call.conversation.id
@@ -495,6 +521,113 @@ async def _set_reviewers(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         )
 
     return await to_thread_joined(choose)
+
+
+#: Most grant pages of the Lead's session the privacy check reads before it refuses.
+_SESSION_GRANT_MAX_PAGES = 10
+
+
+def _require_owner_private_session(call: _Call, source: Conversation, project: Project) -> None:
+    """Refuse unless nobody but the owner can add input to the Lead's session. Reads a
+    bounded number of grant pages and refuses when they don't settle it, when the cursor
+    stalls, or when the check can't be answered."""
+    from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL
+
+    refusal = OmnigentError(
+        "The Home space is linked only from a Lead session that is the owner's alone",
+        code=ErrorCode.FORBIDDEN,
+    )
+    owner = project.user_id
+    if owner is None or call.request is None:
+        raise refusal
+    permission_store = getattr(call.request.app.state, "permission_store", None)
+    if permission_store is None or owner == RESERVED_USER_LOCAL:
+        return  # a server without per-user sharing has no other principal
+    try:
+        cursor: str | None = None
+        for _ in range(_SESSION_GRANT_MAX_PAGES):
+            grants, next_cursor = permission_store.list_for_session(
+                source.id, after_user_id=cursor
+            )
+            if any(grant.user_id != owner and grant.level >= LEVEL_EDIT for grant in grants):
+                raise refusal
+            if next_cursor is None:
+                return
+            if next_cursor == cursor:
+                raise refusal
+            cursor = next_cursor
+    except OmnigentError:
+        raise
+    except Exception as exc:
+        raise refusal from exc
+    raise refusal
+
+
+async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    """Link a Space to the project's Home tab from the Lead's own session, for the owner."""
+    assert isinstance(arguments, _HomeSpaceSet)
+    refusal = OmnigentError(
+        "Only the project's Lead, in its own session, can link its Home space",
+        code=ErrorCode.FORBIDDEN,
+    )
+    request = call.request
+    if request is None:
+        raise refusal
+    if call.opener is None or call.opener != call.caller.project.user_id:
+        raise OmnigentError(
+            "The Home space can only be linked from a turn the owner opened, and this call "
+            "can't show that. Ask the owner to link it from the project's ⋯ menu → Home space.",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+    def link() -> dict[str, Any]:
+        source, project = require_router_source(
+            request,
+            call.factory,
+            call.caller,
+            action="Linking the project's Home space",
+            refusal=refusal,
+            lead_only=True,
+            # The call's caller loaded this project and checked it active.
+            project=call.caller.project,
+            # The gateway read the session with all its labels.
+            conversation=call.conversation,
+        )
+        state = request.app.state
+        _require_owner_private_session(call, source, project)
+        spaces_on = bool(getattr(state, "spaces_available", lambda: False)())
+        space_store = getattr(state, "space_store", None)
+        registration = None
+        if spaces_on and space_store is not None and project.user_id is not None:
+            from omnigent.spaces.access import account_space_registration
+
+            try:
+                registration = account_space_registration(
+                    getattr(state, "permission_store", None), project.user_id
+                )
+            except OmnigentError as exc:
+                raise OmnigentError(
+                    "The project owner's account is gone, so its Home space is left",
+                    code=ErrorCode.FORBIDDEN,
+                ) from exc
+        result = link_home_space(
+            call.factory,
+            call.caller,
+            project,
+            space_id=arguments.space_id,
+            space_store=space_store,
+            spaces_on=spaces_on,
+            registration=registration,
+        )
+        add_audit_attrs(
+            factory_tool="home_space_set",
+            source_session_id=source.id,
+            space_id=arguments.space_id,
+            previous_space_id=result["previous_home_space_id"] or "",
+        )
+        return result
+
+    return await to_thread_joined(link)
 
 
 async def _interrupt(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -656,6 +789,17 @@ TOOLS: tuple[_Tool, ...] = (
         _project,
     ),
     _Tool(
+        "stages_set",
+        "Replace this project's ordered stages (Editor). Read project_get first and "
+        "send the full list, keeping existing ids where possible. For each removed stage "
+        "that holds tickets, pass moves from its id to a remaining stage's id. "
+        f"An edit can move at most {STAGE_EDIT_TICKET_MAX} tickets. "
+        "Unsent completion flags and outcomes are kept; "
+        "send outcome with is_complete to change end stages." + _SCOPE,
+        StageEdit,
+        _set_stages,
+    ),
+    _Tool(
         "ticket_list",
         "List the project's tickets, newest first, optionally in one stage. Pass "
         "next_cursor as after for the next page. With completed_since (Unix seconds), "
@@ -727,14 +871,18 @@ TOOLS: tuple[_Tool, ...] = (
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
         "owner or a current project Reviewer using its own uncapped Manager authority. "
+        "To ask a person, add needs-human with the exact question in comment and an "
+        "@mention of who decides; a plain comment raises no ask. "
         "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
-        "title, stage_id, labels and last_position. ticket_get reads the whole ticket." + _SCOPE,
+        "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
+        "ticket_get reads the whole ticket." + _SCOPE,
         _TicketUpdate,
-        _receipted(tickets.update_ticket, "ticket_id"),
+        _receipted(tickets.update_ticket, "ticket_id", include_ask=True),
     ),
     _Tool(
         "ticket_comment",
-        "Comment on a ticket, listing any pull requests it reports as outputs. A final "
+        "Comment on a ticket, listing any pull requests it reports as outputs; it never "
+        "raises an ask. A final "
         "update, for the human, needs Editor and a ticket in one of its end stages. "
         "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
         "last_position, and the comment's id, position and kind. ticket_get reads the whole "
@@ -855,6 +1003,15 @@ TOOLS: tuple[_Tool, ...] = (
         "Team panel." + _SCOPE,
         _ReviewerSet,
         _set_reviewers,
+    ),
+    _Tool(
+        "home_space_set",
+        "Link a Space to the project's Home tab, or replace the one linked with another. "
+        "Only the Lead's own session may call, for a project its owner works in alone, and "
+        "the Space must be one of the owner's, published and not a template. It can't "
+        "unlink one." + _SCOPE,
+        _HomeSpaceSet,
+        _set_home_space,
     ),
     _Tool(
         "session_interrupt",
@@ -1009,7 +1166,10 @@ class FactoryTools:
             owner = getattr(request.state, "factory_credential_owner", None) if request else None
             caller = await to_thread_joined(self._caller, conversation, actor, owner)
             assert tool.run is not None
-            payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
+            opener = (actor or {}).get(OPENER_PROOF_ACTOR_KEY)
+            payload = await tool.run(
+                _Call(self._factory, caller, conversation, request, opener), parsed
+            )
         except OmnigentError as exc:
             return _error(exc.message)
         except Exception:

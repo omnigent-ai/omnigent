@@ -221,6 +221,7 @@ class _ConversationStore:
         created_by: str | None = None,
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
     ) -> Conversation:
         """
         Record the fork call and return a fixed new conversation.
@@ -265,6 +266,8 @@ class _ConversationStore:
         :param file_id_map: Source file id → fork-owned file id for the
             file resources the route copies into the fork (empty when
             the source has none, or when no file store is configured).
+        :param forked_by_owner: Mac Chrome provenance the route decided;
+            ignored.
         :returns: A new Conversation with a deterministic ID.
         :raises LookupError: If source is not in our map.
         :raises ValueError: If *up_to_response_id* matches no item.

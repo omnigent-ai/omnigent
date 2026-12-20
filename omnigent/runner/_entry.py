@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import mkdtemp
 from typing import TYPE_CHECKING, cast
@@ -151,6 +152,151 @@ def _apply_host_sandbox_grants(spec: AgentSpec) -> None:
             # Marked so an authored grant for the same resolved path keeps its mode.
             sandbox.write_paths = [*(sandbox.write_paths or []), *added_writes]
             sandbox.host_write_paths = [*(sandbox.host_write_paths or []), *added_writes]
+
+
+@dataclass(frozen=True)
+class _RunnerMtlsSource:
+    """Validated host-configured mTLS identity from ``runner.credential_sources.mtls``."""
+
+    cert_file: str
+    key_file: str | None
+    ca_file: str | None
+    allowed_cidrs: tuple[str, ...]
+    targets: frozenset[tuple[str, int]]
+
+
+def _apply_host_credential_sources(spec: AgentSpec) -> None:
+    """Resolve named ``mtls`` identities from host ``runner.credential_sources.mtls``."""
+    import ipaddress
+
+    from omnigent.inner.datamodel import MtlsCredentialEntry
+
+    sandboxes_with_identities = [
+        sandbox
+        for sandbox in _spec_sandboxes(spec)
+        if sandbox.credential_proxy is not None
+        and any(entry.identity is not None for entry in sandbox.credential_proxy.mtls)
+    ]
+    if not sandboxes_with_identities:
+        return
+    mtls_sources = _load_runner_mtls_sources_from_config()
+    for sandbox in sandboxes_with_identities:
+        assert sandbox.credential_proxy is not None
+        resolved_entries: list[MtlsCredentialEntry] = []
+        for entry in sandbox.credential_proxy.mtls:
+            if entry.identity is None:
+                resolved_entries.append(entry)
+                continue
+            source = mtls_sources.get(entry.identity)
+            if source is None:
+                raise RuntimeError(
+                    f"runner.credential_sources.mtls.{entry.identity} "
+                    "is not configured on this host"
+                )
+            if (entry.host.lower(), entry.port) not in source.targets:
+                raise RuntimeError(
+                    f"mTLS target {entry.host}:{entry.port} is not allowed by "
+                    f"runner.credential_sources.mtls.{entry.identity}"
+                )
+            if not entry.allowed_cidrs:
+                effective_cidrs = source.allowed_cidrs
+            else:
+                # An empty host allowed_cidrs list means public-only; bundles may only narrow it.
+                host_nets = tuple(ipaddress.ip_network(value) for value in source.allowed_cidrs)
+                for spec_cidr in entry.allowed_cidrs:
+                    spec_net = ipaddress.ip_network(spec_cidr)
+                    if not any(
+                        (
+                            isinstance(spec_net, ipaddress.IPv4Network)
+                            and isinstance(host_net, ipaddress.IPv4Network)
+                            and spec_net.subnet_of(host_net)
+                        )
+                        or (
+                            isinstance(spec_net, ipaddress.IPv6Network)
+                            and isinstance(host_net, ipaddress.IPv6Network)
+                            and spec_net.subnet_of(host_net)
+                        )
+                        for host_net in host_nets
+                    ):
+                        raise RuntimeError(
+                            f"mTLS allowed_cidrs {spec_cidr!r} exceeds "
+                            f"runner.credential_sources.mtls.{entry.identity} allowed_cidrs"
+                        )
+                effective_cidrs = entry.allowed_cidrs
+            resolved_entries.append(
+                MtlsCredentialEntry(
+                    host=entry.host,
+                    port=entry.port,
+                    cert_file=source.cert_file,
+                    key_file=source.key_file,
+                    ca_file=source.ca_file,
+                    allowed_cidrs=effective_cidrs,
+                    identity=entry.identity,
+                    enforce_destination_policy=True,
+                )
+            )
+        sandbox.credential_proxy.mtls = resolved_entries
+
+
+def _load_runner_mtls_sources_from_config() -> dict[str, _RunnerMtlsSource]:
+    """Load named host mTLS identities from ``runner.credential_sources.mtls``."""
+    from omnigent.inner.tcp_egress_policy import parse_allowed_cidrs
+    from omnigent.spec.parser import _parse_credential_proxy_host_port
+
+    raw_sources = _runner_config_section().get("credential_sources")
+    if raw_sources is None:
+        return {}
+    if not isinstance(raw_sources, dict):
+        raise RuntimeError("runner.credential_sources must be a mapping")
+    raw_mtls = raw_sources.get("mtls")
+    if raw_mtls is None:
+        return {}
+    if not isinstance(raw_mtls, dict):
+        raise RuntimeError("runner.credential_sources.mtls must be a mapping")
+    host_path_type = PureWindowsPath if IS_WINDOWS else PurePosixPath
+    supported_fields = {"cert_file", "key_file", "ca_file", "allowed_cidrs", "targets"}
+    result: dict[str, _RunnerMtlsSource] = {}
+    for name, raw_entry in raw_mtls.items():
+        label = f"runner.credential_sources.mtls.{name}"
+        if not isinstance(name, str) or not name:
+            raise RuntimeError("runner.credential_sources.mtls keys must be non-empty strings")
+        if not isinstance(raw_entry, dict) or set(raw_entry) - supported_fields:
+            raise RuntimeError(f"{label} must be a mapping with supported fields only")
+        validated_paths: dict[str, str | None] = {}
+        for field_name, required in (("cert_file", True), ("key_file", False), ("ca_file", False)):
+            raw_path = raw_entry.get(field_name)
+            if raw_path is None:
+                if required:
+                    raise RuntimeError(f"{label}.{field_name} must be an absolute path")
+                validated_paths[field_name] = None
+                continue
+            if not isinstance(raw_path, str) or not host_path_type(raw_path).is_absolute():
+                raise RuntimeError(f"{label}.{field_name} must be an absolute path")
+            validated_paths[field_name] = raw_path
+        cert_file = validated_paths["cert_file"]
+        assert cert_file is not None
+        key_file = validated_paths["key_file"]
+        ca_file = validated_paths["ca_file"]
+        allowed_cidrs = parse_allowed_cidrs(raw_entry.get("allowed_cidrs"), label=label)
+        raw_targets = raw_entry.get("targets")
+        if (
+            not isinstance(raw_targets, list)
+            or not raw_targets
+            or any(not isinstance(item, str) for item in raw_targets)
+        ):
+            raise RuntimeError(f"{label}.targets must be a non-empty list of host[:port]")
+        targets = frozenset(
+            _parse_credential_proxy_host_port(item, field_path=f"{label}.targets")
+            for item in raw_targets
+        )
+        result[name] = _RunnerMtlsSource(
+            cert_file=cert_file,
+            key_file=key_file,
+            ca_file=ca_file,
+            allowed_cidrs=allowed_cidrs,
+            targets=targets,
+        )
+    return result
 
 
 def _spec_sandboxes(spec: AgentSpec) -> Iterator[OSEnvSandboxSpec]:
@@ -1897,6 +2043,7 @@ def _load_agent_spec_bundle(
         _apply_host_interactive_shells(spec)
         # After the shells hook so replaced native-wrapper terminals get the grants too.
         _apply_host_sandbox_grants(spec)
+        _apply_host_credential_sources(spec)
     except Exception:
         shutil.rmtree(dest, ignore_errors=True)
         raise

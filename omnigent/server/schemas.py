@@ -5833,12 +5833,22 @@ class BrowserActionRequestEvent(_SSEEventBase):
         ``"snapshot"``, ``"click"``, ``"type"``, ``"screenshot"``.
     :param args: Action arguments forwarded from the tool call, e.g.
         ``{"url": "https://example.com"}``.
+    :param mac_chrome_eligible: Whether the owner's Mac Chrome may run this
+        action: the session's own runner marked it eligible while
+        ``chrome_browser`` was on and no one else could add input to the
+        session. ``False``
+        for an older runner, or a request from anyone else.
+    :param bound_device: The desktop device a ``mac_chrome`` claim must come from,
+        e.g. ``"device-1"``; ``None`` unless the action is eligible and the
+        session is bound.
     """
 
     type: Literal["browser.action_request"]
     action_id: str
     action: str
     args: dict[str, Any]
+    mac_chrome_eligible: bool = False
+    bound_device: str | None = None
 
 
 class ElicitationResolvedEvent(_SSEEventBase):

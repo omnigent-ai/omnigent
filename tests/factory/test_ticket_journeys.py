@@ -992,6 +992,27 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
     assert (await call("GET", ticket + "/related"))["data"] == []
 
 
+async def test_activity_position_window_pages_backwards(board: Any, db_uri: str) -> None:
+    # Guards exclusive position bounds and reverse cursors with one bounded listing query.
+    call = board.request
+    ticket = "/" + (await call("POST", title="Long discussion"))["id"]
+    for index in range(12):
+        await call("POST", ticket + "/comments", text=f"Update {index}")
+
+    window = ticket + "/events?newest_first=true&before_position=10&limit=3"
+    with recorded_statements(db_uri) as statements:
+        page = await call("GET", window)
+    assert sum("FROM project_ticket_events" in sql for sql in statements) == 1
+    assert [event["position"] for event in page["data"]] == [9, 8, 7]
+    assert page["next_cursor"]
+    resumed = await call("GET", window + "&after=" + page["next_cursor"])
+    assert [event["position"] for event in resumed["data"]] == [6, 5, 4]
+
+    page = await call("GET", ticket + "/events?since_position=3&before_position=8")
+    assert [event["position"] for event in page["data"]] == [4, 5, 6, 7]
+    assert page["next_cursor"] is None
+
+
 async def test_cleanup_keeps_committed_batches(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
