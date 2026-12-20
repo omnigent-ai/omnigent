@@ -17,6 +17,7 @@ from starlette.datastructures import Headers
 
 from omnigent.db.db_models import SqlConversationItem, current_workspace_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.entities.scheduled_task import ScheduledTask
 from omnigent.factory.project_settings import factory_settings
 from omnigent.harnesses.claude_native import bridge as claude_bridge
 from omnigent.harnesses.claude_native import forwarder as claude_forwarder
@@ -42,6 +43,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _relay_runner_stream_once,
     _relinquish_session_live_state,
 )
+from omnigent.server.scheduled.fire import FireDeps, _send_prompt
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
     ManagedStartupInputs,
@@ -104,6 +106,7 @@ async def _forward_user_input(
             runner,
             created_by=created_by,
             user_authored=True,
+            factory=None,
         )
 
 
@@ -233,6 +236,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                 runner,
                 created_by=opener_author,
                 user_authored=True,
+                factory=None,
             )
             opening = store.get_item(session_id, opening_id)
             assert opening is not None
@@ -264,6 +268,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                 runner,
                 created_by=BOB,
                 user_authored=True,
+                factory=None,
             )
         assert forwarded_item_ids[0] == opening_id
         saved = store.get_conversation(session_id)
@@ -690,7 +695,14 @@ async def turn_session(request: pytest.FixtureRequest, client_for: Any, db_uri: 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("turn_session", ["claude-sdk"], indirect=True)
 @pytest.mark.parametrize(
-    "kind", ["notification", "legacy-factory-delivery", "legacy-person", "non-factory-peer"]
+    "kind",
+    [
+        "notification",
+        "legacy-factory-delivery",
+        "legacy-unattributed",
+        "non-factory-peer",
+        "scheduled",
+    ],
 )
 async def test_sdk_notification_keeps_the_opening_sender(turn_session, kind: str) -> None:
     case = turn_session
@@ -705,6 +717,7 @@ async def test_sdk_notification_keeps_the_opening_sender(turn_session, kind: str
         user_id=BOB,
         headers=Headers(),
         first=False,
+        user_authored=True,
     )
     assert await inputs.deliver_pending(case.app, session_id)
     await asyncio.wait_for(case.delivered.wait(), 10)
@@ -719,7 +732,28 @@ async def test_sdk_notification_keeps_the_opening_sender(turn_session, kind: str
         )
         assert store.get_conversation(session_id).labels["omnigent.turn_actor"] == ALICE
         return
-    if kind.startswith("legacy"):
+    if kind == "scheduled":
+        deps = FireDeps(
+            scheduled_task_store=None,
+            agent_store=case.app.state.agent_store,
+            conversation_store=store,
+            permission_store=None,
+            host_store=None,
+            host_registry=None,
+            app_state=case.app.state,
+        )
+        task = ScheduledTask(
+            id=uuid.uuid4().hex,
+            name="Scheduled update",
+            prompt="Review the current work",
+            rrule="FREQ=DAILY",
+            user_id=ALICE,
+            agent_id=case.conversation.agent_id,
+            timezone="UTC",
+            created_at=0,
+        )
+        await _send_prompt(deps, case.conversation, case.runner, task)
+    elif kind.startswith("legacy"):
         saved = await inputs.enqueue(
             session_id,
             SessionEventInput(**_message("Another person's notification")),
@@ -750,7 +784,8 @@ async def test_sdk_notification_keeps_the_opening_sender(turn_session, kind: str
             )
             == "delivering"
         )
-    await asyncio.wait_for(case.delivered.wait(), 10)
+    if kind != "scheduled":
+        await asyncio.wait_for(case.delivered.wait(), 10)
     failed, ticket = await _call(
         case.client, case.agent, "ticket_create", title="Attributed SDK write"
     )
@@ -1103,6 +1138,7 @@ async def test_the_home_space_tool_acts_only_on_proof_the_owner_opened_the_turn(
             runner,
             created_by=author,
             user_authored=True,
+            factory=None,
         )
         runtime_id = f"resp_{uuid.uuid4().hex}"
         await _deliver_runner_events(
@@ -1125,6 +1161,7 @@ async def test_the_home_space_tool_acts_only_on_proof_the_owner_opened_the_turn(
             runner,
             created_by=ALICE,
             user_authored=True,
+            factory=None,
         )
     if "grant-revoked" in case:
         permissions.revoke("editor@example.com", session_id)

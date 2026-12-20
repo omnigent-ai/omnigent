@@ -1065,7 +1065,7 @@ def register_core_routes(
         user_id: str | None,
         *,
         first: bool = True,
-        user_authored: bool = True,
+        user_authored: bool,
     ) -> None:
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
@@ -3325,7 +3325,11 @@ def register_core_routes(
                             permission_store.grant, user_id, result.session_id, LEVEL_OWNER
                         )
                 await _accept_initial_input(
-                    request, result.session_id, parsed_metadata.initial_input, user_id
+                    request,
+                    result.session_id,
+                    parsed_metadata.initial_input,
+                    user_id,
+                    user_authored=True,
                 )
             _announce_session_added(user_id, result.session_id)
             session_triggers.notify("session.created", result.session_id, occurrence="created")

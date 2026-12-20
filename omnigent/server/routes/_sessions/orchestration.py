@@ -9477,7 +9477,7 @@ async def _forward_event_to_runner(
     sender_context: bool = False,
     *,
     user_authored: bool,
-    factory: FactoryRuntime | None = None,
+    factory: FactoryRuntime | None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -10313,15 +10313,17 @@ def _list_status_with_starting(
     return status
 
 
-async def _dispatch_session_event_to_runner(*args: Any, **kwargs: Any) -> Any:
+async def _dispatch_session_event_to_runner(
+    *args: Any, factory: FactoryRuntime | None, **kwargs: Any
+) -> Any:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
 
     session_id = kwargs.get("session_id", args[0] if args else None)
     if not isinstance(session_id, str):
-        return await _facade._dispatch_session_event_to_runner(*args, **kwargs)
+        return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
     with _mark_dispatch_in_flight(session_id):
-        return await _facade._dispatch_session_event_to_runner(*args, **kwargs)
+        return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
 
 
 def _codex_side_chat_thread_id(conv: Conversation) -> str | None:
@@ -10436,7 +10438,7 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     native_terminal: _NativeTerminalCheck | None = None,
-    factory: FactoryRuntime | None = None,
+    factory: FactoryRuntime | None,
     sender_context: bool = False,
     user_authored: bool = False,
 ) -> _SessionEventDispatchResult:
@@ -13497,6 +13499,7 @@ async def _wake_parent_for_blocked_child(
             agent_revision=mcp_selection_revision(parent_agent.bundle_location, parent_conv.labels)
             if parent_agent is not None
             else None,
+            factory=None,
         )
     except (httpx.HTTPError, OmnigentError):
         _logger.warning(

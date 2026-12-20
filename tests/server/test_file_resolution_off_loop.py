@@ -99,6 +99,7 @@ async def _forward_runner_event(
         file_store=files,
         artifact_store=artifacts,
         user_authored=True,
+        factory=None,
     )
 
 

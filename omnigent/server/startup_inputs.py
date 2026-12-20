@@ -302,7 +302,7 @@ class StartupInputContext:
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
     # Automation can record a sender without being a person's input.
-    user_authored: bool = True
+    user_authored: bool = False
 
     async def is_disconnected(self) -> bool:
         return False
@@ -809,7 +809,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
-        user_authored: bool = True,
+        user_authored: bool = False,
         factory_level_cap: int | None = None,
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,

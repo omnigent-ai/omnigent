@@ -126,6 +126,7 @@ async def test_router_overrides_llm_supplied_child_model(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
     refreshed = conv_store.get_conversation(child.id)
@@ -176,6 +177,7 @@ async def test_another_spelling_of_the_routed_model_is_no_override(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
     decisions = _routing_decisions(conv_store, child.id)
@@ -226,6 +228,7 @@ async def test_routed_model_publishes_session_model_event(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
     model_events = [
@@ -277,6 +280,7 @@ async def test_the_router_source_reaches_the_transcript_item_and_the_sse(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
     decisions = _routing_decisions(conv_store, child.id)
@@ -824,6 +828,7 @@ async def test_child_of_a_pinned_parent_is_routed_in_the_parents_family(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
     assert set(routing_client.offered[0]) == expected_harnesses
@@ -916,6 +921,7 @@ async def test_child_of_an_auto_parent_keeps_cross_harness_candidates(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
     assert set(routing_client.offered[0]) == {"claude-sdk", "codex", "pi"}
@@ -997,6 +1003,7 @@ async def test_named_worker_child_of_an_auto_parent_stays_on_its_own_harness(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
     # Only the child's own harness was on offer.
@@ -1123,6 +1130,7 @@ async def test_child_spawn_gate_follows_the_parents_subagent_switch(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
     refreshed = conv_store.get_conversation(child.id)
@@ -1360,6 +1368,7 @@ async def _route_one_turn(conv: Any, conv_store: SqlAlchemyConversationStore) ->
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
     decisions = _routing_decisions(conv_store, conv.id)
     assert len(decisions) == 1
@@ -1529,6 +1538,7 @@ async def _dispatch_native_turn(
                 agent_name="reviewer",
                 file_store=None,
                 artifact_store=None,
+                factory=None,
             )
     return _routing_decisions(conv_store, conv.id)[-1].data, forwarded
 
@@ -1798,6 +1808,7 @@ async def test_turn_candidates_come_from_the_panes_own_vocabulary(
                     conv_store,
                     runner_client,
                     user_authored=True,
+                    factory=None,
                 )
     finally:
         orchestration_module._model_options_cache.pop(conv.id, None)
@@ -1853,6 +1864,7 @@ async def test_a_genie_session_is_never_routed(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
     assert len(routing_client.calls) == (1 if routed else 0)
@@ -1905,6 +1917,7 @@ async def _send_child_message(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
 
 
@@ -2045,6 +2058,7 @@ async def test_a_routing_outage_still_delivers_the_turn(
                 conv_store,
                 runner_client,
                 user_authored=True,
+                factory=None,
             )
     # The turn happened.
     assert item_id
@@ -2113,6 +2127,7 @@ async def test_a_routing_outage_still_delivers_a_native_pane_turn(
                 agent_name="reviewer",
                 file_store=None,
                 artifact_store=None,
+                factory=None,
             )
 
     # The message reached the pane, carrying no routed model.

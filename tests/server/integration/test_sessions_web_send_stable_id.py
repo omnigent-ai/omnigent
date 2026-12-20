@@ -140,7 +140,12 @@ async def test_saved_agent_retry_preserves_non_person_provenance(db_uri: str) ->
         first=False,
     )
     retried = await inputs.enqueue(
-        session_id, event, user_id="person@example.com", headers=Headers(), first=False
+        session_id,
+        event,
+        user_id="person@example.com",
+        headers=Headers(),
+        first=False,
+        user_authored=True,
     )
     assert retried.deduplicated and retried.id == saved.id
     assert not retried.data.startup_options.user_authored
