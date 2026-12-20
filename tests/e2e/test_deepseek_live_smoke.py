@@ -10,6 +10,7 @@ Skipped unless ``dsh`` is on PATH (or ``OMNIGENT_DSH_PATH`` names it).
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ import pytest
 from omnigent._platform import resolve_cli_binary
 from omnigent.inner.deepseek_executor import DeepSeekExecutor, resolve_route
 from omnigent.inner.executor import (
+    ExecutorConfig,
     ExecutorError,
     ReasoningChunk,
     TextChunk,
@@ -58,14 +60,20 @@ def _mcp_rows() -> list[dict[str, Any]]:
     ]
 
 
-async def _run_turn(executor: DeepSeekExecutor, text: str) -> list[Any]:
+async def _run_turn(
+    executor: DeepSeekExecutor,
+    text: str,
+    *,
+    messages: list[dict[str, Any]] | None = None,
+    config: ExecutorConfig | None = None,
+) -> list[Any]:
     events: list[Any] = []
     async with asyncio.timeout(_TURN_TIMEOUT_S):
         async for event in executor.run_turn(
-            [{"role": "user", "content": text, "session_id": "live"}],
+            messages or [{"role": "user", "content": text, "session_id": "live"}],
             [{"name": "omni_echo", "description": "echo", "parameters": {}}],
             "You are a smoke-test agent. Call the omni_echo tool when asked.",
-            None,
+            config,
         ):
             events.append(event)
     return events
@@ -138,3 +146,52 @@ def test_live_round_trip_through_dsh_profile_sdk(monkeypatch: pytest.MonkeyPatch
     assert complete.usage is not None and complete.usage["output_tokens"] > 0
     # Every approval the harness asked for was answered through the card.
     assert all(name for name in approvals)
+
+
+def test_live_gateway_reasoning_effort_and_warm_resume() -> None:
+    """A real dsh session accepts gateway reasoning_effort and warm-resumes on effort change."""
+
+    async def scenario(base_url: str) -> tuple[list[Any], list[Any]]:
+        route = resolve_route(
+            model=_MODEL,
+            base_url=base_url,
+            api_key="not-a-real-key",
+            context_window=32768,
+            max_tokens=4096,
+        )
+        executor = DeepSeekExecutor(
+            cwd=str(Path.cwd()), model=_MODEL, route=route, omnigent_mcp=False
+        )
+        try:
+            first = await _run_turn(
+                executor,
+                "Answer briefly.",
+                config=ExecutorConfig(model=_MODEL, extra={"reasoning_effort": "medium"}),
+            )
+            second = await _run_turn(
+                executor,
+                "Follow up.",
+                messages=[
+                    {"role": "user", "content": "Answer briefly.", "session_id": "live"},
+                    {"role": "assistant", "content": "effort ok", "session_id": "live"},
+                    {"role": "user", "content": "Follow up.", "session_id": "live"},
+                ],
+                config=ExecutorConfig(model=_MODEL, extra={"reasoning_effort": "high"}),
+            )
+            return first, second
+        finally:
+            await executor.close()
+
+    with MockOpenAIServer(model=_MODEL, answer="effort ok", tool_name=None) as server:
+        first_events, second_events = asyncio.run(scenario(server.base_url))
+        model_requests = list(server.requests)
+
+    for events in (first_events, second_events):
+        errors = [event for event in events if isinstance(event, ExecutorError)]
+        assert not errors, errors[0].message
+    assert len(model_requests) == 2
+    assert model_requests[0].get("reasoning_effort") == "medium"
+    assert model_requests[1].get("reasoning_effort") == "high"
+    # Warm session/resume kept the prior turn in dsh's own store without cold transcript replay.
+    second_messages = json.dumps(model_requests[1].get("messages", []))
+    assert "Conversation so far:" not in second_messages

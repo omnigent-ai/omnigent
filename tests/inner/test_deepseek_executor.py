@@ -433,16 +433,37 @@ def test_overlay_mounts_a_gateway_route_with_compaction_and_mcp() -> None:
     prompt_row = next(entry for entry in entries if entry.get("id") == "system-prompt")
     assert prompt_row["config"]["personaSuffix"] == "Follow the project conventions."
     assert {"id": "tool-plugin-manager", "disabled": True} in entries
+    assert {"id": "action-cards", "config": {"enabled": False}} in entries
+    assert "reasoningEfforts" not in config["models"][0]
+
+
+def test_gateway_overlay_declares_reasoning_efforts_only_when_requested() -> None:
+    route = resolve_route(
+        model="qwen3.8-27b",
+        base_url="http://127.0.0.1:18001/v1",
+        api_key="k",
+    )
+    entries = build_session_overlay(route=route, instructions=None, reasoning=True)
+    provider_row = entries[0]["insert"][0]
+    efforts = provider_row["config"]["models"][0]["reasoningEfforts"]
+    assert efforts["off"] == "none"
+    assert efforts["medium"] == "medium"
+    assert efforts["xhigh"] == "xhigh"
 
 
 def test_effort_maps_onto_the_dsh_vocabulary() -> None:
     assert _effort_for_dsh(None) is None
     assert _effort_for_dsh("default") is None
     assert _effort_for_dsh("low") == "low"
-    # dsh has no medium rung, and ties resolve downward.
+    # dsh-official has no medium rung, and ties resolve downward.
     assert _effort_for_dsh("medium") == "low"
     assert _effort_for_dsh("high") == "high"
     assert _effort_for_dsh("xhigh") == "max"
+    # A mounted gateway route preserves the full OpenAI ladder.
+    assert _effort_for_dsh("none", gateway=True) == "off"
+    assert _effort_for_dsh("minimal", gateway=True) == "minimal"
+    assert _effort_for_dsh("medium", gateway=True) == "medium"
+    assert _effort_for_dsh("xhigh", gateway=True) == "xhigh"
     with pytest.raises(ValueError):
         _effort_for_dsh("turbo")
 
@@ -1159,6 +1180,43 @@ def test_reasoning_effort_reaches_the_handshake() -> None:
     _run(_collect(_executor(peer), config=config))
     initialize = next(r for r in peer.requests if r["method"] == "initialize")
     assert initialize["params"]["reasoningEffort"] == "high"
+
+
+def test_changing_reasoning_effort_rehandshakes_and_resumes_warm() -> None:
+    first_peer = _ScriptedPeer(events=[_assistant(text="one"), _TURN_END])
+    second_peer = _ScriptedPeer(events=[_assistant(text="two"), _TURN_END], resume_ok=True)
+    route = resolve_route(
+        model="omnigent-gateway-model",
+        base_url="http://127.0.0.1:18001/v1",
+        api_key="k",
+    )
+    executor = _executor(first_peer, route=route)
+
+    async def scenario() -> None:
+        await _collect(
+            executor,
+            messages=[{"role": "user", "content": "first", "session_id": "s1"}],
+            config=ExecutorConfig(model=None, extra={"reasoning_effort": "medium"}),
+        )
+        _PEER["peer"] = second_peer
+        await _collect(
+            executor,
+            messages=[
+                {"role": "user", "content": "first", "session_id": "s1"},
+                {"role": "assistant", "content": "one", "session_id": "s1"},
+                {"role": "user", "content": "second", "session_id": "s1"},
+            ],
+            config=ExecutorConfig(model=None, extra={"reasoning_effort": "high"}),
+        )
+
+    _run(scenario())
+    first_init = next(r for r in first_peer.requests if r["method"] == "initialize")
+    assert first_init["params"]["reasoningEffort"] == "medium"
+    second_init = next(r for r in second_peer.requests if r["method"] == "initialize")
+    assert second_init["params"]["reasoningEffort"] == "high"
+    assert any(r["method"] == "session/resume" for r in second_peer.requests)
+    prompt = next(r for r in second_peer.requests if r["method"] == "session/prompt")
+    assert prompt["params"]["contentBlocks"][0]["text"] == "second"
 
 
 def test_an_unknown_effort_fails_the_turn_without_spawning() -> None:

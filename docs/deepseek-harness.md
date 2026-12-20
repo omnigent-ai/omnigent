@@ -53,16 +53,19 @@ SDK README asks.
 | Cost | `assistant/message.usage` per step, summed over the turn. The harness reports disjoint counts, so billed input is prompt + cache read + cache write |
 
 Reasoning effort maps onto the four rungs `dsh` accepts for
-`deepseek-official` (`off`, `low`, `high`, `max`). Omnigent's wider OpenAI
-vocabulary resolves downward, so `medium` spends `low` rather than `high`, and
-`xhigh`/`max` map to `max`.
+`deepseek-official` (`off`, `low`, `high`, `max`): Omnigent's wider OpenAI
+vocabulary resolves downward there, so `medium` spends `low` rather than `high`,
+and `xhigh` maps to `max`. On an OpenAI-compatible gateway route (`llm-pi-ai`),
+the session overlay declares `reasoningEfforts` when an effort is set so all
+OpenAI rungs (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) pass through
+intact.
 
 ## Why `dsh --profile sdk` and not an `acp_cli_harnesses.py` row
 
 `dsh` also ships `dsh --profile acp`, and Omnigent's harness guide asks that an
 ACP-speaking vendor CLI be added as one catalog row rather than a new inner
-module. That row cannot carry this integration, measured against
-`dsh 0.2.3-alpha.4`:
+module. That row cannot carry this integration, verified through
+`dsh 0.3.0-rc.4`:
 
 | | `dsh --profile acp` row | `dsh --profile sdk` harness |
 |---|---|---|
@@ -103,5 +106,6 @@ passes it as `dsh --profile sdk --patch <file>`. It contains only what the
 session needs: the provider route and its compaction policy (gateway route
 only), Omnigent's MCP server, the composed agent instructions as the system
 prompt's persona suffix — so nothing is written into the user's workspace — and
-`tool-plugin-manager: disabled` for managed sessions. The scratch directory,
+`tool-plugin-manager: disabled` plus `action-cards.enabled: false` for managed
+sessions. The scratch directory,
 including the session `DSH_HOME`, is removed when the session closes.

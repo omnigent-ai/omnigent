@@ -129,8 +129,8 @@ _DEFAULT_CONTEXT_WINDOW = 131072
 _DEFAULT_MAX_TOKENS = 32768
 
 #: ``deepseek-official`` accepts off | low | high | max. Omnigent's OpenAI
-#: vocabulary is wider, so rungs resolve downward: asking for medium spends
-#: fewer tokens than asked for rather than more.
+#: vocabulary is wider, so rungs resolve downward on the official route: asking
+#: for medium spends fewer tokens than asked for rather than more.
 _DSH_EFFORTS: Mapping[str, str] = {
     "none": "off",
     "minimal": "low",
@@ -138,6 +138,25 @@ _DSH_EFFORTS: Mapping[str, str] = {
     "medium": "low",
     "high": "high",
     "xhigh": "max",
+}
+#: Mounted ``llm-pi-ai`` gateway routes accept the full OpenAI thinking ladder.
+_DSH_GATEWAY_EFFORTS: Mapping[str, str] = {
+    "none": "off",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+}
+#: Wire spellings declared on a mounted gateway model when an effort is set.
+_GATEWAY_REASONING_EFFORTS: Mapping[str, str] = {
+    "off": "none",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
 }
 #: Omnigent effort vocabulary this harness advertises (``EffortFamily.OPENAI``).
 _DEEPSEEK_EFFORTS = frozenset(_DSH_EFFORTS)
@@ -210,10 +229,13 @@ def _clean_dsh_env(extra_allowed: Sequence[str] = ()) -> dict[str, str]:
     )
 
 
-def _effort_for_dsh(raw: object) -> str | None:
+def _effort_for_dsh(raw: object, *, gateway: bool = False) -> str | None:
     """Map an Omnigent reasoning effort onto a ``dsh`` effort id.
 
     :param raw: The requested effort, or ``None``/a clear value for "leave it".
+    :param gateway: Whether the session routes through a mounted ``llm-pi-ai``
+        gateway, which preserves all OpenAI effort rungs instead of clamping to
+        ``deepseek-official``'s four levels.
     :returns: A ``dsh`` effort id, or ``None`` to omit the field.
     :raises ValueError: When the value is outside this harness's vocabulary.
     """
@@ -223,7 +245,8 @@ def _effort_for_dsh(raw: object) -> str | None:
     if not text or text in EFFORT_CLEAR_VALUES:
         return None
     effort = validate_effort(text, "deepseek", _DEEPSEEK_EFFORTS)
-    return _DSH_EFFORTS.get(str(effort))
+    table = _DSH_GATEWAY_EFFORTS if gateway else _DSH_EFFORTS
+    return table.get(str(effort))
 
 
 @dataclass(frozen=True)
@@ -302,6 +325,7 @@ def build_session_overlay(
     instructions: str | None,
     mcp_servers: Sequence[_JsonObject] = (),
     disable_tool_plugins: bool = True,
+    reasoning: bool = False,
 ) -> list[_JsonObject]:
     """Build the ``--patch`` overlay entries for one session.
 
@@ -315,12 +339,23 @@ def build_session_overlay(
         no file is written into the user's workspace.
     :param mcp_servers: ``mcp-manager`` server rows, already in row form.
     :param disable_tool_plugins: Whether to revert the SDK profile's opt-in to
-        the plugin tool manager.
+        the plugin tool manager and Desktop-only action-card recommendation
+        skills.
+    :param reasoning: Whether an explicit reasoning effort was requested, so a
+        mounted gateway model declares ``reasoningEfforts`` for ``initialize``.
     """
     entries: list[_JsonObject] = []
     inserts: list[_JsonObject] = []
 
     if route.mounts_provider:
+        model_entry: _JsonObject = {
+            "id": route.model,
+            "contextWindow": route.context_window,
+            "maxTokens": route.max_tokens,
+            "input": ["text", "image"],
+        }
+        if reasoning:
+            model_entry["reasoningEfforts"] = dict(_GATEWAY_REASONING_EFFORTS)
         inserts.append(
             {
                 "id": f"llm-pi-ai-{_GATEWAY_PROVIDER}",
@@ -333,14 +368,7 @@ def build_session_overlay(
                     "baseURL": route.base_url,
                     "defaultContextWindow": route.context_window,
                     "defaultMaxTokens": route.max_tokens,
-                    "models": [
-                        {
-                            "id": route.model,
-                            "contextWindow": route.context_window,
-                            "maxTokens": route.max_tokens,
-                            "input": ["text", "image"],
-                        }
-                    ],
+                    "models": [model_entry],
                 },
             }
         )
@@ -387,6 +415,7 @@ def build_session_overlay(
         )
     if disable_tool_plugins:
         entries.append({"id": "tool-plugin-manager", "disabled": True})
+        entries.append({"id": "action-cards", "config": {"enabled": False}})
     return entries
 
 
@@ -894,7 +923,7 @@ class _DeepSeekRpcSession:
         if self._request_tasks:
             await asyncio.gather(*tuple(self._request_tasks), return_exceptions=True)
 
-    async def close(self) -> None:
+    async def close(self, *, remove_tmp_dir: bool = True) -> None:
         """Stop the subprocess and release its transport and scratch files."""
         for task in (self._read_task, self._stderr_task, *tuple(self._request_tasks)):
             if task is not None:
@@ -915,9 +944,9 @@ class _DeepSeekRpcSession:
                 )
             close_subprocess_transport(process)
             self.process = None
-        if self._tmp_dir is not None:
+        if remove_tmp_dir and self._tmp_dir is not None:
             shutil.rmtree(self._tmp_dir, ignore_errors=True)
-            self._tmp_dir = None
+        self._tmp_dir = None
 
 
 @dataclass
@@ -925,9 +954,11 @@ class _DeepSeekSessionState:
     """Per-Omnigent-session subprocess and the facts that justify reusing it."""
 
     rpc: _DeepSeekRpcSession | None = None
+    tmp_dir: str | None = None
     system_prompt: str | None = None
     provider: str | None = None
     model: str | None = None
+    effort: str | None = None
     dsh_session_id: str | None = None
     has_prompted: bool = False
     abort_requested: bool = False
@@ -1014,16 +1045,15 @@ class DeepSeekExecutor(Executor):
     ) -> AsyncIterator[ExecutorEvent]:
         """Send one prompt and translate the session stream it produces."""
         session_key = self._session_key(messages)
-        try:
-            extra = (config.extra or {}) if config else {}
-            effort = _effort_for_dsh(extra.get("reasoning_effort"))
-        except ValueError as exc:
-            yield ExecutorError(message=str(exc), retryable=False)
-            return
-
         route = (self._route or self._resolve_env_route()).with_model(
             (config.model if config else None) or self._model
         )
+        try:
+            extra = (config.extra or {}) if config else {}
+            effort = _effort_for_dsh(extra.get("reasoning_effort"), gateway=route.mounts_provider)
+        except ValueError as exc:
+            yield ExecutorError(message=str(exc), retryable=False)
+            return
         try:
             state, rpc, is_first_turn = await self._ensure_session(
                 session_key=session_key,
@@ -1310,10 +1340,14 @@ class DeepSeekExecutor(Executor):
             and state.system_prompt == system_prompt
             and state.provider == route.provider
             and state.model == route.model
+            and state.effort == effort
         ):
             return state, rpc, not state.has_prompted
         if rpc is not None:
-            await rpc.close()
+            if alive:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(rpc.request("shutdown"), _RPC_CLOSE_REAP_TIMEOUT_S)
+            await rpc.close(remove_tmp_dir=False)
             state.rpc = None
 
         dsh_path = self._dsh_path or _find_dsh_cli()
@@ -1328,7 +1362,11 @@ class DeepSeekExecutor(Executor):
             # pi-ai reads its key from the environment even for a keyless
             # endpoint, so an empty route still gets a placeholder.
             env[_GATEWAY_KEY_ENV] = route.api_key or "omnigent-local"
-        tmp_dir = tempfile.mkdtemp(prefix="omnigent_dsh_")
+        created_tmp_dir = False
+        if state.tmp_dir is None or not os.path.isdir(state.tmp_dir):
+            state.tmp_dir = tempfile.mkdtemp(prefix="omnigent_dsh_")
+            created_tmp_dir = True
+        tmp_dir = state.tmp_dir
         env.setdefault("DSH_HOME", self._session_dsh_home(tmp_dir, env))
 
         session = self._session_factory() if self._session_factory else _DeepSeekRpcSession()
@@ -1339,6 +1377,7 @@ class DeepSeekExecutor(Executor):
             route=route,
             instructions=system_prompt or None,
             mcp_servers=mcp_server_rows(self._mcp_servers(tools)),
+            reasoning=effort is not None,
         )
         overlay_path = _write_overlay(tmp_dir, overlay)
         try:
@@ -1350,9 +1389,11 @@ class DeepSeekExecutor(Executor):
                 tmp_dir=tmp_dir,
             )
         except BaseException:
-            # The session owns the scratch directory only once it started; a
-            # failed spawn would otherwise leave the overlay and DSH_HOME behind.
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            # Remove a freshly created scratch dir on a failed initial spawn; keep
+            # an existing session's store intact so persisted history survives.
+            if created_tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                state.tmp_dir = None
             raise
 
         params: _JsonObject = {
@@ -1369,13 +1410,16 @@ class DeepSeekExecutor(Executor):
         try:
             await asyncio.wait_for(session.request("initialize", params), _HANDSHAKE_TIMEOUT_S)
         except Exception:
-            await session.close()
+            await session.close(remove_tmp_dir=created_tmp_dir)
+            if created_tmp_dir:
+                state.tmp_dir = None
             raise
 
         state.rpc = session
         state.system_prompt = system_prompt
         state.provider = route.provider
         state.model = route.model
+        state.effort = effort
         state.has_prompted = False
         resumed = await self._resume_if_stored(session, state)
         return state, session, not resumed
@@ -1433,7 +1477,7 @@ class DeepSeekExecutor(Executor):
         if state is not None and state.rpc is rpc:
             state.rpc = None
             state.has_prompted = False
-        task = asyncio.create_task(rpc.close())
+        task = asyncio.create_task(rpc.close(remove_tmp_dir=False))
         task.add_done_callback(lambda _: None)
 
     # ── inbound decisions ───────────────────────────────────────────────────
@@ -1571,13 +1615,17 @@ class DeepSeekExecutor(Executor):
     async def close_session(self, session_key: str) -> None:
         """Shut the subprocess for one Omnigent session."""
         state = self._session_states.get(session_key)
-        if state is None or state.rpc is None:
+        if state is None:
             return
         rpc, state.rpc = state.rpc, None
+        tmp_dir, state.tmp_dir = state.tmp_dir, None
         state.has_prompted = False
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(rpc.request("shutdown"), _RPC_CLOSE_REAP_TIMEOUT_S)
-        await rpc.close()
+        if rpc is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(rpc.request("shutdown"), _RPC_CLOSE_REAP_TIMEOUT_S)
+            await rpc.close(remove_tmp_dir=True)
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     async def close(self) -> None:
         """Shut every session and release the MCP bridge."""
