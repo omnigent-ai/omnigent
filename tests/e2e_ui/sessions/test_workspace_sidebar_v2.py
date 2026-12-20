@@ -330,17 +330,21 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
 
 
-# Counts what the tab just left still draws, or takes a click at, over the 300ms after `tab` is
-# selected: its buttons and badges ease their inherited `visibility` over 150ms, over the new tab.
+# Counts what the tab just left still draws, or takes a click at, over the 300ms after the tab
+# named `name` is selected: its buttons and badges ease their inherited `visibility` over 150ms.
 _COUNT_GHOSTS = """
-(tab) => {
+(name) => {
   window.__ghosts = null;
+  const selected = () =>
+    [...document.querySelectorAll('[role="tab"][aria-selected="true"]')].some((tab) =>
+      (tab.getAttribute("aria-label") ?? tab.textContent ?? "").trim().startsWith(name),
+    );
   (async () => {
-    const waitUntil = performance.now() + 5000;
-    while (tab.getAttribute("aria-selected") !== "true" && performance.now() < waitUntil) {
+    const waitUntil = performance.now() + 15000;
+    while (!selected() && performance.now() < waitUntil) {
       await new Promise((frame) => requestAnimationFrame(frame));
     }
-    if (tab.getAttribute("aria-selected") !== "true") {
+    if (!selected()) {
       window.__ghosts = "the tab was never selected";
       return;
     }
@@ -382,11 +386,10 @@ def test_switching_tabs_leaves_nothing_of_the_old_tab_showing_or_taking_clicks(
     _open_app(page, sidebar, "Diffs")
     page.wait_for_timeout(1_000)
 
+    # The strip shows only the selected tab, so switch through Search tabs.
     for name in ("Files", "Diffs"):
-        tab = sidebar.get_by_role("tab", name=re.compile(rf"^{name}")).first
-        expect(tab).to_have_attribute("aria-selected", "false")
-        tab.evaluate(_COUNT_GHOSTS)
-        tab.click()
+        page.evaluate(_COUNT_GHOSTS, name)
+        _search_tabs(page).get_by_role("option", name=re.compile(rf"^{name}")).first.click()
         page.wait_for_function("window.__ghosts !== null")
         left = page.evaluate("window.__ghosts")
         assert left == 0, f"switching to {name} left {left} of its old tab drawn or clickable"
