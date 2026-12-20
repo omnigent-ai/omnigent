@@ -1,5 +1,5 @@
-// Per-device choice of whether sidebar session rows show their hover Pin and
-// Archive buttons beside the "…" menu. Off keeps both actions in the menus only.
+// Per-device choice of whether sidebar session rows show their hover Pin,
+// Archive and Mute buttons beside the "…" menu. Off keeps them in the menus only.
 
 import { createStoredChoicePreference } from "./storedChoicePreference";
 

@@ -905,6 +905,10 @@ describe("project mute", () => {
 
       const row = screen.getByRole("link", { name: /My Session/ }).closest("li") as HTMLElement;
       expect(row.querySelector('[data-testid="conversation-muted-icon"]')).not.toBeNull();
+      const quickMute = within(row).getByTestId("quick-mute-conversation");
+      expect(quickMute).toHaveAccessibleName("Muted with project");
+      expect(quickMute).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(quickMute);
       fireEvent.pointerDown(row.querySelector('[data-testid="conversation-actions"]')!, {
         button: 0,
       });

@@ -511,15 +511,17 @@ describe("archiving the open session", () => {
 });
 
 describe("session row quick actions setting", () => {
-  it("keeps Pin and Archive in the row menu only when the quick buttons are turned off", () => {
+  it("keeps Pin, Archive and Mute in the row menu only when the quick buttons are turned off", () => {
     localStorage.setItem("omnigent:session-row-quick-actions", "false");
     mockConversations([CONV]);
-    renderSidebar();
+    renderSidebar({ ...CLEANUP_SERVER, session_mute: true });
 
     expect(screen.queryByTestId("quick-pin-conversation")).not.toBeInTheDocument();
     expect(screen.queryByTestId("quick-archive-conversation")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("quick-mute-conversation")).not.toBeInTheDocument();
     fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
     expect(screen.getByTestId("archive-conversation")).toBeInTheDocument();
+    expect(screen.getByTestId("mute-conversation")).toBeInTheDocument();
     // Desktop hides the menu's Pin only while the hover button stands in for it.
     expect(screen.getByTestId("pin-conversation")).not.toHaveClass("md:hidden");
   });

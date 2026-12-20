@@ -142,7 +142,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
         expect(row.get_by_test_id("quick-pin-conversation")).to_be_visible()
         expect(row.get_by_test_id("conversation-actions")).to_be_visible()
         expect(page.get_by_test_id("session-tooltip-content")).to_be_visible()
-        assert _padding(link) == {"left": 32, "right": 80}
+        assert _padding(link) == {"left": 32, "right": 106}
         return
 
     page.clock.run_for(32)
@@ -234,6 +234,8 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     expect(badge).to_have_css("opacity", "0")
     page.keyboard.press("Tab")
     page.keyboard.press("Tab")
+    expect(row.get_by_test_id("quick-mute-conversation")).to_be_focused()
+    page.keyboard.press("Tab")
     expect(inline_more).to_be_focused()
     # The mouse arriving on the row doesn't take it from the keyboard.
     row.hover()
@@ -243,7 +245,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     expect(inline_more).to_have_css("opacity", "1")
     expect(inline_more).to_have_css("pointer-events", "auto")
     expect(badge).to_have_css("opacity", "0")
-    assert _padding(link)["right"] == 80
+    assert _padding(link)["right"] == 106
     expect(page.get_by_test_id("rename-conversation")).to_be_visible()
     expect(panel).to_have_count(0)
     page.keyboard.press("Escape")

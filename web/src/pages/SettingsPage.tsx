@@ -1255,7 +1255,7 @@ function ProjectFolderPaginationControl() {
   );
 }
 
-/** On by default: sidebar rows show hover Pin and Archive buttons beside the "…" menu. */
+/** On by default: sidebar rows show hover Pin, Archive and Mute buttons beside the "…" menu. */
 function SessionRowQuickActionsControl() {
   const shown = useSessionRowQuickActions();
   return (
