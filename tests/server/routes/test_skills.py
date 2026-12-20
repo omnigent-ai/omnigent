@@ -153,6 +153,8 @@ async def test_session_catalog_needs_no_runner_and_allows_shared_editors(
         )
         assert isinstance(frame, HostSkillsFrame)
         assert frame.workflows_enabled is (workflows_enabled and host_supports_workflows)
+        # The session composer sends the harness CLI's own commands as typed text.
+        assert frame.passthrough_commands is True
         assert (
             frame.session_id,
             frame.path,
@@ -165,7 +167,10 @@ async def test_session_catalog_needs_no_runner_and_allows_shared_editors(
             HostSkillsResultFrame(
                 frame.request_id,
                 "ok",
-                skills=[{"name": "child-review", "description": "Review"}],
+                skills=[
+                    {"name": "child-review", "description": "Review"},
+                    {"name": "deploy", "description": "Deploy it", "kind": "command"},
+                ],
                 session_id=conv.id if acknowledged else None,
                 warnings=[warning],
             )
@@ -174,7 +179,20 @@ async def test_session_catalog_needs_no_runner_and_allows_shared_editors(
     assert response.status_code == (200 if acknowledged else 502)
     if acknowledged:
         assert response.json() == {
-            "skills": [{"name": "child-review", "description": "Review", "display_name": None}],
+            "skills": [
+                {
+                    "name": "child-review",
+                    "description": "Review",
+                    "display_name": None,
+                    "kind": "skill",
+                },
+                {
+                    "name": "deploy",
+                    "description": "Deploy it",
+                    "display_name": None,
+                    "kind": "command",
+                },
+            ],
             "warnings": [warning],
         }
     else:
@@ -305,6 +323,8 @@ async def test_presession_catalog_matches_filtered_invocations(
         assert isinstance(frame, HostSkillsFrame)
         assert frame.skills_filter == skill_filter
         assert frame.agent_version == str(agent.version)
+        # The landing composer has no passthrough path, so it lists no commands.
+        assert frame.passthrough_commands is False
         catalog = discovery.discover(frame, tmp_path)
         conn.pending_skills[frame.request_id].set_result(
             HostSkillsResultFrame(
@@ -324,7 +344,12 @@ async def test_presession_catalog_matches_filtered_invocations(
         workflows_enabled=workflows_enabled and host_supports_workflows,
     )
     assert response.json()["skills"] == [
-        {"name": s.name, "description": s.description, "display_name": s.display_name}
+        {
+            "name": s.name,
+            "description": s.description,
+            "display_name": s.display_name,
+            "kind": "skill",
+        }
         for s in expected
     ]
     names = [s["name"] for s in response.json()["skills"]]

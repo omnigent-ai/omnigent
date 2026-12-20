@@ -9098,6 +9098,115 @@ async def test_effort_changes_rebuild_client_with_history(initial_effort, compac
     assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:2]
 
 
+# Shaped like ``ClaudeSDKClient.get_server_info()``: the commands the CLI runs for SDK use.
+_SERVER_INFO = {
+    "commands": [
+        {"name": "init", "description": "Initialize CLAUDE.md", "argumentHint": ""},
+        {"name": "compact", "description": "Compact", "argumentHint": ""},
+        {"name": "security-review", "description": "Review", "argumentHint": ""},
+        {"name": "usage", "description": "Usage", "argumentHint": "", "aliases": ["cost"]},
+    ]
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "runs"),
+    [
+        ("/init", True),
+        ("/security-review focus on auth", True),
+        ([{"type": "text", "text": "/cost"}], True),
+        ("/compact", False),
+        ("/initialize the repo", False),
+        ("/unknown", False),
+        ("/etc/hosts", False),
+        ("please run /init", False),
+        ([{"type": "text", "text": "/init"}, {"type": "text", "text": "notes"}], False),
+    ],
+)
+async def test_cli_runs_only_the_commands_it_reports(prompt, runs) -> None:
+    from omnigent.inner.claude_sdk_executor import _cli_runs_command
+
+    client = SimpleNamespace(get_server_info=AsyncMock(return_value=_SERVER_INFO))
+    assert await _cli_runs_command(client, prompt) is runs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client",
+    [
+        SimpleNamespace(),
+        SimpleNamespace(get_server_info=AsyncMock(return_value=None)),
+        SimpleNamespace(get_server_info=AsyncMock(side_effect=RuntimeError("closed"))),
+    ],
+)
+async def test_cli_without_a_command_list_runs_no_command(client) -> None:
+    from omnigent.inner.claude_sdk_executor import _cli_runs_command
+
+    assert await _cli_runs_command(client, "/init") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/init", "/compact"])
+async def test_passthrough_command_on_fresh_client_replays_history_next_turn(command) -> None:
+    """A client launched for a bare command relaunches with the history on the next turn."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    fake_sdk = _make_recovery_fake_sdk()
+    fake_sdk.ClaudeSDKClient.get_server_info = AsyncMock(return_value=_SERVER_INFO)
+    executor = ClaudeSDKExecutor()
+    messages = [
+        {"role": "user", "content": "question 0", "session_id": "cmd"},
+        {"role": "assistant", "content": "answer 0"},
+        {"role": "user", "content": "/security-review", "session_id": "cmd"},
+    ]
+    with (
+        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk),
+        patch.object(executor, "_force_close_client", new_callable=AsyncMock) as close,
+    ):
+        events = [event async for event in executor.run_turn(messages, [], "")]
+        assert not [event for event in events if isinstance(event, ExecutorError)]
+        [command_client] = fake_sdk.created_clients
+        assert command_client.prompts == ["/security-review"]
+        assert executor._clients["cmd"].history_replay_pending
+
+        # A second command still gets a client without history; /compact needs the history.
+        messages += [
+            {"role": "assistant", "content": "review output"},
+            {"role": "user", "content": command, "session_id": "cmd"},
+        ]
+        events = [event async for event in executor.run_turn(messages, [], "")]
+        assert not [event for event in events if isinstance(event, ExecutorError)]
+        assert len(fake_sdk.created_clients) == 2
+        replay_client = fake_sdk.created_clients[1]
+        [replay_prompt] = replay_client.prompts
+        if command == "/init":
+            assert replay_prompt == "/init"
+            assert executor._clients["cmd"].history_replay_pending
+            messages += [
+                {"role": "assistant", "content": "init output"},
+                {"role": "user", "content": "question 1", "session_id": "cmd"},
+            ]
+            events = [event async for event in executor.run_turn(messages, [], "")]
+            assert not [event for event in events if isinstance(event, ExecutorError)]
+            replay_client = fake_sdk.created_clients[2]
+            [replay_prompt] = replay_client.prompts
+        for text in ("question 0", "answer 0", "/security-review", "review output", command):
+            assert text in replay_prompt
+        assert not executor._clients["cmd"].history_replay_pending
+        assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:-1]
+
+        # The relaunched client holds the history, so the next turn resumes it.
+        messages += [
+            {"role": "assistant", "content": "answer 1"},
+            {"role": "user", "content": "question 2", "session_id": "cmd"},
+        ]
+        events = [event async for event in executor.run_turn(messages, [], "")]
+        assert not [event for event in events if isinstance(event, ExecutorError)]
+        assert replay_client.prompts[-1] == "question 2"
+        assert fake_sdk.created_clients[-1] is replay_client
+
+
 def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> None:
     """Only the in-process ``omnigent`` MCP server's tools come back for dispatch.
 

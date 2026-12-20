@@ -12,15 +12,17 @@ from pathlib import Path
 import httpx
 
 from omnigent.automations_availability import AUTOMATIONS_HEADER, without_scheduled_task_tools
-from omnigent.host.frames import HostSkillsFrame
+from omnigent.host.frames import SKILL_KIND_COMMAND, HostSkillsFrame
 from omnigent.memory_availability import MEMORY_HEADER, without_memory_tools
 from omnigent.spec import load
 from omnigent.spec.skill_sources import (
+    harness_passthrough_commands,
     resolve_harness_skills,
     resolve_session_skills,
+    session_passthrough_commands,
     skill_source_context_from_env,
 )
-from omnigent.spec.types import AgentSpec
+from omnigent.spec.types import AgentSpec, SkillSpec
 
 SKILLS_CACHE_TTL_SECONDS = 60.0
 # Incomplete catalogs stay cached just long enough to absorb bursts of requests
@@ -77,6 +79,7 @@ class HostSkillDiscovery:
             tuple(frame.skills_filter)
             if isinstance(frame.skills_filter, list)
             else frame.skills_filter,
+            frame.passthrough_commands,
         )
         self._lock.acquire()
         locked = True
@@ -88,6 +91,7 @@ class HostSkillDiscovery:
                     warnings.extend(cached[2])
                 return list(cached[1])
             problems: list[str] = []
+            commands: list[SkillSpec] = []
             if frame.session_id is None:
                 ctx = skill_source_context_from_env(
                     roots=(root,),
@@ -96,6 +100,8 @@ class HostSkillDiscovery:
                     warnings=problems,
                 )
                 skills = resolve_harness_skills(ctx, frame.harness)
+                if frame.passthrough_commands:
+                    commands = harness_passthrough_commands(ctx, frame.harness)
             else:
                 # The read can wait out a rate limit, so other discoveries don't wait on
                 # it, and a failed read reports without waiting for them.
@@ -136,11 +142,27 @@ class HostSkillDiscovery:
                         session_triggers_enabled=frame.session_triggers_enabled,
                         session_skills=frozenset(frame.session_skills),
                     )
+                    if frame.passthrough_commands:
+                        commands = session_passthrough_commands(
+                            spec, (root, directory), directory, warnings=problems
+                        )
             result = [
                 {"name": skill.name, "description": skill.description}
                 | ({"display_name": skill.display_name} if skill.display_name else {})
                 for skill in skills
             ]
+            # A skill, then a personal command, wins a name, as in Claude Code.
+            listed = {skill.name for skill in skills}
+            for command in commands:
+                if command.name not in listed:
+                    listed.add(command.name)
+                    result.append(
+                        {
+                            "name": command.name,
+                            "description": command.description,
+                            "kind": SKILL_KIND_COMMAND,
+                        }
+                    )
             if warnings is not None:
                 warnings.extend(problems)
             ttl = INCOMPLETE_CATALOG_TTL_SECONDS if problems else SKILLS_CACHE_TTL_SECONDS

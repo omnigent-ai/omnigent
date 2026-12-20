@@ -27,7 +27,7 @@ from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._session_create_validation import validate_session_agent
-from omnigent.server.schemas import SkillSummary
+from omnigent.server.schemas import CatalogSkillSummary
 from omnigent.server.session_instructions import current_session_skills
 from omnigent.spec.skill_sources import framework_skills
 from omnigent.spec.types import AgentSpec
@@ -41,7 +41,7 @@ _SKILLS_TIMEOUT_S = 15.0
 class SkillsResponse(BaseModel):
     """User-invocable skill metadata discovered on a host."""
 
-    skills: list[SkillSummary]
+    skills: list[CatalogSkillSummary]
     # Sources the host could not read; non-empty means ``skills`` is incomplete.
     warnings: list[str] = Field(default_factory=list)
 
@@ -174,6 +174,8 @@ def create_skills_router(
             skills_filter=spec.skills_filter if spec is not None else "all",
             workflows_enabled=workflows_enabled,
             session_triggers_enabled=session_triggers_enabled,
+            # Only the session composer sends a harness command as typed text.
+            passthrough_commands=session_id is not None,
             # The skills a feature offers this session alone, e.g. a Factory Lead's
             # ``setup-project``. An older host's runner doesn't keep them, so it lists none.
             session_skills=(
@@ -195,12 +197,12 @@ def create_skills_router(
             )
         if spec is not None and result.agent_id != agent_id:
             raise HTTPException(status_code=502, detail="update the host to discover agent skills")
-        skills = [SkillSummary.model_validate(skill) for skill in result.skills]
+        skills = [CatalogSkillSummary.model_validate(skill) for skill in result.skills]
         if spec is not None:
             # Hidden bundled skills also reserve their names against host collisions.
             reserved = {skill.name for skill in spec.skills}
             skills = [
-                SkillSummary(
+                CatalogSkillSummary(
                     name=skill.name, description=skill.description, display_name=skill.display_name
                 )
                 for skill in spec.skills
@@ -228,7 +230,7 @@ def create_skills_router(
                 session_triggers_enabled=session_triggers_enabled,
             )
             skills += [
-                SkillSummary(name=skill.name, description=skill.description)
+                CatalogSkillSummary(name=skill.name, description=skill.description)
                 for skill in bundled
                 if skill.user_invocable and skill.name not in listed
             ]
@@ -251,6 +253,7 @@ async def request_host_skills(
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
     session_skills: list[str] | None = None,
+    passthrough_commands: bool = False,
 ) -> HostSkillsResultFrame:
     """Request skill metadata over the host tunnel, with bounded waiting and cleanup."""
     request_id = secrets.token_hex(8)
@@ -272,6 +275,7 @@ async def request_host_skills(
                     workflows_enabled=workflows_enabled,
                     session_triggers_enabled=session_triggers_enabled,
                     session_skills=session_skills or [],
+                    passthrough_commands=passthrough_commands,
                 )
             ),
         )

@@ -627,6 +627,11 @@ export interface SkillSummary {
   description: string;
   /** Frontmatter ``name`` label, e.g. ``"Triage Issues"``; absent from older servers. */
   display_name?: string | null;
+  /**
+   * ``"command"`` for a command the harness CLI runs from typed text (a claude-sdk
+   * ``.claude/commands`` entry), never a skill event; absent from older servers.
+   */
+  kind?: "skill" | "command";
 }
 
 /** A host's discovered catalog plus the sources it could not read. */
