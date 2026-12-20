@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { sharingUnsupported } from "./FactoryShareDialog";
+import { FACTORY_SHARE_LEVEL_LABELS, sharingUnsupported } from "./FactoryShareDialog";
 import { Button } from "@/components/ui/button";
 import {
   factoryKeys,
@@ -147,9 +147,7 @@ export function FactoryRulesOverview({
     return active ? (
       <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
-  const sharedPeople = new Set(
-    shares.data?.pages.flatMap((page) => page.data.map((share) => share.user_id)),
-  ).size;
+  const sharedPeople = shares.data?.pages.flatMap((page) => page.data) ?? [];
   const work =
     settings.work_rules?.format === 1 || settings.work_rules?.format === 2
       ? settings.work_rules
@@ -322,15 +320,30 @@ export function FactoryRulesOverview({
             <p role="status">Loading shared access…</p>
           ) : (
             <>
-              <p>
-                {shares.hasNextPage
-                  ? sharedPeople === 0
+              {sharedPeople.length > 0 ? (
+                <ul
+                  aria-label="People with access"
+                  className="flex max-h-48 flex-col gap-2 overflow-y-auto rounded-lg border border-border/60 p-3"
+                >
+                  {sharedPeople.map((share) => (
+                    <li
+                      key={share.user_id}
+                      className="flex items-center justify-between gap-2 text-sm"
+                    >
+                      <span className="truncate">{share.user_id}</span>
+                      <span className="shrink-0 text-muted-foreground">
+                        {FACTORY_SHARE_LEVEL_LABELS[share.level]}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>
+                  {shares.hasNextPage
                     ? "Sharing details are incomplete."
-                    : `Shared with at least ${sharedPeople} ${sharedPeople === 1 ? "person" : "people"}.`
-                  : sharedPeople === 0
-                    ? "Not shared with anyone."
-                    : `Shared with ${sharedPeople} ${sharedPeople === 1 ? "person" : "people"}.`}
-              </p>
+                    : "Not shared with anyone."}
+                </p>
+              )}
               {shares.hasNextPage && (
                 <Button
                   variant="outline"

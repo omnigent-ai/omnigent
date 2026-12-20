@@ -12667,16 +12667,17 @@ it.each([
   expect(activity?.lines.map((line) => line.title) ?? []).toEqual(titles);
 });
 
-describe("Rules sharing", () => {
+describe("Config sharing", () => {
   it.each([
     { owner: true, level: LEVEL_MANAGE, label: "Owner", shares: "empty" },
     { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "empty" },
     { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "populated" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "many" },
     { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "continuation" },
     { owner: false, level: LEVEL_READ, label: "Viewer", shares: "denied" },
     { owner: false, level: LEVEL_EDIT, label: "Editor", shares: "denied" },
   ])(
-    "shows caller identity and sharing summary: $label, $shares",
+    "shows caller identity and access list: $label, $shares",
     async ({ owner, level, label, shares }) => {
       const recorded = serve({
         owned: owner,
@@ -12688,9 +12689,23 @@ describe("Rules sharing", () => {
             200,
             {
               data:
-                shares === "populated" || url.searchParams.has("after")
-                  ? [{ user_id: "viewer@example.test", level: "viewer", factory_enabled: true }]
-                  : [],
+                shares === "many"
+                  ? Array.from({ length: 30 }, (_, index) => ({
+                      user_id: `person${index}@example.test`,
+                      level: "manager",
+                      factory_enabled: true,
+                    }))
+                  : shares === "populated" || shares === "continuation"
+                    ? [
+                        {
+                          user_id: url.searchParams.has("after")
+                            ? "second@example.test"
+                            : "viewer@example.test",
+                          level: url.searchParams.has("after") ? "editor" : "viewer",
+                          factory_enabled: true,
+                        },
+                      ]
+                    : [],
               next_cursor:
                 shares === "continuation" && !url.searchParams.has("after") ? "access-next" : null,
             },
@@ -12712,25 +12727,34 @@ describe("Rules sharing", () => {
         ).toBeVisible();
         expect(recorded.filter(({ path }) => path.includes("/factory/shares"))).toEqual([]);
       } else {
-        expect(
-          await section.findByText(
-            shares === "continuation"
-              ? "Sharing details are incomplete."
-              : shares === "empty"
-                ? "Not shared with anyone."
-                : "Shared with 1 person.",
-          ),
-        ).toBeVisible();
-        if (shares === "continuation") {
-          expect(section.queryByText("Not shared with anyone.")).toBeNull();
-          fireEvent.click(section.getByRole("button", { name: "Load more access" }));
-          expect(await section.findByText("Shared with 1 person.")).toBeVisible();
+        if (shares === "empty") {
+          expect(await section.findByText("Not shared with anyone.")).toBeVisible();
+          expect(section.queryByRole("list", { name: "People with access" })).toBeNull();
+        } else {
+          const list = await section.findByRole("list", { name: "People with access" });
+          expect(list).toHaveClass("max-h-48", "overflow-y-auto");
+          const people = within(list);
+          if (shares === "many") {
+            expect(people.getAllByRole("listitem")).toHaveLength(30);
+            expect(people.getAllByText("Manager")).toHaveLength(30);
+            expect(people.getByText("person29@example.test")).toBeVisible();
+          } else {
+            expect(people.getByText("viewer@example.test")).toBeVisible();
+            expect(people.getByText("Viewer")).toBeVisible();
+          }
+          if (shares === "continuation") {
+            expect(section.queryByText("Not shared with anyone.")).toBeNull();
+            expect(people.queryByText("second@example.test")).toBeNull();
+            expect(recorded.filter(({ path }) => path.includes("/factory/shares"))).toHaveLength(1);
+            fireEvent.click(section.getByRole("button", { name: "Load more access" }));
+            expect(await people.findByText("second@example.test")).toBeVisible();
+            expect(people.getByText("Editor")).toBeVisible();
+            expect(people.getByText("viewer@example.test")).toBeVisible();
+          }
         }
-        expect(section.queryByText(/viewer@example.test/)).toBeNull();
-        expect(section.queryByRole("list")).toBeNull();
+        expect(section.queryByRole("button", { name: "Load more access" })).toBeNull();
         fireEvent.click(section.getByRole("button", { name: "Share" }));
         expect(await screen.findByTestId("factory-share-dialog")).toBeVisible();
-        expect(section.queryByRole("button", { name: "Load more access" })).toBeNull();
       }
       client.clear();
     },
@@ -12875,7 +12899,7 @@ describe("Config contents", () => {
     }
     if (manager && editingDraft) {
       fireEvent.change(await ticketPanel().findByRole("textbox", { name: "Comment" }), {
-        target: { value: "Unsent Rules draft" },
+        target: { value: "Unsent Config draft" },
       });
     }
     if (!editingDraft) fireEvent.click(projectViews.getByRole("link", { name: "Config" }));
@@ -12960,10 +12984,11 @@ describe("Config contents", () => {
       if (level >= LEVEL_MANAGE) {
         if (legacy)
           await within(rules).findByText("Shared access is not available on this server.");
-        else
-          await within(rules).findByText(
-            editing ? "Shared with 2 people." : "Shared with at least 1 person.",
-          );
+        else {
+          const list = await within(rules).findByRole("list", { name: "People with access" });
+          expect(within(list).getByText("viewer@example.test")).toBeVisible();
+          expect(within(list).getAllByText("Viewer")).toHaveLength(editing ? 2 : 1);
+        }
       }
       expect(recorded.some(({ path }) => path.includes("/factory/shares"))).toBe(
         level >= LEVEL_MANAGE,
@@ -13018,8 +13043,14 @@ describe("Config contents", () => {
       await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
       await screen.findByText("Router: helper");
       select("Ownership & access");
+      expect(await within(rules).findByText("viewer@example.test")).toBeVisible();
+      expect(within(rules).queryByText("second@example.test")).toBeNull();
       fireEvent.click(await within(rules).findByRole("button", { name: "Load more access" }));
-      await within(rules).findByText("Shared with 2 people.");
+      await within(rules).findByText("second@example.test");
+      const people = within(within(rules).getByRole("list", { name: "People with access" }));
+      expect(people.getByText("viewer@example.test")).toBeVisible();
+      expect(people.getByText("second@example.test")).toBeVisible();
+      expect(people.getAllByText("Viewer")).toHaveLength(2);
       for (const [segment, cursor, count] of [
         ["/identities", "next", 1],
         ["/identities", "last", 2],
@@ -13034,12 +13065,12 @@ describe("Config contents", () => {
       sharesUnavailable = true;
       await act(() => client.invalidateQueries({ queryKey: factorySharesKey(PROJECT_ID) }));
       const retryAccess = await within(rules).findByRole("button", { name: "Retry access" });
-      expect(within(rules).queryByText("Shared with at least 1 person.")).toBeNull();
-      expect(within(rules).queryByText("Shared with 2 people.")).toBeNull();
+      expect(within(rules).queryByText("viewer@example.test")).toBeNull();
+      expect(within(rules).queryByText("second@example.test")).toBeNull();
       sharesUnavailable = false;
       fireEvent.click(retryAccess);
 
-      await within(rules).findByText("Shared with 2 people.");
+      await within(rules).findByText("second@example.test");
     }
     if (manager && scenario === "mandate") {
       fireEvent.click(within(rules).getByRole("button", { name: "Edit mandate" }));
@@ -13051,11 +13082,11 @@ describe("Config contents", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(await within(rules).findByText("Updated synthetic mandate")).toBeVisible();
       expect(ticketPanel().getByRole("textbox", { name: "Comment" })).toHaveValue(
-        "Unsent Rules draft",
+        "Unsent Config draft",
       );
     }
     if (manager && scenario === "access") {
-      // Rules opens sharing itself; the board's toolbar has no Share button to click.
+      // Config opens sharing itself; the board's toolbar has no Share button to click.
       expect(projectHeader.queryByRole("button", { name: "Share" })).toBeNull();
       select("Ownership & access");
       fireEvent.click(within(rules).getByRole("button", { name: "Share" }));
@@ -13073,15 +13104,15 @@ describe("Config contents", () => {
       setLevel(LEVEL_MANAGE);
       expect(await within(rules).findByRole("button", { name: "Share" })).toBeVisible();
       expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
-      await within(rules).findByText("Shared with 2 people.");
+      await within(rules).findByText("second@example.test");
       expect(ticketPanel().getByRole("textbox", { name: "Comment" })).toHaveValue(
-        "Unsent Rules draft",
+        "Unsent Config draft",
       );
     }
     if ((scenario === "contents" && "denial" in row) || (manager && scenario === "refusal")) {
       if (manager) {
         select("Ownership & access");
-        await within(rules).findByText("Shared with 2 people.");
+        await within(rules).findByText("second@example.test");
       }
       select("Agent teams");
       await screen.findByText(/^Router:/);
@@ -13092,7 +13123,7 @@ describe("Config contents", () => {
       expect(await within(rules).findByText(/Config is unavailable/)).toBeVisible();
       expect(within(rules).queryByText(mandate)).toBeNull();
       expect(within(rules).queryByText("Synthetic helper")).toBeNull();
-      if (manager) expect(within(rules).queryByText("Shared with 2 people.")).toBeNull();
+      if (manager) expect(within(rules).queryByText("second@example.test")).toBeNull();
       const count = recorded.length;
       select("Agent teams");
       expect(await within(rules).findByText(/Config is unavailable/)).toBeVisible();
@@ -13104,7 +13135,7 @@ describe("Config contents", () => {
       sharesRefused = true;
       await act(() => client.invalidateQueries({ queryKey: factorySharesKey(PROJECT_ID) }));
       expect(await within(rules).findByText(/Shared access is unavailable/)).toBeVisible();
-      expect(within(rules).queryByText(/Shared with/)).toBeNull();
+      expect(within(rules).queryByRole("list", { name: "People with access" })).toBeNull();
       select("Mandate");
       expect(within(rules).getByText(mandate)).toBeVisible();
     }
@@ -13408,20 +13439,20 @@ describe("Config contents", () => {
     expect(reads()).toHaveLength(initialReads + 3);
   });
 
-  it.each(rows)("gates Rules section controls by permission: %j", (row) =>
+  it.each(rows)("gates Config section controls by permission: %j", (row) =>
     checkRules(row, "controls"),
   );
 
-  it.each(rows)("shows truthful Rules contents and handles refused reads: %j", (row) =>
+  it.each(rows)("shows truthful Config contents and handles refused reads: %j", (row) =>
     checkRules(row, "contents"),
   );
 
   it.each(rows.filter(({ level, owner }) => level === LEVEL_EDIT || owner))(
-    "opens the permitted Rules dialogs: %j",
+    "opens the permitted Config dialogs: %j",
     (row) => checkRules(row, "dialogs"),
   );
 
-  it("pages and retries a manager's Rules roles and access", () =>
+  it("pages and retries a manager's Config roles and access", () =>
     checkRules({ level: LEVEL_MANAGE, owner: false }, "paging"));
 
   it("preserves a manager's comment draft through mandate edits", () =>
@@ -13430,6 +13461,6 @@ describe("Config contents", () => {
   it("preserves a manager's comment draft through access permission changes", () =>
     checkRules({ level: LEVEL_MANAGE, owner: false }, "access"));
 
-  it("hides a manager's refused Rules without rereading on navigation", () =>
+  it("hides a manager's refused Config without rereading on navigation", () =>
     checkRules({ level: LEVEL_MANAGE, owner: false }, "refusal"));
 });
