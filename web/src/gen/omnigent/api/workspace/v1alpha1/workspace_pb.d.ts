@@ -2910,6 +2910,22 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
    * @generated from field: bool pull_request_metadata_sdk = 2;
    */
   pullRequestMetadataSdk: boolean;
+
+  /**
+   * Revalidate instead of reading: probe each pull request's pulls/<n> with the validators
+   * the web kept for it, and read CI with GraphQL where it may have changed. Needs
+   * pull_request_metadata_sdk.
+   *
+   * @generated from field: bool revalidate = 3;
+   */
+  revalidate: boolean;
+
+  /**
+   * By a URL in pr_urls; a pull request without an entry is probed with no validators.
+   *
+   * @generated from field: map<string, omnigent.api.workspace.v1alpha1.PullRequestValidators> validators = 4;
+   */
+  validators: { [key: string]: PullRequestValidators };
 };
 
 /**
@@ -2917,6 +2933,48 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
  * Use `create(GetPullRequestListStatsRequestSchema)` to create a new message.
  */
 export declare const GetPullRequestListStatsRequestSchema: GenMessage<GetPullRequestListStatsRequest>;
+
+/**
+ * What the web kept from a pull request's last answers, for one revalidation.
+ *
+ * @generated from message omnigent.api.workspace.v1alpha1.PullRequestValidators
+ */
+export declare type PullRequestValidators = Message<"omnigent.api.workspace.v1alpha1.PullRequestValidators"> & {
+  /**
+   * ETag of pulls/<n>.
+   *
+   * @generated from field: string pull = 1;
+   */
+  pull: string;
+
+  /**
+   * The head commit the web last recorded: 40 or 64 lowercase hex characters.
+   *
+   * @generated from field: string head_sha = 2;
+   */
+  headSha: string;
+
+  /**
+   * The base branch the web last recorded.
+   *
+   * @generated from field: string base_ref = 3;
+   */
+  baseRef: string;
+
+  /**
+   * Read CI with GraphQL in this pass even when pulls/<n> is unchanged, as when the web's
+   * CI for the head is unknown, pending or due.
+   *
+   * @generated from field: bool read_ci = 4;
+   */
+  readCi: boolean;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.PullRequestValidators.
+ * Use `create(PullRequestValidatorsSchema)` to create a new message.
+ */
+export declare const PullRequestValidatorsSchema: GenMessage<PullRequestValidators>;
 
 /**
  * @generated from message omnigent.api.workspace.v1alpha1.GetPullRequestListStatsResponse
