@@ -188,6 +188,7 @@ def check_session_access(
         conversation,
         label_keys=label_keys,
         ancestry=ancestry,
+        max_ancestors=max_ancestors,
     )
     if allowed:
         report_authorized(user_id, conversation_id, required_level)
@@ -204,6 +205,7 @@ def _check_session_access(
     *,
     label_keys: tuple[str, ...] | None,
     ancestry: dict[str, Conversation | None] | None,
+    max_ancestors: int | None,
 ) -> bool:
     if conversation is not None and not _same_session_id(conversation.id, conversation_id):
         return False
