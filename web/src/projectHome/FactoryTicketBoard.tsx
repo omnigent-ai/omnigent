@@ -2081,7 +2081,12 @@ function LanePageLoader({
   useEffect(() => {
     const root = scrollRoot.current;
     if (!root || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
+    let previousHeight: number | undefined;
+    const observer = new ResizeObserver((entries) => {
+      const height = entries[0]?.contentRect.height;
+      // A scrollbar can change the width when the fallback becomes visible.
+      if (height === undefined || height === previousHeight) return;
+      previousHeight = height;
       // Hide the fallback before measuring so its own height cannot create overflow.
       setScrollMeasurement(null);
       setResizeEpoch((value) => value + 1);

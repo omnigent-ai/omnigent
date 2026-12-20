@@ -572,13 +572,25 @@ function observeLanePages() {
 }
 
 function observeLaneResizes() {
-  const observers = new Map<object, { root?: Element; resize: () => void }>();
+  const observers = new Map<
+    object,
+    { root?: Element; resize: (width: number, height: number) => void }
+  >();
   vi.stubGlobal(
     "ResizeObserver",
     class {
       constructor(callback: ResizeObserverCallback) {
         observers.set(this, {
-          resize: () => callback([], this as unknown as ResizeObserver),
+          resize: (width, height) =>
+            callback(
+              [
+                {
+                  target: observers.get(this)!.root,
+                  contentRect: { width, height },
+                } as ResizeObserverEntry,
+              ],
+              this as unknown as ResizeObserver,
+            ),
         });
       }
       observe(root: Element) {
@@ -589,10 +601,10 @@ function observeLaneResizes() {
       }
     },
   );
-  return async (root: HTMLElement) => {
+  return async (root: HTMLElement, width = 320, height = root.clientHeight) => {
     await act(async () => {
       for (const observer of [...observers.values()]) {
-        if (observer.root === root) observer.resize();
+        if (observer.root === root) observer.resize(width, height);
       }
     });
   };
@@ -9958,15 +9970,35 @@ describe("Factory board retained state", () => {
             : 620,
       });
       await resizeLane(filteredScroll);
-      expect(
-        within(filteredLane).getByRole("button", { name: "Show more tickets" }),
-      ).not.toHaveClass("sr-only");
-      await resizeLane(filteredScroll);
-      expect(
-        within(filteredLane).getByRole("button", { name: "Show more tickets" }),
-      ).not.toHaveClass("sr-only");
+      const fallback = within(filteredLane).getByRole("button", { name: "Show more tickets" });
+      expect(fallback).not.toHaveClass("sr-only");
+      const fallbackVisibility: boolean[] = [];
+      const visibilityObserver = new MutationObserver((records) => {
+        for (const record of records) {
+          fallbackVisibility.push(!record.oldValue?.split(" ").includes("sr-only"));
+        }
+      });
+      visibilityObserver.observe(fallback, {
+        attributes: true,
+        attributeFilter: ["class"],
+        attributeOldValue: true,
+      });
+      try {
+        // Scrollbars alternate the content width without changing the lane's height.
+        await resizeLane(filteredScroll, 305);
+        await resizeLane(filteredScroll, 320);
+        await resizeLane(filteredScroll, 305);
+        await resizeLane(filteredScroll, 320);
+        expect(fallback).not.toHaveClass("sr-only");
+        expect(fallbackVisibility).not.toContain(false);
+      } finally {
+        visibilityObserver.disconnect();
+      }
       expect(pageRequests()).toHaveLength(5);
-      Object.defineProperty(filteredScroll, "scrollHeight", { configurable: true, value: 3000 });
+      Object.defineProperties(filteredScroll, {
+        scrollHeight: { configurable: true, value: 3000 },
+        clientHeight: { configurable: true, value: 500 },
+      });
       fireEvent.scroll(filteredScroll, { target: { scrollTop: 0 } });
       await resizeLane(filteredScroll);
       expect(within(filteredLane).getByRole("button", { name: "Show more tickets" })).toHaveClass(
