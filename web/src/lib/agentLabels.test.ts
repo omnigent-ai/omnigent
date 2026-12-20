@@ -24,4 +24,20 @@ describe("fetchHarnessCatalog", () => {
 
     expect(catalog.fileMentionHarnesses).toEqual(new Set(["claude-sdk"]));
   });
+
+  it("collects the rows that declare live_permission_mode", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      Response.json({
+        data: [
+          { id: "claude-sdk", capabilities: { live_permission_mode: true } },
+          { id: "codex", capabilities: { live_permission_mode: null } },
+          { id: "pi" },
+        ],
+      }),
+    );
+
+    const catalog = await fetchHarnessCatalog();
+
+    expect(catalog.livePermissionModeHarnesses).toEqual(new Set(["claude-sdk"]));
+  });
 });

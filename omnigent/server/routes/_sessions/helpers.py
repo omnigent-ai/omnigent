@@ -100,6 +100,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    CLAUDE_SDK_DEFAULT_PERMISSION_MODE,
     SPEC_PERMISSION_MODE_KEYS,
     created_session_launch_args,
     inherited_permission_mode,
@@ -384,6 +385,7 @@ from omnigent.server.startup_inputs import (
 )
 from omnigent.spec.types import (
     AgentSpec,
+    ExecutorSpec,
     Phase,
     PolicyAction,
 )
@@ -2575,10 +2577,42 @@ def _resolve_harness_impl(
     # reports what the runner actually spawns.
     if conv.harness_override:
         return conv.harness_override
+    executors = _session_executor_specs(
+        conv,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        agents_by_id=agents_by_id,
+        agent=agent,
+    )
+    if executors is None:
+        return None
+    from omnigent.harness_aliases import canonicalize_harness
+
+    executor, brain_executor = executors
+    harness = (
+        executor.config.get("harness") or brain_executor.config.get("harness") or executor.type
+    )
+    return canonicalize_harness(harness) or harness
+
+
+def _session_executor_specs(
+    conv: Conversation,
+    *,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
+    agent: Agent | None = None,
+) -> tuple[ExecutorSpec, ExecutorSpec] | None:
+    """
+    Load the executor a conversation's bound agent runs, with the agent's own.
+
+    :returns: ``(executor, agent_executor)`` — a bundled-agent head sub-agent's
+        own executor and the bundle's, which are the same object otherwise — or
+        ``None`` when the agent or its spec cannot be loaded.
+    """
     if conv.agent_id is None:
         return None
     try:
-        from omnigent.harness_aliases import canonicalize_harness
         from omnigent.runtime import get_agent_cache
 
         if agents_by_id is not None:
@@ -2609,10 +2643,7 @@ def _resolve_harness_impl(
             sub = _find_spec_by_name(spec, conv.sub_agent_name)
             if sub is not None:
                 executor = sub.executor
-        harness = (
-            executor.config.get("harness") or spec.executor.config.get("harness") or executor.type
-        )
-        return canonicalize_harness(harness) or harness
+        return executor, spec.executor
     # UUID bind failures are wrapped by SQLAlchemy; do not hide broader DB errors.
     except (
         KeyError,
@@ -2627,6 +2658,35 @@ def _resolve_harness_impl(
         OmnigentError,
     ):
         return None
+
+
+def _claude_sdk_permission_mode(
+    conv: Conversation,
+    *,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+    agent: Agent | None = None,
+) -> str | None:
+    """
+    The Claude Code permission mode a claude-sdk session runs in.
+
+    A mode switched while it runs wins; otherwise the agent spec's
+    ``permission_mode`` the harness launches with, else the harness default.
+
+    :param conv: A session running claude-sdk.
+    :returns: The mode, e.g. ``"plan"``, or ``None`` when the spec can't be read.
+    """
+    labelled = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    if labelled in _CLAUDE_NATIVE_PERMISSION_MODES:
+        return labelled
+    executors = _session_executor_specs(
+        conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+    )
+    if executors is None:
+        return None
+    executor, agent_executor = executors
+    mode = executor.config.get("permission_mode") or agent_executor.config.get("permission_mode")
+    return str(mode) if mode else CLAUDE_SDK_DEFAULT_PERMISSION_MODE
 
 
 def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
@@ -5508,6 +5568,8 @@ def _require_permission_mode_forward(
     session_id: str,
     mode: str,
     runner_result: _RunnerForwardResult | None,
+    *,
+    require_echo: bool = False,
 ) -> str:
     """
     Fail when a live claude-native permission-mode switch wasn't applied.
@@ -5522,6 +5584,8 @@ def _require_permission_mode_forward(
     :param mode: Requested permission mode, e.g. ``"auto"``.
     :param runner_result: HTTP result returned by the runner, or ``None``
         when no runner could be reached.
+    :param require_echo: Refuse a 2xx that doesn't name the mode reached, as
+        a runner too old to switch a claude-sdk session answers.
     :returns: The mode the runner reports the pane is now in — the
         requested *mode* when the runner didn't echo one back.
     :raises OmnigentError: If no runner was reachable or the runner could
@@ -5551,9 +5615,18 @@ def _require_permission_mode_forward(
     try:
         body = json.loads(runner_result.body)
     except (TypeError, ValueError):
-        return mode
+        body = None
     settled = body.get("permission_mode") if isinstance(body, dict) else None
-    return settled if isinstance(settled, str) and settled else mode
+    if isinstance(settled, str) and settled:
+        return settled
+    if require_echo:
+        raise OmnigentError(
+            f"Could not switch to {mode} mode for session {session_id!r}: the runner "
+            "does not support switching this session's permission mode. Update Omnigent "
+            "on the host and try again.",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
+    return mode
 
 
 def _publish_child_status_to_parent(session_id: str, status: str) -> None:
@@ -14440,6 +14513,7 @@ __all__ = [
     "_child_session_current_task_status_from_cached_status",
     "_child_session_summary_from_conversation",
     "_claude_native_remember_host",
+    "_claude_sdk_permission_mode",
     "_claude_subagent_display_tool",
     "_clear_model_options_hold",
     "_client_supplied_hook_elicitation_id",

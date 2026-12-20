@@ -13151,7 +13151,7 @@ _APPROVE_FOR_ME = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
             id="antigravity",
         ),
         pytest.param("devin-native", None, ["--permission-mode", "smart"], "smart", id="devin"),
-        pytest.param(None, "read-only", _APPROVE_FOR_ME, None, id="harness-without-modes"),
+        pytest.param("codex", "read-only", _APPROVE_FOR_ME, None, id="harness-without-modes"),
     ],
 )
 async def test_session_snapshot_reports_its_permission_mode(
@@ -13780,12 +13780,13 @@ async def test_patch_permission_mode_rejects_non_claude_session(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    ``permission_mode`` is rejected for sessions that aren't claude-native.
+    ``permission_mode`` is rejected for sessions that don't run Claude Code or Devin.
 
-    Only Claude Code has the shift+tab cycle the switch drives, so accepting
-    the field elsewhere would persist a mode label no runner can honor.
+    Accepting the field elsewhere would persist a mode label no runner can honor.
     """
-    agent = await create_test_agent(client)
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "codex"}}
+    )
     session = await _create_session(client, agent["id"])
 
     resp = await client.patch(
@@ -13795,6 +13796,94 @@ async def test_patch_permission_mode_rejects_non_claude_session(
 
     assert resp.status_code == 400, resp.text
     assert "permission_mode is only supported" in resp.text
+
+
+_CLAUDE_SDK_EXECUTOR = {"type": "omnigent", "config": {"harness": "claude-sdk"}}
+
+
+@pytest.mark.parametrize(
+    ("runner_reply", "expected_status"),
+    [
+        pytest.param(httpx.Response(200, json={"permission_mode": "plan"}), 200, id="switched"),
+        # A runner from before claude-sdk switching ignores the event with a 204.
+        pytest.param(httpx.Response(204), 503, id="runner-too-old"),
+    ],
+)
+async def test_patch_permission_mode_switches_a_claude_sdk_session(
+    client: httpx.AsyncClient,
+    runner_reply: httpx.Response,
+    expected_status: int,
+) -> None:
+    """A claude-sdk session takes a switch its runner confirms; it has no launch args to pin."""
+    captured: list[_ForwardedEffort] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method != "POST":
+            return httpx.Response(204)
+        captured.append(_ForwardedEffort(url=str(request.url), body=json.loads(request.content)))
+        return runner_reply
+
+    async with _runtime_runner(_handler):
+        agent = await create_test_agent(client, executor=_CLAUDE_SDK_EXECUTOR)
+        session = await _create_session(client, agent["id"])
+        captured.clear()
+        resp = await client.patch(
+            f"/v1/sessions/{session['id']}", json={"permission_mode": "plan"}
+        )
+        snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
+
+    assert resp.status_code == expected_status, resp.text
+    assert [forward.body for forward in captured] == [
+        {"type": "permission_mode_change", "permission_mode": "plan"}
+    ]
+    assert snapshot["terminal_launch_args"] is None
+    if expected_status == 200:
+        assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == "plan"
+        assert snapshot["permission_mode"] == "plan"
+    else:
+        assert "does not support switching" in resp.text
+        assert "omnigent.claude_native.permission_mode" not in snapshot["labels"]
+        assert snapshot["permission_mode"] == "auto"
+
+
+@pytest.mark.parametrize("bad_mode", ["dontAsk", "bypassPermissions", "nonsense"])
+async def test_patch_permission_mode_rejects_launch_only_modes_for_claude_sdk(
+    client: httpx.AsyncClient,
+    bad_mode: str,
+) -> None:
+    """A claude-sdk session switches among the same modes a running Claude Code session can."""
+    agent = await create_test_agent(client, executor=_CLAUDE_SDK_EXECUTOR)
+    session = await _create_session(client, agent["id"])
+
+    resp = await client.patch(f"/v1/sessions/{session['id']}", json={"permission_mode": bad_mode})
+
+    assert resp.status_code == 400, resp.text
+    assert "permission_mode must be one of" in resp.text
+
+
+@pytest.mark.parametrize(
+    ("spec_mode", "expected"),
+    [
+        pytest.param(None, "auto", id="harness-default"),
+        pytest.param("default", "default", id="spec"),
+    ],
+)
+async def test_claude_sdk_snapshot_reports_its_launch_permission_mode(
+    client: httpx.AsyncClient,
+    spec_mode: str | None,
+    expected: str,
+) -> None:
+    """Before any switch, a claude-sdk session reports the mode its harness launches in."""
+    config: dict[str, Any] = {"harness": "claude-sdk"}
+    if spec_mode is not None:
+        config["permission_mode"] = spec_mode
+    agent = await create_test_agent(client, executor={"type": "omnigent", "config": config})
+    session = await _create_session(client, agent["id"])
+
+    snapshot = await client.get(f"/v1/sessions/{session['id']}")
+
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["permission_mode"] == expected
 
 
 async def test_patch_session_effort_forwards_only_when_value_changes(

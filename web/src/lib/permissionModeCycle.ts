@@ -85,13 +85,17 @@ export type PermissionChipKind = "claude" | "devin" | "codex";
 /**
  * The vocabulary of a session's permission chip, or null when its harness has
  * none. Same precedence as the main composer: Devin, then Claude, then Codex.
+ * A harness in *livePermissionModeHarnesses* (claude-sdk, from the server's
+ * ``live_permission_mode`` capability) runs Claude Code, so it gets Claude's.
  */
 export function permissionChipKind(
   session: Parameters<typeof modelPickerKindForConv>[0],
+  livePermissionModeHarnesses: ReadonlySet<string> = new Set(),
 ): PermissionChipKind | null {
   if (modelPickerKindForConv(session) === "devin") return "devin";
   if (isClaudeNativeSession(session)) return "claude";
   if (isCodexNativeSession(session)) return "codex";
+  if (session?.harness && livePermissionModeHarnesses.has(session.harness)) return "claude";
   return null;
 }
 

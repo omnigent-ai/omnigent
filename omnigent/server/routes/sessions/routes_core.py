@@ -5168,6 +5168,8 @@ def register_core_routes(
             requested_codex_collaboration_mode = body.collaboration_mode
         permission_mode_requested = "permission_mode" in body.model_fields_set
         requested_permission_mode: str | None = None
+        # claude-sdk applies the mode in its in-process client, not a terminal.
+        permission_mode_sdk = False
         if permission_mode_requested:
             if body.permission_mode is None:
                 raise OmnigentError(
@@ -5189,10 +5191,21 @@ def register_core_routes(
                 from omnigent.harnesses.devin_native.bridge import DEVIN_PERMISSION_MODES
 
                 allowed_permission_modes = DEVIN_PERMISSION_MODES
+            elif (
+                await asyncio.to_thread(
+                    _resolve_harness,
+                    conv_for_permission_mode,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                )
+                == "claude-sdk"
+            ):
+                permission_mode_sdk = True
+                allowed_permission_modes = tuple(_CLAUDE_NATIVE_PERMISSION_MODES)
             else:
                 raise OmnigentError(
-                    "permission_mode is only supported for claude-native and "
-                    "devin-native sessions",
+                    "permission_mode is only supported for claude-native, claude-sdk "
+                    "and devin-native sessions",
                     code=ErrorCode.INVALID_INPUT,
                 )
             if body.permission_mode not in allowed_permission_modes:
@@ -6114,6 +6127,7 @@ def register_core_routes(
                 session_id,
                 requested_permission_mode,
                 _mode_result,
+                require_echo=permission_mode_sdk,
             )
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
             # The launcher restores the mode from terminal_launch_args, not the
@@ -6122,10 +6136,14 @@ def register_core_routes(
             # (manual) for a session created without --permission-mode. Merge
             # against ``updated`` (the post-write row), not the pre-update
             # snapshot, so a combined PATCH that also set terminal_launch_args
-            # keeps those.
-            _merged_permission_args = _pin_claude_permission_launch_args(
-                updated.terminal_launch_args,
-                _confirmed_permission_mode,
+            # keeps those. claude-sdk has no launch args; its runner reads the label.
+            _merged_permission_args = (
+                updated.terminal_launch_args
+                if permission_mode_sdk
+                else _pin_claude_permission_launch_args(
+                    updated.terminal_launch_args,
+                    _confirmed_permission_mode,
+                )
             )
             if updated.terminal_launch_args != _merged_permission_args:
                 await asyncio.to_thread(

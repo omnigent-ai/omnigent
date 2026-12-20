@@ -1342,6 +1342,8 @@ class CreateResponseRequest(BaseModel):
     # Per-request LLM model override (distinct from ``model``, which
     # carries the agent name). See class docstring for semantics.
     model_override: str | None = None
+    # The session's switched Claude Code permission mode, e.g. "plan"; claude-sdk only.
+    permission_mode: str | None = None
     # Compaction strategy objects, e.g. [{"type": "compaction", ...}]
     context_management: list[dict[str, Any]] | None = None
     # Ignored fields — agent controls these; silently dropped.
@@ -2559,8 +2561,10 @@ class SessionResponse(BaseModel):
         harness's vocabulary, e.g. ``"auto"`` or ``"approve-for-me"`` (the
         names ``sys_session_create`` takes). Follows a switch made while it
         runs to a mode that keeps approval; a mode that skips approval shows
-        only when the session's launch settings select it. ``None`` when the
-        harness has no permission modes or the mode cannot be told.
+        only when the session's launch settings select it. A claude-sdk
+        session reports its switched mode, else its spec's, else ``"auto"``.
+        ``None`` when the harness has no permission modes or the mode cannot
+        be told.
     :param model_override: Per-session LLM model override,
         e.g. ``"claude-opus-4-7"``. ``None`` means no override is
         active (the agent's ``llm_model`` applies). Set via
@@ -2857,11 +2861,12 @@ class UpdateSessionRequest(BaseModel):
         running session to, e.g. ``"auto"``. Only the modes Claude Code's
         shift+tab cycle can reach are accepted (``default``,
         ``acceptEdits``, ``plan``, ``auto``) — ``dontAsk`` and
-        ``bypassPermissions`` are launch-only. Only valid for sessions
-        stamped with the claude-native wrapper label. Unlike the other
-        fields here the switch is applied by the live TUI, so a failure
-        to reach the mode is surfaced as an error rather than persisted.
-        Omitted leaves unchanged.
+        ``bypassPermissions`` are launch-only. Valid for claude-native,
+        claude-sdk and devin-native sessions (Devin takes its own modes).
+        Unlike the other fields here the switch is applied by the live
+        session, so a failure to reach the mode is surfaced as an error
+        rather than persisted. A claude-sdk session applies it from its
+        next turn. Omitted leaves unchanged.
     :param approval_mode: Codex-native approval mode to switch a running
         session to, one of ``"ask-for-approval"``, ``"approve-for-me"``,
         ``"full-access"``, ``"read-only"`` — Codex's own ``/permissions``

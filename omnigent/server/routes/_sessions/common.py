@@ -46,6 +46,10 @@ from omnigent.harness_plugins import (
     harness_capabilities,
 )
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
+from omnigent.native.permission_modes import (
+    CLAUDE_PERMISSION_MODE_LABEL_KEY,
+    CLAUDE_SWITCHABLE_PERMISSION_MODES,
+)
 from omnigent.runner.routing import RunnerRouter
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.launch_resolver import (
@@ -266,19 +270,17 @@ _EXTERNAL_CODEX_APPROVAL_MODE_CHANGE_TYPE: str = "external_codex_approval_mode_c
 _CODEX_NATIVE_COLLABORATION_MODES: frozenset[str] = frozenset({"default", "plan"})
 
 
-# Current permission mode of a live claude-native session.
+# Current permission mode of a live claude-native or claude-sdk session.
 # ``terminal_launch_args`` records only the launch mode, so this label is what
 # the web UI reads back after a reload.
-_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY = "omnigent.claude_native.permission_mode"
+_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY = CLAUDE_PERMISSION_MODE_LABEL_KEY
 
 
 # Permission modes switchable on a running session — the ones Claude
 # Code's shift+tab cycle can reach. Mirrors
 # ``claude_native_bridge.CYCLEABLE_PERMISSION_MODES``; ``dontAsk`` and
 # ``bypassPermissions`` are launch-only and rejected on PATCH.
-_CLAUDE_NATIVE_PERMISSION_MODES: frozenset[str] = frozenset(
-    {"default", "acceptEdits", "plan", "auto"}
-)
+_CLAUDE_NATIVE_PERMISSION_MODES: frozenset[str] = CLAUDE_SWITCHABLE_PERMISSION_MODES
 # Modes the forwarder can read off the pane footer. A session launched into
 # ``bypassPermissions`` or ``dontAsk`` reports it so the label and picker show
 # the real mode; neither is a PATCH target.

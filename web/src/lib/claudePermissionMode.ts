@@ -82,7 +82,8 @@ export function claudePermissionModeLabel(mode: string | null | undefined): stri
  * it cannot be determined.
  *
  * Prefers the label the server stamps after a confirmed switch, then the
- * launch flag. Returns `null` rather than assuming Claude's default: a
+ * launch flag, then the mode the server reports for the session (a claude-sdk
+ * session's spec mode). Returns `null` rather than assuming Claude's default: a
  * `permissions.defaultMode` in a settings file boots the session into a mode
  * that never appears in `terminal_launch_args`, so guessing "Manual" would
  * display a mode the session isn't in. Callers hide the picker on `null`.
@@ -92,6 +93,7 @@ export function claudePermissionModeFromSession(
     | {
         labels?: Record<string, string | null> | null;
         terminalLaunchArgs?: string[] | null;
+        permissionMode?: string | null;
       }
     | null
     | undefined,
@@ -101,5 +103,5 @@ export function claudePermissionModeFromSession(
   const args = session?.terminalLaunchArgs ?? [];
   const flagIndex = args.indexOf("--permission-mode");
   if (flagIndex >= 0 && flagIndex + 1 < args.length) return args[flagIndex + 1];
-  return null;
+  return session?.permissionMode || null;
 }
