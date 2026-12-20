@@ -3807,6 +3807,7 @@ async def _send_prompt(
             file_store=deps.file_store,
             artifact_store=deps.artifact_store,
             created_by=task.user_id or RESERVED_USER_LOCAL,
+            user_authored=False,
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
         )

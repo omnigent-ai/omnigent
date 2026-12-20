@@ -24,7 +24,7 @@ from omnigent.harnesses.codex_native import forwarder as codex_forwarder
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.native._native_post_delivery import post_external_session_status
-from omnigent.native.input_completion import observe
+from omnigent.runtime import pending_inputs
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._sessions.common import (
     _session_active_response_cache,
@@ -680,8 +680,8 @@ async def test_native_factory_writes_keep_the_opening_sender(
                     ),
                 )
 
-            async def status(value: str, turn: str) -> None:
-                if harness == "claude-native" and value == "running":
+            async def status(value: str, turn: str, *, pane: bool = False) -> None:
+                if pane or (harness == "claude-native" and value == "running"):
                     runner_app.state.session_resource_registry._session_status_publisher(
                         session_id, value
                     )
@@ -800,31 +800,21 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 )
                 assert not failed, events
                 assert [event["user_id"] for event in events["data"]] == [BOB, BOB], tool_headers
-                if harness == "claude-native":
-                    # A blocked Stop continues the same native response with the same author.
-                    await status("idle", "first")
-                    append_transcript(
-                        transcript, "user", "Stop hook feedback: continue", isMeta=True
-                    )
-                    await status("running", "first")
-                    await tool("ticket_comment", {"ticket_id": ticket["id"], "text": "Continued"})
-                    failed, events = await _call(
-                        client, agent, "ticket_events", ticket_id=ticket["id"]
-                    )
-                    assert not failed and events["data"][-1]["user_id"] == BOB, events
-                    append_transcript(transcript, "assistant", "Finished")
-                    observe(
-                        session_id,
-                        "claude_boundary",
-                        boundaries.candidate(
-                            str(transcript),
-                            claude_bridge._offset_after_last_main_reply(str(transcript)),
-                        ),
-                    )
-                await status("idle", "first")
+                assert tool_headers[-1].get("x-omnigent-turn-item-id"), tool_headers
+                previous_response = _session_active_response_cache[session_id]
+                await status("idle", "first", pane=True)
                 assert session_id not in _session_active_response_cache
                 assert session_id not in _session_response_opener_cache
-                await relay_events()
+                await status("running", "unsubmitted", pane=True)
+                await tool(
+                    "ticket_comment", {"ticket_id": ticket["id"], "text": "Unsubmitted wake"}
+                )
+                failed, events = await _call(
+                    client, agent, "ticket_events", ticket_id=ticket["id"]
+                )
+                assert not failed and events["data"][-1]["user_id"] == ALICE, events
+                assert _session_active_response_cache[session_id] != previous_response
+                await status("idle", "unsubmitted", pane=True)
                 await send("Ticket notification from another person", None, "second")
                 await mirror("Ticket notification from another person", "second")
                 notification = await tool("ticket_create", {"title": "Early notification write"})
@@ -896,6 +886,18 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 assert not any(
                     event.get("type") == "response.completed" for event in terminal_events
                 ), terminal_events
+                await send("Unverified person input", BOB, "fourth")
+                await status("running", "fourth")
+                pending_inputs.mark_uncertain(session_id)
+                await mirror("Unverified person input", "fourth")
+                await tool(
+                    "ticket_comment", {"ticket_id": ticket["id"], "text": "Unverified receipt"}
+                )
+                failed, events = await _call(
+                    client, agent, "ticket_events", ticket_id=ticket["id"]
+                )
+                assert not failed and events["data"][-1]["user_id"] == BOB, events
+                assert tool_headers[-1] == {}, tool_headers
             finally:
                 await runner.delete(f"/v1/sessions/{session_id}")
                 _relinquish_session_live_state(session_id)

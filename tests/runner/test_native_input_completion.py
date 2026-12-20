@@ -49,10 +49,6 @@ async def test_native_opener_waits_for_its_receipt_and_survives_steering():
     openers.observe("session", "native_receipt", receipt)
     context = await waiting
     assert context is not None and context.opening_item_id == "a" * 32
-    assert openers.pane_status("session", "idle") == "codex_first"
-    assert await openers.context("session") is None
-    assert openers.pane_status("session", "running") == "codex_first"
-    assert await openers.context("session") == context
     openers.observe("session", "codex_end", {"response_id": "codex_earlier", "status": "idle"})
     assert await openers.context("session") == context
     openers.observe("session", "codex_end", {"response_id": "codex_first", "status": "idle"})
@@ -114,26 +110,20 @@ async def test_native_opener_waits_for_an_in_flight_native_status(response_id):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("response_id", ["native-first", None])
-async def test_native_opener_does_not_adopt_a_message_in_an_unattributed_turn(response_id):
+async def test_native_opener_submitted_input_replaces_a_pane_placeholder():
     openers = NativeTurnOpeners()
-    openers.observe("session", "native_status", {"status": "running", "response_id": response_id})
-    content = [{"type": "input_text", "text": "Steer an existing turn"}]
-    openers.submit("session", "delivery", {"content": content})
-    assert (
-        openers.receipt_headers("session", {"content": content, "response_id": "native-first"})
-        == {}
-    )
-    openers.observe(
-        "session",
-        "native_receipt",
-        {
-            "content": content,
-            "response_id": "native-first",
-            "persisted_item_id": "a" * 32,
-        },
-    )
-    assert await openers.context("session") is None
+    openers.pane_status("session", "running")
+    content = [{"type": "input_text", "text": "Open the submitted turn"}]
+    openers.submit("session", "delivery", {"content": content, "user_authored": True})
+    response_id = openers.pane_status("session", "running")
+    receipt = {"content": content, "response_id": response_id, "persisted_item_id": "a" * 32}
+    assert openers.receipt_headers("session", receipt) == {"X-Omnigent-Turn-Id": response_id}
+    openers.observe("session", "native_receipt", receipt)
+    context = await openers.context("session")
+    assert context is not None and context.opening_item_id == "a" * 32
+    openers.pane_status("session", "idle")
+    assert openers.pane_status("session", "running") != response_id
+    assert await openers.context("session") is None and openers.owner_fallback("session")
 
 
 @pytest.mark.asyncio

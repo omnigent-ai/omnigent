@@ -8743,6 +8743,7 @@ async def _forward_native_terminal_message(
     factory_capped_input: bool = False,
     name_sender: bool = False,
     sender: str | None = None,
+    user_authored: bool = False,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8771,6 +8772,7 @@ async def _forward_native_terminal_message(
     :param native_shell_authorized: Owner authorization for this shell delivery.
     :param name_sender: Add the sender beside the typed text, for Claude Code only.
     :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
+    :param user_authored: Trusted dispatch provenance, independent of the stored sender.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -8783,6 +8785,7 @@ async def _forward_native_terminal_message(
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
+    event["user_authored"] = user_authored
     if factory_capped_input:
         event["factory_capped_input"] = True
     if name_sender and isinstance(event.get("content"), list):
@@ -10417,6 +10420,7 @@ async def _dispatch_session_event_to_runner_impl(
     native_terminal: _NativeTerminalCheck | None = None,
     factory: FactoryRuntime | None = None,
     sender_context: bool = False,
+    user_authored: bool = True,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10632,6 +10636,11 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id, conversation=conv
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+        user_authored = (
+            user_authored
+            and created_by is not None
+            and (startup_input is None or startup_input.user_authored)
+        )
         pending_id: str | None = (
             pending_inputs.record(
                 session_id,
@@ -10788,7 +10797,7 @@ async def _dispatch_session_event_to_runner_impl(
                 and await asyncio.to_thread(factory.session_events_open, conv.project_id)
             ):
                 await _record_turn_actor(conversation_store, session_id, created_by)
-                if pending_id is not None and startup_input is None:
+                if pending_id is not None and startup_input is None and user_authored:
                     pending_inputs.mark_opener_eligible(session_id, pending_id)
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
@@ -10808,6 +10817,7 @@ async def _dispatch_session_event_to_runner_impl(
                 agent_revision=agent_revision,
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
+                user_authored=user_authored,
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None

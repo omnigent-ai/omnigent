@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runner.proxy_mcp_manager import McpTurnContext
@@ -23,6 +24,7 @@ from omnigent.runtime.pending_inputs import (
 class _OpeningInput:
     content: list[dict[str, Any]]
     response_id: str
+    user_authored: bool = False
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     item_id: str | None = None
     native_response_id: str | None = None
@@ -61,15 +63,26 @@ class NativeTurnOpeners:
         content = body.get("content")
         if not isinstance(content, list):
             return
-        submitted = _OpeningInput(copy.deepcopy(content), response_id)
+        submitted = _OpeningInput(
+            copy.deepcopy(content),
+            response_id,
+            user_authored=body.get("user_authored", True) is True,
+        )
         self._submitted.setdefault(session_id, deque(maxlen=16)).append(submitted)
         current = self._turns.get(session_id)
-        if current is None or current.ended:
+        if current is None or current.ended or (not current.content and current.item_id is None):
             self._turns[session_id] = submitted
 
     def pane_status(self, session_id: str, status: str) -> str | None:
         """Bind a pane edge to its submitted turn, independently of receipt headers."""
         current = self._turns.get(session_id)
+        if status in {"running", "waiting"} and (current is None or current.ended):
+            self.forget(session_id)
+            response_id = f"native_{uuid4().hex}"
+            self.observe(
+                session_id, "native_status", {"status": status, "response_id": response_id}
+            )
+            return response_id
         response_id = (
             current.native_response_id or f"native_{current.response_id}"
             if current is not None and current.response_id
@@ -77,6 +90,11 @@ class NativeTurnOpeners:
         )
         self.observe(session_id, "native_status", {"status": status, "response_id": response_id})
         return response_id
+
+    def owner_fallback(self, session_id: str) -> bool:
+        """Keep person-started inputs on their recorded actor when proof is unavailable."""
+        current = self._turns.get(session_id)
+        return current is None or current.ended or not current.user_authored
 
     def accept(self, session_id: str, response_id: str) -> None:
         current = self._turns.get(session_id)
@@ -115,7 +133,12 @@ class NativeTurnOpeners:
     def receipt_headers(self, session_id: str, evidence: Mapping[str, object]) -> dict[str, str]:
         current = self._receipt_input(session_id, evidence)
         response_id = evidence.get("response_id")
-        if current is None or current.item_id is not None or not isinstance(response_id, str):
+        if (
+            current is None
+            or not current.user_authored
+            or current.item_id is not None
+            or not isinstance(response_id, str)
+        ):
             return {}
         return {"X-Omnigent-Turn-Id": current.native_response_id or response_id}
 

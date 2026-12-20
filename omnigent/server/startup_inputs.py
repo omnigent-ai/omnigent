@@ -300,6 +300,8 @@ class StartupInputContext:
     factory_source_session_id: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
+    # Automation can record a sender without being a person's input.
+    user_authored: bool = True
 
     async def is_disconnected(self) -> bool:
         return False
@@ -1720,6 +1722,7 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                user_authored=not (options and (options.automatic or options.scheduled_run)),
             )
             event = SessionEventInput(
                 type=item.type,
