@@ -1,11 +1,15 @@
 """Personal project ordering through the sidebar and persisted API."""
 
-import re
 import uuid
 
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
+
+from tests.e2e_ui.sessions._sidebar_helpers import (
+    wait_for_sidebar_collapse,
+    wait_for_sidebar_peek,
+)
 
 
 def test_drag_project_order_persists_and_resets(
@@ -27,12 +31,11 @@ def test_drag_project_order_persists_and_resets(
             group.click()
         header = page.locator('button[data-slot="context-menu-trigger"]').filter(has_text=names[2])
         header.hover()
-        # A normal click and Enter keep their expand/collapse behavior.
-        header.click()
+        header.locator("[data-section-toggle]").first.click()
         expect(header).to_have_attribute("aria-expanded", "true")
-        header.press("Enter")
+        header.press("ArrowLeft")
         expect(header).to_have_attribute("aria-expanded", "false")
-        header.click()
+        header.press("ArrowRight")
         expect(header).to_have_attribute("aria-expanded", "true")
         expect(page.locator(".lucide-grip-vertical")).to_have_count(0)
         source = page.get_by_role("button", name=names[2], exact=True)
@@ -65,6 +68,11 @@ def test_drag_project_order_persists_and_resets(
         keyboard_header.focus()
         keyboard_header.press("Space")
         expect(keyboard_header).to_have_attribute("aria-pressed", "true")
+        # dnd-kit's KeyboardSensor attaches its keydown listener inside setTimeout(0)
+        # after setting aria-pressed; yield a macrotask and frame before ArrowDown.
+        page.evaluate(
+            "() => new Promise((r) => setTimeout(() => requestAnimationFrame(() => r(null)), 0))"
+        )
         keyboard_header.press("ArrowDown")
         expect(page.get_by_test_id("project-order-insertion")).to_be_visible()
         with page.expect_response(
@@ -167,7 +175,7 @@ def test_project_drag_preview_keeps_grab_offset(
         expanded_names = [names[0], names[2], names[3]]
         for name in expanded_names:
             header = page.get_by_role("button", name=name, exact=True)
-            header.click()
+            header.locator("[data-section-toggle]").first.click()
             expect(header).to_have_attribute("aria-expanded", "true")
             # Folder loading placeholders have a different height from empty rows.
             expect(
@@ -177,10 +185,9 @@ def test_project_drag_preview_keeps_grab_offset(
             ).to_be_visible()
         if peek:
             page.get_by_role("button", name="Close sidebar", exact=True).click()
+            wait_for_sidebar_collapse(page)
             page.get_by_role("button", name="Open sidebar", exact=True).hover()
-            expect(page.locator("aside.conversations-sidebar")).to_have_class(
-                re.compile("is-peek")
-            )
+            wait_for_sidebar_peek(page)
         source = page.get_by_role("button", name=names[-1], exact=True)
         source.click(trial=True)
         box = source.bounding_box()
@@ -267,15 +274,14 @@ def test_filed_session_drag_preview_keeps_grab_offset(
         for name in names:
             header = page.get_by_role("button", name=name, exact=True)
             if header.get_attribute("aria-expanded") == "false":
-                header.click()
+                header.locator("[data-section-toggle]").first.click()
         source = page.get_by_role("link", name=title, exact=True)
         expect(source).to_be_visible()
         if peek:
             page.get_by_role("button", name="Close sidebar", exact=True).click()
+            wait_for_sidebar_collapse(page)
             page.get_by_role("button", name="Open sidebar", exact=True).hover()
-            aside = page.locator("aside.conversations-sidebar")
-            expect(aside).to_have_class(re.compile("is-peek"))
-            expect(aside).to_have_css("pointer-events", "auto")
+            wait_for_sidebar_peek(page)
         box = source.locator("xpath=ancestor::li[1]").bounding_box()
         assert box is not None
         grab_x = box["x"] + box["width"] - 80
