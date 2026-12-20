@@ -21,6 +21,7 @@ router is the supported equivalent; ``include_router`` preserves it.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 
 from fastapi.routing import APIRoute
@@ -29,12 +30,18 @@ from starlette.middleware.gzip import GZipResponder
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
+
 # Bodies below this gain nothing from gzip once the header overhead and the
 # CPU are accounted for. Matches the web-ui mount's threshold.
 GZIP_MINIMUM_SIZE = 1024
 # Level 4 reaches the same ratio as the default 9 on JSON and source text
 # (measured ~330x on a 1 MB source file) for roughly half the CPU.
 GZIP_COMPRESSLEVEL = 4
+# A body this large (a whole file read inline) is compressed in a worker thread:
+# at the 10 MiB read cap gzip takes the event loop for over 100 ms, and zlib
+# releases the GIL while it works. Smaller bodies aren't worth the thread hop.
+OFF_LOOP_MIN_BYTES = 256 * 1024
 # ``request.state`` key a handler sets to opt its own response out of gzip.
 # See :func:`skip_gzip`.
 SKIP_GZIP_STATE_KEY = "skip_gzip"
@@ -56,8 +63,9 @@ def skip_gzip(request: Request) -> None:
     dependency on where the producer places the field).
 
     Sets a flag on ``request.state``, which is backed by ``scope["state"]``, so
-    :class:`GZipFileContentRoute` reads it back at send time. Response body,
-    headers, status, and OpenAPI are all unaffected.
+    :class:`GZipFileContentRoute` reads it back when the response starts; call
+    it before returning the response. Response body, headers, status, and
+    OpenAPI are all unaffected.
 
     :param request: The active request.
     :returns: None.
@@ -96,19 +104,16 @@ class _StateAwareGZipResponder(GZipResponder):
     """
     Gzip responder that honours a handler's :func:`skip_gzip` opt-out.
 
-    The flag can only be read at send time: the handler sets it while running,
-    which is after ``handle`` dispatches but before the response body is
-    emitted. Reuses Starlette's own ``content_type_is_excluded`` opt-out — the
-    flag it already sets for ``text/event-stream`` — so an excluded response
-    takes the library's untouched pass-through path rather than a parallel one
-    here.
+    The handler sets the flag before response headers are sent. This responder
+    reads it on ``http.response.start`` and passes the start and every body
+    message through unchanged, so Starlette's buffered start is never stranded.
 
     :param app: The wrapped ASGI app (the route's own ``handle``).
     :param minimum_size: Minimum body size to compress, e.g. ``1024``.
     :param compresslevel: gzip level passed through to Starlette.
     :param state: The request's ``scope["state"]`` dict — the same mapping
-        ``request.state`` writes to, so the handler's later opt-out is visible
-        through this reference.
+        ``request.state`` writes to, so the handler's opt-out is visible when
+        the response starts.
     """
 
     def __init__(
@@ -120,23 +125,52 @@ class _StateAwareGZipResponder(GZipResponder):
     ) -> None:
         super().__init__(app, minimum_size, compresslevel=compresslevel)
         self._state = state
+        self._skip = False
+        self._precompressed: bytes | None = None
 
     async def send_with_compression(self, message: Message) -> None:
         """
-        Widen Starlette's exclusion set when the handler opted out.
+        Pass an opted-out response through from its start message.
+
+        A large single-message body is compressed in a worker thread first, by
+        this responder's own compressor, so Starlette's standard-response path
+        sends the same bytes and headers it would have built on the loop.
 
         :param message: The outgoing ASGI message.
         :returns: None.
         """
+        if message["type"] == "http.response.start" and self._state.get(SKIP_GZIP_STATE_KEY):
+            self._skip = True
+        if self._skip:
+            await self.send(message)
+            return
+        body = message.get("body", b"")
         if (
             message["type"] == "http.response.body"
             and not self.started
-            and self._state.get(SKIP_GZIP_STATE_KEY)
+            and not message.get("more_body", False)
+            and len(body) >= OFF_LOOP_MIN_BYTES
+            and not (self.content_encoding_set or self.content_type_is_excluded)
         ):
-            # Starlette reads this flag on the first body message, then emits
-            # the start message it buffered — untouched.
-            self.content_type_is_excluded = True
+            # Joined: a cancelled request still waits for the compressor before
+            # the responder closes the gzip file around it.
+            self._precompressed = await to_thread_joined(
+                functools.partial(super().apply_compression, body, more_body=False)
+            )
         await super().send_with_compression(message)
+
+    def apply_compression(self, body: bytes, *, more_body: bool) -> bytes:
+        """
+        Return the body compressed in a worker, if any, else compress it here.
+
+        :param body: The body chunk to compress.
+        :param more_body: Whether more body messages follow.
+        :returns: The compressed bytes.
+        """
+        precompressed, self._precompressed = self._precompressed, None
+        if precompressed is not None:
+            return precompressed
+        return super().apply_compression(body, more_body=more_body)
 
 
 class GZipFileContentRoute(APIRoute):
@@ -193,6 +227,7 @@ class GZipFileContentRoute(APIRoute):
 __all__ = [
     "GZIP_COMPRESSLEVEL",
     "GZIP_MINIMUM_SIZE",
+    "OFF_LOOP_MIN_BYTES",
     "SKIP_GZIP_STATE_KEY",
     "GZipFileContentRoute",
     "skip_gzip",

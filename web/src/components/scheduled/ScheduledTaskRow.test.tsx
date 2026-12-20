@@ -1,14 +1,19 @@
 // Tests for ScheduledTaskRow: the server-sourced next-run text and the ⋯ menu
-// actions (Run now / Pause-Resume / Edit / Delete) dispatching their callbacks.
+// actions (Run now / Pause-Resume / Edit / Share / Clone / Delete) dispatching their callbacks.
 //
 // The row is fully props-driven, so these render it directly with a built task
 // object — no hook mocking needed. The ⋯ menu is a Radix dropdown; opening it
 // uses pointerDown on the trigger (matching the TasksPage tests).
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { factoryKeys } from "@/lib/factoryApi";
+import factorySlackManager from "./__fixtures__/factorySlackManager.json";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ScheduledTaskRow } from "./ScheduledTaskRow";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type * as RoutingModule from "@/lib/routing";
@@ -37,6 +42,7 @@ function task(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
     modelOverride: null,
     reasoningEffort: null,
     permissionMode: null,
+    mcpServices: [],
     sessionMode: "new",
     sessionId: null,
     workspace: null,
@@ -60,7 +66,11 @@ const NOW = new Date("2026-03-10T12:00:00Z");
 function renderRow(
   t: ScheduledTask,
   handlers: Partial<Parameters<typeof ScheduledTaskRow>[0]> = {},
-  { detailPage = false }: { detailPage?: boolean } = {},
+  {
+    detailPage = false,
+    factory = false,
+    watcherBindingCached = true,
+  }: { detailPage?: boolean; factory?: boolean; watcherBindingCached?: boolean } = {},
 ) {
   const props = {
     task: t,
@@ -72,17 +82,27 @@ function renderRow(
     busy: false,
     ...handlers,
   };
+  const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  if (watcherBindingCached)
+    queryClient.setQueryData(
+      [...factoryKeys.slackLinks("1".repeat(32)), "watchers"],
+      [{ id: "2".repeat(32), manager_task_id: t.id, desired_state: "active" }],
+    );
   render(
-    <CapabilitiesProvider
-      info={{
-        ...FALLBACK_SERVER_INFO,
-        features: { automations_v2: detailPage },
-      }}
-    >
-      <MemoryRouter>
-        <ScheduledTaskRow {...props} />
-      </MemoryRouter>
-    </CapabilitiesProvider>,
+    <QueryClientProvider client={queryClient}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { automations_v2: detailPage, factory },
+        }}
+      >
+        <MemoryRouter>
+          <TooltipProvider>
+            <ScheduledTaskRow {...props} />
+          </TooltipProvider>
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
   );
   return props;
 }
@@ -130,9 +150,133 @@ describe("⋯ menu actions", () => {
     expect(onRunNow).toHaveBeenCalledWith(t);
   });
 
+  it("offers Share only when the page passes onShare, and dispatches it", () => {
+    const onShare = vi.fn();
+    const t = task();
+    renderRow(t, { onShare });
+    fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Share" }));
+    expect(onShare).toHaveBeenCalledWith(t);
+
+    cleanup();
+    renderRow(t);
+    fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    expect(screen.getByTestId("task-edit")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-share")).toBeNull();
+  });
+
+  // The page passes the reason, e.g. for a legacy automation.
+  it.each([
+    ["⋯ menu", () => fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 })],
+    ["right-click menu", () => fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"))],
+  ])("shows Share disabled with its reason in the %s, without dispatching", async (_, open) => {
+    const onShare = vi.fn();
+    const reason = "This is a legacy automation. Recreate it to share it.";
+    renderRow(task(), { onShare, shareDisabledReason: reason });
+    open();
+    const share = screen.getByRole("menuitem", { name: "Share" });
+    expect(share).toHaveAttribute("aria-disabled", "true");
+    fireEvent.focus(share);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(reason);
+    fireEvent.click(share);
+    expect(onShare).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["⋯ menu", () => fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 })],
+    ["right-click menu", () => fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"))],
+  ])("offers Clone in the %s only when the page passes onClone", (_label, open) => {
+    const onClone = vi.fn();
+    const t = task();
+    renderRow(t, { onClone });
+    open();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Clone" }));
+    expect(onClone).toHaveBeenCalledWith(t);
+
+    cleanup();
+    renderRow(t);
+    open();
+    expect(screen.getByTestId("task-edit")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-clone")).toBeNull();
+  });
+
+  it.each([
+    ["⋯ menu", () => fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 })],
+    ["right-click menu", () => fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"))],
+  ])("leaves Delete out of the %s when the page passes no onDelete", (_label, open) => {
+    renderRow(task(), { onDelete: undefined });
+    open();
+    expect(screen.getByTestId("task-run-now")).toBeInTheDocument();
+    expect(screen.getByTestId("task-edit")).toBeInTheDocument();
+    expect(screen.getByTestId("task-pause-toggle")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-delete")).toBeNull();
+  });
+
+  it("offers neither menu when the page hides the row's actions", () => {
+    renderRow(task(), { hideActions: true });
+    expect(screen.queryByTestId("task-row-menu")).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it("disables the menu trigger while the row is busy", () => {
     renderRow(task(), { busy: true });
     expect(screen.getByTestId("task-row-menu")).toBeDisabled();
+  });
+});
+
+describe("an automation shared with the viewer", () => {
+  const shared = (overrides: Partial<ScheduledTask> = {}) =>
+    task({
+      ownerUserId: "alice@example.com",
+      viewerRole: "viewer",
+      ownerDisplayName: "Alice",
+      ...overrides,
+    });
+  const ACTIONS = [
+    "task-run-now",
+    "task-edit",
+    "task-share",
+    "task-clone",
+    "task-pause-toggle",
+    "task-delete",
+  ];
+
+  it("names the owner before the schedule", () => {
+    renderRow(shared({ ownerDisplayName: null }));
+    expect(screen.getByTestId("task-schedule-line").textContent).toMatch(
+      /^Shared by alice@example\.com · Weekdays/,
+    );
+    cleanup();
+    renderRow(task({ ownerUserId: "alice@example.com" }));
+    expect(screen.queryByTestId("task-owner")).toBeNull();
+  });
+
+  it.each([
+    ["⋯ menu", () => fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 })],
+    ["right-click menu", () => fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"))],
+  ])("shows every action disabled in the %s, saying only the owner can", async (_l, open) => {
+    const handlers = {
+      onEdit: vi.fn(),
+      onPauseToggle: vi.fn(),
+      onRunNow: vi.fn(),
+      onDelete: vi.fn(),
+      onShare: vi.fn(),
+      onClone: vi.fn(),
+    };
+    renderRow(shared({ state: "paused" }), handlers);
+    open();
+    for (const testId of ACTIONS) {
+      const item = screen.getByTestId(testId);
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(item);
+    }
+    expect(screen.getByTestId("task-pause-toggle")).toHaveTextContent("Resume");
+    for (const handler of Object.values(handlers)) expect(handler).not.toHaveBeenCalled();
+    fireEvent.focus(screen.getByTestId("task-delete").parentElement!);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Only the automation's owner can delete it.",
+    );
   });
 });
 
@@ -203,19 +347,21 @@ it.each(["continue", "new"] as const)(
     renderRow(
       task({
         prompt: "This automation watches Slack and starts one Omnigent session",
+        rrule: "FREQ=MINUTELY;INTERVAL=10",
         sessionMode,
         nextRunAt: "2026-03-10T14:00:00Z",
       }),
     );
     fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
     expect(await screen.findByTestId("task-edit")).toBeInTheDocument();
+    const scheduleLine = screen.getByTestId("task-schedule-line");
     if (sessionMode === "continue") {
-      expect(screen.getByTestId("task-schedule-line")).toHaveTextContent(
-        "Runs when new items match",
-      );
+      expect(scheduleLine).toHaveTextContent("Runs when new items match");
+      expect(scheduleLine).not.toHaveTextContent("Every 10 minutes");
       expect(screen.queryByTestId("task-next-run")).not.toBeInTheDocument();
       expect(screen.queryByTestId("task-run-now")).not.toBeInTheDocument();
     } else {
+      expect(scheduleLine).toHaveTextContent("Every 10 minutes");
       expect(screen.getByTestId("task-next-run")).toBeInTheDocument();
       expect(screen.getByTestId("task-run-now")).toBeInTheDocument();
     }
@@ -247,4 +393,129 @@ describe("right-click context menu", () => {
     fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
     expect(screen.queryByTestId("task-run-now")).toBeNull();
   });
+});
+
+describe("Factory watcher restrictions", () => {
+  it.each(
+    (["dropdown", "context"] as const).flatMap((menu) =>
+      (
+        [
+          ["task-edit", 1, "onEdit"],
+          ["task-delete", 3, "onDelete"],
+          ["task-pause-toggle", 2, "onPauseToggle"],
+        ] as const
+      ).map(([control, arrowSteps, handler]) => ({ menu, control, arrowSteps, handler })),
+    ),
+  )(
+    "keeps focus on $control in the $menu menu when the binding resolves as unbound",
+    async ({ menu, control, arrowSteps, handler }) => {
+      const user = userEvent.setup();
+      let resolveBinding!: (response: Response) => void;
+      const bindingResponse = new Promise<Response>((resolve) => {
+        resolveBinding = resolve;
+      });
+      const fetchBinding = vi.spyOn(globalThis, "fetch").mockReturnValue(bindingResponse);
+      onTestFinished(() => fetchBinding.mockRestore());
+      const props = renderRow(
+        task({ prompt: factorySlackManager.prompt }),
+        {},
+        { factory: true, watcherBindingCached: false },
+      );
+      if (menu === "dropdown")
+        fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+      else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+      const item = screen.getByTestId(control);
+      await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps));
+      expect(item).toHaveFocus();
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByRole("tooltip")).toBeVisible();
+      await user.keyboard("{Enter}");
+      expect(props[handler]).not.toHaveBeenCalled();
+      await act(async () => {
+        resolveBinding(new Response(JSON.stringify({ data: [], next_cursor: null })));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId(control)).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      expect(screen.getByTestId(control)).toHaveFocus();
+      expect(screen.getByTestId(control)).toBe(item);
+      expect(screen.queryByRole("tooltip")).toBeNull();
+      expect(screen.getByTestId(control)).not.toHaveAttribute("aria-describedby");
+      await user.keyboard("{Enter}");
+      expect(props[handler]).toHaveBeenCalledExactlyOnceWith(props.task);
+    },
+  );
+
+  it.each(
+    (
+      [
+        ["active", "task-edit", 2, ["hover", "focus", "click"]],
+        ["active", "task-delete", 4, ["focus", "click"]],
+        ["active", "task-pause-toggle", 3, ["focus"]],
+        ["paused", "task-pause-toggle", 3, ["hover", "focus", "click"]],
+      ] as const
+    ).flatMap(([state, control, arrowSteps, interactions]) =>
+      (["dropdown", "context"] as const).flatMap((menu) =>
+        interactions.map((interaction) => ({
+          state,
+          menu,
+          control,
+          interaction,
+          arrowSteps,
+        })),
+      ),
+    ),
+  )(
+    "explains $control by $interaction in the $menu menu when $state",
+    async ({ state, menu, control, interaction, arrowSteps }) => {
+      const user = userEvent.setup({ skipHover: true });
+      const props = renderRow(
+        task({ prompt: factorySlackManager.prompt, state }),
+        {},
+        { factory: true },
+      );
+      if (menu === "dropdown")
+        fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+      else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+      const item = screen.getByTestId(control);
+      if (state === "paused") expect(item).toHaveTextContent("Resume");
+      if (interaction === "hover") await user.hover(item.parentElement!);
+      else if (interaction === "click") await user.click(item);
+      else {
+        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps));
+        expect(item).toHaveFocus();
+        expect(screen.getByRole("tooltip")).toBeVisible();
+        await user.keyboard("{Enter} ");
+      }
+      expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
+        "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
+      );
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(item);
+      expect(props.onEdit).not.toHaveBeenCalled();
+      expect(props.onDelete).not.toHaveBeenCalled();
+      expect(props.onPauseToggle).not.toHaveBeenCalled();
+      if (interaction === "focus") {
+        cleanup();
+        const ordinary = renderRow(task({ state }), {}, { factory: true });
+        if (menu === "dropdown")
+          fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+        else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+        const enabled = screen.getByTestId(control);
+        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps - 1));
+        expect(enabled).toHaveFocus();
+        expect(enabled).not.toHaveAttribute("aria-disabled", "true");
+        await user.hover(enabled);
+        expect(screen.queryByRole("tooltip")).toBeNull();
+        fireEvent.click(enabled);
+        const handler =
+          control === "task-edit"
+            ? ordinary.onEdit
+            : control === "task-delete"
+              ? ordinary.onDelete
+              : ordinary.onPauseToggle;
+        expect(handler).toHaveBeenCalled();
+      }
+    },
+  );
 });
