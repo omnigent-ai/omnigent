@@ -2090,12 +2090,14 @@ class _SessionLookupServerClient(NullServerClient):
 async def test_reconnect_tears_down_only_sessions_the_server_reports_deleted(
     tmp_path: Path,
 ) -> None:
-    """A reconnect stops forwarders and terminals of sessions deleted while the tunnel was down.
+    """A reconnect stops forwarders, native servers and terminals of sessions deleted offline.
 
     Only an explicit session-not-found answer counts as deleted; a live session,
     an outage, an unknown route, or an unanswered lookup keeps everything running.
+    At most eight sessions are torn down at once.
     """
     from omnigent.runner import create_runner_app
+    from omnigent.runner.native import orchestration
     from omnigent.terminals.registry import TerminalRegistry
     from tests.runner.helpers import make_test_terminal_instance
 
@@ -2119,6 +2121,21 @@ async def test_reconnect_tears_down_only_sessions_the_server_reports_deleted(
         "5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d": httpx.ConnectError("tunnel down", request=request),
     }
     deleted_ids = {"0b9c1e5d3f2a4c6e8a1b3d5f7e9c2a4b", "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"}
+    closing = {"now": 0, "peak": 0}
+
+    class _NativeServer:
+        closed = False
+
+        async def close(self) -> None:
+            closing["now"] += 1
+            closing["peak"] = max(closing["peak"], closing["now"])
+            await asyncio.sleep(0.05)
+            closing["now"] -= 1
+            self.closed = True
+
+    codex_servers = {f"codex-only-{index}": _NativeServer() for index in range(5)}
+    opencode_servers = {f"opencode-only-{index}": _NativeServer() for index in range(5)}
+    backend_only = {**codex_servers, **opencode_servers}
     terminal_session_id = "0b9c1e5d3f2a4c6e8a1b3d5f7e9c2a4b"
     kept_terminal_session_id = "3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b"
     terminals = TerminalRegistry()
@@ -2134,9 +2151,18 @@ async def test_reconnect_tears_down_only_sessions_the_server_reports_deleted(
         session_id: asyncio.create_task(asyncio.Event().wait(), name=f"forwarder-{session_id}")
         for session_id in lookups
     }
+    lookups.update(
+        (
+            session_id,
+            httpx.Response(404, request=request, json={"error": {"message": "Session not found"}}),
+        )
+        for session_id in backend_only
+    )
     try:
         for session_id, forwarder in forwarders.items():
             runner_app_mod._register_auto_forwarder_task(session_id, forwarder)
+        orchestration._AUTO_CODEX_APP_SERVERS.update(codex_servers)  # type: ignore[arg-type]
+        orchestration._AUTO_OPENCODE_SERVERS.update(opencode_servers)  # type: ignore[arg-type]
         await asyncio.sleep(0)
 
         await app.state.catch_up_scan()
@@ -2145,9 +2171,16 @@ async def test_reconnect_tears_down_only_sessions_the_server_reports_deleted(
         assert stopped == deleted_ids
         assert deleted_ids.isdisjoint(runner_app_mod._AUTO_FORWARDER_TASKS)
         assert terminals.active_conversation_ids() == [kept_terminal_session_id]
+        assert all(server.closed for server in backend_only.values())
+        assert backend_only.keys().isdisjoint(orchestration._AUTO_CODEX_APP_SERVERS)
+        assert backend_only.keys().isdisjoint(orchestration._AUTO_OPENCODE_SERVERS)
+        assert closing["peak"] <= 8
     finally:
         for session_id, forwarder in forwarders.items():
             forwarder.cancel()
             runner_app_mod._AUTO_FORWARDER_TASKS.pop(session_id, None)
+        for session_id in backend_only:
+            orchestration._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+            orchestration._AUTO_OPENCODE_SERVERS.pop(session_id, None)
         await asyncio.gather(*forwarders.values(), return_exceptions=True)
         terminals._by_conversation.clear()

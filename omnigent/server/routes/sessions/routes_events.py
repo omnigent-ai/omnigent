@@ -1016,8 +1016,8 @@ async def _delete_session_on_runner(session_id: str, runner_client: httpx.AsyncC
     try:
         # Allow initialization, forwarder, and resource cleanup to finish.
         await runner_client.delete(f"/v1/sessions/{session_id}", timeout=60.0)
-    except (httpx.HTTPError, ConnectionError):
-        _logger.warning("Runner cleanup failed for %s, falling back", session_id)
+    except (httpx.HTTPError, ConnectionError) as exc:
+        _logger.warning("Runner cleanup failed for %s: %s", session_id, exc)
 
 
 async def _descendant_runner_client(

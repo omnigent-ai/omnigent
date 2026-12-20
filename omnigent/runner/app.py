@@ -277,8 +277,8 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
 _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
-# Session lookups in flight at once when a reconnect checks for deletions it missed.
-_DELETED_SESSION_PROBE_CONCURRENCY = 8
+# Sessions a reconnect looks up and tears down at once when checking for deletions it missed.
+_DELETED_SESSION_RECONCILE_CONCURRENCY = 8
 
 
 # Pending questions outlive prompt delivery; poll outside the turn watchdog.
@@ -11025,41 +11025,41 @@ def create_runner_app(
         session_ids = _native_runtime.sessions_with_native_forwarding()
         if terminals is not None:
             session_ids.update(terminals.active_conversation_ids())
-        probe_slots = asyncio.Semaphore(_DELETED_SESSION_PROBE_CONCURRENCY)
+        pending = iter(sorted(session_ids))
 
-        async def _reconcile(session_id: str) -> None:
-            async with probe_slots:
+        async def _reconcile_pending() -> None:
+            for session_id in pending:
                 try:
                     resp = await wait_out_rate_limits(
-                        lambda: server_client.get(
+                        functools.partial(
+                            server_client.get,
                             f"/v1/sessions/{session_id}",
                             params=_SESSION_METADATA_PARAMS,
                             timeout=10.0,
                         )
                     )
                 except Exception:  # noqa: BLE001 - an unanswered probe keeps the session
-                    return
-            if not is_session_not_found(resp):
-                return
-            _logger.info(
-                "Tearing down session %s, deleted on the server while the tunnel was down",
-                session_id,
-                extra={"session_id": session_id},
-            )
-            await _teardown_session(session_id)
-
-        ordered_ids = sorted(session_ids)
-        results = await asyncio.gather(
-            *(_reconcile(session_id) for session_id in ordered_ids), return_exceptions=True
-        )
-        for session_id, result in zip(ordered_ids, results, strict=True):
-            if isinstance(result, Exception):
-                _logger.warning(
-                    "Teardown of deleted session %s after reconnect failed",
+                    continue
+                if not is_session_not_found(resp):
+                    continue
+                _logger.info(
+                    "Tearing down session %s, deleted on the server while the tunnel was down",
                     session_id,
-                    exc_info=result,
                     extra={"session_id": session_id},
                 )
+                try:
+                    await _teardown_session(session_id)
+                except Exception:
+                    _logger.warning(
+                        "Teardown of deleted session %s after reconnect failed",
+                        session_id,
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
+
+        await asyncio.gather(
+            *(_reconcile_pending() for _ in range(_DELETED_SESSION_RECONCILE_CONCURRENCY))
+        )
 
     async def _catch_up_scan() -> None:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
