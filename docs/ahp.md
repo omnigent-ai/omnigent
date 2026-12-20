@@ -83,7 +83,8 @@ restricts origins to loopback pages, so it needs this setting too. Use
 
 In OIDC mode the host ignores cookies on the handshake, so a web page can't
 open the socket as a signed-in user. Only a token sent with the protocol's
-`authenticate` request counts.
+`authenticate` request counts. A client that hasn't signed in within 30
+seconds of connecting is disconnected, and can sign in after it reconnects.
 
 ### Entra setup
 

@@ -13,11 +13,13 @@ from starlette.requests import Request
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from omnigent.ahp.connection import AuthGrant
 from omnigent.ahp.protocol import AhpErrorCode
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.oidc import OIDCConfig
-from omnigent.server.routes.ahp import _plan_auth, create_ahp_router
+from omnigent.server.routes import ahp as ahp_route
+from omnigent.server.routes.ahp import _AuthPlan, _plan_auth, create_ahp_router
 from omnigent.stores.permission_store import PermissionStore
 from tests._helpers.websocket import receive_json_before
 from tests.ahp._fakes import FakeBackend
@@ -150,6 +152,61 @@ def test_entra_server_asks_the_client_to_sign_in(monkeypatch: pytest.MonkeyPatch
     ]
     assert listed["error"]["code"] == AhpErrorCode.AUTH_REQUIRED
     assert calls == []
+
+
+def test_entra_client_that_never_signs_in_is_disconnected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_AHP_ENTRA_RESOURCE", "api://omnigent-test")
+    monkeypatch.setattr(ahp_route, "SIGN_IN_TIMEOUT_SECONDS", 0.2)
+    app, calls = _app(
+        "ahp_host",
+        auth_provider=_oidc_provider(),
+        permission_store=cast(PermissionStore, _Users()),
+        admitted=lambda _email: True,
+    )
+
+    with TestClient(app) as client, client.websocket_connect("/v1/ahp") as socket:
+        _call(socket, 1, "initialize", {"protocolVersions": ["1.0.0"]})
+        with pytest.raises(WebSocketDisconnect) as closed:
+            # Pings alone don't count as signing in.
+            while True:
+                _call(socket, 2, "ping", {})
+                time.sleep(0.05)
+
+    assert closed.value.code == 1008
+    assert closed.value.reason == "Sign-in required"
+    assert calls == []
+
+
+class _AcceptingAuthenticator:
+    def protected_resources(self) -> list[dict[str, Any]]:
+        return [{"resource": "api://omnigent-test"}]
+
+    async def authenticate(self, resource: str, token: str) -> AuthGrant:
+        return AuthGrant(user_id="dev@example.com", expires_at=None)
+
+
+def test_signed_in_client_outlives_the_sign_in_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ahp_route,
+        "_plan_auth",
+        lambda *_args: _AuthPlan(authenticator=_AcceptingAuthenticator()),
+    )
+    monkeypatch.setattr(ahp_route, "SIGN_IN_TIMEOUT_SECONDS", 0.2)
+    app, calls = _app("ahp_host")
+
+    with TestClient(app) as client, client.websocket_connect("/v1/ahp") as socket:
+        _call(socket, 1, "initialize", {"protocolVersions": ["1.0.0"]})
+        signed_in = _call(
+            socket, 2, "authenticate", {"resource": "api://omnigent-test", "token": "t"}
+        )
+        time.sleep(0.4)
+        listed = _call(socket, 3, "listSessions", {})
+
+    assert "error" not in signed_in
+    assert [item["resource"] for item in listed["result"]["items"]] == ["ahp-session:/conv_1"]
+    assert [user for _, user in calls] == ["dev@example.com"]
 
 
 def test_entra_sign_in_needs_the_web_admission_policy(monkeypatch: pytest.MonkeyPatch) -> None:

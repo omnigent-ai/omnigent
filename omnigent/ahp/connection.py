@@ -273,6 +273,12 @@ class AhpConnection:
                 }
             )
 
+    @property
+    def authenticated(self) -> bool:
+        """Whether requests act for a user: always without an authenticator,
+        otherwise once ``authenticate`` succeeded and until the token expires."""
+        return self._authenticated
+
     async def close(self) -> None:
         """Stop every stream and release the backend."""
         self._closed = True

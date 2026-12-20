@@ -19,7 +19,8 @@ Identity
   page can't open the socket with a signed-in user's cookie. The client signs
   in at the protocol level instead: the host advertises an Entra API in
   ``protectedResources`` and validates the access token the client sends with
-  ``authenticate`` (see :mod:`omnigent.server.ahp_entra`).
+  ``authenticate`` (see :mod:`omnigent.server.ahp_entra`). A client that
+  hasn't signed in within ``SIGN_IN_TIMEOUT_SECONDS`` is disconnected.
 - Other modes (header/proxy auth, accounts, OIDC without
   ``OMNIGENT_AHP_ENTRA_RESOURCE``) are not supported yet; the socket is
   closed with a policy violation.
@@ -66,6 +67,8 @@ UPSTREAM_URL_ENV: Final[str] = "OMNIGENT_AHP_UPSTREAM_URL"
 _MINTED_TOKEN_TTL_SECONDS: Final[int] = 300
 #: Mint a new token when the cached one has less than this left.
 _MINTED_TOKEN_REFRESH_SECONDS: Final[int] = 60
+#: How long a client that must sign in through the protocol may stay connected without doing so.
+SIGN_IN_TIMEOUT_SECONDS: float = 30.0
 
 
 class _MintedBearer(httpx.Auth):
@@ -234,6 +237,26 @@ def create_ahp_router(
             server_version=_server_version(),
             on_auth_expired=expired,
         )
+
+        async def close_unless_signed_in() -> None:
+            await asyncio.sleep(SIGN_IN_TIMEOUT_SECONDS)
+            if connection.authenticated or closed.is_set():
+                return
+            _logger.info(
+                "AHP client did not sign in within %.0f s; closing", SIGN_IN_TIMEOUT_SECONDS
+            )
+            closed.set()
+            with contextlib.suppress(Exception):
+                await websocket.close(
+                    code=status.WS_1008_POLICY_VIOLATION, reason="Sign-in required"
+                )
+
+        # Without this, a client that never signs in could hold a socket open indefinitely.
+        sign_in_deadline = (
+            asyncio.ensure_future(close_unless_signed_in())
+            if plan.authenticator is not None
+            else None
+        )
         try:
             while True:
                 message = await websocket.receive()
@@ -248,6 +271,10 @@ def create_ahp_router(
             pass
         finally:
             closed.set()
+            if sign_in_deadline is not None:
+                sign_in_deadline.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sign_in_deadline
             await connection.close()
             with contextlib.suppress(Exception):
                 await websocket.close()
