@@ -214,8 +214,8 @@ widens the role's usual scope a little. If no role fits, leave the ticket unassi
 say why in a comment.
 
 ### Kind
-Kinds are optional. Only the router, reviewer or a person with Manager access can set
-the `kind` label. Use the ID from project_get when a configured kind fits."""
+Kinds are optional. Anyone filing a ticket can choose a configured `kind` ID from
+project_get. Only the router, reviewer or a person with Manager access can change it later."""
 
 #: How the Lead coordinates the work once it's on the board.
 COORDINATION_SECTION = (

@@ -270,6 +270,18 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     rules["kinds"][-1]["name"] = "Outage"
     rules["approvals"][0]["when"] = [{"kinds": [kind_id]}]
     opened = (await save()).json()
+    # An Editor can select an existing kind at filing, without reclassification rights.
+    _share(db_uri, project, LEVEL_EDIT)
+    filing = {"title": "Investigate outage", "labels": [{"key": "kind", "value": kind_id}]}
+    filed = await client.post(root + "/tickets", headers=AS_BOB, json=filing)
+    assert filed.is_success, filed.text
+    path = root + "/tickets/" + filed.json()["id"]
+    matched = (await client.get(path + "/sign-offs", headers=AS_BOB)).json()
+    assert [rule["key"] for rule in matched["approvals"]] == ["risk-ok"]
+    assert (
+        await client.patch(path, headers=AS_BOB, json={"remove_labels": ["kind"]})
+    ).status_code == 403
+    _share(db_uri, project, LEVEL_MANAGE)
     rules = {"action": "remove", "value": kind_id}
     refused = await save()
     assert refused.status_code == 409 and risk["name"] in refused.text
@@ -284,6 +296,9 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
         opened = removed.json()
         assert all(kind["id"] != value for kind in opened["work_rules"]["kinds"])
         assert opened["work_rules"]["approvals"][0]["key"] == "risk-ok"
+    _share(db_uri, project, LEVEL_EDIT)
+    stale = await client.post(root + "/tickets", headers=AS_BOB, json=filing)
+    assert stale.status_code == 400 and "ticket kind" in stale.text
 
 
 def _share(db_uri: str, project_id: str, level: int) -> None:

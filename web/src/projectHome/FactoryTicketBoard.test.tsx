@@ -3921,7 +3921,23 @@ describe("Factory ticket board levels", () => {
     const recorded = serve({
       owned,
       level,
+      extraSettings: () => ({
+        work_rules: {
+          format: 2,
+          approvals: [],
+          kinds: [{ id: "kind-generated", name: "Announcement" }],
+        },
+      }),
       override: (method, path, body) => {
+        if (
+          level === LEVEL_EDIT &&
+          method === "GET" &&
+          path === `/v1/projects/${PROJECT_ID}/tickets/${NEW_TICKET_ID}`
+        )
+          return [
+            200,
+            ticket({ id: NEW_TICKET_ID, labels: [{ key: "kind", value: "kind-generated" }] }),
+          ];
         if (method === "POST" && path.endsWith("/comments"))
           postedComment = (body as { text: string }).text;
         if (
@@ -3955,6 +3971,13 @@ describe("Factory ticket board levels", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
       target: { value: "Record who changed what." },
     });
+    const picker = screen.getByRole("button", { name: "Ticket kind" });
+    expect(picker).toHaveTextContent("No kind");
+    if (level === LEVEL_EDIT) {
+      fireEvent.pointerDown(picker, { button: 0, pointerType: "mouse", ctrlKey: false });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "Announcement" }));
+      expect(picker).toHaveTextContent("Announcement");
+    }
     fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
@@ -3962,10 +3985,16 @@ describe("Factory ticket board levels", () => {
     expect(recorded).toContainEqual({
       method: "POST",
       path: `/v1/projects/${PROJECT_ID}/tickets`,
-      body: { title: "Add an audit log", description: "Record who changed what." },
+      body: {
+        title: "Add an audit log",
+        description: "Record who changed what.",
+        ...(level === LEVEL_EDIT ? { labels: [{ key: "kind", value: "kind-generated" }] } : {}),
+      },
     });
 
     const panel = await screen.findByTestId("factory-ticket-panel");
+    if (level === LEVEL_EDIT)
+      expect(await within(panel).findByText("kind: Announcement")).toBeVisible();
     fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
       target: { value: "Starting on this." },
     });

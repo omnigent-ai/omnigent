@@ -11,8 +11,8 @@ A sign-off is a label that lets a ticket go ahead:
 Adding a sign-off, or changing its value, gives it. Removing one needs only the
 access to edit labels, since it can only hold a ticket back. The labels that decide
 which sign-offs a ticket owes are guarded too: removing or changing ``risk`` needs
-what ``risk-ok`` needs, or the reviewer's session, and setting, changing or removing
-``kind`` needs a Manager in person, or the session of the router or the reviewer.
+what ``risk-ok`` needs, or the reviewer's session, and changing ``kind`` after filing
+needs a Manager in person, or the session of the router or the reviewer.
 """
 
 from __future__ import annotations
@@ -117,6 +117,7 @@ def given_sign_offs(
     *,
     from_reviewer: bool = False,
     from_router: bool = False,
+    filing: bool = False,
 ) -> list[str]:
     """The sign-offs *caller* gives by changing a ticket's labels from *before* to *after*.
 
@@ -143,7 +144,7 @@ def given_sign_offs(
             f"Only the project owner, a Manager or the reviewer can remove or change {RISK_LABEL}"
         )
     if new.get(KIND_LABEL) != old.get(KIND_LABEL) and not (
-        manager_in_person or reviewer or (from_router and caller.is_owner)
+        filing or manager_in_person or reviewer or (from_router and caller.is_owner)
     ):
         raise _forbidden(
             f"Only the project owner, a Manager, the Lead or the reviewer can set {KIND_LABEL}"
