@@ -681,7 +681,12 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 )
 
             async def status(value: str, turn: str) -> None:
-                if harness == "claude-native":
+                if harness == "claude-native" and value == "running":
+                    runner_app.state.session_resource_registry._session_status_publisher(
+                        session_id, value
+                    )
+                    await relay_events()
+                elif harness == "claude-native":
                     await post_external_session_status(
                         server,
                         session_id=session_id,
@@ -783,9 +788,9 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 await send("Open the native turn", BOB, "first")
                 await status("running", "first")
                 await mirror("Open the native turn", "first")
-                await send("Ticket notification from another person", ALICE, "first")
+                await send("Mid-turn editor input", BOB, "first")
                 saved_ids = list(_session_forwarded_input_ids.get(session_id, ()))
-                await mirror("Ticket notification from another person", "first")
+                await mirror("Mid-turn editor input", "first")
                 # A mirror without an opener header must not evict saved-input proof.
                 assert list(_session_forwarded_input_ids.get(session_id, ())) == saved_ids
                 ticket = await tool("ticket_create", {"title": "Attributed native write"})
@@ -798,7 +803,6 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 if harness == "claude-native":
                     # A blocked Stop continues the same native response with the same author.
                     await status("idle", "first")
-                    assert session_id not in _session_active_response_cache
                     append_transcript(
                         transcript, "user", "Stop hook feedback: continue", isMeta=True
                     )
@@ -807,17 +811,7 @@ async def test_native_factory_writes_keep_the_opening_sender(
                     failed, events = await _call(
                         client, agent, "ticket_events", ticket_id=ticket["id"]
                     )
-                    assert not failed and events["data"][-1]["user_id"] == BOB, (
-                        events,
-                        tool_headers,
-                        _session_native_response_opener_cache.get(session_id),
-                        _session_active_response_cache.get(session_id),
-                        _session_response_opener_cache.get(session_id),
-                    )
-                await send("Delayed earlier receipt", BOB, "first")
-                # Restore the owner's legacy fallback before a system notification.
-                await send("Owner steering", ALICE, "first")
-                if harness == "claude-native":
+                    assert not failed and events["data"][-1]["user_id"] == BOB, events
                     append_transcript(transcript, "assistant", "Finished")
                     observe(
                         session_id,
@@ -828,52 +822,73 @@ async def test_native_factory_writes_keep_the_opening_sender(
                         ),
                     )
                 await status("idle", "first")
+                assert session_id not in _session_active_response_cache
+                assert session_id not in _session_response_opener_cache
                 await relay_events()
                 await send("Ticket notification from another person", None, "second")
-                await status("running", "second")
-                active_response = _session_active_response_cache[session_id]
-                replayed = await server.post(
-                    f"/v1/sessions/{session_id}/events",
-                    headers={
-                        "X-Omnigent-Turn-Id": "native_first"
-                        if harness == "claude-native"
-                        else "codex_first"
-                    },
-                    json={
-                        "type": "external_conversation_item",
-                        "data": {
-                            "item_type": "message",
-                            "item_data": _message("Delayed earlier receipt")["data"],
-                            "response_id": "native_first"
-                            if harness == "claude-native"
-                            else "codex_first",
-                            "source_id": "delayed-earlier-input",
-                        },
-                    },
-                )
-                assert replayed.status_code == 202, replayed.text
-                assert _session_active_response_cache[session_id] == active_response
                 await mirror("Ticket notification from another person", "second")
-                notification = await tool("ticket_create", {"title": "Notification-started write"})
+                notification = await tool("ticket_create", {"title": "Early notification write"})
                 failed, events = await _call(
                     client, agent, "ticket_events", ticket_id=notification["id"]
                 )
                 assert not failed and events["data"][0]["user_id"] == ALICE, events
-                assert tool_headers[-1] == {}, tool_headers
-                assert _session_response_opener_cache.get(session_id) is None
-                assert _session_native_response_opener_cache[session_id] == (
-                    "native_second" if harness == "claude-native" else "codex_second",
-                    None,
-                )
-                await status("idle", "second")
-                await send("Start a follow-up", BOB, "third")
-                await status("running", "third")
-                await mirror("Start a follow-up", "third")
-                followup = await tool("ticket_create", {"title": "Follow-up write"})
+                assert tool_headers[-1] == {"x-omnigent-turn-attribution": "opener-or-owner"}
+                failed, legacy = await _call(client, agent, "ticket_create", title="Legacy write")
+                assert not failed, legacy
                 failed, events = await _call(
-                    client, agent, "ticket_events", ticket_id=followup["id"]
+                    client, agent, "ticket_events", ticket_id=legacy["id"]
                 )
                 assert not failed and events["data"][0]["user_id"] == BOB, events
+                await status("running", "second")
+                await tool("ticket_comment", {"ticket_id": notification["id"], "text": "Running"})
+                failed, events = await _call(
+                    client, agent, "ticket_events", ticket_id=notification["id"]
+                )
+                assert not failed and [event["user_id"] for event in events["data"]] == [
+                    ALICE,
+                    ALICE,
+                ]
+                assert _session_response_opener_cache.get(session_id) is None
+                active_response = _session_active_response_cache[session_id]
+                assert _session_native_response_opener_cache[session_id] == (active_response, None)
+                await send("Delayed earlier receipt", BOB, "second")
+                await status("idle", "second")
+                await send("Start a follow-up", BOB, "third")
+                async with asyncio.TaskGroup() as writes:
+                    before_status = writes.create_task(
+                        tool("ticket_create", {"title": "Before running"})
+                    )
+                    with pytest.raises(TimeoutError):
+                        await asyncio.wait_for(asyncio.shield(before_status), 0.1)
+                    await status("running", "third")
+                    third_response = _session_active_response_cache[session_id]
+                    replayed = await server.post(
+                        f"/v1/sessions/{session_id}/events",
+                        headers={"X-Omnigent-Turn-Id": active_response},
+                        json={
+                            "type": "external_conversation_item",
+                            "data": {
+                                "item_type": "message",
+                                "item_data": _message("Delayed earlier receipt")["data"],
+                                "response_id": active_response,
+                                "source_id": "delayed-earlier-input",
+                            },
+                        },
+                    )
+                    assert replayed.status_code == 202, replayed.text
+                    assert _session_active_response_cache[session_id] == third_response
+                    after_status = writes.create_task(
+                        tool("ticket_create", {"title": "Before receipt"})
+                    )
+                    with pytest.raises(TimeoutError):
+                        await asyncio.wait_for(asyncio.shield(after_status), 0.1)
+                    await mirror("Start a follow-up", "third")
+                after_receipt = await tool("ticket_create", {"title": "After late receipt"})
+                for followup in (before_status.result(), after_status.result(), after_receipt):
+                    failed, events = await _call(
+                        client, agent, "ticket_events", ticket_id=followup["id"]
+                    )
+                    assert not failed and events["data"][0]["user_id"] == BOB, events
                 await status("failed", "third")
                 terminal_events = _drain_session_event_queue(
                     runner_app.state.session_event_queues.get(session_id)

@@ -49,11 +49,9 @@ async def test_native_opener_waits_for_its_receipt_and_survives_steering():
     openers.observe("session", "native_receipt", receipt)
     context = await waiting
     assert context is not None and context.opening_item_id == "a" * 32
-    openers.observe("session", "native_status", {"status": "idle", "response_id": "codex_first"})
+    assert openers.pane_status("session", "idle") == "codex_first"
     assert await openers.context("session") is None
-    openers.observe(
-        "session", "native_status", {"status": "running", "response_id": "codex_first"}
-    )
+    assert openers.pane_status("session", "running") == "codex_first"
     assert await openers.context("session") == context
     openers.observe("session", "codex_end", {"response_id": "codex_earlier", "status": "idle"})
     assert await openers.context("session") == context

@@ -241,6 +241,22 @@ class McpPolicyAdapter:
         rpc_id: int | str | None,
         params: dict[str, Any],
     ) -> Response:
+        actor = context.policy_actor
+        uses_opening_actor = (
+            context.service is None
+            and params["name"] in FACTORY_OPENER_TOOLS
+            and not (
+                params["name"] == "file_comments"
+                and params.get("arguments", {}).get("action") == "list"
+            )
+        )
+        if (
+            uses_opening_actor
+            and request.headers.get("X-Omnigent-Turn-Attribution") == "opener-or-owner"
+        ):
+            owner = getattr(request.state, "factory_credential_owner", None)
+            if owner is not None:
+                actor = {**(actor or {}), "run_as": owner}
         tool_error = context.tool_error
         if (
             tool_error is None
@@ -250,7 +266,7 @@ class McpPolicyAdapter:
             from omnigent.factory.tools import FactoryTools
 
             tool_error = await FactoryTools(request.app.state.factory).preflight_interrupt(
-                context.conversation, params.get("arguments", {}), context.policy_actor, request
+                context.conversation, params.get("arguments", {}), actor, request
             )
         if tool_error is not None:
             return _mcp_ok_response(
@@ -261,18 +277,12 @@ class McpPolicyAdapter:
                 },
             )
         name = f"{context.config.name}__{params['name']}"
-        actor = context.policy_actor
         turn_id = request.headers.get("X-Omnigent-Turn-Id")
         item_id = request.headers.get("X-Omnigent-Turn-Item-Id")
         if (
-            context.service is None
+            uses_opening_actor
             and turn_id
             and item_id
-            and params["name"] in FACTORY_OPENER_TOOLS
-            and not (
-                params["name"] == "file_comments"
-                and params.get("arguments", {}).get("action") == "list"
-            )
             # Only the running turn's opener counts, and that's known without a query.
             and _session_active_response_cache.get(context.conversation.id) == turn_id
             and _session_response_opener_cache.get(context.conversation.id) == (turn_id, item_id)

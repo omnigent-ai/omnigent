@@ -2699,6 +2699,10 @@ def create_runner_app(
             else:
                 background_agents = resource_registry.session_background_agents(session_id)
         event: dict[str, object] = {"type": "session.status", "status": wire_status}
+        if session_id in native_factory_sessions and not inferred:
+            response_id = native_turn_openers.pane_status(session_id, status)
+            if response_id is not None:
+                event["response_id"] = response_id
         if background_agents:
             event["background_agents"] = background_agents
         if status == "failed":
@@ -6972,6 +6976,7 @@ def create_runner_app(
                 reattach_client_factory=mcp_reattach_client_factory,
                 compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
                 turn_context=turn_context,
+                native_opener_attribution=_captured_session_id in native_factory_sessions,
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))

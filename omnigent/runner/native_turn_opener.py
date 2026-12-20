@@ -67,6 +67,17 @@ class NativeTurnOpeners:
         if current is None or current.ended:
             self._turns[session_id] = submitted
 
+    def pane_status(self, session_id: str, status: str) -> str | None:
+        """Bind a pane edge to its submitted turn, independently of receipt headers."""
+        current = self._turns.get(session_id)
+        response_id = (
+            current.native_response_id or f"native_{current.response_id}"
+            if current is not None and current.response_id
+            else None
+        )
+        self.observe(session_id, "native_status", {"status": status, "response_id": response_id})
+        return response_id
+
     def accept(self, session_id: str, response_id: str) -> None:
         current = self._turns.get(session_id)
         if current is not None and current.native_response_id is None:
