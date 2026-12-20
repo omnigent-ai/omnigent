@@ -2342,6 +2342,7 @@ class FactoryRuntime:
         owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
         stop_when_closed: bool = False,
+        context: contextvars.Context | None = None,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
 
@@ -2353,7 +2354,8 @@ class FactoryRuntime:
                 owned_projects=owned_projects,
                 interval_seconds=interval_seconds,
                 stop_when_closed=stop_when_closed,
-            )
+            ),
+            context=context,
         )
 
     async def run_beta_retention(

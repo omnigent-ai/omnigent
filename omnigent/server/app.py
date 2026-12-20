@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import gc
 import hashlib
 import json
@@ -3113,7 +3114,9 @@ def create_app(
             app.state.factory_background_gate, "factory_background_gate"
         )
 
-    def start_factory_retention(*, stop_when_closed: bool = False) -> asyncio.Task[None] | None:
+    def start_factory_retention(
+        *, stop_when_closed: bool = False, context: contextvars.Context | None = None
+    ) -> asyncio.Task[None] | None:
         """The retention loop; each tick checks the background gate before any work."""
         if app.state.factory is None:
             return None
@@ -3121,6 +3124,7 @@ def create_app(
             enabled=factory_background_open,
             owned_projects=factory_owned_projects,
             stop_when_closed=stop_when_closed,
+            context=context,
         )
 
     async def stop_factory_retention() -> None:
@@ -3133,17 +3137,25 @@ def create_app(
     def ensure_project_factory_loops() -> None:
         """Project plane: start the outbox and retention loops. Idempotent, with no gate read.
 
-        Callers check the background gate first, off the event loop. Each loop ends once the
-        gate closes, and the next call with the gate open starts it again.
+        Callers check the background gate first, off the event loop. Both loops run in the
+        startup context, not a push's request context. Each loop ends once the gate closes,
+        and the next call with the gate open starts it again.
         """
         outbox = getattr(app.state, "project_factory_notifications", None)
         if outbox is None:
             return
+        context = app.state.project_loop_context
         if not outbox.running:
-            outbox.start(turn_end_enabled=factory_background_open, stop_when_closed=True)
+            outbox.start(
+                turn_end_enabled=factory_background_open,
+                stop_when_closed=True,
+                context=context,
+            )
         retention = app.state.factory_retention_task
         if retention is None or retention.done():
-            app.state.factory_retention_task = start_factory_retention(stop_when_closed=True)
+            app.state.factory_retention_task = start_factory_retention(
+                stop_when_closed=True, context=context
+            )
 
     def build_factory_notifications(*, project_plane: bool = False) -> FactoryNotifications | None:
         """The Factory outbox worker for this plane's owned projects; None without Factory.
@@ -3256,6 +3268,8 @@ def create_app(
                 project_plane=True
             )
             app_inst.state.factory_retention_task = None
+            # The loops outlive the request that may start them, so they keep this context.
+            app_inst.state.project_loop_context = contextvars.copy_context()
             try:
                 if await asyncio.to_thread(factory_background_open):
                     ensure_project_factory_loops()

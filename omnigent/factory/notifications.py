@@ -526,18 +526,34 @@ class FactoryNotifications:
         self._enabled: Callable[[], bool] = lambda: True
 
     def start(
-        self, *, turn_end_enabled: Callable[[], bool], stop_when_closed: bool = False
+        self,
+        *,
+        turn_end_enabled: Callable[[], bool],
+        stop_when_closed: bool = False,
+        context: contextvars.Context | None = None,
     ) -> None:
         """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag.
 
         With *stop_when_closed*, the loop ends at the first pass that finds the flag closed,
-        and a later start resubscribes it.
+        and a later start resubscribes it. *context* is the task's context; None copies the
+        caller's.
         """
         self._enabled = turn_end_enabled
         self._stop_when_closed = stop_when_closed
         if self._owned_projects is not None:
             # Local writes are already durable. Coalesce them into the next scheduled pass.
-            self._task = asyncio.create_task(self._poll_projects(), name="factory-notifications")
+            self._task = asyncio.create_task(
+                self._poll_projects(), name="factory-notifications", context=context
+            )
+            return
+        self._subscribe()
+        self._task = asyncio.create_task(
+            self._run(), name="factory-notifications", context=context
+        )
+
+    def _subscribe(self) -> None:
+        """Wake the loop on local ticket events and turn ends; owned-project loops need neither."""
+        if self._owned_projects is not None:
             return
         self._loop = asyncio.get_running_loop()
         self._stops = [
@@ -545,10 +561,9 @@ class FactoryNotifications:
             self._runtime.on_turn_end(
                 lambda _end: self.wake(),
                 enabled=lambda: True,
-                eligible=turn_end_enabled,
+                eligible=self._enabled,
             ),
         ]
-        self._task = asyncio.create_task(self._run(), name="factory-notifications")
 
     def wake(self) -> None:
         """Ask for a pass soon. Safe from any thread; runs no query."""
@@ -568,13 +583,18 @@ class FactoryNotifications:
     async def _retire_when_closed(self) -> bool:
         """Project plane: end the loop once the gate is closed; True when it ended.
 
-        Nothing awaits between the commit to exit and the return, so the task is done before
-        any push can see it running. A push that reopens the gate during the read is skipped,
-        and its events stay PENDING until the next push or startup.
+        The gate is read again after unsubscribing, so a reopen keeps the loop running. Once
+        the loop commits to exit nothing awaits before it returns, so the task is done before
+        any push sees it running. A reopen after that last read stops the loop until the next
+        push or startup; that push's own delivery still runs, and only the loop restart is lost.
         """
         if not self._stop_when_closed or await asyncio.to_thread(self._enabled):
             return False
         self._unsubscribe()
+        if await asyncio.to_thread(self._enabled):
+            self._subscribe()
+            self.wake()
+            return False
         _logger.info("Stopped the Factory outbox loop: the background gate is closed")
         return True
 
