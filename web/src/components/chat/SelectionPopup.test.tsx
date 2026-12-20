@@ -97,7 +97,13 @@ it("moves above the selection when the visible viewport shrinks past its end", (
 it("keeps actions visible for a screen-spanning selection until it scrolls out of view", () => {
   const rect = new DOMRect(10, 120, 280, 1000);
   renderTouchSelection(rect);
-  const top = parseFloat(screen.getByRole("button", { name: "Reply" }).parentElement!.style.top);
+  const row = screen.getByRole("button", { name: "Reply" }).parentElement!;
+  // The row just fits above the selection until the transcript scrolls.
+  expect(parseFloat(row.style.top)).toBeGreaterThanOrEqual(8);
+  expect(parseFloat(row.style.top) + 44).toBeLessThan(rect.top - 59);
+  rect.y = 20;
+  fireEvent.scroll(document);
+  const top = parseFloat(row.style.top);
   expect(top).toBeGreaterThan(rect.top);
   expect(top + 44).toBeLessThan(window.innerHeight);
   rect.y = -1200;

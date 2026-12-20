@@ -117,7 +117,7 @@ const VIEWPORT_MARGIN_PX = 8;
 
 // iOS can put its menu on either side. The handle and menu take about 60 CSS pixels
 // together, and the browser doesn't expose their bounds.
-const TOUCH_MENU_CLEARANCE_PX = 80;
+const TOUCH_MENU_CLEARANCE_PX = 68;
 
 function visibleViewport() {
   const viewport = window.visualViewport;
