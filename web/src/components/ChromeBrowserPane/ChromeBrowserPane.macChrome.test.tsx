@@ -156,6 +156,8 @@ async function serverFetch(input: RequestInfo | URL, init?: RequestInit): Promis
 /** Electron main's attach: it answers, then hands the page its port, as the preload re-posts it. */
 let attachReply: () => { status: string; attachId?: string } = () => ({ status: "ok" });
 let attachCount = 0;
+// How long main takes to hand over the port after it answers.
+let portDelayMs = 0;
 function attachViewer() {
   attachCount += 1;
   const reply = attachReply();
@@ -171,7 +173,7 @@ function attachViewer() {
         ports: [page],
       }),
     );
-  });
+  }, portDelayMs);
   return Promise.resolve({ status: "ok", attachId });
 }
 
@@ -210,6 +212,7 @@ beforeEach(() => {
   FakeSocket.server = [];
   viewers = [];
   attachCount = 0;
+  portDelayMs = 0;
   attachReply = () => ({ status: "ok" });
   Object.assign(server, { device: null, readStatus: 200, reads: 0, puts: [] });
   vi.stubGlobal("WebSocket", FakeSocket);
@@ -321,6 +324,29 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     await act(async () => noteEmbeddedFallback("conv_1", "navigate"));
     await vi.waitFor(() => expect(viewers[0].closedByPane).toBe(true));
     expect(FakeSocket.server).toHaveLength(2);
+  });
+
+  it("goes back to the host's Chrome when Chrome can't run here any more, after following the agent", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    server.device = THIS_MAC;
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive(FakeSocket.server[0]);
+    await act(async () => notifyMacChromeAction("conv_1", "navigate"));
+    await viewerCount(1);
+    await goLive(viewers[0]);
+    // Chrome goes away on this Mac, and its view drops.
+    available.mockResolvedValue({ ok: false, reason: "chrome_not_installed" });
+    await act(async () => viewers[0].close(1011, "Mac Chrome exited"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    // Without a remount: the host's Chrome again, not the install card.
+    await vi.waitFor(() => expect(FakeSocket.server).toHaveLength(2));
+    await goLive(FakeSocket.server[1]);
+    expect(
+      screen.queryByText("Google Chrome isn't installed on this Mac."),
+    ).not.toBeInTheDocument();
+    expect(attachCount).toBe(1);
   });
 
   it("shows the agent's Mac Chrome at once on the next attach, while the binding says so", async () => {
@@ -468,6 +494,40 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     attachReply = () => ({ status: "ok" });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_500);
+    });
+    await viewerCount(2);
+    await goLive(viewers[1], { ...STATE, url: "about:blank" });
+    await vi.waitFor(() =>
+      expect(viewers[1].sent).toContainEqual({ type: "navigate", url: "https://example.com/page" }),
+    );
+  });
+
+  it("reopens the page after a cancel even when the next view opens late, on a page needing sign-in", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    network.set({
+      url: "/v1/chrome_browser/profile_setup",
+      body: {
+        deployment: {
+          setup_start_url: "https://sso.example.com/start",
+          needs_setup_patterns: ["https://example\\.com/page.*"],
+        },
+      },
+    });
+    server.device = THIS_MAC;
+    await hostHasNoChrome();
+    await viewerCount(1);
+    await goLive(viewers[0], { ...STATE, url: "https://example.com/page" });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await user.click(await screen.findByRole("button", { name: "Set up browser" }));
+    expect(bridge.signIn).toHaveBeenCalledOnce();
+    await act(async () => viewers[0].close(4409, "Signing in"));
+    attachReply = () => ({ status: "setting_up" });
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+    // The next view's port comes well after the setting and sign-in status are read.
+    attachReply = () => ({ status: "ok" });
+    portDelayMs = 1_500;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
     });
     await viewerCount(2);
     await goLive(viewers[1], { ...STATE, url: "about:blank" });
