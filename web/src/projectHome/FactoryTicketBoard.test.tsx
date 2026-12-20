@@ -11942,16 +11942,14 @@ it("shows card status waits and session activity only with beta enabled", async 
         .toHaveTextContent(expected);
     else expect(card(title).queryByTestId("factory-card-status-text")).toBeNull();
   }
-  // Only the routed viewer gets the accent treatment; other asks name their responder.
+  // Only the routed viewer gets the stronger accent treatment; other asks name their responder.
   expect(card("Question").getByRole("img", { name: "Question for you" })).toBeInTheDocument();
   expect(card("Question").queryByRole("img", { name: "Needs you" })).toBeNull();
   expect(
     card("Other person").getByRole("img", { name: "Question · Waiting on Pat" }),
   ).toBeInTheDocument();
   expect(card("Other person").queryByTestId("factory-card-needs-you")).toBeNull();
-  expect(
-    card("Unrouted").getByRole("img", { name: "Question · Waiting on a person" }),
-  ).toBeInTheDocument();
+  expect(card("Unrouted").getByRole("img", { name: "Response needed" })).toBeInTheDocument();
   expect(card("Unrouted").queryByTestId("factory-card-needs-you")).toBeNull();
   // Session activity is the corner mark, which says in its name what its tooltip says.
   expect(activity("Running")).toHaveAttribute("data-activity", "running");
