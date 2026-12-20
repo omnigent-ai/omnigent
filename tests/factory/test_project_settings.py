@@ -1067,6 +1067,23 @@ def test_work_rules_settings_validation_grid(
         "kinds": template["kinds"][:1],
         "approvals": [],
     }
+    previous["work_rules"]["kinds"].extend(
+        [{"id": "removed", "name": "Removed kind"}, {"id": "brief", "name": "feature"}]
+    )
+    previous["work_rules_retired_kinds"] = ["removed"]
+    previous["work_rules_approvals"] = [
+        {
+            "key": "product-ok",
+            "name": "Product",
+            "required": True,
+            "when": [{"kinds": ["removed"]}],
+        }
+    ]
+    reopened = project_work_rules(previous).document()
+    assert reopened and not reopened["approvals"][0]["enabled"]
+    assert [item["id"] for item in reopened["kinds"]] == ["feature", "brief"]
+    store_work_rules(previous, reopened)
+    assert project_work_rules(previous).document() == reopened
     assert project_work_rules({"work_rules": {"format": 99}}).error
 
 

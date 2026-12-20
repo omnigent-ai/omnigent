@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -141,8 +142,6 @@ class WorkRules(_Rule):
         ids = [kind.id for kind in self.kinds]
         if len(set(ids)) != len(ids):
             raise ValueError("kind IDs must be unique")
-        if len({kind.name.strip().casefold() for kind in self.kinds}) != len(ids):
-            raise ValueError("choose distinct ticket kind names")
         for rule in self.approvals or ():
             for condition in rule.when:
                 if condition.no_kind and condition.kinds:
@@ -254,6 +253,26 @@ def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
 
 
+def _active_approvals(saved: object, retired: set[str]) -> list[ApprovalRule]:
+    """A removed filter must never become an all-ticket requirement."""
+    active = []
+    for rule in TypeAdapter(ApprovalList).validate_python(saved, strict=True):
+        conditions = []
+        for condition in rule.when:
+            ids = [key for key in condition.kinds if key not in retired]
+            if ids or not condition.kinds:
+                conditions.append(condition.model_copy(update={"kinds": ids}))
+        active.append(
+            rule.model_copy(
+                update={
+                    "when": conditions or [ApprovalCondition()],
+                    "enabled": rule.enabled and bool(conditions),
+                }
+            )
+        )
+    return active
+
+
 def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRules:
     """Read versioned policy without breaking project reads or granting fallback authority."""
     if WORK_RULES_SETTING not in settings and _APPROVALS_KEY not in settings:
@@ -281,9 +300,11 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
                         ]
                         if ids:
                             rule["when"].append({"requester": requester, "kinds": ids})
+            elif retired := settings.get(RETIRED_KINDS_KEY):
+                approvals = _active_approvals(approvals, set(retired))
             stored = {"format": 2, "kinds": kinds, "approvals": approvals}
         return validate_work_rules(stored)
-    except (OmnigentError, KeyError, TypeError, AttributeError):
+    except (OmnigentError, ValidationError, KeyError, TypeError, AttributeError):
         _log_invalid(work_rules_fingerprint(settings)[:16])
         return InvalidWorkRules(
             "Invalid work_rules. Ask the project owner to repair the configuration."
@@ -300,7 +321,20 @@ def check_work_rules_change(
     known = {r.key for r in before.approvals} if isinstance(before, WorkRules) else set()
     if any(r.key and r.key not in APPROVAL_NAMES and r.key not in known for r in after.approvals):
         raise OmnigentError("Unknown approval key", code=ErrorCode.INVALID_INPUT)
-    existing = {kind.id for kind in before.kinds}
+    previous = {kind.id: kind.name.strip().casefold() for kind in before.kinds}
+    names = [kind.name.strip().casefold() for kind in after.kinds]
+    for kind, name in zip(after.kinds, names, strict=True):
+        if previous.get(kind.id) != name and names.count(name) > 1:
+            raise OmnigentError("Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT)
+    existing = set(previous)
+    if isinstance(before, InvalidWorkRules) and owner:
+        raw = settings.get(WORK_RULES_SETTING)
+        if isinstance(raw, dict) and isinstance(raw.get("kinds"), list):
+            existing.update(
+                kind["id"]
+                for kind in raw["kinds"]
+                if isinstance(kind, dict) and isinstance(kind.get("id"), str)
+            )
     if any(
         kind.id not in existing and (not owner or kind.id not in SOFTWARE_KINDS)
         for kind in after.kinds

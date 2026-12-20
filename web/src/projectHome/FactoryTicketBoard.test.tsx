@@ -13228,7 +13228,7 @@ describe("Config contents", () => {
       fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse", ctrlKey: false });
       fireEvent.click(await screen.findByRole("menuitemradio", { name }));
     }
-    function serveWorkRules(unified = false) {
+    function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
       const server = {
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
@@ -13241,7 +13241,7 @@ describe("Config contents", () => {
         betaAvailable: true,
         extraSettings: () => ({
           work_rules: server.saved ?? (unified ? template : defaults),
-          software_template: template,
+          software_template: software,
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
@@ -13285,7 +13285,7 @@ describe("Config contents", () => {
                 stages: { stages: [] },
                 mandate: "",
                 work_rules: server.saved,
-                software_template: template,
+                software_template: software,
                 work_rules_fingerprint: String(server.revision),
               },
             ];
@@ -13309,7 +13309,7 @@ describe("Config contents", () => {
       server.revision++;
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
       expect(await section.findByRole("alert")).toHaveTextContent("Settings changed");
-      expect(section.queryByText("Apply template")).toBeNull();
+      expect(section.getByText("Apply template")).toBeDisabled();
       fireEvent.click(section.getByText("Close preview"));
       fireEvent.click(section.getByText("Preview Software development template"));
       fireEvent.click(section.getByLabelText("Bug"));
@@ -13319,6 +13319,43 @@ describe("Config contents", () => {
         expect(writes()).toEqual([{ work_rules: { ...template, kinds: [feature] } }]),
       );
     });
+
+    it.each(["kind-generated", "bug"])(
+      "resolves the template Feature name against %s",
+      async (id) => {
+        const { server, writes } = serveWorkRules(false, {
+          ...template,
+          approvals: [
+            {
+              ...template.approvals[0],
+              key: "product-ok",
+              name: "Product approval",
+              when: [{ kinds: ["feature"], requester: "non_owner", risk: null }],
+            },
+          ],
+        });
+        const existing = { id, name: "FEATURE" };
+        server.saved = { format: 2, kinds: [existing], approvals: [] };
+        renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+        const section = within(await screen.findByRole("region", { name: "Approval rules" }));
+        fireEvent.click(section.getByText("Preview Software development template"));
+        if (id === "bug") {
+          expect(section.getByText(/Rename the conflicting kinds/)).toBeVisible();
+          expect(section.getByText("Apply template")).toBeDisabled();
+          return;
+        }
+        expect(await section.findByText(/FEATURE · Requested by someone else/)).toBeVisible();
+        fireEvent.click(section.getByText("Apply template"));
+        await waitFor(() =>
+          expect(writes()[0]).toMatchObject({
+            work_rules: {
+              kinds: [existing, bug],
+              approvals: [{ when: [{ kinds: [existing.id] }] }],
+            },
+          }),
+        );
+      },
+    );
 
     async function openEditor(kindName = "Feature") {
       const client = renderHome(true, entry);

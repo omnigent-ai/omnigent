@@ -149,21 +149,40 @@ function SoftwareTemplate({
     setExcluded((previous) =>
       previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
     );
-  const availableKinds = template.kinds.filter(
-    (kind) =>
-      !work.kinds.some(
-        (item) => item.id === kind.id || item.name.trim().toLowerCase() === kind.name.toLowerCase(),
-      ),
+  // Preserve stable IDs on rename. Reuse a same-name custom kind on first import.
+  const templateIds = new Set(template.kinds.map((kind) => kind.id));
+  const conflicts: string[] = [];
+  const resolved = template.kinds.map((kind) => {
+    const sameId = work.kinds.find((item) => item.id === kind.id);
+    if (sameId) return sameId;
+    const matches = work.kinds.filter(
+      (item) => item.name.trim().toLowerCase() === kind.name.toLowerCase(),
+    );
+    if (matches.length === 1 && !templateIds.has(matches[0].id)) return matches[0];
+    if (matches.length) conflicts.push(kind.id);
+    return kind;
+  });
+  const ids = new Map(template.kinds.map((kind, index) => [kind.id, resolved[index].id]));
+  const availableKinds = resolved.filter(
+    (kind) => !work.kinds.includes(kind) && !conflicts.includes(kind.id),
   );
   const additions = availableKinds.filter((kind) => !excluded.includes(kind.id));
   const kinds = [...work.kinds, ...additions];
-  const availableRules = (template.approvals ?? []).filter(
-    (rule) =>
-      !work.approvals?.some(
-        (item) =>
-          item.key === rule.key || item.name.trim().toLowerCase() === rule.name.toLowerCase(),
-      ),
-  );
+  const availableRules = (template.approvals ?? [])
+    .filter(
+      (rule) =>
+        !work.approvals?.some(
+          (item) =>
+            item.key === rule.key || item.name.trim().toLowerCase() === rule.name.toLowerCase(),
+        ),
+    )
+    .map((rule) => ({
+      ...rule,
+      when: rule.when.map((condition) => ({
+        ...condition,
+        kinds: condition.kinds.map((id) => ids.get(id) ?? id),
+      })),
+    }));
   const applicable = (rule: ApprovalRule) =>
     rule.when.every((condition) =>
       condition.kinds.every((id) => kinds.some((kind) => kind.id === id)),
@@ -174,6 +193,16 @@ function SoftwareTemplate({
   return (
     <fieldset className="space-y-3" disabled={busy}>
       <p>Choose additions. Existing settings stay unchanged.</p>
+      {!!conflicts.length && (
+        <p>
+          Rename the conflicting kinds to include{" "}
+          {template.kinds
+            .filter((kind) => conflicts.includes(kind.id))
+            .map((kind) => kind.name)
+            .join(", ")}
+          .
+        </p>
+      )}
       {!!availableKinds.length && (
         <div className="flex flex-wrap gap-3">
           {availableKinds.map((kind) => (
@@ -198,14 +227,7 @@ function SoftwareTemplate({
           />{" "}
           <strong>{rule.name}</strong> ·{" "}
           {rule.when
-            .map((condition) =>
-              describe(condition, {
-                ...template,
-                kinds: template.kinds.map(
-                  (kind) => kinds.find((item) => item.id === kind.id) ?? kind,
-                ),
-              }),
-            )
+            .map((condition) => describe(condition, { ...template, kinds: resolved }))
             .join(" or ")}{" "}
           · {signer(rule.key)}
           {!applicable(rule) && " · Requires the template's Feature kind"}
@@ -245,7 +267,8 @@ export function FactoryApprovalRules({
   const [preview, setPreview] = useState<string | null>(null);
   const [draft, setDraft] = useState<{ rules: DraftRule[]; fingerprint: string } | null>(null);
   const save = useMutation({
-    mutationFn: (next: FactoryWorkRules) => updateWorkRules(projectId, next, fingerprint),
+    mutationFn: ({ next, revision }: { next: FactoryWorkRules; revision: string }) =>
+      updateWorkRules(projectId, next, revision),
     onError: () => client.invalidateQueries({ queryKey: factoryKeys.settings(projectId) }),
     onSuccess: async (settings) => {
       const queryKey = factoryKeys.settings(projectId);
@@ -280,16 +303,16 @@ export function FactoryApprovalRules({
                 Settings changed. Close and reopen the preview to review additions.
               </p>
             )}
-            {preview === fingerprint && (
-              <>
+            {preview && (
+              <div hidden={preview !== fingerprint}>
                 <SoftwareTemplate
                   work={work}
                   template={template}
-                  busy={save.isPending}
-                  apply={(next) => save.mutate(next)}
+                  busy={save.isPending || preview !== fingerprint}
+                  apply={(next) => save.mutate({ next, revision: preview })}
                 />
                 {save.isError && <p role="alert">{writeErrorMessage(save.error)}</p>}
-              </>
+              </div>
             )}
           </div>
         )}
@@ -460,7 +483,9 @@ export function FactoryApprovalRules({
         <Button
           size="sm"
           disabled={stale || draft.rules.some((rule) => !rule.name.trim())}
-          onClick={() => save.mutate(approvalDocument(work, draft.rules))}
+          onClick={() =>
+            save.mutate({ next: approvalDocument(work, draft.rules), revision: draft.fingerprint })
+          }
         >
           Save approvals
         </Button>
