@@ -9764,6 +9764,7 @@ describe("Factory board retained state", () => {
       let releasePage: (() => void) | undefined;
       let holdPage = true;
       let releaseManualPage: (() => void) | undefined;
+      let releaseDragPage: (() => void) | undefined;
       let holdRefresh = false;
       let releaseRefresh: (() => void) | undefined;
       const recorded = serve({
@@ -9821,6 +9822,11 @@ describe("Factory board retained state", () => {
               holdRefresh = false;
               return new Promise((resolve) => {
                 releaseRefresh = () => resolve(reply);
+              });
+            }
+            if (filtered && more && !last) {
+              return new Promise((resolve) => {
+                releaseDragPage = () => resolve(reply);
               });
             }
             if (last && !filtered) {
@@ -9900,6 +9906,12 @@ describe("Factory board retained state", () => {
         "Unread",
       );
       expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
+      expect(
+        recorded.filter(
+          ({ path }) =>
+            path === `/v1/projects/${PROJECT_ID}/tickets?stage_id=open&after=lane-next&limit=50`,
+        ),
+      ).toHaveLength(2);
       await approachEnd(scrollBox, false);
       expect(pageRequests()).toHaveLength(2);
       const pagingControl = within(lane).getByRole("button", { name: "Show more tickets" });
@@ -9947,7 +9959,11 @@ describe("Factory board retained state", () => {
       fireEvent.scroll(filteredScroll, { target: { scrollTop: 0 } });
       expect(screen.queryByRole("link", { name: /Second card/ })).toBeNull();
       expect(pageRequests()).toHaveLength(4);
+      fireEvent.pointerDown(filteredScroll);
+      fireEvent.scroll(filteredScroll, { target: { scrollTop: 100 } });
       await approachEnd(filteredScroll, false);
+      await waitFor(() => expect(releaseDragPage).toBeDefined());
+      await act(async () => releaseDragPage!());
       await waitFor(() => expect(pageRequests()).toHaveLength(5));
       expect(pageRequests()[4].path).toContain("after=filtered-next");
       expect(pageRequests()[4].path).toContain("owner=sam%40example.test");
@@ -9960,6 +9976,25 @@ describe("Factory board retained state", () => {
       expect(within(filteredLane).getByRole("button", { name: "Show more tickets" })).toHaveClass(
         "sr-only",
       );
+      // The same scrollbar drag reaches the new bottom after a nonempty page arrives.
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: 2300 } });
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: 2400 } });
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => resolve());
+        });
+      });
+      const dragFallback = within(filteredLane).getByRole("button", { name: "Show more tickets" });
+      expect(dragFallback).not.toHaveFocus();
+      expect(dragFallback).not.toHaveClass("sr-only");
+      await approachEnd(filteredScroll, false);
+      expect(pageRequests()).toHaveLength(5);
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: 0 } });
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => resolve());
+        });
+      });
       Object.defineProperty(filteredScroll, "scrollHeight", {
         configurable: true,
         get: () =>

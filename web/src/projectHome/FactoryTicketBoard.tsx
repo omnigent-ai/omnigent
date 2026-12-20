@@ -2094,6 +2094,28 @@ function LanePageLoader({
     observer.observe(root);
     return () => observer.disconnect();
   }, [scrollRoot]);
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || !query.hasNextPage) return;
+    let frame: number | null = null;
+    const measureBottom = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        const atBottom = root.scrollTop + root.clientHeight >= root.scrollHeight - 1;
+        setScrollMeasurement((measurement) =>
+          measurement === null || measurement.atBottom === atBottom
+            ? measurement
+            : { ...measurement, atBottom },
+        );
+      });
+    };
+    root.addEventListener("scroll", measureBottom, { passive: true });
+    return () => {
+      root.removeEventListener("scroll", measureBottom);
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [scrollRoot, query.hasNextPage]);
   const fetchNextPage = query.fetchNextPage;
   const fetchMore = useCallback(async () => {
     try {
