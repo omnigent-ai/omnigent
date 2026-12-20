@@ -86,38 +86,38 @@ function cachedWindowKey(
 }
 
 /** The events the ticket's timeline has loaded, oldest first, read from its cache with no request. */
-export function useLoadedTicketEvents(
-  projectId: string,
-  ticketId: string,
-  target: number | null = null,
-): readonly TicketEvent[] {
-  const info = useServerInfo();
-  const loadsOlder = info !== "loading" && info.factory_ticket_events_newest_first === true;
+export function useLoadedTicketEvents(projectId: string, ticketId: string): readonly TicketEvent[] {
   const client = useQueryClient();
   const subscribe = useCallback(
     (onChange: () => void) => client.getQueryCache().subscribe(onChange),
     [client],
   );
-  const data = useSyncExternalStore(subscribe, () =>
-    client.getQueryData<ActivityData>(ticketEventsKey(projectId, ticketId, loadsOlder)),
-  );
-  const window = useSyncExternalStore(subscribe, () =>
-    target === null
-      ? undefined
-      : client.getQueryData<WindowData>(
-          cachedWindowKey(client, projectId, ticketId, loadsOlder, target),
-        ),
-  );
+  const readCachedPages = useMemo(() => {
+    let previous: (ActivityData | WindowData)[] = [];
+    return () => {
+      const next = client
+        .getQueryCache()
+        .findAll({ queryKey: [...factoryKeys.ticket(projectId, ticketId), "events"] })
+        .flatMap((query) => {
+          const data = query.state.data as ActivityData | WindowData | undefined;
+          return data ? [data] : [];
+        });
+      // Cache notifications also cover metadata changes; snapshots must retain their identity.
+      if (next.length !== previous.length || next.some((data, index) => data !== previous[index]))
+        previous = next;
+      return previous;
+    };
+  }, [client, projectId, ticketId]);
+  const cachedPages = useSyncExternalStore(subscribe, readCachedPages);
   return useMemo(() => {
-    const entries = data?.pages.flatMap((page) => page.data) ?? [];
-    if (window?.pages.every((page) => page.trusted)) {
-      const merged = new Map(entries.map((event) => [event.position, event]));
-      for (const page of window.pages)
+    const merged = new Map<number, TicketEvent>();
+    for (const data of cachedPages)
+      for (const page of data.pages) {
+        if ("trusted" in page && !page.trusted) continue;
         for (const event of page.data) merged.set(event.position, event);
-      return [...merged.values()].sort((left, right) => left.position - right.position);
-    }
-    return loadsOlder ? entries.reverse() : entries;
-  }, [data, loadsOlder, window]);
+      }
+    return [...merged.values()].sort((left, right) => left.position - right.position);
+  }, [cachedPages]);
 }
 
 /** Pages keep their history boundaries while the newest end gains committed events. */

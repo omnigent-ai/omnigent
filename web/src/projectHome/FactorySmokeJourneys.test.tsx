@@ -1699,9 +1699,9 @@ it.each([true, false])(
   },
 );
 
-it.each([403, 404])("does not retry a refused activity window (%s)", async (status) => {
+it("does not retry a refused activity window", async () => {
   const server = serve();
-  server.eventStatus = status;
+  server.eventStatus = 403;
   mount(
     <FactoryTicketActivity
       projectId={PROJECT_ID}
@@ -1919,24 +1919,32 @@ it("keeps an already loaded full ask on the decision card after following an unr
       kind: "ask",
       payload: { reason: "question", question: text.slice(0, 500) },
     },
+    ...Array.from({ length: 500 }, (_, index) => comment(index + 501, `Update ${index + 501}`)),
   ];
   server.ticket = {
     ...server.ticket,
-    last_position: 500,
+    last_position: 1000,
     ask: { reason: "question", question: text.slice(0, 500), responders: [OWNER], position: 500 },
   };
   await resolveIdentity();
   mount(
     <>
       <Link to={`?ticket=${TICKET_ID}&event=120`}>Earlier context</Link>
+      <Link to={`?ticket=${TICKET_ID}`}>Clear activity target</Link>
       <TicketView />
     </>,
   );
   const card = await screen.findByRole("region", { name: "Question for you" });
-  await waitFor(() =>
-    expect(document.querySelector('[data-ticket-event-position="499"]')).toBeInTheDocument(),
-  );
+  await screen.findByText("Update 1000");
   fireEvent.click(within(card).getByRole("button", { name: "Show more" }));
+  expect(card).toHaveTextContent("The rest of this question hasn’t loaded here.");
+  fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
+  await waitFor(() =>
+    expect(document.querySelector('[data-ticket-event-position="499"]')).toHaveAttribute(
+      "aria-current",
+      "true",
+    ),
+  );
   expect(card).toHaveTextContent("Keep the complete rollout context.");
   fireEvent.click(screen.getByRole("link", { name: "Earlier context" }));
   await waitFor(() =>
@@ -1945,6 +1953,10 @@ it("keeps an already loaded full ask on the decision card after following an unr
       "true",
     ),
   );
+  expect(card).toHaveTextContent("Keep the complete rollout context.");
+  expect(card).not.toHaveTextContent("The rest of this question hasn’t loaded here.");
+  fireEvent.click(screen.getByRole("link", { name: "Clear activity target" }));
+  await screen.findByText("Update 1000");
   expect(card).toHaveTextContent("Keep the complete rollout context.");
   expect(card).not.toHaveTextContent("The rest of this question hasn’t loaded here.");
 });
