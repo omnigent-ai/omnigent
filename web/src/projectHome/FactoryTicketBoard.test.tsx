@@ -535,6 +535,81 @@ function captureSessionFrames() {
   };
 }
 
+function observeLanePages() {
+  const observers = new Map<object, { root: Element | Document | null; intersect: () => void }>();
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(callback: IntersectionObserverCallback, options: IntersectionObserverInit) {
+        observers.set(this, {
+          root: options.root ?? null,
+          intersect: () =>
+            callback(
+              [{ isIntersecting: true } as IntersectionObserverEntry],
+              this as unknown as IntersectionObserver,
+            ),
+        });
+      }
+      observe() {}
+      disconnect() {
+        observers.delete(this);
+      }
+    },
+  );
+  return async (root: HTMLElement, scroll = true) => {
+    if (scroll) {
+      await act(async () => {
+        fireEvent.wheel(root, { deltaY: 100 });
+        fireEvent.scroll(root, { target: { scrollTop: root.scrollTop + 100 } });
+      });
+    }
+    await act(async () => {
+      for (const observer of [...observers.values()]) {
+        if (observer.root === root) observer.intersect();
+      }
+    });
+  };
+}
+
+function observeLaneResizes() {
+  const observers = new Map<
+    object,
+    { root?: Element; resize: (width: number, height: number) => void }
+  >();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(callback: ResizeObserverCallback) {
+        observers.set(this, {
+          resize: (width, height) =>
+            callback(
+              [
+                {
+                  target: observers.get(this)!.root,
+                  contentRect: { width, height },
+                } as ResizeObserverEntry,
+              ],
+              this as unknown as ResizeObserver,
+            ),
+        });
+      }
+      observe(root: Element) {
+        observers.get(this)!.root = root;
+      }
+      disconnect() {
+        observers.delete(this);
+      }
+    },
+  );
+  return async (root: HTMLElement, width = 320, height = root.clientHeight) => {
+    await act(async () => {
+      for (const observer of [...observers.values()]) {
+        if (observer.root === root) observer.resize(width, height);
+      }
+    });
+  };
+}
+
 beforeEach(async () => {
   vi.stubGlobal(
     "fetch",
@@ -7804,6 +7879,7 @@ describe("Factory board groups", () => {
         return undefined;
       },
     });
+    const approachEnd = observeLanePages();
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const subject = () => (
       <QueryClientProvider client={client}>
@@ -7839,7 +7915,7 @@ describe("Factory board groups", () => {
     const rendered = render(subject());
     await toggleFilter("Ticket action", "Needs you");
     await screen.findByRole("link", { name: /first@example.com first/ });
-    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await approachEnd(screen.getByTestId("factory-lane-open").lastElementChild as HTMLElement);
     await screen.findByRole("link", { name: /first@example.com later/ });
     viewer = "second@example.com";
     rendered.rerender(subject());
@@ -7959,10 +8035,11 @@ describe("Factory board groups", () => {
 
   it("keeps action filters and truthful totals through paging and owner grouping", async () => {
     const recorded = serveActionFilters();
+    const approachEnd = observeLanePages();
     renderHome(true);
     await toggleFilter("Ticket action", "Needs you");
     let open = await screen.findByRole("region", { name: "Open" });
-    fireEvent.click(await within(open).findByRole("button", { name: "Load more" }));
+    await approachEnd(open.lastElementChild as HTMLElement);
     expect(await within(open).findByRole("link", { name: /Needle decision/ })).toBeInTheDocument();
     expect(within(open).getByRole("heading")).toHaveTextContent("1");
     await toggleFilter("Owner", `Pat ${otherOwner}`);
@@ -9646,57 +9723,334 @@ describe("Factory board retained state", () => {
     expect(action).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("pages lane tickets and markers with their shared cursor and retains both pages", async () => {
-    let nextPageUnavailable = true;
-    const recorded = serve({
-      owned: true,
-      level: LEVEL_READ,
-      override: (_method, path, _body, url) => {
-        if (url.searchParams.get("stage_id") !== "open") return undefined;
-        const more = url.searchParams.has("after");
-        const id = more ? NEW_TICKET_ID : TICKET_ID;
-        if (path.endsWith("/tickets") && more && nextPageUnavailable) return [500, {}];
-        if (path.endsWith("/tickets"))
-          return [
-            200,
-            {
-              data: [ticket({ id, title: more ? "Second card" : "First card" })],
-              next_cursor: more ? null : "lane-next",
-            },
-          ];
-        if (path.endsWith("/read-state"))
-          return [
-            200,
-            { data: [{ ticket_id: id, unread: more }], next_cursor: more ? null : "lane-next" },
-          ];
-        return undefined;
-      },
-    });
-    renderHome(true);
-    const lane = await screen.findByRole("region", { name: "Open" });
-    const first = await within(lane).findByRole("link", { name: /First card/ });
-    expect(first).not.toHaveTextContent("Unread");
-    fireEvent.click(within(lane).getByRole("button", { name: "Load more" }));
-    expect(await within(lane).findByRole("alert")).toHaveTextContent("Couldn’t load more tickets.");
-    expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
-    nextPageUnavailable = false;
-    fireEvent.click(within(lane).getByRole("button", { name: "Try again" }));
-    expect(await within(lane).findByRole("link", { name: /Second card/ })).toHaveTextContent(
-      "Unread",
-    );
-    expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
-    expect(within(lane).queryByRole("button", { name: "Load more" })).toBeNull();
-    expect(
-      recorded.filter(
-        ({ path }) =>
-          path === `/v1/projects/${PROJECT_ID}/tickets?stage_id=open&after=lane-next&limit=50`,
-      ),
-    ).toHaveLength(2);
-    for (const resource of ["tickets", "read-state"])
-      expect(recorded.map(({ path }) => path)).toContain(
-        `/v1/projects/${PROJECT_ID}/${resource}?stage_id=open&after=lane-next&limit=50`,
+  it.each([false, true])(
+    "automatically pages lane tickets and markers without draining pages, and retries errors (phone=%s)",
+    async (phone) => {
+      viewport.phone = phone;
+      identity.owner = "owner@example.com";
+      mockProjectFolderMenu();
+      const approachEnd = observeLanePages();
+      const resizeLane = observeLaneResizes();
+      let nextPageUnavailable = true;
+      let releasePage: (() => void) | undefined;
+      let holdPage = true;
+      let releaseManualPage: (() => void) | undefined;
+      let releaseDragPage: (() => void) | undefined;
+      let holdRefresh = false;
+      let releaseRefresh: (() => void) | undefined;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        extraSettings: () => ({
+          ticket_filters: true,
+          ticket_owner_handoffs: true,
+          ticket_filter_groups: ["owner"],
+          ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
+        }),
+        override: (_method, path, _body, url) => {
+          if (url.searchParams.get("stage_id") !== "open") return undefined;
+          const more = url.searchParams.has("after");
+          const filtered = url.searchParams.has("needs");
+          const last = ["lane-last", "filtered-last"].includes(url.searchParams.get("after") ?? "");
+          const id = last ? "e".repeat(32) : more ? NEW_TICKET_ID : TICKET_ID;
+          if (path.endsWith("/tickets") && more && nextPageUnavailable) {
+            if (!holdPage) return [500, {}];
+            holdPage = false;
+            return new Promise((resolve) => {
+              releasePage = () => resolve([500, {}]);
+            });
+          }
+          if (path.endsWith("/tickets") && url.searchParams.get("after") === "lane-empty")
+            return [200, { data: [], next_cursor: "lane-last" }];
+          if (path.endsWith("/tickets")) {
+            const reply: Reply = [
+              200,
+              {
+                data: [
+                  ticket({
+                    id,
+                    title: filtered
+                      ? "Filtered card"
+                      : last
+                        ? "Last card"
+                        : more
+                          ? "Second card"
+                          : "First card",
+                  }),
+                ],
+                next_cursor: more
+                  ? last
+                    ? null
+                    : filtered
+                      ? "filtered-last"
+                      : "lane-empty"
+                  : filtered
+                    ? "filtered-next"
+                    : "lane-next",
+              },
+            ];
+            if (!more && holdRefresh) {
+              holdRefresh = false;
+              return new Promise((resolve) => {
+                releaseRefresh = () => resolve(reply);
+              });
+            }
+            if (filtered && more && !last) {
+              return new Promise((resolve) => {
+                releaseDragPage = () => resolve(reply);
+              });
+            }
+            if (last && !filtered) {
+              return new Promise((resolve) => {
+                releaseManualPage = () => resolve(reply);
+              });
+            }
+            return reply;
+          }
+          if (path.endsWith("/read-state"))
+            return [
+              200,
+              { data: [{ ticket_id: id, unread: more }], next_cursor: more ? null : "lane-next" },
+            ];
+          return undefined;
+        },
+      });
+      const client = renderHome(true);
+      const lane = await screen.findByTestId("factory-lane-open");
+      const first = await within(lane).findByRole("link", { name: /First card/ });
+      const scrollBox = first.closest(".overflow-y-auto") as HTMLElement;
+      Object.defineProperties(scrollBox, {
+        scrollHeight: {
+          configurable: true,
+          get: () =>
+            within(lane)
+              .queryByRole("button", { name: "Show more tickets" })
+              ?.classList.contains("sr-only") === false
+              ? 620
+              : 590,
+        },
+        clientHeight: { configurable: true, value: 600 },
+      });
+      expect(first).not.toHaveTextContent("Unread");
+      expect(within(lane).queryByRole("button", { name: "Load more" })).toBeNull();
+      const pageRequests = () =>
+        recorded.filter(({ path }) => path.includes("/tickets?") && path.includes("after="));
+      expect(pageRequests()).toHaveLength(0);
+      // An underfilled lane can reach another page without being able to scroll.
+      await approachEnd(scrollBox, false);
+      await waitFor(() => expect(releasePage).toBeDefined());
+      expect(within(lane).getByRole("status")).toHaveTextContent("Loading more tickets");
+      expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
+      await approachEnd(scrollBox);
+      expect(pageRequests()).toHaveLength(1);
+      await act(async () => releasePage!());
+      expect(await within(lane).findByRole("alert")).toHaveTextContent(
+        "Couldn’t load more tickets.",
       );
-  });
+      const firstPageRequests = () =>
+        recorded.filter(({ path }) => path.includes("/tickets?") && !path.includes("after="));
+      const beforeRefresh = firstPageRequests().length;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+      });
+      expect(firstPageRequests().length).toBeGreaterThan(beforeRefresh);
+      expect(within(lane).getByRole("button", { name: "Try again" })).toBeInTheDocument();
+      expect(within(lane).queryByRole("status")).toBeNull();
+      await approachEnd(scrollBox);
+      await approachEnd(scrollBox, false);
+      expect(pageRequests()).toHaveLength(1);
+      nextPageUnavailable = false;
+      holdRefresh = true;
+      let refresh: Promise<void> | undefined;
+      act(() => {
+        refresh = client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+      });
+      await waitFor(() => expect(releaseRefresh).toBeDefined());
+      fireEvent.click(within(lane).getByRole("button", { name: "Try again" }));
+      expect(within(lane).getByRole("alert")).toHaveTextContent("Couldn’t load more tickets.");
+      expect(pageRequests()).toHaveLength(1);
+      await act(async () => {
+        releaseRefresh!();
+        await refresh;
+      });
+      expect(await within(lane).findByRole("link", { name: /Second card/ })).toHaveTextContent(
+        "Unread",
+      );
+      expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
+      expect(
+        recorded.filter(
+          ({ path }) =>
+            path === `/v1/projects/${PROJECT_ID}/tickets?stage_id=open&after=lane-next&limit=50`,
+        ),
+      ).toHaveLength(2);
+      await approachEnd(scrollBox, false);
+      expect(pageRequests()).toHaveLength(2);
+      const pagingControl = within(lane).getByRole("button", { name: "Show more tickets" });
+      expect(pagingControl).not.toHaveClass("sr-only");
+      act(() => pagingControl.focus());
+      Object.defineProperty(scrollBox, "scrollHeight", { configurable: true, value: 2000 });
+      fireEvent.scroll(scrollBox, { target: { scrollTop: 1400 } });
+      fireEvent.click(pagingControl);
+      await waitFor(() => expect(pageRequests()).toHaveLength(3));
+      await waitFor(() => expect(pagingControl).toHaveAttribute("aria-busy", "false"));
+      expect(within(lane).queryByRole("link", { name: /Last card/ })).toBeNull();
+      // At the physical bottom, downward input cannot increase the offset after an empty page.
+      fireEvent.wheel(scrollBox, { deltaY: 100 });
+      fireEvent.scroll(scrollBox, { target: { scrollTop: 1400 } });
+      await approachEnd(scrollBox, false);
+      expect(pageRequests()).toHaveLength(3);
+      expect(pagingControl).not.toHaveClass("sr-only");
+      fireEvent.click(pagingControl);
+      await waitFor(() => expect(releaseManualPage).toBeDefined());
+      expect(pagingControl).toHaveFocus();
+      expect(pagingControl).toHaveAttribute("aria-disabled", "true");
+      expect(pagingControl).toHaveAttribute("aria-busy", "true");
+      fireEvent.click(pagingControl);
+      expect(pageRequests()).toHaveLength(4);
+      await act(async () => releaseManualPage!());
+      await within(lane).findByRole("link", { name: /Last card/ });
+      expect(pagingControl).toHaveFocus();
+      expect(pagingControl).toHaveTextContent("All tickets shown");
+      act(() => pagingControl.blur());
+      expect(within(lane).queryByRole("button", { name: "All tickets shown" })).toBeNull();
+      await approachEnd(scrollBox);
+      expect(pageRequests()).toHaveLength(4);
+      for (const resource of ["tickets", "read-state"])
+        expect(recorded.map(({ path }) => path)).toContain(
+          `/v1/projects/${PROJECT_ID}/${resource}?stage_id=open&after=lane-next&limit=50`,
+        );
+      fireEvent.click(screen.getByRole("link", { name: "Open filtered link" }));
+      const filteredCard = await screen.findByRole("link", { name: /Filtered card/ });
+      const filteredLane = screen.getByTestId("factory-lane-open");
+      const filteredScroll = filteredCard.closest(".overflow-y-auto") as HTMLElement;
+      Object.defineProperties(filteredScroll, {
+        scrollHeight: { configurable: true, value: 3000 },
+        clientHeight: { configurable: true, value: 600 },
+      });
+      fireEvent.scroll(filteredScroll, { target: { scrollTop: 0 } });
+      expect(screen.queryByRole("link", { name: /Second card/ })).toBeNull();
+      expect(pageRequests()).toHaveLength(4);
+      fireEvent.pointerDown(filteredScroll);
+      fireEvent.scroll(filteredScroll, { target: { scrollTop: 100 } });
+      await approachEnd(filteredScroll, false);
+      await waitFor(() => expect(releaseDragPage).toBeDefined());
+      await act(async () => releaseDragPage!());
+      await waitFor(() => expect(pageRequests()).toHaveLength(5));
+      expect(pageRequests()[4].path).toContain("after=filtered-next");
+      expect(pageRequests()[4].path).toContain("owner=sam%40example.test");
+      await waitFor(() =>
+        expect(within(filteredLane).getAllByRole("link", { name: /Filtered card/ })).toHaveLength(
+          2,
+        ),
+      );
+      expect(within(filteredLane).queryByRole("status")).toBeNull();
+      expect(within(filteredLane).getByRole("button", { name: "Show more tickets" })).toHaveClass(
+        "sr-only",
+      );
+      // The same scrollbar drag reaches the new bottom after a nonempty page arrives.
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: 2300 } });
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: 2400 } });
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => resolve());
+        });
+      });
+      const dragFallback = within(filteredLane).getByRole("button", { name: "Show more tickets" });
+      expect(dragFallback).not.toHaveFocus();
+      expect(dragFallback).not.toHaveClass("sr-only");
+      await approachEnd(filteredScroll, false);
+      expect(pageRequests()).toHaveLength(5);
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: 0 } });
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => resolve());
+        });
+      });
+      Object.defineProperty(filteredScroll, "scrollHeight", {
+        configurable: true,
+        get: () =>
+          within(filteredLane)
+            .getByRole("button", { name: "Show more tickets" })
+            .classList.contains("sr-only")
+            ? 590
+            : 620,
+      });
+      await resizeLane(filteredScroll);
+      const fallback = within(filteredLane).getByRole("button", { name: "Show more tickets" });
+      expect(fallback).not.toHaveClass("sr-only");
+      const fallbackVisibility: boolean[] = [];
+      const visibilityObserver = new MutationObserver((records) => {
+        for (const record of records) {
+          fallbackVisibility.push(!record.oldValue?.split(" ").includes("sr-only"));
+        }
+      });
+      visibilityObserver.observe(fallback, {
+        attributes: true,
+        attributeFilter: ["class"],
+        attributeOldValue: true,
+      });
+      try {
+        // Scrollbars alternate the content width without changing the lane's height.
+        await resizeLane(filteredScroll, 305);
+        await resizeLane(filteredScroll, 320);
+        await resizeLane(filteredScroll, 305);
+        await resizeLane(filteredScroll, 320);
+        expect(fallback).not.toHaveClass("sr-only");
+        expect(fallbackVisibility).not.toContain(false);
+      } finally {
+        visibilityObserver.disconnect();
+      }
+      expect(pageRequests()).toHaveLength(5);
+      Object.defineProperties(filteredScroll, {
+        scrollHeight: { configurable: true, value: 3000 },
+        clientHeight: { configurable: true, value: 500 },
+      });
+      fireEvent.scroll(filteredScroll, { target: { scrollTop: 0 } });
+      await resizeLane(filteredScroll);
+      expect(within(filteredLane).getByRole("button", { name: "Show more tickets" })).toHaveClass(
+        "sr-only",
+      );
+      // Scroll restoration can raise the offset repeatedly after a lane remounts.
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
+      await approachEnd(filteredScroll, false);
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
+      await approachEnd(filteredScroll, false);
+      expect(pageRequests()).toHaveLength(5);
+      await act(async () => {
+        fireEvent.keyDown(filteredScroll, { key: "ArrowUp" });
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop - 100 } });
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
+      await approachEnd(filteredScroll, false);
+      expect(pageRequests()).toHaveLength(5);
+      const inputTime = performance.now();
+      const clock = vi.spyOn(performance, "now").mockReturnValue(inputTime);
+      fireEvent.pointerDown(filteredScroll);
+      clock.mockReturnValue(inputTime + 1001);
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
+      await approachEnd(filteredScroll, false);
+      expect(pageRequests()).toHaveLength(5);
+      clock.mockRestore();
+      await act(async () => {
+        fireEvent.keyDown(filteredScroll, { key: "PageDown" });
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
+      await approachEnd(filteredScroll, false);
+      await waitFor(() => expect(pageRequests()).toHaveLength(6));
+      expect(pageRequests()[5].path).toContain("after=filtered-last");
+      await waitFor(() =>
+        expect(within(filteredLane).getAllByRole("link", { name: /Filtered card/ })).toHaveLength(
+          3,
+        ),
+      );
+    },
+  );
 
   it("keeps loaded cards on a failed lane refresh", async () => {
     let unavailable = false;
@@ -11843,6 +12197,7 @@ async function renderCardStatuses() {
       ];
     },
   });
+  const approachEnd = observeLanePages();
   const client = renderHome(true);
   await screen.findByText("Older server");
   const board = within(screen.getByTestId("factory-ticket-board"));
@@ -11862,7 +12217,7 @@ async function renderCardStatuses() {
       ].map((path) => [path, recorded.filter((request) => request.path === path).length]),
     );
   async function loadNextPage() {
-    fireEvent.click(board.getByRole("button", { name: "Load more" }));
+    await approachEnd(board.getByText("Older server").closest(".overflow-y-auto") as HTMLElement);
     await waitFor(() => expect(releasePage).toBeDefined());
     await act(async () => {
       vi.advanceTimersByTime(31_000);
