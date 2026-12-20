@@ -4672,8 +4672,9 @@ def create_runner_app(
             ),
         )
         snapshot = init_context.envelope.snapshot if init_context.envelope is not None else None
-        host_restart_notices.initialized(
+        await host_restart_notices.initialized(
             session_id,
+            harness=harness_name,
             has_prior_turns=bool(
                 (snapshot is not None and (snapshot.external_session_id or snapshot.own_cost_usd))
                 or any(item.get("role") == "assistant" for item in history)
@@ -5048,6 +5049,7 @@ def create_runner_app(
 
         forget_spawn_family(session_id)
         forget_session_instructions(session_id)
+        await host_restart_notices.delete(session_id)
 
         # Increment before clearing caches so in-flight fills see a changed
         # generation and discard rather than repopulating entries for a dead
@@ -8218,10 +8220,12 @@ def create_runner_app(
                                     )
             if not _owns_live_turn():
                 return
-            restart_notice_pending = bool(host_restart_notices.instructions(conv_id))
-            event_body = host_restart_notices.apply(
+            event_body = await host_restart_notices.apply(
                 conv_id, harness_name, _wrap_as_message_event(_instr_body)
             )
+            if not _owns_live_turn():
+                return
+            restart_notice_pending = bool(host_restart_notices.instructions(conv_id))
             instructions_update = None
             given_instructions = None
             if harness_name == "claude-native" and body.get("role", "user") == "user":
@@ -8585,7 +8589,9 @@ def create_runner_app(
                                             )
                                     continue
                                 if restart_notice_pending:
-                                    host_restart_notices.observe(conv_id, harness_name, event)
+                                    await host_restart_notices.observe(
+                                        conv_id, harness_name, event
+                                    )
                                 if _evt_type == "response.output_text.delta":
                                     delta = event.get("delta")
                                     if delta is not None:

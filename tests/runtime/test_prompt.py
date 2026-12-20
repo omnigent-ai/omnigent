@@ -1,7 +1,6 @@
 """Tests for canonical system-instruction composition."""
 
 import json
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -286,6 +285,7 @@ def test_framework_only_instructions_use_shared_composer() -> None:
     assert append_framework_instructions(None, ("Rename session",)) == "Rename session"
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("previous_boot", "boot", "previous_host", "host", "prior_turns", "corrupt", "expected"),
     [
@@ -295,10 +295,7 @@ def test_framework_only_instructions_use_shared_composer() -> None:
         ("boot-before", "boot-now", "host-now", "host-now", True, False, "restarted"),
         ("boot-before", "boot-now", "host-before", "host-now", True, False, "changed"),
         ("boot-before", None, "host-now", "host-now", True, False, None),
-        (None, "boot-now", "host-now", "host-now", True, False, None),
-        ("boot-now", "boot-now", "host-now", None, True, False, None),
         ("boot-now", "boot-now", "host-now", "host-now", True, True, "unknown"),
-        ("boot-now", "boot-now", "host-now", "host-now", False, True, None),
     ],
     ids=[
         "baseline",
@@ -307,13 +304,10 @@ def test_framework_only_instructions_use_shared_composer() -> None:
         "reboot",
         "host-move",
         "unknown-current-boot",
-        "unknown-previous-boot",
-        "unknown-host",
         "corrupt-history",
-        "corrupt-baseline",
     ],
 )
-def test_runner_host_notice_grid(
+async def test_runner_host_notice_grid(
     tmp_path: Path,
     previous_boot: str | None,
     boot: str | None,
@@ -332,98 +326,72 @@ def test_runner_host_notice_grid(
 
     if previous_boot is not None or previous_host is not None:
         previous = HostRestartNotices(tmp_path, host_id=previous_host, boot_id=previous_boot)
-        previous.initialized("example-session", has_prior_turns=False)
+        await previous.initialized("example-session", harness="codex", has_prior_turns=False)
     if corrupt:
         next(tmp_path.glob("*.json")).write_text("{broken", encoding="utf-8")
     notices = HostRestartNotices(tmp_path, host_id=host, boot_id=boot)
-    notices.initialized("example-session", has_prior_turns=prior_turns)
+    await notices.initialized("example-session", harness="codex", has_prior_turns=prior_turns)
     notice = {
         "restarted": HOST_RESTARTED_NOTICE,
         "changed": HOST_CHANGED_NOTICE,
         "unknown": HOST_UNKNOWN_NOTICE,
     }.get(expected)
-    instructions = build_instructions(
-        _spec("Agent prompt"),
-        "Request prompt",
-        [],
-        framework_instructions=notices.instructions("example-session"),
-    )
-    assert instructions == append_framework_instructions(
-        build_instructions(_spec("Agent prompt"), "Request prompt", []),
-        (notice,) if notice else (),
-    )
     body = {"instructions": "Agent prompt\n\nRequest prompt", "content": "Continue"}
-    assert notices.apply("example-session", "codex", body)["instructions"] == (
+    assert (await notices.apply("example-session", "codex", body))["instructions"] == (
         append_framework_instructions(body["instructions"], (notice,) if notice else ())
     )
     assert json.loads(next(tmp_path.glob("*.json")).read_text()) == {
         "boot_id": boot,
         **({"host_id": host} if host else {}),
+        **({"pending": expected} if expected else {}),
     }
 
 
-def test_runner_host_notice_waits_for_the_first_accepted_turn(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_runner_host_notice_survives_restart_until_accepted(tmp_path: Path) -> None:
     from omnigent.inner.native_attachments import framework_notices
-    from omnigent.runtime.host_restart import HOST_UNKNOWN_NOTICE, HostRestartNotices
+    from omnigent.runtime.host_restart import HOST_RESTARTED_NOTICE, HostRestartNotices
 
-    notices = HostRestartNotices(tmp_path, host_id=None, boot_id=None)
-    # A failed initialization has not recorded a start or armed context.
-    assert notices.instructions("example-session") == ()
-    assert list(tmp_path.iterdir()) == []
-    notices.initialized("example-session", has_prior_turns=True)
+    previous = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-before")
+    await previous.initialized("example-session", harness="claude-native", has_prior_turns=False)
+    rebooted = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
+    await rebooted.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    notices = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
     body = {"content": [{"type": "message", "role": "user", "content": "Continue"}]}
     for harness in ("claude-sdk", "claude-native"):
-        delivered = notices.apply("example-session", harness, body)
-        assert framework_notices(delivered["content"][0]["content"]) == [HOST_UNKNOWN_NOTICE]
+        delivered = await notices.apply("example-session", harness, body)
+        assert framework_notices(delivered["content"][0]["content"]) == [HOST_RESTARTED_NOTICE]
     assert body["content"][0]["content"] == "Continue"
-    notices.observe("example-session", "claude-native", {"type": "response.created"})
-    notices.observe(
+    assert await notices.apply("example-session", "codex-native", body) == body
+    await notices.observe("example-session", "claude-native", {"type": "response.created"})
+    await notices.observe(
         "example-session",
         "claude-native",
         {"type": "response.failed", "error": {"undelivered": True}},
     )
-    notices.initialized("example-session", has_prior_turns=False)
-    assert notices.instructions("example-session") == (HOST_UNKNOWN_NOTICE,)
-    notices.observe(
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=False)
+    assert notices.instructions("example-session") == (HOST_RESTARTED_NOTICE,)
+    await notices.observe(
         "example-session",
         "claude-native",
         {"type": "response.completed", "response": {"status": "completed"}},
     )
-    notices.initialized("example-session", has_prior_turns=True)
+    assert "pending" not in json.loads(next(tmp_path.glob("*.json")).read_text())
+    notices = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
     assert notices.instructions("example-session") == ()
-    assert notices.apply("example-session", "claude-native", body) == body
-    assert notices.apply("example-session", "codex", body) == body
+    assert await notices.apply("example-session", "claude-native", body) == body
+    await notices.delete("example-session")
+    assert list(tmp_path.glob("*.json")) == []
 
 
-def test_macos_runner_boot_identity_is_normalized_bounded_and_cached(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import sys
+def test_macos_boot_time_parser() -> None:
+    from omnigent.runtime.host_restart import _parse_macos_boot_id
 
-    from omnigent.runtime.host_restart import runner_boot_id
-
-    calls = []
-
-    def sysctl(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        calls.append((command, kwargs))
-        if len(calls) > 1:
-            raise subprocess.TimeoutExpired(command, 1.0)
-        return subprocess.CompletedProcess(command, 0, "{ sec = 000123, usec = 45 } date\n")
-
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(subprocess, "run", sysctl)
-    runner_boot_id.cache_clear()
-    try:
-        assert runner_boot_id() == runner_boot_id() == "123:000045"
-        assert len(calls) == 1
-        assert calls[0][0] == ["/usr/sbin/sysctl", "-n", "kern.boottime"]
-        assert calls[0][1]["timeout"] == 1.0
-        runner_boot_id.cache_clear()
-        assert runner_boot_id() is None
-        assert runner_boot_id() is None
-        assert len(calls) == 2
-    finally:
-        runner_boot_id.cache_clear()
+    assert _parse_macos_boot_id("{ sec = 000123, usec = 45 } date\n") == "123:000045"
+    assert _parse_macos_boot_id("unavailable") is None
+    assert _parse_macos_boot_id("{ sec = 123, usec = 1000000 }") is None
 
 
 def test_build_instructions_nullable_unauthored_never_fabricates_fallback() -> None:

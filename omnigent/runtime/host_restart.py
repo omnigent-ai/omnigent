@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
+import stat
 import subprocess
 import sys
 from functools import cache
@@ -13,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from omnigent.harness_aliases import is_native_harness
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.native_attachments import framework_text_notice_block
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native.owner_claim import current_boot_id
@@ -20,17 +24,23 @@ from omnigent.runtime.prompt import append_framework_instructions
 
 _logger = logging.getLogger(__name__)
 _EPHEMERAL_WARNING = (
-    "; files under /tmp or other ephemeral paths may be gone. Rebuild anything you kept there."
+    ". Anything under /tmp or other ephemeral paths may be gone and won't come back; "
+    "rebuild it now rather than waiting for it. Keep anything that must survive a restart "
+    "in the workspace, the session's own identity area or a pushed branch."
 )
 HOST_RESTARTED_NOTICE = "This session's host restarted since the last turn" + _EPHEMERAL_WARNING
 HOST_CHANGED_NOTICE = (
     "This session is running on a different host than last time" + _EPHEMERAL_WARNING
 )
 HOST_UNKNOWN_NOTICE = (
-    "This session has prior activity, but its previous host and boot are unknown locally. "
-    "The host may have restarted or the session may have moved; files under /tmp or other "
-    "ephemeral paths may be gone. Check and rebuild anything you kept there."
+    "This session has prior activity, but its previous host and boot are unknown locally; "
+    "the host may have restarted or moved" + _EPHEMERAL_WARNING
 )
+_NOTICE_TEXT = {
+    "restarted": HOST_RESTARTED_NOTICE,
+    "changed": HOST_CHANGED_NOTICE,
+    "unknown": HOST_UNKNOWN_NOTICE,
+}
 
 
 def _macos_boot_id() -> str | None:
@@ -45,7 +55,12 @@ def _macos_boot_id() -> str | None:
         )
     except (OSError, UnicodeError, subprocess.SubprocessError):
         return None
-    match = re.search(r"\{\s*sec\s*=\s*(\d+),\s*usec\s*=\s*(\d+)\s*\}", result.stdout)
+    return _parse_macos_boot_id(result.stdout)
+
+
+def _parse_macos_boot_id(output: str) -> str | None:
+    """Normalize the numeric fields of sysctl's boot time."""
+    match = re.search(r"\{\s*sec\s*=\s*(\d+),\s*usec\s*=\s*(\d+)\s*\}", output)
     if match is None:
         return None
     seconds, microseconds = map(int, match.groups())
@@ -70,16 +85,22 @@ class HostRestartNotices:
             self._identity["host_id"] = host_id
         self._initialized: set[str] = set()
         self._pending: dict[str, str] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
 
-    def initialized(self, session_id: str, *, has_prior_turns: bool) -> None:
-        """Record a successful init once, leaving failed inits free to retry."""
-        if session_id in self._initialized:
-            return
+    def _lock(self, session_id: str) -> asyncio.Lock:
+        return self._locks.setdefault(session_id, asyncio.Lock())
+
+    def _path(self, session_id: str) -> Path:
         filename = hashlib.sha256(session_id.encode()).hexdigest() + ".json"
-        path = self._directory / filename
-        previous = None
+        return self._directory / filename
+
+    def _read_marker(self, session_id: str) -> dict[str, Any] | None:
         try:
-            with path.open(encoding="utf-8") as handle:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(self._path(session_id), flags), "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if not stat.S_ISREG(opened.st_mode) or opened.st_size > 4096:
+                    return None
                 previous = json.loads(handle.read(4096))
             if (
                 not isinstance(previous, dict)
@@ -88,24 +109,50 @@ class HostRestartNotices:
                     value is not None and not isinstance(value, str) for value in previous.values()
                 )
             ):
-                previous = None
+                return None
+            return previous
         except (OSError, UnicodeError, ValueError):
-            pass
-        notice = None
-        if previous is None:
-            if has_prior_turns:
-                notice = HOST_UNKNOWN_NOTICE
-        elif self._different(previous, "host_id"):
-            notice = HOST_CHANGED_NOTICE
-        elif self._different(previous, "boot_id"):
-            notice = HOST_RESTARTED_NOTICE
-        if notice:
-            self._pending[session_id] = notice
+            return None
+
+    def _write_marker(self, session_id: str, pending: str | None) -> None:
+        payload = dict[str, object](self._identity)
+        if pending:
+            payload["pending"] = pending
         try:
-            atomic_write_json(path, dict[str, object](self._identity))
+            atomic_write_json(self._path(session_id), payload)
         except OSError:
             _logger.warning("Could not save session host history", exc_info=True)
-        self._initialized.add(session_id)
+
+    @staticmethod
+    def _can_deliver(harness: str | None) -> bool:
+        return (
+            harness is not None
+            and harness not in {"hermes", "kimi"}
+            and (harness == "claude-native" or not is_native_harness(harness))
+        )
+
+    async def initialized(
+        self, session_id: str, *, harness: str | None, has_prior_turns: bool
+    ) -> None:
+        """Record a successful init once, retaining undelivered context across restarts."""
+        async with self._lock(session_id):
+            if session_id in self._initialized:
+                return
+            previous = await to_thread_joined(self._read_marker, session_id)
+            pending = None
+            if self._can_deliver(harness):
+                if previous is None:
+                    pending = "unknown" if has_prior_turns else None
+                elif self._different(previous, "host_id"):
+                    pending = "changed"
+                elif self._different(previous, "boot_id"):
+                    pending = "restarted"
+                elif previous.get("pending") in _NOTICE_TEXT:
+                    pending = previous["pending"]
+            await to_thread_joined(self._write_marker, session_id, pending)
+            if pending:
+                self._pending[session_id] = pending
+            self._initialized.add(session_id)
 
     def _different(self, previous: dict[str, Any], key: str) -> bool:
         return bool(previous.get(key) and self._identity.get(key)) and (
@@ -114,15 +161,19 @@ class HostRestartNotices:
 
     def instructions(self, session_id: str) -> tuple[str, ...]:
         """Return pending framework instructions without consuming rejected input."""
-        notice = self._pending.get(session_id)
+        notice = _NOTICE_TEXT.get(self._pending.get(session_id, ""))
         return (notice,) if notice else ()
 
-    def accepted(self, session_id: str) -> None:
+    async def accepted(self, session_id: str) -> None:
         """Consume context only after the harness has accepted a turn."""
-        self._pending.pop(session_id, None)
+        async with self._lock(session_id):
+            if self._pending.pop(session_id, None) is not None:
+                await to_thread_joined(self._write_marker, session_id, None)
 
-    def observe(self, session_id: str, harness: str | None, event: dict[str, Any]) -> None:
+    async def observe(self, session_id: str, harness: str | None, event: dict[str, Any]) -> None:
         """Creation and refusal events do not prove the initiating input reached the agent."""
+        if not self._can_deliver(harness) or session_id not in self._pending:
+            return
         event_type = event.get("type")
         response = event.get("response") or {}
         completed = event_type == "response.completed" and response.get("status") == "completed"
@@ -131,18 +182,30 @@ class HostRestartNotices:
             "response.output_item.done",
         }
         if completed or produced_output:
-            self.accepted(session_id)
+            await self.accepted(session_id)
 
-    def apply(self, session_id: str, harness: str | None, body: dict[str, Any]) -> dict[str, Any]:
+    async def delete(self, session_id: str) -> None:
+        """Remove local history after the runner has stopped a deleted session."""
+        async with self._lock(session_id):
+            self._pending.pop(session_id, None)
+            self._initialized.discard(session_id)
+            try:
+                await to_thread_joined(self._path(session_id).unlink, missing_ok=True)
+            except OSError:
+                _logger.warning("Could not remove session host history", exc_info=True)
+
+    async def apply(
+        self, session_id: str, harness: str | None, body: dict[str, Any]
+    ) -> dict[str, Any]:
         """Compose transient turn context using existing instruction transports."""
-        instructions = self.instructions(session_id)
-        if not instructions:
+        # Recovery turns can start while the initialization's marker write is finishing.
+        async with self._lock(session_id):
+            instructions = self.instructions(session_id)
+        if not instructions or not self._can_deliver(harness):
             return body
         if harness in {"claude-native", "claude-sdk"}:
             notice = append_framework_instructions(None, instructions)
             return {**body, "content": self._with_notice(body.get("content"), notice or "")}
-        if is_native_harness(harness) or harness == "hermes":
-            return body
         return {
             **body,
             "instructions": append_framework_instructions(body.get("instructions"), instructions),
