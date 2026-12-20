@@ -1,7 +1,7 @@
 // Guards project document viewing and editing, comment permissions and HTTP lifecycle contracts.
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigationType } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { onlineManager } from "@tanstack/react-query";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -38,7 +38,12 @@ const click = (name: string | RegExp) => fireEvent.click(button(name));
 const fill = (label: string, value: string) =>
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 function URLState() {
-  return <output data-testid="url">{useLocation().search}</output>;
+  const { search, hash } = useLocation();
+  return (
+    <output data-testid="url" data-navigation={useNavigationType()}>
+      {search + hash}
+    </output>
+  );
 }
 
 afterEach(() => {
@@ -1328,7 +1333,7 @@ describe("Factory files", () => {
                 id: "saved",
                 type: "link",
                 title: "Saved review",
-                link_url: `${window.location.origin}/projects/Example?projectId=project&artifact=other`,
+                link_url: `${window.location.origin}/projects/Example?projectId=project&artifact=other&${SLICE_KEY_PARAM}=project`,
               },
             ]),
           )
@@ -1341,6 +1346,10 @@ describe("Factory files", () => {
       </>,
     );
     const external = await screen.findByRole("link", { name: "Open link: Saved review" });
+    expect(external).toHaveAttribute(
+      "href",
+      `${window.location.origin}/projects/Example?projectId=project&artifact=other`,
+    );
     expect(external).toHaveAttribute("target", "_blank");
     expect(fireEvent.click(external)).toBe(true);
     expect(screen.getByTestId("url").textContent).toBe("");
@@ -1351,6 +1360,25 @@ describe("Factory files", () => {
     expect(fireEvent.click(external)).toBe(true);
     expect(screen.getByTestId("url").textContent).toBe("?artifact=file");
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  });
+
+  it("opens a legacy keyed viewer URL and replaces only its routing key", async () => {
+    const state = await serve();
+    const search = "?projectId=project&artifact=other&name=a%20b&name=a%2fb";
+    mount(
+      <>
+        <URLState />
+        <ProjectFileViewerHost projectId="project" level={2} />
+      </>,
+      undefined,
+      [`/projects/Example${search}&${SLICE_KEY_PARAM}=project#section`],
+    );
+    await screen.findByRole("dialog");
+    await waitFor(() => expect(screen.getByTestId("url").textContent).toBe(`${search}#section`));
+    expect(screen.getByTestId("url")).toHaveAttribute("data-navigation", "REPLACE");
+    expect(state.requests.some((request) => request.url.pathname.endsWith("/files/other"))).toBe(
+      true,
+    );
   });
 
   // Authored links may already contain the deployment prefix, including absolute same-origin URLs.
