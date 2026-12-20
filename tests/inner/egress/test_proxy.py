@@ -7,6 +7,8 @@ import base64
 import contextlib
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -15,6 +17,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import h2.config
+import h2.connection
+import h2.events
 import pytest
 
 from omnigent.inner.claude_gateway_shim import gateway_body_transform
@@ -38,6 +43,7 @@ from omnigent.inner.egress.proxy import EgressProxy, RequestBodyTransform
 from omnigent.inner.egress.rules import parse_rules
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.spec.parser import _parse_credential_proxy
+from tests._helpers.egress_h2 import h2_client_exchange as _h2_client_exchange
 
 
 @pytest.fixture()
@@ -46,6 +52,27 @@ def ca_paths(tmp_path: Path) -> tuple[Path, Path, Path]:
     cert_path, key_path = ensure_ca(cache_dir=tmp_path)
     bundle_path = ensure_ca_bundle(cert_path, cache_dir=tmp_path)
     return cert_path, key_path, bundle_path
+
+
+@pytest.mark.parametrize("missing_h2", [False, True])
+def test_terminal_and_egress_import_without_loading_h2(missing_h2: bool) -> None:
+    script = """
+import sys
+if sys.argv[1] == "True":
+    sys.modules["h2"] = None
+import omnigent.inner.terminal
+import omnigent.inner.egress
+if sys.argv[1] == "True":
+    del sys.modules["h2"]
+assert not any(name == "h2" or name.startswith("h2.") for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(missing_h2)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.asyncio
@@ -1568,7 +1595,7 @@ async def test_compatibility_body_patch_preserves_framing_and_policy(
     proxy_port = await proxy.start_tcp()
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", _resolve_to_loopback())
     try:
-        assert not proxy._allows_http2_passthrough(host)
+        assert not proxy._allows_http2(host)
         for path, status in (("/allowed", b"200 OK"), ("/forbidden", b"403 Forbidden")):
             target = path if tls else f"http://{host}:{upstream_port}{path}"
             request = (
@@ -1621,9 +1648,7 @@ async def test_connect_relays_http2_for_unrestricted_host(
 ) -> None:
     cert_path, key_path, bundle_path = ca_paths
     host = "agent.example.com"
-    request = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\nopaque-client-frames"
-    response = b"opaque-server-frames"
-    received: list[bytes] = []
+    received_paths: list[str] = []
     connects: list[bytes] = []
     negotiated_protocols: list[str | None] = []
 
@@ -1634,9 +1659,32 @@ async def test_connect_relays_http2_for_unrestricted_host(
             await writer.drain()
             await writer.start_tls(upstream_ctx)
         negotiated_protocols.append(writer.get_extra_info("ssl_object").selected_alpn_protocol())
-        received.append(await reader.readexactly(len(request)))
-        writer.write(response)
+        srv = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        srv.initiate_connection()
+        writer.write(srv.data_to_send())
         await writer.drain()
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            for event in srv.receive_data(data):
+                if isinstance(event, h2.events.RequestReceived):
+                    hdrs = dict(event.headers)
+                    received_paths.append(hdrs[":path"])
+                    srv.send_headers(
+                        event.stream_id,
+                        [(":status", "200"), ("content-type", "text/plain")],
+                        end_stream=False,
+                    )
+                    srv.send_data(event.stream_id, b"h2-ok", end_stream=True)
+            out = srv.data_to_send()
+            if out:
+                writer.write(out)
+                await writer.drain()
+            if received_paths:
+                break
         writer.close()
 
     upstream_ctx = HostCertCache(cert_path, key_path).get_ssl_context(host)
@@ -1658,22 +1706,28 @@ async def test_connect_relays_http2_for_unrestricted_host(
         request_body_transform=gateway_body_transform(access.base_url) if model_relay else None,
     )
     proxy_port = await proxy.start_tcp()
-    monkeypatch.setattr(asyncio.get_event_loop(), "getaddrinfo", _resolve_to_loopback())
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", _resolve_to_loopback())
 
     try:
-        observed = await asyncio.wait_for(
+        headers, body, _trailers = await asyncio.wait_for(
             asyncio.to_thread(
-                _mitm_client_send_inner,
+                _h2_client_exchange,
                 proxy_port,
                 f"{host}:{upstream_port}",
                 host,
                 bundle_path,
-                request,
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{upstream_port}"),
+                    (":path", "/hello"),
+                ],
             ),
             timeout=15,
         )
-        assert received == [request]
-        assert observed == response
+        assert headers[":status"] == "200"
+        assert body == b"h2-ok"
+        assert received_paths == ["/hello"]
         assert negotiated_protocols == ["h2"]
         assert connects == (
             [
@@ -1693,12 +1747,18 @@ async def test_connect_relays_http2_for_unrestricted_host(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "proxy_kind", ["generic", "gateway-transform", "model-relay", "unknown-transform"]
+    "proxy_kind",
+    ["generic", "gateway-transform", "model-relay", "unknown-transform", "missing-h2"],
 )
 async def test_connect_advertises_http2_only_for_safe_passthrough(
     ca_paths: tuple[Path, Path, Path],
     proxy_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    if proxy_kind == "missing-h2":
+        monkeypatch.setitem(sys.modules, "h2", None)
+        monkeypatch.setitem(sys.modules, "h2.connection", None)
     cert_path, key_path, bundle_path = ca_paths
     unrestricted_host = "unrestricted.example.com"
     restricted_host = "restricted.example.com"
@@ -1722,6 +1782,7 @@ async def test_connect_advertises_http2_only_for_safe_passthrough(
                 f"POST {restricted_host}/allowed/**",
                 f"* {credential_host}/**",
                 f"* {model_host}/**",
+                "* 127.0.0.1/**",
             ]
         ),
         cert_path,
@@ -1743,10 +1804,12 @@ async def test_connect_advertises_http2_only_for_safe_passthrough(
     try:
         for host, expected in (
             (unrestricted_host, "http/1.1" if proxy_kind == "unknown-transform" else "h2"),
-            (restricted_host, "http/1.1"),
-            (credential_host, "http/1.1"),
+            (restricted_host, "http/1.1" if proxy_kind == "unknown-transform" else "h2"),
+            (credential_host, "http/1.1" if proxy_kind == "unknown-transform" else "h2"),
             (model_host, "h2" if proxy_kind == "generic" else "http/1.1"),
         ):
+            if proxy_kind == "missing-h2":
+                expected = "http/1.1"
             selected = await asyncio.wait_for(
                 asyncio.to_thread(
                     _mitm_client_selected_alpn,
@@ -1758,12 +1821,22 @@ async def test_connect_advertises_http2_only_for_safe_passthrough(
                 timeout=15,
             )
             assert selected == expected, host
+        if proxy_kind == "missing-h2":
+            assert proxy._alpn_protocols == ["http/1.1"]
+            async with await _start_capturing_upstream([]) as upstream:
+                response = await _proxied_http_get(
+                    proxy_port=proxy_port,
+                    upstream_port=upstream.sockets[0].getsockname()[1],
+                    authorization=None,
+                )
+                assert response.startswith(b"HTTP/1.1 200 OK")
+            assert caplog.text.count("HTTP/2 unavailable because h2 isn't installed") == 1
     finally:
         await proxy.stop()
 
 
 @pytest.mark.asyncio
-async def test_connect_blocks_http2_for_path_restricted_host(
+async def test_connect_enforces_rules_on_http2_for_path_restricted_host(
     ca_paths: tuple[Path, Path, Path],
 ) -> None:
     cert_path, key_path, bundle_path = ca_paths
@@ -1777,34 +1850,99 @@ async def test_connect_blocks_http2_for_path_restricted_host(
     proxy_port = await proxy.start_tcp()
 
     try:
-        observed = await asyncio.wait_for(
+        from tests._helpers.egress_h2 import h2_client_multi_stream_exchange
+
+        # With INITIAL_WINDOW_SIZE=0, the 403 error body must stay buffered until
+        # client credit reopens, deliver complete body + END_STREAM, and leave the
+        # tunnel usable for a subsequent stream.
+        results = await asyncio.wait_for(
             asyncio.to_thread(
-                _mitm_client_send_inner,
-                proxy_port,
-                f"{host}:443",
-                host,
-                bundle_path,
-                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+                lambda: h2_client_multi_stream_exchange(
+                    proxy_port,
+                    f"{host}:443",
+                    host,
+                    bundle_path,
+                    [
+                        (
+                            [
+                                (":method", "POST"),
+                                (":scheme", "https"),
+                                (":authority", host),
+                                (":path", "/denied/secret"),
+                            ],
+                            b"",
+                        ),
+                        (
+                            [
+                                (":method", "GET"),
+                                (":scheme", "https"),
+                                (":authority", host),
+                                (":path", "/denied/second"),
+                            ],
+                            b"",
+                        ),
+                    ],
+                    sequential=True,
+                    initial_window_size=0,
+                    reopen_window_after_headers=True,
+                )
             ),
             timeout=15,
         )
-        assert b"403 Forbidden" in observed
-        assert b"unrestricted host rule" in observed
+        (h1, b1, _), (h2_resp, b2, _) = results
+        assert h1[":status"] == "403"
+        assert b"denied by policy" in b1
+        assert h2_resp[":status"] == "403"
+        assert b"denied by policy" in b2
     finally:
         await proxy.stop()
 
 
 @pytest.mark.asyncio
-async def test_connect_blocks_http2_when_host_has_credential_rewrite(
+async def test_connect_rewrites_and_guards_credentials_over_http2(
     ca_paths: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cert_path, key_path, bundle_path = ca_paths
     host = "credential.example.com"
-    connect_host = "Credential.Example.Com"
+    other_host = "other.example.com"
+    received_auth: list[str] = []
+
+    async def _upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        srv = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        srv.initiate_connection()
+        writer.write(srv.data_to_send())
+        await writer.drain()
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            for event in srv.receive_data(data):
+                if isinstance(event, h2.events.RequestReceived):
+                    hdrs = dict(event.headers)
+                    received_auth.append(hdrs.get("authorization", ""))
+                    srv.send_headers(event.stream_id, [(":status", "200")], end_stream=False)
+                    srv.send_data(event.stream_id, b"authed", end_stream=True)
+            out = srv.data_to_send()
+            if out:
+                writer.write(out)
+                await writer.drain()
+            if received_auth:
+                break
+        writer.close()
+
+    upstream_ctx = HostCertCache(cert_path, key_path).get_ssl_context(host)
+    upstream_ctx.set_alpn_protocols(["h2"])
+    upstream = await asyncio.start_server(_upstream, "127.0.0.1", 0, ssl=upstream_ctx)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+
     proxy = EgressProxy(
-        parse_rules([f"* {host}/**"]),
+        parse_rules([f"* {host}/**", f"* {other_host}/**"]),
         cert_path,
         key_path,
+        upstream_ca_bundle=bundle_path,
         block_private_destinations=False,
         credential_rewrites=[
             CredentialRewriteRule(
@@ -1816,23 +1954,54 @@ async def test_connect_blocks_http2_when_host_has_credential_rewrite(
         ],
     )
     proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", _resolve_to_loopback())
 
     try:
-        observed = await asyncio.wait_for(
+        # Allowed bound host (with mixed-case CONNECT target) swaps placeholder over HTTP/2.
+        headers, body, _ = await asyncio.wait_for(
             asyncio.to_thread(
-                _mitm_client_send_inner,
+                _h2_client_exchange,
                 proxy_port,
-                f"{connect_host}:443",
+                f"Credential.Example.Com:{upstream_port}",
                 host,
                 bundle_path,
-                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"Credential.Example.Com:{upstream_port}"),
+                    (":path", "/ok"),
+                    ("authorization", f"Bearer {SYNTHETIC_CREDENTIAL_PREFIX}test"),
+                ],
             ),
             timeout=15,
         )
-        assert b"403 Forbidden" in observed
-        assert b"credential rewrite rule" in observed
+        assert headers[":status"] == "200"
+        assert body == b"authed"
+        assert received_auth == ["Bearer real-secret"]
+
+        # Replaying the placeholder to another host over HTTP/2 is rejected with 403.
+        headers2, _body2, _ = await asyncio.wait_for(
+            asyncio.to_thread(
+                _h2_client_exchange,
+                proxy_port,
+                f"{other_host}:{upstream_port}",
+                other_host,
+                bundle_path,
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"{other_host}:{upstream_port}"),
+                    (":path", "/leak"),
+                    ("authorization", f"Bearer {SYNTHETIC_CREDENTIAL_PREFIX}test"),
+                ],
+            ),
+            timeout=15,
+        )
+        assert headers2[":status"] == "403"
     finally:
         await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
 
 
 @pytest.mark.asyncio

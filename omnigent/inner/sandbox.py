@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import errno
 import importlib.util
+import ipaddress
 import json
 import logging
 import os
@@ -19,14 +21,14 @@ import sys
 import sysconfig
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from importlib.machinery import all_suffixes
 from pathlib import Path
-from typing import Protocol, cast
+from typing import ClassVar, Protocol, cast
 
-from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS, strip_runner_auth_secrets
 from omnigent.util.json_types import JsonValue
 
 from .agent_env import DESKTOP_SESSION_ENV_VARS
@@ -36,6 +38,7 @@ from .datamodel import (
     GitSshBinding,
     OSEnvSandboxSpec,
     OSEnvSpec,
+    TcpEgressLoopbackBinding,
     TcpEgressRoute,
 )
 
@@ -47,10 +50,7 @@ logger = logging.getLogger(__name__)
 # through the executor's tee.
 _SANDBOX_STRACE_ENV = "OMNIGENT_SANDBOX_STRACE"
 
-# Re-exec marker for ``run_launcher``: when set, the script is
-# already running INSIDE a ``bwrap`` / ``sandbox-exec`` wrap and
-# must NOT re-exec itself again. Set right before the re-exec call
-# and inherited by the wrapped process.
+# Inherited markers are not proof of containment.
 _LAUNCHER_WRAPPED_ENV = "OMNIGENT_LAUNCHER_SPAWN_WRAPPED"
 
 # Hand-off marker for the spawn-time re-exec: the host pass mints the
@@ -71,6 +71,9 @@ HOST_SANDBOX_BACKEND_ENV = "OMNIGENT_HOST_SANDBOX_BACKEND"
 # work ``activate_sandbox`` does. ``none`` is a no-op backend so it
 # doesn't need a wrap.
 _SPAWN_WRAP_BACKENDS = frozenset({"linux_bwrap", "darwin_seatbelt"})
+# Top-level workspace dot-entries the masking backends expose when a spec
+# leaves ``cwd_allow_hidden`` unset, so a ``.venv`` project works as is.
+DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
 _IMPORT_SUFFIXES = tuple(all_suffixes())
 
 _EDITABLE_PTH_IMPORT = re.compile(r"import (__editable__[A-Za-z0-9_]+_finder); \1\.install\(\)\Z")
@@ -332,6 +335,44 @@ def _json_string_list(values: Sequence[object]) -> list[JsonValue]:
     return cast(list[JsonValue], [str(value) for value in values])
 
 
+def _parse_tcp_egress_loopback_bindings(raw: object) -> list[TcpEgressLoopbackBinding] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("Invalid tcp_egress_loopback_bindings")
+    bindings: list[TcpEgressLoopbackBinding] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid tcp_egress_loopback_bindings entry")
+        name = item.get("name")
+        host = item.get("host")
+        loopback_ip = item.get("loopback_ip")
+        port = item.get("port")
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > 64
+            or "\0" in name
+            or not isinstance(host, str)
+            or not host
+            or "\0" in host
+            or not isinstance(loopback_ip, str)
+            or type(port) is not int
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError("Invalid tcp_egress_loopback_bindings entry")
+        try:
+            parsed_ip = ipaddress.IPv4Address(loopback_ip)
+        except ValueError as exc:
+            raise ValueError("Invalid tcp_egress_loopback_bindings loopback_ip") from exc
+        if not parsed_ip.is_loopback:
+            raise ValueError("tcp_egress_loopback_bindings must use a loopback IPv4 address")
+        bindings.append(
+            TcpEgressLoopbackBinding(name=name, host=host, loopback_ip=str(parsed_ip), port=port)
+        )
+    return bindings
+
+
 @dataclass
 class SandboxPolicy:
     """
@@ -460,6 +501,9 @@ class SandboxPolicy:
     egress_socket_path: str | None = None
     git_ssh_socket_path: str | None = None
     tcp_egress_socket_path: str | None = None
+    # Linux-only parent-owned /etc/hosts overlay and per-host loopback listeners.
+    tcp_egress_hosts_path: str | None = None
+    tcp_egress_loopback_bindings: list[TcpEgressLoopbackBinding] | None = None
     deny_unix_socket_paths: list[Path] | None = None
     credential_source_paths: list[Path] | None = None
     # Parent-side only: the resolved credential-proxy policy. Read in
@@ -474,6 +518,7 @@ class SandboxPolicy:
     # Framework scratch roots must survive launcher serialization without
     # masking their private runtime files, including the egress socket.
     mask_scan_skip_roots: list[Path] | None = None
+    docker_build: bool = False
 
     def to_jsonable(self) -> dict[str, JsonValue]:
         result: dict[str, JsonValue] = {
@@ -517,6 +562,23 @@ class SandboxPolicy:
             "egress_socket_path": self.egress_socket_path,
             "git_ssh_socket_path": self.git_ssh_socket_path,
             "tcp_egress_socket_path": self.tcp_egress_socket_path,
+            "tcp_egress_hosts_path": self.tcp_egress_hosts_path,
+            "tcp_egress_loopback_bindings": (
+                cast(
+                    list[JsonValue],
+                    [
+                        {
+                            "name": binding.name,
+                            "host": binding.host,
+                            "loopback_ip": binding.loopback_ip,
+                            "port": binding.port,
+                        }
+                        for binding in self.tcp_egress_loopback_bindings
+                    ],
+                )
+                if self.tcp_egress_loopback_bindings is not None
+                else None
+            ),
             "deny_unix_socket_paths": (
                 _json_string_list(self.deny_unix_socket_paths)
                 if self.deny_unix_socket_paths is not None
@@ -529,10 +591,15 @@ class SandboxPolicy:
             ),
             "mask_scan_skip_roots": _json_string_list(self.mask_scan_skip_roots or []),
         }
+        if self.docker_build:
+            result["docker_build"] = True
         return result
 
     @classmethod
     def from_jsonable(cls, data: dict[str, JsonValue]) -> SandboxPolicy:
+        from .datamodel import parse_docker_build
+
+        docker_build = parse_docker_build(data.get("docker_build", False))
         read_roots_data = data.get("read_roots")
         read_roots = None
         if isinstance(read_roots_data, list):
@@ -588,6 +655,13 @@ class SandboxPolicy:
         tcp_egress_socket_path = (
             str(tcp_egress_socket_path_raw) if tcp_egress_socket_path_raw is not None else None
         )
+        tcp_egress_hosts_path_raw = data.get("tcp_egress_hosts_path")
+        tcp_egress_hosts_path = (
+            str(tcp_egress_hosts_path_raw) if tcp_egress_hosts_path_raw is not None else None
+        )
+        tcp_egress_loopback_bindings = _parse_tcp_egress_loopback_bindings(
+            data.get("tcp_egress_loopback_bindings")
+        )
         deny_unix_socket_paths_data = data.get("deny_unix_socket_paths")
         deny_unix_socket_paths: list[Path] | None = None
         if isinstance(deny_unix_socket_paths_data, list):
@@ -617,6 +691,7 @@ class SandboxPolicy:
             copy_on_write_namespace=namespace,
             backend_type=str(data.get("backend_type", "none")),
             active=bool(data.get("active", False)),
+            docker_build=docker_build,
             read_roots=read_roots,
             write_roots=[Path(str(root)) for root in write_roots_data],
             write_files=[Path(str(path)) for path in write_files_data],
@@ -633,6 +708,8 @@ class SandboxPolicy:
             egress_socket_path=egress_socket_path,
             git_ssh_socket_path=git_ssh_socket_path,
             tcp_egress_socket_path=tcp_egress_socket_path,
+            tcp_egress_hosts_path=tcp_egress_hosts_path,
+            tcp_egress_loopback_bindings=tcp_egress_loopback_bindings,
             deny_unix_socket_paths=deny_unix_socket_paths,
             credential_source_paths=credential_source_paths,
             mask_scan_skip_roots=[Path(str(path)) for path in mask_scan_skip_data] or None,
@@ -843,8 +920,204 @@ def _contained_relative_grant(cwd: Path, root: str, expanded: str) -> str:
     return resolved
 
 
+class HarnessSandboxValidationError(ValueError):
+    """A policy rejection with fixed client guidance separate from diagnostic details."""
+
+    _GUIDANCE: ClassVar[dict[str, str]] = {
+        "decode": "The requested sandbox policy is invalid. Check its configuration and retry.",
+        "type": "The selected harness supports only os_env.type=caller_process.",
+        "fork": "The selected harness does not support os_env.fork.",
+        "start_in_scratch": "The selected harness does not support os_env.start_in_scratch.",
+        "cwd": "The working directory conflicts with os_env.cwd.",
+        "cwd_unavailable": (
+            "The working directory is unavailable. Choose an existing workspace and retry."
+        ),
+        "windows": (
+            "The selected harness cannot enforce filesystem or network policy "
+            "with windows_jobobject."
+        ),
+        "none_network": "Sandbox type 'none' cannot enforce network restrictions.",
+        "copy_on_write": "The selected harness requires linux_bwrap for copy_on_write.",
+        "egress_rules": "The selected harness does not support os_env.sandbox.egress_rules.",
+        "credential_proxy": (
+            "The selected harness does not support os_env.sandbox.credential_proxy."
+        ),
+        "provider_transport": (
+            "Sandboxed Claude requires an Anthropic-compatible API. "
+            "Disable Bedrock, Vertex or Foundry transport settings and retry."
+        ),
+        "model_access": (
+            "Brokered Claude model access requires an Omnigent-owned worker environment; "
+            "this configuration is not supported."
+        ),
+        "git_ssh": "The selected harness does not support os_env.sandbox.git_ssh.",
+        "tcp_egress": (
+            "Inner harnesses cannot enforce worker-wide os_env.sandbox.tcp_egress. "
+            "sys_os_shell shares the worker policy. Terminal-local tcp_egress applies only "
+            "to terminal traffic; keep the required worker confinement."
+        ),
+        "scan_limit": "os_env.sandbox.cwd_hidden_scan_max_entries must be a positive integer.",
+        "scan_overflow": (
+            "os_env.sandbox.cwd_hidden_scan_overflow must be error, warn or unlimited."
+        ),
+        "sandbox": (
+            "The selected harness cannot enforce os_env.sandbox. Choose a sandbox-capable harness."
+        ),
+    }
+
+    def __init__(self, message: str, *, reason: str = "invalid") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+    @property
+    def client_message(self) -> str:
+        return self._GUIDANCE.get(self.reason, "The requested sandbox policy cannot be enforced.")
+
+
+class HarnessSandboxPreparationError(OSError):
+    """Containment setup failed; keep its diagnostic separate from client guidance."""
+
+    client_message = (
+        "The requested sandbox could not be prepared. "
+        "Check the host sandbox configuration and retry."
+    )
+
+
+@contextlib.contextmanager
+def harness_sandbox_preparation() -> Iterator[None]:
+    """Classify setup diagnostics while preserving policy, authentication, and cancellation."""
+    from .model_auth import ProviderAuthRequired
+
+    try:
+        yield
+    except (HarnessSandboxValidationError, HarnessSandboxPreparationError, ProviderAuthRequired):
+        raise
+    except Exception as exc:
+        raise HarnessSandboxPreparationError(str(exc)) from exc
+
+
+def validate_harness_sandbox(
+    spec: OSEnvSpec,
+    harness: str,
+    *,
+    cwd: Path | None = None,
+    supports_egress_rules: bool = False,
+    supports_credential_proxy: bool = False,
+) -> None:
+    """Reject policy features a harness cannot enforce before starting its worker."""
+    if spec.type != "caller_process":
+        raise HarnessSandboxValidationError(
+            f"{harness} does not support os_env.type={spec.type!r}", reason="type"
+        )
+    for feature in ("fork", "start_in_scratch"):
+        if getattr(spec, feature):
+            raise HarnessSandboxValidationError(
+                f"{harness} does not support os_env.{feature}", reason=feature
+            )
+    sandbox = spec.sandbox or _default_sandbox_for_platform()
+    from .os_env_serialization import validate_sandbox_scan_options
+
+    validate_sandbox_scan_options(sandbox)
+    # Relative declarations do not override the selected session workspace.
+    if (
+        cwd is not None
+        and spec.cwd
+        and Path(spec.cwd).expanduser().is_absolute()
+        and sandbox.type != "none"
+        and not cwd.resolve(strict=False).is_relative_to(_resolve_grant_root(cwd, spec.cwd))
+    ):
+        raise HarnessSandboxValidationError(
+            f"{harness}: working directory conflicts with os_env.cwd", reason="cwd"
+        )
+    if sandbox.type == "windows_jobobject":
+        raise HarnessSandboxValidationError(
+            f"{harness} cannot enforce filesystem or network policy with windows_jobobject",
+            reason="windows",
+        )
+    if sandbox.type == "none" and (
+        not sandbox.allow_network
+        or sandbox.requires_network_enforcement
+        or sandbox.credential_proxy
+    ):
+        raise HarnessSandboxValidationError(
+            f"{harness}: sandbox type 'none' cannot enforce network restrictions",
+            reason="none_network",
+        )
+    if sandbox.type != "linux_bwrap" and any(
+        grant.copy_on_write for grant in sandbox.write_path_specs
+    ):
+        raise HarnessSandboxValidationError(
+            f"{harness} does not support copy_on_write with {sandbox.type!r}",
+            reason="copy_on_write",
+        )
+    if sandbox.tcp_egress is not None:
+        raise HarnessSandboxValidationError(
+            f"{harness} does not support os_env.sandbox.tcp_egress", reason="tcp_egress"
+        )
+    for feature, supported in (
+        ("egress_rules", supports_egress_rules),
+        ("credential_proxy", supports_credential_proxy),
+        ("git_ssh", False),
+    ):
+        if getattr(sandbox, feature) and not supported:
+            raise HarnessSandboxValidationError(
+                f"{harness} does not support os_env.sandbox.{feature}", reason=feature
+            )
+
+
+class UnsupportedHarnessSandboxError(HarnessSandboxValidationError):
+    """The selected adapter cannot install requested process confinement."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, reason="sandbox")
+
+
+def reject_unsupported_harness_sandbox(spec: OSEnvSpec | None, harness: str) -> None:
+    """Prevent native tools from ignoring a sandbox the adapter cannot install."""
+    if spec is None:
+        return
+    validate_harness_sandbox(spec, harness)
+    if spec.sandbox is None or spec.sandbox.type != "none":
+        raise UnsupportedHarnessSandboxError(
+            f"{harness} cannot enforce os_env.sandbox; choose a sandbox-capable harness"
+        )
+
+
+def sandbox_hides_workspace_entry(spec: OSEnvSpec | None, name: str) -> bool:
+    """
+    Whether the effective sandbox masks a top-level workspace entry from file tools.
+
+    The masking backends hide every dot-entry whose basename the spec's
+    ``cwd_allow_hidden`` (default :data:`DEFAULT_CWD_ALLOW_HIDDEN`) omits.
+    Any explicit ``mask_paths`` count as hiding it, conservatively.
+
+    :param spec: The OS environment, or ``None`` when the runner falls back to
+        the platform-default sandbox.
+    :param name: The entry's basename, e.g. ``".omnigent"``.
+    :returns: True when sandboxed file tools cannot see the entry.
+    """
+    sandbox = (spec.sandbox if spec is not None else None) or _default_sandbox_for_platform()
+    if sandbox.type not in _SPAWN_WRAP_BACKENDS:
+        return False
+    if sandbox.mask_paths:
+        return True
+    if not name.startswith("."):
+        return False
+    allowed = (
+        sandbox.cwd_allow_hidden
+        if sandbox.cwd_allow_hidden is not None
+        else DEFAULT_CWD_ALLOW_HIDDEN
+    )
+    return "*" not in allowed and name not in allowed
+
+
 def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     sandbox_spec = spec.sandbox or _default_sandbox_for_platform()
+    if sandbox_spec.docker_build:
+        from omnigent.sandbox.docker_build import docker_build_diagnostics, inspect_build_host
+
+        reasons = docker_build_diagnostics(inspect_build_host(sandbox_spec.type))
+        logger.warning("Docker builds are unavailable: %s", "; ".join(reasons))
     if sandbox_spec.git_ssh:
         if sandbox_spec.type not in ("linux_bwrap", "darwin_seatbelt"):
             raise ValueError("git_ssh requires linux_bwrap or darwin_seatbelt")
@@ -894,6 +1167,7 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
         write_files = [_resolve_grant_root(cwd, root) for root in (sandbox_spec.write_files or [])]
         return SandboxPolicy(
             backend_type="none",
+            docker_build=sandbox_spec.docker_build,
             active=False,
             read_roots=read_roots,
             write_roots=write_roots,
@@ -901,6 +1175,8 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
             allow_network=True,
         )
     policy = _get_backend(sandbox_spec.type).resolve(spec, cwd)
+    if sandbox_spec.docker_build:
+        policy.docker_build = True
     if policy.tcp_egress:
         policy = replace(policy, allow_network=False)
     if policy.credential_proxy is not None:
@@ -910,6 +1186,21 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
                 or entry.source.refresh_interval_seconds is not None
             ):
                 protect_credential_source(entry.source, policy, cwd=cwd)
+        for mtls_entry in policy.credential_proxy.mtls:
+            if mtls_entry.cert_file is not None:
+                protect_rotating_credential_source(
+                    CredentialSourceSpec(kind="file", path=mtls_entry.cert_file),
+                    policy,
+                    cwd=cwd,
+                )
+            if mtls_entry.key_file is not None:
+                protect_rotating_credential_source(
+                    CredentialSourceSpec(kind="file", path=mtls_entry.key_file),
+                    policy,
+                    cwd=cwd,
+                )
+            if mtls_entry.ca_file is not None:
+                protect_trust_anchor_source(mtls_entry.ca_file, policy)
     if policy.git_ssh:
         for binding in policy.git_ssh:
             for path in (binding.identity_file, binding.known_hosts_file):
@@ -923,8 +1214,31 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     return policy
 
 
+def _assert_outside_writable_grants(path: Path, sandbox: SandboxPolicy, *, label: str) -> None:
+    """Reject *path* if it (or any ancestor) overlaps a sandbox write grant or is hard-linked."""
+    roots = tuple(root.resolve() for root in sandbox.write_roots)
+    files = tuple(allowed.resolve() for allowed in sandbox.write_files)
+    for component in (path, *path.parents):
+        for candidate in (component.absolute(), component.resolve()):
+            writable_grant = next(
+                (root for root in roots if candidate.is_relative_to(root)),
+                candidate if candidate in files else None,
+            )
+            if writable_grant is not None:
+                raise ValueError(
+                    f"{label} must stay outside sandbox-writable paths: "
+                    f"source {str(path)!r} conflicts with grant {str(writable_grant)!r}"
+                )
+    if path.exists() and not path.is_dir() and path.stat().st_nlink != 1:
+        raise ValueError(f"{label} must not be hard-linked")
+
+
 def protect_credential_source(
-    source: CredentialSourceSpec, sandbox: SandboxPolicy | None, *, cwd: Path | None = None
+    source: CredentialSourceSpec,
+    sandbox: SandboxPolicy | None,
+    *,
+    cwd: Path | None = None,
+    _resolved_read_roots: list[Path] | None = None,
 ) -> Path:
     """Validate private source placement and carry its canonical path into every launcher."""
     if sandbox is None or not sandbox.active:
@@ -936,23 +1250,15 @@ def protect_credential_source(
     path = Path(source.path).expanduser()
     if not path.is_absolute():
         raise ValueError("refresh source must use an absolute path")
-    roots = tuple(root.resolve() for root in sandbox.write_roots)
-    files = tuple(allowed.resolve() for allowed in sandbox.write_files)
+    _assert_outside_writable_grants(path, sandbox, label="refresh source")
     read_roots = (
         *(root.resolve() for root in (sandbox.read_roots or [])),
         (cwd or Path.cwd()).resolve(),
     )
+    if _resolved_read_roots is not None:
+        _resolved_read_roots.extend(read_roots)
     for component in (path, *path.parents):
         for candidate in (component.absolute(), component.resolve()):
-            writable_grant = next(
-                (root for root in roots if candidate.is_relative_to(root)),
-                candidate if candidate in files else None,
-            )
-            if writable_grant is not None:
-                raise ValueError(
-                    "refresh source must stay outside sandbox-writable paths: "
-                    f"source {str(path)!r} conflicts with grant {str(writable_grant)!r}"
-                )
             readable_grant = next(
                 (root for root in read_roots if candidate.is_relative_to(root)), None
             )
@@ -961,14 +1267,111 @@ def protect_credential_source(
                     "refresh source must stay outside sandbox-readable paths: "
                     f"source {str(path)!r} conflicts with grant {str(readable_grant)!r}"
                 )
-    if path.exists() and not path.is_dir() and path.stat().st_nlink != 1:
-        raise ValueError("refresh source must not be hard-linked")
     canonical = path.resolve()
     if sandbox.credential_source_paths is None:
         sandbox.credential_source_paths = []
     if canonical not in sandbox.credential_source_paths:
         sandbox.credential_source_paths.append(canonical)
     return canonical
+
+
+_BROAD_SYSTEM_ROOTS = frozenset(
+    {
+        Path("/"),
+        Path("/etc"),
+        Path("/opt"),
+        Path("/tmp"),
+        Path("/private"),
+        Path("/private/etc"),
+        Path("/private/tmp"),
+        Path("/private/var"),
+        Path("/private/var/folders"),
+        Path("/usr"),
+        Path("/var"),
+        Path("/Users"),
+        Path("/home"),
+    }
+)
+_OS_PLATFORM_SYMLINKS = frozenset({Path("/var"), Path("/tmp"), Path("/etc"), Path("/home")})
+
+
+def _find_symlink_rotation_root(path: Path) -> Path | None:
+    """Return the stable non-symlink ancestor covering a symlinked credential path, or None."""
+    parts = path.parts
+    if not parts:
+        return None
+    current = Path(parts[0])
+    symlink_parent: Path | None = None
+    for part in parts[1:]:
+        current = current / part
+        if current.is_symlink() and current not in _OS_PLATFORM_SYMLINKS:
+            symlink_parent = current.parent.resolve()
+            break
+    if symlink_parent is None:
+        return None
+    canonical_target = path.resolve()
+    return Path(os.path.commonpath([str(symlink_parent), str(canonical_target)]))
+
+
+def protect_rotating_credential_source(
+    source: CredentialSourceSpec, sandbox: SandboxPolicy | None, *, cwd: Path | None = None
+) -> tuple[Path, Path]:
+    """Protect a credential file that may rotate on disk while the sandbox is running.
+
+    For symlink-rotated paths (e.g. ``/opt/certs/current -> /opt/certs/v1``),
+    adds the dedicated non-symlink rotation directory (``/opt/certs``) to
+    :attr:`SandboxPolicy.credential_source_paths` so kernel profiles installed
+    at launch (Seatbelt) also deny future replacement files (``/opt/certs/v2``).
+    Returns ``(canonical_file, protected_boundary)``.
+    """
+    resolved_read_roots: list[Path] = []
+    canonical = protect_credential_source(
+        source, sandbox, cwd=cwd, _resolved_read_roots=resolved_read_roots
+    )
+    assert sandbox is not None and source.path is not None
+    raw_path = Path(source.path).expanduser()
+    rotation_root = _find_symlink_rotation_root(raw_path)
+    if rotation_root is None:
+        return canonical, canonical
+    broad_roots = {
+        *_BROAD_SYSTEM_ROOTS,
+        Path.home().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    }
+    if rotation_root in broad_roots:
+        raise ValueError(
+            "rotating credential symlink must live inside a dedicated directory "
+            f"outside broad system roots; got {str(rotation_root)!r}"
+        )
+    all_grants = (
+        *(root.resolve() for root in sandbox.write_roots),
+        *(allowed.resolve() for allowed in sandbox.write_files),
+        *resolved_read_roots,
+    )
+    for grant in all_grants:
+        if rotation_root.is_relative_to(grant) or grant.is_relative_to(rotation_root):
+            raise ValueError(
+                "rotating credential directory must stay outside sandbox grants: "
+                f"directory {str(rotation_root)!r} conflicts with grant {str(grant)!r}"
+            )
+    if sandbox.credential_source_paths is None:
+        sandbox.credential_source_paths = []
+    if rotation_root not in sandbox.credential_source_paths:
+        sandbox.credential_source_paths.append(rotation_root)
+    return canonical, rotation_root
+
+
+def protect_trust_anchor_source(ca_path: str, sandbox: SandboxPolicy | None) -> Path:
+    """Validate an upstream CA file stays outside sandbox-writable paths."""
+    if sandbox is None or not sandbox.active:
+        raise ValueError("mTLS CA validation requires an active sandbox policy")
+    if sandbox.backend_type not in _SPAWN_WRAP_BACKENDS:
+        raise ValueError("mTLS CA validation requires a filesystem-confined sandbox")
+    path = Path(ca_path).expanduser()
+    if not path.is_absolute():
+        raise ValueError("mTLS ca_file must use an absolute path")
+    _assert_outside_writable_grants(path, sandbox, label="mTLS ca_file")
+    return path.resolve()
 
 
 def containment_prefix(root: str | Path) -> str:
@@ -1018,8 +1421,23 @@ def contained_realpath(candidate: str, prefix: str) -> str | None:
     if not probe.endswith(os.sep):
         probe += os.sep
     if probe.startswith(prefix):
-        return probe.rstrip(os.sep) or os.sep
+        resolved = probe.rstrip(os.sep) or os.sep
+        if has_unresolved_symlink(resolved):
+            return None
+        return resolved
     return None
+
+
+def has_unresolved_symlink(path: str) -> bool:
+    """Return whether a resolved absolute path still contains a symlink."""
+    current = path
+    while True:
+        if os.path.islink(current):
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
 
 
 @dataclass(frozen=True)
@@ -1224,6 +1642,7 @@ def _clone_policy_with(
         copy_on_write_namespace=policy.copy_on_write_namespace,
         backend_type=policy.backend_type,
         active=policy.active,
+        docker_build=policy.docker_build,
         read_roots=read_roots,
         write_roots=write_roots,
         write_files=write_files,
@@ -1246,6 +1665,12 @@ def _clone_policy_with(
         egress_socket_path=policy.egress_socket_path,
         git_ssh_socket_path=policy.git_ssh_socket_path,
         tcp_egress_socket_path=policy.tcp_egress_socket_path,
+        tcp_egress_hosts_path=policy.tcp_egress_hosts_path,
+        tcp_egress_loopback_bindings=(
+            list(policy.tcp_egress_loopback_bindings)
+            if policy.tcp_egress_loopback_bindings is not None
+            else None
+        ),
         deny_unix_socket_paths=(
             list(policy.deny_unix_socket_paths)
             if policy.deny_unix_socket_paths is not None
@@ -1427,8 +1852,7 @@ def _prune_environ_to_spawn_allowlist(sandbox: SandboxPolicy) -> None:
 
     :param sandbox: The decoded launcher policy. No-op when its
         ``spawn_env_allowlist`` is ``None``. The internal launcher
-        markers (:data:`_LAUNCHER_WRAPPED_ENV`,
-        :data:`_SANDBOX_STRACE_ENV`,
+        markers (:data:`_SANDBOX_STRACE_ENV`,
         :data:`_LAUNCHER_PRIVATE_TMPDIR_ENV`) are always retained —
         dropping the tmpdir marker would make the in-wrap pass mint a
         second scratch dir the profile never granted.
@@ -1436,7 +1860,6 @@ def _prune_environ_to_spawn_allowlist(sandbox: SandboxPolicy) -> None:
     if sandbox.spawn_env_allowlist is None:
         return
     allowed = set(sandbox.spawn_env_allowlist) | {
-        _LAUNCHER_WRAPPED_ENV,
         _SANDBOX_STRACE_ENV,
         _LAUNCHER_PRIVATE_TMPDIR_ENV,
     }
@@ -1469,13 +1892,48 @@ def cleanup_private_tmpdir(tmpdir: Path | None) -> None:
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+_MAX_LAUNCHER_TARGET_ENV_BYTES = 1024 * 1024
+
+
+def _launcher_target_environment(path: str) -> dict[str, str]:
+    """Read bounded environment operations for the final target only."""
+    with open(path, "rb") as stream:
+        payload = stream.read(_MAX_LAUNCHER_TARGET_ENV_BYTES + 1)
+    if len(payload) > _MAX_LAUNCHER_TARGET_ENV_BYTES:
+        raise ValueError("Target environment payload is too large")
+    data = json.loads(payload)
+    if not isinstance(data, dict) or set(data) != {"inherit", "unset", "variables", "overrides"}:
+        raise ValueError("Invalid target environment payload")
+    inherit, unset = data["inherit"], data["unset"]
+    variables, overrides = data["variables"], data["overrides"]
+    if not isinstance(inherit, bool) or not isinstance(unset, list):
+        raise ValueError("Invalid target environment operations")
+    if any(not isinstance(name, str) for name in unset) or any(
+        not isinstance(values, dict)
+        or any(
+            not isinstance(name, str) or not isinstance(value, str)
+            for name, value in values.items()
+        )
+        for values in (variables, overrides)
+    ):
+        raise ValueError("Invalid target environment values")
+    environment: dict[str, str] = strip_runner_auth_secrets(os.environ) if inherit else {}
+    for name in unset:
+        environment.pop(name, None)
+    environment.update(variables)
+    environment.update(overrides)
+    return environment
+
+
 def run_launcher(
     encoded_sandbox: str,
     target_path: str,
     argv: list[str],
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
+    _spawn_wrapped: bool = False,
 ) -> int:
     """
     Activate the sandbox and exec the wrapped target inside it.
@@ -1504,6 +1962,10 @@ def run_launcher(
     """
     from omnigent.sandbox.copy_on_write import SHARED_ENVIRONMENT_VAR
 
+    # Only the trusted re-exec program may adopt a previously installed wrap.
+    if not _spawn_wrapped:
+        os.environ.pop(_LAUNCHER_WRAPPED_ENV, None)
+        os.environ.pop(_LAUNCHER_PRIVATE_TMPDIR_ENV, None)
     os.environ.pop(SHARED_ENVIRONMENT_VAR, None)
     for secret_name in RUNNER_AUTH_SECRET_ENV_VARS:
         os.environ.pop(secret_name, None)
@@ -1516,11 +1978,7 @@ def run_launcher(
 
     # Older launcher payloads may not have frozen host-local choices. Resolve
     # them only on the host-side pass; the re-encoded policy carries the result.
-    if (
-        sandbox.active
-        and sandbox.backend_type in _SPAWN_WRAP_BACKENDS
-        and os.environ.get(_LAUNCHER_WRAPPED_ENV) != "1"
-    ):
+    if sandbox.active and sandbox.backend_type in _SPAWN_WRAP_BACKENDS and not _spawn_wrapped:
         sandbox = get_backend(sandbox.backend_type).prepare_launcher_policy(sandbox)
 
     # Before any wrap / exec so neither the re-exec'd launcher nor the target
@@ -1543,28 +2001,9 @@ def run_launcher(
     if sandbox.active:
         os.environ.pop(HOST_SANDBOX_BACKEND_ENV, None)
 
-    # Spawn-time wrap re-exec for backends whose sandbox enforcement
-    # is installed by the spawning process (``bwrap`` /
-    # ``sandbox-exec``).
-    # Previously every caller of ``create_exec_launcher`` outside
-    # :class:`_HelperProcessClient` (notably the tmux terminal path)
-    # skipped the wrap entirely — the launcher script ran in the
-    # host namespace with no enforcement.
-    # On macOS seatbelt and Linux bwrap, that collapsed to ZERO
-    # sandboxing for the spawned target.
-    #
-    # We re-exec self under ``backend.wrap_launcher_argv``. The
-    # wrapped invocation re-enters this function (via the launcher
-    # script's ``__main__``) but ``_LAUNCHER_WRAPPED_ENV`` breaks the loop
-    # and we proceed to the in-process ``activate_sandbox`` +
-    # ``subprocess.run`` path. The wrap inherits HTTP_PROXY / CA
-    # env vars set by the parent (terminal path) so the relay
-    # daemon spun up by ``activate_sandbox`` is reachable.
-    if (
-        sandbox.active
-        and sandbox.backend_type in _SPAWN_WRAP_BACKENDS
-        and os.environ.get(_LAUNCHER_WRAPPED_ENV) != "1"
-    ):
+    # Re-exec under the backend wrap before activating the sandbox or target.
+    # Only the trusted inner pass may skip this step.
+    if sandbox.active and sandbox.backend_type in _SPAWN_WRAP_BACKENDS and not _spawn_wrapped:
         backend = get_backend(sandbox.backend_type)
         # Mint the private scratch tmpdir HERE, on the host, before the
         # wrap is built — the reference pattern from
@@ -1602,7 +2041,13 @@ def run_launcher(
             # The inline carries the RE-ENCODED policy so the in-wrap
             # pass decodes the same granted scratch root the profile
             # was built from.
-            inline = _launcher_inline_source(target_path, sandbox, cwd=cwd)
+            inline = _launcher_inline_source(
+                target_path,
+                sandbox,
+                cwd=cwd,
+                target_environment_path=target_environment_path,
+                _spawn_wrapped=True,
+            )
             launcher_argv = [sys.executable, "-I", "-c", inline, *argv]
             wrapped = list(
                 backend.wrap_launcher_argv(
@@ -1612,7 +2057,10 @@ def run_launcher(
                     target=target_path,
                 )
             )
-            os.environ[_LAUNCHER_WRAPPED_ENV] = "1"
+            if wrapped == launcher_argv:
+                raise OSError(
+                    f"Sandbox backend {sandbox.backend_type!r} did not wrap the launcher"
+                )
             logger.info(
                 "[omnigent-sandbox] spawn-time wrap re-exec backend=%s wrap_head=%s",
                 sandbox.backend_type,
@@ -1679,7 +2127,16 @@ def run_launcher(
     try:
         activate_sandbox(sandbox)
         logger.info("[omnigent-sandbox] activated; spawning target=%s", target_path)
-        completed = subprocess.run(target_argv)
+        if target_environment_path is None:
+            completed = subprocess.run(target_argv, cwd=cwd)
+        else:
+            target_environment = _launcher_target_environment(target_environment_path)
+            target_environment.pop(SHARED_ENVIRONMENT_VAR, None)
+            for secret_name in RUNNER_AUTH_SECRET_ENV_VARS:
+                target_environment.pop(secret_name, None)
+            if sandbox.active:
+                target_environment.pop(HOST_SANDBOX_BACKEND_ENV, None)
+            completed = subprocess.run(target_argv, cwd=cwd, env=target_environment)
         logger.info("[omnigent-sandbox] target exited rc=%s", completed.returncode)
         return int(completed.returncode)
     finally:
@@ -1715,7 +2172,9 @@ def _launcher_inline_source(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides_path: str | None = None,
+    _spawn_wrapped: bool = False,
 ) -> str:
     """Build the ``python -c`` program the exec launcher runs.
 
@@ -1728,13 +2187,20 @@ def _launcher_inline_source(
         if env_overrides_path is not None
         else "None"
     )
+    target_environment_argument = (
+        f"target_environment_path={target_environment_path!r}, "
+        if target_environment_path is not None
+        else ""
+    )
     return (
         "import logging, sys; "
         f"sys.path.insert(0, {str(_project_root())!r}); "
         "logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stderr); "
         "from omnigent.inner.sandbox import run_launcher, _read_launcher_env_overrides; "
         f"raise SystemExit(run_launcher({encoded!r}, {target_path!r}, sys.argv[1:], "
-        f"cwd={cwd!r}, env_overrides={overrides}))"
+        f"cwd={cwd!r}, env_overrides={overrides}, "
+        f"{target_environment_argument}"
+        f"_spawn_wrapped={_spawn_wrapped!r}))"
     )
 
 
@@ -2052,6 +2518,15 @@ def _shared_python_runtime_entries(stdlib_roots: set[Path]) -> set[Path]:
     return entries
 
 
+def _interpreter_startup_entries(executable: Path) -> set[Path]:
+    """Name the config files this executable reads beside itself before containment."""
+    return {
+        executable.parent / "pyvenv.cfg",
+        executable.parent.parent / "pyvenv.cfg",
+        executable.with_name(executable.name + "._pth"),
+    }
+
+
 def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
     """Reject writes to code or startup configuration used before containment."""
     if not sandbox.active or sandbox.backend_type not in _SPAWN_WRAP_BACKENDS:
@@ -2078,8 +2553,7 @@ def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
         trees.update(prefix / name for name in ("lib", "lib64", "Lib", "DLLs"))
     for executable in _launcher_path_variants(Path(sys.executable)):
         entries.add(executable)
-        entries.add(executable.parent / "pyvenv.cfg")
-        entries.add(executable.parent.parent / "pyvenv.cfg")
+        entries.update(_interpreter_startup_entries(executable))
         trees.add(executable.parent.parent / "lib")
 
     paths = sysconfig.get_paths()
@@ -2144,6 +2618,7 @@ def create_exec_launcher(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
 ) -> str:
     """Write an executable launcher that runs ``target_path`` inside ``sandbox``.
@@ -2163,6 +2638,8 @@ def create_exec_launcher(
         poison the launcher's trusted runtime before containment.
     :raises ValueError: If a write grant includes the launcher directory.
     """
+    if target_environment_path is not None and not Path(target_environment_path).is_absolute():
+        raise ValueError("Target environment payload path must be absolute")
     if sandbox.tcp_egress and sandbox.tcp_egress_socket_path is None:
         raise ValueError("tcp_egress requires its parent broker before creating a launcher")
     if sandbox.active and sandbox.backend_type in _SPAWN_WRAP_BACKENDS and env_overrides:
@@ -2176,6 +2653,7 @@ def create_exec_launcher(
                     "Grant a dedicated scratch directory instead of the host temporary root."
                 )
         if sandbox.backend_type in _SPAWN_WRAP_BACKENDS:
+            sandbox = with_additional_read_roots(sandbox, [_project_root() / "omnigent"])
             # Path-based spawners may filter the launcher environment. Freeze
             # host-local choices here, immediately before encoding the policy.
             sandbox = get_backend(sandbox.backend_type).prepare_launcher_policy(sandbox)
@@ -2197,9 +2675,17 @@ def create_exec_launcher(
                     sandbox, _launcher_path_variants(Path(path)), set()
                 )
             inline = (
-                _launcher_inline_source(target_path, sandbox, cwd=cwd, env_overrides_path=path)
+                _launcher_inline_source(
+                    target_path,
+                    sandbox,
+                    cwd=cwd,
+                    env_overrides_path=path,
+                    target_environment_path=target_environment_path,
+                )
                 if env_overrides is not None
-                else _launcher_inline_source(target_path, sandbox, cwd=cwd)
+                else _launcher_inline_source(
+                    target_path, sandbox, cwd=cwd, target_environment_path=target_environment_path
+                )
             )
             if os.name == "nt":
                 # The py launcher selects this interpreter through the shebang.

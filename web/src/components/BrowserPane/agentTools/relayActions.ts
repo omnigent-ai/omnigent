@@ -5,7 +5,12 @@
 // the window that has the page (electron/src/browserTabs.js), so this
 // window needn't be the one showing it.
 import { AGENT_BROWSER_TAB_ID, agentBrowserTabId, browserViewId } from "@/hooks/useBrowserTabs";
-import { SESSION_HOST_PROTOCOL, type BrowserHostOptions } from "@/lib/nativeBridge";
+import {
+  SESSION_HOST_PROTOCOL,
+  SSH_PREVIEW_PROTOCOL,
+  TRUSTED_REMOTE_PREVIEW_PROTOCOL,
+  type BrowserHostOptions,
+} from "@/lib/nativeBridge";
 import {
   addBrowserTab,
   agentTabIn,
@@ -315,6 +320,32 @@ async function changeTabs(
 }
 
 /**
+ * Why `action` may not run on the desktop's Mac Chrome under this window's
+ * advanced-tools switch and the session's own tools, or null when it may: the
+ * same gates the embedded browser's actions pass.
+ */
+export async function macChromeToolsError(
+  sessionId: string,
+  action: string,
+  args: Record<string, unknown>,
+  deadlineAt: number,
+): Promise<string | null> {
+  const offError = browserAgentToolsOffError(action, args);
+  if (offError) return offError;
+  const notOffered = await advancedToolsNotInSessionError(sessionId, action, args, deadlineAt);
+  // Turned off while the session's tools were read: an advanced action doesn't run.
+  return notOffered ?? browserAgentToolsOffError(action, args);
+}
+
+/** The window's advanced-tools switch alone, read again just before a Mac Chrome action runs. */
+export function macChromeToolsOffError(
+  action: string,
+  args: Record<string, unknown>,
+): string | null {
+  return browserAgentToolsOffError(action, args);
+}
+
+/**
  * Run one claimed action for a session, on its current agent tab.
  *
  * Takes the relay's arguments plus its `dispatch`, which runs
@@ -418,7 +449,12 @@ export async function dispatchAgentBrowserAction<D extends object, R extends Age
             // the probed view needs: another tab can be the host-local one.
             readHostOptions ??
               (sourceHostId
-                ? { sessionHostProtocol: SESSION_HOST_PROTOCOL, sourceHostId }
+                ? {
+                    sessionHostProtocol: SESSION_HOST_PROTOCOL,
+                    sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
+                    trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
+                    sourceHostId,
+                  }
                 : undefined),
           ),
       );
