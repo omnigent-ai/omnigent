@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequen
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import httpx
 
@@ -6735,6 +6735,22 @@ async def _post_external_conversation_item(
     # session_scope binds the session generically (the processor stamps
     # session.id on this span and any other span in the forward); response_id
     # is per-item, so it's set explicitly.
+    receipt_headers = (
+        observe(
+            session_id,
+            "native_receipt_headers",
+            {
+                **(receipt or {}),
+                "content": item_data.get("content"),
+                "response_id": item.response_id,
+            },
+        )
+        if armed(session_id)
+        and item.item_type == "message"
+        and item_data.get("role") == "user"
+        and not item_data.get("is_meta")
+        else None
+    )
     with (
         telemetry.session_scope(session_id),
         telemetry.span(
@@ -6742,8 +6758,14 @@ async def _post_external_conversation_item(
             attributes={"omnigent.response_id": item.response_id},
         ),
     ):
+        header_kwargs: dict[str, Any] = (
+            {"headers": receipt_headers}
+            if isinstance(receipt_headers, dict) and receipt_headers
+            else {}
+        )
         resp = await client.post(
             f"/v1/sessions/{session_id}/events",
+            **header_kwargs,
             json={
                 "type": "external_conversation_item",
                 "data": {
@@ -6765,6 +6787,29 @@ async def _post_external_conversation_item(
             },
         )
         resp.raise_for_status()
+
+    if (
+        armed(session_id)
+        and item.item_type == "message"
+        and item_data.get("role") == "user"
+        and not item_data.get("is_meta")
+    ):
+        with contextlib.suppress(ValueError):
+            reply = resp.json()
+            if isinstance(reply, dict):
+                verified_receipt = reply.get("item_id") == resp.headers.get(
+                    "X-Omnigent-Turn-Item-Id"
+                ) and bool(resp.headers.get("X-Omnigent-Turn-Id"))
+                observe(
+                    session_id,
+                    "native_receipt" if verified_receipt else "native_receipt_unverified",
+                    {
+                        **(receipt or {}),
+                        "persisted_item_id": reply.get("item_id"),
+                        "response_id": resp.headers.get("X-Omnigent-Turn-Id"),
+                        "content": item_data.get("content"),
+                    },
+                )
 
     if (
         receipt is not None

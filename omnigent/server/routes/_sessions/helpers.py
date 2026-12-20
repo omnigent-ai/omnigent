@@ -306,6 +306,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_last_applied_intake,
     _session_last_running_intake,
     _session_mcp_startup_cache,
+    _session_native_response_opener_cache,
     _session_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
@@ -6036,10 +6037,27 @@ def _publish_status(
     # Track the in-flight response id for snapshot-based reconnect (see
     # _session_active_response_cache). A running/waiting edge that names a
     # turn opens it; any idle/failed edge closes it.
-    if status in ("running", "waiting"):
+    native_opener = _session_native_response_opener_cache.get(session_id)
+    # Delivery acknowledgements and quiescence do not end the CLI's turn.
+    if native_opener is not None and status != "failed":
+        native_response = (
+            response_id
+            if status in ("running", "waiting")
+            and response_id
+            and failure_origin == "external_session_status"
+            else native_opener[0]
+        )
+        native_opener = (native_response, native_opener[1])
+        _session_native_response_opener_cache[session_id] = native_opener
+        _session_active_response_cache[session_id] = native_response
+        _session_response_opener_cache[session_id] = native_opener
+        if turn_completed:
+            _session_active_response_cache.pop(session_id, None)
+    elif status in ("running", "waiting"):
         if response_id is not None:
             _session_active_response_cache[session_id] = response_id
     else:
+        _session_native_response_opener_cache.pop(session_id, None)
         _session_active_response_cache.pop(session_id, None)
         _session_response_opener_cache.pop(session_id, None)
         _session_forwarded_input_ids.pop(session_id, None)

@@ -11,7 +11,7 @@ from fastapi import HTTPException, Request, Response
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import OmnigentError
-from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE, FACTORY_OPENER_TOOLS
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.mcp_gateway import gateway_backend
 from omnigent.server.mcp_identity import mcp_policy_actor, runner_authorized
@@ -268,33 +268,7 @@ class McpPolicyAdapter:
             context.service is None
             and turn_id
             and item_id
-            and params["name"]
-            in {
-                "ticket_create",
-                "ticket_update",
-                "ticket_comment",
-                "ticket_link_session",
-                "ticket_unlink_session",
-                "project_ticket_file",
-                "identity_create",
-                "identity_update",
-                "identity_session",
-                "artifact_save",
-                "link_save",
-                "link_update",
-                "file_comments",
-                "session_interrupt",
-                "reviewer_set",
-                "home_space_set",
-                "stages_set",
-                "slack_thread_reply_slot",
-                "slack_thread_reply_record",
-                "line_stats_record",
-                "kpis_set",
-                "mandate_propose",
-                "memory_write",
-                "memory_delete",
-            }
+            and params["name"] in FACTORY_OPENER_TOOLS
             and not (
                 params["name"] == "file_comments"
                 and params.get("arguments", {}).get("action") == "list"

@@ -1,5 +1,6 @@
 """A native input's delivery receipt must not release its permission cap."""
 
+import asyncio
 from dataclasses import asdict
 from unittest.mock import Mock
 from uuid import uuid4
@@ -11,6 +12,7 @@ from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.input_completion import disarm, observe
 from omnigent.runner import create_runner_app
 from omnigent.runner.native_input_completion import NATIVE_INPUT_END, NativeInputCompletions
+from omnigent.runner.native_turn_opener import NativeTurnOpeners
 from tests.runner.conftest import (
     _drain_session_event_queue,
     _FakeProcessManager,
@@ -19,6 +21,166 @@ from tests.runner.conftest import (
     _sse,
 )
 from tests.runner.helpers import NullServerClient
+
+
+@pytest.mark.asyncio
+async def test_native_opener_waits_for_its_receipt_and_survives_steering():
+    events = []
+    openers = NativeTurnOpeners(lambda session_id, event: events.append(event))
+    opening = [{"type": "input_text", "text": "Open the turn"}]
+    steering = [{"type": "input_text", "text": "Another person's notification"}]
+    openers.submit("session", "delivery", {"content": opening})
+    openers.accept("session", "codex_first")
+    waiting = asyncio.create_task(openers.context("session", timeout_s=1))
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    openers.submit("session", "steer-delivery", {"content": steering})
+    openers.observe(
+        "session",
+        "native_receipt",
+        {
+            "content": steering,
+            "response_id": "codex_first",
+            "persisted_item_id": "b" * 32,
+        },
+    )
+    assert not waiting.done()
+    receipt = {"content": opening, "response_id": "codex_first", "persisted_item_id": "a" * 32}
+    assert openers.receipt_headers("session", receipt) == {"X-Omnigent-Turn-Id": "codex_first"}
+    openers.observe("session", "native_receipt", receipt)
+    context = await waiting
+    assert context is not None and context.opening_item_id == "a" * 32
+    openers.observe("session", "codex_end", {"response_id": "codex_earlier", "status": "idle"})
+    assert await openers.context("session") == context
+    openers.observe("session", "codex_end", {"response_id": "codex_first", "status": "idle"})
+    assert await openers.context("session") is None
+    assert [event["type"] for event in events] == ["response.completed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {},
+        {"pending_id": "pending_" + "a" * 32},
+        {"input_stable_id": "a" * 32},
+    ],
+)
+async def test_native_opener_without_a_saved_receipt_times_out(identity):
+    openers = NativeTurnOpeners(lambda session_id, event: None)
+    content = [{"type": "input_text", "text": "Open the turn"}]
+    openers.submit("session", "delivery", {"content": content, **identity})
+    openers.observe(
+        "session",
+        "native_receipt",
+        {
+            "content": content,
+            "response_id": "native-turn",
+            **identity,
+        },
+    )
+    assert await openers.context("session", timeout_s=0.001) is None
+    openers.forget("session")
+    assert await openers.context("session") is None
+
+
+@pytest.mark.asyncio
+async def test_native_opener_waits_for_an_in_flight_native_status():
+    openers = NativeTurnOpeners(lambda session_id, event: None)
+    content = [{"type": "input_text", "text": "Open the turn"}]
+    openers.submit("session", "delivery", {"content": content})
+    openers.observe(
+        "session",
+        "native_receipt",
+        {
+            "content": content,
+            "response_id": "native-first",
+            "persisted_item_id": "a" * 32,
+        },
+    )
+    openers.observe("session", "native_status_pending", {"status": "running"})
+    waiting = asyncio.create_task(openers.context("session", timeout_s=1))
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    openers.observe(
+        "session", "native_status", {"status": "running", "response_id": "native-next"}
+    )
+    context = await waiting
+    assert context is not None and context.response_id == "native-next"
+    assert context.opening_item_id == "a" * 32
+
+
+@pytest.mark.asyncio
+async def test_native_opener_missing_server_proof_uses_the_legacy_path():
+    openers = NativeTurnOpeners(lambda session_id, event: None)
+    content = [{"type": "input_text", "text": "Open the turn"}]
+    openers.submit("session", "delivery", {"content": content})
+    openers.observe("session", "native_receipt_unverified", {"content": content})
+    assert await openers.context("session") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_id", ["native-first", None])
+async def test_native_opener_does_not_adopt_a_message_in_an_unattributed_turn(response_id):
+    openers = NativeTurnOpeners(lambda session_id, event: None)
+    openers.observe("session", "native_status", {"status": "running", "response_id": response_id})
+    content = [{"type": "input_text", "text": "Steer an existing turn"}]
+    openers.submit("session", "delivery", {"content": content})
+    assert (
+        openers.receipt_headers("session", {"content": content, "response_id": "native-first"})
+        == {}
+    )
+    openers.observe(
+        "session",
+        "native_receipt",
+        {
+            "content": content,
+            "response_id": "native-first",
+            "persisted_item_id": "a" * 32,
+        },
+    )
+    assert await openers.context("session") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_before_receipt", [False, True])
+async def test_native_opener_keeps_a_stop_that_arrives_before_the_opening_receipt(
+    stop_before_receipt,
+):
+    openers = NativeTurnOpeners(lambda session_id, event: None)
+    opening = [{"type": "input_text", "text": "Open the turn"}]
+    following = [{"type": "input_text", "text": "Next person's turn"}]
+    boundary = {"path": "transcript.jsonl", "anchor": 20}
+    openers.submit("session", "delivery-first", {"content": opening})
+    if stop_before_receipt:
+        openers.observe("session", "claude_boundary", boundary)
+        openers.observe("session", "native_status", {"status": "idle", "turn_completed": True})
+    openers.observe(
+        "session",
+        "native_receipt",
+        {
+            "content": opening,
+            "persisted_item_id": "a" * 32,
+            "response_id": "native-first",
+            "path": "transcript.jsonl",
+            "offset": 0,
+        },
+    )
+    if not stop_before_receipt:
+        openers.observe("session", "claude_boundary", boundary)
+    openers.submit("session", "delivery-next", {"content": following})
+    receipt = {
+        "content": following,
+        "persisted_item_id": "b" * 32,
+        "response_id": "native-next",
+        "path": "transcript.jsonl",
+        "offset": 30,
+        "boundaries": [{**boundary, "next_input_offset": 30}],
+    }
+    assert openers.receipt_headers("session", receipt) == {"X-Omnigent-Turn-Id": "native-next"}
+    openers.observe("session", "native_receipt", receipt)
+    context = await openers.context("session")
+    assert context is not None and context.opening_item_id == "b" * 32
 
 
 @pytest.mark.asyncio

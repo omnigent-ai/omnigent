@@ -1,0 +1,221 @@
+"""Keep native MCP attribution beyond the executor's delivery acknowledgement."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from omnigent.native.input_diagnostics import input_attributes
+from omnigent.runner.proxy_mcp_manager import McpTurnContext
+from omnigent.runtime.pending_inputs import (
+    _attachment_count,
+    _collapse_whitespace,
+    _content_text,
+    _strip_generated_markers,
+)
+
+
+@dataclass
+class _OpeningInput:
+    content: list[dict[str, Any]]
+    response_id: str
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    item_id: str | None = None
+    native_response_id: str | None = None
+    path: str | None = None
+    offset: int | None = None
+    boundary: Mapping[str, object] | None = None
+    ended: bool = False
+    status_pending: bool = False
+
+    def matches(self, content: list[dict[str, Any]]) -> bool:
+        text = _content_text(content)
+        attachments = _attachment_count(self.content)
+        if attachments:
+            text = _strip_generated_markers(text, attachments)
+        expected = _collapse_whitespace(_content_text(self.content))
+        return bool(expected) and expected == _collapse_whitespace(text)
+
+
+class NativeTurnOpeners:
+    """Use exact transcript receipts and native boundaries, never delivery completion."""
+
+    def __init__(self, publish: Callable[[str, dict[str, Any]], None]) -> None:
+        self._publish = publish
+        self._turns: dict[str, _OpeningInput] = {}
+        self._submitted: dict[str, deque[_OpeningInput]] = {}
+
+    def forget(self, session_id: str) -> None:
+        current = self._turns.pop(session_id, None)
+        if current is not None:
+            current.ended = True
+            current.ready.set()
+        self._submitted.pop(session_id, None)
+
+    def submit(self, session_id: str, response_id: str, body: Mapping[str, object]) -> None:
+        content = body.get("content")
+        if not isinstance(content, list):
+            return
+        submitted = _OpeningInput(copy.deepcopy(content), response_id)
+        self._submitted.setdefault(session_id, deque(maxlen=16)).append(submitted)
+        self._turns.setdefault(session_id, submitted)
+
+    def accept(self, session_id: str, response_id: str) -> None:
+        current = self._turns.get(session_id)
+        if current is not None and current.native_response_id is None:
+            current.native_response_id = response_id
+
+    def _receipt_input(
+        self, session_id: str, evidence: Mapping[str, object]
+    ) -> _OpeningInput | None:
+        current = self._turns.get(session_id)
+        content = evidence.get("content")
+        if current is None or not isinstance(content, list):
+            return None
+        candidates = [
+            entry
+            for entry in self._submitted.get(session_id, ())
+            if entry.item_id is None and entry.matches(content)
+        ]
+        if len(candidates) != 1:
+            return None
+        matched = candidates[0]
+        if matched is current:
+            return current
+        boundaries = evidence.get("boundaries")
+        if current.boundary is not None and isinstance(boundaries, list):
+            for boundary in boundaries:
+                if (
+                    isinstance(boundary, dict)
+                    and boundary.get("anchor") == current.boundary.get("anchor")
+                    and boundary.get("next_input_offset") == evidence.get("offset")
+                    and evidence.get("path") == (current.path or current.boundary.get("path"))
+                ):
+                    return matched
+        return None
+
+    def receipt_headers(self, session_id: str, evidence: Mapping[str, object]) -> dict[str, str]:
+        current = self._receipt_input(session_id, evidence)
+        response_id = evidence.get("response_id")
+        if current is None or current.item_id is not None or not isinstance(response_id, str):
+            return {}
+        return {"X-Omnigent-Turn-Id": current.native_response_id or response_id}
+
+    def _end(self, session_id: str, current: _OpeningInput) -> None:
+        if current.item_id is not None:
+            self._publish(
+                session_id,
+                {
+                    "type": "response.completed",
+                    "response": {"id": current.response_id, "status": "completed"},
+                },
+            )
+        self.forget(session_id)
+
+    def observe(self, session_id: str, kind: str, evidence: Mapping[str, object]) -> None:
+        current = self._turns.get(session_id)
+        if (
+            current is None
+            and kind == "native_status"
+            and evidence.get("status") in {"running", "waiting"}
+        ):
+            response_id = evidence.get("response_id")
+            native_response = response_id if isinstance(response_id, str) else None
+            current = self._turns[session_id] = _OpeningInput(
+                [], native_response or "", native_response_id=native_response
+            )
+            current.ready.set()
+        if current is None:
+            return
+        if kind == "claude_boundary":
+            if (
+                (current.path is None or evidence.get("path") == current.path)
+                and type(anchor := evidence.get("anchor")) is int
+                and (current.offset is None or anchor > current.offset)
+            ):
+                current.boundary = evidence
+            return
+        if kind == "codex_end":
+            if evidence.get("response_id") == current.native_response_id:
+                self._end(session_id, current)
+            return
+        if kind == "native_status_pending":
+            # The server can change its active response before the status reply arrives.
+            current.status_pending = True
+            current.ready.clear()
+            return
+        if kind == "native_status":
+            current.status_pending = False
+            response_id = evidence.get("response_id")
+            if evidence.get("status") in {"running", "waiting"} and isinstance(response_id, str):
+                current.native_response_id = current.response_id = response_id
+            elif evidence.get("status") == "failed":
+                self._end(session_id, current)
+            if current.item_id is not None:
+                current.ready.set()
+            return
+        if kind == "native_receipt_unverified":
+            if self._receipt_input(session_id, evidence) is current:
+                current.ready.set()
+            elif isinstance(content := evidence.get("content"), list):
+                submitted = self._submitted.get(session_id, ())
+                matched = [
+                    entry for entry in submitted if entry is not current and entry.matches(content)
+                ]
+                if len(matched) == 1:
+                    self._submitted[session_id].remove(matched[0])
+            return
+        if kind != "native_receipt":
+            return
+        content = evidence.get("content")
+        item_id = input_attributes(evidence).get("persisted_item_id")
+        response_id = evidence.get("response_id")
+        if (
+            not isinstance(content, list)
+            or not isinstance(item_id, str)
+            or not isinstance(response_id, str)
+        ):
+            return
+        matched = self._receipt_input(session_id, evidence)
+        if matched is None:
+            return
+        if matched is not current:
+            self._end(session_id, current)
+            self._turns[session_id] = current = matched
+            self._submitted[session_id] = deque([matched], maxlen=16)
+        if matched is not current or current.item_id is not None:
+            return
+        current.item_id = item_id
+        current.response_id = current.native_response_id or response_id
+        path, offset = evidence.get("path"), evidence.get("offset")
+        current.path = path if isinstance(path, str) else None
+        current.offset = offset if type(offset) is int else None
+        boundary_anchor = current.boundary.get("anchor") if current.boundary is not None else None
+        if current.boundary is not None and (
+            current.boundary.get("path") != current.path
+            or current.offset is None
+            or type(boundary_anchor) is not int
+            or boundary_anchor <= current.offset
+        ):
+            current.boundary = None
+        if not current.status_pending:
+            current.ready.set()
+
+    async def context(self, session_id: str, *, timeout_s: float = 0) -> McpTurnContext | None:
+        current = self._turns.get(session_id)
+        if current is None:
+            return None
+        if not current.ready.is_set() and timeout_s:
+            try:
+                await asyncio.wait_for(current.ready.wait(), timeout_s)
+            except TimeoutError:
+                return None
+        if not current.ready.is_set():
+            return None
+        if current.ended or current.item_id is None:
+            return None
+        return McpTurnContext(current.response_id, current.item_id)

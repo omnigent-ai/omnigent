@@ -1825,6 +1825,12 @@ def create_runner_app(
     _resp_to_conv: dict[str, str] = {}  # harness response_id → conversation_id
     _live_response_id: dict[str, str] = {}
     _live_mcp_turns: dict[str, McpTurnContext] = {}
+    from omnigent.runner.native_turn_opener import NativeTurnOpeners
+
+    native_turn_openers = NativeTurnOpeners(
+        lambda session_id, event: _publish_event(session_id, event)
+    )
+    native_factory_sessions: set[str] = set()
     _turn_occurrences: dict[str, ScheduledRunLogContext | None] = {}
     app.state.live_response_id = _live_response_id
     _session_start_cache: dict[str, float] = {}  # session_id → registered start time
@@ -2142,18 +2148,21 @@ def create_runner_app(
     native_completion_markers: dict[str, Path] = {}
 
     def _disarm_native_completion(session_id: str) -> None:
-        from omnigent.native.input_completion import disarm
+        from omnigent.native.input_completion import disarm, disarm_opener
 
         disarm(session_id)
+        disarm_opener(session_id)
         native_input_completions.forget(session_id)
+        native_turn_openers.forget(session_id)
+        native_factory_sessions.discard(session_id)
         marker = native_completion_markers.pop(session_id, None)
         if marker is not None:
             marker.unlink(missing_ok=True)
 
     def _arm_native_completion(session_id: str) -> None:
-        from omnigent.native.input_completion import arm
+        from omnigent.native.input_completion import arm, arm_opener
 
-        def observed(kind: str, evidence: Mapping[str, object]) -> None:
+        def observed(kind: str, evidence: Mapping[str, object]) -> object:
             if kind == "codex_end":
                 ends = native_input_completions.end_codex(
                     session_id, {**evidence, "native_turn_ended": True}
@@ -2167,10 +2176,22 @@ def create_runner_app(
                 return
             for end in ends:
                 _publish_event(session_id, end)
-            if not native_input_completions.pending(session_id):
+            if (
+                not native_input_completions.pending(session_id)
+                and session_id not in native_factory_sessions
+            ):
                 _disarm_native_completion(session_id)
 
         arm(session_id, observed)
+        if session_id in native_factory_sessions:
+
+            def opener_observed(kind: str, evidence: Mapping[str, object]) -> object:
+                if kind == "native_receipt_headers":
+                    return native_turn_openers.receipt_headers(session_id, evidence)
+                native_turn_openers.observe(session_id, kind, evidence)
+                return None
+
+            arm_opener(session_id, opener_observed)
 
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
@@ -6896,6 +6917,32 @@ def create_runner_app(
                 return
 
         _captured_session_id = session_id
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE, FACTORY_OPENER_TOOLS
+
+        if any(
+            schema.get("name", "").startswith(f"{FACTORY_MCP_SERVICE}__")
+            for schema in relay_schemas
+        ):
+            native_factory_sessions.add(session_id)
+            _arm_native_completion(session_id)
+            if _session_harness_name(session_id) == "claude-native" or (
+                relay_spec is not None
+                and relay_spec.executor.config.get("harness") == "claude-native"
+            ):
+                from omnigent.native.input_completion import ARMED_MARKER
+
+                marker = bridge_dir / ARMED_MARKER
+                bridge_dir.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+                native_completion_markers[session_id] = marker
+        elif session_id in native_factory_sessions:
+            from omnigent.native.input_completion import disarm_opener
+
+            native_factory_sessions.discard(session_id)
+            native_turn_openers.forget(session_id)
+            disarm_opener(session_id)
+            if not native_input_completions.pending(session_id):
+                _disarm_native_completion(session_id)
         # ponytail: one lock per relay; split by path only if recovery contention matters.
         _native_file_changes_lock = asyncio.Lock()
 
@@ -6903,6 +6950,22 @@ def create_runner_app(
             name: str,
             arguments: _JsonObject,
         ) -> _JsonObject:
+            turn_context = _live_mcp_turns.get(_captured_session_id)
+            if _captured_session_id in native_factory_sessions:
+                from omnigent.harnesses.claude_native.bridge import _SUBMIT_VERIFY_TIMEOUT_S
+
+                turn_context = (
+                    await native_turn_openers.context(
+                        _captured_session_id,
+                        timeout_s=_SUBMIT_VERIFY_TIMEOUT_S
+                        if name.removeprefix(f"{FACTORY_MCP_SERVICE}__") in FACTORY_OPENER_TOOLS
+                        and not (
+                            name.endswith("__file_comments") and arguments.get("action") == "list"
+                        )
+                        else 0,
+                    )
+                    or turn_context
+                )
             result_str = await ProxyMcpManager(
                 _captured_session_id,
                 server_client,
@@ -6910,7 +6973,7 @@ def create_runner_app(
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
                 compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
-                turn_context=_live_mcp_turns.get(_captured_session_id),
+                turn_context=turn_context,
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))
@@ -8495,6 +8558,15 @@ def create_runner_app(
                                     if _response_id and conv_id:
                                         _resp_to_conv[_response_id] = conv_id
                                         _live_response_id[conv_id] = _response_id
+                                        if conv_id in native_factory_sessions and harness_name in {
+                                            "claude-native",
+                                            "codex-native",
+                                        }:
+                                            native_turn_openers.submit(
+                                                conv_id,
+                                                _response_id,
+                                                _turn_message_bodies.get(conv_id, body),
+                                            )
                                         turn_context = McpTurnContext.from_input(
                                             _response_id, turn_input_identity
                                         )
@@ -8538,6 +8610,13 @@ def create_runner_app(
                                             ).validate_python(raw_native_acceptance)
                                         except ValidationError:
                                             _native_acceptance = None
+                                        if (
+                                            _native_acceptance is not None
+                                            and conv_id in native_factory_sessions
+                                        ):
+                                            native_turn_openers.accept(
+                                                conv_id, _native_acceptance.response_id
+                                            )
                                         if (
                                             harness_name == "codex-native"
                                             and body.get("factory_capped_input") is True
@@ -9636,7 +9715,10 @@ def create_runner_app(
                     conversation_id, input_id, source_id
                 ):
                     _publish_event(conversation_id, input_end)
-                if not native_input_completions.pending(conversation_id):
+                if (
+                    not native_input_completions.pending(conversation_id)
+                    and conversation_id not in native_factory_sessions
+                ):
                     _disarm_native_completion(conversation_id)
             return Response(status_code=204)
 

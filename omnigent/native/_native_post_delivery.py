@@ -237,11 +237,16 @@ async def post_external_session_status(
         data["response_id"] = response_id
     if turn_completed is not None:
         data["turn_completed"] = turn_completed
+    from omnigent.native.input_completion import observe
+
+    observe(session_id, "native_status_pending", data)
     resp = await client.post(
         f"/v1/sessions/{session_id}/events",
         json={"type": "external_session_status", "data": data},
     )
     resp.raise_for_status()
+
+    observe(session_id, "native_status", data)
 
 
 async def post_session_event_with_retry(

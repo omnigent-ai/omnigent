@@ -284,6 +284,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _policy_evaluation_locks,
     _pushed_model_options_cache,
     _recent_mirrored_tool_calls,
+    _record_response_opener,
     _RelayHandle,
     _RelayStatusSnapshot,
     _runner_relay_tasks,
@@ -300,6 +301,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_last_applied_intake,
     _session_last_running_intake,
     _session_mcp_startup_cache,
+    _session_native_response_opener_cache,
     _session_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
@@ -3810,6 +3812,7 @@ async def _persist_external_conversation_item(
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
     saved_echo_waits: bool = False,
+    opening_response_id: str | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3837,6 +3840,7 @@ async def _persist_external_conversation_item(
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
             saved_echo_waits=saved_echo_waits,
+            opening_response_id=opening_response_id,
         )
     )
     try:
@@ -3877,6 +3881,7 @@ async def _persist_external_conversation_item_serialized(
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
     saved_echo_waits: bool = False,
+    opening_response_id: str | None = None,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3895,6 +3900,7 @@ async def _persist_external_conversation_item_serialized(
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
             saved_echo_waits=saved_echo_waits,
+            opening_response_id=opening_response_id,
         )
 
 
@@ -3909,6 +3915,7 @@ async def _persist_external_conversation_item_unlocked(
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
     saved_echo_waits: bool = False,
+    opening_response_id: str | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -4145,6 +4152,30 @@ async def _persist_external_conversation_item_unlocked(
         )
         await record_claude_subagent_return(session_id, persisted, conversation_store)
         return persisted.id
+    # Exact authored receipts enter the same allowlist as persist-before-forward inputs.
+    if (
+        drained is not None
+        and drained.opener_eligible
+        and not drained.uncertain
+        and not drained.interrupted
+        and match_method in {"normalized_text", "attachment_normalized_text"}
+        and persisted.created_by
+        and isinstance(persisted.data, MessageData)
+        and not persisted.data.is_meta
+    ):
+        forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
+        forwarded_ids.append(persisted.id)
+        if opening_response_id:
+            _record_response_opener(session_id, opening_response_id, persisted.id)
+            if _session_response_opener_cache.get(session_id) == (
+                opening_response_id,
+                persisted.id,
+            ):
+                _session_native_response_opener_cache[session_id] = (
+                    opening_response_id,
+                    persisted.id,
+                )
+                _session_active_response_cache[session_id] = opening_response_id
     # Landed: the drained entries are settled (uncertain ones leave without a
     # record — their mirror may already have been attributed by position);
     # older messages a slash command jumped over are still on their way and
@@ -10754,6 +10785,8 @@ async def _dispatch_session_event_to_runner_impl(
                 and await asyncio.to_thread(factory.session_events_open, conv.project_id)
             ):
                 await _record_turn_actor(conversation_store, session_id, created_by)
+                if pending_id is not None and startup_input is None:
+                    pending_inputs.mark_opener_eligible(session_id, pending_id)
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             accepted_attempt = await _forward_native_terminal_message(
@@ -11058,6 +11091,7 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_turn_end_notifications.pop(session_id, None)
     _session_active_response_cache.pop(session_id, None)
     _session_response_opener_cache.pop(session_id, None)
+    _session_native_response_opener_cache.pop(session_id, None)
     _session_forwarded_input_ids.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
@@ -12183,23 +12217,14 @@ async def _relay_runner_stream_once(
                                 turn_last_item_id = None
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
-                            _session_active_response_cache[session_id] = _rid
-                            opener = _session_response_opener_cache.get(session_id)
-                            if opener is None or opener[0] != _rid:
+                            if session_id not in _session_native_response_opener_cache:
+                                _session_active_response_cache[session_id] = _rid
                                 echoed_item = input_attributes(event).get("persisted_item_id")
-                                forwarded_ids = _session_forwarded_input_ids.get(session_id)
-                                if (
-                                    isinstance(echoed_item, str)
-                                    and forwarded_ids is not None
-                                    and echoed_item in forwarded_ids
-                                ):
-                                    forwarded_ids.remove(echoed_item)
-                                    if not forwarded_ids:
-                                        _session_forwarded_input_ids.pop(session_id, None)
-                                    opener_item_id = echoed_item
-                                else:
-                                    opener_item_id = None
-                                _session_response_opener_cache[session_id] = (_rid, opener_item_id)
+                                _record_response_opener(
+                                    session_id,
+                                    _rid,
+                                    echoed_item if isinstance(echoed_item, str) else None,
+                                )
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
                         if isinstance(_model, str) and _model:
@@ -12641,6 +12666,14 @@ async def _relay_runner_stream_once(
                     # terminal event so it doesn't leak to the
                     # next turn.
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
+                        native_opener = _session_native_response_opener_cache.get(session_id)
+                        if (
+                            native_opener is not None
+                            and event.get("response", {}).get("id") == native_opener[0]
+                        ):
+                            _session_native_response_opener_cache.pop(session_id, None)
+                            if _session_active_response_cache.get(session_id) == native_opener[0]:
+                                _session_active_response_cache.pop(session_id, None)
                         opener = _session_response_opener_cache.get(session_id)
                         if opener is not None and opener[0] == (
                             turn_response_id or current_response_id

@@ -21,6 +21,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
@@ -217,6 +218,7 @@ from omnigent.server.routes._sessions.common import (
     _session_active_response_cache,
     _session_last_applied_intake,
     _session_mcp_startup_cache,
+    _session_native_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
     get_server_runner_router,
@@ -1526,6 +1528,7 @@ def register_events_routes(
         request: Request,
         session_id: str,
         body: SessionEventInput | list[SessionEventInput],
+        response: Response,
     ) -> dict[str, bool | str] | list[dict[str, bool | str]]:
         """
         Route entry for :func:`_post_event_impl`.
@@ -1612,7 +1615,7 @@ def register_events_routes(
                     )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
-            return await _post_event_impl(
+            result = await _post_event_impl(
                 request,
                 session_id,
                 body,
@@ -1620,6 +1623,16 @@ def register_events_routes(
                 scope_checked=True,
                 manager_alias=manager_alias,
             )
+            native_opener = _session_native_response_opener_cache.get(session_id)
+            if (
+                body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
+                and request.headers.get("X-Omnigent-Turn-Id")
+                and native_opener is not None
+                and result.get("item_id") == native_opener[1]
+            ):
+                response.headers["X-Omnigent-Turn-Id"] = native_opener[0]
+                response.headers["X-Omnigent-Turn-Item-Id"] = native_opener[1]
+            return result
 
     router.include_router(event_router)
 
@@ -3426,6 +3439,7 @@ def register_events_routes(
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
                 on_input_receipt=_input_receipt if receipt_enabled else None,
+                opening_response_id=request.headers.get("X-Omnigent-Turn-Id"),
                 saved_echo_waits=(
                     (flags := getattr(request.app.state, "feature_flags", None)) is not None
                     and flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
@@ -5125,7 +5139,7 @@ def register_events_routes(
             if route_only:
                 return {}
             return await post_event(
-                request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
+                request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={}), Response()
             )
 
         register_session_interrupt(interrupt_session)

@@ -745,6 +745,25 @@ _session_forwarded_input_ids: WorkspaceScopedCache[str, deque[str]] = WorkspaceS
 _session_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
     WorkspaceScopedCache()
 )
+# Native delivery responses finish before the CLI's turn does.
+_session_native_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str]] = (
+    WorkspaceScopedCache()
+)
+
+
+def _record_response_opener(session_id: str, response_id: str, item_id: str | None) -> None:
+    """Accept only an input ID this server registered after saving it for this session."""
+    opener = _session_response_opener_cache.get(session_id)
+    if opener is not None and opener[0] == response_id:
+        return
+    forwarded_ids = _session_forwarded_input_ids.get(session_id)
+    if item_id is not None and forwarded_ids is not None and item_id in forwarded_ids:
+        forwarded_ids.remove(item_id)
+        if not forwarded_ids:
+            _session_forwarded_input_ids.pop(session_id, None)
+    else:
+        item_id = None
+    _session_response_opener_cache[session_id] = (response_id, item_id)
 
 
 _session_background_task_count_cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()

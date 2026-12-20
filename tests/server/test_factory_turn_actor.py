@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -14,19 +16,39 @@ from sqlalchemy import delete
 from omnigent.db.db_models import SqlConversationItem, current_workspace_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.factory.project_settings import factory_settings
+from omnigent.harnesses.claude_native import bridge as claude_bridge
+from omnigent.harnesses.claude_native import forwarder as claude_forwarder
+from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
+from omnigent.harnesses.codex_native import bridge as codex_bridge
+from omnigent.harnesses.codex_native import forwarder as codex_forwarder
+from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+from omnigent.native.input_completion import observe
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._sessions.helpers import _publish_status
 from omnigent.server.routes._sessions.orchestration import (
+    _dispatch_session_event_to_runner_impl,
     _forward_event_to_runner,
     _relay_runner_stream_once,
     _relinquish_session_live_state,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
+from tests.harnesses.claude_native.forwarder.test_input_completion import (
+    append as append_transcript,
+)
+from tests.runner.conftest import (
+    _drain_session_event_queue,
+    _FakeProcessManager,
+    _ScriptedHarnessClient,
+    _sse,
+)
+from tests.runner.test_comment_relay import _launch_bridged, _switch_app
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     _agent_in,
@@ -578,6 +600,197 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             assert "LIMIT" in item_reads[0]
     finally:
         _publish_status(session_id, "idle", persist_live_status=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+async def test_native_factory_writes_keep_the_opening_sender(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    harness: str,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    session_id, _ = _session_of(agent)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.update_conversation(session_id, harness_override=harness)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, session_id, LEVEL_EDIT)
+    conversation = store.get_conversation(session_id)
+    assert conversation is not None
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+        mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
+    )
+    fake_harness = _ScriptedHarnessClient([])
+    transcript = tmp_path / "transcript.jsonl"
+    boundaries = ClaudeInputBoundaries()
+    tool_headers: list[dict[str, str]] = []
+
+    async def capture_tool_headers(request: httpx.Request) -> None:
+        if request.method == "POST" and json.loads(request.content).get("method") == "tools/call":
+            tool_headers.append(
+                {
+                    key: value
+                    for key, value in request.headers.items()
+                    if key.startswith("x-omnigent-turn-")
+                }
+            )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=client._transport.app),
+        base_url="http://server.example.com",
+        headers=agent,
+        event_hooks={"request": [capture_tool_headers]},
+    ) as server:
+        runner_app = _switch_app(
+            tmp_path,
+            server,
+            {conversation.agent_id: spec},
+            process_manager=_FakeProcessManager(fake_harness),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runner_app), base_url="http://runner.example.com"
+        ) as runner:
+            await _launch_bridged(runner, session_id)
+            bridge_dir = (
+                claude_bridge.bridge_dir_for_bridge_id(session_id)
+                if harness == "claude-native"
+                else codex_bridge.bridge_dir_for_bridge_id(session_id)
+            )
+
+            async def relay_events() -> None:
+                await _deliver_runner_events(
+                    store,
+                    session_id,
+                    _drain_session_event_queue(
+                        runner_app.state.session_event_queues.get(session_id)
+                    ),
+                )
+
+            async def send(text: str, author: str, turn: str) -> None:
+                native_response = f"codex_{turn}"
+                fake_harness._sse_frames[:] = [
+                    _sse({"type": "response.created", "response": {"id": f"delivery_{turn}"}}),
+                    _sse({"type": "response.in_progress", "response": {"id": f"delivery_{turn}"}}),
+                    _sse(
+                        {
+                            "type": "response.completed",
+                            "response": {"id": f"delivery_{turn}", "status": "completed"},
+                            **(
+                                {
+                                    "native_acceptance": asdict(
+                                        NativeTurnAcceptance(session_id, "thread", native_response)
+                                    )
+                                }
+                                if harness == "codex-native"
+                                else {}
+                            ),
+                        }
+                    ),
+                ]
+                await _dispatch_session_event_to_runner_impl(
+                    session_id,
+                    conversation,
+                    SessionEventInput(**_message(text)),
+                    store,
+                    runner,
+                    agent_name=None,
+                    file_store=None,
+                    artifact_store=None,
+                    created_by=author,
+                    native_terminal_ready=True,
+                    factory=client._transport.app.state.factory,
+                )
+                await poll_until_async(
+                    lambda: session_id not in runner_app.state.active_turns,
+                    timeout_s=10,
+                )
+                await relay_events()
+
+            async def mirror(text: str, turn: str) -> None:
+                if harness == "claude-native":
+                    offset = append_transcript(transcript, "user", text)
+                    [item] = claude_bridge.read_transcript_items_from_offset(
+                        transcript, offset, start_line=0, agent_name="Claude"
+                    ).items
+                    await claude_forwarder._post_external_conversation_item(
+                        server,
+                        session_id=session_id,
+                        item=item,
+                        input_boundaries=boundaries,
+                    )
+                else:
+                    assert await codex_forwarder._post_user_message(
+                        server,
+                        session_id,
+                        {"turnId": turn},
+                        {
+                            "id": f"input-{text}",
+                            "type": "userMessage",
+                            "content": [{"type": "text", "text": text}],
+                        },
+                    )
+                await relay_events()
+
+            async def tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+                result = await asyncio.to_thread(
+                    claude_bridge._handle_mcp_request,
+                    "tools/call",
+                    {"name": f"{FACTORY_MCP_SERVICE}__{name}", "arguments": arguments},
+                    bridge_dir,
+                )
+                assert not result.get("isError"), result
+                return json.loads(result["content"][0]["text"])
+
+            try:
+                await send("Open the native turn", ALICE, "first")
+                await mirror("Open the native turn", "first")
+                await send("Ticket notification from another person", BOB, "first")
+                await mirror("Ticket notification from another person", "first")
+                ticket = await tool("ticket_create", {"title": "Attributed native write"})
+                await tool("ticket_comment", {"ticket_id": ticket["id"], "text": "Native comment"})
+                failed, events = await _call(
+                    client, agent, "ticket_events", ticket_id=ticket["id"]
+                )
+                assert not failed, events
+                assert [event["user_id"] for event in events["data"]] == [ALICE, ALICE], (
+                    tool_headers
+                )
+                if harness == "claude-native":
+                    append_transcript(transcript, "assistant", "Finished")
+                    observe(
+                        session_id,
+                        "claude_boundary",
+                        boundaries.candidate(
+                            str(transcript),
+                            claude_bridge._offset_after_last_main_reply(str(transcript)),
+                        ),
+                    )
+                else:
+                    await codex_forwarder._post_turn_status_edge(
+                        server,
+                        session_id,
+                        codex_forwarder._CodexTurnStatusEdge(
+                            status="idle", turn_id="first", source="turn/completed"
+                        ),
+                    )
+                await send("Start a follow-up", BOB, "second")
+                await mirror("Start a follow-up", "second")
+                followup = await tool("ticket_create", {"title": "Follow-up write"})
+                failed, events = await _call(
+                    client, agent, "ticket_events", ticket_id=followup["id"]
+                )
+                assert not failed and events["data"][0]["user_id"] == BOB, events
+            finally:
+                await runner.delete(f"/v1/sessions/{session_id}")
+                _relinquish_session_live_state(session_id)
+                _publish_status(session_id, "idle", persist_live_status=False)
 
 
 @pytest.mark.asyncio

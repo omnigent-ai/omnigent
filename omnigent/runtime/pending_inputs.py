@@ -263,6 +263,7 @@ class DrainedInput:
     recorded_at: float | None = None
     delivery_held_at: float | None = None
     retired: bool = False
+    opener_eligible: bool = False
 
 
 @dataclass
@@ -352,6 +353,7 @@ class _Entry:
     lifecycle_response_id: str | None = None
     retired: bool = False
     delivery_held_at: float | None = None
+    opener_eligible: bool = False
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -594,6 +596,14 @@ def delivery_attributes_for(conversation_id: str, pending_id: str) -> dict[str, 
         entry = _pending.get(conversation_id, {}).get(pending_id)
         snapshot = copy.copy(entry) if entry is not None else None
     return delivery_attributes(snapshot) if snapshot is not None else {}
+
+
+def mark_opener_eligible(conversation_id: str, pending_id: str) -> None:
+    """Permit an exact authored mirror to register its saved ID for opener verification."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        if entry is not None:
+            entry.opener_eligible = True
 
 
 def mark_delivery_stage(
@@ -975,6 +985,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         origin=drained.origin,
         stable_id=drained.stable_id,
         background_titles_enabled=drained.background_titles_enabled,
+        opener_eligible=drained.opener_eligible,
         interrupted=drained.interrupted,
         uncertain=drained.uncertain,
         input_enqueued_at_ms=drained.input_enqueued_at_ms,
@@ -1117,7 +1128,7 @@ def resolve_matching_text(
             match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
-        if report_ambiguity:
+        if report_ambiguity or ordered[match_index][1].opener_eligible:
             matches = 0
             for _pid, entry in candidates:
                 plain = _collapse_whitespace(_content_text(entry.content))
@@ -1283,6 +1294,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         origin=entry.origin,
         stable_id=entry.stable_id,
         background_titles_enabled=entry.background_titles_enabled,
+        opener_eligible=entry.opener_eligible,
         interrupted=entry.interrupted,
         uncertain=entry.uncertain,
         input_enqueued_at_ms=entry.input_enqueued_at_ms,
