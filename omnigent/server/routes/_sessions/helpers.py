@@ -11661,6 +11661,7 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
+    viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -11729,6 +11730,9 @@ async def _stream_live_events(
         viewers of different agents/sub-agents in one session see
         each other. Required when *viewer_user_id* is set; ignored
         otherwise.
+    :param viewer_owns_session: Whether this viewer owns the session, asked at most
+        once, when a browser action names its bound desktop. Only the owner sees that
+        device; ``None`` shows it to no one.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -11745,6 +11749,7 @@ async def _stream_live_events(
         presence_token = presence.connect(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
+    owns_session: bool | None = None
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -11771,6 +11776,19 @@ async def _stream_live_events(
                 # Validated and encoded once per published event, then shared
                 # by every viewer of the session.
                 wire = _shared_sse_encodings.encode(event, event_type)
+                if event_type == "browser.action_request" and event.get("bound_device"):
+                    if owns_session is None:
+                        owns_session = viewer_owns_session is not None and (
+                            await viewer_owns_session()
+                        )
+                    if not owns_session:
+                        # A read-only viewer or an editor doesn't learn the owner's device.
+                        wire = _format_sse(
+                            event_type,
+                            _SERVER_STREAM_EVENT_ADAPTER.validate_python(
+                                {**event, "bound_device": None}
+                            ).model_dump(),
+                        )
                 if event_type == "session.child_session.updated":
                     try:
                         await require_session_scope(

@@ -257,6 +257,35 @@ async def test_the_binding_route_reads_its_session_once(
     assert reads == 1
 
 
+async def test_a_binding_racing_a_session_delete_answers_404_and_leaves_no_label(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import chrome_browser_desktop
+
+    is_session_owner = chrome_browser_desktop.is_session_owner
+
+    def then_deleted(*args: Any, **kwargs: Any) -> bool:
+        owner = is_session_owner(*args, **kwargs)
+        # The session is deleted between the owner check and the binding write. This runs
+        # in the route's worker thread, which has no event loop of its own.
+        asyncio.run(SqlAlchemyConversationStore(db_uri).delete_conversation(session_id))
+        return owner
+
+    monkeypatch.setattr(chrome_browser_desktop, "is_session_owner", then_deleted)
+    response = await auth_client.put(
+        _binding_path(session_id), json={"device_id": "device-1"}, headers=_OWNER
+    )
+
+    assert response.status_code == 404, response.text
+    labels = SqlAlchemyConversationStore(db_uri).get_labels(
+        session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)
+    )
+    assert labels == {}
+
+
 async def test_an_ownership_change_after_authorization_still_refuses_the_binding(
     auth_client: httpx.AsyncClient,
     db_uri: str,

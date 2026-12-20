@@ -116,6 +116,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
 )
@@ -154,6 +155,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._mac_chrome_input import (
     is_foreign_author,
+    mac_chrome_on,
     mark_foreign_input,
     session_takes_only_owner_input,
     tree_tracked,
@@ -1415,11 +1417,13 @@ def register_events_routes(
         return user_id, conv
 
     async def _mark_foreign_mac_chrome_input(
+        connection: Any,
         conv: Any,
         user_id: str | None,
         *,
         peer_source: Any,
         author: str | None,
+        author_foreign: bool | None = None,
         source_reads: tuple[dict[str, Any], dict[str, Any]] | None = None,
     ) -> None:
         """Mark the session if this turn-starting input, posted as its owner, isn't theirs.
@@ -1430,7 +1434,12 @@ def register_events_routes(
         message from a session that couldn't drive the owner's Mac Chrome itself. Only a
         tracked tree is marked, whatever ``chrome_browser`` reads for this request.
 
+        While Mac Chrome is off, a peer message into a tracked tree marks it without
+        walking the source's sharing, so the off path reads no grant page.
+
         :param conv: The session, read with all labels.
+        :param author_foreign: Whether *author* isn't the tree's owner, when the author's
+            access check already showed it, so it isn't read again.
         :param source_reads: The rows and owner grants the peer source's check already read
             in this request, so its provenance check doesn't read them again.
         """
@@ -1439,7 +1448,9 @@ def register_events_routes(
         ):
             return
         reason: str | None = None
-        if peer_source is not None:
+        if peer_source is not None and not mac_chrome_on(connection):
+            reason = f"session {peer_source.id}, while Mac Chrome was off"
+        elif peer_source is not None:
             if await asyncio.to_thread(
                 is_foreign_author,
                 user_id,
@@ -1458,12 +1469,16 @@ def register_events_routes(
                 grant_cache=source_reads[1] if source_reads else None,
             ):
                 reason = f"session {peer_source.id}"
-        elif author is not None and await asyncio.to_thread(
-            is_foreign_author,
-            author,
-            conv,
-            multi_user=auth_provider is not None,
-            permission_store=permission_store,
+        elif author is not None and (
+            author_foreign
+            if author_foreign is not None
+            else await asyncio.to_thread(
+                is_foreign_author,
+                author,
+                conv,
+                multi_user=auth_provider is not None,
+                permission_store=permission_store,
+            )
         ):
             reason = "someone other than its owner"
         if reason is not None:
@@ -2132,6 +2147,14 @@ def register_events_routes(
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))
         created_by = factory_message_actor or _attribution_user(user_id)
         body_created_by = _attribution_user(body.created_by)
+        # Whether the author isn't the tree's owner, from their access check; only where
+        # is_foreign_author would read a grant.
+        author_foreign: bool | None = None
+        owner_checked = (
+            auth_provider is not None
+            and permission_store is not None
+            and body_created_by != RESERVED_USER_LOCAL
+        )
         if body_created_by is not None:
             if not _has_runner_created_by_authority(request, conv):
                 raise OmnigentError(
@@ -2139,7 +2162,7 @@ def register_events_routes(
                     code=ErrorCode.FORBIDDEN,
                 )
             try:
-                await _require_access_and_level(
+                author_access = await _require_access_and_level(
                     body_created_by,
                     session_id,
                     LEVEL_EDIT,
@@ -2147,15 +2170,22 @@ def register_events_routes(
                     conversation_store,
                 )
             except OmnigentError:
-                pass
+                # The tree's owner can edit all of it.
+                if owner_checked:
+                    author_foreign = True
             else:
                 created_by = body_created_by
+                if owner_checked and conv.root_conversation_id == conv.id:
+                    # The grant read was on the root itself.
+                    author_foreign = (author_access.user_grant_level or 0) < LEVEL_OWNER
         if starts_turn:
             await _mark_foreign_mac_chrome_input(
+                request,
                 conv,
                 user_id,
                 peer_source=peer_source,
                 author=body_created_by,
+                author_foreign=author_foreign,
                 source_reads=getattr(
                     getattr(request, "state", None), "orchestration_source_reads", None
                 )
@@ -5292,6 +5322,13 @@ def register_events_routes(
                 # the CHILD conversation's stream, and per-conversation
                 # scoping would hide co-viewers on other agents.
                 presence_root_id=conv.root_conversation_id,
+                viewer_owns_session=lambda: asyncio.to_thread(
+                    _is_session_owner,
+                    user_id,
+                    conv,
+                    auth_provider=auth_provider,
+                    permission_store=permission_store,
+                ),
             ),
             media_type="text/event-stream",
             headers={

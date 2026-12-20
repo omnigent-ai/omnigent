@@ -45,7 +45,12 @@ from omnigent.entities.permission import SessionPermission
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags, deployment_gate_enabled
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import (
+    check_session_access,
+    project_level,
+    resolved_allows,
+    resolved_level,
+)
 from omnigent.server.routes._auth_helpers import is_session_owner
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore
@@ -439,25 +444,31 @@ class ForeignSessionWriteMiddleware:
         if not root_labels or PROVENANCE_TRACKED_LABEL_KEY not in root_labels:
             self._untracked[session_id] = True
             return
-        # The caller's own grant on the root, by primary key: an owner's writes, the
-        # runner's event posts among them, are theirs.
-        grant = await asyncio.to_thread(
-            self._permissions.get, user_id, session.root_conversation_id
-        )
-        if grant is not None and grant.level >= LEVEL_OWNER:
+        # One read of the root gives the caller's grant, the public grant and the admin
+        # flag, which is all a session's access turns on but its project. An owner's
+        # writes, the runner's event posts among them, are theirs.
+        access = await asyncio.to_thread(self._permissions.resolve_access, user_id, root_id)
+        if access.user_grant_level is not None and access.user_grant_level >= LEVEL_OWNER:
             self._owners[(session_id, user_id)] = True
             return
-        # An edit grant settles it; anything else (admin, public edit, a project share)
-        # takes the full check.
-        if (grant is not None and grant.level >= LEVEL_EDIT) or await asyncio.to_thread(
-            check_session_access,
-            user_id,
-            session_id,
-            LEVEL_EDIT,
-            self._permissions,
-            self._conversations,
-            session,
-        ):
+        if resolved_allows(access, LEVEL_EDIT):
+            edits = True
+        elif root_id == session_id:
+            # Only a project share is left, which reads no grant again.
+            via_project = project_level(user_id, session, resolved_level(access))
+            edits = via_project is not None and via_project >= LEVEL_EDIT
+        else:
+            # A sub-agent's project is its root's, whose row this didn't read.
+            edits = await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                session_id,
+                LEVEL_EDIT,
+                self._permissions,
+                self._conversations,
+                session,
+            )
+        if edits:
             await mark_foreign_input(
                 self._conversations,
                 session,

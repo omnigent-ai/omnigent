@@ -131,15 +131,19 @@ async def test_a_peer_messages_provenance_check_reuses_the_sources_reads(
             if not is_write_statement(statement) and not statement.startswith("PRAGMA")
         )
 
-    tracked_on, tracked_off = await reads(True), await reads(False)
+    tracked_on = await reads(True)
+    assert not _marked(db_uri, target["id"])
+    # Off, a peer message into a tracked tree marks it without walking the source.
+    tracked_off = await reads(False)
+    assert _marked(db_uri, target["id"])
     SqlAlchemyConversationStore(db_uri).delete_label(target["id"], PROVENANCE_TRACKED_LABEL_KEY)
     untracked_on, untracked_off = await reads(True), await reads(False)
-    # The target's owner check and the source's one bounded grant page; the source's rows
-    # and owner grant come from its orchestration check.
-    for tracked, untracked in ((tracked_on, untracked_on), (tracked_off, untracked_off)):
-        assert tracked - untracked == Counter({"grant by key": 1, "grant page": 1})
-        assert not untracked - tracked
-    assert not _marked(db_uri, target["id"])
+    # On: the target's owner check and the source's one bounded grant page; the source's
+    # rows and owner grant come from its orchestration check. Off: no grant read at all.
+    assert tracked_on - untracked_on == Counter({"grant by key": 1, "grant page": 1})
+    assert not untracked_on - tracked_on
+    assert tracked_off == untracked_off
+    assert "grant page" not in tracked_off
 
 
 @pytest.mark.parametrize("source_shared", [False, True])
@@ -751,24 +755,38 @@ def _foreign_write_middleware(db_uri: str) -> Any:
     )
 
 
+@pytest.mark.parametrize("grant", ["direct", "public"])
 async def test_an_editors_write_reads_its_grant_once(
     auth_app: FastAPI,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
     db_uri: str,
+    grant: str,
 ) -> None:
-    """The grant read that finds a non-owner isn't repeated to find they can edit."""
+    """The grant read that finds a non-owner isn't repeated to find they can edit, whether
+    a direct grant or public edit lets them."""
     from tests._helpers.statements import is_write_statement, recorded_statements
 
     _source, target, _captured = peers
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("editor")
-    permissions.grant("editor", target["id"], LEVEL_EDIT)
+    permissions.grant(
+        "editor" if grant == "direct" else RESERVED_USER_PUBLIC, target["id"], LEVEL_EDIT
+    )
     middleware = _foreign_write_middleware(db_uri)
     events = f"/v1/sessions/{target['id']}/events"
 
     async def write() -> tuple[int, int]:
         """The session-row reads and access reads one write makes."""
-        with recorded_statements(db_uri, own_work_only=True) as statements:
+        from omnigent.server.sharing_settings import (
+            PublicSharingMaxLevel,
+            public_sharing_policy_scope,
+        )
+
+        # The deployment allows public edit, as the app's request scope would say.
+        with (
+            public_sharing_policy_scope(lambda: PublicSharingMaxLevel.EDIT),
+            recorded_statements(db_uri, own_work_only=True) as statements,
+        ):
             await middleware(_session_write_scope(auth_app, events, "editor"), None, None)
         reads = [statement for statement in statements if not is_write_statement(statement)]
         rows = sum(1 for statement in reads if statement.startswith("SELECT conversations."))
@@ -777,11 +795,52 @@ async def test_an_editors_write_reads_its_grant_once(
         )
         return rows, access
 
-    # The session row, then the editor's own grant on the root.
+    # The session row, then one read of the caller's grant, the public grant and the admin
+    # flag on the root.
     assert await write() == (1, 1)
     assert _marked(db_uri, target["id"])
     # A session known to be marked has nothing left to mark: no read at all.
     assert await write() == (0, 0)
+
+
+async def test_a_runner_attributed_authors_grant_is_read_once(
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """The author's access check settles whether they own the tree; it isn't read again."""
+    from collections import Counter
+
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    permissions.grant("bob", target["id"], LEVEL_EDIT)
+    runner = _bind_runner(db_uri, target["id"])
+
+    async def post(created_by: str | None) -> Counter[str]:
+        body = {**_MESSAGE, **({"created_by": created_by} if created_by else {})}
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            posted = await auth_client.post(
+                f"/v1/sessions/{target['id']}/events", json=body, headers={**_ALICE, **runner}
+            )
+        assert posted.status_code < 300, posted.text
+        return Counter(
+            "grant by key"
+            if statement.startswith("SELECT session_permissions.workspace_id AS")
+            else "other"
+            for statement in statements
+            if not is_write_statement(statement) and not statement.startswith("PRAGMA")
+        )
+
+    # Warm the per-process caches with the owner's own posts first.
+    await post(None)
+    plain = await post(None)
+    attributed = await post("bob")
+
+    assert _marked(db_uri, target["id"])
+    assert attributed["grant by key"] == plain["grant by key"], (plain, attributed)
 
 
 @pytest.mark.parametrize("chrome_browser", [True, False])
