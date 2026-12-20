@@ -9142,7 +9142,12 @@ function ConversationRowImpl({
       // back-navigation gesture) and cancel the gesture mid-drag. Only where
       // a swipe can actually fire, so rows without one keep default behavior.
       // Inline style, not utility classes — see the swipeTouchAction comment.
-      style={!ownsPointer && swipeTouchAction ? { touchAction: swipeTouchAction } : undefined}
+      // A windowed row keeps its placement style (position/top) underneath.
+      style={
+        !ownsPointer && swipeTouchAction
+          ? { ...placementProps?.style, touchAction: swipeTouchAction }
+          : placementProps?.style
+      }
     >
       <HoverCard
         open={!isMobile && flyoutOpen}
