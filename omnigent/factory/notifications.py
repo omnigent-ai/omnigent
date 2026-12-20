@@ -874,7 +874,15 @@ class FactoryNotifications:
             ):
                 if owned is not None and project_id not in owned:
                     continue
-                again |= await self._project_events(workspace_id, project_id, list(events))
+                try:
+                    again |= await self._project_events(workspace_id, project_id, list(events))
+                except EnvelopeWorkspaceError:
+                    raise
+                except Exception as error:
+                    # Skip this project's events for the pass; they stay pending for a later one.
+                    _logger.exception(
+                        "Skipped project %s this pass (%s)", project_id, type(error).__name__
+                    )
             self._lane_cursors[lane] = page.next_cursor
             if lane == 0:
                 self._cursor = page.next_cursor
