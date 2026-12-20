@@ -565,14 +565,24 @@ def test_get_runner_liveness_reads_only_metadata(
 def test_get_session_connectivity_resolves_sub_agent_host_across_databases(
     store: SqlAlchemyConversationStore,
 ) -> None:
-    parent = store.create_conversation(host_id="a" * 32, runner_id="runner", workspace="/ws")
-    child = store.create_conversation(
-        kind="sub_agent", parent_conversation_id=parent.id, runner_id="runner"
+    root = store.create_conversation(host_id="a" * 32, runner_id="runner", workspace="/ws")
+    rebound = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=root.id,
+        host_id="b" * 32,
+        runner_id="runner",
+        workspace="/ws",
     )
-    result = store.get_session_connectivity([child.id])
-    assert set(result) == {child.id}
-    assert result[child.id].host_id is None
-    assert result[child.id].inherited_host_id == "a" * 32
+    child = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=rebound.id, runner_id="runner"
+    )
+    grandchild = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id, runner_id="runner"
+    )
+    result = store.get_session_connectivity([grandchild.id])
+    assert set(result) == {grandchild.id}
+    assert result[grandchild.id].host_id is None
+    assert result[grandchild.id].inherited_host_id == "b" * 32
 
 
 def test_list_conversations_by_runner_id(store: SqlAlchemyConversationStore) -> None:

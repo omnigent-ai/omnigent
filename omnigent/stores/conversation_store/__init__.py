@@ -581,8 +581,9 @@ class SessionConnectivity:
         ``runner_online`` from freshness (see
         :func:`runner_seen_is_fresh`) instead of its own empty registry.
     :param inherited_host_id: For a sub-agent with no ``host_id``, the host
-        bound to its parent or, failing that, its root: the host serving the
-        runner it shares. ``None`` otherwise.
+        its requests route through, as
+        :func:`~omnigent.runner.routing.routing_host_id` resolves it.
+        ``None`` otherwise.
     """
 
     runner_id: str | None

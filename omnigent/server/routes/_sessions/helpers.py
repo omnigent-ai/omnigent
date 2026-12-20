@@ -1973,7 +1973,7 @@ class SessionLiveness:
         ``True`` when the session's ``host_id`` is in the online-hosts
         set, ``False`` when a ``host_id`` is set but not online, and
         ``None`` when the session has no ``host_id`` (CLI / local). A
-        sub-agent without a ``host_id`` reports its parent's or root's host.
+        sub-agent without a ``host_id`` reports the host its requests route through.
         Used only to choose what the open view shows when
         ``runner_online`` is ``False``; never participates in the
         reachability decision.

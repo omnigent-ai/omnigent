@@ -4903,8 +4903,8 @@ def create_app(
         the session's ``host_id`` is online and fresh, ``False`` when
         a ``host_id`` is set but offline/stale, and ``None`` when the
         session has no ``host_id`` (CLI / local). A sub-agent without a
-        ``host_id`` reports the host of the parent or root whose runner it
-        shares (``inherited_host_id``). Liveness is purely
+        ``host_id`` reports the host its requests route through
+        (``inherited_host_id``). Liveness is purely
         "is the tunnel up / is the host fresh" — there is no longer a
         deliberate-stop marker that forces a session offline (Stop is
         non-sticky: it drops the runner tunnel, which is reflected here

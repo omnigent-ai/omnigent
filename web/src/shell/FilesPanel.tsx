@@ -288,8 +288,6 @@ export const FilesPanel = memo(function FilesPanel({
   // surface RunnerOfflineError and fall back to the reconnect hint.
   const runnerOnline = useSessionRunnerOnline(conversationId);
   const hostOnline = useSessionHostOnline(conversationId);
-  // The picker browses the host's filesystem, the same source the new-session
-  // workspace chip uses.
   const { session } = useSession(conversationId);
   // A sub-agent reports the host its runner shares, which doesn't serve its files.
   const servedFromHost = runnerOnline === false && hostOnline === true && Boolean(session?.hostId);
@@ -317,6 +315,8 @@ export const FilesPanel = memo(function FilesPanel({
     enabled: true,
   });
   const workspaceRoot = envQuery.data?.root ?? null;
+  // The picker browses the host's filesystem, the same source the new-session
+  // workspace chip uses.
   // Absolute path currently browsed. Null tracks the workspace root. Seeded
   // from the per-conversation cache so the location survives a remount.
   const [browseLocation, setBrowseLocation] = useState<string | null>(

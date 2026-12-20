@@ -8,7 +8,7 @@ import logging
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
 from typing import Any, ClassVar, Literal, Protocol, cast
@@ -162,6 +162,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_FAILURE_SETTLED_BY_LABEL,
     STARTUP_LABEL,
@@ -205,6 +206,7 @@ from omnigent.stores.conversation_store.overrides import (
 from omnigent.stores.conversation_store.overrides import (
     encode_session_overrides as _encode_session_overrides,
 )
+from omnigent.stores.conversation_store.routing_chain import walk_routing_chain
 from omnigent.stores.factory_delivery import (
     RECEIPT_LABEL_PREFIX,
     RECEIPT_LABEL_PREFIX_END,
@@ -251,6 +253,13 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _LABEL_KEY_BATCH_SIZE = 500
+_CONNECTIVITY_BATCH_SIZE = 500
+_CONNECTIVITY_LABEL_KEYS = (
+    FORK_SOURCE_LABEL_KEY,
+    IMPORT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
@@ -390,6 +399,32 @@ def _is_agent_output(item: NewConversationItem) -> bool:
 # bound keeps the archived-filter query's ``IN`` list small and caps the work a
 # pathological directory can impose on a delete. Hitting it answers "in use".
 _WORKSPACE_SHARER_SCAN_LIMIT = 32
+
+
+@dataclass(frozen=True)
+class _SessionLineage:
+    """A session's parent links and connectivity labels, read from the AP database."""
+
+    parent_conversation_id: str | None
+    root_conversation_id: str | None
+    labels: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _RoutingChainRow:
+    """A session as :func:`walk_routing_chain` reads it."""
+
+    id: str
+    parent_conversation_id: str | None
+    root_conversation_id: str | None
+    labels: Mapping[str, str]
+    runner_id: str | None
+    host_id: str | None
+
+    @property
+    def kind(self) -> str:
+        # Same derivation as ``Conversation.kind`` in ``_to_conversation``.
+        return "sub_agent" if self.parent_conversation_id is not None else "default"
 
 
 class _RowCountResult(Protocol):
@@ -2249,14 +2284,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, conversation_ids: list[str]
     ) -> dict[str, SessionConnectivity]:
         """
-        Return connectivity fields for a batch of sessions in one query.
+        Return connectivity fields for a batch of sessions.
 
         Two bulk ``SELECT`` s — one over ``conversations`` and its
         connectivity labels for lineage and the fork-source marker, one over
-        the metadata for the runner/host binding of the ids and their
-        sub-agent ancestors — instead of the per-id ``get_conversation`` +
-        labels fan-out the sidebar online-dot used to drive. See the abstract
-        method for the contract.
+        the metadata for the runner/host binding of the ids and their parents
+        and roots — instead of the per-id ``get_conversation`` + labels fan-out
+        the sidebar online-dot used to drive. A sub-agent whose routing chain
+        passes a hostless ancestor costs up to one more pair per step. See the
+        abstract method for the contract.
 
         :param conversation_ids: Session/conversation IDs to look up,
             e.g. ``["conv_abc123", "conv_def456"]``.
@@ -2265,78 +2301,173 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not conversation_ids:
             return {}
-        unique_ids = list(set(conversation_ids))
+        unique_ids = sorted(set(conversation_ids))
         # Lineage and connectivity markers are in the AP DB. Both markers signal
         # on presence: the fork-source label forces an unbound clone to pick a
         # workspace; the import-source label marks a transcript with no live executor.
-        with self._conv_session("get_session_connectivity") as ap_sess:
-            lineage_rows = ap_sess.execute(
-                select(
-                    SqlConversation.id,
-                    SqlConversation.parent_conversation_id,
-                    SqlConversation.root_conversation_id,
-                    SqlConversationLabel.key,
-                )
-                .outerjoin(
-                    SqlConversationLabel,
-                    and_(
-                        SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
-                        SqlConversationLabel.conversation_id == SqlConversation.id,
-                        SqlConversationLabel.key.in_(
-                            [FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]
-                        ),
-                    ),
-                )
-                .where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id.in_(unique_ids),
-                )
-            ).all()
-        needs_workspace_ids = {row.id for row in lineage_rows if row.key == FORK_SOURCE_LABEL_KEY}
-        imported_ids = {row.id for row in lineage_rows if row.key == IMPORT_SOURCE_LABEL_KEY}
-        ancestors = {
-            row.id: (row.parent_conversation_id, row.root_conversation_id)
-            for row in lineage_rows
-            if row.parent_conversation_id is not None
-        }
-        ancestor_ids = {ancestor for pair in ancestors.values() for ancestor in pair if ancestor}
+        lineage: dict[str, _SessionLineage | None] = dict.fromkeys(unique_ids)
+        lineage.update(self._read_session_lineage(unique_ids, "get_session_connectivity"))
+        labels = {cid: entry.labels for cid, entry in lineage.items() if entry is not None}
         # runner_id and host_id are in the Omnigent DB (metadata).
-        with self._session("get_session_connectivity") as session:
-            meta_rows = session.execute(
-                select(
-                    SqlConversationMetadata.id,
-                    SqlConversationMetadata.kind,
-                    SqlConversationMetadata.runner_id,
-                    SqlConversationMetadata.host_id,
-                    SqlConversationMetadata.runner_last_seen,
-                ).where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id.in_(ancestor_ids.union(unique_ids)),
-                )
-            ).all()
-        host_ids = {row.id: row.host_id for row in meta_rows}
-        sub_agent_kind = encode_conversation_kind("sub_agent")
-
-        def inherited_host_id(row: Any) -> str | None:
-            # Same ancestors, in the same order, as the sub-agent runner heal.
-            if row.kind != sub_agent_kind or row.host_id is not None:
-                return None
-            parent_id, root_id = ancestors.get(row.id, (None, None))
-            return host_ids.get(parent_id) or host_ids.get(root_id)
-
-        requested = set(unique_ids)
+        binding_ids = set(unique_ids).union(
+            ancestor_id
+            for entry in lineage.values()
+            if entry is not None and entry.parent_conversation_id is not None
+            for ancestor_id in (entry.parent_conversation_id, entry.root_conversation_id)
+            if ancestor_id is not None
+        )
+        bindings: dict[str, Row[Any] | None] = dict.fromkeys(binding_ids)
+        bindings.update(self._read_session_bindings(binding_ids, "get_session_connectivity"))
+        requested = {cid: binding for cid in unique_ids if (binding := bindings[cid]) is not None}
+        inherited_host_ids = self._resolve_routing_host_ids(
+            [
+                cid
+                for cid, binding in requested.items()
+                if binding.host_id is None
+                and (entry := lineage[cid]) is not None
+                and entry.parent_conversation_id is not None
+            ],
+            lineage,
+            bindings,
+        )
         return {
-            row.id: SessionConnectivity(
-                runner_id=row.runner_id,
-                host_id=row.host_id,
-                needs_workspace=row.id in needs_workspace_ids,
-                imported=row.id in imported_ids,
-                runner_last_seen=row.runner_last_seen,
-                inherited_host_id=inherited_host_id(row),
+            cid: SessionConnectivity(
+                runner_id=binding.runner_id,
+                host_id=binding.host_id,
+                needs_workspace=FORK_SOURCE_LABEL_KEY in labels.get(cid, {}),
+                imported=IMPORT_SOURCE_LABEL_KEY in labels.get(cid, {}),
+                runner_last_seen=binding.runner_last_seen,
+                inherited_host_id=inherited_host_ids.get(cid),
             )
-            for row in meta_rows
-            if row.id in requested
+            for cid, binding in requested.items()
         }
+
+    def _read_session_lineage(
+        self, conversation_ids: Collection[str], operation: str
+    ) -> dict[str, _SessionLineage]:
+        """Read parent links and connectivity labels; ids without a row are omitted."""
+        lineage: dict[str, _SessionLineage] = {}
+        with self._conv_session(operation) as ap_sess:
+            for chunk in batched(sorted(conversation_ids), _CONNECTIVITY_BATCH_SIZE):
+                rows = ap_sess.execute(
+                    select(
+                        SqlConversation.id,
+                        SqlConversation.parent_conversation_id,
+                        SqlConversation.root_conversation_id,
+                        SqlConversationLabel.key,
+                        SqlConversationLabel.value,
+                    )
+                    .outerjoin(
+                        SqlConversationLabel,
+                        and_(
+                            SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                            SqlConversationLabel.conversation_id == SqlConversation.id,
+                            SqlConversationLabel.key.in_(_CONNECTIVITY_LABEL_KEYS),
+                        ),
+                    )
+                    .where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(chunk),
+                    )
+                ).all()
+                for row in rows:
+                    entry = lineage.setdefault(
+                        row.id,
+                        _SessionLineage(row.parent_conversation_id, row.root_conversation_id, {}),
+                    )
+                    if row.key is not None:
+                        entry.labels[row.key] = row.value
+        return lineage
+
+    def _read_session_bindings(
+        self, conversation_ids: Collection[str], operation: str
+    ) -> dict[str, Row[Any]]:
+        """Read runner and host bindings; ids without a metadata row are omitted."""
+        bindings: dict[str, Row[Any]] = {}
+        with self._session(operation) as session:
+            for chunk in batched(sorted(conversation_ids), _CONNECTIVITY_BATCH_SIZE):
+                rows = session.execute(
+                    select(
+                        SqlConversationMetadata.id,
+                        SqlConversationMetadata.runner_id,
+                        SqlConversationMetadata.host_id,
+                        SqlConversationMetadata.runner_last_seen,
+                    ).where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(chunk),
+                    )
+                ).all()
+                bindings.update((row.id, row) for row in rows)
+        return bindings
+
+    def _resolve_routing_host_ids(
+        self,
+        start_ids: list[str],
+        lineage: dict[str, _SessionLineage | None],
+        bindings: dict[str, Row[Any] | None],
+    ) -> dict[str, str | None]:
+        """
+        Run :func:`walk_routing_chain` for many sessions, batching each step's reads.
+
+        :param start_ids: Sessions to resolve; each must already be in both maps.
+        :param lineage: Rows read so far, ``None`` for an id read and not found.
+            Ancestor reads are added to it.
+        :param bindings: Same as *lineage*, for the metadata bindings.
+        :returns: Mapping ``conversation_id -> routing host id or None``.
+        """
+
+        def chain_row(conversation_id: str) -> _RoutingChainRow | None:
+            binding = bindings.get(conversation_id)
+            if conversation_id in lineage:
+                entry = lineage[conversation_id]
+                if entry is None:
+                    return None
+            else:
+                # Lineage is read only for hostless sessions; a host-bound one ends the walk.
+                entry = _SessionLineage(None, None, {})
+            return _RoutingChainRow(
+                id=conversation_id,
+                parent_conversation_id=entry.parent_conversation_id,
+                root_conversation_id=entry.root_conversation_id,
+                labels=entry.labels,
+                runner_id=binding.runner_id if binding is not None else None,
+                host_id=binding.host_id if binding is not None else None,
+            )
+
+        walks = {
+            cid: walk_routing_chain(start)
+            for cid in start_ids
+            if (start := chain_row(cid)) is not None
+        }
+        sent: dict[str, _RoutingChainRow | None] = dict.fromkeys(walks)
+        host_ids: dict[str, str | None] = {}
+        while walks:
+            wanted: dict[str, str] = {}
+            for cid, steps in walks.items():
+                try:
+                    wanted[cid] = steps.send(sent[cid])
+                except StopIteration as done:
+                    host_ids[cid] = done.value.host_id if done.value is not None else None
+            walks = {cid: walks[cid] for cid in wanted}
+            ancestor_ids = set(wanted.values())
+            unread_bindings = ancestor_ids.difference(bindings)
+            if unread_bindings:
+                bindings.update(dict.fromkeys(unread_bindings))
+                bindings.update(
+                    self._read_session_bindings(unread_bindings, "read_session_routing_ancestors")
+                )
+            unread_lineage = {
+                cid
+                for cid in ancestor_ids.difference(lineage)
+                if (binding := bindings[cid]) is None or binding.host_id is None
+            }
+            if unread_lineage:
+                lineage.update(dict.fromkeys(unread_lineage))
+                lineage.update(
+                    self._read_session_lineage(unread_lineage, "read_session_routing_ancestors")
+                )
+            sent = {cid: chain_row(ancestor_id) for cid, ancestor_id in wanted.items()}
+        return host_ids
 
     def get_session_activity(self, conversation_ids: list[str]) -> dict[str, SessionActivity]:
         """One ``SELECT`` per database for the ids' activity and usage."""
