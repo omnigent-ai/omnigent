@@ -2,8 +2,8 @@
 
 Factory projects with explicit beta availability show Config beside Board.
 Board stays the default. Config reads existing settings and bounded
-identity/share pages. Only project owners can edit work rules inline under
-**Ticket kinds** and **Approvals**.
+identity/share pages. Owners and Managers can edit **Ticket kinds**.
+Only project owners can edit **Approvals**.
 
 ## Sub-features
 
@@ -21,8 +21,7 @@ identity/share pages. Only project owners can edit work rules inline under
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
 - `contents`: Only the selected section is visible. Mandate shows the agent
-  instructions; Stages shows the stages/review stage; Ticket kinds shows filing permissions,
-  start guidance and landing profiles. Approvals shows approval rules. Agent teams shows reviewers and routing.
+  instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
   scrolling list of people and their permission levels. Load more access requests
   the next page of up to 100 people; Share opens the existing sharing dialog;
@@ -65,14 +64,17 @@ identity/share pages. Only project owners can edit work rules inline under
   summary above the team editor.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
-- In **Config → Approvals → Approval rules**, the owner can edit, disable
-  or remove any approval and add custom ones. All filters within a condition
-  must match. Alternatives are combined with OR. Empty rules require nothing.
+- In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
+  Name the approval, select ticket kinds, requester and risk, then choose whether
+  to show it only or ask before starting or completing. All filters in a group
+  must match. Any matching group is sufficient. **Save** writes one change and
+  **Cancel** discards it. **Delete** requires confirmation and retains history.
+  The optional software development template has a separate preview.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
   Custom approvals belong to the project owner and survive edits until withdrawn.
   Landing guidance does not block Done or confer permission to merge.
-- Only owners can add kinds by name, edit a kind inline or remove a custom kind after clearing its approval references. Previously saved filing restrictions
-  and blocked landing profiles remain protected.
+- Owners and Managers can add kinds by name, edit a kind inline or remove it
+  after clearing its approval references.
 - `refusals`: An identities 401/403/404 hides cached Config values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
@@ -87,7 +89,7 @@ identity/share pages. Only project owners can edit work rules inline under
 Open an enabled Factory project and select Config. Choose a section in Config's
 navigation, or use Copy URL in Ownership & access to share that section. A role's
 **Edit** on the Lead's team card in chat opens that role in Agent teams.
-Under **Ticket kinds**, owners can choose **Edit** on a row or **Add kind**. Switch views with an
+Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 
