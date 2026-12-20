@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,8 +46,7 @@ class _OpeningInput:
 class NativeTurnOpeners:
     """Use exact transcript receipts and native boundaries, never delivery completion."""
 
-    def __init__(self, publish: Callable[[str, dict[str, Any]], None]) -> None:
-        self._publish = publish
+    def __init__(self) -> None:
         self._turns: dict[str, _OpeningInput] = {}
         self._submitted: dict[str, deque[_OpeningInput]] = {}
 
@@ -64,7 +63,9 @@ class NativeTurnOpeners:
             return
         submitted = _OpeningInput(copy.deepcopy(content), response_id)
         self._submitted.setdefault(session_id, deque(maxlen=16)).append(submitted)
-        self._turns.setdefault(session_id, submitted)
+        current = self._turns.get(session_id)
+        if current is None or current.ended:
+            self._turns[session_id] = submitted
 
     def accept(self, session_id: str, response_id: str) -> None:
         current = self._turns.get(session_id)
@@ -107,17 +108,6 @@ class NativeTurnOpeners:
             return {}
         return {"X-Omnigent-Turn-Id": current.native_response_id or response_id}
 
-    def _end(self, session_id: str, current: _OpeningInput) -> None:
-        if current.item_id is not None:
-            self._publish(
-                session_id,
-                {
-                    "type": "response.completed",
-                    "response": {"id": current.response_id, "status": "completed"},
-                },
-            )
-        self.forget(session_id)
-
     def observe(self, session_id: str, kind: str, evidence: Mapping[str, object]) -> None:
         current = self._turns.get(session_id)
         if (
@@ -143,7 +133,7 @@ class NativeTurnOpeners:
             return
         if kind == "codex_end":
             if evidence.get("response_id") == current.native_response_id:
-                self._end(session_id, current)
+                self.forget(session_id)
             return
         if kind == "native_status_pending":
             # The server can change its active response before the status reply arrives.
@@ -154,9 +144,19 @@ class NativeTurnOpeners:
             current.status_pending = False
             response_id = evidence.get("response_id")
             if evidence.get("status") in {"running", "waiting"} and isinstance(response_id, str):
+                if current.native_response_id not in (None, response_id):
+                    current.ended = True
+                    current.ready.set()
+                    current = self._turns[session_id] = _OpeningInput([], response_id)
+                    current.ready.set()
+                current.ended = False
                 current.native_response_id = current.response_id = response_id
+            elif evidence.get("status") == "idle":
+                # A blocked Stop can resume this exact response, never a later turn.
+                current.ended = True
+                current.ready.set()
             elif evidence.get("status") == "failed":
-                self._end(session_id, current)
+                self.forget(session_id)
             if current.item_id is not None:
                 current.ready.set()
             return
@@ -183,10 +183,10 @@ class NativeTurnOpeners:
         ):
             return
         matched = self._receipt_input(session_id, evidence)
-        if matched is None:
+        if matched is None or matched.native_response_id not in (None, response_id):
             return
         if matched is not current:
-            self._end(session_id, current)
+            self.forget(session_id)
             self._turns[session_id] = current = matched
             self._submitted[session_id] = deque([matched], maxlen=16)
         if matched is not current or current.item_id is not None:

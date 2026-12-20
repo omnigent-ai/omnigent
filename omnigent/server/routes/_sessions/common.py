@@ -745,8 +745,8 @@ _session_forwarded_input_ids: WorkspaceScopedCache[str, deque[str]] = WorkspaceS
 _session_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
     WorkspaceScopedCache()
 )
-# Native delivery responses finish before the CLI's turn does.
-_session_native_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str]] = (
+# Native response identity and optional proof; idle suspends proof until that exact ID resumes.
+_session_native_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
     WorkspaceScopedCache()
 )
 

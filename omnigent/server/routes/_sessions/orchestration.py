@@ -4154,7 +4154,12 @@ async def _persist_external_conversation_item_unlocked(
         return persisted.id
     # Exact authored receipts enter the same allowlist as persist-before-forward inputs.
     if (
-        drained is not None
+        opening_response_id
+        and _session_active_response_cache.get(session_id) == opening_response_id
+        and _session_status_cache.get(session_id) in {"running", "waiting"}
+        and _session_native_response_opener_cache.get(session_id, (None, None))[0]
+        == opening_response_id
+        and drained is not None
         and drained.opener_eligible
         and not drained.uncertain
         and not drained.interrupted
@@ -4165,17 +4170,15 @@ async def _persist_external_conversation_item_unlocked(
     ):
         forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
         forwarded_ids.append(persisted.id)
-        if opening_response_id:
-            _record_response_opener(session_id, opening_response_id, persisted.id)
-            if _session_response_opener_cache.get(session_id) == (
+        _record_response_opener(session_id, opening_response_id, persisted.id)
+        if _session_response_opener_cache.get(session_id) == (
+            opening_response_id,
+            persisted.id,
+        ):
+            _session_native_response_opener_cache[session_id] = (
                 opening_response_id,
                 persisted.id,
-            ):
-                _session_native_response_opener_cache[session_id] = (
-                    opening_response_id,
-                    persisted.id,
-                )
-                _session_active_response_cache[session_id] = opening_response_id
+            )
     # Landed: the drained entries are settled (uncertain ones leave without a
     # record — their mirror may already have been attributed by position);
     # older messages a slash command jumped over are still on their way and

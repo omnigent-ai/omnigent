@@ -1628,6 +1628,10 @@ def register_events_routes(
                 body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
                 and request.headers.get("X-Omnigent-Turn-Id")
                 and native_opener is not None
+                and native_opener[1] is not None
+                and request.headers.get("X-Omnigent-Turn-Id") == native_opener[0]
+                and _session_active_response_cache.get(session_id) == native_opener[0]
+                and _session_status_cache.get(session_id) in {"running", "waiting"}
                 and result.get("item_id") == native_opener[1]
             ):
                 response.headers["X-Omnigent-Turn-Id"] = native_opener[0]

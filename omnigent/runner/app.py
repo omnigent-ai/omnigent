@@ -1827,9 +1827,7 @@ def create_runner_app(
     _live_mcp_turns: dict[str, McpTurnContext] = {}
     from omnigent.runner.native_turn_opener import NativeTurnOpeners
 
-    native_turn_openers = NativeTurnOpeners(
-        lambda session_id, event: _publish_event(session_id, event)
-    )
+    native_turn_openers = NativeTurnOpeners()
     native_factory_sessions: set[str] = set()
     _turn_occurrences: dict[str, ScheduledRunLogContext | None] = {}
     app.state.live_response_id = _live_response_id

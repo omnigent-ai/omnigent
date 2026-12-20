@@ -6038,26 +6038,26 @@ def _publish_status(
     # _session_active_response_cache). A running/waiting edge that names a
     # turn opens it; any idle/failed edge closes it.
     native_opener = _session_native_response_opener_cache.get(session_id)
-    # Delivery acknowledgements and quiescence do not end the CLI's turn.
-    if native_opener is not None and status != "failed":
-        native_response = (
-            response_id
-            if status in ("running", "waiting")
-            and response_id
-            and failure_origin == "external_session_status"
-            else native_opener[0]
-        )
-        native_opener = (native_response, native_opener[1])
-        _session_native_response_opener_cache[session_id] = native_opener
-        _session_active_response_cache[session_id] = native_response
-        _session_response_opener_cache[session_id] = native_opener
-        if turn_completed:
-            _session_active_response_cache.pop(session_id, None)
-    elif status in ("running", "waiting"):
-        if response_id is not None:
+    if status in ("running", "waiting"):
+        if failure_origin == "external_session_status" and response_id:
+            if native_opener is None or native_opener[0] != response_id:
+                native_opener = (response_id, None)
+            _session_native_response_opener_cache[session_id] = native_opener
+        if native_opener is not None and (
+            _session_active_response_cache.get(session_id) == native_opener[0]
+            or (failure_origin == "external_session_status" and response_id == native_opener[0])
+        ):
+            _session_active_response_cache[session_id] = native_opener[0]
+            if native_opener[1] is not None:
+                _session_response_opener_cache[session_id] = native_opener
+            else:
+                _session_response_opener_cache.pop(session_id, None)
+        elif response_id is not None:
             _session_active_response_cache[session_id] = response_id
     else:
-        _session_native_response_opener_cache.pop(session_id, None)
+        # Retain only dormant same-response proof for a blocked Stop's continuation.
+        if status == "failed":
+            _session_native_response_opener_cache.pop(session_id, None)
         _session_active_response_cache.pop(session_id, None)
         _session_response_opener_cache.pop(session_id, None)
         _session_forwarded_input_ids.pop(session_id, None)

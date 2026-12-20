@@ -23,8 +23,15 @@ from omnigent.harnesses.codex_native import bridge as codex_bridge
 from omnigent.harnesses.codex_native import forwarder as codex_forwarder
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+from omnigent.native._native_post_delivery import post_external_session_status
 from omnigent.native.input_completion import observe
 from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.routes._sessions.common import (
+    _session_active_response_cache,
+    _session_forwarded_input_ids,
+    _session_native_response_opener_cache,
+    _session_response_opener_cache,
+)
 from omnigent.server.routes._sessions.helpers import _publish_status
 from omnigent.server.routes._sessions.orchestration import (
     _dispatch_session_event_to_runner_impl,
@@ -673,7 +680,31 @@ async def test_native_factory_writes_keep_the_opening_sender(
                     ),
                 )
 
-            async def send(text: str, author: str, turn: str) -> None:
+            async def status(value: str, turn: str) -> None:
+                if harness == "claude-native":
+                    await post_external_session_status(
+                        server,
+                        session_id=session_id,
+                        status=value,
+                        response_id=f"native_{turn}",
+                        turn_completed=True if value == "idle" else None,
+                    )
+                else:
+                    assert await codex_forwarder._post_turn_status_edge(
+                        server,
+                        session_id,
+                        codex_forwarder._CodexTurnStatusEdge(
+                            status=value,
+                            turn_id=turn,
+                            source={
+                                "running": "turn/started",
+                                "idle": "turn/completed",
+                                "failed": "turn/failed",
+                            }[value],
+                        ),
+                    )
+
+            async def send(text: str, author: str | None, turn: str) -> None:
                 native_response = f"codex_{turn}"
                 fake_harness._sse_frames[:] = [
                     _sse({"type": "response.created", "response": {"id": f"delivery_{turn}"}}),
@@ -749,19 +780,43 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 return json.loads(result["content"][0]["text"])
 
             try:
-                await send("Open the native turn", ALICE, "first")
+                await send("Open the native turn", BOB, "first")
+                await status("running", "first")
                 await mirror("Open the native turn", "first")
-                await send("Ticket notification from another person", BOB, "first")
+                await send("Ticket notification from another person", ALICE, "first")
+                saved_ids = list(_session_forwarded_input_ids.get(session_id, ()))
                 await mirror("Ticket notification from another person", "first")
+                # A mirror without an opener header must not evict saved-input proof.
+                assert list(_session_forwarded_input_ids.get(session_id, ())) == saved_ids
                 ticket = await tool("ticket_create", {"title": "Attributed native write"})
                 await tool("ticket_comment", {"ticket_id": ticket["id"], "text": "Native comment"})
                 failed, events = await _call(
                     client, agent, "ticket_events", ticket_id=ticket["id"]
                 )
                 assert not failed, events
-                assert [event["user_id"] for event in events["data"]] == [ALICE, ALICE], (
-                    tool_headers
-                )
+                assert [event["user_id"] for event in events["data"]] == [BOB, BOB], tool_headers
+                if harness == "claude-native":
+                    # A blocked Stop continues the same native response with the same author.
+                    await status("idle", "first")
+                    assert session_id not in _session_active_response_cache
+                    append_transcript(
+                        transcript, "user", "Stop hook feedback: continue", isMeta=True
+                    )
+                    await status("running", "first")
+                    await tool("ticket_comment", {"ticket_id": ticket["id"], "text": "Continued"})
+                    failed, events = await _call(
+                        client, agent, "ticket_events", ticket_id=ticket["id"]
+                    )
+                    assert not failed and events["data"][-1]["user_id"] == BOB, (
+                        events,
+                        tool_headers,
+                        _session_native_response_opener_cache.get(session_id),
+                        _session_active_response_cache.get(session_id),
+                        _session_response_opener_cache.get(session_id),
+                    )
+                await send("Delayed earlier receipt", BOB, "first")
+                # Restore the owner's legacy fallback before a system notification.
+                await send("Owner steering", ALICE, "first")
                 if harness == "claude-native":
                     append_transcript(transcript, "assistant", "Finished")
                     observe(
@@ -772,21 +827,60 @@ async def test_native_factory_writes_keep_the_opening_sender(
                             claude_bridge._offset_after_last_main_reply(str(transcript)),
                         ),
                     )
-                else:
-                    await codex_forwarder._post_turn_status_edge(
-                        server,
-                        session_id,
-                        codex_forwarder._CodexTurnStatusEdge(
-                            status="idle", turn_id="first", source="turn/completed"
-                        ),
-                    )
-                await send("Start a follow-up", BOB, "second")
-                await mirror("Start a follow-up", "second")
+                await status("idle", "first")
+                await relay_events()
+                await send("Ticket notification from another person", None, "second")
+                await status("running", "second")
+                active_response = _session_active_response_cache[session_id]
+                replayed = await server.post(
+                    f"/v1/sessions/{session_id}/events",
+                    headers={
+                        "X-Omnigent-Turn-Id": "native_first"
+                        if harness == "claude-native"
+                        else "codex_first"
+                    },
+                    json={
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "message",
+                            "item_data": _message("Delayed earlier receipt")["data"],
+                            "response_id": "native_first"
+                            if harness == "claude-native"
+                            else "codex_first",
+                            "source_id": "delayed-earlier-input",
+                        },
+                    },
+                )
+                assert replayed.status_code == 202, replayed.text
+                assert _session_active_response_cache[session_id] == active_response
+                await mirror("Ticket notification from another person", "second")
+                notification = await tool("ticket_create", {"title": "Notification-started write"})
+                failed, events = await _call(
+                    client, agent, "ticket_events", ticket_id=notification["id"]
+                )
+                assert not failed and events["data"][0]["user_id"] == ALICE, events
+                assert tool_headers[-1] == {}, tool_headers
+                assert _session_response_opener_cache.get(session_id) is None
+                assert _session_native_response_opener_cache[session_id] == (
+                    "native_second" if harness == "claude-native" else "codex_second",
+                    None,
+                )
+                await status("idle", "second")
+                await send("Start a follow-up", BOB, "third")
+                await status("running", "third")
+                await mirror("Start a follow-up", "third")
                 followup = await tool("ticket_create", {"title": "Follow-up write"})
                 failed, events = await _call(
                     client, agent, "ticket_events", ticket_id=followup["id"]
                 )
                 assert not failed and events["data"][0]["user_id"] == BOB, events
+                await status("failed", "third")
+                terminal_events = _drain_session_event_queue(
+                    runner_app.state.session_event_queues.get(session_id)
+                )
+                assert not any(
+                    event.get("type") == "response.completed" for event in terminal_events
+                ), terminal_events
             finally:
                 await runner.delete(f"/v1/sessions/{session_id}")
                 _relinquish_session_live_state(session_id)
