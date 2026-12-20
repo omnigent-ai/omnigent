@@ -257,6 +257,142 @@ async def test_the_binding_route_reads_its_session_once(
     assert reads == 1
 
 
+@pytest.mark.parametrize("viewer", ["owner", "reader", "public-link"])
+async def test_no_rest_view_shows_the_chrome_browsers_labels(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    session_id: str,
+    viewer: str,
+) -> None:
+    """The owner's desktop and the provenance marks are server-owned: not in a session's
+    view, a session list or a child's summary, for anyone; the owner reads the binding
+    through its own route."""
+    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(_EDITOR["X-Forwarded-Email"])
+    permissions.grant(_EDITOR["X-Forwarded-Email"], session_id, LEVEL_READ)
+    permissions.grant(RESERVED_USER_PUBLIC, session_id, LEVEL_READ)
+    await _bind(auth_client, session_id, "device-secret")
+    agent = await create_test_agent(auth_client, "kid", user=_OWNER["X-Forwarded-Email"])
+    child = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "parent_session_id": session_id, "title": "w:kid"},
+        headers=_OWNER,
+    )
+    assert child.status_code == 201, child.text
+    store = SqlAlchemyConversationStore(db_uri)
+    for session in (session_id, child.json()["id"]):
+        store.set_labels(
+            session,
+            {
+                CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: "device-secret#1",
+                FOREIGN_INPUT_LABEL_KEY: "1",
+            },
+        )
+    headers = {"owner": _OWNER, "reader": _EDITOR, "public-link": _STRANGER}[viewer]
+
+    views = [
+        await auth_client.get(f"/v1/sessions/{session_id}", headers=headers),
+        await auth_client.get("/v1/sessions?limit=50", headers=headers),
+        await auth_client.get(f"/v1/sessions/{session_id}/child_sessions", headers=headers),
+    ]
+
+    for view in views:
+        assert view.status_code == 200, view.text
+        assert "omnigent.chrome_browser." not in view.text
+        assert "device-secret" not in view.text
+    assert "w:kid" in views[2].text
+
+
+@pytest.mark.parametrize(
+    ("change", "route", "accepted"),
+    [
+        # The route's authorization decides, as on main; only the mark now follows it.
+        ("upgraded", "comments", True),
+        ("upgraded", "events", False),
+        ("revoked", "comments", False),
+        ("revoked", "events", True),
+    ],
+)
+async def test_a_write_accepted_from_someone_else_is_marked_whatever_the_replica_cache(
+    auth_client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    route: str,
+    accepted: bool,
+) -> None:
+    """Another replica changes an editor's grant; this replica's short-lived access cache
+    still holds the old one. Whichever the route goes by, a write it accepts is marked and
+    one it refuses isn't."""
+    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+    from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
+
+    # Another replica: its own store and cache, so its writes don't evict this one's.
+    other_replica = SqlAlchemyPermissionStore(db_uri)
+    editor = _EDITOR["X-Forwarded-Email"]
+    other_replica.ensure_user(editor)
+    other_replica.grant(editor, session_id, LEVEL_READ if change == "upgraded" else LEVEL_EDIT)
+    # Viewing the session caches the editor's standing on this replica.
+    viewed = await auth_client.get(f"/v1/sessions/{session_id}", headers=_EDITOR)
+    assert viewed.status_code == 200, viewed.text
+    if change == "upgraded":
+        other_replica.grant(editor, session_id, LEVEL_EDIT)
+    else:
+        other_replica.revoke(editor, session_id)
+    _stub_late_runner_bind(monkeypatch)
+    if route == "comments":
+        written = await auth_client.post(
+            f"/v1/sessions/{session_id}/comments",
+            json={"path": "a.md", "body": "do X", "start_index": 0, "end_index": 1},
+            headers=_EDITOR,
+        )
+    else:
+        written = await auth_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "do X"}]},
+            },
+            headers=_EDITOR,
+        )
+
+    assert (written.status_code < 300) is accepted, written.text
+    labels = SqlAlchemyConversationStore(db_uri).get_labels(session_id, (FOREIGN_INPUT_LABEL_KEY,))
+    assert (FOREIGN_INPUT_LABEL_KEY in labels) is accepted
+
+
+async def test_a_binding_racing_a_session_delete_answers_404_and_leaves_no_label(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import chrome_browser_desktop
+
+    is_session_owner = chrome_browser_desktop.is_session_owner
+
+    def then_deleted(*args: Any, **kwargs: Any) -> bool:
+        owner = is_session_owner(*args, **kwargs)
+        # The session is deleted between the owner check and the binding write. This runs
+        # in the route's worker thread, which has no event loop of its own.
+        asyncio.run(SqlAlchemyConversationStore(db_uri).delete_conversation(session_id))
+        return owner
+
+    monkeypatch.setattr(chrome_browser_desktop, "is_session_owner", then_deleted)
+    response = await auth_client.put(
+        _binding_path(session_id), json={"device_id": "device-1"}, headers=_OWNER
+    )
+
+    assert response.status_code == 404, response.text
+    labels = SqlAlchemyConversationStore(db_uri).get_labels(
+        session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)
+    )
+    assert labels == {}
+
+
 async def test_an_ownership_change_after_authorization_still_refuses_the_binding(
     auth_client: httpx.AsyncClient,
     db_uri: str,

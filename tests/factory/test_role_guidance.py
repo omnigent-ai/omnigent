@@ -104,16 +104,14 @@ def test_handoffs_require_explicit_delivery_and_ticket_specific_uptake(text: str
         "omnigent_factory__ticket_link_session",
         "first concrete command or change",
         "receipt",
-        "uncertain delivery",
-        "unsuccessful or unconfirmed delivery",
-        "receipt timeout after submission",
-        "does not prove non-delivery",
-        "Require acknowledgement or history to establish uptake.",
+        "uncertain result",
+        "can deliver the handoff twice",
+        "read the session's history before you send again.",
     ):
         assert required in flat
     assert "does not dispatch work" in flat or "does not prove work started" in flat
     assert "acknowledge" in flat or "acknowledgement" in flat
-    assert "never automatically resend" in flat.lower()
+    assert "never starts a second" in flat.lower()
     assert "a failed id means delivery failed" not in flat
 
 
@@ -175,6 +173,11 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     def text(identity_id: str | None) -> str:
         found = provider.current_instructions(_session(project_id, identity_id))
         assert found is not None
+        # Every guided session learns that discussion alone creates no structured ask.
+        assert (
+            "A comment or an @mention alone isn't an ask and shows no card or highlight."
+            in _flat(found)
+        )
         return found
 
     # The guidance comes last, after the session's own identity block. Anything the

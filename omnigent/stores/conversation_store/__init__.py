@@ -1941,6 +1941,8 @@ class ConversationStore(ABC):
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        require_conversation: bool = False,
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
@@ -1982,6 +1984,9 @@ class ConversationStore(ABC):
             audit trails aligned with the enforcement site
             rather than wall-clock drift between evaluate()
             and the actual DB write.
+        :param require_conversation: Raise :class:`ConversationNotFoundError`, writing
+            nothing, when the conversation is gone, as of the write itself, so a write
+            racing a delete leaves no label behind.
         """
         ...
 
