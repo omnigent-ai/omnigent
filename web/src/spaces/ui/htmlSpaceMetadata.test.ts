@@ -1,0 +1,118 @@
+// Guards inline Space ID metadata, manifest parsing, SDK detection, and equality checks for HTML drafts.
+
+import { describe, expect, it } from "vitest";
+
+import {
+  deriveHtmlSpaceName,
+  htmlMatchesPublishedSpace,
+  htmlUsesSpaceSdk,
+  readHtmlSpaceId,
+  readHtmlSpaceManifest,
+  writeHtmlSpaceId,
+} from "./htmlSpaceMetadata";
+
+describe("htmlSpaceMetadata", () => {
+  it("reads and writes omnigent-space-id without corrupting formatting or comments", () => {
+    const html = [
+      "<!doctype html>",
+      "<html>",
+      "<head>",
+      '  <!-- <meta name="omnigent-space-id" content="commented-id" /> -->',
+      "  <title>Weekly Report</title>",
+      "</head>",
+      "<body><p>Hello</p></body>",
+      "</html>",
+    ].join("\n");
+
+    expect(readHtmlSpaceId(html)).toBeNull();
+
+    const withId = writeHtmlSpaceId(html, "abc123def456");
+    expect(readHtmlSpaceId(withId)).toBe("abc123def456");
+    expect(withId).toContain('<!-- <meta name="omnigent-space-id" content="commented-id" /> -->');
+    expect(htmlMatchesPublishedSpace(html, withId)).toBe(true);
+
+    const replaced = writeHtmlSpaceId(withId, "fedcba987654");
+    expect(readHtmlSpaceId(replaced)).toBe("fedcba987654");
+    expect(replaced).not.toContain("abc123def456");
+    expect(htmlMatchesPublishedSpace(withId, replaced)).toBe(true);
+    expect(htmlMatchesPublishedSpace(html, replaced.replace("Hello", "Updated"))).toBe(false);
+  });
+
+  it("ignores invalid space IDs when reading and rejects them when writing", () => {
+    const bad = '<head><meta name="omnigent-space-id" content="Not Valid/../../x" /></head>';
+    expect(readHtmlSpaceId(bad)).toBeNull();
+    expect(() => writeHtmlSpaceId("<p>hi</p>", 'bad"id')).toThrow(/Invalid space ID/);
+  });
+
+  it("preserves CRLF endings and handles HTML fragments without a head tag", () => {
+    const crlf = "<html>\r\n<head>\r\n  <title>CR</title>\r\n</head>\r\n<body>ok</body>\r\n</html>";
+    const written = writeHtmlSpaceId(crlf, "space_1");
+    expect(written).toContain(
+      '<head>\r\n  <meta name="omnigent-space-id" content="space_1" />\r\n',
+    );
+    expect(htmlMatchesPublishedSpace(crlf.replace(/\r\n/g, "\n"), written)).toBe(true);
+
+    const fragment = "<div>Standalone fragment</div>";
+    const fragmentWithId = writeHtmlSpaceId(fragment, "frag_1");
+    expect(readHtmlSpaceId(fragmentWithId)).toBe("frag_1");
+    expect(htmlMatchesPublishedSpace(fragment, fragmentWithId)).toBe(true);
+  });
+
+  it("derives Space names from manifest, then title, then file stem", () => {
+    const html = "<html><head><title>  Q4   Summary  </title></head><body></body></html>";
+    expect(deriveHtmlSpaceName(html, "reports/q4.html", "Board Name")).toBe("Board Name");
+    expect(deriveHtmlSpaceName(html, "reports/q4.html")).toBe("Q4 Summary");
+    expect(deriveHtmlSpaceName("<p>No title</p>", "reports/weekly-metrics.HTML")).toBe(
+      "weekly-metrics",
+    );
+    expect(deriveHtmlSpaceName("<p>No title</p>", ".html")).toBe("Untitled space");
+  });
+
+  it("detects Space SDK usage only in executable scripts or manifest tags, not prose", () => {
+    expect(htmlUsesSpaceSdk("<p>Mentioning window.omnigent in docs prose</p>")).toBe(false);
+    expect(
+      htmlUsesSpaceSdk('<script type="application/json">{"hint":"window.omnigent"}</script>'),
+    ).toBe(false);
+    expect(
+      htmlUsesSpaceSdk(
+        "<script>async function init(){ await window.omnigent.connect(); }</script>",
+      ),
+    ).toBe(true);
+    expect(
+      htmlUsesSpaceSdk(
+        '<script type="application/json" id="omnigent-space-manifest">{"capabilities":[]}</script>',
+      ),
+    ).toBe(true);
+  });
+
+  it("parses valid omnigent-space-manifest JSON and reports invalid manifests", () => {
+    const valid = `<!doctype html><html><head>
+      <script type="application/json" id="omnigent-space-manifest">
+      {
+        "name": "Todos",
+        "capabilities": ["data.read", "data.write"],
+        "collections": { "items": { "type": "object", "properties": { "title": { "type": "string" } } } },
+        "collection_scopes": { "items": "shared" },
+        "collection_defaults": { "items": [{ "id": "i1", "value": { "title": "First" } }] }
+      }
+      </script>
+    </head><body></body></html>`;
+    const parsed = readHtmlSpaceManifest(valid);
+    expect(parsed.error).toBeNull();
+    expect(parsed.manifest).toEqual({
+      name: "Todos",
+      capabilities: ["data.read", "data.write"],
+      collections: { items: { type: "object", properties: { title: { type: "string" } } } },
+      collection_scopes: { items: "shared" },
+      collection_defaults: { items: [{ id: "i1", value: { title: "First" } }] },
+    });
+
+    const brokenJson =
+      '<script type="application/json" id="omnigent-space-manifest">{not json</script>';
+    expect(readHtmlSpaceManifest(brokenJson).error).toMatch(/invalid JSON/i);
+
+    const unknownCap =
+      '<script type="application/json" id="omnigent-space-manifest">{"capabilities":["shell.exec"]}</script>';
+    expect(readHtmlSpaceManifest(unknownCap).error).toMatch(/Unknown manifest capability/);
+  });
+});

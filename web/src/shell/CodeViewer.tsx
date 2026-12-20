@@ -96,6 +96,9 @@ import { useScrollRestore } from "./useScrollRestore";
 import { PreviewSearchBar } from "./PreviewSearchBar";
 import { renderLineTokens } from "./codeViewerRendering";
 import { HtmlCommentViewer } from "./HtmlCommentViewer";
+import { HtmlSpaceDraftPreview } from "@/spaces/ui/HtmlSpaceDraftPreview";
+import { htmlUsesSpaceSdk } from "@/spaces/ui/htmlSpaceMetadata";
+import type { HtmlSpacePromotionState } from "@/spaces/ui/useHtmlSpacePromotion";
 import { PreviewCommentBanner } from "./PreviewCommentBanner";
 import {
   MarkdownPreviewComments,
@@ -720,6 +723,8 @@ export interface CodeViewerProps {
   onRequestEditMode?: () => void;
   /** Whether the session's agent opens an attached workspace path. */
   attachToAgent?: boolean;
+  /** Shared HTML-to-Space promotion state when Spaces are enabled for this HTML file. */
+  htmlSpacePromotion?: HtmlSpacePromotionState;
 }
 
 /** Download name for a chart file, e.g. ``"sales"`` for ``"charts/sales.vl.json"``. */
@@ -771,6 +776,7 @@ function CodeViewerBody({
   onTocToggle,
   onRequestEditMode,
   attachToAgent = false,
+  htmlSpacePromotion,
 }: CodeViewerProps & { canEdit: boolean }) {
   const projectFile = useProjectFileScope(conversationId);
   const projectPdf = useMemo(
@@ -1329,8 +1335,12 @@ function CodeViewerBody({
 
   // HTML preview gets its own comment-enabled viewer (selection capture +
   // highlights relayed over a bridge into the still-sandboxed iframe), so it
-  // owns the truncated banner internally.
+  // owns the truncated banner internally. HTML that uses the Space SDK runs in
+  // SpaceFrame's in-memory preview mode instead.
   if (isHtmlPreview) {
+    if (htmlSpacePromotion?.enabled && !truncated && htmlUsesSpaceSdk(content)) {
+      return <HtmlSpaceDraftPreview content={content} path={path} promotion={htmlSpacePromotion} />;
+    }
     return (
       <HtmlCommentViewer
         // A different file, or the same path in another conversation, starts at 100% zoom.

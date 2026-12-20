@@ -103,13 +103,11 @@ export type SpaceConstraint = {
     }
 );
 
-export interface CreateSpaceRevisionRequest {
-  html: string;
-  sdk_version: 1;
-  capabilities: SpaceCapability[];
-  collections: Record<string, Record<string, unknown>>;
+export interface SpaceRevisionFields {
   /** Collections where each viewer keeps their own records; the others are shared. */
   collection_scopes?: Record<string, "shared" | "viewer">;
+  /** Starter records for spaces created from this one as a template. */
+  collection_defaults?: SpaceRecordDefaults;
   /** Markdown for agents: what the collections mean, conventions and common tasks. */
   guide?: string;
   constraints?: SpaceConstraint[];
@@ -120,6 +118,22 @@ export interface CreateSpaceRevisionRequest {
     params?: Record<string, unknown>;
   }[];
   automation?: SpaceAutomation;
+}
+
+export interface CreateSpaceRevisionRequest extends SpaceRevisionFields {
+  html: string;
+  sdk_version: 1;
+  capabilities: SpaceCapability[];
+  collections: Record<string, Record<string, unknown>>;
+}
+
+export interface CreateDerivedSpaceRevisionRequest extends SpaceRevisionFields {
+  /** Inherits omitted fields (capabilities, collections, rules, actions) from this revision. */
+  base_revision_id: string;
+  html: string;
+  sdk_version?: 1;
+  capabilities?: SpaceCapability[];
+  collections?: Record<string, Record<string, unknown>>;
 }
 
 export interface SpaceRpcRequest {
@@ -666,7 +680,7 @@ export async function discardUnbuiltSpace(appId: string): Promise<boolean> {
 
 export async function createSpaceRevision(
   appId: string,
-  revision: CreateSpaceRevisionRequest,
+  revision: CreateSpaceRevisionRequest | CreateDerivedSpaceRevisionRequest,
 ): Promise<{ id: string }> {
   const body = await spaceRequest(appPath(appId, "/revisions"), {
     method: "POST",

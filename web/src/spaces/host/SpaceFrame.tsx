@@ -344,6 +344,8 @@ export interface SpaceFrameProps {
   preview?: boolean;
   /** A preview's starting records. Remount the frame (by `key`) to start it with other records. */
   previewRecords?: PreviewRecords;
+  /** Called before an in-memory preview RPC runs, so a local HTML preview can offer promotion. */
+  onPreviewRpc?: (method: SpaceMethod, params: Record<string, unknown>) => void;
   /**
    * The session the space shows beside, in that session's side panel. Its actions and quotes go
    * there; without it they go to the viewer's space session.
@@ -531,6 +533,7 @@ export function SpaceFrame({
   onRevisionChanged,
   preview = false,
   previewRecords,
+  onPreviewRpc,
   sessionId,
   onAddComment,
   commentsStacked = false,
@@ -613,6 +616,8 @@ export function SpaceFrame({
   onStoppedRef.current = onStopped;
   const onStartedRef = useRef(onStarted);
   onStartedRef.current = onStarted;
+  const onPreviewRpcRef = useRef(onPreviewRpc);
+  onPreviewRpcRef.current = onPreviewRpc;
   // Aborted when the frame is parked, and replaced for the next time it shows.
   const leavingRef = useRef(new AbortController());
   const mountedRef = useRef(true);
@@ -1351,20 +1356,23 @@ export function SpaceFrame({
         watchCache,
         // The push subscription covers each collection the frame watches, so it can reconcile it.
         onWatchRead: (collection, limit) => pushRef.current?.watchCollection(collection, limit),
-        callRpc: (method: SpaceMethod, params: Record<string, unknown>, signal: AbortSignal) =>
-          preview
-            ? previewRpc(method, params)
-            : callSpaceRpc(
-                latest.app.id,
-                {
-                  protocol: 1,
-                  request_id: randomUUID(),
-                  revision_id: latest.content.revision_id,
-                  method,
-                  params,
-                },
-                signal,
-              ),
+        callRpc: (method: SpaceMethod, params: Record<string, unknown>, signal: AbortSignal) => {
+          if (preview) {
+            onPreviewRpcRef.current?.(method, params);
+            return previewRpc(method, params);
+          }
+          return callSpaceRpc(
+            latest.app.id,
+            {
+              protocol: 1,
+              request_id: randomUUID(),
+              revision_id: latest.content.revision_id,
+              method,
+              params,
+            },
+            signal,
+          );
+        },
         openPage: preview ? undefined : openPage,
         requestAction: preview ? undefined : requestAction,
         // A preview has no actions to follow.

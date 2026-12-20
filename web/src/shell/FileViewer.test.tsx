@@ -193,16 +193,20 @@ vi.mock("@/hooks/useFileDiff", () => ({
   useFileDiff: vi.fn(() => ({ data: { before: "old", after: "new" } })),
 }));
 
-vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
-  useWorkspaceChangedFiles: vi.fn(() => ({
-    data: {
-      available: true,
-      data: [
-        { path: "file1.py", bytes: 10, modified_at: null, name: "file1.py", status: "modified" },
-      ],
-    },
-  })),
-}));
+vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    useWorkspaceChangedFiles: vi.fn(() => ({
+      data: {
+        available: true,
+        data: [
+          { path: "file1.py", bytes: 10, modified_at: null, name: "file1.py", status: "modified" },
+        ],
+      },
+    })),
+  };
+});
 
 vi.mock("@/hooks/useResizablePanel", () => ({
   useResizablePanel: vi.fn(() => ({
@@ -4183,4 +4187,161 @@ it("keeps grid file viewers independent of shared URL parameters and copies a se
   expect(copied.pathname).toBe("/c/conv_1");
   expect(copied.searchParams.get("file")).toBe("file1.py");
   expect(copied.searchParams.has("comment")).toBe(false);
+});
+
+describe("HTML Space promotion", () => {
+  const spacesInfo = {
+    ...FALLBACK_SERVER_INFO,
+    single_user: false,
+    space_sharing: true,
+    features: {
+      ...FALLBACK_SERVER_INFO.features,
+      spaces: true,
+    },
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("hides Space actions when spaces is off and promotes an HTML file when spaces is on", async () => {
+    const html = "<html><head><title>Metrics</title></head><body>Hi</body></html>";
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content: html, path: "metrics.html" },
+    } as ReturnType<typeof useFileContent>);
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+
+    const offView = render(
+      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+        {viewerTree({ open: true, path: "metrics.html" })}
+      </CapabilitiesProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Publish as Space" })).toBeNull();
+    offView.unmount();
+
+    const calls: { method: string; path: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        calls.push({ method, path: url.pathname, body });
+        if (method === "POST" && url.pathname === "/v1/spaces") {
+          return new Response(
+            JSON.stringify({
+              id: "sp_metrics",
+              name: "Metrics",
+              owner_id: "alice@example.com",
+              viewer_id: "alice@example.com",
+              published_revision: null,
+              version: "v1",
+              permissions: { read: true, write_data: true, publish: true, manage: true },
+            }),
+            { status: 201, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_metrics/revisions") {
+          return new Response(JSON.stringify({ id: "rev_1" }), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_metrics/publish") {
+          return new Response(
+            JSON.stringify({
+              id: "sp_metrics",
+              name: "Metrics",
+              owner_id: "alice@example.com",
+              viewer_id: "alice@example.com",
+              published_revision: "rev_1",
+              version: "v2",
+              permissions: { read: true, write_data: true, publish: true, manage: true },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    render(
+      <CapabilitiesProvider info={spacesInfo}>
+        {viewerTree({ open: true, path: "metrics.html" })}
+      </CapabilitiesProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "Share as Space" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Publish as Space" }));
+
+    await waitFor(() =>
+      expect(
+        calls.some((c) => c.method === "PUT" && c.path.endsWith("/filesystem/metrics.html")),
+      ).toBe(true),
+    );
+    const putBody = calls.find((c) => c.method === "PUT")?.body as { content?: string };
+    expect(putBody.content).toContain('<meta name="omnigent-space-id" content="sp_metrics" />');
+  });
+
+  it("shows Update Space, Open Space, and Share Space for a modified linked HTML file", async () => {
+    const localHtml =
+      '<html><head><meta name="omnigent-space-id" content="sp_linked" /></head><body>v2</body></html>';
+    const publishedHtml =
+      '<html><head><meta name="omnigent-space-id" content="sp_linked" /></head><body>v1</body></html>';
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content: localHtml, path: "dash.html" },
+    } as ReturnType<typeof useFileContent>);
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/v1/spaces/sp_linked") {
+          return new Response(
+            JSON.stringify({
+              id: "sp_linked",
+              name: "Sales Dashboard",
+              owner_id: "alice@example.com",
+              viewer_id: "alice@example.com",
+              published_revision: "rev_1",
+              version: "v1",
+              permissions: { read: true, write_data: true, publish: true, manage: true },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.pathname === "/v1/spaces/sp_linked/content") {
+          return new Response(
+            JSON.stringify({
+              revision_id: "rev_1",
+              html: publishedHtml,
+              sdk_version: 1,
+              capabilities: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    render(
+      <CapabilitiesProvider info={spacesInfo}>
+        {viewerTree({ open: true, path: "dash.html" })}
+      </CapabilitiesProvider>,
+    );
+
+    expect(await screen.findByRole("button", { name: "Update Space" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open Space" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Share Space" })).toBeInTheDocument();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
+    expect(screen.getByRole("menuitem", { name: "Publish as new Space" })).toBeInTheDocument();
+  });
 });
