@@ -6,9 +6,12 @@ import contextlib
 import errno
 import json
 import os
+import signal
+import socket
 import stat
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from collections.abc import Callable
@@ -20,6 +23,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from omnigent.inner import _proc
 from omnigent.inner.codex_executor import (
     _TURN_EVENT_WARN_SECONDS,
     CodexExecutor,
@@ -6049,9 +6053,11 @@ class _FakeVersionProcess:
 
     :param stdout: Bytes the stubbed process emits on stdout, e.g.
         ``b"codex-cli 0.129.0\\n"``.
+    :param pid: ``None`` so process-tree teardown falls back to ``kill()``.
     """
 
     stdout: bytes
+    pid: int | None = None
 
     async def communicate(self) -> tuple[bytes, bytes]:
         """
@@ -6108,7 +6114,11 @@ async def test_codex_cli_version_runs_wrapper_prefix_before_version_flag(
 
     monkeypatch.setattr("omnigent.inner.codex_executor._create_subprocess_exec", _fake_exec)
     assert await _codex_cli_version("user-codex-wrapper", "codex", "--") == (0, 154, 0)
-    assert calls == [("user-codex-wrapper", "codex", "--", "--version")]
+    assert calls == [
+        _proc.pipe_supervised_command(
+            "user-codex-wrapper", "codex", "--", "--version", discard_stderr=True
+        )
+    ]
 
 
 async def test_codex_cli_version_returns_none_on_oserror(
@@ -6146,6 +6156,7 @@ async def test_codex_cli_version_times_out_and_kills_proc(
 
         def __init__(self) -> None:
             self.killed = False
+            self.pid = None
 
         async def communicate(self) -> tuple[bytes, bytes]:
             # Block far longer than the probe timeout so wait_for fires.
@@ -6170,6 +6181,58 @@ async def test_codex_cli_version_times_out_and_kills_proc(
     assert await _codex_cli_version("/usr/local/bin/codex") is None
     # The stuck process was killed, not leaked.
     assert proc.killed is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell wrapper")
+@pytest.mark.parametrize(
+    "wrapper_tail",
+    ["sleep 60\n", "exit 0\n"],
+    ids=["wrapper-still-running", "wrapper-exited-child-holds-stdout"],
+)
+async def test_codex_cli_version_timeout_stops_wrapper_child_processes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wrapper_tail: str
+) -> None:
+    """A timed-out probe must not leave a configured wrapper's child holding its port."""
+    ready = tmp_path / "child-ready"
+    child = tmp_path / "listener.py"
+    child.write_text(
+        "import os, socket, sys, time\n"
+        "listener = socket.socket()\n"
+        "listener.bind(('127.0.0.1', 0))\n"
+        "listener.listen()\n"
+        "open(sys.argv[1], 'w').write(f'{os.getpid()} {listener.getsockname()[1]}')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "codex-wrapper.sh"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f'"{sys.executable}" "{child}" "{ready}" &\n'
+        f'while [ ! -s "{ready}" ]; do sleep 0.05; done\n' + wrapper_tail,
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setattr("omnigent.inner.codex_executor._CODEX_VERSION_PROBE_TIMEOUT_SECONDS", 3.0)
+
+    assert await _codex_cli_version(str(wrapper)) is None
+    assert ready.exists(), "the wrapper's listener never started"
+    child_pid, port = map(int, ready.read_text().split())
+    try:
+        deadline = time.monotonic() + 2.0
+        while True:
+            with socket.socket() as candidate:
+                try:
+                    candidate.bind(("127.0.0.1", port))
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        pytest.fail(
+                            f"probe left wrapper child {child_pid} listening on port {port}"
+                        )
+            await asyncio.sleep(0.05)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child_pid, signal.SIGKILL)
 
 
 async def test_codex_cli_version_cancellation_reaps_and_closes_probe(
