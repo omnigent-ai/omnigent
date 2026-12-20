@@ -5,7 +5,8 @@ import {
   onNativeKeyboardViewportChanged,
 } from "@/lib/nativeBridge";
 
-const KEYBOARD_INSET_THRESHOLD_PX = 80;
+// Smaller insets are floating hardware-keyboard controls, not a docked keyboard.
+export const KEYBOARD_INSET_THRESHOLD_PX = 80;
 
 export function useIOSNativeKeyboardInset(enabled = true): number {
   const [inset, setInset] = useState(0);
@@ -49,7 +50,8 @@ export function useIOSNativeKeyboardInset(enabled = true): number {
   return inset;
 }
 
-function getIOSNativeKeyboardInset(): number {
+/** The docked keyboard's height over the iOS app's layout, or 0 without one. */
+export function getIOSNativeKeyboardInset(): number {
   const viewport = window.visualViewport;
   if (!viewport) return 0;
 

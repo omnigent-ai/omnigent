@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stubIOSKeyboard } from "@/test/iosKeyboard";
 
 import {
+  isKeyboardDismissDirection,
   KEYBOARD_DISMISS_DRAG_PX,
   shouldDismissKeyboardOnDrag,
   useSwipeDownDismissesKeyboard,
@@ -29,6 +30,13 @@ describe("shouldDismissKeyboardOnDrag", () => {
 
   it("never dismisses while the keyboard is closed", () => {
     expect(shouldDismissKeyboardOnDrag(start, { x: 100, y: 300 }, false)).toBe(false);
+  });
+
+  it("shares one direction rule for holding the transcript and dismissing", () => {
+    expect(isKeyboardDismissDirection(start, { x: 105, y: 210 })).toBe(true);
+    // About 35° off vertical: too diagonal to dismiss, so it must not be held either.
+    expect(isKeyboardDismissDirection(start, { x: 107, y: 210 })).toBe(false);
+    expect(isKeyboardDismissDirection(start, start)).toBe(false);
   });
 });
 
@@ -56,6 +64,21 @@ function drag(target: Element, { x = 100, y = 200, dx = 0, dy = 0, steps = 4, ho
   );
   touch(target, "touchend", 0, 0, holdMs + 16 * (steps + 1));
   return moves;
+}
+
+/** Touch down at the first point, move through the rest, then lift; returns each move event. */
+function path(target: Element, points: Array<[number, number]>) {
+  const [[x, y], ...rest] = points;
+  touch(target, "touchstart", x, y, 0);
+  const moves = rest.map(([moveX, moveY], index) =>
+    touch(target, "touchmove", moveX, moveY, 16 * (index + 1)),
+  );
+  touch(target, "touchend", 0, 0, 16 * (rest.length + 1));
+  return moves;
+}
+
+function prevented(moves: Event[]): boolean {
+  return moves.some((move) => move.defaultPrevented);
 }
 
 async function settleFocus() {
@@ -106,6 +129,67 @@ describe("useSwipeDownDismissesKeyboard", () => {
 
     expect(document.activeElement).toBe(composer);
     expect([...upward, ...sideways].some((move) => move.defaultPrevented)).toBe(false);
+  });
+
+  it("lets a diagonal drag about 35° off vertical scroll", async () => {
+    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    await openKeyboard();
+
+    const moves = drag(scroller, { dx: 42, dy: 60 });
+
+    expect(prevented(moves)).toBe(false);
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("waits past landing jitter before classifying, so a following upward drag scrolls", async () => {
+    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    await openKeyboard();
+
+    const moves = path(scroller, [
+      [100, 200],
+      [100, 201],
+      [101, 203],
+      [100, 190],
+      [100, 150],
+      [100, 260],
+    ]);
+
+    expect(prevented(moves)).toBe(false);
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("leaves a sideways drag over a code block to the block's own scroll", async () => {
+    const codeBlock = document.createElement("pre");
+    scroller.append(codeBlock);
+    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    await openKeyboard();
+
+    const moves = path(codeBlock, [
+      [200, 200],
+      [201, 202],
+      [180, 203],
+      [140, 205],
+      [100, 206],
+    ]);
+
+    expect(prevented(moves)).toBe(false);
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("ignores drags that start in the focused field or another editable field", async () => {
+    const cardAnswer = document.createElement("textarea");
+    const cardInput = document.createElement("input");
+    scroller.append(cardAnswer, cardInput);
+    renderHook(() => useSwipeDownDismissesKeyboard(scroller));
+    cardAnswer.focus();
+    setKeyboardHeight(300);
+    await settleFocus();
+
+    const inFocused = drag(cardAnswer, { dy: 60 });
+    const inOtherField = drag(cardInput, { dy: 60 });
+
+    expect(prevented([...inFocused, ...inOtherField])).toBe(false);
+    expect(document.activeElement).toBe(cardAnswer);
   });
 
   it("ignores swipes from the left edge and after a long press", async () => {
