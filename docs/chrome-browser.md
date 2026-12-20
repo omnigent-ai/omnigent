@@ -198,6 +198,73 @@ one pixel per CSS pixel, which looks soft on high-DPI screens; add
 Viewers on standard screens still get frames at their own density. The address
 may be the `http://` debugging address or Chrome's `ws://` browser endpoint.
 
+### Your Mac's Chrome
+
+On a Mac, the desktop app can run Google Chrome itself, so the Chrome browser
+tab works for a session on any host, even one with no Chrome or no screen. The
+server's `chrome_browser` feature turns this on; nothing else is needed on the
+server or the host. The Mac needs the desktop app and Google Chrome in
+`/Applications`.
+
+- **The host's Chrome wins.** The tab first attaches to the host. Only when the
+  host says it has no Chrome does the desktop show its own; while the host's
+  runner is offline, the tab says so, as it does without a Mac. The one
+  exception is a session whose agent acts in this Mac's Chrome (a host can own a
+  Chrome its agent doesn't drive): the tab shows the Mac's Chrome, the one the
+  agent uses, from its first action until you stop the agent using it. (Each
+  desktop window learns this from the agent's actions it runs, so another window
+  or a reload shows the host's Chrome until the agent's next action; the tab
+  checks the session is still bound to this Mac each time it attaches, and
+  goes back to the host's Chrome when an action runs in the embedded Browser.)
+- **Where it runs.** Chrome runs headless on the Mac, at 2x, driven over a
+  DevTools pipe: it has no debugging port, so no other program on the Mac can
+  reach it. Frames go straight from Electron to the tab and never reach the
+  server. Opening the tab on a Mac binds the session to that Mac. Another device
+  or a plain browser tab shows "This session's Chrome runs in the Omnigent
+  desktop app on your Mac" instead; another Mac's desktop app also offers
+  **Use this Mac's Chrome instead**.
+- **One profile.** All of your sessions on a server share one Chrome profile on
+  the Mac, so a sign-in serves them all. Each session has its own tabs.
+- **Agents.** A session's agent uses this Chrome only after you allow it for that
+  session, on its first browser action. **⋯** > **Stop this session's agent
+  using this Chrome** takes that back, and the agent's next browser action asks
+  again; after a "Don't Allow", **⋯** > **Let this session's agent use this
+  Chrome…** asks again at once. Agents open http(s) pages only. As in the app's
+  own browser, they can open this Mac's `localhost` (`127.0.0.1`, `[::1]`,
+  `*.localhost`) only when the session runs on this Mac or on a host you allowed
+  (a managed remote host, a trusted remote host, an allowed SSH preview host), where a remote
+  host's ports arrive through its existing forward; never other private or
+  metadata addresses. Once the agent has used a tab, that tab's rule holds for
+  your own browsing in it too, and the tab says when it blocked a page.
+  Agents with a limited network, and a session you share with others, always use
+  the app's own browser.
+- **Whose Chrome.** Only the session's owner sees it: anyone else, or a desktop
+  that couldn't read the session's binding, gets the usual message instead.
+  Each account signed in to a server has its own profile on the Mac.
+- **Without Google Chrome**, the tab says to install it, and nothing is bound to
+  that Mac.
+
+Sign-ins run on the Mac, from the tab's **⋯** menu:
+
+- **Add sign-ins…** > **Sign in in a Chrome window** opens Chrome in a window on
+  the shared profile at the start page (https only). Sign in, then close the
+  window; Chrome goes back to headless, and the tab comes back.
+- **Add sign-ins…** > **Copy from my Chrome** copies your everyday Chrome's
+  cookies for the listed sites. The sites start from the server's
+  `copy_sign_in_domains` (read from `GET /v1/chrome_browser/profile_setup`), and
+  you can add or remove sites for this copy. As on a host, a site includes its
+  subdomains and its parent domains' cookies, and whole top-level domains or
+  shared suffixes such as `co.uk` or `github.io` are refused. The desktop app
+  asks you to confirm, naming the sites that have cookies and how many each has
+  (or that none has), before it touches the Keychain; macOS then asks whether Omnigent may use "Chrome Safe
+  Storage". The key and the cookies stay in the desktop app.
+- The server's `needs_setup_patterns` and `first_setup_patterns` apply here as on
+  a host: on a page they match, the tab offers the sign-in window. A
+  `first_setup_patterns` page stops counting once a sign-in window has finished
+  since the desktop app started. Python-only syntax the tab can't read, and
+  patterns whose shape could take long to match, are skipped on the Mac.
+- **Reset browser…** deletes the shared profile, signing it out everywhere.
+
 ## Make it the default browser
 
 With the feature on, **Settings** > **General** > **Links** has **Default

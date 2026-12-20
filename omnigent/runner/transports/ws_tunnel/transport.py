@@ -29,9 +29,14 @@ from collections.abc import AsyncIterator
 import httpx
 
 from omnigent.runner.transports.ws_tunnel.frames import (
+    BODY_CHUNK_MAX_BYTES,
+    CAP_REQUEST_BODY_CHUNKS,
+    CHUNKED_BODY_ENCODING,
+    PendingBodyChunk,
     RequestCancelFrame,
     RequestFrame,
     ResponseBodyFrame,
+    body_chunk_slices,
     decode_body,
     encode_body,
     encode_frame,
@@ -139,6 +144,11 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             await self._registry.wait_for_runner(self._runner_id, timeout_s=timeout_s) is not None
         )
 
+    def connection_generation(self) -> int | None:
+        """The generation of the runner's tunnel connection here; ``None`` when not connected."""
+        session = self._registry.get(self._runner_id)
+        return session.generation if session is not None else None
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         session = self._registry.get(self._runner_id)
         if session is None:
@@ -150,13 +160,9 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
 
         req_id = uuid.uuid4().hex
         cancel_on_abandon = request.extensions.get(CANCEL_ON_ABANDON) is True
-        # Read the request body up front. Streaming request bodies
-        # would need a multi-frame send; v1 sends the whole body in
-        # the request frame because all our request bodies are
-        # tiny JSON.
+        # Read the request body up front. A small one rides inside the request frame;
+        # a large one follows it as binary chunks when the runner accepts them.
         body = await request.aread() if request.content else b""
-        content_type = request.headers.get("content-type", "application/json")
-        body_str, encoding = encode_body(body, content_type) if body else (None, "utf-8")
 
         try:
             state = self._registry.open_request(
@@ -167,24 +173,38 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
         except KeyError as exc:
             raise httpx.ConnectError(f"runner {self._runner_id!r} is offline") from exc
         try:
-            await self._registry.send_text(
-                state.session,
-                encode_frame(
-                    RequestFrame(
-                        id=req_id,
-                        method=request.method,
-                        path=request.url.path,
-                        query_string=request.url.query.decode("utf-8"),
-                        headers=[[k, v] for k, v in request.headers.items()],
-                        body=body_str,
-                        encoding=encoding,
-                        # Best-effort hint for streaming responses;
-                        # not load-bearing on the runner side.
-                        stream=True,
-                    )
-                ),
-                request_id=req_id if cancel_on_abandon else None,
+            frame = RequestFrame(
+                id=req_id,
+                method=request.method,
+                path=request.url.path,
+                query_string=request.url.query.decode("utf-8"),
+                headers=[[k, v] for k, v in request.headers.items()],
+                # Best-effort hint for streaming responses;
+                # not load-bearing on the runner side.
+                stream=True,
             )
+            body_chunks: list[PendingBodyChunk] = []
+            if (
+                len(body) > BODY_CHUNK_MAX_BYTES
+                and CAP_REQUEST_BODY_CHUNKS in state.session.hello.capabilities
+            ):
+                # Raw bytes in bounded messages: no JSON or base64 copy of the body, and
+                # compressing each message holds the loop only briefly.
+                frame.encoding = CHUNKED_BODY_ENCODING
+                frame.body_length = len(body)
+                body_chunks = body_chunk_slices(req_id, body)
+            elif body:
+                content_type = request.headers.get("content-type", "application/json")
+                frame.body, frame.encoding = encode_body(body, content_type)
+            tracked_id = req_id if cancel_on_abandon else None
+            if body_chunks:
+                await self._registry.send_request(
+                    state.session, encode_frame(frame), body_chunks, request_id=tracked_id
+                )
+            else:
+                await self._registry.send_text(
+                    state.session, encode_frame(frame), request_id=tracked_id
+                )
             if request.method == "POST" and _SESSION_EVENTS_PATH.match(request.url.path):
                 self._registry.note_work_dispatched(self._runner_id)
             # Block until the response head arrives (or the tunnel

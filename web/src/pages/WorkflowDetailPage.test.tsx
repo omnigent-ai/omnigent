@@ -175,6 +175,10 @@ const WORKFLOW: WorkflowDetail = {
   ],
 };
 
+// One unbroken token, as a link pasted into a description is.
+const LONG_URL =
+  "https://docs.example.com/presentation/d/1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT1uV2wX3yZ4/edit";
+
 function status(step: string, value: string): JournalEntry {
   return {
     id: `${step}-${value}`,
@@ -307,6 +311,51 @@ describe("WorkflowDetailPage", () => {
     } as unknown as ReturnType<typeof useDeleteWorkflow>);
   });
   afterEach(cleanup);
+
+  it("polls runs only while a saved workflow can show them", async () => {
+    const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
+    vi.mocked(useWorkflowRuns).mockImplementation(actual.useWorkflowRuns);
+    const readRuns = vi.fn(async () => Response.json({ data: [] }));
+    vi.mocked(authenticatedFetch).mockImplementation(readRuns);
+    const client = new QueryClient();
+    vi.useFakeTimers();
+    try {
+      mockWorkflow({ data: { ...WORKFLOW, steps: [], is_draft: true } });
+      const { rerender } = renderPage(client);
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(readRuns).not.toHaveBeenCalled();
+
+      mockWorkflow({});
+      rerender(<WorkflowDetailPage />);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByTestId("workflow-runs-empty")).toBeInTheDocument();
+      expect(readRuns).toHaveBeenCalledTimes(1);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(readRuns).toHaveBeenCalledTimes(2);
+
+      // A failed background refresh can leave the last saved plan in the cache.
+      mockWorkflow({ isError: true, error: new Error("Unavailable") });
+      rerender(<WorkflowDetailPage />);
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(readRuns).toHaveBeenCalledTimes(2);
+
+      mockWorkflow({});
+      rerender(<WorkflowDetailPage />);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(readRuns).toHaveBeenCalledTimes(3);
+
+      mockWorkflow({ data: undefined, isError: true, error: new WorkflowNotFoundError() });
+      rerender(<WorkflowDetailPage />);
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(readRuns).toHaveBeenCalledTimes(3);
+    } finally {
+      cleanup();
+      client.clear();
+      vi.mocked(useWorkflowRuns).mockReset();
+      vi.mocked(authenticatedFetch).mockReset();
+      vi.useRealTimers();
+    }
+  });
 
   it.each([false, true])(
     "saves a draft and later edits after closing the planner (mobile=%s)",
@@ -905,7 +954,7 @@ describe("WorkflowDetailPage", () => {
         id: "declined",
         position: 2,
         created_at: 250,
-        content: { steps: edited, description: "Fixes flaky tests." },
+        content: { steps: edited, description: `Fixes flaky tests. Slides: ${LONG_URL}` },
       };
       const { journal, server } = await renderJournal([saved, declined], {
         ...WORKFLOW,
@@ -915,7 +964,12 @@ describe("WorkflowDetailPage", () => {
         updated_at: 200,
       });
       expect(description()).toBe("Fixes one flaky test.");
-      expect(proposed()).toBe("Fixes flaky tests.");
+      expect(proposed()).toBe(`Fixes flaky tests. Slides: ${LONG_URL}`);
+      // jsdom lays nothing out: each card wraps a long token rather than letting it run past it.
+      expect(screen.getByTestId("workflow-detail-description")).toHaveClass("wrap-anywhere");
+      expect(screen.getByTestId("workflow-detail-proposed-description")).toHaveClass(
+        "wrap-anywhere",
+      );
       expect(screen.getByRole("radio", { name: /^Keep current/ })).toBeChecked();
       expect(screen.getByRole("radio", { name: /^Use proposed/ })).not.toBeChecked();
 
@@ -1336,11 +1390,11 @@ describe("WorkflowDetailPage", () => {
     const scroll = vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(120);
     const client = vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(60);
     try {
-      mockWorkflow({});
+      mockWorkflow({ data: { ...WORKFLOW, description: `${WORKFLOW.description}\n${LONG_URL}` } });
       mockRuns([]);
       renderPage();
       const description = screen.getByTestId("workflow-detail-description");
-      expect(description).toHaveClass("line-clamp-3");
+      expect(description).toHaveClass("line-clamp-3", "wrap-anywhere");
 
       fireEvent.click(screen.getByRole("button", { name: "Description" }));
       expect(description).not.toHaveClass("line-clamp-3");
@@ -2004,6 +2058,89 @@ describe("WorkflowDetailPage", () => {
     expect(useWorkflowRunDescendants).toHaveBeenLastCalledWith(WORKFLOW.id, listed, true);
     expect(titles()).toEqual(["Ready #1", "Ready #2", "Ready #3"]);
     expect(within(list).queryByTestId("workflow-run-descendants-more")).toBeNull();
+  });
+
+  it("pauses extra pages when a run is folded and catches up when reopened", async () => {
+    mockWorkflow({});
+    // Folding past cache expiry must not discard a page the reader asked to see.
+    const client = new QueryClient({ defaultOptions: { queries: { gcTime: 30_000 } } });
+    const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
+    vi.mocked(useWorkflowRuns).mockImplementation(actual.useWorkflowRuns);
+    vi.mocked(useWorkflowRunDescendants).mockImplementation(actual.useWorkflowRunDescendants);
+    const [parent, ...children] = Array.from({ length: 42 }, (_, index) => ({
+      id: `run-${index}`,
+      session_id: `session-${index}`,
+      title: `Build ${index}`,
+      started_at: 1,
+      is_current: true,
+      session_status: index === 0 ? "running" : "idle",
+      archived: false,
+      progress: { total: 1, started: 1, done: index === 0 ? 0 : 1, needs_input: 0, failed: 0 },
+    }));
+    let summaries = 0;
+    const cursors: string[] = [];
+    vi.mocked(authenticatedFetch).mockImplementation(async (path) => {
+      const after = new URL(String(path), "https://example.test").searchParams.get("after");
+      if (!after) {
+        summaries++;
+        return Response.json({
+          data: [
+            {
+              ...parent,
+              descendant_runs: children.slice(0, 20),
+              descendant_run_count: children.length,
+              descendant_runs_cursor: "session-20",
+            },
+          ],
+        });
+      }
+      cursors.push(after);
+      return Response.json(
+        after === "session-20"
+          ? { data: children.slice(20, 40), next_cursor: "session-40" }
+          : { data: children.slice(40), next_cursor: null },
+      );
+    });
+
+    vi.useFakeTimers();
+    try {
+      renderPage(client);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      const toggle = screen.getByTestId("workflow-run-descendants-toggle");
+      fireEvent.click(screen.getByTestId("workflow-run-descendants-more"));
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      fireEvent.click(screen.getByTestId("workflow-run-descendants-more"));
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByText("Build 41")).toBeInTheDocument();
+      expect(cursors).toEqual(["session-20", "session-40"]);
+
+      fireEvent.click(toggle);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(summaries).toBe(7);
+      expect(cursors).toHaveLength(2);
+
+      children[40]!.title = "Build finished";
+      fireEvent.click(toggle);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByText("Build finished")).toBeInTheDocument();
+      expect(cursors).toHaveLength(4);
+
+      // A run action while folded should refresh even a fresh page on reopen.
+      fireEvent.click(toggle);
+      children[40]!.title = "Build reviewed";
+      await act(() =>
+        client.invalidateQueries({ queryKey: ["workflow-run-descendants", WORKFLOW.id] }),
+      );
+      expect(cursors).toHaveLength(4);
+      fireEvent.click(toggle);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByText("Build reviewed")).toBeInTheDocument();
+      expect(cursors).toHaveLength(6);
+    } finally {
+      cleanup();
+      client.clear();
+      vi.useRealTimers();
+    }
   });
 
   it("opens the list below a run when one past the first page is waiting", () => {

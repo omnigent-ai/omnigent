@@ -14,10 +14,16 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlProjectTicketEvent, current_workspace_id
+from omnigent.factory.board_reads import NOT_A_BOARD_READER
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.factory.stages import project_stages
-from omnigent.factory.ticket_store import NOTIFICATION_PENDING, EventActor
+from omnigent.factory.ticket_store import (
+    NOTIFICATION_DIGEST_PENDING,
+    NOTIFICATION_PENDING,
+    NOTIFICATION_SKIPPED,
+    EventActor,
+)
 from omnigent.factory.tools import FactoryTools
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
@@ -123,6 +129,10 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
         ("mcp", "owner", "target-off"),
         ("provider", "owner", "source-off"),
         ("http", "owner", "unlinked"),
+        ("mcp", "owner", "unlinked"),
+        ("provider", "owner", "unlinked"),
+        ("mcp", "owner", "unshared-unlinked"),
+        ("provider", "owner", "unshared-unlinked"),
     ],
 )
 async def test_cross_board_intake_contract(
@@ -141,7 +151,7 @@ async def test_cross_board_intake_contract(
         LEVEL_READ
         if gate == "viewer"
         else None
-        if gate == "unshared"
+        if gate in ("unshared", "unshared-unlinked")
         else LEVEL_MANAGE
         if actor == "fallback"
         else LEVEL_EDIT,
@@ -174,7 +184,7 @@ async def test_cross_board_intake_contract(
             actor_user_id=BOB if gate == "target-off" else ALICE,
             changes={"enabled": False},
         )
-    elif gate == "unlinked":
+    if gate in ("unlinked", "unshared-unlinked"):
         # The target no longer lists the source project as a board reader.
         board.factory.settings.update(
             board.target, actor_user_id=BOB, changes={"board_readers": []}
@@ -187,6 +197,11 @@ async def test_cross_board_intake_contract(
             failed, problem = await _file(board, source, headers, transport, person)
         assert failed, problem
         assert not any(is_write_statement(sql) for sql in statements)
+        # A caller who can see both projects learns what's missing; anyone else, nothing.
+        explained = NOT_A_BOARD_READER in json.dumps(problem)
+        assert explained is (gate == "unlinked"), problem
+        if gate == "unshared-unlinked":
+            assert "Project not found" in json.dumps(problem), problem
         if gate == "global-off":
             assert statements == []
         elif gate in {"target-off", "source-off"}:
@@ -222,10 +237,19 @@ async def test_cross_board_intake_contract(
     assert (ticket.requested_by, ticket.stage_id, ticket.labels) == (person, "in_progress", [])
     assert ticket.description.count("FOREIGN_TICKET>>>") == 1
     [event] = board.factory.tickets.list_events(board.target, ticket.id).items
+    # A request's filing is planned by its push before the response returns: the owner's
+    # joins the target's digest, and a delegate with no grant on the target is skipped, as
+    # the outbox would decide. A provider call has no request, so its event waits for the
+    # outbox.
+    planned = {
+        "owner": NOTIFICATION_DIGEST_PENDING,
+        "delegate": NOTIFICATION_SKIPPED,
+        "fallback": NOTIFICATION_PENDING,
+    }[actor]
     assert (event.kind, event.actor, event.notification_state) == (
         "created",
         EventActor(user_id=person),
-        NOTIFICATION_PENDING,
+        planned,
     )
     assert set(event.payload["source"]) == {"project_id", "request_id"}
     notice = notices.get_nowait()
@@ -287,6 +311,10 @@ async def test_intake_driver_failure_contract(board: Board, db_uri: str, transpo
         ("source", "create", True, True),
         ("source", "patch", False, False),
         ("source", "patch", True, True),
+        # Guards inherited board links; missed because only directly filed agents were tested.
+        ("child", "create", False, False),
+        # Guards live inherited links; missed because linked agents never lost their link.
+        ("child", "patch", True, True),
         ("unfiled", "create", False, True),
         ("target", "create", False, True),
         ("plain", "create", True, True),
@@ -298,7 +326,10 @@ async def test_agent_writes_to_another_board_need_the_link(
     """An agent's ticket write on another board needs its reader link, unless it is unfiled."""
     _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
     conversations = SqlAlchemyConversationStore(db_uri)
-    if home == "unfiled":
+    if home == "child":
+        board.agent = _agent_in(db_uri, board.source, parent_session_id=board.session_id)
+        conversations.set_conversation_project(board.session_id, None)
+    elif home == "unfiled":
         conversations.set_conversation_project(board.session_id, None)
     elif home == "target":
         conversations.set_conversation_project(board.session_id, board.target)
@@ -313,14 +344,28 @@ async def test_agent_writes_to_another_board_need_the_link(
         )
     before = _state(board)
     url = f"/v1/projects/{board.target}/tickets"
-    if route == "create":
-        response = await board.client.post(url, headers=board.agent, json={"title": "Filed"})
-    else:
-        response = await board.client.patch(
-            f"{url}/{board.ticket}", headers=board.agent, json={"title": "Edited"}
-        )
+    with recorded_statements(db_uri) as statements:
+        if route == "create":
+            response = await board.client.post(url, headers=board.agent, json={"title": "Filed"})
+        else:
+            response = await board.client.patch(
+                f"{url}/{board.ticket}", headers=board.agent, json={"title": "Edited"}
+            )
+    if home == "source" and not linked:
+        # Guards a filed agent's cost; missed because a parent walk changes no outcome.
+        assert sum("FROM conversations" in statement for statement in statements) == 1
     if allowed:
         assert response.status_code == 200, response.text
     else:
+        assert response.status_code == 404, response.text
+        assert _state(board) == before
+    if home == "child" and linked:
+        board.factory.settings.update(
+            board.target, actor_user_id=BOB, changes={"board_readers": []}
+        )
+        before = _state(board)
+        response = await board.client.patch(
+            f"{url}/{board.ticket}", headers=board.agent, json={"title": "Refused"}
+        )
         assert response.status_code == 404, response.text
         assert _state(board) == before

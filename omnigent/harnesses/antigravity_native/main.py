@@ -91,7 +91,7 @@ from omnigent._wrapper_labels import (
 )
 from omnigent.conversation_browser import conversation_url, open_conversation_link_if_enabled
 from omnigent.entities.session_resources import terminal_resource_id
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.antigravity_native.bridge import (
     AGY_PLACEHOLDER_CONVERSATION_PREFIX,
     ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
@@ -112,8 +112,10 @@ from omnigent.harnesses.antigravity_native.bridge import (
     write_tmux_target,
 )
 from omnigent.harnesses.antigravity_native.launch import (
+    ARGV_TOKEN_REFUSAL_TITLE,
     agy_binary_path,
     build_agy_launch,
+    check_argv_token_exposure,
     resolve_native_antigravity_launch,
 )
 from omnigent.harnesses.antigravity_native.reader import run_reader_with_bridge
@@ -160,6 +162,11 @@ _AGENT_NAME = "antigravity-native-ui"
 _TERMINAL_NAME = "antigravity"
 _TERMINAL_SESSION_KEY = "main"
 _ANTIGRAVITY_TERMINAL_SCROLLBACK_LINES = 100_000
+# Literal copies of the server's label keys. Importing them from the server
+# package loads its models into every CLI start. Pinned to the server constants
+# by a test in tests/harnesses/antigravity_native/test_antigravity_refusal_keeps_state.py.
+_LAST_TASK_ERROR_AT_LABEL_KEY = "omnigent.last_task_error_at"
+_LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY = "omnigent.last_task_error_runner_id"
 _SESSION_LABELS = {
     _UI_MODE_LABEL_KEY: _UI_MODE_TERMINAL_VALUE,
     _WRAPPER_LABEL_KEY: _WRAPPER_LABEL_VALUE,
@@ -261,8 +268,14 @@ def run_antigravity_native(
     if not resolved_command:
         raise click.ClickException("Antigravity command must not be empty.")
     _preflight_local_tools()
-    # Fail early on an invalid selected provider before starting the server.
+    # Fail early, before the session is created: a runner-side refusal leaves the CLI
+    # waiting on a terminal that never starts. A resume may reattach to a live agy
+    # terminal that needs no launch, so its check runs after that lookup instead; the
+    # resume picker yields such a resume or exits without creating anything.
     try:
+        if session_id is None and not resume_picker:
+            check_argv_token_exposure()
+        # Fail early on an invalid selected provider before starting the server.
         launch = resolve_native_antigravity_launch(model=model)
     except OmnigentError as exc:
         raise click.ClickException(exc.message) from exc
@@ -605,6 +618,7 @@ async def _prepare_antigravity_terminal(
         bridge_id: str
         conversation_id: str
         resume = False
+        failure_baseline_at: str | None = None
         if session_id is None:
             if session_bundle is None:
                 raise click.ClickException(
@@ -630,6 +644,7 @@ async def _prepare_antigravity_terminal(
                     f"Conversation {session_id!r} is not an antigravity-native session."
                 )
             bridge_id = str(labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id)
+            failure_baseline_at = labels.get(_LAST_TASK_ERROR_AT_LABEL_KEY)
             existing = await _find_running_antigravity_terminal(client, session_id)
             if existing is not None:
                 if antigravity_args or model is not None:
@@ -647,6 +662,7 @@ async def _prepare_antigravity_terminal(
                     tmux_target=existing.tmux_target,
                     reattached=True,
                 )
+            _check_resume_argv_token_exposure()
             external = payload.get("external_session_id") if isinstance(payload, dict) else None
             conversation_id = external if isinstance(external, str) and external else bridge_id
             resume = isinstance(external, str) and bool(external)
@@ -669,7 +685,11 @@ async def _prepare_antigravity_terminal(
             # as a defensive fallback when the runner produced no terminal in the
             # window. Mirrors ``_prepare_antigravity_terminal_via_daemon``.
             autocreated = await _await_runner_antigravity_terminal(
-                client, session_id, _RUNNER_TERMINAL_AUTOCREATE_TIMEOUT_S
+                client,
+                session_id,
+                _RUNNER_TERMINAL_AUTOCREATE_TIMEOUT_S,
+                runner_id=runner_id,
+                failure_baseline_at=failure_baseline_at,
             )
             if autocreated is not None:
                 if antigravity_args or model is not None:
@@ -723,6 +743,9 @@ async def _await_runner_antigravity_terminal(
     client: httpx.AsyncClient,
     session_id: str,
     timeout_s: float,
+    *,
+    runner_id: str,
+    failure_baseline_at: str | None,
 ) -> LaunchedAntigravityTerminal | None:
     """
     Poll for the runner-auto-created agy terminal after a runner bind.
@@ -733,20 +756,96 @@ async def _await_runner_antigravity_terminal(
     ``clear_bridge_state`` would wipe the bridge state the runner wrote, breaking
     web-turn injection). Uses ``time.monotonic`` for the deadline.
 
+    A bound runner that refuses the launch (see
+    :func:`_bound_runner_argv_token_refusal`) ends the wait at once with that
+    refusal: a CLI-side launch would only repeat it on the same host.
+
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
     :param timeout_s: Max seconds to wait for the runner-owned terminal.
+    :param runner_id: Runner the session was bound to, e.g. ``"runner_abc123"``.
+    :param failure_baseline_at: ``omnigent.last_task_error_at`` label seen before the
+        bind, or ``None``; a failure stamped with it predates this bind.
     :returns: The runner-owned terminal details, or ``None`` if none appeared
         within *timeout_s* (the caller then launches one itself).
+    :raises click.ClickException: If the bound runner refused the launch.
     """
     deadline = time.monotonic() + timeout_s
     while True:
         found = await _find_running_antigravity_terminal(client, session_id)
         if found is not None:
             return found
+        refusal = await _bound_runner_argv_token_refusal(
+            client,
+            session_id,
+            runner_id=runner_id,
+            failure_baseline_at=failure_baseline_at,
+        )
+        if refusal is not None:
+            raise click.ClickException(refusal)
         if time.monotonic() >= deadline:
             return None
         await asyncio.sleep(_RUNNER_TERMINAL_POLL_INTERVAL_S)
+
+
+async def _bound_runner_argv_token_refusal(
+    client: httpx.AsyncClient,
+    session_id: str,
+    *,
+    runner_id: str,
+    failure_baseline_at: str | None,
+) -> str | None:
+    """
+    Return the refusal message if the bound runner refused this agy launch.
+
+    The runner's failure is stored on the session as labels that name the runner
+    which owned it, and that stay until the session's next running edge. Matching
+    the bound runner and a stamp that differs from *failure_baseline_at* keeps a
+    stale failure, or one from an earlier runner, from ending the wait. A refusal
+    from a different cause, or from a runner that is not bound, returns ``None``,
+    and so does any read error, so the caller keeps its fallback.
+
+    :param client: HTTP client pointed at the Omnigent server.
+    :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
+    :param runner_id: Runner the session was bound to, e.g. ``"runner_abc123"``.
+    :param failure_baseline_at: ``omnigent.last_task_error_at`` label seen before the
+        bind, or ``None``.
+    :returns: The runner's refusal message, or ``None``.
+    """
+    try:
+        resp = await client.get(  # custom-lint: disable=server-call-retry -- best-effort poll
+            f"/v1/sessions/{url_component(session_id)}",
+            params={
+                "include_items": False,
+                "include_liveness": False,
+                "include_live_status": False,
+                "include_usage": False,
+            },
+        )
+        if resp.status_code >= 400:
+            return None
+        payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    labels = payload.get("labels")
+    if not isinstance(labels, dict):
+        return None
+    failure_at = labels.get(_LAST_TASK_ERROR_AT_LABEL_KEY)
+    if (
+        not failure_at
+        or failure_at == failure_baseline_at
+        or labels.get(_LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY) != runner_id
+    ):
+        return None
+    error = payload.get("last_task_error")
+    if not isinstance(error, dict) or error.get("title") != ARGV_TOKEN_REFUSAL_TITLE:
+        return None
+    if error.get("code") != ErrorCode.HARNESS_NOT_CONFIGURED:
+        return None
+    message = error.get("message")
+    return message if isinstance(message, str) and message else None
 
 
 async def _prepare_antigravity_terminal_via_daemon(
@@ -797,6 +896,7 @@ async def _prepare_antigravity_terminal_via_daemon(
         bridge_id: str
         conversation_id: str
         resume = False
+        failure_baseline_at: str | None = None
         fresh_session = session_id is None
         if session_id is None:
             if session_bundle is None:
@@ -826,6 +926,7 @@ async def _prepare_antigravity_terminal_via_daemon(
                     f"Conversation {session_id!r} is not an antigravity-native session."
                 )
             bridge_id = str(labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id)
+            failure_baseline_at = labels.get(_LAST_TASK_ERROR_AT_LABEL_KEY)
             # Reattach to an already-running runner-owned agy terminal instead of
             # relaunching. Without this the daemon resume path always falls to
             # ``_launch_and_record`` → unconditional ``clear_bridge_state``,
@@ -852,6 +953,7 @@ async def _prepare_antigravity_terminal_via_daemon(
                     tmux_target=existing.tmux_target,
                     reattached=True,
                 )
+            _check_resume_argv_token_exposure()
             external = payload.get("external_session_id") if isinstance(payload, dict) else None
             conversation_id = external if isinstance(external, str) and external else bridge_id
             resume = isinstance(external, str) and bool(external)
@@ -883,7 +985,11 @@ async def _prepare_antigravity_terminal_via_daemon(
         # CLI launch stays as a defensive fallback for the (unexpected) case where
         # the runner produced no terminal in the window.
         autocreated = await _await_runner_antigravity_terminal(
-            client, session_id, _RUNNER_TERMINAL_AUTOCREATE_TIMEOUT_S
+            client,
+            session_id,
+            _RUNNER_TERMINAL_AUTOCREATE_TIMEOUT_S,
+            runner_id=runner_id,
+            failure_baseline_at=failure_baseline_at,
         )
         if autocreated is not None:
             if antigravity_args or model is not None:
@@ -1049,6 +1155,9 @@ async def _launch_and_record(
     :returns: Launched terminal resource details.
     :raises click.ClickException: If the terminal launch fails.
     """
+    # Refuse before the bridge state is cleared below: a refused launch must leave
+    # the existing bridge state in place.
+    check_argv_token_exposure()
     bridge_dir = prepare_bridge_dir(bridge_id)
     # Clear stale turn/conversation state so a fresh launch rediscovers this run's
     # real agy conversation id instead of binding to the previous run's.
@@ -1067,6 +1176,7 @@ async def _launch_and_record(
         headless=headless,
         extra_args=antigravity_args,
         log_dir=bridge_dir,
+        check_exposure=False,
     )
     # Scope agy to a per-session isolated Gemini dir, exactly as the runner-owned
     # launch does. agy has no --mcp-config flag and ignores every ANTIGRAVITY_* env
@@ -1831,6 +1941,21 @@ def _preflight_local_tools() -> None:
             "tmux was not found on local PATH. The native Antigravity wrapper "
             "attaches to the runner-owned agy tmux terminal."
         )
+
+
+def _check_resume_argv_token_exposure() -> None:
+    """
+    Refuse a resume that would launch agy on a host exposing its token.
+
+    Called after the running-terminal lookup misses and before the runner binds, so
+    reattaching to a live terminal is never blocked by the check.
+
+    :raises click.ClickException: When the token may be exposed and the refusal is on.
+    """
+    try:
+        check_argv_token_exposure()
+    except OmnigentError as exc:
+        raise click.ClickException(exc.message) from exc
 
 
 def _launch_is_headless() -> bool:
