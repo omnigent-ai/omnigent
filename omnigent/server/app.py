@@ -3114,14 +3114,24 @@ def create_app(
             app.state.factory_background_gate, "factory_background_gate"
         )
 
+    def project_background_open() -> bool:
+        """The project plane's loops read this gate; absent counts as closed."""
+        gate = getattr(app.state, "factory_project_background_gate", None)
+        return gate is not None and deployment_gate_enabled(
+            gate, "factory_project_background_gate"
+        )
+
     def start_factory_retention(
-        *, stop_when_closed: bool = False, context: contextvars.Context | None = None
+        *,
+        stop_when_closed: bool = False,
+        context: contextvars.Context | None = None,
+        project_plane: bool = False,
     ) -> asyncio.Task[None] | None:
-        """The retention loop; each tick checks the background gate before any work."""
+        """The retention loop; each tick checks its plane's background gate before any work."""
         if app.state.factory is None:
             return None
         return app.state.factory.start_beta_retention(
-            enabled=factory_background_open,
+            enabled=project_background_open if project_plane else factory_background_open,
             owned_projects=factory_owned_projects,
             stop_when_closed=stop_when_closed,
             context=context,
@@ -3134,10 +3144,15 @@ def create_app(
             with suppress(asyncio.CancelledError):
                 await task
 
+    async def start_project_factory_loops_after_write() -> None:
+        """A project-plane push starts the loops only while the project gate is open."""
+        if await asyncio.to_thread(project_background_open):
+            ensure_project_factory_loops()
+
     def ensure_project_factory_loops() -> None:
         """Project plane: start the outbox and retention loops. Idempotent, with no gate read.
 
-        Callers check the background gate first, off the event loop. Both loops run in the
+        Callers check the project gate first, off the event loop. Both loops run in the
         startup context, not a push's request context. Each loop ends once the gate closes,
         and the next call with the gate open starts it again.
         """
@@ -3147,14 +3162,14 @@ def create_app(
         context = app.state.project_loop_context
         if not outbox.running:
             outbox.start(
-                turn_end_enabled=factory_background_open,
+                turn_end_enabled=project_background_open,
                 stop_when_closed=True,
                 context=context,
             )
         retention = app.state.factory_retention_task
         if retention is None or retention.done():
             app.state.factory_retention_task = start_factory_retention(
-                stop_when_closed=True, context=context
+                stop_when_closed=True, context=context, project_plane=True
             )
 
     def build_factory_notifications(*, project_plane: bool = False) -> FactoryNotifications | None:
@@ -3271,7 +3286,7 @@ def create_app(
             # The loops outlive the request that may start them, so they keep this context.
             app_inst.state.project_loop_context = contextvars.copy_context()
             try:
-                if await asyncio.to_thread(factory_background_open):
+                if await asyncio.to_thread(project_background_open):
                     ensure_project_factory_loops()
                 with monitor_event_loop():
                     yield
@@ -4061,7 +4076,7 @@ def create_app(
             ),
             # Only the project plane's push starts its loops, once a write opens the gate.
             counts_expired=plane != "project",
-            on_write=ensure_project_factory_loops if plane == "project" else None,
+            on_write=start_project_factory_loops_after_write if plane == "project" else None,
         )
         if plane != "session" and app.state.factory is not None
         else None
@@ -6057,6 +6072,8 @@ def create_app(
     # flag read to, so it asks this zero-argument gate instead. It defaults to the
     # deployment-wide factory setting; deployments can replace it.
     app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
+    # The project plane's loops follow this gate. Absent or closed, it starts none.
+    app.state.factory_project_background_gate = lambda: False
     # Whether beta storage is ready, asked by every beta path on top of the caller's flag
     # and the project's opt-in. Always, by default; deployments can replace it, for
     # example while their beta tables roll out.

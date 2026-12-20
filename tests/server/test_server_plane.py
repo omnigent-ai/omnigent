@@ -369,6 +369,7 @@ async def test_a_push_after_the_gate_opens_starts_the_loops_and_reaches_the_outb
     app = plane_app("project")
     gate_open = False
     app.state.factory_background_gate = lambda: gate_open
+    app.state.factory_project_background_gate = lambda: gate_open
     project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
     async with app.router.lifespan_context(app):
         outbox = app.state.project_factory_notifications
@@ -393,6 +394,7 @@ async def test_closing_the_gate_exits_the_project_loops_and_a_push_restarts_them
     app = plane_app("project")
     gate_open = True
     app.state.factory_background_gate = lambda: gate_open
+    app.state.factory_project_background_gate = lambda: gate_open
     project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
     async with app.router.lifespan_context(app):
         outbox = app.state.project_factory_notifications
@@ -433,6 +435,7 @@ async def test_a_push_starts_the_project_loops_in_the_startup_context(
     app = plane_app("project")
     gate_open = False
     app.state.factory_background_gate = lambda: gate_open
+    app.state.factory_project_background_gate = lambda: gate_open
     project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
     async with app.router.lifespan_context(app):
         gate_open = True
@@ -463,6 +466,7 @@ async def test_two_pushes_start_one_project_outbox(
     app = plane_app("project")
     gate_open = False
     app.state.factory_background_gate = lambda: gate_open
+    app.state.factory_project_background_gate = lambda: gate_open
     project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
     async with app.router.lifespan_context(app):
         gate_open = True
@@ -473,6 +477,24 @@ async def test_two_pushes_start_one_project_outbox(
             await _write_comment(client, project_id)
         assert app.state.project_factory_notifications.running
     assert len(starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_background_gate_alone_starts_no_project_loops(plane_app, db_uri: str) -> None:
+    """With the project gate absent, neither startup nor a push starts the project loops."""
+    app = plane_app("project")
+    app.state.factory_background_gate = lambda: True
+    delattr(app.state, "factory_project_background_gate")
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        assert not app.state.project_factory_notifications.running
+        assert app.state.factory_retention_task is None
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+        assert not app.state.project_factory_notifications.running
+        assert app.state.factory_retention_task is None
 
 
 @pytest.mark.asyncio

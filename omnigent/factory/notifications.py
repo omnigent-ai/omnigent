@@ -444,7 +444,7 @@ class FactoryNotifications:
         value turns the scan off; zero or a non-number keeps ``SCAN_SECONDS``.
     :param counts_expired: Whether an expired digest is counted in its session's store. A
         plane whose conversation store is read-only sets this to ``False``.
-    :param on_write: Called before each push of ticket writes, to start loops lazily.
+    :param on_write: Awaited before each push of ticket writes, to start loops lazily.
     """
 
     def __init__(
@@ -466,7 +466,7 @@ class FactoryNotifications:
         interval_scale: Callable[[], float] | None = None,
         scan_interval: Callable[[], float] | None = None,
         counts_expired: bool = True,
-        on_write: Callable[[], None] | None = None,
+        on_write: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._runtime = runtime
         self._counts_expired = counts_expired
@@ -621,7 +621,7 @@ class FactoryNotifications:
         if not await asyncio.to_thread(self._background_enabled):
             return
         if self._on_write is not None:
-            self._on_write()
+            await self._on_write()
         if self._push_admitted >= PUSH_QUEUE_MAX:
             _logger.warning(
                 "Skipped %d ticket activity pushes: the queue is full; the outbox delivers them",
