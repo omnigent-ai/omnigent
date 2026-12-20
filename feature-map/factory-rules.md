@@ -59,8 +59,8 @@ identity/share pages. Only project owners can edit work rules inline under
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here. Rules opens Share and Team from the board’s own state
-  (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
+  owner-only here. Config opens Share from Ownership & access. Agent teams shows the routing
+  summary above the team editor.
   Rules hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
 - In **Rules → Approvals → Approval rules**, the owner can edit, disable

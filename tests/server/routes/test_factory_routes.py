@@ -23,13 +23,14 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlProject
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
-from omnigent.factory.work_rules import default_work_rules, landing_policy
+from omnigent.factory.work_rules import check_work_rules_change, default_work_rules, landing_policy
 from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -278,6 +279,7 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     assert (await save()).status_code == 409
     rules["value"] = kind_id
     assert (await save(AS_BOB)).status_code == 403
+    mirror_before_removal = _stored_config(db_uri, project)["factory"]["work_rules"]
     removed = await save()
     assert removed.status_code == 200, removed.text
     assert removed.json()["custom_kind_ids"] == []
@@ -295,6 +297,12 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
             assert set(profile.requires) == {"approved", "product-ok", "risk-ok", "owner-ok"}
 
     check_legacy_landing()
+    # Replay a pre-removal document against the registry visible to a writer
+    # without retirement metadata. Its existing no-relaxation check must refuse.
+    legacy = {"work_rules": _stored_config(db_uri, project)["factory"]["work_rules"]}
+    for previous in (mirror_before_removal, opened["work_rules"]):
+        with pytest.raises(OmnigentError, match="lowers its requirements"):
+            check_work_rules_change(legacy, previous)
     prior = opened["work_rules"]
     opened = removed.json()
     rules = opened["work_rules"]

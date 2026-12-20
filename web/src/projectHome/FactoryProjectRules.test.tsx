@@ -80,10 +80,6 @@ function renderRules(
   owner = false,
 ) {
   const client = new QueryClient();
-  client.setQueryData([...factoryKeys.identities(projectId), "rules"], {
-    pages: [{ data: [], next_cursor: null }],
-    pageParams: [null],
-  });
   client.setQueryData(factoryKeys.identities(projectId), {
     data: identities,
     next_cursor: null,
@@ -791,6 +787,7 @@ it("opens Agent teams at a direct member URL and restores selections with histor
 
 it("lets a read-only user open Routing from the Agent teams summary", async () => {
   renderRules("rules_section=approvals", LEVEL_READ);
+  expect(screen.queryByText(/^Router:/)).toBeNull();
   fireEvent.click(await screen.findByRole("link", { name: "Agent teams" }));
   expect(await screen.findByText(/^Router:/)).toBeVisible();
   fireEvent.click(

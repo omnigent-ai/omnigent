@@ -3145,6 +3145,8 @@ describe("Factory Summary navigation", () => {
           method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/session-defaults`,
       );
     fireEvent.click(rulesSections().getByRole("link", { name: "Approvals" }));
+    expect(screen.queryByRole("button", { name: "Team" })).toBeNull();
+    expect(screen.queryByText("Edit team and routing")).toBeNull();
     expect(screen.queryByText(/^Router:/)).toBeNull();
     fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
     expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
@@ -3169,31 +3171,6 @@ describe("Factory Summary navigation", () => {
     expect(defaultModel).toHaveTextContent("Agent default");
     expect(rules().getByRole("combobox", { name: "Default effort" })).toBe(defaultEffort);
     expect(defaultEffort).toHaveTextContent("High");
-  });
-
-  it("keeps the Rules roster idle while Agent teams is open", async () => {
-    const recorded = serveNavigation(true, LEVEL_MANAGE);
-    const client = renderHome(true, "/projects/Payments?tab=rules", {
-      factoryAvailable: true,
-    });
-    const navigation = await screen.findByRole("navigation", { name: "Project views" });
-    const rules = within(screen.getByTestId("factory-rules-content").parentElement!);
-    const rulesSections = within(rules.getByRole("navigation", { name: "Config sections" }));
-    const overviewIdentitiesKey = [...factoryKeys.identities(PROJECT_ID), "rules"] as const;
-    fireEvent.click(rulesSections.getByRole("link", { name: "Approvals" }));
-    expect(client.getQueryState(overviewIdentitiesKey)).toBeUndefined();
-    fireEvent.click(rulesSections.getByRole("link", { name: "Agent teams" }));
-    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
-    const identityReads = () =>
-      recorded.filter(
-        ({ method, path }) =>
-          method === "GET" && path.startsWith(`/v1/projects/${PROJECT_ID}/identities`),
-      );
-    const readsWhileTeamOpen = identityReads().length;
-    await act(() => client.invalidateQueries({ queryKey: overviewIdentitiesKey, exact: true }));
-    expect(identityReads()).toHaveLength(readsWhileTeamOpen);
-    fireEvent.click(within(navigation).getByRole("link", { name: "Board" }));
-    expect(screen.getByTestId("factory-team-editor")).not.toBeVisible();
   });
 
   it("keeps the phone lane scroll while Summary hides the mounted board", async () => {
@@ -7301,39 +7278,6 @@ describe("Factory project tools", () => {
     fireEvent.pointerDown(cleared, { button: 0 });
     const item = await screen.findByRole("menuitem", { name: "Team" });
     expect(within(item).queryByTestId("attention-dot")).toBeNull();
-  });
-
-  it("shows the routing summary only in Agent teams", async () => {
-    serve({
-      owned: true,
-      level: LEVEL_MANAGE,
-      betaAvailable: true,
-      override: serveRoster(),
-    });
-    renderHome(true, "/projects/Payments?tab=rules", { factoryAvailable: true });
-    const rules = await screen.findByRole("region", { name: "Config content" });
-    expect(screen.queryByRole("button", { name: "Team" })).toBeNull();
-    fireEvent.click(
-      within(screen.getByRole("navigation", { name: "Config sections" })).getByRole("link", {
-        name: "Approvals",
-      }),
-    );
-    expect(within(rules).queryByText(/Router:/)).toBeNull();
-    expect(within(rules).queryByText("Edit team and routing")).toBeNull();
-    fireEvent.click(
-      within(screen.getByRole("navigation", { name: "Config sections" })).getByRole("link", {
-        name: "Agent teams",
-      }),
-    );
-    fireEvent.click(
-      within(await screen.findByRole("navigation", { name: "Team" })).getByRole("button", {
-        name: "Routing",
-      }),
-    );
-    expect(await screen.findByText(/^Router:/)).toBeVisible();
-    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Routing" })).toBeInTheDocument();
-    expect(screen.getByTestId("location")).toHaveTextContent("rules_section=team");
   });
 
   it("doesn't read or mark a ticket's activity while a phone's tool covers it", async () => {
@@ -13094,6 +13038,8 @@ describe("Config contents", () => {
     const reads = () =>
       recorded.filter(({ method, path }) => method === "GET" && path === settingsPath);
     const initialReads = reads().length;
+    // Servers without kind actions still support editing existing rules.
+    expect(rules.queryByRole("button", { name: /^(Add kind|Remove )/ })).toBeNull();
     fireEvent.click(rules.getByRole("button", { name: "Edit Bug" }));
     expect(rules.getByText("Loading work rules…")).toBeVisible();
     fireEvent.click(await rules.findByRole("button", { name: "Cancel" }));
