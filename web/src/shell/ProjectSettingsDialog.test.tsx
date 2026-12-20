@@ -1402,15 +1402,14 @@ describe("ProjectSettingsDialog", () => {
 
     it("saves a typed repository URL without adding a selection", async () => {
       factoryEnabledMock.value = true;
-      await openSettings({ host_id: "h1", workspace: "/work/repo" });
+      await openSettings({ host_id: "__sandbox__" });
 
       fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
       fireEvent.click(screen.getByTestId("project-settings-save"));
 
       await waitFor(() =>
         expect(projectPatch).toHaveBeenCalledWith("p_1", {
-          host_id: "h1",
-          workspace: "/work/repo",
+          host_id: "__sandbox__",
           repository: { url: repoUrl },
         }),
       );
@@ -1421,8 +1420,7 @@ describe("ProjectSettingsDialog", () => {
       factoryEnabledMock.value = true;
       serverInfoMock.value = { ...serverInfoMock.value, enabled_connections: ["github"] };
       const { onOpenChange } = await openSettings({
-        host_id: "h1",
-        workspace: "/work/repo",
+        host_id: "__sandbox__",
         repository: { url: repoUrl },
       });
 
@@ -1452,8 +1450,7 @@ describe("ProjectSettingsDialog", () => {
       fireEvent.click(screen.getByTestId("project-settings-save"));
       await waitFor(() =>
         expect(projectPatch).toHaveBeenCalledWith("p_1", {
-          host_id: "h1",
-          workspace: "/work/repo",
+          host_id: "__sandbox__",
         }),
       );
     });
@@ -1465,15 +1462,54 @@ describe("ProjectSettingsDialog", () => {
         sandbox_provider: "modal",
         sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
       };
-      await openSettings({ repository: { url: repoUrl } });
+      await openSettings({
+        host_id: "__sandbox__",
+        workspace: "/work/repo",
+        repository: { url: repoUrl },
+      });
+      expect(screen.getByTestId("project-settings-workspace")).toHaveValue("/work/repo");
 
       expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
       expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
       fireEvent.click(screen.getByTestId("project-settings-save"));
       await waitFor(() =>
-        expect(projectPatch).toHaveBeenCalledWith("p_1", { repository: { url: repoUrl } }),
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          workspace: "/work/repo",
+          repository: { url: repoUrl },
+        }),
       );
     });
+
+    it.each([false, true])(
+      "matches main when saving an unrelated change with a stale sandbox working directory (Factory: %s)",
+      async (factoryEnabled) => {
+        factoryEnabledMock.value = factoryEnabled;
+        const config = {
+          host_id: "__sandbox__",
+          workspace: "/work/repo",
+          repository: { url: repoUrl, branch: "dev" },
+        };
+        await openSettings(config);
+
+        if (factoryEnabled) {
+          expect(screen.queryByTestId("project-settings-workspace")).toBeNull();
+          expect(screen.getByTestId("project-settings-repo-picker")).toBeVisible();
+        } else {
+          expect(screen.getByTestId("project-settings-workspace")).toHaveValue(config.workspace);
+          expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
+        }
+        fireEvent.click(screen.getByTestId("project-settings-worktree"));
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            ...config,
+            use_worktree: true,
+          }),
+        );
+      },
+    );
 
     it("offers only catalog repositories and saves a picked URL without a branch", async () => {
       factoryEnabledMock.value = true;
@@ -1486,6 +1522,7 @@ describe("ProjectSettingsDialog", () => {
         host_id: "__sandbox__",
         repository: { url: catalog[0].url, branch: "dev" },
       });
+      expect(screen.queryByTestId("project-settings-workspace")).toBeNull();
       expect(screen.queryByLabelText("Repository URL")).toBeNull();
       expect(screen.queryByLabelText(/Branch/)).toBeNull();
       fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
@@ -1585,7 +1622,9 @@ describe("ProjectSettingsDialog", () => {
         workspace: "/work/repo",
         repository: { url: catalog[0].url, branch: "dev" },
       });
-      expect(screen.getByLabelText("Branch for universe")).toHaveValue("dev");
+      expect(screen.getByTestId("project-settings-workspace")).toBeVisible();
+      expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
+      expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
       expect(screen.queryByText(/can't start roles on a saved branch/)).toBeNull();
       expect(screen.queryByRole("button", { name: "Clear branch" })).toBeNull();
     });
@@ -1687,18 +1726,22 @@ describe("ProjectSettingsDialog", () => {
       },
     );
 
-    it("blocks an edited unsupported repository when switching from a local host to the sandbox", async () => {
+    it("blocks an edited unsupported repository when switching to a catalog sandbox", async () => {
       factoryEnabledMock.value = true;
       serverInfoMock.value = {
         ...serverInfoMock.value,
         managed_sandboxes_enabled: true,
         sandbox_provider: "modal",
-        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
       };
-      const { onOpenChange } = await openSettings({ host_id: "h1", workspace: "/work/repo" });
+      const { onOpenChange } = await openSettings({ host_id: "__sandbox__" });
       expect(screen.getByLabelText("Repository URL")).toBeVisible();
       fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
       fireEvent.click(screen.getByTestId("project-settings-repo-add"));
+      chooseHost("Laptop");
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
       chooseHost("Modal Sandbox");
       fireEvent.click(screen.getByTestId("project-settings-save"));
       expect(screen.getByRole("alert")).toHaveTextContent(
@@ -1724,12 +1767,16 @@ describe("ProjectSettingsDialog", () => {
         ...serverInfoMock.value,
         managed_sandboxes_enabled: true,
         sandbox_provider: "modal",
-        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
       };
-      await openSettings({ host_id: "h1", workspace: "/work/repo" });
+      await openSettings({ host_id: "__sandbox__" });
       fireEvent.change(screen.getByLabelText("Repository URL"), {
         target: { value: "unfinished" },
       });
+      chooseHost("Laptop");
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
       chooseHost("Modal Sandbox");
       fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
       fireEvent.click(screen.getByRole("option", { name: "universe" }));
@@ -1742,21 +1789,88 @@ describe("ProjectSettingsDialog", () => {
       );
     });
 
-    it("keeps the free-form picker on a local host even with a sandbox catalog", async () => {
+    it("shows only the working directory on a local host and preserves a stored repository", async () => {
       factoryEnabledMock.value = true;
       serverInfoMock.value = {
         ...serverInfoMock.value,
         sandbox_provider: "modal",
         sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
       };
-      await openSettings({ host_id: "h1", workspace: "/work/repo" });
-      expect(screen.getByLabelText("Repository URL")).toBeVisible();
+      const repository = { url: repoUrl, branch: "dev" };
+      await openSettings({ host_id: "h1", workspace: "/work/repo", repository });
+      expect(screen.getByTestId("project-settings-workspace")).toBeVisible();
+      expect(screen.queryByText("Repository")).toBeNull();
+      expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
       expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
+      fireEvent.click(screen.getByTestId("project-settings-worktree"));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "h1",
+          workspace: "/work/repo",
+          repository,
+          use_worktree: true,
+        }),
+      );
     });
+
+    it("hides Repository without a host", async () => {
+      factoryEnabledMock.value = true;
+      await openSettings({});
+      expect(screen.getByTestId("project-settings-workspace")).toHaveTextContent(
+        "Pick a host first",
+      );
+      expect(screen.queryByText("Repository")).toBeNull();
+      expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
+    });
+
+    it.each([false, true])(
+      "ignores hidden pending text and keeps repository drafts across host switches (selected: %s)",
+      async (selected) => {
+        factoryEnabledMock.value = true;
+        serverInfoMock.value = {
+          ...serverInfoMock.value,
+          managed_sandboxes_enabled: true,
+          sandbox_provider: "modal",
+          enabled_connections: ["github"],
+        };
+        await openSettings({ host_id: "__sandbox__" });
+        fireEvent.change(screen.getByLabelText("Repository URL"), {
+          target: { value: "unfinished" },
+        });
+        if (selected) {
+          fireEvent.click(await screen.findByRole("combobox", { name: "GitHub repository" }));
+          fireEvent.click(screen.getByRole("option", { name: "example-org/other-repo" }));
+        }
+        chooseHost("Laptop");
+        expect(screen.queryByLabelText("Repository URL")).toBeNull();
+        expect(screen.getByTestId("project-settings-workspace")).toBeVisible();
+        chooseHost("Modal Sandbox");
+        expect(screen.getByLabelText("Repository URL")).toHaveValue("unfinished");
+        if (selected)
+          expect(
+            screen.getByRole("button", { name: "Remove example-org/other-repo" }),
+          ).toBeVisible();
+        chooseHost("Laptop");
+        fireEvent.click(screen.getByText("Browse…"));
+        fireEvent.click(screen.getByText("pick dir"));
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            host_id: "h1",
+            workspace: "/picked/dir",
+            ...(selected
+              ? { repository: { url: "https://github.com/example-org/other-repo" } }
+              : {}),
+          }),
+        );
+      },
+    );
 
     it("keeps the free-form picker on a sandbox without a catalog", async () => {
       factoryEnabledMock.value = true;
       await openSettings({ host_id: "__sandbox__" });
+      expect(screen.queryByTestId("project-settings-workspace")).toBeNull();
       expect(screen.getByLabelText("Repository URL")).toBeVisible();
       expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
     });

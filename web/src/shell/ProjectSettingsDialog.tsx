@@ -348,7 +348,7 @@ export function ProjectSettingsDialog({
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
     if (factoryEnabled && repositoryEdited) {
-      if (!catalogMode && repositories.length > 0 && pendingRepoUrl.trim() !== "") {
+      if (freeFormRepositoryVisible && repositories.length > 0 && pendingRepoUrl.trim() !== "") {
         setRepositoryProblem(
           sandboxRepoProblem(pendingRepoUrl, "")?.message ??
             "Finish or clear the repository URL before saving.",
@@ -495,15 +495,20 @@ export function ProjectSettingsDialog({
       ? (info.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
       : [];
   const catalogMode = hostId === SANDBOX_HOST_CHOICE && repositoryCatalog.length > 0;
-  const repositoryDraft = repositories[0] ?? { url: catalogMode ? "" : pendingRepoUrl, branch: "" };
+  const repositoryVisible = factoryEnabled && hostId === SANDBOX_HOST_CHOICE;
+  const freeFormRepositoryVisible = repositoryVisible && !catalogMode;
+  const repositoryDraft = repositories[0] ?? {
+    url: freeFormRepositoryVisible ? pendingRepoUrl : "",
+    branch: "",
+  };
   const unsupportedRepository =
     catalogMode &&
     repositoryDraft.url !== "" &&
     !isSandboxRepoInCatalog(repositoryDraft.url, repositoryCatalog);
   const repositoryUrlEdited = repositoryDraft.url !== (stored?.repository?.url ?? "");
-  const repositoryEdited = catalogMode
-    ? repositoryUrlEdited || repositoryDraft.branch !== (stored?.repository?.branch ?? "")
-    : repositoryChanged;
+  const repositoryEdited = freeFormRepositoryVisible
+    ? repositoryChanged
+    : repositoryUrlEdited || repositoryDraft.branch !== (stored?.repository?.branch ?? "");
   const savedRepositoryBranch =
     catalogMode && !repositoryEdited ? stored?.repository?.branch : undefined;
   const repositoryDescription =
@@ -598,89 +603,91 @@ export function ProjectSettingsDialog({
             )}
           </Field>
 
-          <Field
-            label="Working directory"
-            hint={
-              hostId === NONE
-                ? "Pick a host first"
-                : browsableHostId
-                  ? "Browse the host or type a path"
-                  : "Absolute path on the host"
-            }
-            htmlFor="project-settings-workspace"
-          >
-            {hostId === NONE ? (
-              // Mirror the new-session composer: the working directory can only
-              // be chosen once a host is selected (the file browser lists
-              // against a concrete host, and a path is host-relative anyway).
-              <p
-                className="rounded-md border border-dashed px-3 py-2 text-muted-foreground text-ui"
-                data-testid="project-settings-workspace"
-              >
-                Pick a host first
-              </p>
-            ) : browsableHostId ? (
-              // Browsing uses the shared full-screen picker; navigation is
-              // provisional until the user confirms a folder.
-              <div
-                className="relative flex flex-col gap-1.5"
-                data-testid="project-settings-workspace"
-              >
-                <button
-                  type="button"
-                  onClick={() => setWorkspaceOpen(true)}
-                  aria-expanded={workspaceOpen}
-                  disabled={isLoading}
-                  className="flex h-8 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
+          {(!factoryEnabled || hostId !== SANDBOX_HOST_CHOICE) && (
+            <Field
+              label="Working directory"
+              hint={
+                hostId === NONE
+                  ? "Pick a host first"
+                  : browsableHostId
+                    ? "Browse the host or type a path"
+                    : "Absolute path on the host"
+              }
+              htmlFor="project-settings-workspace"
+            >
+              {hostId === NONE ? (
+                // Mirror the new-session composer: the working directory can only
+                // be chosen once a host is selected (the file browser lists
+                // against a concrete host, and a path is host-relative anyway).
+                <p
+                  className="rounded-md border border-dashed px-3 py-2 text-muted-foreground text-ui"
+                  data-testid="project-settings-workspace"
                 >
-                  <span className={workspace ? "truncate" : "truncate text-muted-foreground"}>
-                    {workspace || "Browse…"}
-                  </span>
-                  <ChevronDownIcon
-                    className={`size-4 shrink-0 opacity-50 transition-transform ${
-                      workspaceOpen ? "rotate-180" : ""
-                    }`}
+                  Pick a host first
+                </p>
+              ) : browsableHostId ? (
+                // Browsing uses the shared full-screen picker; navigation is
+                // provisional until the user confirms a folder.
+                <div
+                  className="relative flex flex-col gap-1.5"
+                  data-testid="project-settings-workspace"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setWorkspaceOpen(true)}
+                    aria-expanded={workspaceOpen}
+                    disabled={isLoading}
+                    className="flex h-8 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span className={workspace ? "truncate" : "truncate text-muted-foreground"}>
+                      {workspace || "Browse…"}
+                    </span>
+                    <ChevronDownIcon
+                      className={`size-4 shrink-0 opacity-50 transition-transform ${
+                        workspaceOpen ? "rotate-180" : ""
+                      }`}
+                    />
+                  </button>
+                  <WorkspacePickerDialog
+                    open={workspaceOpen}
+                    onOpenChange={setWorkspaceOpen}
+                    hostId={browsableHostId}
+                    initialPath={workspace}
+                    onConfirm={(path) => {
+                      setWorkspace(path);
+                      setWorkspaceHostId(hostId);
+                      setPlacementChanged(true);
+                      setRuntimeIssue(null);
+                    }}
                   />
-                </button>
-                <WorkspacePickerDialog
-                  open={workspaceOpen}
-                  onOpenChange={setWorkspaceOpen}
-                  hostId={browsableHostId}
-                  initialPath={workspace}
-                  onConfirm={(path) => {
-                    setWorkspace(path);
+                </div>
+              ) : (
+                // A host is picked but not browsable (sandbox / offline stored
+                // host) — fall back to typing an absolute path.
+                <input
+                  id="project-settings-workspace"
+                  data-testid="project-settings-workspace"
+                  className="w-full rounded-md border bg-transparent px-3 py-2 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                  placeholder="/path/to/repo"
+                  value={workspace}
+                  onChange={(e) => {
+                    setWorkspace(e.target.value);
                     setWorkspaceHostId(hostId);
                     setPlacementChanged(true);
                     setRuntimeIssue(null);
                   }}
+                  disabled={isLoading}
                 />
-              </div>
-            ) : (
-              // A host is picked but not browsable (sandbox / offline stored
-              // host) — fall back to typing an absolute path.
-              <input
-                id="project-settings-workspace"
-                data-testid="project-settings-workspace"
-                className="w-full rounded-md border bg-transparent px-3 py-2 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
-                placeholder="/path/to/repo"
-                value={workspace}
-                onChange={(e) => {
-                  setWorkspace(e.target.value);
-                  setWorkspaceHostId(hostId);
-                  setPlacementChanged(true);
-                  setRuntimeIssue(null);
-                }}
-                disabled={isLoading}
-              />
-            )}
-            {runtimeIssue?.field === "workspace" && (
-              <p className="mt-1.5 text-destructive text-sm" role="alert">
-                {runtimeIssue.message}
-              </p>
-            )}
-          </Field>
+              )}
+              {runtimeIssue?.field === "workspace" && (
+                <p className="mt-1.5 text-destructive text-sm" role="alert">
+                  {runtimeIssue.message}
+                </p>
+              )}
+            </Field>
+          )}
 
-          {factoryEnabled && (
+          {repositoryVisible && (
             <Field label="Repository" hint="Cloned into new sandbox sessions">
               <fieldset disabled={isLoading} className="contents">
                 {catalogMode ? (
