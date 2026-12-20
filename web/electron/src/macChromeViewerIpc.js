@@ -127,7 +127,7 @@ function registerMacChromeViewerIpc(
     for (const [viewer, shows] of openViewers) {
       if (shows.server === server && shows.sessionId === sessionId) {
         viewer.notice(
-          `${site} didn't load: in a tab the agent has used, pages on private or local addresses are blocked.`,
+          `${site} didn't load: in a tab the agent has used, pages on private network addresses are blocked.`,
         );
       }
     }

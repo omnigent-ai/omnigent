@@ -3,7 +3,7 @@
 // One agent step's guard on Mac Chrome: its grant, its deadline and its window. Every
 // DevTools command the step sends is checked against it just before it goes out
 // (macChromeCdp.js), so a step stops at its next side effect wherever it was waiting:
-// a DNS lookup, a tab's attach, the user's localhost dialog.
+// a DNS lookup, a tab's attach.
 
 const { AsyncLocalStorage } = require("node:async_hooks");
 
@@ -33,6 +33,7 @@ const UNCHECKED_METHODS = new Set([
   "Network.setBypassServiceWorker",
   "Network.setCacheDisabled",
   "Browser.setDownloadBehavior",
+  "Browser.setPermission",
   // What the agent's own guard does to a page: dismiss its dialog, stop its workers.
   "Page.handleJavaScriptDialog",
   "ServiceWorker.enable",

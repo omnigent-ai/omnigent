@@ -174,7 +174,7 @@ function macChromeConsentDialog(dialog) {
         // The page names its title, so the session's id is shown too: that is what's allowed.
         `${sessionTitle ? `"${sessionTitle}" (session ${sessionId})` : `Session ${sessionId}`} on ${server} wants its agent to browse in ` +
         "Omnigent's Chrome on this Mac, signed in as you on the sites you signed in to there. " +
-        "As in the app's own browser, it can open this Mac's localhost only when the session runs on this Mac or on a host you allowed, and never other private network addresses. A session you share with others always uses the app's own browser. You can change this from the session's Chrome browser tab menu.",
+        "It can open this Mac's localhost, whichever host the session runs on, but never other private network addresses. A session you share with others always uses the app's own browser. You can change this from the session's Chrome browser tab menu.",
     };
     const { response } = window
       ? await dialog.showMessageBox(window, options)
