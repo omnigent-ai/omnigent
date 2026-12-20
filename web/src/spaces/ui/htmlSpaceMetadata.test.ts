@@ -44,7 +44,19 @@ describe("htmlSpaceMetadata", () => {
     expect(() => writeHtmlSpaceId("<p>hi</p>", 'bad"id')).toThrow(/Invalid space ID/);
   });
 
-  it("preserves CRLF endings and handles HTML fragments without a head tag", () => {
+  it("preserves compact HTML, headless documents, CRLF endings, and fragments without synthetic whitespace", () => {
+    const compact = "<html><head><title>Compact</title></head><body>Hi</body></html>";
+    const compactWithId = writeHtmlSpaceId(compact, "sp_compact");
+    expect(readHtmlSpaceId(compactWithId)).toBe("sp_compact");
+    expect(htmlMatchesPublishedSpace(compact, compactWithId)).toBe(true);
+    // Real whitespace edits still register as modified.
+    expect(htmlMatchesPublishedSpace(compact.replace("Hi", "Hi "), compactWithId)).toBe(false);
+
+    const headless = "<html><body>No head</body></html>";
+    const headlessWithId = writeHtmlSpaceId(headless, "sp_headless");
+    expect(readHtmlSpaceId(headlessWithId)).toBe("sp_headless");
+    expect(htmlMatchesPublishedSpace(headless, headlessWithId)).toBe(true);
+
     const crlf = "<html>\r\n<head>\r\n  <title>CR</title>\r\n</head>\r\n<body>ok</body>\r\n</html>";
     const written = writeHtmlSpaceId(crlf, "space_1");
     expect(written).toContain(
@@ -56,6 +68,30 @@ describe("htmlSpaceMetadata", () => {
     const fragmentWithId = writeHtmlSpaceId(fragment, "frag_1");
     expect(readHtmlSpaceId(fragmentWithId)).toBe("frag_1");
     expect(htmlMatchesPublishedSpace(fragment, fragmentWithId)).toBe(true);
+  });
+
+  it("ignores inert meta-like text inside textarea and template elements", () => {
+    const html = [
+      "<!doctype html>",
+      "<html>",
+      "<body>",
+      '<textarea><meta name="omnigent-space-id" content="example"></textarea>',
+      '<template><meta name="omnigent-space-id" content="tmpl_id" /></template>',
+      "</body>",
+      "</html>",
+    ].join("\n");
+
+    expect(readHtmlSpaceId(html)).toBeNull();
+
+    const written = writeHtmlSpaceId(html, "sp_real");
+    expect(readHtmlSpaceId(written)).toBe("sp_real");
+    expect(written).toContain(
+      '<textarea><meta name="omnigent-space-id" content="example"></textarea>',
+    );
+    expect(written).toContain(
+      '<template><meta name="omnigent-space-id" content="tmpl_id" /></template>',
+    );
+    expect(htmlMatchesPublishedSpace(html, written)).toBe(true);
   });
 
   it("derives Space names from manifest, then title, then file stem", () => {

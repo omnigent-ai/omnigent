@@ -86,7 +86,7 @@ describe("promoteHtmlToSpace", () => {
       writeBack: async (updated) => {
         written.push(updated);
       },
-      isSourceUnchanged: () => true,
+      verifySourceUnchanged: async () => true,
       locatorKey: "session:s1:reports/q4.html",
       queryClient,
     });
@@ -186,7 +186,7 @@ describe("promoteHtmlToSpace", () => {
     expect(revBody?.collections).toBeUndefined();
   });
 
-  it("skips writing back if the source changed mid-flight and keeps a session fallback link", async () => {
+  it("skips writing back if the live source check fails, keeping a fallback scoped to the replaced inline ID", async () => {
     mockSpaceServer(({ method, path }) => {
       if (method === "POST" && path === "/v1/spaces") return [201, makeSpace({ id: "sp_stale" })];
       if (method === "POST" && path === "/v1/spaces/sp_stale/revisions")
@@ -200,10 +200,10 @@ describe("promoteHtmlToSpace", () => {
     const locatorKey = "session:s1:report.html";
 
     const result = await promoteHtmlToSpace({
-      html: "<html><body>v1</body></html>",
+      html: '<html><head><meta name="omnigent-space-id" content="sp_old" /></head><body>v1</body></html>',
       path: "report.html",
       writeBack,
-      isSourceUnchanged: () => false,
+      verifySourceUnchanged: async () => false,
       locatorKey,
       queryClient,
     });
@@ -211,9 +211,10 @@ describe("promoteHtmlToSpace", () => {
     expect(writeBack).not.toHaveBeenCalled();
     expect(result.wroteMeta).toBe(false);
     expect(result.writeBackSkippedReason).toBe("stale");
-    expect(getRememberedHtmlSpaceLink(locatorKey)).toBe("sp_stale");
+    expect(getRememberedHtmlSpaceLink(locatorKey, "sp_old")).toBe("sp_stale");
+    expect(getRememberedHtmlSpaceLink(locatorKey, "sp_other")).toBeNull();
     clearRememberedHtmlSpaceLink(locatorKey);
-    expect(getRememberedHtmlSpaceLink(locatorKey)).toBeNull();
+    expect(getRememberedHtmlSpaceLink(locatorKey, "sp_old")).toBeNull();
   });
 
   it("refuses updates when the viewer lacks publish permission", async () => {

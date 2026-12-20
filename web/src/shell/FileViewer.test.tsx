@@ -184,9 +184,13 @@ vi.mock("@/hooks/useComments", () => ({
   useDeleteComment: vi.fn(() => ({ mutate: vi.fn() })),
 }));
 
-vi.mock("@/hooks/useFileContent", () => ({
-  useFileContent: vi.fn(() => ({ data: { content: "", path: "file1.py" } })),
-}));
+vi.mock("@/hooks/useFileContent", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    useFileContent: vi.fn(() => ({ data: { content: "", path: "file1.py" } })),
+  };
+});
 
 vi.mock("@/hooks/useFileDiff", () => ({
   // Diff payload present (the diff view only renders once data has loaded).
@@ -4261,6 +4265,12 @@ describe("HTML Space promotion", () => {
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
+        if (method === "GET" && url.pathname.endsWith("/filesystem/metrics.html")) {
+          return new Response(
+            JSON.stringify({ path: "metrics.html", content: html, truncated: false }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
         return new Response(JSON.stringify({}), {
           status: 200,
           headers: { "Content-Type": "application/json" },
@@ -4286,7 +4296,86 @@ describe("HTML Space promotion", () => {
     expect(putBody.content).toContain('<meta name="omnigent-space-id" content="sp_metrics" />');
   });
 
-  it("shows Update Space, Open Space, and Share Space for a modified linked HTML file", async () => {
+  it("skips metadata write-back when the file on disk changed before write-back", async () => {
+    const cachedHtml = "<html><head><title>Metrics</title></head><body>v1</body></html>";
+    const newerDiskHtml =
+      "<html><head><title>Metrics</title></head><body>agent edit v2</body></html>";
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content: cachedHtml, path: "concurrent.html" },
+    } as ReturnType<typeof useFileContent>);
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+
+    const calls: { method: string; path: string }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        calls.push({ method, path: url.pathname });
+        if (method === "POST" && url.pathname === "/v1/spaces") {
+          return new Response(
+            JSON.stringify({
+              id: "sp_concurrent",
+              name: "Metrics",
+              owner_id: "alice@example.com",
+              viewer_id: "alice@example.com",
+              published_revision: null,
+              version: "v1",
+              permissions: { read: true, write_data: true, publish: true, manage: true },
+            }),
+            { status: 201, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_concurrent/revisions") {
+          return new Response(JSON.stringify({ id: "rev_1" }), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_concurrent/publish") {
+          return new Response(
+            JSON.stringify({
+              id: "sp_concurrent",
+              name: "Metrics",
+              owner_id: "alice@example.com",
+              viewer_id: "alice@example.com",
+              published_revision: "rev_1",
+              version: "v2",
+              permissions: { read: true, write_data: true, publish: true, manage: true },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "GET" && url.pathname.endsWith("/filesystem/concurrent.html")) {
+          return new Response(
+            JSON.stringify({ path: "concurrent.html", content: newerDiskHtml, truncated: false }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    render(
+      <CapabilitiesProvider info={spacesInfo}>
+        {viewerTree({ open: true, path: "concurrent.html" })}
+      </CapabilitiesProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Publish as Space" }));
+
+    await waitFor(() =>
+      expect(
+        calls.some((c) => c.method === "GET" && c.path.endsWith("/filesystem/concurrent.html")),
+      ).toBe(true),
+    );
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+  });
+
+  it("shows Update Space, Open Space, and Update and share for a modified linked HTML file", async () => {
     const localHtml =
       '<html><head><meta name="omnigent-space-id" content="sp_linked" /></head><body>v2</body></html>';
     const publishedHtml =
@@ -4340,7 +4429,7 @@ describe("HTML Space promotion", () => {
 
     expect(await screen.findByRole("button", { name: "Update Space" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open Space" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Share Space" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Update and share" })).toBeInTheDocument();
     fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
     expect(screen.getByRole("menuitem", { name: "Publish as new Space" })).toBeInTheDocument();
   });

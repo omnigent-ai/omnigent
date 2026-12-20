@@ -31,6 +31,12 @@ const PERMISSIVE_COLLECTION_SCHEMA: Record<string, unknown> = {
   additionalProperties: true,
 };
 
+export interface RememberedHtmlSpaceLink {
+  spaceId: string;
+  /** Inline `<meta name="omnigent-space-id">` present when this override was recorded. */
+  replacedMetaId: string | null;
+}
+
 export interface PromoteHtmlOptions {
   html: string;
   path: string;
@@ -40,8 +46,11 @@ export interface PromoteHtmlOptions {
   observedCollections?: readonly string[];
   /** Best-effort write-back of HTML carrying the Space ID meta tag; omitted for read-only files. */
   writeBack?: (updatedHtml: string) => Promise<void>;
-  /** Checked before writing back so a concurrent edit on disk is never overwritten. */
-  isSourceUnchanged?: () => boolean;
+  /**
+   * Re-reads the live source and checks current write eligibility right before writing back,
+   * so concurrent edits on disk or a file switch are never overwritten.
+   */
+  verifySourceUnchanged?: () => Promise<boolean>;
   /** Fallback key for read-only files where write-back is unavailable or fails. */
   locatorKey?: string;
   queryClient: QueryClient;
@@ -52,7 +61,7 @@ export interface PromoteHtmlResult {
   revisionId: string;
   created: boolean;
   wroteMeta: boolean;
-  writeBackSkippedReason?: "read_only" | "stale" | "failed";
+  writeBackSkippedReason?: "read_only" | "stale" | "failed" | "unreadable_meta";
 }
 
 function byteLength(text: string): number {
@@ -105,21 +114,45 @@ function buildFullRevision(
   };
 }
 
-/** Remembers a promoted Space ID for a read-only file within this browser session. */
-export function rememberHtmlSpaceLink(locatorKey: string, spaceId: string): void {
+/** Remembers a promoted Space ID for a file when write-back is unavailable or skipped. */
+export function rememberHtmlSpaceLink(
+  locatorKey: string,
+  spaceId: string,
+  replacedMetaId: string | null = null,
+): void {
   if (!locatorKey || !SPACE_ID_PATTERN.test(spaceId)) return;
+  const entry: RememberedHtmlSpaceLink = { spaceId, replacedMetaId };
   try {
-    sessionStorage.setItem(`${FALLBACK_LINK_STORAGE_PREFIX}${locatorKey}`, spaceId);
+    sessionStorage.setItem(`${FALLBACK_LINK_STORAGE_PREFIX}${locatorKey}`, JSON.stringify(entry));
   } catch {
     // Storage unavailable (private mode / quota).
   }
 }
 
-export function getRememberedHtmlSpaceLink(locatorKey: string): string | null {
+/** Reads the remembered Space ID override for `locatorKey` if it still matches `currentMetaId`. */
+export function getRememberedHtmlSpaceLink(
+  locatorKey: string,
+  currentMetaId: string | null = null,
+): string | null {
   if (!locatorKey) return null;
   try {
-    const value = sessionStorage.getItem(`${FALLBACK_LINK_STORAGE_PREFIX}${locatorKey}`);
-    return value && SPACE_ID_PATTERN.test(value) ? value : null;
+    const raw = sessionStorage.getItem(`${FALLBACK_LINK_STORAGE_PREFIX}${locatorKey}`);
+    if (!raw) return null;
+    if (SPACE_ID_PATTERN.test(raw)) {
+      return currentMetaId === null ? raw : null;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      typeof (parsed as RememberedHtmlSpaceLink).spaceId !== "string" ||
+      !SPACE_ID_PATTERN.test((parsed as RememberedHtmlSpaceLink).spaceId)
+    ) {
+      return null;
+    }
+    const entry = parsed as RememberedHtmlSpaceLink;
+    const replaced = typeof entry.replacedMetaId === "string" ? entry.replacedMetaId : null;
+    return replaced === currentMetaId ? entry.spaceId : null;
   } catch {
     return null;
   }
@@ -138,26 +171,43 @@ async function applyWriteBack(
   originalHtml: string,
   htmlWithMeta: string,
   spaceId: string,
-  options: Pick<PromoteHtmlOptions, "writeBack" | "isSourceUnchanged" | "locatorKey">,
-): Promise<{ wroteMeta: boolean; writeBackSkippedReason?: "read_only" | "stale" | "failed" }> {
-  if (readHtmlSpaceId(originalHtml) === spaceId) {
+  options: Pick<PromoteHtmlOptions, "writeBack" | "verifySourceUnchanged" | "locatorKey">,
+): Promise<{
+  wroteMeta: boolean;
+  writeBackSkippedReason?: "read_only" | "stale" | "failed" | "unreadable_meta";
+}> {
+  const originalMetaId = readHtmlSpaceId(originalHtml);
+  if (originalMetaId === spaceId) {
+    if (options.locatorKey) clearRememberedHtmlSpaceLink(options.locatorKey);
     return { wroteMeta: true };
   }
-  if (!options.writeBack) {
-    if (options.locatorKey) rememberHtmlSpaceLink(options.locatorKey, spaceId);
-    return { wroteMeta: false, writeBackSkippedReason: "read_only" };
+  const keepFallback = (reason: "read_only" | "stale" | "failed" | "unreadable_meta") => {
+    if (options.locatorKey) rememberHtmlSpaceLink(options.locatorKey, spaceId, originalMetaId);
+    return { wroteMeta: false, writeBackSkippedReason: reason };
+  };
+  if (readHtmlSpaceId(htmlWithMeta) !== spaceId) {
+    return keepFallback("unreadable_meta");
   }
-  if (options.isSourceUnchanged && !options.isSourceUnchanged()) {
-    if (options.locatorKey) rememberHtmlSpaceLink(options.locatorKey, spaceId);
-    return { wroteMeta: false, writeBackSkippedReason: "stale" };
+  if (!options.writeBack) {
+    return keepFallback("read_only");
+  }
+  if (options.verifySourceUnchanged) {
+    let unchanged: boolean;
+    try {
+      unchanged = await options.verifySourceUnchanged();
+    } catch {
+      unchanged = false;
+    }
+    if (!unchanged) {
+      return keepFallback("stale");
+    }
   }
   try {
     await options.writeBack(htmlWithMeta);
     if (options.locatorKey) clearRememberedHtmlSpaceLink(options.locatorKey);
     return { wroteMeta: true };
   } catch {
-    if (options.locatorKey) rememberHtmlSpaceLink(options.locatorKey, spaceId);
-    return { wroteMeta: false, writeBackSkippedReason: "failed" };
+    return keepFallback("failed");
   }
 }
 

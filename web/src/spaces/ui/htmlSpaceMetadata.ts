@@ -31,6 +31,21 @@ const NON_EXECUTABLE_SCRIPT_TYPES = new Set([
   "text/html",
 ]);
 
+// Elements whose inner text is raw text, RCDATA, or inert markup (never active document metadata).
+const OPAQUE_HTML_CONTAINERS = new Set([
+  "script",
+  "style",
+  "textarea",
+  "title",
+  "iframe",
+  "xmp",
+  "noembed",
+  "noframes",
+  "noscript",
+  "svg",
+  "math",
+]);
+
 const SDK_USAGE_PATTERN =
   /\bwindow\.omnigent\b|\bomnigent\.connect\s*\(|\bomnigent\.isOmnigentError\s*\(/;
 
@@ -77,8 +92,48 @@ export function readHtmlSpaceId(html: string): string | null {
   return null;
 }
 
-// Walks raw HTML outside comments, <script>, and <style> blocks so tag edits never touch code
-// strings or commented-out markup.
+function skipNestedTemplate(html: string, lower: string, startAfterOpen: number): number {
+  let depth = 1;
+  let cursor = startAfterOpen;
+  while (cursor < html.length && depth > 0) {
+    const next = html.indexOf("<", cursor);
+    if (next === -1) return html.length;
+    if (html.startsWith("<!--", next)) {
+      const end = html.indexOf("-->", next + 4);
+      cursor = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    const end = findTagClose(html, next);
+    if (end === -1) return html.length;
+    const raw = lower.slice(next, end + 1);
+    if (/^<\s*\/\s*template(?:\s|>|$)/.test(raw)) {
+      depth -= 1;
+    } else if (/^<\s*template(?:\s|\/|>)/.test(raw) && !raw.endsWith("/>")) {
+      depth += 1;
+    }
+    cursor = end + 1;
+  }
+  return cursor;
+}
+
+function findClosingTagEnd(html: string, lower: string, tagName: string, from: number): number {
+  const token = `</${tagName}`;
+  let searchFrom = from;
+  while (searchFrom < lower.length) {
+    const at = lower.indexOf(token, searchFrom);
+    if (at === -1) return html.length;
+    const afterName = lower[at + token.length];
+    if (afterName === undefined || afterName === ">" || afterName === "/" || /\s/.test(afterName)) {
+      const closeEnd = html.indexOf(">", at + token.length);
+      return closeEnd === -1 ? html.length : closeEnd + 1;
+    }
+    searchFrom = at + token.length;
+  }
+  return html.length;
+}
+
+// Walks raw HTML outside comments, RCDATA/raw-text blocks, and inert <template> subtrees so tag
+// edits never alter user text inside <textarea>, <title>, <script>, or <template>.
 function findRawHtmlTagRanges(
   html: string,
   matchTag: (tagName: string, rawTag: string) => boolean,
@@ -103,13 +158,16 @@ function findRawHtmlTagRanges(
       if (matchTag(tagName, rawTag)) {
         ranges.push({ start: open, end: end + 1, tagName });
       }
-      if ((tagName === "script" || tagName === "style") && !rawTag.endsWith("/>")) {
-        const closeToken = `</${tagName}`;
-        const closeAt = lower.indexOf(closeToken, end + 1);
-        if (closeAt === -1) break;
-        const closeEnd = html.indexOf(">", closeAt + closeToken.length);
-        index = closeEnd === -1 ? html.length : closeEnd + 1;
-        continue;
+      if (tagName === "plaintext") break;
+      if (!rawTag.endsWith("/>")) {
+        if (tagName === "template") {
+          index = skipNestedTemplate(html, lower, end + 1);
+          continue;
+        }
+        if (OPAQUE_HTML_CONTAINERS.has(tagName)) {
+          index = findClosingTagEnd(html, lower, tagName, end + 1);
+          continue;
+        }
       }
     }
     index = end + 1;
@@ -139,6 +197,20 @@ function isSpaceIdMetaTag(tagName: string, rawTag: string): boolean {
   );
 }
 
+function startsWithLineBreak(html: string, offset: number): boolean {
+  return html[offset] === "\n" || (html[offset] === "\r" && html[offset + 1] === "\n");
+}
+
+function insertAfterTag(html: string, offset: number, tag: string, eol: string): string {
+  // Compact single-line tags (`<head><title>…`) take the meta tag inline so removing it during
+  // comparison leaves no synthetic whitespace behind.
+  if (!startsWithLineBreak(html, offset)) {
+    return `${html.slice(0, offset)}${tag}${html.slice(offset)}`;
+  }
+  const indent = detectLineIndentAfter(html, offset);
+  return `${html.slice(0, offset)}${eol}${indent}${tag}${html.slice(offset)}`;
+}
+
 /**
  * Inserts or replaces `<meta name="omnigent-space-id" content="...">` in the HTML while keeping
  * existing formatting, doctype, and line endings intact.
@@ -160,17 +232,15 @@ export function writeHtmlSpaceId(html: string, spaceId: string): string {
   }
   const head = findRawHtmlTagRanges(html, (name) => name === "head")[0];
   if (head) {
-    const indent = detectLineIndentAfter(html, head.end);
-    return `${html.slice(0, head.end)}${eol}${indent}${tag}${html.slice(head.end)}`;
+    return insertAfterTag(html, head.end, tag, eol);
   }
   const htmlTag = findRawHtmlTagRanges(html, (name) => name === "html")[0];
   if (htmlTag) {
-    return `${html.slice(0, htmlTag.end)}${eol}<head>${eol}  ${tag}${eol}</head>${html.slice(htmlTag.end)}`;
+    return insertAfterTag(html, htmlTag.end, tag, eol);
   }
   const doctype = /^\s*<!doctype[^>]*>/i.exec(html);
   if (doctype) {
-    const after = doctype[0].length;
-    return `${html.slice(0, after)}${eol}${tag}${html.slice(after)}`;
+    return insertAfterTag(html, doctype[0].length, tag, eol);
   }
   return `${tag}${eol}${html}`;
 }
@@ -189,8 +259,7 @@ function removeTagOrItsLine(html: string, start: number, end: number): string {
   const afterOnLine = html.slice(end, lineEnd).replace(/\r$/, "");
   if (/^[ \t]*$/.test(beforeOnLine) && /^[ \t]*$/.test(afterOnLine)) {
     const cutEnd = nextNewline === -1 ? html.length : nextNewline + 1;
-    // If removing the first line would leave a leading blank or if there's no trailing newline,
-    // trim the preceding line break when at EOF.
+    // Trim the preceding line break when removing a standalone line at EOF.
     if (nextNewline === -1 && lineStart > 0) {
       const cutStart = html[lineStart - 2] === "\r" ? lineStart - 2 : lineStart - 1;
       return html.slice(0, cutStart);
@@ -294,7 +363,10 @@ export function readHtmlSpaceManifest(html: string): HtmlSpaceManifestResult {
     collectionScopes = {};
     for (const [name, scope] of Object.entries(parsed.collection_scopes)) {
       if (scope !== "shared" && scope !== "viewer") {
-        return { manifest: null, error: `Invalid collection scope for ${name}: ${String(scope)}` };
+        return {
+          manifest: null,
+          error: `Invalid collection scope for ${name}: ${String(scope)}`,
+        };
       }
       collectionScopes[name] = scope;
     }

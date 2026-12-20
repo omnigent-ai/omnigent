@@ -118,7 +118,13 @@ import {
   MOD_KEY,
 } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { downloadApiFile, downloadWorkspaceFile, useFileContent } from "@/hooks/useFileContent";
+import {
+  downloadApiFile,
+  downloadWorkspaceFile,
+  fetchFileContent,
+  useFileContent,
+} from "@/hooks/useFileContent";
+import { CONFLICT_CHECK_TIMEOUT_MS } from "./useEditorAutoSave";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useHostSshTarget } from "@/hooks/useHostSshTarget";
 import { useRepositoryContext } from "@/hooks/useRepositoryContext";
@@ -1757,9 +1763,28 @@ function FileViewerBody({
   const spacesEnabled = useSpacesEnabled();
   const writeHtmlFile = useWriteFileContent(conversationId);
   const canWriteBackHtml = !project && canEdit && !isEditorDirty && !isDeletedFile;
+  const canWriteBackHtmlRef = useRef(canWriteBackHtml);
+  canWriteBackHtmlRef.current = canWriteBackHtml;
   const writeHtmlBack = useCallback(
     (updatedHtml: string) => writeHtmlFile.mutateAsync({ path, content: updatedHtml }),
     [path, writeHtmlFile],
+  );
+  // Re-reads the live file before write-back so concurrent agent or editor edits are never clobbered.
+  const verifyHtmlSourceUnchanged = useCallback(
+    async (expectedHtml: string) => {
+      if (!canWriteBackHtmlRef.current) return false;
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), CONFLICT_CHECK_TIMEOUT_MS);
+      try {
+        const latest = await fetchFileContent(conversationId, path, controller.signal);
+        return canWriteBackHtmlRef.current && !latest.truncated && latest.content === expectedHtml;
+      } catch {
+        return false;
+      } finally {
+        window.clearTimeout(timer);
+      }
+    },
+    [conversationId, path],
   );
   const htmlSpace = useHtmlSpacePromotion({
     enabled:
@@ -1774,6 +1799,7 @@ function FileViewerBody({
       ? `project:${project.projectId}:${project.file.id}`
       : `session:${conversationId}:${path}`,
     writeBack: canWriteBackHtml ? writeHtmlBack : undefined,
+    verifySourceUnchanged: canWriteBackHtml ? verifyHtmlSourceUnchanged : undefined,
   });
   // Keep cited chart and large Markdown source for the visit so clearing the
   // citation cannot drop unsaved edits by returning to Preview.
@@ -2242,11 +2268,14 @@ function FileViewerBody({
           onSelect: htmlSpace.openLinked,
         });
         if (htmlSpace.linkedSpace.permissions.manage && htmlSpace.canShare) {
+          const updateFirst = htmlSpace.hasUnpublishedChanges;
           toolbarActions.push({
             key: "space-share",
-            label: "Share Space",
-            tooltip: `Share “${htmlSpace.linkedSpace.name}”`,
-            textLabel: labelledActions ? "Share" : undefined,
+            label: updateFirst ? "Update and share" : "Share Space",
+            tooltip: updateFirst
+              ? `Update “${htmlSpace.linkedSpace.name}” and share`
+              : `Share “${htmlSpace.linkedSpace.name}”`,
+            textLabel: labelledActions ? (updateFirst ? "Update and share" : "Share") : undefined,
             icon: <UserPlusIcon className="size-4" />,
             disabled: htmlSpace.busy,
             onSelect: () => void htmlSpace.share(),

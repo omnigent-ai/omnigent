@@ -33,6 +33,17 @@ const PLACEHOLDER_SPACE: Space = {
   permissions: { read: false, write_data: false, publish: false, manage: false },
 };
 
+interface ActionSnapshot {
+  enabled: boolean;
+  html: string;
+  path: string;
+  locatorKey: string;
+  linkedSpace: Space | null;
+  observedCollections: string[];
+  writeBack?: (updatedHtml: string) => Promise<void>;
+  verifySourceUnchanged?: (expectedHtml: string) => Promise<boolean>;
+}
+
 export interface UseHtmlSpacePromotionOptions {
   /** Active only when Spaces are enabled and a non-truncated HTML file is loaded. */
   enabled: boolean;
@@ -42,6 +53,11 @@ export interface UseHtmlSpacePromotionOptions {
   locatorKey: string;
   /** Writes updated HTML (with the Space ID meta tag) back when the file is writable. */
   writeBack?: (updatedHtml: string) => Promise<void>;
+  /**
+   * Re-reads the live source file and rechecks current write eligibility right before write-back.
+   * When omitted, write-back still checks that React's cached file and locator are unchanged.
+   */
+  verifySourceUnchanged?: (expectedHtml: string) => Promise<boolean>;
 }
 
 export interface HtmlSpacePromotionState {
@@ -74,6 +90,7 @@ export function useHtmlSpacePromotion({
   path,
   locatorKey,
   writeBack,
+  verifySourceUnchanged,
 }: UseHtmlSpacePromotionOptions): HtmlSpacePromotionState {
   const queryClient = useQueryClient();
   const info = useServerInfo();
@@ -85,27 +102,24 @@ export function useHtmlSpacePromotion({
     [enabled, html],
   );
   const [rememberedSpaceId, setRememberedSpaceId] = useState<string | null>(() =>
-    getRememberedHtmlSpaceLink(locatorKey),
+    getRememberedHtmlSpaceLink(locatorKey, metaSpaceId),
   );
   useEffect(() => {
-    setRememberedSpaceId(getRememberedHtmlSpaceLink(locatorKey));
-  }, [locatorKey]);
+    setRememberedSpaceId(getRememberedHtmlSpaceLink(locatorKey, metaSpaceId));
+  }, [locatorKey, metaSpaceId]);
 
-  const effectiveSpaceId = enabled ? (metaSpaceId ?? rememberedSpaceId) : null;
+  // An explicit local override (for example "Publish as new Space" on a read-only file) takes
+  // precedence over the inline meta ID it replaced, and invalidates if that inline ID changes.
+  const effectiveSpaceId = enabled ? (rememberedSpaceId ?? metaSpaceId) : null;
   const spaceQuery = useSpace(effectiveSpaceId);
 
   // Drop a stale session-fallback link when the server says that Space is gone or inaccessible.
   useEffect(() => {
-    if (
-      !metaSpaceId &&
-      rememberedSpaceId &&
-      spaceQuery.isError &&
-      isSpaceUnavailable(spaceQuery.error)
-    ) {
+    if (rememberedSpaceId && spaceQuery.isError && isSpaceUnavailable(spaceQuery.error)) {
       clearRememberedHtmlSpaceLink(locatorKey);
       setRememberedSpaceId(null);
     }
-  }, [locatorKey, metaSpaceId, rememberedSpaceId, spaceQuery.error, spaceQuery.isError]);
+  }, [locatorKey, rememberedSpaceId, spaceQuery.error, spaceQuery.isError]);
 
   const linkedSpace =
     effectiveSpaceId !== null && spaceQuery.data?.id === effectiveSpaceId ? spaceQuery.data : null;
@@ -153,30 +167,72 @@ export function useHtmlSpacePromotion({
     }
   }, []);
 
-  const latestRef = useRef({ html, path, locatorKey, writeBack, linkedSpace });
-  latestRef.current = { html, path, locatorKey, writeBack, linkedSpace };
+  const latestRef = useRef({
+    enabled,
+    html,
+    path,
+    locatorKey,
+    writeBack,
+    verifySourceUnchanged,
+    linkedSpace,
+  });
+  latestRef.current = {
+    enabled,
+    html,
+    path,
+    locatorKey,
+    writeBack,
+    verifySourceUnchanged,
+    linkedSpace,
+  };
 
-  const runPromotion = useCallback(
-    async (targetSpace?: Space, options?: { openShare?: boolean }): Promise<Space | null> => {
-      if (busyRef.current) return null;
-      const snapshot = latestRef.current;
-      if (snapshot.html === null) return null;
-      busyRef.current = true;
-      setBusy(true);
+  const captureSnapshot = useCallback((): ActionSnapshot | null => {
+    const current = latestRef.current;
+    if (!current.enabled || current.html === null) return null;
+    return {
+      enabled: current.enabled,
+      html: current.html,
+      path: current.path,
+      locatorKey: current.locatorKey,
+      linkedSpace: current.linkedSpace,
+      observedCollections: [...observedCollectionsRef.current],
+      writeBack: current.writeBack,
+      verifySourceUnchanged: current.verifySourceUnchanged,
+    };
+  }, []);
+
+  const executePromotion = useCallback(
+    async (
+      snapshot: ActionSnapshot,
+      targetSpace?: Space,
+      options?: { openShare?: boolean },
+    ): Promise<Space | null> => {
       try {
         const result = await promoteHtmlToSpace({
           html: snapshot.html,
           path: snapshot.path,
           targetSpace,
-          observedCollections: [...observedCollectionsRef.current],
+          observedCollections: snapshot.observedCollections,
           writeBack: snapshot.writeBack,
-          isSourceUnchanged: () =>
-            latestRef.current.locatorKey === snapshot.locatorKey &&
-            latestRef.current.html === snapshot.html,
+          verifySourceUnchanged: async () => {
+            if (
+              !latestRef.current.enabled ||
+              latestRef.current.locatorKey !== snapshot.locatorKey ||
+              latestRef.current.html !== snapshot.html ||
+              !latestRef.current.writeBack
+            ) {
+              return false;
+            }
+            if (snapshot.verifySourceUnchanged) {
+              return snapshot.verifySourceUnchanged(snapshot.html);
+            }
+            return true;
+          },
           locatorKey: snapshot.locatorKey,
           queryClient,
         });
-        const stillSameFile = latestRef.current.locatorKey === snapshot.locatorKey;
+        const stillSameFile =
+          latestRef.current.enabled && latestRef.current.locatorKey === snapshot.locatorKey;
         if (stillSameFile) {
           if (!result.wroteMeta) {
             setRememberedSpaceId(result.space.id);
@@ -202,54 +258,78 @@ export function useHtmlSpacePromotion({
           `Couldn’t ${targetSpace ? "update" : "publish"} Space: ${spaceErrorMessage(error)}`,
         );
         return null;
-      } finally {
-        busyRef.current = false;
-        setBusy(false);
       }
     },
     [openSpace, queryClient],
   );
 
+  const runExclusive = useCallback(async <T>(work: () => Promise<T>, fallback: T): Promise<T> => {
+    if (busyRef.current) return fallback;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      return await work();
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }, []);
+
   const publishNew = useCallback(
-    (options?: { openShare?: boolean }) => runPromotion(undefined, options),
-    [runPromotion],
+    (options?: { openShare?: boolean }) =>
+      runExclusive(async () => {
+        const snapshot = captureSnapshot();
+        if (!snapshot) return null;
+        return executePromotion(snapshot, undefined, options);
+      }, null),
+    [captureSnapshot, executePromotion, runExclusive],
   );
 
   const updateLinked = useCallback(
-    (options?: { openShare?: boolean }) => {
-      const target = latestRef.current.linkedSpace;
-      if (!target) return Promise.resolve(null);
-      return runPromotion(target, options);
-    },
-    [runPromotion],
+    (options?: { openShare?: boolean }) =>
+      runExclusive(async () => {
+        const snapshot = captureSnapshot();
+        if (!snapshot?.linkedSpace) return null;
+        return executePromotion(snapshot, snapshot.linkedSpace, options);
+      }, null),
+    [captureSnapshot, executePromotion, runExclusive],
   );
 
-  const share = useCallback(async () => {
-    if (busyRef.current) return;
-    const target = latestRef.current.linkedSpace;
-    const currentHtml = latestRef.current.html;
-    if (target && target.permissions.manage) {
-      let needsUpdate = !target.published_revision;
-      if (!needsUpdate && target.published_revision && currentHtml !== null) {
-        try {
-          const published = await queryClient.ensureQueryData(
-            spaceContentQuery(target, target.published_revision),
-          );
-          needsUpdate = !htmlMatchesPublishedSpace(currentHtml, published.html);
-        } catch {
-          needsUpdate = false;
+  const share = useCallback(
+    () =>
+      runExclusive(async () => {
+        // Bind the file snapshot and target Space together before any await so switching files
+        // during a cold published-content read can never publish another file to this Space.
+        const snapshot = captureSnapshot();
+        if (!snapshot) return;
+        const target = snapshot.linkedSpace;
+        if (target && target.permissions.manage) {
+          let needsUpdate = !target.published_revision;
+          if (!needsUpdate && target.published_revision) {
+            try {
+              const published = await queryClient.ensureQueryData(
+                spaceContentQuery(target, target.published_revision),
+              );
+              needsUpdate = !htmlMatchesPublishedSpace(snapshot.html, published.html);
+            } catch {
+              needsUpdate = false;
+            }
+          }
+          if (!latestRef.current.enabled || latestRef.current.locatorKey !== snapshot.locatorKey) {
+            return;
+          }
+          if (needsUpdate && target.permissions.publish) {
+            await executePromotion(snapshot, target, { openShare: true });
+            return;
+          }
+          setShareTarget(target);
+          setShareOpen(true);
+          return;
         }
-      }
-      if (needsUpdate && target.permissions.publish) {
-        await runPromotion(target, { openShare: true });
-        return;
-      }
-      setShareTarget(target);
-      setShareOpen(true);
-      return;
-    }
-    await runPromotion(undefined, { openShare: true });
-  }, [queryClient, runPromotion]);
+        await executePromotion(snapshot, undefined, { openShare: true });
+      }, undefined),
+    [captureSnapshot, executePromotion, queryClient, runExclusive],
+  );
 
   const openLinked = useCallback(() => {
     const target = latestRef.current.linkedSpace;
