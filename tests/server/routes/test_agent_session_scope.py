@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -22,6 +21,7 @@ from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes import _agent_origin
+from omnigent.server.routes._sessions.helpers import SessionLiveness
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -165,7 +165,7 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_its_sta
 
     def offline(session_ids):
         probed.extend(session_ids)
-        return {key: SimpleNamespace(runner_online=False, host_online=None) for key in session_ids}
+        return {key: SessionLiveness(runner_online=False, host_online=None) for key in session_ids}
 
     async def settle_with_offline_runners(rows, **kwargs):
         await settle(rows, **{**kwargs, "liveness_lookup": offline})
