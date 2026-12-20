@@ -129,6 +129,18 @@ class StreamEmptyTest(ImportPatchTestCase):
         assert done["failures"] == []
         assert store.conversations == {}
 
+    def test_host_frame_with_no_items_is_skipped_not_stored(self) -> None:
+        sessions = {
+            "good-1": local_session("good-1"),
+            "blank-1": local_session("blank-1", items=0),
+        }
+        response, store, _pair = self._run(sessions)
+        done = ndjson(response)[-1]
+        assert (done["imported"], done["failed"], done["skipped"]) == (1, 0, 1)
+        assert [f["external_session_id"] for f in done["skipped_sessions"]] == ["blank-1"]
+        assert done["skipped_sessions"][0]["code"] == "session_empty"
+        assert len(store.conversations) == 1
+
     def test_buffered_endpoint_reports_skipped_sessions(self) -> None:
         response, _store, _pair = self._run(self._sessions(), buffered=True)
         body = response.json()

@@ -1640,6 +1640,15 @@ def create_imports_router(
                     else ImportErrorCode.SESSION_UNREADABLE,
                 )
                 return None
+            if not raw_items:
+                # The resume check relies on every import writing at least one item.
+                _skip(
+                    external_session_id,
+                    source,
+                    "This session has no messages to import.",
+                    ImportErrorCode.SESSION_EMPTY,
+                )
+                return None
             # The guard above rejected None and anything outside valid_sources
             # (get_args(ImportSource), which excludes "all"), so this is a concrete
             # harness — narrow off the request's ImportSource | "all".
