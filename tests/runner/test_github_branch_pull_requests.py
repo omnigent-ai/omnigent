@@ -7,6 +7,7 @@ the host check and the token lookup run as they really do.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -17,6 +18,7 @@ import pytest
 from omnigent.runner import github_resource as github
 from omnigent.runner import github_search
 from omnigent.runner.pull_request_errors import PullRequestError
+from omnigent.util.gh_env import gh_subprocess_env
 
 REPOSITORY = "example-org/example-repo"
 GHES = "code.example.com"
@@ -575,7 +577,8 @@ def test_without_a_readable_saved_account_the_list_runs_as_ghs_active_one(
         assert list_env is not None
         assert [name for name in _AMBIENT_TOKENS if name in list_env] == []
     else:
-        assert fake.envs == [None] * len(gh_commands)
+        # No token is added: gh gets the caller's own environment and a session-bus address.
+        assert fake.envs == [gh_subprocess_env(os.environ)] * len(gh_commands)
 
 
 @pytest.mark.parametrize("failure", ["exit", "not-json"])

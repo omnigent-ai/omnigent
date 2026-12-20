@@ -7,6 +7,7 @@ request ``gh api`` is given run as they really do.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from omnigent.runner import github_native_stack
 from omnigent.runner import github_resource as github
 from omnigent.runner.pull_request_errors import PullRequestError
 from omnigent.runner.session_prs import PullRequestRef
+from omnigent.util.gh_env import gh_subprocess_env
 
 REPOSITORY = "example-org/example-repo"
 PR_URL = f"https://github.com/{REPOSITORY}/pull/2"
@@ -834,4 +836,5 @@ def test_with_no_saved_account_the_read_runs_as_ghs_active_one(fake: FakeGraphQL
     _read()
 
     assert [call[0] for call in fake.calls] == ["api"]
-    assert fake.envs == [None]
+    # No token is added: gh gets the caller's own environment and a session-bus address.
+    assert fake.envs == [gh_subprocess_env(os.environ)]
