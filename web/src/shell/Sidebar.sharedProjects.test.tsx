@@ -344,6 +344,7 @@ it("updates off-window role summaries through the existing session watch", async
     }
   });
   expect(within(folder).queryByText(row.title)).toBeNull();
+  const watchMessageCount = socket.sent.length;
   act(() =>
     socket.emit({
       type: "changed",
@@ -352,8 +353,10 @@ it("updates off-window role summaries through the existing session watch", async
   );
   const waiting = await within(folder).findByText(row.title);
   expect(within(waiting.closest("li")!).getByText("Needs response")).toBeVisible();
+  expect(socket.sent).toHaveLength(watchMessageCount);
   act(() => socket.emit({ type: "changed", items: [row] }));
   await waitFor(() => expect(within(folder).queryByText(row.title)).toBeNull());
+  expect(socket.sent).toHaveLength(watchMessageCount);
   expect(sharing.requests).toEqual(before);
   expect(sharing.requests.some((path) => path.startsWith(`/v1/sessions/${row.id}`))).toBe(false);
   expect(sharing.identityRequests).toHaveLength(1);

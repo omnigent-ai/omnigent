@@ -178,7 +178,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     });
   }, []);
   const summarySessionIds = useMemo(
-    () => [...new Set([...summaryWatches.values()].flat())],
+    () => [...new Set([...summaryWatches.values()].flat())].sort(),
     [summaryWatches],
   );
   const rawMineRows = useMemo(() => mine.data?.pages.flatMap((p) => p.data) ?? [], [mine.data]);

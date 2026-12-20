@@ -272,16 +272,22 @@ export function useSidebarSharedTeamSessions(
   const registerSummarySessions = useContext(SidebarDataContext)?.registerSummarySessions;
   const watchKey = useId();
   const canWatch = canRead && !roster.isError;
-  const watchedIds = useMemo(
-    () =>
-      canWatch
-        ? (roster.data?.data ?? [])
+  const watchedIdsKey = canWatch
+    ? [
+        ...new Set(
+          (roster.data?.data ?? [])
             .slice(0, 100)
             .flatMap((role) =>
               !role.retired && role.active_session ? [role.active_session.id] : [],
-            )
-        : [],
-    [canWatch, roster.data],
+            ),
+        ),
+      ]
+        .sort()
+        .join(",")
+    : "";
+  const watchedIds = useMemo(
+    () => (watchedIdsKey ? watchedIdsKey.split(",") : []),
+    [watchedIdsKey],
   );
   useEffect(() => {
     if (!watchedIds.length) return;
