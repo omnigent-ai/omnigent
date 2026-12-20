@@ -78,10 +78,21 @@ it("leaves room for the iPhone menu below the selection and passes the selected 
   expect(window.getSelection()!.isCollapsed).toBe(true);
 });
 
-it("moves above the selection when the visible viewport shrinks past its end", () => {
+it("switches to the roomier side as the selection scrolls even when both sides fit", () => {
+  const rect = new DOMRect(26, 441, 386, 49);
+  renderTouchSelection(rect);
+  const row = screen.getByRole("button", { name: "Reply" }).parentElement!;
+  expect(parseFloat(row.style.top) + 44).toBeLessThan(rect.top - 59);
+
+  rect.y = 280;
+  fireEvent.scroll(document);
+  expect(parseFloat(row.style.top)).toBeGreaterThan(rect.bottom + 59);
+});
+
+it("moves above the selection when the visible viewport shrinks", () => {
   const viewport = Object.assign(new EventTarget(), { offsetTop: 40, height: 760 });
   vi.stubGlobal("visualViewport", viewport);
-  const rect = new DOMRect(10, 420, 280, 170);
+  const rect = new DOMRect(10, 320, 280, 170);
   renderTouchSelection(rect);
   const row = screen.getByRole("button", { name: "Reply" }).parentElement!;
   expect(parseFloat(row.style.top)).toBeGreaterThan(rect.bottom);

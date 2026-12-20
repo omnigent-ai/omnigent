@@ -127,13 +127,18 @@ function visibleViewport() {
 
 function touchPopupTop(top: number, bottom: number, height: number) {
   const { start, end } = visibleViewport();
-  const below = bottom + TOUCH_MENU_CLEARANCE_PX;
-  if (below + height <= end - VIEWPORT_MARGIN_PX) return below;
-  const above = top - TOUCH_MENU_CLEARANCE_PX - height;
-  if (above >= start + VIEWPORT_MARGIN_PX) return above;
+  const spaceAbove = top - start;
+  const spaceBelow = end - bottom;
+  const required = TOUCH_MENU_CLEARANCE_PX + height + VIEWPORT_MARGIN_PX;
+  if (Math.max(spaceAbove, spaceBelow) < required) {
+    // A long selection can span the viewport. Stay between its two handles.
+    return (start + end - height) / 2;
+  }
 
-  // A long selection can span the viewport. Stay between its two handles.
-  return (start + end - height) / 2;
+  // The native menu often opens on the side with more room.
+  return spaceAbove > spaceBelow
+    ? top - TOUCH_MENU_CLEARANCE_PX - height
+    : bottom + TOUCH_MENU_CLEARANCE_PX;
 }
 
 // Prevent the mousedown from clearing the selection before it is read.
