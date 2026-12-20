@@ -11,11 +11,11 @@ import {
   factoryFilesUnsupported,
   factoryKeys,
   listTicketEvents,
+  TICKET_EVENTS_PAGE_SIZE,
   type Ticket,
   type TicketEvent,
-  type Page,
 } from "@/lib/factoryApi";
-import { readActivityPage, type ActivityData } from "./ticketActivityPages";
+import { readActivityPage, type ActivityData, type ActivityPage } from "./ticketActivityPages";
 import { useTicketActivityPush } from "./useTicketActivityPush";
 import { ticketFinalResultKey } from "@/lib/factoryTicketResults";
 
@@ -39,11 +39,13 @@ interface WindowParam {
   since?: number;
   before?: number;
 }
-type WindowPage = Page<TicketEvent> & {
+type WindowPage = ActivityPage & {
   newestFirst: boolean;
   trusted: boolean;
   atNewest: boolean;
   newerCursor?: string | null;
+  sinceSupported?: boolean;
+  legacyRefresh?: boolean;
 };
 type WindowData = InfiniteData<WindowPage, WindowParam>;
 const JUMP_CONTEXT = 3;
@@ -76,7 +78,8 @@ function cachedWindowKey(
   target: number | null,
 ) {
   const key = windowKey(projectId, ticketId, loadsOlder, target);
-  if (client.getQueryState(key) || target === null) return key;
+  const exact = client.getQueryData<WindowData>(key);
+  if (exact?.pages.every((page) => page.trusted) || target === null) return key;
   return (
     client
       .getQueryCache()
@@ -167,13 +170,53 @@ export function useFactoryTicketActivity(
       const index = windowPageIndex(cachedWindow, pageParam);
       const cachedPage = index >= 0 ? cachedWindow?.pages[index] : undefined;
       if (cachedPage && cachedWindow) {
-        if (index !== cachedWindow.pages.length - 1 || !cachedPage.atNewest) return cachedPage;
+        if (!cachedPage.trusted || index !== cachedWindow.pages.length - 1 || !cachedPage.atNewest)
+          return cachedPage;
         const boundary = cachedWindow.pages.reduce(
           (highest, page) =>
             page.data.reduce((position, event) => Math.max(position, event.position), highest),
           -1,
         );
+        const recoverLegacy = async (): Promise<WindowPage> => {
+          const after = loadsOlder ? null : (pageParam.after ?? null);
+          const recovered = await readActivityPage({
+            cached: {
+              pages: [
+                {
+                  ...cachedPage,
+                  data: loadsOlder ? [...cachedPage.data].reverse() : cachedPage.data,
+                  next_cursor: null,
+                },
+              ],
+              pageParams: [after],
+            },
+            pageParam: after,
+            loadsOlder,
+            readPage: (cursor) => listTicketEvents(projectId, ticketId, cursor, loadsOlder),
+          });
+          const existing = new Set(cachedPage.data.map((event) => event.position));
+          return {
+            ...cachedPage,
+            ...recovered,
+            data: recovered.data
+              .filter((event) => event.position > boundary || existing.has(event.position))
+              .sort((left, right) => left.position - right.position),
+            next_cursor: cachedPage.next_cursor,
+            newerCursor: cachedPage.newerCursor,
+            legacyRefresh: true,
+          };
+        };
+        if (
+          cachedPage.legacyRefresh ||
+          (!incremental && !cachedWindow.pages.some((page) => page.sinceSupported))
+        )
+          return recoverLegacy();
         const fresh = await listTicketEvents(projectId, ticketId, null, false, boundary);
+        if (
+          fresh.data.some((event) => event.position <= boundary) ||
+          (fresh.data.length === 0 && fresh.next_cursor !== null)
+        )
+          return recoverLegacy();
         const merged = new Map(cachedPage.data.map((event) => [event.position, event]));
         for (const event of fresh.data)
           if (event.position > boundary) merged.set(event.position, event);
@@ -199,10 +242,14 @@ export function useFactoryTicketActivity(
         ...page,
         data,
         newestFirst: pageParam.newestFirst,
+        sinceSupported:
+          pageParam.since !== undefined &&
+          page.data.length > 0 &&
+          page.data.every((event) => event.position > pageParam.since!),
         atNewest: pageParam.newestFirst
           ? (lastPosition !== undefined && (data.at(-1)?.position ?? -1) >= lastPosition) ||
             (push.position !== null && (data.at(-1)?.position ?? -1) >= push.position)
-          : page.next_cursor === null,
+          : pageParam.before === undefined && page.next_cursor === null,
         trusted: pageParam.initial
           ? target !== null && containsTarget(data, target)
           : data.every(
@@ -232,7 +279,15 @@ export function useFactoryTicketActivity(
         return page.next_cursor && page.next_cursor !== param.after
           ? { newestFirst: true, after: page.next_cursor }
           : undefined;
-      return { newestFirst: true, before: page.data[0].position };
+      const before = page.data[0].position;
+      return loadsOlder
+        ? { newestFirst: true, before }
+        : {
+            newestFirst: false,
+            before,
+            since:
+              before > TICKET_EVENTS_PAGE_SIZE ? before - TICKET_EVENTS_PAGE_SIZE - 1 : undefined,
+          };
     },
     enabled: info !== "loading" && !push.removed && needsWindow,
     staleTime: Infinity,

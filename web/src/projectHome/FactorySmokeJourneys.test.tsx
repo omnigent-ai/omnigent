@@ -184,7 +184,10 @@ function serve({
     eventPageSize: 50,
     eventQueries: [] as URLSearchParams[],
     eventGate: null as Promise<void> | null,
+    eventGateAfter: undefined as string | undefined,
     ignoreBeforePosition: false,
+    ignoreSincePosition: false,
+    ignoreNewestFirst: false,
     repeatEventCursor: false,
     eventStatus: null as number | null,
     outputs: [] as { url: string }[],
@@ -377,12 +380,16 @@ function serve({
     if (path === `${TICKET}/events`) {
       const params = requestUrl.searchParams;
       state.eventQueries.push(new URLSearchParams(params));
-      if (state.eventGate) await state.eventGate;
+      if (
+        state.eventGate &&
+        (state.eventGateAfter === undefined || params.get("after") === state.eventGateAfter)
+      )
+        await state.eventGate;
       if (state.eventStatus !== null)
         return json({ detail: "Activity unavailable" }, state.eventStatus);
-      const descending = params.get("newest_first") === "true";
+      const descending = !state.ignoreNewestFirst && params.get("newest_first") === "true";
       const after = params.get("after");
-      const since = params.get("since_position");
+      const since = state.ignoreSincePosition ? null : params.get("since_position");
       const before = state.ignoreBeforePosition ? null : params.get("before_position");
       const events = state.events.filter(
         (entry) =>
@@ -1575,6 +1582,7 @@ it.each([true, false])(
       comment(position, `Update ${position}`),
     );
     server.ticket.last_position = 240;
+    server.eventStatus = 403;
     let release!: () => void;
     server.eventGate = new Promise<void>((resolve) => {
       release = resolve;
@@ -1599,13 +1607,15 @@ it.each([true, false])(
         .map((entry) => Number(entry.dataset.ticketEventPosition));
     const current = (position: number) =>
       document.querySelector(`[data-ticket-event-position="${position}"]`);
-    await waitFor(() => expect(current(100)).toHaveAttribute("aria-current", "true"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load activity.");
     expect(screen.queryByRole("status", { name: "Loading activity" })).toBeNull();
+    server.eventStatus = null;
     fireEvent.click(screen.getByRole("button", { name: "Event 101" }));
     await waitFor(() => expect(current(101)).toHaveAttribute("aria-current", "true"));
-    expect(server.eventQueries).toHaveLength(1);
+    expect(server.eventQueries).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "Event 100" }));
     await waitFor(() => expect(current(100)).toHaveAttribute("aria-current", "true"));
+    expect(server.eventQueries).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
     await waitFor(() => expect(positions()).toHaveLength(100));
     server.eventStatus = 403;
@@ -1617,19 +1627,19 @@ it.each([true, false])(
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(positions()).toHaveLength(150));
     expect(server.seen).toBe(-1);
-    const first = newestFirst ? 4 : 47;
+    const first = newestFirst ? 5 : 48;
     expect(positions()).toEqual(Array.from({ length: 150 }, (_, index) => first + index));
-    expect(server.eventQueries.slice(1).map((params) => Object.fromEntries(params))).toEqual(
+    expect(server.eventQueries.slice(2).map((params) => Object.fromEntries(params))).toEqual(
       newestFirst
         ? [
-            { limit: "50", newest_first: "true", after: "54" },
-            { limit: "50", since_position: "103" },
-            { limit: "50", since_position: "103" },
+            { limit: "50", newest_first: "true", after: "55" },
+            { limit: "50", since_position: "104" },
+            { limit: "50", since_position: "104" },
           ]
         : [
-            { limit: "50", newest_first: "true", before_position: "97" },
-            { limit: "50", after: "146" },
-            { limit: "50", after: "146" },
+            { limit: "50", since_position: "47", before_position: "98" },
+            { limit: "50", after: "147" },
+            { limit: "50", after: "147" },
           ],
     );
     fireEvent.click(screen.getByRole("button", { name: "Clear event link" }));
@@ -1638,17 +1648,78 @@ it.each([true, false])(
         Array.from({ length: 50 }, (_, index) => (newestFirst ? 191 : 0) + index),
       ),
     );
-    expect(server.eventQueries).toHaveLength(5);
+    expect(server.eventQueries).toHaveLength(6);
     await waitFor(() => expect(server.seen).toBe(newestFirst ? 240 : 49));
     fireEvent.click(screen.getByRole("button", { name: `Event ${loadedPosition}` }));
     await waitFor(() => expect(current(loadedPosition)).toHaveAttribute("aria-current", "true"));
-    expect(server.eventQueries).toHaveLength(5);
+    expect(server.eventQueries).toHaveLength(6);
   },
 );
 
-it.each([true, false])(
-  "catches up an exhausted event window through push and local comments (newest first: %s)",
-  async (newestFirst) => {
+it.each([
+  { newestFirst: true, legacy: false, refreshOnly: false },
+  { newestFirst: false, legacy: false, refreshOnly: false },
+  { newestFirst: false, legacy: true, refreshOnly: false },
+  { newestFirst: false, legacy: true, refreshOnly: true },
+])(
+  "catches up an exhausted event window through push and local comments (newest first: $newestFirst, legacy: $legacy, ignores refresh only: $refreshOnly)",
+  async ({ newestFirst, legacy, refreshOnly }) => {
+    if (legacy) {
+      const server = serve();
+      server.ignoreSincePosition = !refreshOnly;
+      server.ignoreBeforePosition = true;
+      server.ignoreNewestFirst = true;
+      server.events = Array.from({ length: 120 }, (_, position) =>
+        comment(position, `Update ${position}`),
+      );
+      server.ticket.last_position = 119;
+      mount(<TicketView />, `?ticket=${TICKET_ID}&event=10`, {
+        ...INFO,
+        factory_ticket_events_newest_first: false,
+      });
+      await screen.findByText(refreshOnly ? "Update 56" : "Update 49");
+      fireEvent.click(screen.getByRole("button", { name: "Load more activity" }));
+      await screen.findByText(refreshOnly ? "Update 106" : "Update 99");
+      fireEvent.click(screen.getByRole("button", { name: "Load more activity" }));
+      await screen.findByText("Update 119");
+      server.ignoreSincePosition = true;
+      const beforeRefresh = server.eventQueries.length;
+      fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+        target: { value: "Local comment after legacy history" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+      await waitFor(() =>
+        expect(document.querySelector('[data-ticket-event-position="120"]')).toHaveTextContent(
+          "Local comment after legacy history",
+        ),
+      );
+      expect(
+        server.eventQueries.slice(beforeRefresh).map((params) => Object.fromEntries(params)),
+      ).toEqual(
+        refreshOnly
+          ? [
+              { limit: "50", since_position: "119" },
+              { after: "106", limit: "50" },
+            ]
+          : [{ after: "99", limit: "50" }],
+      );
+      expect(
+        screen
+          .getAllByTestId("factory-ticket-event")
+          .map((entry) => Number(entry.dataset.ticketEventPosition)),
+      ).toEqual(
+        Array.from(
+          { length: refreshOnly ? 114 : 121 },
+          (_, index) => index + (refreshOnly ? 7 : 0),
+        ),
+      );
+      expect(screen.queryByRole("button", { name: "Load more activity" })).toBeNull();
+      expect(document.querySelector('[data-ticket-event-position="10"]')).toHaveAttribute(
+        "aria-current",
+        "true",
+      );
+      return;
+    }
     const sockets: ActivitySocket[] = [];
     // Exercise the real subscription and transport using server frames at the WebSocket boundary.
     class ActivitySocket {
@@ -1783,30 +1854,27 @@ it.each([false, true])(
   },
 );
 
-it.each([true, false])(
-  "accepts a window bounding an unavailable event without seeking (newest first: %s)",
-  async (newestFirst) => {
-    const server = serve();
-    server.events = Array.from({ length: 241 }, (_, position) =>
-      comment(position, `Update ${position}`),
-    ).filter((entry) => entry.position !== 100);
-    mount(
-      <FactoryTicketActivity
-        projectId={PROJECT_ID}
-        ticketId={TICKET_ID}
-        firstUnreadPosition={null}
-      />,
-      "?event=100",
-      {
-        ...INFO,
-        factory_ticket_events_newest_first: newestFirst,
-      },
-    );
-    await screen.findByText("This activity item is unavailable.");
-    expect(server.eventQueries).toHaveLength(1);
-    expect(document.querySelector('[aria-current="true"]')).toBeNull();
-  },
-);
+it("accepts a window bounding an unavailable event without seeking", async () => {
+  const server = serve();
+  server.events = Array.from({ length: 241 }, (_, position) =>
+    comment(position, `Update ${position}`),
+  ).filter((entry) => entry.position !== 100);
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={null}
+    />,
+    "?event=100",
+    {
+      ...INFO,
+      factory_ticket_events_newest_first: true,
+    },
+  );
+  await screen.findByText("This activity item is unavailable.");
+  expect(server.eventQueries).toHaveLength(1);
+  expect(document.querySelector('[aria-current="true"]')).toBeNull();
+});
 
 it("does not retry a refused activity window", async () => {
   const server = serve();
@@ -1852,12 +1920,13 @@ it("caps automatic legacy seeking while keeping manual paging available", async 
   expect(server.eventQueries).toHaveLength(32);
 });
 
-it("falls back without overlapping entries when an older server ignores the older edge of a forward window", async () => {
+it("loads older entries on a forward-only server without reverse paging", async () => {
   const server = serve();
   server.events = Array.from({ length: 241 }, (_, position) =>
     comment(position, `Update ${position}`),
   );
   server.ignoreBeforePosition = true;
+  server.ignoreNewestFirst = true;
   mount(
     <FactoryTicketActivity
       projectId={PROJECT_ID}
@@ -1877,76 +1946,88 @@ it("falls back without overlapping entries when an older server ignores the olde
     ),
   );
   fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
-  await waitFor(() => expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(150));
+  await waitFor(() => expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(100));
   expect(
     screen
       .getAllByTestId("factory-ticket-event")
       .map((entry) => Number(entry.dataset.ticketEventPosition)),
-  ).toEqual(Array.from({ length: 150 }, (_, position) => position));
+  ).toEqual(Array.from({ length: 100 }, (_, index) => index + 47));
   expect(server.eventQueries.map((params) => Object.fromEntries(params))).toEqual([
     { limit: "50", since_position: "96" },
-    { limit: "50", newest_first: "true", before_position: "97" },
-    { limit: "50" },
-    { limit: "50", after: "49" },
-    { limit: "50", after: "99" },
+    { limit: "50", since_position: "46", before_position: "97" },
   ]);
 });
 
-it("shows a question once, as its full comment, and lands a link and unread mark there", async () => {
-  // The ask's question is the comment capped at 500 characters, so only the comment has it all.
-  const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
-  const server = serve();
-  server.eventPageSize = 2;
-  server.events.push(
-    { ...comment(1, text), payload: { text, audience: "human", ask: true } },
-    {
-      ...comment(2, ""),
-      kind: "ask",
-      payload: { reason: "question", question: text.slice(0, 500) },
-    },
-    { ...comment(3, ""), kind: "ask", payload: { reason: "question", question: "Ship it?" } },
-  );
-  server.ticket.last_position = 3;
-  await resolveIdentity();
-  mount(
-    <FactoryTicketActivity
-      projectId={PROJECT_ID}
-      ticketId={TICKET_ID}
-      firstUnreadPosition={2}
-      viewerId={OWNER}
-    />,
-    `/projects/Payments?ticket=${TICKET_ID}&event=2`,
-  );
-  const unreadBefore = () =>
-    screen.getByTestId("factory-ticket-unread-divider").nextElementSibling as HTMLElement;
-  const entry = (position: string) =>
-    screen
-      .getAllByTestId("factory-ticket-event")
-      .find((item) => item.dataset.ticketEventPosition === position)!;
-  await screen.findByText("Ship it?");
-  expect(unreadBefore()).toBe(entry("2"));
-  expect(entry("2")).toHaveAttribute("aria-current", "true");
-  let release!: () => void;
-  server.eventGate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
-  await screen.findByText("Loading earlier activity…");
-  expect(unreadBefore()).toBe(entry("2"));
-  await act(async () => {
-    release();
-  });
-  await screen.findByText("Initial report");
-  expect(
-    screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
-  ).toEqual(["0", "1", "3"]);
-  expect(entry("1")).toHaveTextContent(/asked a question.*Reply by Friday\./);
-  expect(entry("1")).not.toHaveTextContent("commented");
-  expect(entry("1")).toHaveAttribute("aria-current", "true");
-  // The delayed comment replaces the ask's entry and takes its unread boundary.
-  expect(unreadBefore()).toBe(entry("1"));
-  expect(entry("3")).toHaveTextContent(/asked a question.*Ship it\?/);
-});
+it.each([false, true])(
+  "shows a question once, as its full comment, and lands a link and unread mark there (legacy: %s)",
+  async (legacy) => {
+    // The ask's question is the comment capped at 500 characters, so only the comment has it all.
+    const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
+    const server = serve();
+    server.eventPageSize = 2;
+    server.events.push(
+      { ...comment(1, text), payload: { text, audience: "human", ask: true } },
+      {
+        ...comment(2, ""),
+        kind: "ask",
+        payload: { reason: "question", question: text.slice(0, 500) },
+      },
+      { ...comment(3, ""), kind: "ask", payload: { reason: "question", question: "Ship it?" } },
+    );
+    server.ticket.last_position = 3;
+    let release!: () => void;
+    const pairedCommentGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (legacy) {
+      server.ignoreBeforePosition = true;
+      server.events.push(
+        ...Array.from({ length: 6 }, (_, index) => comment(index + 4, `Later update ${index}`)),
+      );
+      server.ticket.last_position = 9;
+      server.eventGate = pairedCommentGate;
+      server.eventGateAfter = "2";
+    }
+    await resolveIdentity();
+    mount(
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={2}
+        viewerId={OWNER}
+      />,
+      `/projects/Payments?ticket=${TICKET_ID}&event=2`,
+    );
+    const unreadBefore = () =>
+      screen.getByTestId("factory-ticket-unread-divider").nextElementSibling as HTMLElement;
+    const entry = (position: string) =>
+      screen
+        .getAllByTestId("factory-ticket-event")
+        .find((item) => item.dataset.ticketEventPosition === position)!;
+    await screen.findByText("Ship it?");
+    expect(unreadBefore()).toBe(entry("2"));
+    expect(entry("2")).toHaveAttribute("aria-current", "true");
+    if (!legacy) {
+      server.eventGate = pairedCommentGate;
+      fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+    }
+    await screen.findByText("Loading earlier activity…");
+    expect(unreadBefore()).toBe(entry("2"));
+    await act(async () => {
+      release();
+    });
+    await screen.findByText("Initial report");
+    expect(
+      screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
+    ).toEqual(legacy ? ["0", "1", "3", "4", "5", "6", "7", "8", "9"] : ["0", "1", "3"]);
+    expect(entry("1")).toHaveTextContent(/asked a question.*Reply by Friday\./);
+    expect(entry("1")).not.toHaveTextContent("commented");
+    expect(entry("1")).toHaveAttribute("aria-current", "true");
+    // The delayed comment replaces the ask's entry and takes its unread boundary.
+    expect(unreadBefore()).toBe(entry("1"));
+    expect(entry("3")).toHaveTextContent(/asked a question.*Ship it\?/);
+  },
+);
 
 it("centers a linked activity entry in its own scroller and leaves the page where it was", async () => {
   // jsdom has no layout, so the scroller and the linked entry get fixed boxes here.
