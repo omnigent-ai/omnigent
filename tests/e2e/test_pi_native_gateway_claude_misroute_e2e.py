@@ -40,7 +40,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -172,6 +172,7 @@ def _fetch_items(server: str, conv: str) -> list[dict[str, Any]]:
 def test_pi_native_openai_only_gateway_claude_model_fails_loud(
     pi_home: Path,
     openai_only_gateway: tuple[str, list[dict[str, Any]]],
+    pi_cli_server: Callable[[dict[str, str]], str],
 ) -> None:
     """A Claude model on an openai-only gateway must not silently 404.
 
@@ -203,11 +204,15 @@ def test_pi_native_openai_only_gateway_claude_model_fails_loud(
         "PROMPT_TOOLKIT_NO_CPR": "1",
     }
     env.pop("OMNIGENT_CONFIG", None)
+    server_url = pi_cli_server(env)
+    # An empty workspace: project resources such as .agents/skills make Pi ask for trust.
+    workspace = pi_home / "workspace"
+    workspace.mkdir(exist_ok=True)
 
     child = pexpect.spawn(
         str(omnigent_bin),
-        ["pi", "--server", ""],  # auto-spawn a local server + runner
-        cwd=str(_REPO_ROOT),
+        ["pi", "--server", server_url],
+        cwd=str(workspace),
         env=env,
         encoding="utf-8",
         codec_errors="replace",

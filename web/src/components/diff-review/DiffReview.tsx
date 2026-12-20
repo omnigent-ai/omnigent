@@ -41,6 +41,7 @@ import {
   InfoIcon,
   MoreHorizontalIcon,
   RotateCwIcon,
+  SquareMinusIcon,
   SquarePlusIcon,
   UserCheckIcon,
   XIcon,
@@ -84,8 +85,14 @@ import {
   type DiffReviewCommand,
   FIND_IN_CHANGES_LABEL,
 } from "./diffReviewCommands";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { useDiffFileOrder } from "./diffFileOrderPreference";
 import { useOwnedFilesOnly, writeOwnedFilesOnly } from "./ownedFilesPreference";
+import {
+  readReviewFilters,
+  rememberReviewFilters,
+  useReviewFilterMemoryKey,
+} from "./reviewFilterMemory";
 import { useDiffWorkers } from "./sharedDiffWorkers";
 import {
   type DiffReviewBase,
@@ -97,7 +104,6 @@ import { DiffReviewTree, OWNED_BY_YOU } from "./DiffReviewTree";
 import { useFocusedReviewFolder } from "./focusedReviewFolder";
 import {
   applyFilterAction,
-  DEFAULT_DIFF_REVIEW_FILTERS,
   effectiveReviewFilters,
   filterReviewPaths,
   hasActiveFilters,
@@ -111,7 +117,6 @@ import {
   visibleReviewFiles,
   type DiffFilterAction,
   type DiffReviewFile,
-  type DiffReviewFilters,
 } from "./diffReviewModel";
 import { MarkdownDiffPreview } from "./MarkdownDiffPreview";
 import { MARKDOWN_DIFF_SECTION_ATTRIBUTE } from "./markdownDiffSection";
@@ -172,6 +177,7 @@ import {
   useViewedMarks,
   viewedFingerprint,
   viewedBatch,
+  viewedProgress,
   viewedUnavailableReason,
   viewedMarkCovers,
 } from "./viewedFiles";
@@ -256,7 +262,7 @@ export interface DiffReviewSourceLayer<A> {
   ) => void;
   /** Loads a file's full text when the reader expands unchanged lines its diff leaves out. */
   expandContext?: { load: FileDiffContentsLoader; lineCount: number };
-  /** Shown in a file's header before its actions menu, such as a conversation count. */
+  /** Shown in a file's header before its line counts, such as a conversation count. */
   renderHeaderExtras?: (file: DiffReviewFile) => ReactNode;
   /** Controls at the toolbar's end, after the review's own. */
   toolbar?: ReactNode;
@@ -307,6 +313,8 @@ export interface DiffReviewProps<A = undefined> {
   /** Where to put the reader when the review opens, instead of the opened file's top. */
   initialScrollAnchor?: ReviewScrollAnchor;
   onScrollAnchorChange?: (anchor: ReviewScrollAnchor) => void;
+  /** The files rendered as the reader scrolls, top to bottom, so their diffs can load first. */
+  onRenderedFilesChange?: (paths: readonly string[]) => void;
   /**
    * Per-file actions for each file header's menu; none hides the menu. ⌘K
    * offers the current file's under "File".
@@ -372,6 +380,7 @@ const SHADOW_CSS = `
 const NO_HIGHLIGHTS: readonly ReviewTextHighlight[] = [];
 const NO_COMMANDS: PaletteCommand[] = [];
 const NO_VIEWED_MARKS: ReadonlyMap<string, string> = new Map();
+const NO_PATHS: ReadonlySet<string> = new Set();
 const NO_SEARCH_LINES: readonly ReviewSearchLine[] = [];
 
 /** Why "Mark all files as viewed" waits: a mark records each file's loaded changes. */
@@ -413,6 +422,7 @@ export function DiffReview<A = undefined>({
   markedLines,
   initialScrollAnchor,
   onScrollAnchorChange,
+  onRenderedFilesChange,
   fileActions,
   folderActions,
   fileActionsInPalette = true,
@@ -425,6 +435,8 @@ export function DiffReview<A = undefined>({
 }: DiffReviewProps<A>) {
   // The diff lists its files in the tree's order, so the two read the same top to bottom.
   const [fileOrder, setFileOrder] = useDiffFileOrder();
+  // With Pull Requests v2, a narrow toolbar gathers its filters and toggles into Diff options.
+  const pullRequestsV2 = usePullRequestsV2();
   const files = useMemo(() => treeOrderedFiles(givenFiles, fileOrder), [givenFiles, fileOrder]);
   const viewer = useRef<CodeViewHandle<A>>(null);
   const [shell, setShell] = useState<HTMLDivElement | null>(null);
@@ -439,7 +451,16 @@ export function DiffReview<A = undefined>({
   const [treeSearchFocusRequest, setTreeSearchFocusRequest] = useState(0);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [languagesOpen, setLanguagesOpen] = useState(false);
-  const [chosenFilters, setFilters] = useState<DiffReviewFilters>(DEFAULT_DIFF_REVIEW_FILTERS);
+  // The filters this review last showed in its tab, so leaving it and coming back keeps them.
+  const filterMemoryKey = useReviewFilterMemoryKey(reviewScope);
+  const [chosen, setChosen] = useState(() => ({
+    scope: filterMemoryKey,
+    filters: readReviewFilters(filterMemoryKey),
+  }));
+  // Another review shown in place starts from its own filters.
+  const chosenFilters =
+    chosen.scope === filterMemoryKey ? chosen.filters : readReviewFilters(filterMemoryKey);
+  useEffect(() => rememberReviewFilters(chosen.scope, chosen.filters), [chosen]);
   // The owned-only choice is remembered per review; it applies while the reader owns a file.
   const chosenOwnedOnly = useOwnedFilesOnly(reviewScope);
   const filters = useMemo(
@@ -534,6 +555,21 @@ export function DiffReview<A = undefined>({
   }, []);
   useEffect(() => markRenderedContextLoads(), [contextLoadsByPath, markRenderedContextLoads]);
 
+  // A viewed file starts collapsed, until its changes differ from the ones marked.
+  const storedViewedMarks = useViewedMarks(reviewScope);
+  const viewedMarks = viewedMarksOffered ? storedViewedMarks : NO_VIEWED_MARKS;
+  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
+  const viewedPaths = useMemo(() => {
+    const viewed = new Set<string>();
+    // Only marked files are fingerprinted, so a review nobody marked hashes nothing.
+    for (const [path, mark] of viewedMarks) {
+      const file = filesByPath.get(path);
+      if (file && viewedMarkCovers(mark, viewedFingerprint(file, contents.get(path)))) {
+        viewed.add(path);
+      }
+    }
+    return viewed;
+  }, [filesByPath, contents, viewedMarks]);
   // The opened file stays listed when filters hide it, until the person changes a filter.
   const [pinnedPath, setPinnedPath] = useState(revealPath ?? null);
   const [pinnedFor, setPinnedFor] = useState(revealPath ?? null);
@@ -541,9 +577,19 @@ export function DiffReview<A = undefined>({
     setPinnedFor(revealPath ?? null);
     setPinnedPath(revealPath ?? null);
   }
+  // Files marked viewed during this visit stay listed, folded, until the person changes a
+  // filter, so hiding viewed files doesn't pull the file being read out from under them.
+  const [justMarkedPaths, setJustMarkedPaths] = useState<ReadonlySet<string>>(NO_PATHS);
+  const hiddenViewedPaths = useMemo(
+    () =>
+      justMarkedPaths.size === 0
+        ? viewedPaths
+        : new Set([...viewedPaths].filter((path) => !justMarkedPaths.has(path))),
+    [viewedPaths, justMarkedPaths],
+  );
   const shownFiles = useMemo(
-    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined),
-    [files, filters, pinnedPath],
+    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined, hiddenViewedPaths),
+    [files, filters, pinnedPath, hiddenViewedPaths],
   );
   const shownPaths = useMemo(() => shownFiles.map((file) => file.path), [shownFiles]);
   const searchedPaths = useMemo(
@@ -569,21 +615,6 @@ export function DiffReview<A = undefined>({
   useLayoutEffect(() => {
     committedRich.current = shownRich;
   });
-  // A viewed file starts collapsed, until its changes differ from the ones marked.
-  const storedViewedMarks = useViewedMarks(reviewScope);
-  const viewedMarks = viewedMarksOffered ? storedViewedMarks : NO_VIEWED_MARKS;
-  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
-  const viewedPaths = useMemo(() => {
-    const viewed = new Set<string>();
-    // Only marked files are fingerprinted, so a review nobody marked hashes nothing.
-    for (const [path, mark] of viewedMarks) {
-      const file = filesByPath.get(path);
-      if (file && viewedMarkCovers(mark, viewedFingerprint(file, contents.get(path)))) {
-        viewed.add(path);
-      }
-    }
-    return viewed;
-  }, [filesByPath, contents, viewedMarks]);
   const sourceAnnotations = source?.annotations;
   const [previewItemCache] = useState<MarkdownPreviewItemCache>(() => new Map());
   const items = useMemo(
@@ -642,6 +673,11 @@ export function DiffReview<A = undefined>({
       if (content?.status === "ready") requestPreview(path, content.fileDiff);
     }
   }, [findOpen, shownRich, contents, requestPreview]);
+  // The review's viewed count, over every file whatever the filters list.
+  const viewedCount = useMemo(
+    () => (viewedMarksOffered ? viewedProgress(files, viewedPaths, contents) : null),
+    [viewedMarksOffered, files, viewedPaths, contents],
+  );
   // The toolbar's totals and its by-language breakdown come from one pass over the same counts;
   // the toolbar counts only files not yet viewed, so marking one brings its number down.
   const breakdown = useMemo(
@@ -670,11 +706,19 @@ export function DiffReview<A = undefined>({
   const dispatchFilter = useCallback(
     (action: DiffFilterAction) => {
       setPinnedPath(null);
+      setJustMarkedPaths(NO_PATHS);
       if (action.type === "setOwnedFilesOnly") writeOwnedFilesOnly(reviewScope, action.value);
       if (action.type === "clearFilters") writeOwnedFilesOnly(reviewScope, false);
-      setFilters((current) => applyFilterAction(current, action, files));
+      setChosen((current) => ({
+        scope: filterMemoryKey,
+        filters: applyFilterAction(
+          current.scope === filterMemoryKey ? current.filters : readReviewFilters(filterMemoryKey),
+          action,
+          files,
+        ),
+      }));
     },
-    [files, reviewScope],
+    [files, reviewScope, filterMemoryKey],
   );
   const ownedCount = ownedFileCount(files);
   const ownedFiles = useMemo(
@@ -714,6 +758,7 @@ export function DiffReview<A = undefined>({
         const fingerprint = viewedFingerprint(file, contents.get(file.path));
         if (fingerprint === null) return;
         markViewed(reviewScope, file.path, fingerprint);
+        setJustMarkedPaths((current) => new Set(current).add(file.path));
       }
       forgetCollapsed([file.path]);
     },
@@ -1590,6 +1635,9 @@ export function DiffReview<A = undefined>({
   const [anchorPath, setAnchorPath] = useState<string | null>(null);
   const latestAnchorChange = useRef(onScrollAnchorChange);
   latestAnchorChange.current = onScrollAnchorChange;
+  const latestRenderedFilesChange = useRef(onRenderedFilesChange);
+  latestRenderedFilesChange.current = onRenderedFilesChange;
+  const reportedRenderedFiles = useRef("");
   const anchorFrame = useRef<number | undefined>(undefined);
   useEffect(
     () => () => {
@@ -1623,6 +1671,13 @@ export function DiffReview<A = undefined>({
           const container = instance?.getContainerElement();
           if (container) captureReadingAnchor(container);
           if (!instance || !container) return;
+          const rendered = instance.getRenderedItems().map((item) => pathFromReviewItemId(item.id));
+          // Joined with a byte no path holds, so an unchanged set reports nothing.
+          const renderedKey = rendered.join("\u0000");
+          if (renderedKey !== reportedRenderedFiles.current) {
+            reportedRenderedFiles.current = renderedKey;
+            latestRenderedFilesChange.current?.(rendered);
+          }
           if (pendingAnchor.current && anchorSource.current === "saved") return;
           const anchor = readScrollAnchor(
             container.getBoundingClientRect().top,
@@ -1804,13 +1859,17 @@ export function DiffReview<A = undefined>({
       if (!file || !isExpandable(file, contents.get(path))) {
         return (
           <span data-github-file={path} className="inline-flex">
-            <span className="inline-block size-5" aria-hidden="true" />
+            <PlaceholderChangeIcon change={file?.change} />
           </span>
         );
       }
       const expanded = !item.collapsed;
       return (
         <span data-github-file={path} className="inline-flex">
+          {/* A rich preview is a plain file to the diff view, so its header icon shows no change. */}
+          {item.type !== "diff" && (file.change === "added" || file.change === "deleted") && (
+            <PlaceholderChangeIcon change={file.change} />
+          )}
           <Button
             type="button"
             variant="ghost"
@@ -1852,7 +1911,6 @@ export function DiffReview<A = undefined>({
     },
     [fileActions, opensInNewTab],
   );
-  const showChangeBadges = presentation?.fileBadges !== "icons";
   const renderHeaderMetadata = useCallback(
     (item: CodeViewItem<A>) => {
       const path = pathFromReviewItemId(item.id);
@@ -1866,17 +1924,6 @@ export function DiffReview<A = undefined>({
       const actions = menuActionsFor(file);
       return (
         <span className="flex items-center gap-1.5 text-xs">
-          {/* A narrow header keeps the name: the file's icon already shows the change. */}
-          {showChangeBadges && file.change === "added" && (
-            <Badge variant="outline" className="@max-[22rem]:hidden">
-              Added
-            </Badge>
-          )}
-          {showChangeBadges && file.change === "deleted" && (
-            <Badge variant="outline" className="@max-[22rem]:hidden">
-              Deleted
-            </Badge>
-          )}
           {richAction && <RichDiffToggle path={path} action={richAction} />}
           {file.ownedByViewer && ownedFiles && (
             <OwnedFilesToggle command={ownedFilesCommand(ownedFiles)} />
@@ -1895,7 +1942,6 @@ export function DiffReview<A = undefined>({
             state={contextLoad?.state}
             onRetry={() => contextLoad && retryContextLoad(contextLoad.fileDiff)}
           />
-          {renderHeaderExtras?.(file)}
           {viewedMarksOffered && (
             <ViewedToggle
               path={path}
@@ -1920,7 +1966,6 @@ export function DiffReview<A = undefined>({
       onRetry,
       menuActionsFor,
       ownedFiles,
-      renderHeaderExtras,
       shownRich,
       toggleRichInPlace,
       viewedPaths,
@@ -1928,7 +1973,6 @@ export function DiffReview<A = undefined>({
       toggleFileViewed,
       viewedMarksOffered,
       titleShowsCopy,
-      showChangeBadges,
     ],
   );
 
@@ -1940,19 +1984,24 @@ export function DiffReview<A = undefined>({
       const copyPath = fileActions?.(file).find(
         (action) => action.id === "copy-path" && !action.disabledReason,
       );
+      const extras = renderHeaderExtras?.(file);
       return (
-        <ReviewFileTitle
-          path={path}
-          copyPath={copyPath}
-          copyButtonRef={(button) => {
-            const buttons = titleCopyButtons.current;
-            if (button) buttons.set(path, button);
-            else if (buttons.get(path)?.isConnected === false) buttons.delete(path);
-          }}
-        />
+        <span className="flex min-w-0 items-center gap-1.5">
+          <ReviewFileTitle
+            path={path}
+            copyPath={copyPath}
+            copyButtonRef={(button) => {
+              const buttons = titleCopyButtons.current;
+              if (button) buttons.set(path, button);
+              else if (buttons.get(path)?.isConnected === false) buttons.delete(path);
+            }}
+          />
+          {/* At the title's end, so the line counts after it line up from file to file. */}
+          {extras && <span className="ml-auto flex shrink-0 items-center text-xs">{extras}</span>}
+        </span>
       );
     },
-    [filesByPath, fileActions],
+    [filesByPath, fileActions, renderHeaderExtras],
   );
 
   const sourceRenderAnnotation = source?.renderAnnotation;
@@ -2069,10 +2118,13 @@ export function DiffReview<A = undefined>({
           ? unavailableBecause(MARK_ALL_VIEWED_LOADING_REASON)
           : AVAILABLE,
         run: () => {
+          const marked = batch.toMark.map(({ path }) => path);
           for (const { path, fingerprint } of batch.toMark) {
             markViewed(reviewScope, path, fingerprint);
           }
-          forgetCollapsed(batch.toMark.map(({ path }) => path));
+          // As marking one file does, they stay listed, folded, until a filter changes.
+          setJustMarkedPaths((current) => new Set([...current, ...marked]));
+          forgetCollapsed(marked);
         },
       });
     }
@@ -2254,6 +2306,14 @@ export function DiffReview<A = undefined>({
         allCollapsed,
         canCollapse: expandablePaths.length > 0,
         toggleAllFiles,
+        // Wherever files can be marked, as the filter menu's Show viewed files row is.
+        ...(viewedMarksOffered && {
+          viewedFiles: {
+            shown: filters.showViewedFiles,
+            count: viewedPaths.size,
+            setShown: (value: boolean) => dispatchFilter({ type: "setShowViewedFiles", value }),
+          },
+        }),
         ...(filterCommands && {
           generatedFiles: {
             shown: filters.showGeneratedFiles,
@@ -2279,6 +2339,8 @@ export function DiffReview<A = undefined>({
       filterCommands,
       listedFiles.length,
       generatedCount,
+      viewedMarksOffered,
+      viewedPaths.size,
       ownedFiles,
       counts,
       treeShown,
@@ -2343,6 +2405,7 @@ export function DiffReview<A = undefined>({
       searchFocusRequest={treeSearchFocusRequest}
       dark={themeType === "dark"}
       onClose={onClose}
+      activePath={currentFile?.path ?? null}
     />
   );
 
@@ -2365,7 +2428,9 @@ export function DiffReview<A = undefined>({
     extra: source?.toolbar,
     status: source?.toolbarStatus,
     compact: reviewToolbarIsCompact(width),
+    gatherIntoOptions: pullRequestsV2,
     treePopover: !wide,
+    ...(viewedCount ? { viewed: viewedCount, allFileCount: files.length } : {}),
   };
 
   const codeView = (
@@ -2930,5 +2995,34 @@ function FileStatusNote({
         {label}
       </PopoverContent>
     </Popover>
+  );
+}
+
+/**
+ * An added or deleted file's mark in the chevron's place while its header has no diff, such as a
+ * binary file or one still loading: the diff's own header icon then shows a plain file.
+ */
+function PlaceholderChangeIcon({ change }: { change: DiffReviewFile["change"] | undefined }) {
+  const mark =
+    change === "added"
+      ? { Icon: SquarePlusIcon, label: "Added", color: "text-[color:var(--diffs-addition-base)]" }
+      : change === "deleted"
+        ? {
+            Icon: SquareMinusIcon,
+            label: "Deleted",
+            color: "text-[color:var(--diffs-deletion-base)]",
+          }
+        : null;
+  if (!mark) return <span className="inline-block size-5" aria-hidden="true" />;
+  return (
+    <span
+      role="img"
+      aria-label={mark.label}
+      title={mark.label}
+      data-placeholder-change={change}
+      className={cn("inline-flex size-5 items-center justify-center", mark.color)}
+    >
+      <mark.Icon className="size-3.5" aria-hidden />
+    </span>
   );
 }

@@ -457,7 +457,7 @@ export function useFactoryDraftValue(
   projectId: string,
   ticketId: string | null,
   field: FactoryDraftField,
-): [string | null, (next: string | null) => void] {
+): [string | null, (next: string | null | ((current: string | null) => string | null)) => void] {
   const owner = useWorkspaceDraftOwner();
   const known = useSyncExternalStore(subscribeIdentity, signInKnown, () => false);
   const key = keyOf(owner, projectId, ticketId, field);
@@ -471,11 +471,33 @@ export function useFactoryDraftValue(
     if (known) settleEarlyText();
   }, [known, owner]);
   const update = useCallback(
-    (next: string | null) => {
+    (next: string | null | ((current: string | null) => string | null)) => {
       const target = targetOf({ key, known, since });
-      if (target) saveValue(target.key, next, target.known);
+      if (target)
+        saveValue(
+          target.key,
+          typeof next === "function" ? next(valueOf(target.key, target.known)) : next,
+          target.known,
+        );
     },
     [key, known, since],
   );
   return [value, update];
+}
+
+/** A refusal starts a fresh media queue as well as dropping the text draft. */
+export function factoryDraftRevision(projectId: string, ticketId: string | null, owner: string) {
+  return Math.max(
+    droppedAt.get(JSON.stringify([owner, projectId])) ?? 0,
+    droppedAt.get(JSON.stringify([owner, projectId, ticketId ?? NEW_TICKET])) ?? 0,
+  );
+}
+
+export function useFactoryDraftRevision(projectId: string, ticketId: string | null) {
+  const owner = useWorkspaceDraftOwner();
+  return useSyncExternalStore(
+    subscribeDrafts,
+    () => factoryDraftRevision(projectId, ticketId, owner),
+    noDrops,
+  );
 }

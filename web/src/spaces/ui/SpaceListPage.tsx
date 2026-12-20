@@ -19,6 +19,7 @@ import {
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 
 import { PageScroll } from "@/components/PageScroll";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -40,15 +41,17 @@ import { useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { type SharedSpace, type Space, getSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt } from "@/spaces/host/spaceBuild";
-import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
+import { spaceBoardNewSessionUrl } from "@/spaces/host/spacePages";
 import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
-import { SpaceStartDialog } from "./SpaceStart";
+import { SPACE_INTRO, SpaceStartDialog } from "./SpaceStart";
+import { onSpaceOpenStart, supersedeSpaceOpens, useOpenSpaceInPlace } from "./useOpenSpaceInPlace";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
-import { IN_APP_SPACE_OPEN, appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
+import { appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
   invalidateSpaces,
+  useLinkedSpacesSync,
   usePinSpace,
   useRenameSpace,
   useSharedSpaces,
@@ -92,6 +95,8 @@ async function resumeDraft(
   queryClient: QueryClient,
 ): Promise<void> {
   cancelPendingResume();
+  // The build it opens replaces any space still being opened from the menu.
+  supersedeSpaceOpens();
   const request = new AbortController();
   pendingResume = request;
   let current: Space;
@@ -137,6 +142,8 @@ function SpaceRow({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const pin = usePinSpace();
+  const { open, openingId } = useOpenSpaceInPlace();
+  const opening = openingId === space.id;
   const hasMenu = onDelete !== undefined || onRename !== undefined || pinned !== undefined;
   const draft = space.draft !== undefined && space.draft !== null;
   return (
@@ -155,15 +162,22 @@ function SpaceRow({
         type="button"
         data-row-open
         aria-label={draft ? `Resume building ${space.name}` : `Open ${space.name}`}
-        onClick={() =>
-          draft
-            ? void resumeDraft(space, navigate, queryClient)
-            : navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN })
-        }
+        aria-busy={opening || undefined}
+        onClick={() => (draft ? void resumeDraft(space, navigate, queryClient) : open(space))}
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
       >
-        <span className="truncate text-[15px] font-semibold">{space.name}</span>
-        <span className="truncate text-ui text-muted-foreground/80">{subtitle}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-[15px] font-semibold">{space.name}</span>
+          {space.share_mode === "template" && <Badge variant="secondary">Template</Badge>}
+          {opening && (
+            <Loader2Icon
+              aria-hidden
+              data-testid="space-row-opening"
+              className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+            />
+          )}
+        </span>
+        <span className="truncate text-ui text-muted-foreground">{subtitle}</span>
       </button>
       {hasMenu && (
         // Hidden until the row is hovered or focused on desktop, as on automation rows.
@@ -356,8 +370,7 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
       <PanelsTopLeftIcon className="size-8 text-muted-foreground/50" />
       <p className="text-ui font-medium">No spaces yet</p>
       <p className="max-w-sm text-sm text-muted-foreground">
-        A space is a small app an agent builds for you: a board, a tracker, a report. Describe one
-        and a session builds it, or start from a template.
+        {SPACE_INTRO} Describe one and a session builds it, or start from a template.
       </p>
       <Button className="mt-2" componentId="spaces.empty.create" onClick={onCreate}>
         Create space
@@ -368,8 +381,12 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
 
 export function SpaceListPage() {
   const spaces = useSpaces();
-  // Leaving the list cancels a Resume still waiting on the server.
+  // A row's space opens beside a session, which must list it before the page moves there.
+  useLinkedSpacesSync();
+  // Leaving the list, or opening a space from it or the sidebar, cancels a Resume still waiting
+  // on the server.
   useEffect(() => cancelPendingResume, []);
+  useEffect(() => onSpaceOpenStart(cancelPendingResume), []);
   const info = useServerInfo();
   // Shared with you needs something that can share with the viewer, not the grants this
   // server keeps: a deployment's own access rules can share without them.

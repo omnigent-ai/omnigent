@@ -2,6 +2,7 @@
 // whose names give way before their counts and whose deepest levels stop stepping in.
 
 import type { CSSProperties } from "react";
+import "./vendored/file-tree.css";
 import "./fileTreeStyle.css";
 
 /** The class the workspace's trees add for the rules in `fileTreeStyle.css`. */

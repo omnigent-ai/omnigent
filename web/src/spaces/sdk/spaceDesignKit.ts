@@ -125,7 +125,7 @@ export const SPACE_DESIGN_KIT_CSS = `
   border-top: 1px solid var(--omni-border);
 }
 
-.omni-row:hover {
+.omni-row:not(.omni-working):hover {
   background: var(--omni-hover);
 }
 

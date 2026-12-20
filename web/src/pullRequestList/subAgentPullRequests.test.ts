@@ -7,6 +7,7 @@ import {
   alsoInNote,
   createConcurrencyLimit,
   mergeSubAgentPullRequests,
+  subAgentLinkingPullRequest,
   type SubAgentPullRequestLinks,
 } from "./subAgentPullRequests";
 
@@ -114,6 +115,48 @@ describe("mergeSubAgentPullRequests", () => {
       [member("child-a", 1, [pr(3, { url: "https://GitHub.com/acme/app/pull/3/" })])],
     );
     expect(prs).toHaveLength(1);
+  });
+});
+
+describe("subAgentLinkingPullRequest", () => {
+  const { sources } = mergeSubAgentPullRequests(
+    [pr(1)],
+    [member("child-a", 1, [pr(1), pr(2)], "Auth fix")],
+  );
+
+  it("names the sub-agent whose link alone lists the PR, by any spelling of its URL", () => {
+    expect(subAgentLinkingPullRequest(sources, pr(2).url)).toEqual({
+      id: "child-a",
+      name: "Auth fix",
+    });
+    expect(subAgentLinkingPullRequest(sources, "https://GitHub.com/acme/app/pull/2/")).toEqual({
+      id: "child-a",
+      name: "Auth fix",
+    });
+    // GitHub's owner and repository names are caseless, so the path's case doesn't matter.
+    expect(subAgentLinkingPullRequest(sources, "https://github.com/Acme/App/pull/2")).toEqual({
+      id: "child-a",
+      name: "Auth fix",
+    });
+  });
+
+  it("names none for a PR the session links itself, though a sub-agent writes its link in other case", () => {
+    const own = pr(3, { url: "https://github.com/acme/app/pull/3" });
+    const theirs = pr(3, { url: "https://github.com/Acme/App/pull/3" });
+    const merge = mergeSubAgentPullRequests([own], [member("child-a", 1, [theirs], "Auth fix")]);
+    expect(merge.prs.map((row) => row.url)).toEqual([own.url]);
+    expect(merge.sources.get(own.url)).toEqual({
+      session: null,
+      alsoIn: [{ id: "child-a", name: "Auth fix" }],
+    });
+    expect(subAgentLinkingPullRequest(merge.sources, own.url)).toBeNull();
+    expect(subAgentLinkingPullRequest(merge.sources, theirs.url)).toBeNull();
+  });
+
+  it("names none for a PR the session links too, one nobody lists, or with no sources yet", () => {
+    expect(subAgentLinkingPullRequest(sources, pr(1).url)).toBeNull();
+    expect(subAgentLinkingPullRequest(sources, pr(9).url)).toBeNull();
+    expect(subAgentLinkingPullRequest(undefined, pr(2).url)).toBeNull();
   });
 });
 

@@ -3,11 +3,14 @@
 import asyncio
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 
 from omnigent.factory import board_reads, intake
 from omnigent.factory.access import FactoryAccess, available_factory, not_found
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, BetaRoute
+from omnigent.factory.runtime import collect_ticket_writes
+from omnigent.factory.ticket_routes import handle_ticket_writes
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.mcp_identity import mcp_policy_actor
 from omnigent.server.routes._agent_origin import require_agent_origin
@@ -24,7 +27,12 @@ def create_intake_router(access: FactoryAccess) -> APIRouter:
         await asyncio.to_thread(board_reads.core_project, factory, project_id)
 
     @router.post(path, status_code=201, dependencies=[Depends(ready)])
-    async def file(request: Request, project_id: str, body: intake.IntakeTicket) -> dict[str, Any]:
+    async def file(
+        request: Request,
+        project_id: str,
+        body: intake.IntakeTicket,
+        background: BackgroundTasks,
+    ) -> dict[str, Any]:
         user_id = require_user(request, access.auth_provider)
 
         def create() -> dict[str, Any]:
@@ -40,14 +48,36 @@ def create_intake_router(access: FactoryAccess) -> APIRouter:
             source = access.conversation_store.get_conversation(source_id) if source_id else None
             if source is None:
                 raise not_found()
+            from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
+            from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+
+            factory = available_factory(request)
+            actor = mcp_policy_actor(request, source, user_id)
+            own_project = board_reads.core_project(factory, source.project_id)
+            if enabled(request.app, own_project.user_id):
+                # An outstanding forwarded input caps this route as it caps the tools.
+                cap = effective_level_cap(source.labels, forwarded=True, actor=actor)
+                if cap is not None:
+                    actor = {**(actor or {}), LEVEL_CAP_ACTOR_KEY: str(cap)}
             return intake.file_ticket(
-                available_factory(request),
+                factory,
                 source,
-                mcp_policy_actor(request, source, user_id),
+                actor,
                 intake.FileTicket(project_id=project_id, **body.model_dump()),
             )
 
-        return await asyncio.to_thread(create)
+        # Push the filed ticket's events after the response, as the ticket routes do.
+
+        push = getattr(request.app.state, "factory_push", None)
+        with collect_ticket_writes() as changes:
+            try:
+                # Joined, so a cancelled request waits for the commit and its changes.
+                result = await to_thread_joined(create)
+            except BaseException:
+                await handle_ticket_writes(None, push, changes)
+                raise
+        await handle_ticket_writes(background, push, changes)
+        return result
 
     manager = BetaGate(access.auth_provider).project(min_level=LEVEL_MANAGE)
 

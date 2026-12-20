@@ -9,17 +9,18 @@ this single function.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
 from typing import Protocol
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.entities import Conversation, ResolvedAccess
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import uuid_to_bytes
 
 
 def session_owner_id(
@@ -32,6 +33,13 @@ def session_owner_id(
     if permission_store is None:
         return None
     return conversation_store.get_session_owner(conversation.root_conversation_id, owner_only=True)
+
+
+def session_memory_owner_id(
+    conversation_store: ConversationStore, conversation: Conversation
+) -> BoundedSessionOwner:
+    """Resolve the root owner for memory without an unbounded grant scan."""
+    return conversation_store.get_session_owner_bounded(conversation.root_conversation_id)
 
 
 class ProjectSessionAccess(Protocol):
@@ -104,6 +112,33 @@ def project_level(
     return project_session_levels(user_id, [conversation]).get(conversation.id)
 
 
+# Called with (user, session, level) when this request's own authorization lets a caller
+# act on a session at edit level or above. Set around a session write whose provenance
+# turns on that decision (see ForeignSessionWriteMiddleware), so the decision whether to
+# record it is the one the route made, from the same read.
+AuthorizedWriteHook = Callable[[str | None, str, int], None]
+_authorized_write_hook: ContextVar[AuthorizedWriteHook | None] = ContextVar(
+    "authorized_write_hook", default=None
+)
+
+
+@contextlib.contextmanager
+def authorized_write_hook(hook: AuthorizedWriteHook) -> Iterator[None]:
+    """Call *hook* for each edit-level authorization the checks in this scope grant."""
+    token = _authorized_write_hook.set(hook)
+    try:
+        yield
+    finally:
+        _authorized_write_hook.reset(token)
+
+
+def report_authorized(user_id: str | None, conversation_id: str, required_level: int) -> None:
+    """Tell this request's :func:`authorized_write_hook`, if any, of a granted check."""
+    hook = _authorized_write_hook.get()
+    if hook is not None and required_level >= LEVEL_EDIT:
+        hook(user_id, conversation_id, required_level)
+
+
 def check_session_access(
     user_id: str | None,
     conversation_id: str,
@@ -113,6 +148,7 @@ def check_session_access(
     conversation: Conversation | None = None,
     *,
     label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> bool:
     """Check whether *user_id* may perform an action on a session.
 
@@ -135,37 +171,77 @@ def check_session_access(
         (needed for sub-agent parent delegation).
     :param conversation: Optional authoritative row already loaded for
         ``conversation_id``. A mismatched row is rejected rather than used for
-        authorization. Parent delegation still loads the parent normally.
+        authorization.
+    :param ancestry: Request-scoped rows to reuse and populate during parent
+        delegation. Grants and admin status are still checked live.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
-    if conversation is not None and conversation.id != conversation_id:
+    allowed = _check_session_access(
+        user_id,
+        conversation_id,
+        required_level,
+        permission_store,
+        conversation_store,
+        conversation,
+        label_keys=label_keys,
+        ancestry=ancestry,
+    )
+    if allowed:
+        report_authorized(user_id, conversation_id, required_level)
+    return allowed
+
+
+def _check_session_access(
+    user_id: str | None,
+    conversation_id: str,
+    required_level: int,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+    conversation: Conversation | None,
+    *,
+    label_keys: tuple[str, ...] | None,
+    ancestry: dict[str, Conversation | None] | None,
+) -> bool:
+    if conversation is not None and not _same_session_id(conversation.id, conversation_id):
         return False
 
     if user_id is not None and effective_admin(permission_store.is_admin(user_id)):
         return True
 
-    conv = conversation or (
-        conversation_store.get_conversation(conversation_id)
-        if label_keys is None
-        else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
-    )
-    if conv is None:
-        return False
+    while True:
+        if conversation is not None:
+            conv = conversation
+        elif ancestry is not None and conversation_id in ancestry:
+            conv = ancestry[conversation_id]
+        else:
+            conv = (
+                conversation_store.get_conversation(conversation_id)
+                if label_keys is None
+                else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+            )
+        if ancestry is not None:
+            ancestry[conversation_id] = conv
+        if conv is None:
+            return False
+        if conv.parent_conversation_id is None:
+            break
+        conversation_id = conv.parent_conversation_id
+        conversation = None
 
-    if conv.parent_conversation_id is not None:
-        return check_session_access(
-            user_id,
-            conv.parent_conversation_id,
-            required_level,
-            permission_store,
-            conversation_store,
-            label_keys=label_keys,
-        )
-
-    if permission_store.check_access(user_id, conversation_id, required_level):
+    if permission_store.check_access(user_id, conv.id, required_level):
         return True
     via_project = project_level(user_id, conv, None)
     return via_project is not None and via_project >= required_level
+
+
+def _same_session_id(stored_id: str, requested_id: str) -> bool:
+    """Compare session IDs using the same UUID representation as the store."""
+    if stored_id == requested_id:
+        return True
+    try:
+        return uuid_to_bytes(stored_id) == uuid_to_bytes(requested_id)
+    except ValueError:
+        return False
 
 
 def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:
