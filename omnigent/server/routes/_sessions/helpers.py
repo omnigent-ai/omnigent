@@ -68,6 +68,7 @@ from omnigent.entities.conversation import (
     parse_item_data,
 )
 from omnigent.entities.permission import SessionPermission
+from omnigent.entities.workflow_questions import CAP_WORKFLOW_ANSWER_RECEIPTS
 from omnigent.errors import (
     SESSION_AGENT_MISSING_MESSAGE,
     ErrorCategory,
@@ -116,7 +117,11 @@ from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
-from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
+from omnigent.runner.transports.ws_tunnel.transport import (
+    CANCEL_ON_ABANDON,
+    REQUIRED_CAPABILITY,
+    MissingRunnerCapability,
+)
 from omnigent.runtime import (
     get_policy_store,
     inflight_text,
@@ -4000,6 +4005,9 @@ def _publish_elicitation_resolved(
     session_stream.publish(session_id, payload)
 
 
+_WORKFLOW_ANSWER_TIMEOUT_S = 10.0
+
+
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
@@ -4026,7 +4034,8 @@ async def _forward_approval_to_runner(
         "action": "accept"}``.
     :param runner_router: Router used to resolve the bound runner, or
         ``None`` in in-process setups (forward skipped).
-    :param require_receipt: Bound the tunnel wait and withdraw an unsent answer on timeout.
+    :param require_receipt: Require workflow receipts and withdraw unsent answers on timeout.
+    :raises OmnigentError: The runner is too old to acknowledge workflow answers.
     :returns: The runner response, or ``None`` if it could not be reached.
     """
     if data.get("action") in ("decline", "cancel"):
@@ -4040,11 +4049,22 @@ async def _forward_approval_to_runner(
     try:
         if require_receipt:
             # The tunnel waits for a response head outside httpx's read timeout.
-            async with asyncio.timeout(10.0):
+            async with asyncio.timeout(_WORKFLOW_ANSWER_TIMEOUT_S):
                 return await runner_client.post(
-                    path, json=event, timeout=10.0, extensions={CANCEL_ON_ABANDON: True}
+                    path,
+                    json=event,
+                    timeout=_WORKFLOW_ANSWER_TIMEOUT_S,
+                    extensions={
+                        CANCEL_ON_ABANDON: True,
+                        REQUIRED_CAPABILITY: CAP_WORKFLOW_ANSWER_RECEIPTS,
+                    },
                 )
         return await runner_client.post(path, json=event, timeout=10.0)
+    except MissingRunnerCapability as exc:
+        raise OmnigentError(
+            "Your answer wasn't sent. Update the runner before answering workflow questions.",
+            code=ErrorCode.RUNNER_CAPABILITY_MISMATCH,
+        ) from exc
     except (httpx.HTTPError, ConnectionError, TimeoutError):
         _logger.exception(
             "Approval forward failed for %r",

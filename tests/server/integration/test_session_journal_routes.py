@@ -1121,6 +1121,74 @@ async def test_a_workflow_question_before_replay_is_not_an_answered_duplicate(
     assert not runner.get("posts")
 
 
+@pytest.mark.parametrize("failure", ["older_runner", "rejection", "timeout"])
+async def test_a_workflow_question_stays_open_without_a_receipt(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from omnigent.entities.workflow_questions import CAP_WORKFLOW_ANSWER_RECEIPTS
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        HelloFrame,
+        ResponseEndFrame,
+        ResponseHeadFrame,
+    )
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import helpers
+
+    session_id = _session(db_uri)
+    journal = f"/v1/sessions/{session_id}/journal"
+    plan = await client.post(
+        journal, json=_write("plan", _ONE_TASK_PLAN, "tool:plan"), headers=_runner(session_id)
+    )
+    assert plan.status_code == 200, plan.text
+    body = {"step": "deploy", "questions": [_DEPLOY_QUESTION], "idempotency_key": "tool:ask"}
+    asked = await client.post(f"{journal}/input-requests", json=body, headers=_runner(session_id))
+    assert asked.status_code == 200, asked.text
+    card = f"/v1/sessions/{session_id}/elicitations/{asked.json()['elicitation_id']}"
+
+    registry = TunnelRegistry()
+    hello = HelloFrame(runner_version="test", frame_protocol_version=1)
+    if failure != "older_runner":
+        hello.capabilities.append(CAP_WORKFLOW_ANSWER_RECEIPTS)
+    tunnel = registry.register("runner", AsyncMock(), hello)
+    sent = []
+
+    async def send(*_: object, request_id: str | None = None) -> None:
+        assert request_id is not None  # The tunnel can withdraw an abandoned answer.
+        sent.append(request_id)
+        if failure == "timeout":
+            # Yield once so the real deadline cancels this request before a response.
+            await asyncio.sleep(0)
+            pytest.fail("the workflow answer had no deadline")
+        registry.route_response_frame(
+            "runner", ResponseHeadFrame(id=request_id, status=409, headers=[])
+        )
+        registry.route_response_frame("runner", ResponseEndFrame(id=request_id))
+
+    monkeypatch.setattr(registry, "send_text", send)
+    if failure == "timeout":
+        monkeypatch.setattr(helpers, "_WORKFLOW_ANSWER_TIMEOUT_S", 0.0)
+    async with httpx.AsyncClient(
+        transport=WSTunnelTransport(registry, "runner"), base_url="http://runner"
+    ) as runner:
+        monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner))
+        answer = {"action": "accept", "content": {"Approve the deploy to prod?": "Hold"}}
+        reply = await client.post(f"{card}/resolve", json=answer, headers=_headers())
+    assert reply.status_code == 503, reply.text
+    assert (await client.get(card, headers=_headers())).json()["status"] == "pending"
+    assert not tunnel.in_flight
+    if failure == "older_runner":
+        # Older runners can consume an answer and still respond with no_live_harness.
+        assert not sent
+        assert "runner_capability_mismatch" in reply.text
+    else:
+        assert len(sent) == 1
+
+
 async def test_a_retried_workflow_question_reuses_its_status_and_question(
     client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

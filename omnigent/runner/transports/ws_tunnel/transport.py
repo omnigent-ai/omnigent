@@ -112,6 +112,11 @@ class _TunneledByteStream(httpx.AsyncByteStream):
 # A request extension: a caller that gives up before the head wants the request dropped
 # if still queued, and stopped on the runner otherwise. Others keep being delivered.
 CANCEL_ON_ABANDON = "runner_tunnel_cancel_on_abandon"
+REQUIRED_CAPABILITY = "runner_tunnel_required_capability"
+
+
+class MissingRunnerCapability(httpx.TransportError):
+    """The connected runner cannot handle this request. Nothing was sent."""
 
 
 class WSTunnelTransport(httpx.AsyncBaseTransport):
@@ -158,6 +163,15 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             # away" is identical to "TCP connect refused."
             raise httpx.ConnectError(f"runner {self._runner_id!r} is offline")
 
+        generation = request.extensions.get("runner_tunnel_generation")
+        required = request.extensions.get(REQUIRED_CAPABILITY)
+        if required is not None:
+            if required not in session.hello.capabilities:
+                raise MissingRunnerCapability(required, request=request)
+            # A reconnect during the body read must not bypass the capability check.
+            if generation is None:
+                generation = session.generation
+
         req_id = uuid.uuid4().hex
         cancel_on_abandon = request.extensions.get(CANCEL_ON_ABANDON) is True
         # Read the request body up front. A small one rides inside the request frame;
@@ -168,7 +182,7 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             state = self._registry.open_request(
                 self._runner_id,
                 req_id,
-                generation=request.extensions.get("runner_tunnel_generation"),
+                generation=generation,
             )
         except KeyError as exc:
             raise httpx.ConnectError(f"runner {self._runner_id!r} is offline") from exc

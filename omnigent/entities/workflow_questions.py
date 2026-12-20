@@ -20,6 +20,7 @@ QUESTIONS_MAX = 3
 OPTIONS_MIN = 2
 OPTIONS_MAX = 4
 WORKFLOW_ELICITATION_PREFIX = "elicit_journal_"
+CAP_WORKFLOW_ANSWER_RECEIPTS = "workflow_answer_receipts_v1"
 _RECOMMENDED_SUFFIX = " (recommended)"
 
 
