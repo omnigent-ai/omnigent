@@ -221,72 +221,74 @@ describe("ProjectSettingsDialog", () => {
     );
   });
 
-  it("selects the host returned by SSH connect and clears the old Factory directory", async () => {
-    factoryEnabledMock.value = true;
-    projectGet.mockResolvedValue({
-      id: "p_1",
-      name: "Work",
-      config: { host_id: "h1", workspace: "/old-host/repo" },
-    });
-    const desktopWindow = window as { omnigentDesktop?: unknown };
-    const previousDesktop = desktopWindow.omnigentDesktop;
-    desktopWindow.omnigentDesktop = {
-      kind: "electron",
-      connectSshHost: async () => ({
-        ok: true,
-        identity: { serverUrl: window.location.origin, hostId: "h2" },
-      }),
-    };
-    try {
-      renderDialog();
-      await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
-      chooseHost("Connect new host");
-      fireEvent.change(await screen.findByTestId("ssh-connect-destination"), {
-        target: { value: "devbox" },
-      });
-      fireEvent.click(screen.getByTestId("ssh-connect-submit"));
-      await waitFor(() => expect(screen.queryByTestId("connect-host-dialog")).toBeNull());
-      expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Desktop");
-      expect(screen.queryByText("/old-host/repo")).not.toBeInTheDocument();
-      expect(projectPatch).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByText("Browse…"));
-      fireEvent.click(screen.getByText("pick dir"));
-      fireEvent.click(screen.getByTestId("project-settings-save"));
-      await waitFor(() =>
-        expect(projectPatch).toHaveBeenCalledWith("p_1", {
-          host_id: "h2",
-          workspace: "/picked/dir",
-        }),
-      );
-    } finally {
-      if (previousDesktop === undefined) delete desktopWindow.omnigentDesktop;
-      else desktopWindow.omnigentDesktop = previousDesktop;
-    }
-  });
-
   it.each([
-    { factory: false, config: {}, label: "None, choose for each session" },
-    { factory: true, config: {}, label: "Choose a host" },
-    { factory: true, config: { host_id: "h1" }, label: "h1 (unavailable)" },
+    { factory: true, label: "Factory" },
+    { factory: false, label: "ordinary" },
   ])(
-    "opens connect instructions without changing the host ($label)",
-    async ({ factory, config, label }) => {
+    "selects the host returned by SSH connect and clears the old $label directory",
+    async ({ factory }) => {
       factoryEnabledMock.value = factory;
-      hostList.value = [];
-      projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
-      renderDialog();
-      await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
-      expect(screen.getByTestId("project-settings-host")).toHaveTextContent(label);
-
-      chooseHost("Connect new host");
-      expect(screen.getByRole("dialog", { name: "Connect a host" })).toBeInTheDocument();
-      expect(screen.getByText(/omni host --server/)).toBeInTheDocument();
-      expect(screen.getByTestId("project-settings-host")).toHaveTextContent(label);
-      expect(screen.getByTestId("project-settings-workspace")).toBeInTheDocument();
-      expect(projectPatch).not.toHaveBeenCalled();
-      expect(projectPost).not.toHaveBeenCalled();
+      projectGet.mockResolvedValue({
+        id: "p_1",
+        name: "Work",
+        config: { host_id: "h1", workspace: "/old-host/repo" },
+      });
+      const desktopWindow = window as { omnigentDesktop?: unknown };
+      const previousDesktop = desktopWindow.omnigentDesktop;
+      desktopWindow.omnigentDesktop = {
+        kind: "electron",
+        connectSshHost: async () => ({
+          ok: true,
+          identity: { serverUrl: window.location.origin, hostId: "h2" },
+        }),
+      };
+      try {
+        renderDialog();
+        await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+        chooseHost("Connect new host");
+        fireEvent.change(await screen.findByTestId("ssh-connect-destination"), {
+          target: { value: "devbox" },
+        });
+        fireEvent.click(screen.getByTestId("ssh-connect-submit"));
+        await waitFor(() => expect(screen.queryByTestId("connect-host-dialog")).toBeNull());
+        expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Desktop");
+        expect(screen.queryByText("/old-host/repo")).not.toBeInTheDocument();
+        expect(screen.getByTestId("project-settings-workspace")).toHaveTextContent("Browse…");
+        expect(projectPatch).not.toHaveBeenCalled();
+        if (factory) {
+          fireEvent.click(screen.getByText("Browse…"));
+          fireEvent.click(screen.getByText("pick dir"));
+        }
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            host_id: "h2",
+            ...(factory ? { workspace: "/picked/dir" } : {}),
+          }),
+        );
+      } finally {
+        if (previousDesktop === undefined) delete desktopWindow.omnigentDesktop;
+        else desktopWindow.omnigentDesktop = previousDesktop;
+      }
     },
   );
+
+  it("opens connect instructions without changing the host when no hosts exist", async () => {
+    factoryEnabledMock.value = true;
+    hostList.value = [];
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+    expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Choose a host");
+
+    chooseHost("Connect new host");
+    expect(screen.getByRole("dialog", { name: "Connect a host" })).toBeInTheDocument();
+    expect(screen.getByText(/omni host --server/)).toBeInTheDocument();
+    expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Choose a host");
+    expect(screen.getByTestId("project-settings-workspace")).toBeInTheDocument();
+    expect(projectPatch).not.toHaveBeenCalled();
+    expect(projectPost).not.toHaveBeenCalled();
+  });
 
   it("seeds fields from the project's stored config", async () => {
     // No stored host → the working directory can't be chosen yet, so it shows

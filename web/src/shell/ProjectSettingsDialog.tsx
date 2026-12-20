@@ -179,8 +179,8 @@ export function ProjectSettingsDialog({
   const factoryEnabled =
     isFeatureEnabled(info, "factory") &&
     (factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled);
-  const selectHost = (nextHostId: string) => {
-    if (nextHostId !== hostId && factoryEnabled) {
+  const selectHost = (nextHostId: string, clearWorkspace = factoryEnabled) => {
+    if (nextHostId !== hostId && clearWorkspace) {
       setWorkspace("");
       setWorkspaceHostId(null);
     }
@@ -864,7 +864,7 @@ export function ProjectSettingsDialog({
         serverUrl={getCliServerUrl()}
         onSshConnected={(connectedHostId) => {
           setConnectOpen(false);
-          selectHost(connectedHostId);
+          selectHost(connectedHostId, true);
         }}
       />
     </Dialog>
