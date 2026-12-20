@@ -696,6 +696,7 @@ afterEach(() => {
   clearFactoryDraftsForTests();
   localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   expect(unhandled).toEqual([]);
 });
 
@@ -1588,10 +1589,15 @@ it.each([true, false])(
       release = resolve;
     });
     const loadedPosition = newestFirst ? 220 : 20;
-    mount(<ActivityLinks loadedPosition={loadedPosition} />, `?event=100`, {
-      ...INFO,
-      factory_ticket_events_newest_first: newestFirst,
-    });
+    mount(
+      <ActivityLinks loadedPosition={loadedPosition} />,
+      `?event=100`,
+      {
+        ...INFO,
+        factory_ticket_events_newest_first: newestFirst,
+      },
+      { retry: 3, retryDelay: 0 },
+    );
     expect(await screen.findByRole("status", { name: "Loading activity" })).toBeVisible();
     expect(server.eventQueries.map((params) => Object.fromEntries(params))).toEqual([
       newestFirst
@@ -1608,6 +1614,7 @@ it.each([true, false])(
     const current = (position: number) =>
       document.querySelector(`[data-ticket-event-position="${position}"]`);
     expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load activity.");
+    expect(server.eventQueries).toHaveLength(1);
     expect(screen.queryByRole("status", { name: "Loading activity" })).toBeNull();
     server.eventStatus = null;
     fireEvent.click(screen.getByRole("button", { name: "Event 101" }));
@@ -1642,28 +1649,45 @@ it.each([true, false])(
             { limit: "50", after: "147" },
           ],
     );
+    const beforeFailedJump = positions();
+    server.eventStatus = 403;
+    server.eventGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fireEvent.click(screen.getByRole("button", { name: `Event ${loadedPosition}` }));
+    expect(await screen.findByRole("status", { name: "Loading activity" })).toBeVisible();
+    expect(positions()).toEqual(beforeFailedJump);
+    await act(async () => {
+      release();
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load activity.");
+    expect(positions()).toEqual(beforeFailedJump);
+    server.eventStatus = null;
+    server.eventGate = null;
     fireEvent.click(screen.getByRole("button", { name: "Clear event link" }));
     await waitFor(() =>
       expect(positions()).toEqual(
         Array.from({ length: 50 }, (_, index) => (newestFirst ? 191 : 0) + index),
       ),
     );
-    expect(server.eventQueries).toHaveLength(6);
+    expect(server.eventQueries).toHaveLength(7);
     await waitFor(() => expect(server.seen).toBe(newestFirst ? 240 : 49));
     fireEvent.click(screen.getByRole("button", { name: `Event ${loadedPosition}` }));
     await waitFor(() => expect(current(loadedPosition)).toHaveAttribute("aria-current", "true"));
-    expect(server.eventQueries).toHaveLength(6);
+    expect(server.eventQueries).toHaveLength(7);
   },
 );
 
 it.each([
-  { newestFirst: true, legacy: false, refreshOnly: false },
-  { newestFirst: false, legacy: false, refreshOnly: false },
-  { newestFirst: false, legacy: true, refreshOnly: false },
-  { newestFirst: false, legacy: true, refreshOnly: true },
+  { newestFirst: true, legacy: false, refreshOnly: false, fallback: "" },
+  { newestFirst: false, legacy: false, refreshOnly: false, fallback: "" },
+  { newestFirst: false, legacy: true, refreshOnly: false, fallback: "" },
+  { newestFirst: false, legacy: true, refreshOnly: true, fallback: "" },
+  { newestFirst: false, legacy: false, refreshOnly: false, fallback: "no push" },
+  { newestFirst: true, legacy: false, refreshOnly: false, fallback: "disconnected" },
 ])(
-  "catches up an exhausted event window through push and local comments (newest first: $newestFirst, legacy: $legacy, ignores refresh only: $refreshOnly)",
-  async ({ newestFirst, legacy, refreshOnly }) => {
+  "catches up an exhausted event window through push and local comments (newest first: $newestFirst, legacy: $legacy, ignores refresh only: $refreshOnly, fallback: $fallback)",
+  async ({ newestFirst, legacy, refreshOnly, fallback }) => {
     if (legacy) {
       const server = serve();
       server.ignoreSincePosition = !refreshOnly;
@@ -1755,16 +1779,19 @@ it.each([
       }
     }
     vi.stubGlobal("WebSocket", ActivitySocket);
-    const server = serve({ push: true });
+    if (fallback) vi.useFakeTimers({ shouldAdvanceTime: true });
+    const pushed = fallback !== "no push";
+    const server = serve({ push: pushed });
     server.events = Array.from({ length: 101 }, (_, position) =>
       comment(position, `Update ${position}`),
     );
     server.ticket.last_position = 100;
     await resolveIdentity();
-    await resolveServerInfo();
+    if (fallback === "disconnected") vi.setSystemTime(Date.now() + 10 * 60_000);
+    if (pushed) await resolveServerInfo(fallback === "disconnected");
     mount(<TicketView />, `?ticket=${TICKET_ID}&event=100`, {
       ...INFO,
-      ticket_activity_push: true,
+      ticket_activity_push: pushed,
       factory_ticket_events_newest_first: newestFirst,
     });
     await screen.findByText("Update 100");
@@ -1772,18 +1799,28 @@ it.each([
     await waitFor(() =>
       expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(newestFirst ? 100 : 54),
     );
-    await waitFor(() => expect(sockets).toHaveLength(1));
-    act(() => {
-      sockets[0].open();
-      sockets[0].advance(100);
-    });
+    if (pushed) {
+      await waitFor(() => expect(sockets).toHaveLength(1));
+      act(() => {
+        sockets[0].open();
+        sockets[0].advance(100);
+        if (fallback === "disconnected") sockets[0].close();
+      });
+    }
     const initialRequests = server.eventQueries.length;
     server.events.push(comment(101, "Arrived through push"));
     server.ticket.last_position = 101;
-    act(() => {
-      sockets[0].advance(101);
-      sockets[0].advance(101);
-    });
+    if (fallback) {
+      expect(screen.queryByText("Arrived through push")).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+    } else {
+      act(() => {
+        sockets[0].advance(101);
+        sockets[0].advance(101);
+      });
+    }
     await screen.findByText("Arrived through push");
     expect(
       server.eventQueries.slice(initialRequests).map((params) => Object.fromEntries(params)),
@@ -1874,23 +1911,6 @@ it("accepts a window bounding an unavailable event without seeking", async () =>
   await screen.findByText("This activity item is unavailable.");
   expect(server.eventQueries).toHaveLength(1);
   expect(document.querySelector('[aria-current="true"]')).toBeNull();
-});
-
-it("does not retry a refused activity window", async () => {
-  const server = serve();
-  server.eventStatus = 403;
-  mount(
-    <FactoryTicketActivity
-      projectId={PROJECT_ID}
-      ticketId={TICKET_ID}
-      firstUnreadPosition={null}
-    />,
-    "?event=100",
-    INFO,
-    { retry: 3, retryDelay: 0 },
-  );
-  expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load activity.");
-  expect(server.eventQueries).toHaveLength(1);
 });
 
 it("caps automatic legacy seeking while keeping manual paging available", async () => {
@@ -2112,6 +2132,7 @@ it("shows an automatic board check as System, not as the project owner who autho
 });
 
 it("keeps an already loaded full ask on the decision card after following an unrelated event link", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   const server = serve();
   const text = `${"Which release window should we use? ".repeat(15)}Keep the complete rollout context.`;
   server.events = [
@@ -2130,7 +2151,7 @@ it("keeps an already loaded full ask on the decision card after following an unr
     ask: { reason: "question", question: text.slice(0, 500), responders: [OWNER], position: 500 },
   };
   await resolveIdentity();
-  mount(
+  const { client } = mount(
     <>
       <Link to={`?ticket=${TICKET_ID}&event=120`}>Earlier context</Link>
       <Link to={`?ticket=${TICKET_ID}`}>Clear activity target</Link>
@@ -2156,6 +2177,20 @@ it("keeps an already loaded full ask on the decision card after following an unr
       "true",
     ),
   );
+  expect(card).toHaveTextContent("Keep the complete rollout context.");
+  expect(card).not.toHaveTextContent("The rest of this question hasn’t loaded here.");
+  const askWindowKey = [
+    ...factoryKeys.ticket(PROJECT_ID, TICKET_ID),
+    "events",
+    true,
+    "window",
+    500,
+  ];
+  expect(client.getQueryData(askWindowKey)).toBeDefined();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 1000);
+  });
+  expect(client.getQueryData(askWindowKey)).toBeUndefined();
   expect(card).toHaveTextContent("Keep the complete rollout context.");
   expect(card).not.toHaveTextContent("The rest of this question hasn’t loaded here.");
   fireEvent.click(screen.getByRole("link", { name: "Clear activity target" }));

@@ -49,6 +49,16 @@ type WindowPage = ActivityPage & {
 };
 type WindowData = InfiniteData<WindowPage, WindowParam>;
 const JUMP_CONTEXT = 3;
+const ACTIVITY_REFRESH_INTERVAL_MS = 5000;
+
+function hasExhaustedNewerEdge(page: WindowPage | undefined) {
+  return (
+    page?.trusted === true &&
+    page.atNewest &&
+    !page.newerCursor &&
+    (page.newestFirst || page.next_cursor === null)
+  );
+}
 
 function windowPageIndex(cached: WindowData | undefined, param: WindowParam) {
   const key = JSON.stringify(param);
@@ -291,6 +301,23 @@ export function useFactoryTicketActivity(
     },
     enabled: info !== "loading" && !push.removed && needsWindow,
     staleTime: Infinity,
+    refetchInterval: (query) => {
+      const pages = query.state.data?.pages;
+      const newest =
+        pages?.reduce(
+          (highest, page) =>
+            page.data.reduce((position, event) => Math.max(position, event.position), highest),
+          -1,
+        ) ?? -1;
+      const caughtUp = push.live && push.position !== null && newest >= push.position;
+      return needsWindow &&
+        !push.removed &&
+        pages?.every((page) => page.trusted) &&
+        hasExhaustedNewerEdge(pages.at(-1)) &&
+        !caughtUp
+        ? ACTIVITY_REFRESH_INTERVAL_MS
+        : false;
+    },
     refetchOnMount: false,
     refetchOnWindowFocus: false,
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
@@ -298,10 +325,7 @@ export function useFactoryTicketActivity(
   const windowActive = needsWindow && window.data?.pages.every((page) => page.trusted) !== false;
   const activePages = windowActive ? window.data?.pages : cached?.pages;
   const newestWindowPage = window.data?.pages.at(-1);
-  const windowNewerEdgeExhausted =
-    newestWindowPage?.atNewest === true &&
-    !newestWindowPage.newerCursor &&
-    (newestWindowPage.newestFirst || newestWindowPage.next_cursor === null);
+  const windowNewerEdgeExhausted = hasExhaustedNewerEdge(newestWindowPage);
   const latest =
     activePages?.reduce(
       (position, page) =>
@@ -325,7 +349,7 @@ export function useFactoryTicketActivity(
     getNextPageParam: (page, _pages, _param, params) =>
       page.data.length > 0 && !params.includes(page.next_cursor) ? page.next_cursor : null,
     enabled: info !== "loading" && !push.removed && !windowActive,
-    refetchInterval: caughtUp || windowActive ? false : 5000,
+    refetchInterval: caughtUp || windowActive ? false : ACTIVITY_REFRESH_INTERVAL_MS,
     refetchOnWindowFocus: false,
     refetchOnMount: true,
   });
@@ -409,12 +433,22 @@ export function useFactoryTicketActivity(
   }, [latest, latestOutput, client, projectId, ticketId, push.removed]);
   const pages = query.data?.pages;
   const windowPages = window.data?.pages;
+  const eventScope = JSON.stringify([projectId, ticketId]);
+  const previousVisible = useRef<{ scope: string; events: TicketEvent[] } | null>(null);
   const events = useMemo(() => {
     if (push.removed) return [];
+    if (windowActive && !windowPages)
+      return previousVisible.current?.scope === eventScope ? previousVisible.current.events : [];
     if (windowActive) return windowPages?.flatMap((page) => page.data) ?? [];
     const entries = pages?.flatMap((page) => page.data) ?? [];
     return loadsOlder ? entries.reverse() : entries;
-  }, [pages, loadsOlder, push.removed, windowActive, windowPages]);
+  }, [pages, loadsOlder, push.removed, windowActive, windowPages, eventScope]);
+  useEffect(() => {
+    if (push.removed || previousVisible.current?.scope !== eventScope)
+      previousVisible.current = null;
+    if (!push.removed && (windowActive ? window.data : query.data))
+      previousVisible.current = { scope: eventScope, events };
+  }, [push.removed, eventScope, windowActive, window.data, query.data, events]);
   const windowDirection = (older: boolean) => ({
     hasNextPage: older ? window.hasPreviousPage : window.hasNextPage,
     fetchNextPage: older ? window.fetchPreviousPage : window.fetchNextPage,
