@@ -259,6 +259,7 @@ describe("the page snapshot", () => {
     document.body.innerHTML =
       '<p>   </p><p hidden>secret one</p><p aria-hidden="true">secret two</p>' +
       '<p style="display: none">secret three</p><p>shown</p>' +
+      '<div style="display: contents; visibility: hidden">secret four</div>' +
       "<textarea>draft</textarea><select><option>Pick</option></select>";
     const tree = snapshot();
     expect(tree).toContain('- text "shown"');
@@ -282,5 +283,21 @@ describe("the page snapshot", () => {
       .map((line) => JSON.parse(line.slice("- text ".length)).length);
     expect(listed.reduce((sum, length) => sum + length, 0)).toBeLessThanOrEqual(4000);
     expect(texts.filter((line) => line.includes("truncated"))).toHaveLength(1);
+  });
+
+  it("gives the text budget to what's on screen first, keeping the tree in page order", () => {
+    document.body.innerHTML =
+      Array.from(
+        { length: 25 },
+        (_, i) => `<p data-y="-100">${String(i).padStart(3, "0")}${"o".repeat(197)}</p>`,
+      ).join("") + "<p>Current answer</p>";
+    const texts = snapshot()
+      .split("\n")
+      .filter((line) => line.startsWith("- text "));
+    expect(texts).toContain('- text "Current answer"');
+    expect(texts.at(-1)).toBe('- text "…truncated"');
+    // Off-screen text that fits still comes first, in page order.
+    expect(texts[0]).toMatch(/^- text "000o/);
+    expect(texts.indexOf('- text "Current answer"')).toBe(texts.length - 2);
   });
 });

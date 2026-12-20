@@ -289,27 +289,29 @@ const SNAPSHOT_JS = `(() => {
   // A page's visible text, in its place: a run of it is a line of its own ("- text"), unless
   // it sits in a named element (a button, a heading, a status), whose name already says it.
   // Containers' names run their content together, so text in them still has its lines. At
-  // most this much a run, and this much in all, after which a last line says it was cut.
+  // most this much a run, and this much in all, given to what's on screen first; a last line
+  // says if any was left out.
   const CONTAINERS = new Set(['main', 'region', 'article', 'complementary', 'navigation', 'banner', 'contentinfo', 'form', 'search', 'dialog', 'alertdialog', 'group', 'document', 'application', 'list', 'table', 'tabpanel', 'feed', 'grid', 'tree', 'menu', 'menubar', 'toolbar', 'tablist']);
   const NO_TEXT_RUNS = new Set(['textarea', 'select', 'option', 'datalist', 'script', 'style', 'noscript', 'template']);
   const MAX_TEXT_RUN = 200;
   const MAX_TEXT_CHARS = 4000;
-  let textChars = 0;
-  let textCut = false;
-  function addText(node, host, depth, parent, shown, contents) {
-    if (textCut || NO_TEXT_RUNS.has(host.tagName.toLowerCase())) return;
+  function addText(node, host, depth, parent, shown, contents, style) {
+    if (NO_TEXT_RUNS.has(host.tagName.toLowerCase())) return;
+    // Its element's box may be skipped over (display: contents), but its text shows only if
+    // the element itself is visible.
+    if (style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return;
     const run = node.textContent.replace(/\\s+/g, ' ').trim();
     if (!run || (host.closest && host.closest('[aria-hidden="true"]'))) return;
     if (shown && shown.name && !CONTAINERS.has(shown.role)) return;
     const text = run.length > MAX_TEXT_RUN ? run.slice(0, MAX_TEXT_RUN) + '…' : run;
-    const line = { el: null, parent, side: sideOf(host, contents), text: true };
-    if (textChars + text.length > MAX_TEXT_CHARS) {
-      textCut = true;
-      entries.push({ ...line, line: '  '.repeat(depth) + '- text "…truncated"' });
-      return;
-    }
-    textChars += text.length;
-    entries.push({ ...line, line: '  '.repeat(depth) + '- text ' + JSON.stringify(text) });
+    entries.push({
+      el: null,
+      parent,
+      side: sideOf(host, contents),
+      text: true,
+      chars: text.length,
+      line: '  '.repeat(depth) + '- text ' + JSON.stringify(text),
+    });
   }
 
   // Every element with a line, in page order, with the index of the nearest one above it
@@ -343,7 +345,7 @@ const SNAPSHOT_JS = `(() => {
     const childNamed = picked ? !!name : namedAbove;
     const childShown = picked ? { role, name } : shown;
     for (const child of el.childNodes) {
-      if (child.nodeType === 3) addText(child, el, childDepth, index, childShown, contents);
+      if (child.nodeType === 3) addText(child, el, childDepth, index, childShown, contents, style);
       else walk(child, childDepth, index, childNamed, childShown);
     }
   }
@@ -355,9 +357,25 @@ const SNAPSHOT_JS = `(() => {
   // shape; a last line says how many were left out. Only lines shown get refs.
   const MAX_TREE_CHARS = 24000;
   const kept = new Array(entries.length).fill(false);
+  // The text budget, given to what's on screen first, then the rest in page order; text left
+  // out is never kept.
+  let textChars = 0;
+  let textCut = false;
+  for (const offScreen of [false, true]) {
+    for (const entry of entries) {
+      if (!entry.text || !!entry.side !== offScreen) continue;
+      if (textChars + entry.chars > MAX_TEXT_CHARS) {
+        entry.dropped = true;
+        textCut = true;
+      } else {
+        textChars += entry.chars;
+      }
+    }
+  }
   let used = 0;
   // Keep entry i and those above it that aren't kept yet, if they all fit.
   function keep(i) {
+    if (entries[i].dropped) return;
     const chain = [];
     let cost = 0;
     for (let at = i; at !== -1 && !kept[at]; at = entries[at].parent) {
@@ -380,6 +398,7 @@ const SNAPSHOT_JS = `(() => {
   const lines = ['viewport: ' + scrollTop + '–' + (scrollTop + viewHeight) + ' of ' + pageHeight + 'px'];
   let left = 0;
   for (let i = 0; i < entries.length; i++) {
+    if (entries[i].dropped) continue;
     if (!kept[i]) {
       left++;
       continue;
@@ -393,6 +412,7 @@ const SNAPSHOT_JS = `(() => {
     window.__omni_refs__.set(ref, new WeakRef(entries[i].el));
     lines.push(entries[i].line + ' [ref=' + ref + ']');
   }
+  if (textCut) lines.push('- text "…truncated"');
   if (left > 0) lines.push('… ' + left + ' more');
 
   return JSON.stringify({
