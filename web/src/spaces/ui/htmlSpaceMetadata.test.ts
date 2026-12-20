@@ -12,12 +12,14 @@ import {
 } from "./htmlSpaceMetadata";
 
 describe("htmlSpaceMetadata", () => {
-  it("reads and writes omnigent-space-id without corrupting formatting or comments", () => {
+  it("reads and writes omnigent-space-id without corrupting formatting, comments, or unrelated meta tags", () => {
     const html = [
       "<!doctype html>",
       "<html>",
       "<head>",
       '  <!-- <meta name="omnigent-space-id" content="commented-id" /> -->',
+      '  <meta data-name="omnigent-space-id" name="description" content="keep this" />',
+      '  <meta name="description" content=\'Use name="omnigent-space-id" in examples\' />',
       "  <title>Weekly Report</title>",
       "</head>",
       "<body><p>Hello</p></body>",
@@ -29,11 +31,23 @@ describe("htmlSpaceMetadata", () => {
     const withId = writeHtmlSpaceId(html, "abc123def456");
     expect(readHtmlSpaceId(withId)).toBe("abc123def456");
     expect(withId).toContain('<!-- <meta name="omnigent-space-id" content="commented-id" /> -->');
+    expect(withId).toContain(
+      '<meta data-name="omnigent-space-id" name="description" content="keep this" />',
+    );
+    expect(withId).toContain(
+      '<meta name="description" content=\'Use name="omnigent-space-id" in examples\' />',
+    );
     expect(htmlMatchesPublishedSpace(html, withId)).toBe(true);
+    // Edits to unrelated meta tags remain detectable during comparison.
+    expect(htmlMatchesPublishedSpace(html.replace("keep this", "changed"), withId)).toBe(false);
+    expect(htmlMatchesPublishedSpace(html.replace("in examples", "in docs"), withId)).toBe(false);
 
     const replaced = writeHtmlSpaceId(withId, "fedcba987654");
     expect(readHtmlSpaceId(replaced)).toBe("fedcba987654");
     expect(replaced).not.toContain("abc123def456");
+    expect(replaced).toContain(
+      '<meta data-name="omnigent-space-id" name="description" content="keep this" />',
+    );
     expect(htmlMatchesPublishedSpace(withId, replaced)).toBe(true);
     expect(htmlMatchesPublishedSpace(html, replaced.replace("Hello", "Updated"))).toBe(false);
   });

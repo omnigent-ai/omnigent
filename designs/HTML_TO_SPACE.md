@@ -32,12 +32,12 @@ Promoting an HTML file turns it into a Space using the existing `/v1/spaces` rou
 
 1. **Create (first publish, or "Publish as new Space"):**
    - Creates a Space named from the manifest `name`, else `<title>`, else the filename without extension.
-   - Inserts `<meta name="omnigent-space-id" content="<space_id>" />` into the HTML `<head>`.
+   - Embeds `<meta name="omnigent-space-id" content="<space_id>" />` in the published revision’s HTML `<head>`.
    - Uploads a revision (`POST /v1/spaces/{id}/revisions`) and publishes it (`POST /v1/spaces/{id}/publish`). If upload or publish fails, the unbuilt Space is discarded (`DELETE /v1/spaces/{id}?if_unbuilt=true`) so failed promotions leave no empty drafts.
-   - Writes the updated HTML (carrying the `<meta>` tag) back to the source file when the source is writable and unchanged since promotion started. Read-only sources (project files, read-only sessions, offline hosts) skip write-back and keep a per-tab `file -> space_id` link in `sessionStorage`.
+   - Writes the `<meta>` tag back to the source file only when the backing store supports atomic conditional replacement so concurrent agent or editor edits are never overwritten. Where conditional writes are not available (including the current workspace `PUT /filesystem/{path}` route and read-only project files), automatic write-back is skipped and a per-tab `file -> { spaceId, replacedMetaId }` override is kept in `sessionStorage`.
 2. **Update (existing Space):**
    - Requires `SpacePermissions.publish` on the target Space.
-   - Uploads and publishes a new revision. When the HTML does not carry an inline manifest and the Space already has a published revision, the upload passes `base_revision_id` so the Space’s existing `capabilities`, `collections`, `collection_scopes`, `constraints`, `actions`, `guide`, and `automation` carry over unchanged.
+   - Uploads and publishes a new revision. When the HTML does not carry an inline manifest and the Space already has a published revision, the upload passes `base_revision_id` so the Space’s existing `capabilities`, `collections`, `collection_scopes`, `constraints`, `actions`, `guide`, and `automation` carry over unchanged; if local preview observed new `data.v1.*` collection names, those are merged alongside existing schemas and `["data.read", "data.write"]`.
 3. **Share:**
    - Clicking **Share** on an unpromoted HTML file promotes it first, then opens the standard Space Share dialog (`PermissionsModal`).
    - Clicking **Share** on a linked Space with unpublished changes updates the Space first (when the viewer has `publish`), then opens Share.
@@ -111,6 +111,7 @@ Included in this change:
 
 Deferred follow-ups:
 
+- Atomic conditional filesystem writes (`If-Match` / expected content hash) so `FileViewer` can safely write `<meta name="omnigent-space-id">` back to workspace files without a read/write race.
 - Bundling or warning about local relative assets (`./style.css`, `./image.png`) when promoting multi-file HTML folders.
 - Standalone offline SDK shim helper for pages exported outside Omnigent.
 - Server-persisted `source -> space_id` links for immutable read-only artifacts across browser sessions.

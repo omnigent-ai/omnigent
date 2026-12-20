@@ -118,13 +118,7 @@ import {
   MOD_KEY,
 } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import {
-  downloadApiFile,
-  downloadWorkspaceFile,
-  fetchFileContent,
-  useFileContent,
-} from "@/hooks/useFileContent";
-import { CONFLICT_CHECK_TIMEOUT_MS } from "./useEditorAutoSave";
+import { downloadApiFile, downloadWorkspaceFile, useFileContent } from "@/hooks/useFileContent";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useHostSshTarget } from "@/hooks/useHostSshTarget";
 import { useRepositoryContext } from "@/hooks/useRepositoryContext";
@@ -153,7 +147,6 @@ import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
-import { useWriteFileContent } from "@/hooks/useWriteFileContent";
 import { PermissionsModal } from "@/components/PermissionsModal";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { useHtmlSpacePromotion } from "@/spaces/ui/useHtmlSpacePromotion";
@@ -1761,31 +1754,8 @@ function FileViewerBody({
             : fileViewMode;
   const diffViewActive = viewMode === "diff";
   const spacesEnabled = useSpacesEnabled();
-  const writeHtmlFile = useWriteFileContent(conversationId);
-  const canWriteBackHtml = !project && canEdit && !isEditorDirty && !isDeletedFile;
-  const canWriteBackHtmlRef = useRef(canWriteBackHtml);
-  canWriteBackHtmlRef.current = canWriteBackHtml;
-  const writeHtmlBack = useCallback(
-    (updatedHtml: string) => writeHtmlFile.mutateAsync({ path, content: updatedHtml }),
-    [path, writeHtmlFile],
-  );
-  // Re-reads the live file before write-back so concurrent agent or editor edits are never clobbered.
-  const verifyHtmlSourceUnchanged = useCallback(
-    async (expectedHtml: string) => {
-      if (!canWriteBackHtmlRef.current) return false;
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), CONFLICT_CHECK_TIMEOUT_MS);
-      try {
-        const latest = await fetchFileContent(conversationId, path, controller.signal);
-        return canWriteBackHtmlRef.current && !latest.truncated && latest.content === expectedHtml;
-      } catch {
-        return false;
-      } finally {
-        window.clearTimeout(timer);
-      }
-    },
-    [conversationId, path],
-  );
+  // The filesystem PUT route has no atomic compare-and-swap, so FileViewer skips automatic
+  // source write-back and relies on the scoped session fallback (plus any inline Space ID meta).
   const htmlSpace = useHtmlSpacePromotion({
     enabled:
       spacesEnabled &&
@@ -1798,8 +1768,6 @@ function FileViewerBody({
     locatorKey: project
       ? `project:${project.projectId}:${project.file.id}`
       : `session:${conversationId}:${path}`,
-    writeBack: canWriteBackHtml ? writeHtmlBack : undefined,
-    verifySourceUnchanged: canWriteBackHtml ? verifyHtmlSourceUnchanged : undefined,
   });
   // Keep cited chart and large Markdown source for the visit so clearing the
   // citation cannot drop unsaved edits by returning to Preview.

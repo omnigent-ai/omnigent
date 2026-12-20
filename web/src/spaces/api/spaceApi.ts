@@ -580,15 +580,29 @@ function parseRecordDefaults(value: unknown): SpaceRecordDefaults {
   );
 }
 
+function parseCollectionSchemas(value: unknown): Record<string, Record<string, unknown>> {
+  if (!isRecord(value)) return {};
+  const result: Record<string, Record<string, unknown>> = {};
+  for (const [name, schema] of Object.entries(value)) {
+    if (isRecord(schema)) result[name] = schema;
+  }
+  return result;
+}
+
 /**
  * A revision of a space the viewer may publish, with its page and sample records. Used for a
- * template draft's preview.
+ * template draft's preview and merging observed collections on HTML updates.
  */
 export async function getSpaceRevision(
   appId: string,
   revisionId: string,
   signal?: AbortSignal,
-): Promise<SpaceContent & { collection_defaults: SpaceRecordDefaults }> {
+): Promise<
+  SpaceContent & {
+    collections?: Record<string, Record<string, unknown>>;
+    collection_defaults: SpaceRecordDefaults;
+  }
+> {
   const body = await spaceRequest(appPath(appId, `/revisions/${encodeURIComponent(revisionId)}`), {
     signal,
   });
@@ -602,6 +616,7 @@ export async function getSpaceRevision(
     capabilities: Array.isArray(body.capabilities)
       ? body.capabilities.filter((item): item is string => typeof item === "string")
       : [],
+    collections: parseCollectionSchemas(body.collections),
     collection_defaults: parseRecordDefaults(body.collection_defaults),
   };
 }

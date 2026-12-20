@@ -208,6 +208,31 @@ describe("useHtmlSpacePromotion", () => {
     expect(postPaths).toEqual(["/v1/spaces/sp_1/revisions", "/v1/spaces/sp_1/publish"]);
     expect(result.current.shareOpen).toBe(true);
     expect(result.current.shareTarget?.published_revision).toBe("rev_2");
+
+    // When published content cannot be read to verify freshness, Share reports an error instead
+    // of silently sharing a potentially stale revision.
+    act(() => result.current.setShareOpen(false));
+    queryClient.removeQueries({ queryKey: ["spaces", "content"] });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/v1/spaces/sp_1/content") {
+          return new Response(JSON.stringify({ error: { message: "Unavailable" } }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify(makeSpace({ published_revision: "rev_2" })), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    await act(async () => {
+      await result.current.share();
+    });
+    expect(result.current.shareOpen).toBe(false);
   });
 
   it("aborts linked Share cleanly if the user switches to another file during the content fetch", async () => {

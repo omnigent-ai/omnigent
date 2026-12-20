@@ -10,6 +10,7 @@ import {
   createSpace,
   createSpaceRevision,
   discardUnbuiltSpace,
+  getSpaceRevision,
   publishSpaceRevision,
 } from "@/spaces/api/spaceApi";
 import type { SpaceCapability } from "@/spaces/sdk/spaceProtocol";
@@ -111,6 +112,59 @@ function buildFullRevision(
     sdk_version: 1,
     capabilities,
     collections,
+  };
+}
+
+const KNOWN_SPACE_CAPABILITIES = new Set<SpaceCapability>([
+  "data.read",
+  "data.write",
+  "sessions.read",
+  "tickets.read",
+]);
+
+function validObservedCollections(observedCollections?: readonly string[]): string[] {
+  const names: string[] = [];
+  for (const name of observedCollections ?? []) {
+    if (COLLECTION_NAME_PATTERN.test(name) && !names.includes(name)) {
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+async function buildDerivedUpdateRevision(
+  targetSpace: Space,
+  baseRevisionId: string,
+  htmlWithMeta: string,
+  observedCollections?: readonly string[],
+): Promise<CreateDerivedSpaceRevisionRequest> {
+  const observed = validObservedCollections(observedCollections);
+  if (observed.length === 0) {
+    return { base_revision_id: baseRevisionId, html: htmlWithMeta };
+  }
+  // Preserve existing collection schemas while adding newly observed collections and data caps.
+  const base = await getSpaceRevision(targetSpace.id, baseRevisionId);
+  const mergedCollections: Record<string, Record<string, unknown>> = {
+    ...(base.collections ?? {}),
+  };
+  for (const name of observed) {
+    if (!(name in mergedCollections)) {
+      mergedCollections[name] = PERMISSIVE_COLLECTION_SCHEMA;
+    }
+  }
+  const mergedCapabilities = new Set<SpaceCapability>();
+  for (const cap of base.capabilities) {
+    if (KNOWN_SPACE_CAPABILITIES.has(cap as SpaceCapability)) {
+      mergedCapabilities.add(cap as SpaceCapability);
+    }
+  }
+  mergedCapabilities.add("data.read");
+  mergedCapabilities.add("data.write");
+  return {
+    base_revision_id: baseRevisionId,
+    html: htmlWithMeta,
+    capabilities: [...mergedCapabilities],
+    collections: mergedCollections,
   };
 }
 
@@ -231,7 +285,12 @@ export async function promoteHtmlToSpace(options: PromoteHtmlOptions): Promise<P
     assertHtmlSize(htmlWithMeta);
     const revisionPayload: CreateSpaceRevisionRequest | CreateDerivedSpaceRevisionRequest =
       !manifest && targetSpace.published_revision
-        ? { base_revision_id: targetSpace.published_revision, html: htmlWithMeta }
+        ? await buildDerivedUpdateRevision(
+            targetSpace,
+            targetSpace.published_revision,
+            htmlWithMeta,
+            observedCollections,
+          )
         : buildFullRevision(htmlWithMeta, manifest, observedCollections);
     const { id: revisionId } = await createSpaceRevision(targetSpace.id, revisionPayload);
     const published = await publishSpaceRevision(targetSpace.id, revisionId, targetSpace.version);

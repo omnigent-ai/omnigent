@@ -20,6 +20,7 @@ vi.mock("@/spaces/host/SpaceFrame", () => ({
 function makePromotion(overrides: Partial<HtmlSpacePromotionState> = {}): HtmlSpacePromotionState {
   return {
     enabled: true,
+    locatorKey: "session:s1:board.html",
     busy: false,
     linkedSpace: null,
     checkingLink: false,

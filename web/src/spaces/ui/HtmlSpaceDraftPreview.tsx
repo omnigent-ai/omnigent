@@ -70,7 +70,7 @@ export function HtmlSpaceDraftPreview({ content, path, promotion }: HtmlSpaceDra
   const [usedDataApi, setUsedDataApi] = useState(false);
   useEffect(() => {
     setUsedDataApi(false);
-  }, [path, revisionKey]);
+  }, [promotion.locatorKey, revisionKey]);
 
   const handlePreviewRpc = useCallback(
     (method: SpaceMethod, params: Record<string, unknown>) => {
@@ -157,7 +157,7 @@ export function HtmlSpaceDraftPreview({ content, path, promotion }: HtmlSpaceDra
       )}
       <div className="flex min-h-0 flex-1">
         <SpaceFrame
-          key={revisionKey}
+          key={`${promotion.locatorKey}:${revisionKey}`}
           app={app}
           content={spaceContent}
           onRevisionChanged={() => undefined}

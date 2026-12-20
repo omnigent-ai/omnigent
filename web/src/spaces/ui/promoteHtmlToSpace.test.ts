@@ -154,9 +154,26 @@ describe("promoteHtmlToSpace", () => {
     ).toBe(true);
   });
 
-  it("updates an existing Space with base_revision_id when the HTML has no manifest", async () => {
+  it("updates an existing Space with base_revision_id when the HTML has no manifest, merging newly observed collections", async () => {
     const existing = makeSpace({ id: "sp_existing", published_revision: "rev_old", version: "v3" });
+    const tasksSchema = {
+      type: "object",
+      properties: { title: { type: "string" } },
+      required: ["title"],
+    };
     const requests = mockSpaceServer(({ method, path }) => {
+      if (method === "GET" && path === "/v1/spaces/sp_existing/revisions/rev_old") {
+        return [
+          200,
+          {
+            revision_id: "rev_old",
+            html: "<html><body>v1</body></html>",
+            sdk_version: 1,
+            capabilities: ["sessions.read", "data.read", "data.write"],
+            collections: { tasks: tasksSchema },
+          },
+        ];
+      }
       if (method === "POST" && path === "/v1/spaces/sp_existing/revisions") {
         return [201, { id: "rev_new" }];
       }
@@ -169,21 +186,39 @@ describe("promoteHtmlToSpace", () => {
     const html =
       '<html><head><meta name="omnigent-space-id" content="sp_existing" /></head><body>v2</body></html>';
 
-    const result = await promoteHtmlToSpace({
+    // Without observed collections, sends only base_revision_id + html (no extra GET).
+    const plainResult = await promoteHtmlToSpace({
       html,
       path: "app.html",
       targetSpace: existing,
       writeBack,
       queryClient,
     });
-
-    expect(result.created).toBe(false);
-    expect(result.wroteMeta).toBe(true);
-    // File already carried the same Space ID, so disk wasn't rewritten unnecessarily.
+    expect(plainResult.created).toBe(false);
+    expect(plainResult.wroteMeta).toBe(true);
     expect(writeBack).not.toHaveBeenCalled();
-    const revBody = requests.find((r) => r.path === "/v1/spaces/sp_existing/revisions")?.body;
-    expect(revBody?.base_revision_id).toBe("rev_old");
-    expect(revBody?.collections).toBeUndefined();
+    const plainBody = requests.find((r) => r.path === "/v1/spaces/sp_existing/revisions")?.body;
+    expect(plainBody?.base_revision_id).toBe("rev_old");
+    expect(plainBody?.collections).toBeUndefined();
+
+    // With newly observed collections, merges them alongside existing schemas and capabilities.
+    requests.length = 0;
+    await promoteHtmlToSpace({
+      html,
+      path: "app.html",
+      targetSpace: existing,
+      observedCollections: ["tasks", "notes"],
+      queryClient,
+    });
+    const mergedBody = requests.find((r) => r.path === "/v1/spaces/sp_existing/revisions")?.body;
+    expect(mergedBody?.base_revision_id).toBe("rev_old");
+    expect(mergedBody?.collections).toEqual({
+      tasks: tasksSchema,
+      notes: { type: "object", additionalProperties: true },
+    });
+    expect(mergedBody?.capabilities).toEqual(
+      expect.arrayContaining(["sessions.read", "data.read", "data.write"]),
+    );
   });
 
   it("skips writing back if the live source check fails, keeping a fallback scoped to the replaced inline ID", async () => {

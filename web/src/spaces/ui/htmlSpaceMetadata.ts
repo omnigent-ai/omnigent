@@ -190,11 +190,45 @@ function findTagClose(html: string, open: number): number {
   return -1;
 }
 
+// Parses actual attributes of a raw opening tag with quote awareness so `data-name=...` or
+// `name="omnigent-space-id"` inside another attribute's value is never mistaken for `name`.
+function getTagAttributeValue(rawTag: string, targetName: string): string | null {
+  const openMatch = /^<\s*[a-zA-Z][a-zA-Z0-9-]*/.exec(rawTag);
+  if (!openMatch) return null;
+  let i = openMatch[0].length;
+  const end = rawTag.length;
+  while (i < end) {
+    while (i < end && /[\s/]/.test(rawTag[i])) i += 1;
+    if (i >= end || rawTag[i] === ">") break;
+    const nameStart = i;
+    while (i < end && !/[\s=/>]/.test(rawTag[i])) i += 1;
+    const attrName = rawTag.slice(nameStart, i).toLowerCase();
+    while (i < end && /\s/.test(rawTag[i])) i += 1;
+    let value = "";
+    if (i < end && rawTag[i] === "=") {
+      i += 1;
+      while (i < end && /\s/.test(rawTag[i])) i += 1;
+      if (i < end && (rawTag[i] === '"' || rawTag[i] === "'")) {
+        const quote = rawTag[i];
+        i += 1;
+        const valStart = i;
+        while (i < end && rawTag[i] !== quote) i += 1;
+        value = rawTag.slice(valStart, i);
+        if (i < end && rawTag[i] === quote) i += 1;
+      } else {
+        const valStart = i;
+        while (i < end && !/[\s>]/.test(rawTag[i])) i += 1;
+        value = rawTag.slice(valStart, i);
+      }
+    }
+    if (attrName === targetName) return value;
+  }
+  return null;
+}
+
 function isSpaceIdMetaTag(tagName: string, rawTag: string): boolean {
   if (tagName !== "meta") return false;
-  return /\bname\s*=\s*(?:"omnigent-space-id"|'omnigent-space-id'|omnigent-space-id(?=\s|\/|>))/i.test(
-    rawTag,
-  );
+  return getTagAttributeValue(rawTag, "name")?.trim().toLowerCase() === SPACE_ID_META_NAME;
 }
 
 function startsWithLineBreak(html: string, offset: number): boolean {

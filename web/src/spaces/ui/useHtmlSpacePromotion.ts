@@ -62,6 +62,7 @@ export interface UseHtmlSpacePromotionOptions {
 
 export interface HtmlSpacePromotionState {
   enabled: boolean;
+  locatorKey: string;
   busy: boolean;
   /** The linked Space resolved from the server, or null if unlinked / unavailable. */
   linkedSpace: Space | null;
@@ -311,8 +312,16 @@ export function useHtmlSpacePromotion({
                 spaceContentQuery(target, target.published_revision),
               );
               needsUpdate = !htmlMatchesPublishedSpace(snapshot.html, published.html);
-            } catch {
-              needsUpdate = false;
+            } catch (error) {
+              if (
+                latestRef.current.enabled &&
+                latestRef.current.locatorKey === snapshot.locatorKey
+              ) {
+                toast.error(
+                  `Couldn’t check “${target.name}” before sharing: ${spaceErrorMessage(error)}`,
+                );
+              }
+              return;
             }
           }
           if (!latestRef.current.enabled || latestRef.current.locatorKey !== snapshot.locatorKey) {
@@ -338,6 +347,7 @@ export function useHtmlSpacePromotion({
 
   return {
     enabled,
+    locatorKey,
     busy,
     linkedSpace,
     checkingLink: Boolean(effectiveSpaceId !== null && spaceQuery.isPending),
