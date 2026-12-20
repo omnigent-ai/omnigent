@@ -243,62 +243,6 @@ export function formatUtcDay(day: number): string {
   return new Date(day * 86_400_000).toISOString().slice(0, 10);
 }
 
-/** Counts of surviving usage events, rather than unique people or completed work. */
-export interface FactoryTelemetry {
-  object: "project.telemetry";
-  project_id: string;
-  first_day: number;
-  last_day: number;
-  counts: Record<string, number>;
-  by_day: { day: number; counts: Record<string, number> }[];
-  approximate: boolean;
-  reasons: string[];
-}
-
-export interface FactoryMergedPr {
-  v: 1;
-  url: string;
-  merged_at: number | null;
-  session_id: string | null;
-  ticket_ids: string[];
-  ticket_count: number;
-}
-
-export interface FactoryPrRefresh {
-  complete: boolean;
-  building?: boolean;
-  generation?: string | null;
-  refreshed_at?: number | null;
-  count?: number | null;
-  skipped_invalid_urls?: number | null;
-}
-
-export interface FactoryPrBuild extends FactoryPrRefresh {
-  building: boolean;
-  progress: { phase: string; sources_read: number } | null;
-}
-
-export interface FactoryMetricPage<T> {
-  items: T[];
-  next_cursor: string | null;
-  unreadable: number;
-}
-
-export interface FactoryMergedPrPage extends FactoryMetricPage<FactoryMergedPr> {
-  refresh: FactoryPrRefresh | null;
-}
-
-/** Caller-reported commit counts, independent of the merged-PR index. */
-export interface FactoryCommitLineStats {
-  v: 1;
-  sha: string;
-  added: number;
-  removed: number;
-  raw_added: number;
-  raw_removed: number;
-  files: number;
-}
-
 export interface TicketLabel {
   key: string;
   value: string;
@@ -554,11 +498,6 @@ export const factoryKeys = {
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
-  telemetry: (projectId: string, days: number) =>
-    ["factory", projectId, "telemetry", days] as const,
-  mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
-  prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
-  lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   mandateProposalState: (projectId: string, proposalId: string) =>
     ["factory", projectId, "mandate-proposal-state", proposalId] as const,
@@ -710,8 +649,6 @@ function query(
   return text ? `?${text}` : "";
 }
 
-export { request as factoryRequest };
-
 async function request<T>(
   path: string,
   init?: AuthenticatedRequestInit,
@@ -819,46 +756,6 @@ export function getFactoryMemoryEntry(
   signal?: AbortSignal,
 ): Promise<FactoryMemoryEntry> {
   return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
-}
-
-export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
-  return request(projectPath(projectId, `/telemetry${query({ days })}`));
-}
-
-export function listFactoryMergedPrs(
-  projectId: string,
-  after: string | null = null,
-  signal?: AbortSignal,
-): Promise<FactoryMergedPrPage> {
-  return request(
-    projectPath(projectId, `/factory/beta/merged-prs${query({ after, limit: PAGE })}`),
-    {
-      signal,
-    },
-  );
-}
-
-export function rebuildFactoryMergedPrs(
-  projectId: string,
-  signal?: AbortSignal,
-): Promise<FactoryPrBuild> {
-  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), {
-    method: "POST",
-    signal,
-  });
-}
-
-export function listFactoryLineStats(
-  projectId: string,
-  after: string | null = null,
-  signal?: AbortSignal,
-): Promise<FactoryMetricPage<FactoryCommitLineStats>> {
-  return request(
-    projectPath(projectId, `/factory/beta/line-stats${query({ after, limit: PAGE })}`),
-    {
-      signal,
-    },
-  );
 }
 
 export async function updateWorkRules(
