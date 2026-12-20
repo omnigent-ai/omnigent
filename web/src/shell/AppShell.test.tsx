@@ -2974,11 +2974,12 @@ describe("Workspace rail maximize", () => {
     fireEvent.pointerEnter(screen.getByRole("button", { name: /open sidebar/i }));
     await waitFor(() => expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "true"));
 
-    // Pointer over something that is not the card, the trigger, or a popper.
-    fireEvent.pointerMove(screen.getByTestId("url-params"));
-    await waitFor(() =>
-      expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "false"),
-    );
+    // Keep moving outside the card, trigger, and poppers. The peek can render
+    // before the effect attaches the document pointermove listener.
+    await waitFor(() => {
+      fireEvent.pointerMove(screen.getByTestId("url-params"));
+      expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "false");
+    });
   });
 
   it("keeps peeking while the pointer is over the card itself", async () => {
