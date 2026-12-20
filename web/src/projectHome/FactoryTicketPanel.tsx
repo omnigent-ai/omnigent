@@ -582,8 +582,7 @@ function FactoryTicketPanelBody({
             onStart={(field) => editor.start(ticket, field)}
             onCancel={() => editor.cancel("title")}
           />
-          <div className="w-full empty:hidden">
-            <FactoryTicketWaitCard projectId={projectId} labels={ticket.labels} />
+          <div className="flex w-full flex-col gap-2 empty:hidden">
             {ticket.ask && (
               <FactoryTicketDecision
                 ask={ticket.ask}
@@ -698,6 +697,7 @@ function FactoryTicketPanelBody({
               }
             }}
           />
+          <FactoryTicketWaitCard projectId={projectId} labels={ticket.labels} />
           {isEndStage(stages, stage) && (
             <FactoryTicketFinalResult
               projectId={projectId}

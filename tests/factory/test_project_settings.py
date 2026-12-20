@@ -991,10 +991,12 @@ def test_work_rules_settings_validation_grid(
     # Guards atomic, fail-closed policy validation across schema, limits and owner authority.
     from copy import deepcopy
 
+    from omnigent.factory.signoffs import land_gate
     from omnigent.factory.work_rules import (
         check_work_rules_change,
         default_work_rules,
         project_work_rules,
+        store_work_rules,
         validate_work_rules,
     )
 
@@ -1074,6 +1076,24 @@ def test_work_rules_settings_validation_grid(
     for bad_stored in (None, {}, {"format": 2, "kinds": []}):
         assert project_work_rules({"work_rules": bad_stored}).error
 
+    # A v1 server can fill its registry independently of existing approval rules.
+    legacy = deepcopy(document)
+    legacy["kinds"] += [{"id": f"kind_{n}", "name": "Custom"} for n in range(8)]
+    for kind in legacy["kinds"]:
+        kind["start"] = {"instructions": "x" * 512}
+    stored: dict[str, Any] = {}
+    unified = deepcopy(document)
+    unified.update(format=2, approvals=[rule.model_dump() for rule in rules.approval_rules()])
+    for kind in unified["kinds"]:
+        for profile in kind["land"].values():
+            profile["requires"] = []
+    store_work_rules(stored, unified)
+    stored["work_rules"] = validate_work_rules(legacy).document()
+    reopened = project_work_rules(stored).document()
+    assert reopened and reopened["approvals"] == unified["approvals"]
+    store_work_rules(stored, reopened)
+    assert stored["work_rules"] == validate_work_rules(legacy).document()
+
     # Each independent relaxation must fail even when every other repair safeguard holds.
     strict = deepcopy(document)
     requirements = ["approved", "product-ok", "risk-ok", "owner-ok"]
@@ -1083,6 +1103,42 @@ def test_work_rules_settings_validation_grid(
             who: {"allowed": False, "requires": requirements} for who in ("owner", "non_owner")
         }
     strict["kinds"].append({**deepcopy(strict["kinds"][0]), "id": "incident"})
+    # A strict owner repair must replace corrupt approvals without opening landing.
+    with pytest.raises(OmnigentError, match="Keep the current approval rules"):
+        store_work_rules(stored, strict)
+    unified["approvals"].append(
+        {
+            "key": "a" * 32,
+            "name": "Incident sign-off",
+            "enabled": True,
+            "required": False,
+            "when": [{"kinds": ["incident"], "requester": "any", "risk": None}],
+        }
+    )
+    stored["work_rules_approvals"] = deepcopy(unified["approvals"])
+    stored["work_rules"] = {"format": 99}
+    damaged = deepcopy(stored)
+    without_incident = {**strict, "kinds": strict["kinds"][:-1]}
+    with pytest.raises(OmnigentError, match=r"Incident sign-off.*incident") as conflict:
+        store_work_rules(stored, without_incident)
+    assert conflict.value.code == ErrorCode.CONFLICT and stored == damaged
+    store_work_rules(stored, strict)
+    restored = project_work_rules(stored).document()
+    assert restored and restored["approvals"] == unified["approvals"]
+    # No registry can contain 24 custom kinds alongside the nine mandatory ones.
+    stored["work_rules_approvals"][-1]["when"][0]["kinds"] = [f"kind_{n}" for n in range(24)]
+    store_work_rules(stored, strict)
+    assert project_work_rules(stored).document() == strict
+    stored["work_rules_approvals"] = [{"unknown": True}]
+    labels = [{"key": "kind", "value": "feature"}]
+    stage = default_stages().initial
+    blocked = land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER, settings=stored)
+    assert not blocked.may_land and "repair work_rules" in blocked.reasons[0]
+    store_work_rules(stored, strict)
+    assert project_work_rules(stored).document() == strict
+    repaired = land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER, settings=stored)
+    assert not repaired.may_land and any("Work rules block landing" in r for r in repaired.reasons)
+
     relaxations = [
         (("kinds", -1, "file_by"), "existing_editors"),
         (("kinds", -1, "land", "non_owner"), None),
@@ -1231,7 +1287,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "f69dbd0b02b1cccfc03860a87d873570ce537bb92493850ef047fccab0836ed8"
+    assert digest == "5e69512fe3062b124aaee812cac5d9021e5a5a43ccc5306794aa8832c8474afe"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):

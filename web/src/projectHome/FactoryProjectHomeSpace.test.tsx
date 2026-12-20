@@ -18,7 +18,7 @@ import { ProjectHomeTitle } from "./ProjectHomeHeader";
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
 
-const ownership = vi.hoisted(() => ({ owned: true }));
+const ownership = vi.hoisted(() => ({ owned: true, real: false }));
 const actions = vi.hoisted(() => ({
   openRename: () => undefined,
   openSettings: () => undefined,
@@ -33,15 +33,22 @@ vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
   useIsMobileViewport: () => false,
 }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "owner@example.com" }));
-vi.mock("@/hooks/useConversations", async (importOriginal) => ({
-  ...(await importOriginal<typeof ConversationsModule>()),
-  useProjects: () => ({
-    data: ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : [],
-    isPending: false,
-    isSuccess: true,
-  }),
-  useProjectConfig: () => ({ data: {} }),
-}));
+vi.mock("@/hooks/useConversations", async (importOriginal) => {
+  const actual = await importOriginal<typeof ConversationsModule>();
+  return {
+    ...actual,
+    // The refresh cases read the real hook against the stubbed HTTP list; the rest fake it.
+    useProjects: (...args: Parameters<typeof actual.useProjects>) =>
+      ownership.real
+        ? actual.useProjects(...args)
+        : {
+            data: ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : [],
+            isPending: false,
+            isSuccess: true,
+          },
+    useProjectConfig: () => ({ data: {} }),
+  };
+});
 vi.mock("@/components/ProjectIconPicker", () => ({ ProjectLandingIcon: () => null }));
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: () => ({ actions, dialogs: null }) }));
 vi.mock("@/spaces/ui/SpaceView", () => ({
@@ -135,7 +142,10 @@ function stubServer({
           board_readers: [],
           ...(omitHomeSpaceField ? {} : { home_space_id: state.homeSpaceId }),
         }
-      : {}),
+      : // A member's response carries the field too; only the owner condition keeps it quiet.
+        omitHomeSpaceField
+        ? {}
+        : { home_space_id: null }),
   });
 
   vi.stubGlobal(
@@ -151,6 +161,9 @@ function stubServer({
           data: ownership.owned ? [] : [{ id: PROJECT_ID, name: "Payments" }],
           next_cursor: null,
         });
+      }
+      if (url.pathname === "/v1/sessions/projects" && method === "GET") {
+        return Response.json(ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : []);
       }
       if (url.pathname === `${PROJECT}/factory` && method === "GET") {
         return Response.json(settings());
@@ -254,6 +267,7 @@ function renderWithProviders(
 afterEach(() => {
   cleanup();
   ownership.owned = true;
+  ownership.real = false;
   vi.unstubAllGlobals();
 });
 
@@ -269,7 +283,7 @@ describe("Factory Home Space", () => {
       within(navUnlinked)
         .getAllByRole("link")
         .map((el) => el.textContent),
-    ).toEqual(["Board", "Summary", "Rules"]);
+    ).toEqual(["Board", "Summary", "Config"]);
     expect(unlinked.requests.some((r) => r.path.startsWith("/v1/spaces"))).toBe(false);
     unmount();
 
@@ -280,7 +294,7 @@ describe("Factory Home Space", () => {
 
     const navLinked = await screen.findByRole("navigation", { name: "Project views" });
     const tabs = within(navLinked).getAllByRole("link");
-    expect(tabs.map((el) => el.textContent)).toEqual(["Home", "Board", "Summary", "Rules"]);
+    expect(tabs.map((el) => el.textContent)).toEqual(["Home", "Board", "Summary", "Config"]);
     expect(tabs[1]).toHaveAttribute("aria-current", "page");
     // Board load does not fetch the linked space until the owner opens Home.
     expect(linked.requests.some((r) => r.path === "/v1/spaces/overview_1")).toBe(false);
@@ -298,6 +312,97 @@ describe("Factory Home Space", () => {
     expect(view).toHaveAttribute("data-tickets-viewer", JSON.stringify("owner@example.com"));
   });
 
+  it("shows the Home tab on an open page once the Lead links a space, with no reload", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    ownership.real = true;
+    try {
+      const server = stubServer({ homeSpaceId: null });
+      renderWithProviders(
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+      );
+      const nav = await screen.findByRole("navigation", { name: "Project views" });
+      expect(within(nav).queryByRole("link", { name: "Home" })).toBeNull();
+
+      // The Lead links the space from its own session; the page gets no event for it.
+      server.homeSpaceId = "overview_1";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      await waitFor(() =>
+        expect(
+          within(screen.getByRole("navigation", { name: "Project views" })).getByRole("link", {
+            name: "Home",
+          }),
+        ).toBeInTheDocument(),
+      );
+
+      // Once linked, the board's clock stops re-reading settings.
+      const settingsReads = () =>
+        server.requests.filter((r) => r.path === `${PROJECT}/factory` && r.method === "GET").length;
+      const linkedReads = settingsReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(95_000);
+      });
+      expect(settingsReads()).toBe(linkedReads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not re-read settings on the board's clock when Spaces are off, the viewer isn't the owner or the field is omitted", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    ownership.real = true;
+    const scenarios = [
+      {
+        spaces: false,
+        owned: true,
+        linked: null,
+        omit: false,
+        tabs: ["Board", "Summary", "Config"],
+      },
+      {
+        spaces: true,
+        owned: false,
+        linked: null,
+        omit: false,
+        tabs: ["Board", "Summary", "Config"],
+      },
+      { spaces: true, owned: true, linked: null, omit: true, tabs: ["Board", "Summary", "Config"] },
+    ];
+    const check = async (scenario: (typeof scenarios)[number]) => {
+      ownership.owned = scenario.owned;
+      const server = stubServer({
+        homeSpaceId: scenario.linked,
+        omitHomeSpaceField: scenario.omit,
+      });
+      const { unmount } = renderWithProviders(
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+        { spaces: scenario.spaces },
+      );
+      const nav = await screen.findByRole("navigation", { name: "Project views" });
+      const settingsReads = () =>
+        server.requests.filter((r) => r.path === `${PROJECT}/factory` && r.method === "GET").length;
+      const before = settingsReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(65_000);
+      });
+      expect(settingsReads(), JSON.stringify(scenario)).toBe(before);
+      expect(
+        within(nav)
+          .getAllByRole("link")
+          .map((el) => el.textContent),
+      ).toEqual(scenario.tabs);
+      unmount();
+    };
+    try {
+      await check(scenarios[0]);
+      await check(scenarios[1]);
+      await check(scenarios[2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("hides the Home tab when spaces is disabled or the viewer is not the owner", async () => {
     stubServer({ homeSpaceId: "overview_1" });
     const { unmount } = renderWithProviders(
@@ -309,7 +414,7 @@ describe("Factory Home Space", () => {
       within(navDisabled)
         .getAllByRole("link")
         .map((el) => el.textContent),
-    ).toEqual(["Board", "Summary", "Rules"]);
+    ).toEqual(["Board", "Summary", "Config"]);
     unmount();
 
     ownership.owned = false;
@@ -322,7 +427,7 @@ describe("Factory Home Space", () => {
       within(navMember)
         .getAllByRole("link")
         .map((el) => el.textContent),
-    ).toEqual(["Board", "Summary", "Rules"]);
+    ).toEqual(["Board", "Summary", "Config"]);
   });
 
   it("shows a recovery state when the linked Home space is gone", async () => {

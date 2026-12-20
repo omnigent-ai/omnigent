@@ -95,7 +95,8 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
-    check_work_rules_change,
+    TicketKindChange,
+    store_work_rules,
     validate_work_rules,
     work_rules_fingerprint,
 )
@@ -332,7 +333,9 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "mandate":
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
-        return validate_work_rules(value).document()
+        if isinstance(value, TicketKindChange):
+            return value
+        return validate_work_rules(value, draft=True).document()
     if key == REVIEWER_CHOICE_OPEN_SETTING:
         # Only turning Factory on opens it; a change can only remove it.
         raise _invalid(f"{REVIEWER_CHOICE_OPEN_SETTING} can only be removed")
@@ -644,11 +647,19 @@ class SqlAlchemyFactorySettingsStore:
                 # A project set up from here may have the Lead choose its first reviewers.
                 fresh: dict[str, Any] = {REVIEWER_CHOICE_OPEN_SETTING: True}
                 settings = fresh
-            if WORK_RULES_SETTING in checked:
-                check_work_rules_change(settings, checked[WORK_RULES_SETTING])
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():
+                if key == WORK_RULES_SETTING:
+                    if (
+                        isinstance(value, TicketKindChange)
+                        or (isinstance(value, dict) and value["format"] == 2)
+                    ) and not isinstance(expected_config, str):
+                        raise OmnigentError(
+                            "Reload work rules before saving", code=ErrorCode.CONFLICT
+                        )
+                    store_work_rules(settings, value)
+                    continue
                 if value is None:
                     settings.pop(key, None)
                 else:

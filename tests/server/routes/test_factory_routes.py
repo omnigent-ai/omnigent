@@ -23,13 +23,14 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlProject
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
-from omnigent.factory.work_rules import default_work_rules
+from omnigent.factory.work_rules import check_work_rules_change, default_work_rules, landing_policy
 from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -132,6 +133,200 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     # A downgraded reader can inspect requirements, but cannot replay an old Manager action.
     _share(db_uri, project, LEVEL_READ)
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
+    server: Any, db_uri: str
+) -> None:
+    client, _, _ = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    root = f"/v1/projects/{project}"
+    settings = root + "/factory/settings"
+    opened = await _view(client, project)
+    rules = opened["work_rules"]
+    defaults = opened["approval_defaults"]
+    assert {rule["key"] for rule in defaults} == {"product-ok", "risk-ok", "owner-ok", "approved"}
+    rules["format"] = 2
+    for kind in rules["kinds"]:
+        for profile in kind["land"].values():
+            if profile:
+                profile["requires"] = []
+    rules["approvals"] = [
+        {"name": "Legal", "when": [{"risk": True, "kinds": ["feature"], "requester": "owner"}]},
+        {"name": "Editorial", "when": [{}], "required": True},
+    ]
+    agent = _from_agent(db_uri, ALICE)
+
+    async def save(headers: dict[str, str] = AS_ALICE) -> httpx.Response:
+        return await client.patch(
+            settings,
+            headers={**headers, "If-Match": f'"{opened["work_rules_fingerprint"]}"'},
+            json={"work_rules": rules},
+        )
+
+    for headers in (AS_BOB, agent):
+        assert (await save(headers)).status_code == 403
+    saved = await save()
+    assert saved.status_code == 200, saved.text
+    assert (await save()).status_code == 409
+    opened = saved.json()
+    rules = opened["work_rules"]
+    created = await client.post(
+        root + "/tickets",
+        headers=AS_ALICE,
+        json={"title": "Launch", "labels": [{"key": "kind", "value": "feature"}, {"key": "risk"}]},
+    )
+    ticket = root + "/tickets/" + created.json()["id"]
+    url = ticket + "/sign-offs"
+
+    async def view() -> dict[str, Any]:
+        response = await client.get(url, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    state = await view()
+    assert [r["name"] for r in state["approvals"]] == ["Legal", "Editorial"]
+    assert [r["name"] for r in state["pending"]] == ["Editorial"]
+    legal = rules["approvals"][0]
+    decision = {"key": legal["key"], "snapshot": state["snapshot"]}
+    for headers in (AS_BOB, agent):
+        assert (await client.post(url, json=decision, headers=headers)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    # An old server recognizes the registry and can edit its own fields. It
+    # rewrites only work_rules, preserving the owner's rules and decision IDs.
+    stored = _stored_config(db_uri, project)
+    mirror = stored["factory"]["work_rules"]
+    assert mirror == default_work_rules().document()
+    mirror["kinds"][0]["start"]["instructions"] = "Read the brief"
+    _write_stored_config(db_uri, project, stored)
+    assert (await save()).status_code == 409
+    opened = await _view(client, project)
+    assert opened["work_rules"]["approvals"] == rules["approvals"]
+    rules = opened["work_rules"]
+    assert rules["kinds"][0]["start"]["instructions"] == "Read the brief"
+    assert (await view())["approvals"][0]["recorded"]
+    legal = rules["approvals"][0]
+    moved = await client.patch(
+        ticket,
+        headers=AS_ALICE,
+        json={"title": "New launch", "remove_labels": ["risk"], "stage_id": "done"},
+    )
+    assert moved.status_code == 200, moved.text
+    state = await view()
+    assert state["approvals"][0]["recorded"] and not state["approvals"][0]["applies"]
+    legal["name"] = "Counsel"
+    renamed = await save()
+    assert renamed.status_code == 200, renamed.text
+    opened = renamed.json()
+    decision.update(withdraw=True, snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    state = await view()
+    assert state["approvals"][0]["name"] == "Counsel"
+    decision.update(snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_BOB)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert [row["name"] for row in (await view())["approvals"]] == ["Editorial"]
+    restored = await client.patch(ticket, headers=AS_ALICE, json={"add_labels": [{"key": "risk"}]})
+    assert restored.status_code == 200
+    assert not (await view())["approvals"][0]["recorded"]
+    rules["approvals"] = []
+    cleared = await save()
+    assert cleared.status_code == 200
+    assert (await view())["approvals"] == []
+    opened = cleared.json()
+    rules["approvals"] = [legal]
+    assert (await save()).status_code == 400
+    # Restored built-ins use their existing signer policy and audit label changes.
+    risk = next(item for item in opened["approval_defaults"] if item["key"] == "risk-ok")
+    rules["approvals"] = [{**risk, "required": False}]
+    assert (await save()).status_code == 200
+    for withdraw in (False, True):
+        state = await view()
+        assert not state["pending"]
+        action = {"key": "risk-ok", "withdraw": withdraw, "snapshot": state["snapshot"]}
+        response = await client.post(url, json=action, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        events = (await client.get(ticket + "/events", headers=AS_ALICE)).json()["data"]
+        payload = events[-1]["payload"]
+        assert payload["sign_off"]["key"] == "risk-ok"
+        assert ("risk-ok" in {label["key"] for label in payload["changes"]["labels"]}) != withdraw
+
+    opened = await _view(client, project)
+    rules = {"action": "add", "value": "Incident"}
+    assert (await save(AS_BOB)).status_code == 403
+    added = await save()
+    assert added.status_code == 200, added.text
+    assert (await save()).status_code == 409
+    opened = added.json()
+    kind_id = opened["custom_kind_ids"][0]
+    assert kind_id.startswith("kind-") and "incident" not in kind_id
+    rules = opened["work_rules"]
+    assert rules["kinds"][-1]["id"] == kind_id
+    rules["kinds"][-1]["name"] = "Outage"
+    rules["approvals"][0]["when"] = [{"kinds": [kind_id]}]
+    opened = (await save()).json()
+    rules = {"action": "remove", "value": kind_id}
+    refused = await save()
+    assert refused.status_code == 409 and risk["name"] in refused.text
+    assert (await _view(client, project))["work_rules"] == opened["work_rules"]
+    rules = opened["work_rules"]
+    rules["approvals"][0]["when"] = [{}]
+    opened = (await save()).json()
+    rules = {"action": "remove", "value": "feature"}
+    assert (await save()).status_code == 409
+    rules["value"] = kind_id
+    assert (await save(AS_BOB)).status_code == 403
+    mirror_before_removal = _stored_config(db_uri, project)["factory"]["work_rules"]
+    removed = await save()
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["custom_kind_ids"] == []
+    factory = _stored_config(db_uri, project)["factory"]
+    assert not landing_policy(kind_id, ALICE, ALICE, factory)[0].allowed
+    assert landing_policy("unknown", ALICE, ALICE, factory)[0].allowed
+
+    # Legacy servers see the v1 registry without retirement metadata. Even after
+    # removing the last custom kind, they must resolve a blocked owner profile.
+    def check_legacy_landing() -> None:
+        legacy = {"work_rules": _stored_config(db_uri, project)["factory"]["work_rules"]}
+        for requester in (ALICE, BOB):
+            profile, issue = landing_policy(kind_id, requester, ALICE, legacy)
+            assert not profile.allowed and issue and "block landing" in issue
+            assert set(profile.requires) == {"approved", "product-ok", "risk-ok", "owner-ok"}
+
+    check_legacy_landing()
+    # Replay a pre-removal document against the registry visible to a writer
+    # without retirement metadata. Its existing no-relaxation check must refuse.
+    legacy = {"work_rules": _stored_config(db_uri, project)["factory"]["work_rules"]}
+    for previous in (mirror_before_removal, opened["work_rules"]):
+        with pytest.raises(OmnigentError, match="lowers its requirements"):
+            check_work_rules_change(legacy, previous)
+    prior = opened["work_rules"]
+    opened = removed.json()
+    rules = opened["work_rules"]
+    assert all(kind["id"] != kind_id for kind in rules["kinds"])
+    rules["kinds"][0]["name"] = "Enhancement"
+    saved = await save()
+    assert saved.status_code == 200, saved.text
+    check_legacy_landing()
+    rules = prior
+    opened = saved.json()
+    reused = await save()
+    assert reused.status_code == 409 and "cannot be reused" in reused.text
+    assert removed.json()["work_rules"]["approvals"] == rules["approvals"]
+
+    # Older approval editors can select the blocked row. Never turn that into "all kinds".
+    stored = _stored_config(db_uri, project)
+    approvals = stored["factory"]["work_rules_approvals"]
+    approvals[0]["when"] = [{"kinds": [kind_id]}]
+    _write_stored_config(db_uri, project, stored)
+    opened = await _view(client, project)
+    rules = opened["work_rules"]
+    assert not rules["approvals"][0]["enabled"]
+    assert (await save()).status_code == 200
+    check_legacy_landing()
 
 
 def _share(db_uri: str, project_id: str, level: int) -> None:
@@ -1007,6 +1202,34 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     repaired = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
     assert repaired.status_code == 200, repaired.text
     assert repaired.json()["work_rules"] == rules
+
+    add = {"work_rules": {"action": "add", "value": "Brief"}}
+    assert (await client.patch(url, json=add, headers=AS_ALICE)).status_code == 409
+    added = await client.patch(
+        url,
+        json=add,
+        headers={**AS_ALICE, "If-Match": f'"{repaired.json()["work_rules_fingerprint"]}"'},
+    )
+    assert added.status_code == 200, added.text
+    assert added.json()["work_rules"]["kinds"][:-1] == rules["kinds"]
+    add["work_rules"]["value"] = " brief "
+    duplicate = await client.patch(
+        url,
+        json=add,
+        headers={**AS_ALICE, "If-Match": f'"{added.json()["work_rules_fingerprint"]}"'},
+    )
+    assert duplicate.status_code == 400, duplicate.text
+    kind_id = added.json()["custom_kind_ids"][-1]
+    removed = await client.patch(
+        url,
+        json={"work_rules": {"action": "remove", "value": kind_id}},
+        headers={**AS_ALICE, "If-Match": f'"{added.json()["work_rules_fingerprint"]}"'},
+    )
+    assert removed.status_code == 200, removed.text
+    reused = await client.patch(
+        url, json={"work_rules": added.json()["work_rules"]}, headers=AS_ALICE
+    )
+    assert reused.status_code == 409 and "cannot be reused" in reused.text
 
 
 class _CountingKeyService:

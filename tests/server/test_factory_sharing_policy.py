@@ -246,6 +246,9 @@ def test_lifting_the_cap_leaves_project_session_access_as_it_was(
     asked = [*sessions, uuid.uuid4().hex]
     inner = SqlProjectShareProvider(db_uri) if kind == "default" else _InjectedProvider(project)
     uncapped = _policy(db_uri, inner, MODES[mode], cap=_uncapped)
+    capped = _policy(db_uri, inner, MODES[mode])
+    for policy, level in ((capped, LEVEL_READ), (uncapped, LEVEL_EDIT)):
+        assert policy.level_for_active_project(project, BOB) == policy.level(project, BOB) == level
 
     if mode == "restricted_read_only":
         expected = {sessions[0]: LEVEL_READ}
@@ -253,7 +256,7 @@ def test_lifting_the_cap_leaves_project_session_access_as_it_was(
         expected = dict.fromkeys(asked if kind == "injected" else sessions, LEVEL_READ)
     for user_id in (BOB, ALICE):
         assert uncapped.session_levels(user_id, asked) == expected
-        assert _policy(db_uri, inner, MODES[mode]).session_levels(user_id, asked) == expected
+        assert capped.session_levels(user_id, asked) == expected
 
 
 def test_the_owner_s_access_to_member_sessions_is_capped_like_anyone_s(db_uri: str) -> None:
@@ -279,6 +282,7 @@ def test_an_unknown_project_level_gives_nothing_in_any_mode(
     policy = _policy(db_uri, _UnknownLevelProvider(project), MODES[mode], cap=cap)
 
     assert policy.level(project, BOB) is None
+    assert policy.level_for_active_project(project, BOB) is None
     assert policy.levels([project.id], BOB) == {}
     assert policy.level(project, ALICE) == LEVEL_MANAGE
     with SqlProjectShareProvider(db_uri)._session_immediate(

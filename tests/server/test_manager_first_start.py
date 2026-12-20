@@ -12,12 +12,14 @@ import uuid
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 from omnigent.factory.beta import slack_link
 from omnigent.server.managed_hosts import ManagedLaunchTracker
 from omnigent.server.scheduled.fire import FireDeps, build_on_fire
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+from tests._helpers.statements import recorded_statements
 from tests.server.scheduled.test_fire import FakeStartupInputs, _drain, _drain_managed_launches
 from tests.server.test_factory_beta_slack_link import (  # noqa: F401 - the make fixture
     _features,
@@ -363,6 +365,7 @@ async def test_three_failed_first_starts_end_in_needs_repair_with_no_live_sandbo
         ("startup_unconfirmed_1", False),
         ("startup_launch_withdrawn", False),
         ("startup_launch_runner_0123456789abcdef", True),
+        ("unmarked", False),
     ],
 )
 async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_never_ran(
@@ -370,16 +373,31 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
     monkeypatch: pytest.MonkeyPatch,
     left: str,
     retried: bool,
+    record_property: Any,
 ) -> None:
     from omnigent.entities import ErrorData, NewConversationItem
     from omnigent.server.routes import sessions
+    from omnigent.server.startup_inputs import session_inputs
 
-    app, _client, _project, _binding, task, fake = await _first_start(make)
+    app, client, project, binding, task, fake = await _first_start(make)
+    startup = session_inputs(app) if left == "unmarked" else FakeStartupInputs()
+    assert startup is not None
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
-    await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    await _fire_on_sandbox(app, task, fake=fake, startup=startup)
     tasks = app.state.scheduled_task_store
     failed_session = tasks.get(task.id).session_id
-    if left.endswith("open_start"):
+    if left == "unmarked":
+        from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
+
+        assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
+        assert app.state.factory.beta.update_claim_metadata(
+            project,
+            slack_link.BINDING_KIND,
+            binding["id"],
+            {INITIALIZING_FIELD: None},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+    elif left.endswith("open_start"):
         stale = left == "stale_open_start"
         began = int(time.time()) - (STALE_RUN_MAX_AGE_SECONDS + 60 if stale else 0)
         tasks.create_run(
@@ -395,6 +413,40 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
     await _drain_managed_launches()
     assert (tasks.get(task.id).session_id != failed_session) is retried
     assert len(retry.provisioned) == (1 if retried else 0)
+    if left == "unmarked":
+        from omnigent.stores.conversation_store import STARTUP_SETTLED_BY_LABEL
+
+        assert "manager_session_missing" in [run.error_code for run in tasks.list_runs(task.id)[0]]
+        with recorded_statements(engines=[sa.Engine]) as failed_statements:
+            shown = await _shown(client, project, binding["id"])
+        assert shown["manager_state"] == "needs_repair"
+        assert "Repair" in shown["manager_reason"]
+        conversations = app.state.factory.conversation_store
+        # Even an empty settlement marker distinguishes a move from an initial launch.
+        conversations.set_labels(failed_session, {STARTUP_SETTLED_BY_LABEL: ""})
+        assert (await _shown(client, project, binding["id"]))["manager_state"] == "active"
+        conversations.delete_label(failed_session, STARTUP_SETTLED_BY_LABEL)
+        repaired = await _repair(client, project, binding)
+        assert repaired.status_code == 200, repaired.text
+        replacement = tasks.get(repaired.json()["manager_task_id"])
+        assert replacement.id != task.id
+        assert repaired.json()["manager_state"] == "starting"
+        await _fire_on_sandbox(app, replacement, fake=fake, startup=startup)
+        replacement = tasks.get(replacement.id)
+        assert replacement.session_id not in (None, failed_session)
+        assert conversations.get_conversation(replacement.session_id).host_id is not None
+        await _shown(client, project, binding["id"])
+        with recorded_statements(engines=[sa.Engine]) as healthy_statements:
+            shown = await _shown(client, project, binding["id"])
+        assert shown["manager_state"] == "active"
+        failed_queries = [sql for sql in failed_statements if not sql.startswith("PRAGMA")]
+        healthy_queries = [sql for sql in healthy_statements if not sql.startswith("PRAGMA")]
+        record_property(
+            "connections_get_statements",
+            json.dumps({"failed": len(failed_queries), "healthy": len(healthy_queries)}),
+        )
+        assert len(failed_queries) <= len(healthy_queries)
+        await startup.shutdown()
 
 
 # Guards the fence on a failed attempt's late cleanup; a reviewer would miss it because the

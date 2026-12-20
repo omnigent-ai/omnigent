@@ -53,6 +53,7 @@ from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joine
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
+    AgentSessionScope,
     agent_scope_enabled,
     require_automation_scope,
     require_session_scope,
@@ -986,23 +987,23 @@ _AGENT_AUTOMATION_ACTION = "Agent automation changes"
 
 def _refuse_agent_approval_skip(
     factory: Any,
-    conversation_store: ConversationStore,
     agent_source_id: str | None,
     permission_mode: str | None,
+    *,
+    agent_session_scope: AgentSessionScope,
 ) -> None:
     """Refuse a skip mode an agent in a Factory project sets on an automation."""
     if agent_source_id is None or permission_mode not in APPROVAL_SKIPPING_PERMISSION_MODES:
         return
     if factory is None or not factory.may_be_enabled():
         return
-    # Only the project is needed, so no labels are read.
-    source = conversation_store.get_conversation(agent_source_id, label_keys=())
-    project_id = source.project_id if source is not None else None
-    if project_id is None:
-        return
-    project = factory.project(project_id)
-    if project is None or not factory.project_active(project):
-        return
+    resolved, project_id = agent_session_scope.filed_project(agent_source_id)
+    if resolved:
+        if project_id is None:
+            return
+        project = factory.project(project_id)
+        if project is None or not factory.project_active(project):
+            return
     raise OmnigentError(
         "An agent can't set an automation to a mode that skips approval",
         code=ErrorCode.INVALID_INPUT,
@@ -2162,9 +2163,9 @@ def create_scheduled_tasks_router(
         await asyncio.to_thread(
             _refuse_agent_approval_skip,
             getattr(request.app.state, "factory", None),
-            conversation_store,
             agent_source_id,
             permission_mode,
+            agent_session_scope=request.app.state.agent_session_scope,
         )
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
         joined_sandbox = await _reminder_session_sandbox(request, body, owner)
@@ -3178,9 +3179,9 @@ def create_scheduled_tasks_router(
                 await asyncio.to_thread(
                     _refuse_agent_approval_skip,
                     getattr(request.app.state, "factory", None),
-                    conversation_store,
                     agent_source_id,
                     new_mode,
+                    agent_session_scope=request.app.state.agent_session_scope,
                 )
             fields["permission_mode"] = new_mode
         if "mcp_services" in fields or (

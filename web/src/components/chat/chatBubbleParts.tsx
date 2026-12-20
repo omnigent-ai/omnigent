@@ -197,9 +197,12 @@ function userMarkdownText(content: MessageContentBlock[]): string {
 function SessionMessageOriginLine({
   sourceId,
   currentSessionId,
+  className,
 }: {
   sourceId: string;
   currentSessionId: string | null;
+  /** Label classes that let a long sender title truncate, as on the To row. */
+  className: string;
 }) {
   return (
     <SessionMessageLabel
@@ -208,6 +211,8 @@ function SessionMessageOriginLine({
       verb="From"
       icon={CornerDownRightIcon}
       testId="message-origin"
+      className={className}
+      pillClassName="min-w-0"
     />
   );
 }
@@ -240,7 +245,12 @@ function CollapsedSessionMessage({
         data-testid="collapsed-session-message"
         className="ml-auto flex w-fit max-w-full items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
       >
-        <SessionMessageOriginLine sourceId={origin.sourceId} currentSessionId={currentSessionId} />
+        {/* Capped beside the preview, so a short sender stays whole and the preview truncates. */}
+        <SessionMessageOriginLine
+          sourceId={origin.sourceId}
+          currentSessionId={currentSessionId}
+          className="min-w-0 max-w-64"
+        />
         <button
           type="button"
           onClick={onExpand}
@@ -1674,6 +1684,7 @@ function UserBubble({
                     <SessionMessageOriginLine
                       sourceId={origin.sourceId}
                       currentSessionId={sessionId ?? null}
+                      className="min-w-0 shrink"
                     />
                     {collapsesOrigin && (
                       <button

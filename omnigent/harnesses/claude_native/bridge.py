@@ -252,7 +252,11 @@ def _pinned_temp_parent() -> Path | None:
 # trusted parent (`/tmp`) is shared; everything under
 # `_BRIDGE_ROOT_PARENT` must be owned by the current uid and not be a
 # symlink — see :func:`_ensure_secure_dir`.
-_TRUSTED_PARENT = Path(tempfile.gettempdir())
+# Windows ``tempfile.gettempdir()`` can return an 8.3 short path (e.g.
+# ``ADMINI~1`` or ``RUNNER~1``) while callers pass the resolved long path.
+_TRUSTED_PARENT = (
+    Path(tempfile.gettempdir()).resolve() if IS_WINDOWS else Path(tempfile.gettempdir())
+)
 _BRIDGE_ROOT_PARENT = _TRUSTED_PARENT / f"omnigent-{stable_user_id()}"
 _BRIDGE_ROOT = _BRIDGE_ROOT_PARENT / "claude-native"
 # Markers for permission hooks parked on a verdict, keyed by SESSION id: the
@@ -1138,6 +1142,8 @@ class TranscriptReadResult:
     dropped_trailing_record: bool = False
     # The transcript couldn't be opened, so nothing above was read.
     os_error: OSError | None = None
+    # The byte limit ended the read before the transcript's end, at ``byte_offset``.
+    byte_limit_reached: bool = False
 
 
 @dataclass(frozen=True)
@@ -1302,6 +1308,8 @@ class _JsonlReadResult:
     dropped_trailing_record: bool = False
     # The file couldn't be opened, so ``records`` is empty.
     os_error: OSError | None = None
+    # The byte limit ended the read before a record that would have passed it.
+    byte_limit_reached: bool = False
 
 
 @dataclass(frozen=True)
@@ -4601,6 +4609,7 @@ def read_transcript_items_from_offset(
     settled_at: float | None = None,
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
+    byte_limit: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4635,12 +4644,16 @@ def read_transcript_items_from_offset(
         unchanged.
     :param legacy_agent_messages: Offline imports hide unproven historical
         team envelopes; preserve assistant response identity across them.
+    :param byte_limit: Most bytes past ``byte_offset`` to read, e.g. ``1048576``.
+        The read stops before a record that would pass it, as it does before a
+        partial line. ``None`` reads to the end.
     :returns: Parsed items plus updated line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
         transcript_path,
         byte_offset=byte_offset,
         start_line=start_line,
+        byte_limit=byte_limit,
     )
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
@@ -4749,6 +4762,7 @@ def read_transcript_items_from_offset(
         invalid_utf8_records=invalid_utf8_records,
         dropped_trailing_record=read_result.dropped_trailing_record,
         os_error=read_result.os_error,
+        byte_limit_reached=read_result.byte_limit_reached,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
@@ -5418,6 +5432,7 @@ def _read_complete_jsonl_records(
     byte_offset: int,
     start_line: int,
     emit_after_line: int | None = None,
+    byte_limit: int | None = None,
 ) -> _JsonlReadResult:
     """
     Read complete newline-terminated records from a JSONL file.
@@ -5434,6 +5449,9 @@ def _read_complete_jsonl_records(
     :param emit_after_line: When provided, complete records at or
         before this line number are counted for cursor migration but
         not decoded or stored.
+    :param byte_limit: When provided, the read stops before a record
+        that would take it more than this many bytes past where it
+        began, e.g. ``1048576``.
     :returns: Complete records plus updated line and byte cursors.
     """
     if byte_offset < 0:
@@ -5442,6 +5460,7 @@ def _read_complete_jsonl_records(
         raise ValueError(f"start_line must be non-negative, got {start_line}")
     records: list[_JsonlRecord] = []
     dropped_trailing_record = False
+    byte_limit_reached = False
     cursor = start_line
     position = byte_offset
     try:
@@ -5454,9 +5473,18 @@ def _read_complete_jsonl_records(
                 position = 0
             else:
                 handle.seek(byte_offset)
+            limit_end = None if byte_limit is None else position + byte_limit
             while True:
                 record_start = position
-                raw = handle.readline()
+                if limit_end is None:
+                    raw = handle.readline()
+                else:
+                    # One byte more than is left shows whether the record would pass the limit.
+                    left = limit_end - position
+                    raw = handle.readline(left + 1)
+                    if len(raw) > left:
+                        byte_limit_reached = True
+                        break
                 if not raw:
                     break
                 if not raw.endswith(b"\n"):
@@ -5490,6 +5518,7 @@ def _read_complete_jsonl_records(
         byte_offset=position,
         records=records,
         dropped_trailing_record=dropped_trailing_record,
+        byte_limit_reached=byte_limit_reached,
     )
 
 
@@ -6300,6 +6329,7 @@ def inject_slash_command(
     auto_confirm: bool = False,
     confirm_hint: str | None = None,
     ready_timeout_s: float | None = None,
+    before_input: Callable[[], None] | None = None,
 ) -> None:
     """
     Type a Claude Code slash command into the tmux pane and submit it.
@@ -6333,6 +6363,7 @@ def inject_slash_command(
         outliving the request. ``None`` waits like :func:`inject_user_message`
         — *timeout_s* as the base budget, extended while a live pane is still
         booting.
+    :param before_input: Optional guard run after readiness and before typing.
     :raises ValueError: If *command* is empty, does not start with
         ``/``, contains a newline, or *auto_confirm* is set without a
         *confirm_hint*.
@@ -6372,6 +6403,8 @@ def inject_slash_command(
             "Answer the pending Claude question or permission request before changing settings.",
             nothing_typed=True,
         )
+    if before_input is not None:
+        before_input()
     # Clear any draft the user is mid-typing; otherwise the command below
     # concatenates with their text and Enter submits
     # ``<their-draft>/effort high`` as a turn. Unlike Escape it does
