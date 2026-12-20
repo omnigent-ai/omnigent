@@ -1252,7 +1252,27 @@ describe("macChrome agent — page data only from a document the agent may read"
     // Once: the documents before and after are both checked, and readable.
     const once = await read(["https://second.example/"]);
     assert.equal(once.ok, true, JSON.stringify(once));
-    // Twice: the one in between was never checked.
+    // Twice: the one in between was never checked, whatever shape its answer takes (a page's
+    // script can make the snapshot's answer look like a bare acknowledgement).
+    browser.evaluate = (expression, page) => {
+      if (expression.includes("__omni_snapshot_id__")) {
+        browser.navigateTo(page, "https://public.example/w");
+        browser.navigateTo(page, "https://second.example/b2");
+      }
+      return { result: { type: "string", value: JSON.stringify({ ok: SECRET }) } };
+    };
+    const disguised = await agent("s1", "perform", { action: "snapshot" });
+    assert.equal(disguised.ok, false);
+    assert.equal(JSON.stringify(disguised).includes(SECRET), false);
+    // Even an exact acknowledgement from a page script is the page's: the action decides.
+    browser.evaluate = (expression, page) => {
+      if (expression.includes("__omni_snapshot_id__")) {
+        browser.navigateTo(page, "https://public.example/w3");
+        browser.navigateTo(page, "https://second.example/b3");
+      }
+      return { result: { type: "string", value: '{"ok":true}' } };
+    };
+    assert.equal((await agent("s1", "perform", { action: "snapshot" })).ok, false);
     const twice = await read(["https://public.example/a", "https://second.example/b"]);
     assert.deepEqual(twice, {
       ok: false,

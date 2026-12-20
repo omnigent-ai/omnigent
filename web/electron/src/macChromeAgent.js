@@ -187,18 +187,20 @@ function refusedNavigation(verdict) {
 
 class ActionRefusal extends Error {}
 
-/** Whether an action's result holds anything of a page: data, pixels, or an error's text. */
-function carriesPageData(result) {
-  if (result?.ok !== true || result.dataUrl) return true;
-  if (result.result === undefined) return false;
-  try {
-    const parsed = JSON.parse(result.result);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return true;
-    const { ok: _ok, ...data } = parsed;
-    return Object.keys(data).length > 0;
-  } catch {
-    return true;
-  }
+// Actions whose result main itself builds, from no page script's answer: trusted input
+// (agentBrowserActions.js), whose bare acknowledgement says nothing of a page. Others' results
+// (a snapshot, a script's) are made in the page's own realm, where a page can shape them.
+const PAGE_FREE_ACTIONS = new Set(["click", "hover", "press_key", "drag"]);
+const ACKNOWLEDGEMENTS = new Set([undefined, "{}", '{"ok":true}']);
+
+/**
+ * Whether a result is known to say nothing of a page: decided by the action the desktop sent,
+ * and then only for its exact acknowledgement. Anything else counts as page data.
+ */
+function pageFreeResult(action, params, result) {
+  const mainBuilt =
+    PAGE_FREE_ACTIONS.has(action) || (action === "type" && params?.provenance?.realInput === true);
+  return mainBuilt && result?.ok === true && !result.dataUrl && ACKNOWLEDGEMENTS.has(result.result);
 }
 
 const CHANGED_DURING_READ_ERROR =
@@ -529,7 +531,7 @@ function createMacChromeAgent(
    * of the page. `navigation`: the result is the document the action loads, so the page the
    * tab showed before needn't be readable.
    */
-  async function pageResult(tab, read, { navigation = false } = {}) {
+  async function pageResult(tab, read, { navigation = false, pageFree = () => false } = {}) {
     const from = tab.watch.currentLoaderId;
     const commitsBefore = tab.contents.commits;
     if (!navigation) {
@@ -541,7 +543,7 @@ function createMacChromeAgent(
     // An action whose result says nothing of a page (a click's bare ok) stays done; only what
     // it read is withheld.
     const refusalNow = (result) =>
-      (!navigation && tab.contents.commits - commitsBefore > 1 && carriesPageData(result)
+      (!navigation && tab.contents.commits - commitsBefore > 1 && !pageFree(result)
         ? CHANGED_DURING_READ_ERROR
         : null) ??
       readRefusal(tab) ??
@@ -817,7 +819,10 @@ function createMacChromeAgent(
         );
         return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
       },
-      { navigation: HISTORY_ACTIONS.has(action) },
+      {
+        navigation: HISTORY_ACTIONS.has(action),
+        pageFree: (result) => pageFreeResult(action, params, result),
+      },
     );
   }
 
