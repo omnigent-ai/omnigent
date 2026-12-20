@@ -129,7 +129,7 @@ export function FactoryTicketActivity({
 }) {
   const [search] = useSearchParams();
   const target = parseEventPosition(search.get("event"));
-  const query = useFactoryTicketActivity(projectId, ticketId, target);
+  const query = useFactoryTicketActivity(projectId, ticketId, target, lastPosition);
   const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
@@ -276,7 +276,7 @@ export function FactoryTicketActivity({
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
       <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
       {query.isPending && <Spinner aria-label="Loading activity" />}
-      {query.isError && !query.isFetchNextPageError && (
+      {query.isLoadError && (
         <p role="alert" className="text-sm text-muted-foreground">
           Couldn’t load activity.{" "}
           <Button variant="link" size="sm" onClick={() => void query.refetch()}>

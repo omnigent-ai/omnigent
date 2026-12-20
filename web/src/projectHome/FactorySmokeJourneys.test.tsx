@@ -16,7 +16,7 @@ import { registeredPaletteCommands } from "@/test/paletteCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
 import {
   factoryKeys,
   type FactoryShare,
@@ -146,6 +146,7 @@ let unhandled: string[] = [];
 /** Stateful HTTP boundary: writes change what subsequent reads and components see. */
 function serve({
   enabled = true,
+  push = false,
   betaAvailable = true,
   headerControls = false,
   links = [] as SlackLink[],
@@ -154,6 +155,7 @@ function serve({
   config = { host_type: "managed" },
 }: {
   enabled?: boolean;
+  push?: boolean;
   betaAvailable?: boolean;
   headerControls?: boolean;
   links?: SlackLink[];
@@ -245,7 +247,7 @@ function serve({
     if (method === "POST" && path.startsWith(LINKS) && remainingRoutingRefusals-- > 0)
       return json({ error: { code: "wrong_replica", slice_key: "owner-host" } }, 400);
     if (path === "/v1/me") return json({ user_id: OWNER });
-    if (path === "/v1/info") return json(INFO);
+    if (path === "/v1/info") return json({ ...INFO, ticket_activity_push: push });
     if (path === "/v1/scheduled-tasks" && method === "POST") {
       state.taskCreates.push(body);
       const row = { ...body, id: "created-task", state: "active", owner_user_id: OWNER };
@@ -1606,7 +1608,13 @@ it.each([true, false])(
     await waitFor(() => expect(current(100)).toHaveAttribute("aria-current", "true"));
     fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
     await waitFor(() => expect(positions()).toHaveLength(100));
+    server.eventStatus = 403;
     fireEvent.click(screen.getByRole("button", { name: "Load more activity" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load more activity.");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(positions()).toHaveLength(100);
+    server.eventStatus = null;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(positions()).toHaveLength(150));
     expect(server.seen).toBe(-1);
     const first = newestFirst ? 4 : 47;
@@ -1616,9 +1624,11 @@ it.each([true, false])(
         ? [
             { limit: "50", newest_first: "true", after: "54" },
             { limit: "50", since_position: "103" },
+            { limit: "50", since_position: "103" },
           ]
         : [
             { limit: "50", newest_first: "true", before_position: "97" },
+            { limit: "50", after: "146" },
             { limit: "50", after: "146" },
           ],
     );
@@ -1628,11 +1638,110 @@ it.each([true, false])(
         Array.from({ length: 50 }, (_, index) => (newestFirst ? 191 : 0) + index),
       ),
     );
-    expect(server.eventQueries).toHaveLength(4);
+    expect(server.eventQueries).toHaveLength(5);
     await waitFor(() => expect(server.seen).toBe(newestFirst ? 240 : 49));
     fireEvent.click(screen.getByRole("button", { name: `Event ${loadedPosition}` }));
     await waitFor(() => expect(current(loadedPosition)).toHaveAttribute("aria-current", "true"));
-    expect(server.eventQueries).toHaveLength(4);
+    expect(server.eventQueries).toHaveLength(5);
+  },
+);
+
+it.each([true, false])(
+  "catches up an exhausted event window through push and local comments (newest first: %s)",
+  async (newestFirst) => {
+    const sockets: ActivitySocket[] = [];
+    // Exercise the real subscription and transport using server frames at the WebSocket boundary.
+    class ActivitySocket {
+      static readonly OPEN = 1;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onclose: ((event: CloseEvent) => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      sent: unknown[] = [];
+      constructor() {
+        sockets.push(this);
+      }
+      send(message: string) {
+        this.sent.push(JSON.parse(message));
+      }
+      close() {
+        this.readyState = 3;
+        this.onclose?.({ code: 1000, reason: "" } as CloseEvent);
+      }
+      open() {
+        this.readyState = ActivitySocket.OPEN;
+        this.onopen?.();
+      }
+      advance(position: number) {
+        this.onmessage?.({
+          data: JSON.stringify({
+            type: "ticket_activity",
+            project_id: PROJECT_ID,
+            ticket_id: TICKET_ID,
+            position,
+          }),
+        } as MessageEvent);
+      }
+    }
+    vi.stubGlobal("WebSocket", ActivitySocket);
+    const server = serve({ push: true });
+    server.events = Array.from({ length: 101 }, (_, position) =>
+      comment(position, `Update ${position}`),
+    );
+    server.ticket.last_position = 100;
+    await resolveIdentity();
+    await resolveServerInfo();
+    mount(<TicketView />, `?ticket=${TICKET_ID}&event=100`, {
+      ...INFO,
+      ticket_activity_push: true,
+      factory_ticket_events_newest_first: newestFirst,
+    });
+    await screen.findByText("Update 100");
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+    await waitFor(() =>
+      expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(newestFirst ? 100 : 54),
+    );
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    act(() => {
+      sockets[0].open();
+      sockets[0].advance(100);
+    });
+    const initialRequests = server.eventQueries.length;
+    server.events.push(comment(101, "Arrived through push"));
+    server.ticket.last_position = 101;
+    act(() => {
+      sockets[0].advance(101);
+      sockets[0].advance(101);
+    });
+    await screen.findByText("Arrived through push");
+    expect(
+      server.eventQueries.slice(initialRequests).map((params) => Object.fromEntries(params)),
+    ).toEqual([{ limit: "50", since_position: "100" }]);
+    expect(document.querySelector('[data-ticket-event-position="100"]')).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    expect(server.seen).toBe(-1);
+    server.events.push(comment(102, "Another actor's update"), comment(103, "One more update"));
+    server.ticket.last_position = 103;
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Local comment beyond the window bound" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-ticket-event-position="104"]')).toHaveTextContent(
+        "Local comment beyond the window bound",
+      ),
+    );
+    expect(
+      server.eventQueries.slice(initialRequests + 1).map((params) => Object.fromEntries(params)),
+    ).toEqual([{ limit: "50", since_position: "101" }]);
+    const positions = screen
+      .getAllByTestId("factory-ticket-event")
+      .map((entry) => Number(entry.dataset.ticketEventPosition));
+    const start = newestFirst ? 1 : 47;
+    expect(positions).toEqual(Array.from({ length: 105 - start }, (_, index) => start + index));
+    expect(server.seen).toBe(-1);
   },
 );
 
@@ -1787,6 +1896,7 @@ it("shows a question once, as its full comment, and lands a link and unread mark
   // The ask's question is the comment capped at 500 characters, so only the comment has it all.
   const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
   const server = serve();
+  server.eventPageSize = 2;
   server.events.push(
     { ...comment(1, text), payload: { text, audience: "human", ask: true } },
     {
@@ -1813,7 +1923,19 @@ it("shows a question once, as its full comment, and lands a link and unread mark
     screen
       .getAllByTestId("factory-ticket-event")
       .find((item) => item.dataset.ticketEventPosition === position)!;
-  // The window includes both the ask and the comment that supplies its full text.
+  await screen.findByText("Ship it?");
+  expect(unreadBefore()).toBe(entry("2"));
+  expect(entry("2")).toHaveAttribute("aria-current", "true");
+  let release!: () => void;
+  server.eventGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+  await screen.findByText("Loading earlier activity…");
+  expect(unreadBefore()).toBe(entry("2"));
+  await act(async () => {
+    release();
+  });
   await screen.findByText("Initial report");
   expect(
     screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
@@ -1821,7 +1943,7 @@ it("shows a question once, as its full comment, and lands a link and unread mark
   expect(entry("1")).toHaveTextContent(/asked a question.*Reply by Friday\./);
   expect(entry("1")).not.toHaveTextContent("commented");
   expect(entry("1")).toHaveAttribute("aria-current", "true");
-  // The comment was seen before its ask loaded, so the unread mark moves to the folded entry.
+  // The delayed comment replaces the ask's entry and takes its unread boundary.
   expect(unreadBefore()).toBe(entry("1"));
   expect(entry("3")).toHaveTextContent(/asked a question.*Ship it\?/);
 });

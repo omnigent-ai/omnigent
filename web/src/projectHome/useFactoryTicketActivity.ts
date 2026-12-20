@@ -39,9 +39,19 @@ interface WindowParam {
   since?: number;
   before?: number;
 }
-type WindowPage = Page<TicketEvent> & { newestFirst: boolean; trusted: boolean };
+type WindowPage = Page<TicketEvent> & {
+  newestFirst: boolean;
+  trusted: boolean;
+  atNewest: boolean;
+  newerCursor?: string | null;
+};
 type WindowData = InfiniteData<WindowPage, WindowParam>;
 const JUMP_CONTEXT = 3;
+
+function windowPageIndex(cached: WindowData | undefined, param: WindowParam) {
+  const key = JSON.stringify(param);
+  return cached?.pageParams.findIndex((candidate) => JSON.stringify(candidate) === key) ?? -1;
+}
 
 function containsTarget(events: readonly TicketEvent[], target: number) {
   return (
@@ -125,6 +135,7 @@ export function useFactoryTicketActivity(
   projectId: string,
   ticketId: string,
   target: number | null = null,
+  lastPosition?: number,
 ) {
   const info = useServerInfo();
   const loadsOlder = info !== "loading" && info.factory_ticket_events_newest_first === true;
@@ -135,9 +146,11 @@ export function useFactoryTicketActivity(
   const cached = client.getQueryData<ActivityData>(queryKey);
   const cachedEntries = cached?.pages.flatMap((page) => page.data) ?? [];
   const needsWindow = target !== null && !hasTarget(cachedEntries, target);
-  // Keep a middle window separate from the normally refreshed history and page only on request.
+  const windowQueryKey = cachedWindowKey(client, projectId, ticketId, loadsOlder, target);
+  const windowQueryScope = JSON.stringify(windowQueryKey);
+  // Keep the historical anchor separate; only an exhausted newer edge catches up live.
   const window = useInfiniteQuery({
-    queryKey: cachedWindowKey(client, projectId, ticketId, loadsOlder, target),
+    queryKey: windowQueryKey,
     initialPageParam: (loadsOlder
       ? {
           initial: true,
@@ -150,6 +163,29 @@ export function useFactoryTicketActivity(
           since: target !== null && target > JUMP_CONTEXT ? target - JUMP_CONTEXT - 1 : undefined,
         }) as WindowParam,
     queryFn: async ({ pageParam }): Promise<WindowPage> => {
+      const cachedWindow = client.getQueryData<WindowData>(windowQueryKey);
+      const index = windowPageIndex(cachedWindow, pageParam);
+      const cachedPage = index >= 0 ? cachedWindow?.pages[index] : undefined;
+      if (cachedPage && cachedWindow) {
+        if (index !== cachedWindow.pages.length - 1 || !cachedPage.atNewest) return cachedPage;
+        const boundary = cachedWindow.pages.reduce(
+          (highest, page) =>
+            page.data.reduce((position, event) => Math.max(position, event.position), highest),
+          -1,
+        );
+        const fresh = await listTicketEvents(projectId, ticketId, null, false, boundary);
+        const merged = new Map(cachedPage.data.map((event) => [event.position, event]));
+        for (const event of fresh.data)
+          if (event.position > boundary) merged.set(event.position, event);
+        return {
+          ...cachedPage,
+          data: [...merged.values()].sort((left, right) => left.position - right.position),
+          ...(cachedPage.newestFirst
+            ? { newerCursor: fresh.next_cursor }
+            : { next_cursor: fresh.next_cursor }),
+          atNewest: fresh.next_cursor === null,
+        };
+      }
       const page = await listTicketEvents(
         projectId,
         ticketId,
@@ -163,6 +199,10 @@ export function useFactoryTicketActivity(
         ...page,
         data,
         newestFirst: pageParam.newestFirst,
+        atNewest: pageParam.newestFirst
+          ? (lastPosition !== undefined && (data.at(-1)?.position ?? -1) >= lastPosition) ||
+            (push.position !== null && (data.at(-1)?.position ?? -1) >= push.position)
+          : page.next_cursor === null,
         trusted: pageParam.initial
           ? target !== null && containsTarget(data, target)
           : data.every(
@@ -173,7 +213,13 @@ export function useFactoryTicketActivity(
       };
     },
     getNextPageParam: (page, _pages, param): WindowParam | undefined => {
+      const cachedWindow = client.getQueryData<WindowData>(windowQueryKey);
+      const index = windowPageIndex(cachedWindow, param);
+      if (index >= 0 && cachedWindow && index < cachedWindow.pages.length - 1)
+        return cachedWindow.pageParams[index + 1];
       if (!page.trusted || page.data.length === 0) return undefined;
+      if (page.newerCursor !== undefined)
+        return page.newerCursor ? { newestFirst: false, after: page.newerCursor } : undefined;
       if (!page.newestFirst)
         return page.next_cursor && page.next_cursor !== param.after
           ? { newestFirst: false, after: page.next_cursor }
@@ -195,8 +241,14 @@ export function useFactoryTicketActivity(
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const windowActive = needsWindow && window.data?.pages.every((page) => page.trusted) !== false;
+  const activePages = windowActive ? window.data?.pages : cached?.pages;
+  const newestWindowPage = window.data?.pages.at(-1);
+  const windowNewerEdgeExhausted =
+    newestWindowPage?.atNewest === true &&
+    !newestWindowPage.newerCursor &&
+    (newestWindowPage.newestFirst || newestWindowPage.next_cursor === null);
   const latest =
-    cached?.pages.reduce(
+    activePages?.reduce(
       (position, page) =>
         page.data.reduce((last, event) => Math.max(last, event.position), position),
       -1,
@@ -223,21 +275,27 @@ export function useFactoryTicketActivity(
     refetchOnMount: true,
   });
   const catchUpAttempt = useRef<string | null>(null);
-  const { refetch, isFetching } = query;
+  const { refetch, isFetching } = windowActive ? window : query;
   useEffect(() => {
     if (
-      windowActive ||
+      (windowActive && !windowNewerEdgeExhausted) ||
       !incremental ||
       !push.live ||
       push.position === null ||
       push.removed ||
       push.position <= latest
     ) {
-      catchUpAttempt.current = null;
+      if (!windowActive) catchUpAttempt.current = null;
       return;
     }
     if (isFetching) return;
-    const attempt = JSON.stringify([projectId, ticketId, push.position, latest]);
+    const attempt = JSON.stringify([
+      projectId,
+      ticketId,
+      windowActive ? windowQueryScope : null,
+      push.position,
+      windowActive ? null : latest,
+    ]);
     if (catchUpAttempt.current === attempt) return;
     const timer = setTimeout(() => {
       catchUpAttempt.current = attempt;
@@ -255,6 +313,8 @@ export function useFactoryTicketActivity(
     isFetching,
     refetch,
     windowActive,
+    windowNewerEdgeExhausted,
+    windowQueryScope,
   ]);
   useEffect(() => {
     if (latest < 0 || push.removed) return;
@@ -269,7 +329,7 @@ export function useFactoryTicketActivity(
   }, [latest, client, projectId, ticketId, push.removed]);
   // New outputs refresh file and pull-request listings; older pages are already listed.
   const latestOutput =
-    cached?.pages.reduce(
+    activePages?.reduce(
       (position, page) =>
         page.data.reduce(
           (last, event) => (event.kind === "output" ? Math.max(last, event.position) : last),
@@ -311,6 +371,9 @@ export function useFactoryTicketActivity(
     events,
     loadsOlder,
     windowActive,
+    isLoadError: windowActive
+      ? window.isLoadingError || window.isRefetchError
+      : query.isLoadingError || query.isRefetchError,
     oppositePage: windowActive
       ? { ...window, ...windowDirection(!loadsOlder), loadsOlder: !loadsOlder }
       : null,
