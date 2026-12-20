@@ -6240,7 +6240,7 @@ async def test_codex_cli_version_timeout_stops_wrapper_child_processes(
 async def test_codex_cli_version_success_leaves_stderr_holding_child_running(
     tmp_path: Path,
 ) -> None:
-    """A wrapper's background child that keeps stderr open neither stalls nor dies with the probe."""
+    """A background child holding stderr neither stalls a successful probe nor dies with it."""
     child_pid_file = tmp_path / "child.pid"
     wrapper = tmp_path / "codex-wrapper.sh"
     wrapper.write_text(
