@@ -8220,12 +8220,11 @@ def create_runner_app(
                                     )
             if not _owns_live_turn():
                 return
-            event_body = await host_restart_notices.apply(
+            event_body, restart_notice = await host_restart_notices.apply(
                 conv_id, harness_name, _wrap_as_message_event(_instr_body)
             )
             if not _owns_live_turn():
                 return
-            restart_notice_pending = bool(host_restart_notices.instructions(conv_id))
             instructions_update = None
             given_instructions = None
             if harness_name == "claude-native" and body.get("role", "user") == "user":
@@ -8588,9 +8587,9 @@ def create_runner_app(
                                                 }
                                             )
                                     continue
-                                if restart_notice_pending:
+                                if restart_notice is not None:
                                     await host_restart_notices.observe(
-                                        conv_id, harness_name, event
+                                        conv_id, harness_name, event, carried_notice=restart_notice
                                     )
                                 if _evt_type == "response.output_text.delta":
                                     delta = event.get("delta")

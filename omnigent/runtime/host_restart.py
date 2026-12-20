@@ -164,13 +164,21 @@ class HostRestartNotices:
         notice = _NOTICE_TEXT.get(self._pending.get(session_id, ""))
         return (notice,) if notice else ()
 
-    async def accepted(self, session_id: str) -> None:
-        """Consume context only after the harness has accepted a turn."""
+    async def accepted(self, session_id: str, *, carried_notice: str | None) -> None:
+        """Consume context only after a turn carrying this notice has been accepted."""
         async with self._lock(session_id):
-            if self._pending.pop(session_id, None) is not None:
+            if carried_notice is not None and self._pending.get(session_id) == carried_notice:
+                self._pending.pop(session_id)
                 await to_thread_joined(self._write_marker, session_id, None)
 
-    async def observe(self, session_id: str, harness: str | None, event: dict[str, Any]) -> None:
+    async def observe(
+        self,
+        session_id: str,
+        harness: str | None,
+        event: dict[str, Any],
+        *,
+        carried_notice: str | None = None,
+    ) -> None:
         """Creation and refusal events do not prove the initiating input reached the agent."""
         if not self._can_deliver(harness) or session_id not in self._pending:
             return
@@ -182,7 +190,7 @@ class HostRestartNotices:
             "response.output_item.done",
         }
         if completed or produced_output:
-            await self.accepted(session_id)
+            await self.accepted(session_id, carried_notice=carried_notice)
 
     async def delete(self, session_id: str) -> None:
         """Remove local history after the runner has stopped a deleted session."""
@@ -196,26 +204,53 @@ class HostRestartNotices:
 
     async def apply(
         self, session_id: str, harness: str | None, body: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Compose transient turn context using existing instruction transports."""
+    ) -> tuple[dict[str, Any], str | None]:
+        """Return the composed turn and the notice kind carried by its existing transport."""
         # Recovery turns can start while the initialization's marker write is finishing.
         async with self._lock(session_id):
             instructions = self.instructions(session_id)
+            carried_notice = self._pending.get(session_id)
         if not instructions or not self._can_deliver(harness):
-            return body
+            return body, None
         if harness in {"claude-native", "claude-sdk"}:
             notice = append_framework_instructions(None, instructions)
-            return {**body, "content": self._with_notice(body.get("content"), notice or "")}
+            return {
+                **body,
+                "content": self._with_notice(
+                    body.get("content"), notice or "", current_turn=harness == "claude-sdk"
+                ),
+            }, carried_notice
         return {
             **body,
             "instructions": append_framework_instructions(body.get("instructions"), instructions),
-        }
+        }, carried_notice
 
     @staticmethod
-    def _with_notice(content: Any, notice: str) -> list[dict[str, Any]]:
+    def _with_notice(
+        content: Any, notice: str, *, current_turn: bool = False
+    ) -> list[dict[str, Any]]:
         if isinstance(content, str):
             content = [{"type": "input_text", "text": content}]
         blocks = list(content) if isinstance(content, list) else []
+        if current_turn:
+            latest_message = next(
+                (
+                    block
+                    for block in reversed(blocks)
+                    if isinstance(block, dict) and "role" in block
+                ),
+                None,
+            )
+            if latest_message is not None and latest_message.get("role") != "user":
+                # SDK hooks read the trailing user run, even when recovery ends in tool history.
+                return [
+                    *blocks,
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [framework_text_notice_block(notice)],
+                    },
+                ]
         for index in range(len(blocks) - 1, -1, -1):
             message = blocks[index]
             if isinstance(message, dict) and message.get("role") == "user":

@@ -1,6 +1,8 @@
 """Tests for canonical system-instruction composition."""
 
+import asyncio
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -337,7 +339,7 @@ async def test_runner_host_notice_grid(
         "unknown": HOST_UNKNOWN_NOTICE,
     }.get(expected)
     body = {"instructions": "Agent prompt\n\nRequest prompt", "content": "Continue"}
-    assert (await notices.apply("example-session", "codex", body))["instructions"] == (
+    assert (await notices.apply("example-session", "codex", body))[0]["instructions"] == (
         append_framework_instructions(body["instructions"], (notice,) if notice else ())
     )
     assert json.loads(next(tmp_path.glob("*.json")).read_text()) == {
@@ -360,15 +362,21 @@ async def test_runner_host_notice_survives_restart_until_accepted(tmp_path: Path
     await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
     body = {"content": [{"type": "message", "role": "user", "content": "Continue"}]}
     for harness in ("claude-sdk", "claude-native"):
-        delivered = await notices.apply("example-session", harness, body)
+        delivered, carried_notice = await notices.apply("example-session", harness, body)
         assert framework_notices(delivered["content"][0]["content"]) == [HOST_RESTARTED_NOTICE]
     assert body["content"][0]["content"] == "Continue"
-    assert await notices.apply("example-session", "codex-native", body) == body
-    await notices.observe("example-session", "claude-native", {"type": "response.created"})
+    assert await notices.apply("example-session", "codex-native", body) == (body, None)
+    await notices.observe(
+        "example-session",
+        "claude-native",
+        {"type": "response.created"},
+        carried_notice=carried_notice,
+    )
     await notices.observe(
         "example-session",
         "claude-native",
         {"type": "response.failed", "error": {"undelivered": True}},
+        carried_notice=carried_notice,
     )
     await notices.initialized("example-session", harness="claude-native", has_prior_turns=False)
     assert notices.instructions("example-session") == (HOST_RESTARTED_NOTICE,)
@@ -376,14 +384,42 @@ async def test_runner_host_notice_survives_restart_until_accepted(tmp_path: Path
         "example-session",
         "claude-native",
         {"type": "response.completed", "response": {"status": "completed"}},
+        carried_notice=carried_notice,
     )
     assert "pending" not in json.loads(next(tmp_path.glob("*.json")).read_text())
     notices = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
     await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
     assert notices.instructions("example-session") == ()
-    assert await notices.apply("example-session", "claude-native", body) == body
+    assert await notices.apply("example-session", "claude-native", body) == (body, None)
     await notices.delete("example-session")
     assert list(tmp_path.glob("*.json")) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "mkfifo") or not hasattr(os, "O_NOFOLLOW"), reason="POSIX opens"
+)
+@pytest.mark.timeout(5, method="thread")
+async def test_host_markers_refuse_symlinks_and_fifos(tmp_path: Path) -> None:
+    from omnigent.runtime.host_restart import HostRestartNotices
+
+    target = tmp_path / "target.json"
+    original = '{"boot_id":"boot-before"}'
+    target.write_text(original)
+    for kind in ("symlink", "fifo"):
+        directory = tmp_path / kind
+        seed = HostRestartNotices(directory, host_id=None, boot_id="boot-before")
+        await seed.initialized("example-session", harness="claude-sdk", has_prior_turns=False)
+        marker = next(directory.glob("*.json"))
+        marker.unlink()
+        marker.symlink_to(target) if kind == "symlink" else os.mkfifo(marker)
+        notices = HostRestartNotices(directory, host_id=None, boot_id="boot-now")
+        await asyncio.wait_for(
+            notices.initialized("example-session", harness="claude-sdk", has_prior_turns=False), 1
+        )
+        assert notices.instructions("example-session") == ()
+        assert not marker.is_symlink() and marker.is_file()
+        assert target.read_text() == original
 
 
 def test_macos_boot_time_parser() -> None:
