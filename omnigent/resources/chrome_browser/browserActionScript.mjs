@@ -286,10 +286,36 @@ const SNAPSHOT_JS = `(() => {
     return '';
   }
 
+  // A page's visible text, in its place: a run of it is a line of its own ("- text"), unless
+  // it sits in a named element (a button, a heading, a status), whose name already says it.
+  // Containers' names run their content together, so text in them still has its lines. At
+  // most this much a run, and this much in all, after which a last line says it was cut.
+  const CONTAINERS = new Set(['main', 'region', 'article', 'complementary', 'navigation', 'banner', 'contentinfo', 'form', 'search', 'dialog', 'alertdialog', 'group', 'document', 'application', 'list', 'table', 'tabpanel', 'feed', 'grid', 'tree', 'menu', 'menubar', 'toolbar', 'tablist']);
+  const NO_TEXT_RUNS = new Set(['textarea', 'select', 'option', 'datalist', 'script', 'style', 'noscript', 'template']);
+  const MAX_TEXT_RUN = 200;
+  const MAX_TEXT_CHARS = 4000;
+  let textChars = 0;
+  let textCut = false;
+  function addText(node, host, depth, parent, shown, contents) {
+    if (textCut || NO_TEXT_RUNS.has(host.tagName.toLowerCase())) return;
+    const run = node.textContent.replace(/\\s+/g, ' ').trim();
+    if (!run || (host.closest && host.closest('[aria-hidden="true"]'))) return;
+    if (shown && shown.name && !CONTAINERS.has(shown.role)) return;
+    const text = run.length > MAX_TEXT_RUN ? run.slice(0, MAX_TEXT_RUN) + '…' : run;
+    const line = { el: null, parent, side: sideOf(host, contents), text: true };
+    if (textChars + text.length > MAX_TEXT_CHARS) {
+      textCut = true;
+      entries.push({ ...line, line: '  '.repeat(depth) + '- text "…truncated"' });
+      return;
+    }
+    textChars += text.length;
+    entries.push({ ...line, line: '  '.repeat(depth) + '- text ' + JSON.stringify(text) });
+  }
+
   // Every element with a line, in page order, with the index of the nearest one above it
   // (-1 for none). Lines and refs are given once it's known which fit (see below).
   const entries = [];
-  function walk(el, depth, parent, namedAbove) {
+  function walk(el, depth, parent, namedAbove, shown) {
     if (!(el instanceof Element)) return;
     const style = window.getComputedStyle(el);
     // A display: contents box has no box of its own (a 0x0 rect); its children still show,
@@ -315,10 +341,14 @@ const SNAPSHOT_JS = `(() => {
     }
     const childDepth = picked ? depth + 1 : depth;
     const childNamed = picked ? !!name : namedAbove;
-    for (const child of el.children) walk(child, childDepth, index, childNamed);
+    const childShown = picked ? { role, name } : shown;
+    for (const child of el.childNodes) {
+      if (child.nodeType === 3) addText(child, el, childDepth, index, childShown, contents);
+      else walk(child, childDepth, index, childNamed, childShown);
+    }
   }
 
-  if (document.body) walk(document.body, 0, -1, false);
+  if (document.body) walk(document.body, 0, -1, false, null);
 
   // At most this much tree. On a bigger page, what's on screen goes first, then the rest
   // in page order while it fits, each with the lines above it, so the tree keeps its
@@ -352,6 +382,11 @@ const SNAPSHOT_JS = `(() => {
   for (let i = 0; i < entries.length; i++) {
     if (!kept[i]) {
       left++;
+      continue;
+    }
+    // Text is read, not acted on: it has no ref.
+    if (entries[i].text) {
+      lines.push(entries[i].line);
       continue;
     }
     const ref = ++nextRef;

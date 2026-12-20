@@ -360,6 +360,16 @@ describe(
       assert.match(left.notice ?? "", /alert "Hello agent"; the desktop dismissed it/);
     });
 
+    it("snapshots a page's visible text, held to the same page-data rule", async () => {
+      benignPages.set("/echo", {
+        body: `<main><h1>Echo</h1><p id="out">You typed: hello</p><input aria-label="Message"></main>`,
+      });
+      assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/echo` }), { ok: true });
+      const snapshot = await agent("perform", { action: "snapshot" });
+      assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
+      assert.match(JSON.parse(snapshot.result).tree, /- text "You typed: hello"/);
+    });
+
     it("sizes screenshots in CSS pixels, at most 1568 on the long side", async () => {
       const shot = await agent("screenshot");
       assert.equal(shot.ok, true, JSON.stringify(shot));
