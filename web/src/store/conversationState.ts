@@ -77,6 +77,7 @@ const CONVERSATION_STATE_KEY_MAP: Record<keyof ConversationState, true> = {
   sendLatchSeenRunning: true,
   historyGeneration: true,
   awaitingSideChatFor: true,
+  awaitingSideChatInTab: true,
 };
 
 const CONVERSATION_STATE_KEYS = new Set<string>(Object.keys(CONVERSATION_STATE_KEY_MAP));
@@ -156,6 +157,7 @@ export function createInitialConversationState(): ConversationState {
     sendLatchSeenRunning: null,
     historyGeneration: 0,
     awaitingSideChatFor: null,
+    awaitingSideChatInTab: null,
   };
 }
 
