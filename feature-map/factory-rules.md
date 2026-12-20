@@ -1,35 +1,37 @@
-# Factory project Rules
+# Factory project Config
 
-Factory projects with explicit beta availability show Rules beside Board and
-Summary. Board stays the default. Rules reads existing settings and bounded
+Factory projects with explicit beta availability show Config beside Board and
+Summary. Board stays the default. Config reads existing settings and bounded
 identity/share pages. Only project owners can edit work rules inline under
 **Ticket kinds** and **Approvals**.
 
 ## Sub-features
 
-- `navigation`: `tab=rules` selects Rules. Its seven sections are Mandate (the
+- `navigation`: `tab=rules` selects Config. Its seven sections are Mandate (the
   default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
   `rules_section` values are `mandate`, `stages`, `kinds`, `approvals`, `team`, `people`, and
   `advanced`; the legacy `tools` value opens Advanced, and absent/unknown values
   select Mandate. There is no Project tools tab. This key is independent of
   Summary's `section`. View and section links push normal browser history and
   preserve unrelated query parameters.
-  Ticket search in the board controls row leaves Rules for Board, removes `tab`,
+  Ticket search in the board controls row leaves Config for Board, removes `tab`,
   and keeps the other URL parameters, including an open ticket and chat.
-- `mounted-state`: Board and Summary stay mounted; Rules contents mount on the first
-  Rules visit and then stay mounted. Desktop switches retain ticket/chat, unsent
+- `mounted-state`: Board and Summary stay mounted; Config contents mount on the first
+  Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
-  cover the main view. Rules scroll is retained per project and section.
+  cover the main view. Config scroll is retained per project and section.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows filing permissions,
   start guidance and landing profiles. Approvals shows approval rules. Agent teams shows reviewers and routing.
-  Ownership & access shows the caller's access and permitted sharing details;
+  Ownership & access shows the caller's access and, for Managers/owners, a bounded,
+  scrolling list of people and their permission levels. Load more access requests
+  the next page of up to 100 people; Share opens the existing sharing dialog;
   Advanced holds Session defaults: Managers pick Default model and Default effort
   from dropdowns filled from the project agent's model list and its supported
   levels, or every level when those aren't known. A saved value the lists lack
   still shows. With no model list available to the viewer, the model dropdown
   says so and offers only Agent default and the saved model.
-  Rules does not infer effective sign-off policy
+  Config does not infer effective sign-off policy
   or product approvers; unsupported fields are explicitly unavailable.
   Invalid stored work rules are shown as needing owner repair, separately from an
   older server that does not return work rules.
@@ -61,9 +63,9 @@ identity/share pages. Only project owners can edit work rules inline under
   needs Editor, with review-stage changes still owner-only. Project settings is
   owner-only here. Config opens Share from Ownership & access. Agent teams shows the routing
   summary above the team editor.
-  Rules hosts the existing Stages, project settings and dedicated Mandate
+  Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
-- In **Rules → Approvals → Approval rules**, the owner can edit, disable
+- In **Config → Approvals → Approval rules**, the owner can edit, disable
   or remove any approval and add custom ones. All filters within a condition
   must match. Alternatives are combined with OR. Empty rules require nothing.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
@@ -71,18 +73,18 @@ identity/share pages. Only project owners can edit work rules inline under
   Landing guidance does not block Done or confer permission to merge.
 - Only owners can add kinds by name, edit a kind inline or remove a custom kind after clearing its approval references. Previously saved filing restrictions
   and blocked landing profiles remain protected.
-- `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
+- `refusals`: An identities 401/403/404 hides cached Config values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
   read failures hide their source's values and allow retry.
-- `gates`: Factory/beta off means no Rules view or new read. Roster/share reads
-  start only while Rules is active. Opening Rules writes nothing. The Team and
+- `gates`: Factory/beta off means no Config view or new read. Roster/share reads
+  start only while Config is active. Opening Config writes nothing. The Team and
   Files tools stay beside the board; Files and its close preserve
   replacement-navigation and folder behavior.
 
 ## How to get to it (user POV)
 
-Open an enabled Factory project and select Rules. Choose a section in Rules'
+Open an enabled Factory project and select Config. Choose a section in Config's
 navigation, or use Copy URL in Ownership & access to share that section. A role's
 **Edit** on the Lead's team card in chat opens that role in Agent teams.
 Under **Ticket kinds**, owners can choose **Edit** on a row or **Add kind**. Switch views with an
@@ -137,7 +139,7 @@ with a Viewer and Manager.
 Open `?tab=rules` as each caller. Check their readable sections and permitted Edit
 links. Load another roles page, open Edit mandate as Manager, save in its dedicated
 Mandate dialog without losing a ticket's unsent comment. Check browser Back between
-Rules sections. Open an old `?tab=rules&rules_section=tools` bookmark and check
+Config sections. Open an old `?tab=rules&rules_section=tools` bookmark and check
 that Advanced is selected. `FactoryTicketBoard.test.tsx` covers navigation and a
 permission, older-server and refusal journey through the HTTP boundary.
 `FactoryProjectRules.test.tsx` covers legacy links, query preservation and Copy
@@ -149,6 +151,6 @@ Configured landing profiles do not resolve a particular ticket's current sign-of
 policy. Missing fields are not empty policy. Board readers are owner-only and
 shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
 configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
-`spaces` are enabled) sits beside Board, Summary and Rules and clears `tab=home`
+`spaces` are enabled) sits beside Board, Summary and Config and clears `tab=home`
 when searching tickets; the global shell, the right rail, a new editor,
-product-approver management and ownership transfer remain outside Rules.
+product-approver management and ownership transfer remain outside Config.

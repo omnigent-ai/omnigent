@@ -117,8 +117,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Factory ticket creation and media](./factory-ticket-media.md) covers inline
   filing and image/video context in descriptions and comments.
 
-- [Factory Rules navigation](./factory-rules.md) covers the Factory-only Rules shell,
-  stable views and existing dialog shortcuts. **Config → Ticket kinds → Edit**
+- [Factory Config navigation](./factory-rules.md) covers the Factory-only Config shell,
+  stable views, the access list with permission levels, and the Share action. **Config → Ticket kinds → Edit**
   is owner-only. Once saved, tighter rules cannot be undone.
 - [Factory project Summary](./factory-summary.md) covers spend allocations, activity
   insights and recorded PR metrics under one project view.

@@ -848,32 +848,32 @@ the header menu), and each place is a separate entry point.
 
 ## How to get to it (user POV)
 
-  With the server's `space_owner_cache` feature on as well, a published space's
-  live records push to the panel over `WS /v1/spaces/{app_id}/updates`: the panel
-  subscribes with its revision and the collections it shows, gets a snapshot of
-  each collection's first records, and then receives a coalesced `changed` frame
-  for each burst of writes, scoped shared or viewer, with a snapshot frame again
-  for a collection with too many changes for one frame. Writes the panel sends
-  itself push back without a re-read. Sockets reconnect (4409, with the space's
-  routing key) when the serving process changes or at a lifetime bound, close
-  with 4404 while the feature is off or the space is gone, and close with
-  `revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
-  the viewer's or the space's cap, where the panel falls back to re-reading on
-  its own. A subscribe naming a revision a republish replaced closes with 4412,
-  naming that revision; the panel subscribes again once it shows the published
-  one. With the feature off, sockets are refused at connect and the panel
-  polls its collections as before.
-  To drive it, run the server with `OMNIGENT_FEATURES` including `spaces` and
-  `space_owner_cache`. For one server with exclusive storage access set
-  `owner_cache_single_process=True`. Custom providers can return true from
-  `writers_publish()` once legacy writes drain and all commits reach the owner.
-  Without that guarantee the server closes with 4404 and clients keep polling.
-  Show a published space beside a session and watch its `updates`
-  socket in the browser's network panel while records change; publish another
-  revision to see the panel reconnect and resubscribe with it. The socket cases
-  in `tests/server/routes/test_spaces_owner_cache.py` and
-  `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
-  browser.
+With the server's `space_owner_cache` feature on as well, a published space's
+live records push to the panel over `WS /v1/spaces/{app_id}/updates`: the panel
+subscribes with its revision and the collections it shows, gets a snapshot of
+each collection's first records, and then receives a coalesced `changed` frame
+for each burst of writes, scoped shared or viewer, with a snapshot frame again
+for a collection with too many changes for one frame. Writes the panel sends
+itself push back without a re-read. Sockets reconnect (4409, with the space's
+routing key) when the serving process changes or at a lifetime bound, close
+with 4404 while the feature is off or the space is gone, and close with
+`revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
+the viewer's or the space's cap, where the panel falls back to re-reading on
+its own. A subscribe naming a revision a republish replaced closes with 4412,
+naming that revision; the panel subscribes again once it shows the published
+one. With the feature off, sockets are refused at connect and the panel
+polls its collections as before.
+To drive it, run the server with `OMNIGENT_FEATURES` including `spaces` and
+`space_owner_cache`. For one server with exclusive storage access set
+`owner_cache_single_process=True`. Custom providers can return true from
+`writers_publish()` once legacy writes drain and all commits reach the owner.
+Without that guarantee the server closes with 4404 and clients keep polling.
+Show a published space beside a session and watch its `updates`
+socket in the browser's network panel while records change; publish another
+revision to see the panel reconnect and resubscribe with it. The socket cases
+in `tests/server/routes/test_spaces_owner_cache.py` and
+`web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
+browser.
 
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
@@ -977,7 +977,7 @@ the header menu), and each place is a separate entry point.
   a team card: a row per role with its current name, avatar, harness badge and the
   block's one-line summary, which wraps in full. A row opens the role's chat in the
   project's side panel, and the owner and Managers also get **Edit**, which opens the
-  role in Rules → Agent teams. A retired role or one without a session says so on its
+  role in Config → Agent teams. A retired role or one without a session says so on its
   name's line. An invalid block, a role not on the session's project's team, an
   unreadable team or a project without beta stays a code block
   (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
@@ -988,8 +988,9 @@ the header menu), and each place is a separate entry point.
   from tabs that remember the last one. Dragging, collapsing and phone tabs apply
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
   Managers, the owner included, choose **Share** in the project's ⋯ menu, or
-  **Edit access** in Rules, to see who has access and grant, change or remove
-  it. Losing Manager closes the dialog for good
+  **Share** in Config → Ownership & access, to grant, change or remove access.
+  That Config section lists people and permission levels in a bounded, scrolling
+  box; **Load more access** loads another page. Losing Manager closes the dialog for good
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
   move it by folder path, or confirm permanent deletion. Folders, files and links
