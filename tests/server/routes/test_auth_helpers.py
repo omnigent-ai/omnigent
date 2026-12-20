@@ -25,6 +25,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     UnifiedAuthProvider,
     delegated_path_allowed,
+    machine_factory_route_allowed,
 )
 from omnigent.server.routes import _auth_helpers
 from omnigent.server.routes._auth_helpers import (
@@ -528,6 +529,43 @@ def test_delegated_credentials_reach_the_workflows_api():
     assert delegated_path_allowed("/v1/workflows")
     assert delegated_path_allowed("/v1/workflows/0123456789abcdef0123456789abcdef")
     assert not delegated_path_allowed("/v1/workflowsX")
+
+
+def test_machine_factory_routes_are_exact_method_and_path():
+    """Only the three intake routes pass; neighbours and tricks fail closed."""
+    project = "/v1/projects/0123456789abcdef0123456789abcdef"
+    ticket = project + "/tickets/0123456789abcdef0123456789abcdef"
+    assert machine_factory_route_allowed("GET", project)
+    assert machine_factory_route_allowed("POST", project + "/tickets")
+    assert machine_factory_route_allowed("POST", ticket + "/comments")
+    for method, path in [
+        ("GET", "/v1/projects"),
+        ("POST", "/v1/projects"),
+        ("GET", "/v1/projects/order"),
+        ("PUT", "/v1/projects/order"),
+        ("POST", "/v1/projects/order/tickets"),
+        ("PATCH", project),
+        ("DELETE", project),
+        ("PUT", project),
+        ("GET", project + "/tickets"),
+        ("GET", ticket),
+        ("PATCH", ticket),
+        ("DELETE", ticket),
+        ("GET", ticket + "/comments"),
+        ("POST", ticket + "/sign-offs"),
+        ("POST", project + "/tickets/"),
+        ("GET", project + "/"),
+        ("GET", project + "/factory"),
+        ("POST", project + "/tickets/../tickets"),
+        ("POST", "/v1/projects/../projects/x/tickets"),
+        ("POST", "/v1/projects/./tickets"),
+        ("POST", "/v1/projects//tickets"),
+        ("POST", project + "/tickets/x/comments/extra"),
+        ("POST", project + "/tickets/" + "a" * 65 + "/comments"),
+        ("get", project),
+        (None, project),
+    ]:
+        assert not machine_factory_route_allowed(method, path), (method, path)
 
 
 def test_only_the_owner_grant_on_the_root_makes_the_session_owner(

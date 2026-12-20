@@ -609,3 +609,15 @@ def test_approval_rules_replace_implicit_requirements() -> None:
     assert land_gate(labels, stage=stage, grants=[custom], **options).may_land
     assert pending_sign_offs(labels, **options) == []
     assert pending_sign_offs(labels[:1], **options) == ["product-ok"]
+
+
+def test_relay_member_requester_pending_sign_offs() -> None:
+    """Neither a relay member nor an external requester owes implicit owner-ok."""
+    from omnigent.factory.signoffs import pending_sign_offs
+
+    labels = [{"key": "kind", "value": "feature"}]
+    relay = "machine@example.com"
+    pending = pending_sign_offs(labels, requested_by=relay, owner=OWNER, settings=None)
+    assert "owner-ok" not in pending
+    external = pending_sign_offs(labels, requested_by="github:alice", owner=OWNER, settings=None)
+    assert "owner-ok" not in external

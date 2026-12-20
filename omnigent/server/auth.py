@@ -31,6 +31,7 @@ import asyncio
 import ipaddress
 import logging
 import os
+import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -121,6 +122,44 @@ def delegated_path_allowed(path: str) -> bool:
     """
     for prefix in _DELEGATED_ALLOWED_PREFIXES:
         if path == prefix or path.startswith(prefix + "/"):
+            return True
+    return False
+
+
+# Exact Factory intake routes a machine client-credential token may reach,
+# on top of the delegated prefixes above. Deliberately NOT a "/v1/projects"
+# prefix: that would also open project settings, membership, deletion and
+# every other board route to the machine principal. Each entry pins the
+# method and the whole path shape; ids are one bounded segment each, so
+# extra segments, trailing slashes, dot segments and encoded separators
+# (already decoded into "/" or "." by the time the path reaches here)
+# fail closed. Project-level authorization still applies in the routes
+# themselves — this only lets the machine principal reach the door.
+_ID_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,63}"
+_RESERVED_PROJECT_SEGMENTS = frozenset({"order"})
+_MACHINE_FACTORY_ROUTES = (
+    ("GET", re.compile(rf"/v1/projects/({_ID_SEGMENT})")),
+    ("POST", re.compile(rf"/v1/projects/({_ID_SEGMENT})/tickets")),
+    ("POST", re.compile(rf"/v1/projects/({_ID_SEGMENT})/tickets/{_ID_SEGMENT}/comments")),
+)
+
+
+def machine_factory_route_allowed(method: str | None, path: str) -> bool:
+    """Return True if *method* + *path* is an exact Factory intake route.
+
+    Only for machine client-credential tokens (``scope`` claim, no
+    ``grant_id``); the caller checks the token shape. Everything else —
+    other methods on these paths, neighbouring project routes, reserved
+    static project segments such as ``/v1/projects/order``, malformed
+    ids — returns False.
+    """
+    if not isinstance(method, str):
+        return False
+    for route_method, pattern in _MACHINE_FACTORY_ROUTES:
+        if method != route_method:
+            continue
+        match = pattern.fullmatch(path)
+        if match is not None and match.group(1) not in _RESERVED_PROJECT_SEGMENTS:
             return True
     return False
 
@@ -764,7 +803,16 @@ class UnifiedAuthProvider(AuthProvider):
             # user's own CLI/host and the token renews the session JWT it
             # replaced, so it keeps that authority (revocable via ``grant_id``).
             if scope is not None and not delegated_path_allowed(request.url.path):
-                return None
+                # Machine client-credential tokens (scope, no grant_id) may
+                # additionally reach the exact Factory intake routes, so an
+                # external relay can file tickets and post red-CI comments.
+                # Device-grant tokens (scope AND grant_id) may not: they act
+                # for a human who never consented to Factory access.
+                request_scope = request.scope if isinstance(request.scope, dict) else {}
+                if grant_id is not None or not machine_factory_route_allowed(
+                    request_scope.get("method"), request.url.path
+                ):
+                    return None
             return user_id
 
         if self._account_check is None:

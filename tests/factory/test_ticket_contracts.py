@@ -1781,3 +1781,28 @@ def test_card_agent_interpretation(
     assert agent["state"] == expected and agent["can_respond"] is respond
     assert agent["name"] == "Builder" and agent["last_update"] == now - 60
     assert agent["redacted"] is False
+
+
+def test_create_ticket_relay_labels_provenance(service: Any) -> None:
+    """Intake relay: requester is the relay principal; provenance is a label."""
+    factory, owner = service
+    filed = tickets.create_ticket(
+        factory,
+        owner,
+        title="Red CI on MR 7",
+        labels=[{"key": "gitlab-author", "value": "alice"}],
+    )
+    assert filed["requested_by"] == ALICE
+    assert {"key": "gitlab-author", "value": "alice"} in filed["labels"]
+
+
+def test_ticket_create_model_rejects_requested_by_accepts_labels() -> None:
+    """External handles are not accepted as requester; labels carry provenance."""
+    from pydantic import ValidationError
+
+    from omnigent.factory.ticket_routes import TicketCreate
+
+    body = TicketCreate(title="x", labels=[{"key": "gitlab-author", "value": "alice"}])
+    assert body.labels[0].key == "gitlab-author" and body.labels[0].value == "alice"
+    with pytest.raises(ValidationError):
+        TicketCreate(title="x", requested_by="gitlab:alice")

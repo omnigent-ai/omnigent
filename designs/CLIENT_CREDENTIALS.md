@@ -12,7 +12,8 @@
 > `omnigent/server/routes/device_auth.py` owns the app's one
 > `POST /oauth/token` and dispatches to this grant by `grant_type`. It reuses
 > `mint_delegated_token` / `DELEGATED_SCOPE` from that same module, the scope
-> enforcement in `omnigent/server/auth.py` (`delegated_path_allowed`), and the
+> enforcement in `omnigent/server/auth.py` (`delegated_path_allowed`, plus
+> `machine_factory_route_allowed` for the three exact Factory intake routes), and the
 > response helpers + sliding-window throttle both grants share in
 > `omnigent/server/routes/_oauth.py`. Wired in `omnigent/server/app.py`,
 > **opt-in and default-off**: the handler is built only when a machine client
@@ -195,9 +196,12 @@ The minted token is the delegated JWT the device grant already defines, with
 one difference: the `scope` claim is set and `grant_id` is **absent**.
 
 - `scope` puts the token under the fail-closed path allowlist
-  (`delegated_path_allowed`), so it can never reach admin or user-management
-  endpoints, and keeps it out of the token-keyed credential cache — a cached
-  entry replayed on a non-allowlisted path would skip the allowlist.
+  (`delegated_path_allowed`, plus the three exact Factory intake routes via
+  `machine_factory_route_allowed` when `grant_id` is absent), so it can never
+  reach admin, user-management, or neighbouring project endpoints (such as
+  project listing, settings, shares, deletion, or `/v1/projects/order`), and
+  keeps it out of the token-keyed credential cache — a cached entry replayed on
+  a non-allowlisted path would skip the allowlist.
 - No `grant_id` means no store-backed grant and so no per-token revocation
   lookup. Revocation here is by expiry and secret rotation; a deployment that
   needs immediate, per-token kill should use the store-backed device grant.
@@ -253,11 +257,14 @@ together so the pair cannot drift apart again.
   identity case without one.
 - **Shared scope with the device grant.** `scope="sessions"` reuses the
   existing delegated allowlist, which also covers `/v1/agents`, `/v1/hosts` and
-  `/v1/runners`. Narrowing it per grant would change the
-  `delegated_path_allowed` contract both grants read, so a machine token
-  inherits whatever those prefixes hold — the same surface the device grant
-  already exposes. Confining it further is the per-grant-scopes follow-up
-  below; this grant adds no new reachable path.
+  `/v1/runners`. Machine tokens (`scope` set, `grant_id` absent) additionally
+  reach three exact Factory intake routes (`GET /v1/projects/{id}`,
+  `POST /v1/projects/{id}/tickets`, and
+  `POST /v1/projects/{id}/tickets/{tid}/comments`, excluding reserved static
+  segments like `/v1/projects/order`) so a relay can file tickets and post CI
+  comments wherever the machine principal holds an Editor project grant.
+  Device-grant tokens (`grant_id` present) do not gain those Factory routes.
+  Confining routes per client is the per-grant-scopes follow-up below.
 - **No refresh token.** The client re-mints; there is nothing to rotate or
   replay-detect.
 - **In-process throttle.** The limiter is per replica and keyed by source IP,
