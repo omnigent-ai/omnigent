@@ -18,6 +18,8 @@ import { sessionVisibility } from "@/lib/sessionVisibility";
 /** Cache value shape for a `useConversations` infinite query. */
 export type ConversationsInfiniteData = InfiniteData<ConversationsPage, string | undefined>;
 
+export const sessionReadPatches = new WeakMap<object, Partial<Conversation> | undefined>();
+
 /**
  * The reserved `conversation_labels` key that stores a session's project
  * membership. Namespaced (`omni_*`) so it never collides with the user-facing
@@ -705,11 +707,39 @@ export function overlayArchivedIntoCaches(
 }
 
 /**
+ * Write a server-confirmed `updated_at` onto the session's cached list rows,
+ * keeping any newer one, so recency-sorted lists (⌘K's recent sessions) see an
+ * archive the push stream hasn't delivered.
+ */
+export function settleUpdatedAtIntoCaches(
+  queryClient: QueryClient,
+  id: string,
+  updatedAt: number,
+): void {
+  const itemsById = new Map<string, SessionListWireItem>([[id, { id, updated_at: updatedAt }]]);
+  const isOlder = (data: ConversationsInfiniteData | undefined): boolean =>
+    data?.pages.some((page) =>
+      page.data.some((row) => row.id === id && (row.updated_at ?? 0) < updatedAt),
+    ) ?? false;
+  for (const [root, filtersFromKey] of [
+    ["conversations", filtersFromConversationQueryKey],
+    ["project-sessions", filtersFromProjectQueryKey],
+  ] as const) {
+    for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+      queryKey: [root],
+    })) {
+      if (!isOlder(data)) continue;
+      const { data: next } = mergeItemsIntoPages(data, itemsById, filtersFromKey(key));
+      if (next !== data) queryClient.setQueryData(key, next);
+    }
+  }
+}
+
+/**
  * Settle server-known fields on the open session's fetched sidebar row, merged
  * as the lists merge a streamed row but keeping the fetched owner and access
- * level, which a streamed shared row may not carry. A detail request in flight
- * may have been served before they changed, so it is cancelled and restarted
- * rather than left to land.
+ * level, which a streamed shared row may not carry. Card validations retain
+ * streamed fields when they finish; other in-flight reads are restarted.
  *
  * @param queryClient - The app QueryClient.
  * @param id - The session whose fields are known.
@@ -721,20 +751,24 @@ export function settleOpenSessionRow(
   fields: Omit<SessionListWireItem, "id">,
 ): void {
   const queryKey = ["conversation-backfill", id];
-  if (queryClient.getQueryState(queryKey) === undefined) return;
-  const fetching = queryClient.isFetching({ queryKey, exact: true }) > 0;
-  // invalidateQueries only joins a first fetch (no data yet), so cancel explicitly.
-  if (fetching) void queryClient.cancelQueries({ queryKey, exact: true });
+  // A snapshot visits every watched row. Even an exact find scans the entire cache.
+  const { queryHash } = queryClient.defaultQueryOptions({ queryKey });
+  const query = queryClient.getQueryCache().get(queryHash);
+  if (!query) return;
+  const fetching = query.state.fetchStatus === "fetching";
+  const validating = fetching && sessionReadPatches.get(query);
+  if (fetching && !validating) void queryClient.cancelQueries({ queryKey, exact: true });
+  const wire: SessionListWireItem = { ...fields, id };
+  delete wire.owner;
+  delete wire.permission_level;
+  if (validating) Object.assign(validating, wire);
   const row = queryClient.getQueryData<Conversation | null>(queryKey);
   if (row) {
-    const wire: SessionListWireItem = { ...fields, id };
-    delete wire.owner;
-    delete wire.permission_level;
     // A fetched row keeps the detail response's nulls, which wire items carry as undefined.
     if (changedWireFields(nullsToUndefined(row) as Conversation, wire).size > 0) {
       const settledRow: Conversation = { ...row, ...wire };
       queryClient.setQueryData<Conversation | null>(queryKey, settledRow);
     }
   }
-  if (fetching) void queryClient.invalidateQueries({ queryKey, exact: true });
+  if (fetching && !validating) void queryClient.invalidateQueries({ queryKey, exact: true });
 }

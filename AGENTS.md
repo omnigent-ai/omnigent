@@ -9,6 +9,31 @@ repository. See `CONTRIBUTING.md` for the full contributor workflow.
   implementation if that avoids duplication.
 - Use descriptive names; avoid unexplained abbreviations and single-letter names.
 
+## Claude harness parity
+
+`claude-sdk` (the Claude Agent SDK in the harness process) and `claude-native`
+(the Claude Code CLI in a terminal) run the same agent, so users expect a Claude
+feature to work on both.
+
+- When you add or change a user-visible Claude feature, cover both harnesses in
+  the same change. The other harness is part of the requested work, not adjacent
+  cleanup. If it cannot be done yet, open an issue naming the gap and reference
+  it in the PR.
+- Share one implementation. Put logic both harnesses need in a module the SDK
+  can import in process, as `omnigent/inner/hook_scripts/subagent_router.py`
+  does for the native hook and the SDK's `PreToolUse` callback.
+- Update the `claude-sdk` and `claude-native` entries in `_BUILTIN_CAPABILITIES`
+  (`omnigent/harness_plugins.py`) in the same change, so `/v1/harnesses` and the
+  harness bench report what each harness does.
+- Gate web UI on the capability `/v1/harnesses` declares (as
+  `web/src/lib/agentLabels.ts` does for `workspace_file_mentions`), not on a
+  harness name or the native wrapper label.
+- Cover each harness in its own tests: `tests/inner/test_claude_sdk_executor.py`
+  for the SDK and `tests/harnesses/claude_native/` for native.
+- Some native behavior has no SDK equivalent, such as attaching to the terminal
+  or adding input to a turn that is already running. State that gap in the PR
+  instead of leaving it implicit.
+
 ## Test changes
 
 Before adding test setup, read [the test guide](tests/README.md) and
@@ -27,6 +52,14 @@ test LOC; fewer lines alone do not establish adequate coverage.
   smallest directly relevant non-browser test. Follow the proportional rules
   below for styling changes and document unrelated failures in the PR.
 
+## React versions (web)
+
+- Web unit tests run on React 19; the app still ships React 18. Code must work on both.
+- Lint blocks React-19-only exports. It can't catch these, which pass unit tests and break
+  on 18: `ref` as a plain prop (use `forwardRef`), `<Context value>` as a provider (use
+  `.Provider`), and ref callbacks that return a cleanup (18 ignores it).
+- Plan and status: `designs/REACT_19_MIGRATION.md`.
+
 ## Stay focused and keep verification proportional
 
 - Complete the requested change directly. Do not add unsolicited cleanup,
@@ -44,6 +77,49 @@ test LOC; fewer lines alone do not establish adequate coverage.
 - During authorized PR fixes, commit and push each completed fix promptly after
   the required hooks pass. Do not hold fixes locally while waiting for other CI
   results or run extra local tests solely as a prerequisite to pushing.
+
+## Feature flags
+
+When adding or changing a feature flag, authors and reviewers must check that it:
+
+- Turns on and off live, without a restart. Read the flag at the point of use,
+  never cache it at startup, and stop background work when it turns off.
+  Work may start at the next natural trigger after it turns on.
+- Is safe in a mixed fleet of servers, runners and hosts on older and newer code.
+  No rollout or rollback step may assume every process has the new code.
+- For a default-off gate, adds no load while off: no new loops, timers, polling,
+  work on every request, connect or message of a hot path, or work that fans out
+  to everything a runner, host or user owns; no pool, executor, concurrency or
+  connection sizing, or unbounded reads. The off path adds none of that load and
+  keeps existing protections. A bounded primary-key read on a path that already
+  queries isn't new load.
+- Is described in the PR body: say which kind of change this is and why, name each
+  flag and its default, what runs when it is on (including frequency and queries
+  per pass), and how the off path and mixed-fleet behavior were checked.
+
+A safe change can be validated locally. An unsafe change has a production effect
+tests cannot fully show: more database load, more connections, or new or repeated
+calls to other services. Adding a column of a like kind to an indexed query is
+safe; adding a join to a table that grows at a different rate, or making the same
+call twice on most requests, is unsafe. Choose among three kinds:
+
+- A small safe change needs no gate: in-memory or text changes, or validation;
+  error or status codes, or one-off startup queries; per-process client code;
+  tests, docs or CI; or code that already does nothing while its feature is off.
+- A larger safe change, built over several PRs or likely to interact with later
+  work, may use one default-on check in a single central place, so the whole
+  feature can be turned off later without reverting other changes. Its off path
+  must still work and be tested.
+- An unsafe change needs one default-off check at a single choke point before
+  any new load runs. Code behind an existing live default-off check before any
+  I/O is already gated; a check that only says the feature might be on is not
+  enough.
+
+Keep one gate per feature, reusing an existing flag where one fits. Deployments
+may group gates under one runtime switch, but upstream code must not depend on
+that grouping. The live on/off, mixed-fleet and PR-body rules apply to every gate.
+Schema changes roll out separately and need approval. State their deploy order;
+migrations cannot be flagged, but code using the new schema must be gated.
 
 ## Dependency changes
 
@@ -86,6 +162,8 @@ Use `just` for common tasks; run `just --list` for grouped recipes.
 - `just ensure` — install/check prerequisites, including the git hooks
 - `just run-ios` / `just run-android` — build/run mobile apps
 - `just dev` / `just dev-mobile` — start the omnigent dev pod
+- `just dev ui` — run only this checkout's UI against an existing server
+  (`--server <url>`, `--prod` for the production build, `--https` for HTTP/2)
 - `just electron-dev` / `just electron-build` — Electron desktop shell
 - `just lint` / `just lint-all` — run pre-commit; `just hooks` — install the git hooks
 - `just normalize-locks` — rewrite lockfile registries to PyPI/npmjs.org
@@ -170,6 +248,21 @@ verify the result themselves. Prefer verification that is best performed by a
 human, such as concrete manual behavior checks, rather than only listing unit
 test commands. Don't leave the user guessing how to confirm the work — tell
 them exactly what to do.
+
+For web UI changes, give the user these commands to run themselves, from the
+checkout or worktree that has the change:
+
+- `just dev ui` (or `just dev ui --server <url>`) when only `web/` changed: it
+  runs this checkout's UI against a server they already use. Use `just dev`
+  when the server or host changed too. Add `--prod` when the behavior depends on
+  the production build (bundling, load performance) and `--https` when it
+  depends on HTTP/2 (for example, many streams to one origin).
+- For a flag listed in `OVERRIDABLE_UI_FEATURES`
+  (`web/src/lib/uiFeatureOverrides.ts`), tell them to turn it on for their
+  browser: ⌘K (Ctrl+K) → **Override UI feature flag…** → the flag → On. If that
+  command is missing, search ⌘K for **Enable feature preview: new QuickPick
+  command palette** first. Other flags need `OMNIGENT_FEATURES` on the server
+  (see `designs/FEATURE_FLAGS.md`).
 
 Use `feature-map/README.md` and the relevant maps as references for user-facing
 behavior, following the local-code-only verification preference above.

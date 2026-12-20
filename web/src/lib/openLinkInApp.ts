@@ -6,7 +6,7 @@
 import type { MouseEvent } from "react";
 import { showToast } from "@/components/ui/toast";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "./browserTabs";
-import { readOpenLinksInApp } from "./linkOpenPreferences";
+import { effectiveDefaultBrowser, openLinkInChromeBrowser } from "./chromeBrowserLinks";
 import { isNativeShell, supportsBrowser, type BrowserHostOptions } from "./nativeBridge";
 import { fetchSessionHostId } from "./fetchSessionHostId";
 import { previewHostOptions, withPreviewHostRetry } from "./previewHostOptions";
@@ -119,17 +119,97 @@ export function parseHttpUrl(href: string): URL | null {
 
 /** Open `href` where links open: the in-app browser when the user opted in, else a new window. */
 export function openLink(conversationId: string | undefined, href: string): void {
-  if (!maybeOpenLinkInApp(conversationId, href)) window.open(href, "_blank", "noopener,noreferrer");
+  if (!routeLink(conversationId, href)) window.open(href, "_blank", "noopener,noreferrer");
 }
 
 /**
- * Open an http(s) `href` in a matching or new in-app browser tab when the user
- * opted in. Returns true when routed (the caller cancels the default click).
+ * Hand `href` to the in-app browser when the user opted in, else to the desktop shell, whose
+ * window-open policy opens it and answers null by design. False in a plain browser.
+ */
+function routeLink(conversationId: string | undefined, href: string): boolean {
+  if (maybeOpenLinkInApp(conversationId, href)) return true;
+  if (!isNativeShell()) return false;
+  window.open(href, "_blank", "noopener,noreferrer");
+  return true;
+}
+
+/**
+ * How opening a link went: handed to the in-app browser or the desktop shell, which open it on
+ * their own; opened in a new browser tab; or refused by the browser, e.g. by its pop-up blocker.
+ */
+export type LinkOpenOutcome = "routed" | "opened" | "blocked";
+
+/**
+ * Open `href` as {@link openLink} does, saying how it went, for a caller opening several that
+ * must report the ones that didn't open. Call it during the click, so a refused pop-up is
+ * reported; most browsers allow one per click. It opens a blank tab first and leads it to
+ * `href`, because a `noopener` window.open answers null even when it opens. A link that isn't
+ * http(s) isn't opened, and reads as blocked.
+ */
+export function openLinkWithOutcome(
+  conversationId: string | undefined,
+  href: string,
+): LinkOpenOutcome {
+  const url = parseHttpUrl(href);
+  if (!url) return "blocked";
+  if (routeLink(conversationId, url.href)) return "routed";
+  const tab = window.open("about:blank", "_blank");
+  if (!tab) return "blocked";
+  try {
+    tab.opener = null;
+    const link = tab.document.createElement("a");
+    link.href = url.href;
+    link.target = "_self";
+    link.rel = "noopener noreferrer";
+    tab.document.body.append(link);
+    link.click();
+    return "opened";
+  } catch {
+    // Don't leave an empty tab behind when it can't be led to the link.
+    tab.close();
+    return "blocked";
+  }
+}
+
+/**
+ * Open an http(s) `href` in the default browser the user chose, when that is in the app: the
+ * session's Chrome browser tab, else an in-app browser tab. Returns true when routed (the caller
+ * cancels the default click); false leaves it to the system browser.
  */
 export function maybeOpenLinkInApp(conversationId: string | undefined, href: string): boolean {
-  if (!conversationId || !supportsBrowser() || !readOpenLinksInApp()) return false;
+  const choice = effectiveDefaultBrowser();
+  if (choice === "system") return false;
+  if (choice === "chrome") {
+    const url = parseHttpUrl(href);
+    if (url && openLinkInChromeBrowser(conversationId, url.href)) return true;
+  }
+  return openLinkInSidebar(conversationId, href);
+}
+
+/**
+ * Open `url` where the Chrome browser tab couldn't: an in-app browser tab, else the desktop
+ * shell's system browser. False in a plain browser, where the page must offer a link instead,
+ * since the click that asked for it has passed and a pop-up would be blocked.
+ */
+export function openLinkOutsideChromeBrowser(conversationId: string, url: string): boolean {
+  if (openLinkInSidebar(conversationId, url)) return true;
+  if (!isNativeShell()) return false;
+  window.open(url, "_blank", "noopener,noreferrer");
+  return true;
+}
+
+/** Whether {@link openLinkInSidebar} can open `href` here: an http(s) link in a session's chat, on the desktop. */
+export function canOpenLinkInSidebar(conversationId: string | undefined, href: string): boolean {
+  return !!conversationId && supportsBrowser() && parseHttpUrl(href) !== null;
+}
+
+/**
+ * Open an http(s) `href` in a matching or new in-app browser tab in the session's sidebar,
+ * whatever the link-opening preference, as a link menu's Open in sidebar asks. False when it can't.
+ */
+export function openLinkInSidebar(conversationId: string | undefined, href: string): boolean {
   const url = parseHttpUrl(href);
-  if (!url) return false;
+  if (!conversationId || !supportsBrowser() || !url) return false;
   const key = JSON.stringify([conversationId, url.href]);
   if (!pendingLinks.has(key)) {
     pendingLinks.add(key);
@@ -147,10 +227,11 @@ export function maybeOpenLinkInApp(conversationId: string | undefined, href: str
  * Modified clicks keep their native semantics outside the in-app browser.
  * In a native shell the default path is the
  * shell's window-open policy (external browser / system handlers) — except
- * when the user opted in to the in-app browser: plain and Cmd/Ctrl clicks open
- * matching or new in-app tabs, while Shift-click opens externally. The web
- * popup fallback never runs natively: the shell's policy reports `null` from
- * window.open regardless, so it would navigate twice.
+ * when the default browser is in the app: plain and Cmd/Ctrl clicks open the
+ * Chrome browser tab or matching or new in-app tabs, while Shift-click opens
+ * externally. In a plain browser the Chrome browser default works the same way.
+ * The web popup fallback never runs natively: the shell's policy reports `null`
+ * from window.open regardless, so it would navigate twice.
  */
 export function followLinkWithPopupFallback(
   // React's or the DOM's: a menu row passes the native click, so the menu still sees it unhandled.
@@ -165,6 +246,10 @@ export function followLinkWithPopupFallback(
   if (event.shiftKey || event.altKey) return;
   if (isNativeShell()) {
     if (maybeOpenLinkInApp(conversationId, href)) event.preventDefault();
+    return;
+  }
+  if (maybeOpenLinkInApp(conversationId, href)) {
+    event.preventDefault();
     return;
   }
   if (event.metaKey || event.ctrlKey) return;

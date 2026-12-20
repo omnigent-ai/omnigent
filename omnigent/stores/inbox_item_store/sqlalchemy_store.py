@@ -9,6 +9,7 @@ from functools import partial
 from typing import Any, TypeVar
 
 from sqlalchemy import ColumnElement, Select, and_, func, or_, select, tuple_
+from sqlalchemy import update as sql_update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
@@ -16,19 +17,23 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import SqlInboxItem, current_workspace_id
 from omnigent.db.enum_codecs import decode_inbox_item_status, encode_inbox_item_status
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import InboxItem
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
     DuplicateInboxItemError,
+    InboxItemCreateResult,
     InboxItemStore,
     InboxItemTooLargeError,
     InboxSessionCapError,
     NewInboxItem,
+    is_server_card_key,
 )
 
 _OPEN_STATUS_CODES = frozenset(encode_inbox_item_status(status) for status in ("unread", "read"))
@@ -101,14 +106,14 @@ def _expired(item: InboxItem) -> bool:
 class SqlAlchemyInboxItemStore(InboxItemStore):
     """SQLAlchemy-backed implementation of :class:`InboxItemStore`."""
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """Initialize the store.
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///omnigent.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.inbox_item_store",
@@ -151,7 +156,9 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             row = session.execute(stmt).scalars().first()
             return _to_entity(row) if row is not None else None
 
-    def create(self, item: NewInboxItem, *, retire_item_id: str | None = None) -> InboxItem:
+    def create_with_result(
+        self, item: NewInboxItem, *, retire_item_id: str | None = None
+    ) -> InboxItemCreateResult:
         """See base class."""
         for attempt in range(2):
             try:
@@ -182,7 +189,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             return None
         return existing
 
-    def _insert(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItem:
+    def _insert(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItemCreateResult:
         item_id = uuid.uuid4().hex
         created_at = now_epoch()
         # Counting stops at the cap, so a session's row count never grows the query.
@@ -198,15 +205,20 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         )
         count_posted = select(func.count()).select_from(posted)
 
-        def write(session: Session) -> InboxItem:
+        def write(session: Session) -> InboxItemCreateResult:
             require_active_account(session, item.user_id)
-            if session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION:
+            if (
+                not is_server_card_key(item.dedupe_key)
+                and session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION
+            ):
                 raise InboxSessionCapError(item.source_session_id)
+            replaced_expired = False
             if retire_item_id is not None:
                 retired = self._owned_row(session, retire_item_id, item.user_id, for_update=True)
                 if retired is not None and retired.dedupe_key == item.dedupe_key:
                     retired.dedupe_key = f"{item.dedupe_key}#{retired.id}"
                     session.flush()
+                    replaced_expired = True
             row = SqlInboxItem(
                 id=item_id,
                 user_id=item.user_id,
@@ -229,7 +241,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             )
             session.add(row)
             session.flush()
-            return _to_entity(row)
+            return InboxItemCreateResult(_to_entity(row), replaced_expired=replaced_expired)
 
         return run_write_transaction(self._session_immediate, "insert_inbox_item", write)
 
@@ -284,6 +296,21 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         after: tuple[int, str] | None = None,
         limit: int = 50,
     ) -> tuple[list[InboxItem], tuple[int, str] | None]:
+        """See base class."""
+        items, cursor, _ = self.list_for_user_with_unread_count(
+            user_id, statuses=statuses, created_after=created_after, after=after, limit=limit
+        )
+        return items, cursor
+
+    def list_for_user_with_unread_count(
+        self,
+        user_id: str,
+        *,
+        statuses: frozenset[str] | None = None,
+        created_after: int | None = None,
+        after: tuple[int, str] | None = None,
+        limit: int = 50,
+    ) -> tuple[list[InboxItem], tuple[int, str] | None, int | None]:
         """See base class.
 
         Several statuses are read as one bounded page per status, then merged.
@@ -292,8 +319,8 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         """
         page_statuses: list[str | None] = [*sorted(statuses)] if statuses else [None]
         with self._session("list_inbox_items") as session:
-            pages = [
-                self._page(
+            pages = {
+                status: self._page(
                     session,
                     user_id,
                     status=status,
@@ -302,8 +329,10 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                     limit=limit + 1,
                 )
                 for status in page_statuses
-            ]
-            merged = heapq.merge(*pages, key=lambda row: (row.created_at, row.id), reverse=True)
+            }
+            merged = heapq.merge(
+                *pages.values(), key=lambda row: (row.created_at, row.id), reverse=True
+            )
             rows: list[SqlInboxItem] = []
             seen: set[str] = set()
             for row in merged:
@@ -317,7 +346,16 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         next_cursor = None
         if len(rows) > limit and items:
             next_cursor = (items[-1].created_at, items[-1].id)
-        return items, next_cursor
+        unread_count = None
+        if after is None and created_after is None:
+            # Count the unread query's own rows: merging can drop older items or
+            # keep the earlier copy of one that changed status between reads.
+            unread_page = pages.get("unread")
+            if unread_page is not None and len(unread_page) <= limit:
+                unread_count = len(unread_page)
+            elif not statuses and len(rows) <= limit:
+                unread_count = sum(item.status == "unread" for item in items)
+        return items, next_cursor, unread_count
 
     def count_unread(self, user_id: str, *, limit: int) -> int:
         """See base class."""
@@ -333,6 +371,57 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         )
         with self._session("count_unread_inbox_items") as session:
             return int(session.execute(select(func.count()).select_from(bounded)).scalar_one())
+
+    def mark_read_batch(
+        self,
+        user_id: str,
+        *,
+        agent_id: str | None = None,
+        after: tuple[int, str] | None = None,
+        limit: int,
+    ) -> tuple[list[str], tuple[int, str] | None]:
+        """See base class.
+
+        The read seeks ``ix_inbox_items_user_status_created`` and stops after
+        ``limit + 1`` rows, so a sparse agent match costs more batches, not a
+        longer scan. It locks what it read, so the ids it returns are the ones
+        the update changed.
+        """
+        unread = encode_inbox_item_status("unread")
+
+        def write(session: Session) -> tuple[list[str], tuple[int, str] | None]:
+            require_active_account(session, user_id)
+            stmt = select(SqlInboxItem.id, SqlInboxItem.created_at, SqlInboxItem.agent_id).where(
+                SqlInboxItem.workspace_id == current_workspace_id(),
+                SqlInboxItem.user_id == user_id,
+                SqlInboxItem.status == unread,
+            )
+            if after is not None:
+                stmt = stmt.where(self._before_cursor(after))
+            stmt = (
+                stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
+                .limit(limit + 1)
+                .with_for_update()
+            )
+            rows = session.execute(stmt).all()
+            read = rows[:limit]
+            ids = [row.id for row in read if agent_id is None or row.agent_id == agent_id]
+            if ids:
+                session.execute(
+                    sql_update(SqlInboxItem)
+                    .where(
+                        SqlInboxItem.workspace_id == current_workspace_id(),
+                        SqlInboxItem.id.in_(ids),
+                        SqlInboxItem.user_id == user_id,
+                        SqlInboxItem.status == unread,
+                    )
+                    .values(status=encode_inbox_item_status("read"))
+                    .execution_options(synchronize_session=False)
+                )
+            next_cursor = (read[-1].created_at, read[-1].id) if len(rows) > limit else None
+            return ids, next_cursor
+
+        return run_write_transaction(self._session_immediate, "mark_inbox_items_read", write)
 
     def update(
         self,

@@ -26,6 +26,9 @@ export async function saveSessionTitleInstructions(
 ): Promise<SessionTitleInstructions> {
   const res = await authenticatedFetch(SESSION_TITLE_INSTRUCTIONS_PATH, {
     method: "PUT",
+    retryRateLimited: true,
+    // A newer save supersedes a refused one still retrying, which would restore older text.
+    replaces: "settings:session-title-instructions",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ instructions }),
   });
