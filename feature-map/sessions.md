@@ -992,10 +992,11 @@ the header menu), and each place is a separate entry point.
   it. Losing Manager closes the dialog for good
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
-  move it by folder path, or confirm permanent deletion. Select text or PDF
+  move it by folder path, or confirm permanent deletion. Folders, files and links
+  share compact rows with single-line names and full-name tooltips. Select text or PDF
   text to comment; resolve, reopen or reply beside the preview. Toggle Comments,
   reopen the file or refresh to check unsent new comments and edits. Removing a
-  folder placeholder keeps its files and returns to its parent. Tickets and
+  folder keeps its files and subfolders and returns to its parent. Tickets and
   the new-session composer opened from Files return to that folder on close;
   choosing **Files** dismisses the composer. Ticket attachments use the same
   preview and retain an unavailable history row after their file is deleted.

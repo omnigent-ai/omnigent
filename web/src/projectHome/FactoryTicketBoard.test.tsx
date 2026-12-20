@@ -4382,7 +4382,7 @@ describe("Factory board cursor and draft handling", () => {
       },
     });
     const client = renderHome(true, "/projects/Payments?view=files&folder=design%2Fnotes");
-    fireEvent.click(await screen.findByRole("button", { name: "Remove folder placeholder" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove folder" }));
     await waitFor(() => expect(deleteStarted).toBe(true));
     fireEvent.click(screen.getByRole("button", { name: "Close files" }));
     expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
@@ -6691,7 +6691,7 @@ describe("Factory project tools", () => {
       },
     });
     renderHome(true, "/projects/Payments?tool=files&folder=design%2Fnotes");
-    fireEvent.click(await screen.findByRole("button", { name: "Remove folder placeholder" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove folder" }));
     await waitFor(() => {
       const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
       expect(location.searchParams.get("folder")).toBe("design");
