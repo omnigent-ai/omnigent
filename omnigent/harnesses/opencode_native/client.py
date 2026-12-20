@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import urllib.parse
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -34,6 +35,16 @@ _logger = logging.getLogger(__name__)
 # the wire fixtures were captured on. Widen only after validating a newer minor.
 OPENCODE_MIN_VERSION = "2.0.18"
 OPENCODE_MAX_VERSION_EXCLUSIVE = "2.1.0"
+
+# Escape hatch: any non-empty value accepts an OpenCode CLI outside the supported
+# range (a newer 2.x minor, or an as-yet-unvalidated 3.x) at launch and in setup.
+OPENCODE_SKIP_VERSION_CHECK_ENV = "OMNIGENT_OPENCODE_SKIP_VERSION_CHECK"
+
+
+def opencode_version_check_skipped() -> bool:
+    """Return whether the OpenCode version range check is disabled by env."""
+    return bool(os.environ.get(OPENCODE_SKIP_VERSION_CHECK_ENV))
+
 
 _DEFAULT_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
@@ -514,28 +525,27 @@ class OpenCodeClient:
         )
         return data if isinstance(data, dict) else {}
 
-    async def seed_context(self, session_id: str, text: str) -> None:
+    async def seed_context(self, session_id: str, text: str, *, description: str) -> None:
         """
         Record context in a session without running a turn.
 
         Used to rehydrate a fresh session with a prior transcript. Sends
-        ``prompt {resume: false}``; when the server rejects that with a 4xx,
-        falls back to ``POST .../synthetic {resume: false}``.
+        ``POST .../synthetic {resume: false}``: the context reaches the model
+        ahead of the next prompt and the TUI shows *description* as a notice. A
+        ``prompt {resume: false}`` would instead sit as a pending user message
+        and be sent as part of the user's next turn.
 
         :param session_id: OpenCode session id.
         :param text: Context to record, e.g. the rendered prior transcript.
-        :raises OpenCodeClientError: When the prompt fails with a 5xx, or both
-            calls fail.
+        :param description: Notice the TUI shows in place of *text*, e.g.
+            ``"Earlier conversation restored as context"``.
+        :raises OpenCodeClientError: On a non-2xx status.
         """
-        body = {"text": text, "resume": False}
-        try:
-            await self._request_json("POST", f"/api/session/{session_id}/prompt", json_body=body)
-        except OpenCodeClientError as exc:
-            if exc.status_code is None or exc.status_code >= 500:
-                raise
-            await self._request_json(
-                "POST", f"/api/session/{session_id}/synthetic", json_body=body
-            )
+        await self._request_json(
+            "POST",
+            f"/api/session/{session_id}/synthetic",
+            json_body={"text": text, "description": description, "resume": False},
+        )
 
     async def set_model(
         self,

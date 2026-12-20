@@ -9,7 +9,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import * as identity from "@/lib/identity";
-import { writeSessionFilter } from "@/lib/sessionFilterPreferences";
+import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
@@ -209,7 +209,7 @@ describe("Sidebar open session reveal", () => {
     { route: "its own route", childId: undefined },
     { route: "a child route", childId: "conv_child" },
   ])(
-    "opens the folder of an older session filed only by project id, on $route",
+    "holds an older session filed only by project id under its folder, on $route",
     async ({ childId }) => {
       mocks.projects = [{ id: "proj_1", name: "Customer X" }];
       const older = conversation("conv_older", {
@@ -219,10 +219,11 @@ describe("Sidebar open session reveal", () => {
       });
       renderOpenSession("conv_older", LOADED, older, { childId });
 
+      // The folder stays collapsed and lists the open session as its held row.
       const row = await findOpenRow(/Older filed work/);
       expect(screen.getByRole("button", { name: /^Customer X/ })).toHaveAttribute(
         "aria-expanded",
-        "true",
+        "false",
       );
       expect(screen.getByText("Customer X").closest("section")).toContainElement(row);
     },
@@ -250,7 +251,7 @@ describe("Sidebar open session reveal", () => {
     // My sessions loaded it, but All lists only rows above shared's unloaded tail.
     // The picked row stands in for the Mine cache, which the mocked list hook doesn't write.
     const shared = conversation("conv_shared", { owner: "teammate", updated_at: 150 });
-    writeSessionFilter("all");
+    writeSidebarOwnerFilter("all");
     renderOpenSession("conv_older", [...LOADED, older], older, { sharedWithMore: [shared] });
 
     const row = await findOpenRow(/Older own work/);
@@ -266,7 +267,7 @@ describe("Sidebar open session reveal", () => {
         owner: "teammate",
         permission_level: 1,
       });
-      writeSessionFilter(filter);
+      writeSidebarOwnerFilter(filter);
       renderOpenSession("conv_shared", LOADED, sharedArchived);
 
       await findOpenRow(/Teammate retro/);
