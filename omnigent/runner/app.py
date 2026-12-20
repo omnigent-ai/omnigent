@@ -87,6 +87,7 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
+from omnigent.process_logging import data_dir
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
@@ -128,6 +129,7 @@ from omnigent.runner.bounded_queue import (
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.claude_native_mcp_controls import ClaudeNativeMcpControls
 from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.runner.identity import RUNNER_SLICE_KEY_ENV_VAR
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
@@ -253,6 +255,7 @@ from omnigent.runner.subagent_work import (
 )
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
+from omnigent.runtime.host_restart import HostRestartNotices, runner_boot_id
 from omnigent.runtime.prompt import (
     GATED_COMPOSED_INSTRUCTION_HARNESSES,
     build_instructions,
@@ -1827,6 +1830,11 @@ def create_runner_app(
     _session_start_cache: dict[str, float] = {}  # session_id → registered start time
     # Sessions this process has initialized, so a re-init can tell it already had the runtime.
     _initialized_runtimes: set[str] = set()
+    host_restart_notices = HostRestartNotices(
+        data_dir() / "runners" / "session-starts",
+        host_id=os.environ.get(RUNNER_SLICE_KEY_ENV_VAR),
+        boot_id=runner_boot_id(),
+    )
     # session_id → session AgentSpec, scoped to the sub-agent the session names.
     _session_spec_cache: _SubAgentScopedSpecCache = _SubAgentScopedSpecCache(
         lambda session_id: _session_sub_agent_names.get(session_id),
@@ -4661,6 +4669,14 @@ def create_runner_app(
                 forward_in_flight=forward_in_flight,
                 history_len=len(history),
                 last_item_type=history[-1].get("type") if history else None,
+            ),
+        )
+        snapshot = init_context.envelope.snapshot if init_context.envelope is not None else None
+        host_restart_notices.initialized(
+            session_id,
+            has_prior_turns=bool(
+                (snapshot is not None and (snapshot.external_session_id or snapshot.own_cost_usd))
+                or any(item.get("role") == "assistant" for item in history)
             ),
         )
         _initialized_runtimes.add(session_id)
@@ -8202,7 +8218,10 @@ def create_runner_app(
                                     )
             if not _owns_live_turn():
                 return
-            event_body = _wrap_as_message_event(_instr_body)
+            restart_notice_pending = bool(host_restart_notices.instructions(conv_id))
+            event_body = host_restart_notices.apply(
+                conv_id, harness_name, _wrap_as_message_event(_instr_body)
+            )
             instructions_update = None
             given_instructions = None
             if harness_name == "claude-native" and body.get("role", "user") == "user":
@@ -8565,6 +8584,8 @@ def create_runner_app(
                                                 }
                                             )
                                     continue
+                                if restart_notice_pending:
+                                    host_restart_notices.observe(conv_id, harness_name, event)
                                 if _evt_type == "response.output_text.delta":
                                     delta = event.get("delta")
                                     if delta is not None:
