@@ -126,7 +126,12 @@ class FakeViewer {
 }
 
 /** The binding route's state: the session's device, a status to fail reads with, and the writes. */
-const server = { device: null as string | null, readStatus: 200, puts: [] as (string | null)[] };
+const server = {
+  device: null as string | null,
+  readStatus: 200,
+  reads: 0,
+  puts: [] as (string | null)[],
+};
 let network = settingsRouteTable([]);
 let viewers: FakeViewer[] = [];
 let bridge: MacChromeViewerBridge;
@@ -143,6 +148,7 @@ async function serverFetch(input: RequestInfo | URL, init?: RequestInit): Promis
     server.puts.push(server.device);
     return new Response("{}", { status: 200 });
   }
+  server.reads += 1;
   if (server.readStatus !== 200) return new Response("{}", { status: server.readStatus });
   return new Response(JSON.stringify({ device_id: server.device }), { status: 200 });
 }
@@ -205,7 +211,7 @@ beforeEach(() => {
   viewers = [];
   attachCount = 0;
   attachReply = () => ({ status: "ok" });
-  Object.assign(server, { device: null, readStatus: 200, puts: [] });
+  Object.assign(server, { device: null, readStatus: 200, reads: 0, puts: [] });
   vi.stubGlobal("WebSocket", FakeSocket);
   network = settingsRouteTable([
     {
@@ -269,7 +275,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
   it("keeps a session with a host Chrome on the host, without reading the binding", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive(FakeSocket.server[0]);
-    expect(network.answered()).not.toContain(`GET ${BINDING}`);
+    expect(server.reads).toBe(0);
     expect(attachCount).toBe(0);
     expect(screen.queryByText("This Mac")).not.toBeInTheDocument();
   });
@@ -396,7 +402,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     server.device = THIS_MAC;
     await hostHasNoChrome(4503);
     expect(await screen.findByText("This session isn't running right now.")).toBeVisible();
-    expect(network.answered()).not.toContain(`GET ${BINDING}`);
+    expect(server.reads).toBe(0);
     expect(attachCount).toBe(0);
   });
 

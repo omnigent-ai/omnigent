@@ -110,10 +110,12 @@ function reply(message) {
       });
     case "Page.enable":
     case "Page.stopScreencast":
+    case "Page.screencastFrameAck":
     case "Page.getLayoutMetrics":
     case "Emulation.setDeviceMetricsOverride":
     case "Target.activateTarget":
     case "Target.detachFromTarget":
+    case "Input.dispatchMouseEvent":
       return write({ id, sessionId, result: {} });
     case "Runtime.evaluate":
       write({ method: "Runtime.consoleAPICalled", params: { type: "log" }, sessionId });

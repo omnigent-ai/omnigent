@@ -260,12 +260,11 @@ Sign-ins run on the Mac, from the tab's **⋯** menu:
   the shared profile at the start page (http or https). Sign in, then close the
   window; Chrome goes back to headless, and the tab comes back on the page it
   showed, after a **Cancel** too.
-- **Databricks corporate sites** (go/ links, Glean, workspaces such as Dogfood)
-  check the device through Okta Device Assurance, which accepts only a managed
-  Chrome profile. Sign in once in the sign-in window with your work Google
-  account and accept when Chrome asks to make it a work profile; the Mac's
-  Chrome then uses that profile, and the agent's pages load signed in.
-  Copying sign-ins doesn't make a profile managed.
+- **Sites that check the device**, such as an organization's sites whose
+  identity provider accepts only a managed Chrome profile, need the Mac's Chrome
+  signed in as one. Sign in once in the sign-in window with your work account
+  and accept when Chrome asks to make it a work profile; the Mac's Chrome then
+  uses that profile. Copying sign-ins doesn't make a profile managed.
 - **Add sign-ins…** > **Copy from my Chrome** copies your everyday Chrome's
   cookies for the listed sites. The sites start from the server's
   `copy_sign_in_domains` (read from `GET /v1/chrome_browser/profile_setup`), and

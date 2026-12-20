@@ -318,6 +318,7 @@ class MacChromeViewer extends EventEmitter {
     this.showing = 0;
     // The tab last asked for, which the shown one (`targetId`) catches up to as switches run.
     this.requestedTarget = null;
+    this.shownFrames = new Set();
     this.replacing = null;
     this.requests = { opened: new Map(), failed: new Set(), pending: new Set() };
 
@@ -426,6 +427,8 @@ class MacChromeViewer extends EventEmitter {
     }
     this.page = null;
     this.targetId = targetId;
+    // The shown page's frames, its main frame (the target's id) and child frames, for downloads.
+    this.shownFrames = new Set([targetId]);
     const page = await this.connection.attachToTarget(targetId);
     if (this.closed || this.targetId !== targetId) {
       await page.detach().catch(() => {});
@@ -436,6 +439,9 @@ class MacChromeViewer extends EventEmitter {
     page.on("detach", this.onPageDetach);
     this.tabs.setShownTab?.(this.sessionId, targetId);
     await this.cdp("Page.enable");
+    // Frames already loaded; later ones are heard as they attach.
+    const tree = await this.cdp("Page.getFrameTree").catch(() => null);
+    this.noteFrames(tree?.frameTree);
     await this.connection.send("Target.activateTarget", { targetId }).catch(() => {});
     await this.applyViewport();
     await this.startScreencast();
@@ -546,8 +552,22 @@ class MacChromeViewer extends EventEmitter {
     }
   }
 
+  noteFrames(node) {
+    if (!node?.frame?.id) return;
+    this.shownFrames.add(node.frame.id);
+    for (const child of node.childFrames ?? []) this.noteFrames(child);
+  }
+
   pageEvent(method, params) {
     if (this.closed) return;
+    if (method === "Page.frameAttached" && typeof params?.frameId === "string") {
+      this.shownFrames.add(params.frameId);
+      return;
+    }
+    if (method === "Page.frameDetached" && params?.frameId !== this.targetId) {
+      this.shownFrames.delete(params?.frameId);
+      return;
+    }
     if (method === "Page.screencastFrame") {
       if (!this.screencasting) return;
       this.seq += 1;
@@ -598,7 +618,7 @@ class MacChromeViewer extends EventEmitter {
   // and the pane says so for the tab it shows, which the agent may never have used.
   browserEvent(method, params, sessionId) {
     if (this.closed || sessionId || method !== "Browser.downloadWillBegin") return;
-    if (params?.frameId === this.targetId) {
+    if (this.shownFrames.has(params?.frameId)) {
       this.notice("The page tried to download a file; the desktop blocked it.");
     }
   }
@@ -686,19 +706,32 @@ class MacChromeViewer extends EventEmitter {
     const url = message.url === undefined ? BLANK_URL : viewerNavigableUrl(message.url);
     try {
       if (url === null) throw new Error("Only http and https pages open here.");
-      // Tabs open blank; the page is navigated once it's shown, like a typed address.
+      // Tabs open blank and then load the page, like a typed address. The load is the request's
+      // own: a later pick may show another tab first, and this one still gets its page.
       const targetId = await this.tabs.openTab(this.sessionId);
       if (requestId) this.remember(this.requests.opened, requestId, targetId);
       await this.switchTo(targetId);
-      if (url !== BLANK_URL && this.targetId === targetId) {
-        await this.cdp("Page.navigate", { url });
-      }
+      if (url !== BLANK_URL) await this.navigateTab(targetId, url);
     } catch (error) {
       if (requestId) this.remember(this.requests.failed, requestId);
       this.failTabAction("new_tab", null, `The tab couldn't open: ${error.message}`);
       void this.sendState();
     } finally {
       if (requestId) pending.delete(requestId);
+    }
+  }
+
+  /** Load `url` in the session's tab `targetId`, through the shown page or a session of its own. */
+  async navigateTab(targetId, url) {
+    if (this.targetId === targetId && this.page) {
+      await this.cdp("Page.navigate", { url });
+      return;
+    }
+    const page = await this.connection.attachToTarget(targetId);
+    try {
+      await page.sendCommand("Page.navigate", { url });
+    } finally {
+      await page.detach().catch(() => {});
     }
   }
 

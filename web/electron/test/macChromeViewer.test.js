@@ -510,6 +510,32 @@ describe("macChromeViewer tabs", () => {
     );
   });
 
+  it("still loads a new tab's page when a later pick shows another tab first", async () => {
+    const { chrome, port, tabs } = await attached({ tabs: fakeTabs([TAB_A]) });
+    // A resize is under way, so the new tab's switch waits behind it.
+    chrome.hold("Emulation.setDeviceMetricsOverride");
+    port.send({ type: "resize", width: 900, height: 600 });
+    await settle();
+    port.send({ type: "new_tab", url: "https://example.com/new", request_id: "r1" });
+    await settle();
+    port.send({ type: "select_tab", id: TAB_A });
+    await settle();
+    chrome.release("Emulation.setDeviceMetricsOverride");
+    await settle(40);
+    chrome.release("Emulation.setDeviceMetricsOverride");
+    await settle(40);
+    assert.equal(tabs.shown, TAB_A);
+    // The new tab got its page in a session of its own, though it isn't shown.
+    const [navigate] = chrome.sent("Page.navigate");
+    assert.equal(navigate.params.url, "https://example.com/new");
+    assert.equal(navigate.sessionId, chrome.sessionOf(TAB_B));
+    const state = port
+      .json()
+      .filter((message) => message.type === "state")
+      .at(-1);
+    assert.deepEqual([state.tab_id, state.opened_requests], [TAB_A, { r1: TAB_B }]);
+  });
+
   it("refuses a tab the session doesn't own", async () => {
     const { port } = await attached({ tabs: fakeTabs([TAB_A]) });
     port.send({ type: "select_tab", id: TAB_B });
@@ -789,18 +815,33 @@ describe("macChromeViewer notices", () => {
     );
   });
 
-  it("says when the shown tab's download was blocked, and only for that tab", async () => {
+  it("says when the shown page's download was blocked, its frames' too, and no other tab's", async () => {
     const { chrome, port } = await attached();
-    chrome.event("Browser.downloadWillBegin", { frameId: TAB_B, guid: "g1" });
-    chrome.event("Browser.downloadWillBegin", { frameId: TAB_A, guid: "g2" });
+    chrome.event(
+      "Page.frameAttached",
+      { frameId: "CHILD_A", parentFrameId: TAB_A },
+      chrome.sessionOf(TAB_A),
+    );
     await settle();
-    assert.deepEqual(
+    const notices = () =>
       port
         .json()
         .filter((message) => message.type === "notice")
-        .map((message) => message.message),
-      ["The page tried to download a file; the desktop blocked it."],
-    );
+        .map((message) => message.message);
+    const rows = [
+      [TAB_B, 0],
+      ["CHILD_OF_B", 0],
+      [TAB_A, 1],
+      ["CHILD_A", 1],
+    ];
+    for (const [frameId, more] of rows) {
+      const before = notices().length;
+      chrome.event("Browser.downloadWillBegin", { frameId, guid: frameId });
+      // oxlint-disable-next-line no-await-in-loop -- one download at a time
+      await settle();
+      assert.equal(notices().length - before, more, frameId);
+    }
+    assert.equal(notices()[0], "The page tried to download a file; the desktop blocked it.");
   });
 });
 
