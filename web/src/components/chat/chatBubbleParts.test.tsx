@@ -888,6 +888,11 @@ describe("UserBubble messages from another session", () => {
     const origin = screen.getByTestId("message-origin");
     expect(origin.textContent).toBe("From@Casual greeting");
     expect(screen.getByTestId("mention-pill")).toHaveAttribute("href", "/c/s_src");
+    // A long sender title truncates inside the bubble instead of widening the transcript.
+    expect(origin).toHaveClass("min-w-0", "shrink");
+    expect(origin).not.toHaveClass("shrink-0");
+    expect(screen.getByTestId("mention-pill")).toHaveClass("min-w-0");
+    expect(screen.getByText("@Casual greeting")).toHaveClass("truncate");
     expect(screen.queryByText(/Message from session/)).not.toBeInTheDocument();
     expect(screen.getByText("hi there")).toBeInTheDocument();
     // Served from cache: no session fetch.

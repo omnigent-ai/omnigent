@@ -208,6 +208,9 @@ function SessionMessageOriginLine({
       verb="From"
       icon={CornerDownRightIcon}
       testId="message-origin"
+      // Shrink so a long sender title truncates instead of widening the transcript.
+      className="min-w-0 shrink"
+      pillClassName="min-w-0"
     />
   );
 }
