@@ -433,6 +433,13 @@ export const NewProjectButton = memo(function NewProjectButton({
     const destination = (destinationOverride ?? destinationDefault).trim();
     const locking = repositoryMode && url !== "";
     if (repositoryMode) {
+      if (selectedRepository && pendingRepoUrl.trim() !== "") {
+        setSubmitError(
+          sandboxRepoProblem(pendingRepoUrl, "")?.message ??
+            "Finish or clear the repository URL before creating the project.",
+        );
+        return;
+      }
       // Also catches a branch typed without a URL.
       const problem = sandboxRepoProblem(url, branch);
       if (problem) {

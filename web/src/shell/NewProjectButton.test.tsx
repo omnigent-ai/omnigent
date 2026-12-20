@@ -671,6 +671,48 @@ describe("NewProjectButton project repositories", () => {
     expect(mocks.createProject).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["not a url", "Enter a repository URL like https://github.com/org/repo."],
+    [repoUrl, "Finish or clear the repository URL before creating the project."],
+  ])("keeps pending URL %s when a GitHub repository is selected", async (pendingUrl, message) => {
+    mocks.serverInfo = { ...projectServerInfo, enabled_connections: ["github"] };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["github-repos"], {
+      connected: true,
+      repos: [
+        {
+          full_name: "example-org/other-repo",
+          clone_url: "https://github.com/example-org/other-repo",
+          default_branch: "main",
+          private: false,
+          pushed_at: null,
+        },
+      ],
+    });
+    renderButton([laptop], false, client);
+
+    nameProject("Garden");
+    chooseRepositorySource();
+    typeRepository(pendingUrl);
+    fireEvent.click(screen.getByRole("combobox", { name: "GitHub repository" }));
+    fireEvent.click(screen.getByRole("option", { name: "example-org/other-repo" }));
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
+    expect(screen.getByLabelText("Repository URL")).toHaveValue(pendingUrl);
+    expect(mocks.createDirectory).not.toHaveBeenCalled();
+    expect(mocks.cloneRepository).not.toHaveBeenCalled();
+    expect(mocks.createProject).not.toHaveBeenCalled();
+
+    typeRepository("");
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
+    expect(mocks.cloneRepository).toHaveBeenCalledWith(
+      expect.objectContaining({ url: "https://github.com/example-org/other-repo" }),
+    );
+  });
+
   it("trims the repository URL and branch once for the clone and the saved config", async () => {
     mocks.serverInfo = projectServerInfo;
     renderButton([laptop]);

@@ -352,6 +352,13 @@ export function ProjectSettingsDialog({
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
     if (factoryEnabled && repositoryChanged) {
+      if (repositories.length > 0 && pendingRepoUrl.trim() !== "") {
+        setRepositoryProblem(
+          sandboxRepoProblem(pendingRepoUrl, "")?.message ??
+            "Finish or clear the repository URL before saving.",
+        );
+        return;
+      }
       const url = repositoryDraft.url.trim();
       const branch = repositoryDraft.branch.trim();
       const problem = sandboxRepoProblem(url, branch);
@@ -478,14 +485,16 @@ export function ProjectSettingsDialog({
   // hints show whether a harness is set up there). Null when no concrete host.
   const warningHost = onlineHosts.find((h) => h.host_id === browsableHostId) ?? null;
   const repositoryDraft = repositories[0] ?? { url: pendingRepoUrl, branch: "" };
+  const offered = info !== "loading" ? info.sandbox_providers : undefined;
+  const savedProvider = stored?.sandbox_provider;
+  const effectiveProvider =
+    savedProvider != null && (!offered?.length || offered.includes(savedProvider))
+      ? savedProvider
+      : sandboxProvider;
   // Roles get a sandbox only on a sandbox host: the project's provider, else the server's default.
   const repositoryWarning =
     factoryEnabled && hostId === SANDBOX_HOST_CHOICE
-      ? sandboxRepoCatalogWarning(
-          info,
-          stored?.sandbox_provider ?? sandboxProvider,
-          repositoryDraft.url,
-        )
+      ? sandboxRepoCatalogWarning(info, effectiveProvider, repositoryDraft.url)
       : null;
 
   return (
