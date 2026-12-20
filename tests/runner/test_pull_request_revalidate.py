@@ -629,37 +629,37 @@ def test_a_rate_limit_stops_the_accounts_requests_and_says_so(
 def test_a_row_queued_behind_a_rate_limit_is_deferred_not_sent(
     tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch, limit: str
 ) -> None:
+    # One request at a time, so the rows run in order: PR answers, 8 hits the limit, 9 queues.
     monkeypatch.setattr(
-        github._config, "github_pull_request_metadata_limits", lambda: {"gh_processes": 1}
+        github._config, "github_pull_request_metadata_limits", lambda: {"concurrent_requests": 1}
     )
     second = "https://github.com/example-org/example-repo/pull/8"
     third = "https://github.com/example-org/example-repo/pull/9"
-    # Either of the two limited rows may get the slot after PR's; the other queues behind it.
-    for number in (8, 9):
-        if limit == "http 403":
-            limited = {"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000"}
-            gh.put(
-                pull_endpoint(number=number),
-                {"message": "API rate limit exceeded"},
-                code=403,
-                headers=limited,
-            )
-        else:
-            # A rate-limiting gh wrapper on the host: no HTTP answer, only an exit code and stderr.
-            gh.raw[pull_endpoint(number=number)] = (75, "", "gh: rate limit reached, retry in 30s")
+    gh.put(pull_endpoint(number=9), pull_body(url=third, number=9))
+    if limit == "http 403":
+        limited = {"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000"}
+        gh.put(
+            pull_endpoint(number=8),
+            {"message": "API rate limit exceeded"},
+            code=403,
+            headers=limited,
+        )
+    else:
+        # A rate-limiting gh wrapper on the host: no HTTP answer, only an exit code and stderr.
+        gh.raw[pull_endpoint(number=8)] = (75, "", "gh: rate limit reached, retry in 30s")
     gh.graphql[PR] = ("SUCCESS", HEAD)
-    # Each row holds the only gh slot long enough for the next to queue behind it.
-    gh.delay = 0.1
 
     answer = ask(tmp_path, {PR: known(gh, read_ci=True)}, urls=[PR, second, third])
 
-    # PR's pull answered, then one limit stopped the account: the queued row is never sent.
-    sent = [endpoint for endpoint, _ in gh.requests()]
-    assert len(sent) == 2 and sent[0] == pull_endpoint()
-    hit, queued = (second, third) if sent[1] == pull_endpoint(number=8) else (third, second)
-    assert sent[1] in (pull_endpoint(number=8), pull_endpoint(number=9))
-    assert (row(answer, hit)["status"], row(answer, hit)["rate_limited"]) == ("failed", True)
-    assert row(answer, queued)["status"] == "deferred"
+    assert [endpoint for endpoint, _ in gh.requests()] == [
+        pull_endpoint(),
+        pull_endpoint(number=8),
+    ]
+    assert (row(answer, second)["status"], row(answer, second)["rate_limited"]) == (
+        "failed",
+        True,
+    )
+    assert row(answer, third)["status"] == "deferred"
     assert row(answer)["ci"] == {
         "head_sha": HEAD,
         "reason": "asked",
@@ -735,6 +735,37 @@ def test_a_pulls_fields_are_capped_on_the_host(tmp_path: Path, gh: FakeGitHub) -
     assert fields["reviewers_truncated"] is True
     assert fields["requested_teams"] == ["example-org/core"]
     assert fields["author"] == "dependabot[bot]"
+
+
+def test_a_request_waiting_for_a_slot_is_deferred_once_the_holder_stops_the_account() -> None:
+    """A stop recorded before the slot is released defers the request waiting for it."""
+    caps = revalidate.DEFAULT_LIMITS | {"concurrent_requests": 1}
+    account = ("github.com", "active-user")
+    deadline = time.monotonic() + 5
+    stopped = threading.Event()
+    outcomes: list[str] = []
+
+    def waiter() -> None:
+        try:
+            with revalidate.request_slot(account, "rest", caps, deadline, stopped=stopped.is_set):
+                outcomes.append("sent")
+        except revalidate.Deferred:
+            outcomes.append("deferred")
+
+    with revalidate.request_slot(account, "rest", caps, deadline):
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        waiting_until = time.monotonic() + 5
+        while len(revalidate._slots._waiters) < 1:  # type: ignore[attr-defined]
+            assert time.monotonic() < waiting_until, "the waiter never reached the condition"
+            time.sleep(0.01)
+        # The holder hit a rate limit: it records the stop, then releases the slot.
+        stopped.set()
+    thread.join(5)
+
+    assert outcomes == ["deferred"]
+    # Only the holder's request counted toward the minute.
+    assert len(revalidate._sent[(*account, "rest")]) == 1
 
 
 def test_waiters_at_the_concurrency_cap_never_overshoot_the_minutes_cap() -> None:
