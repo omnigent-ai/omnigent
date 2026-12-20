@@ -9573,7 +9573,13 @@ def _build_new_item(
         item_data["startup_options"] = {
             key: value
             for key, value in item_data["startup_options"].items()
-            if key not in {"factory_level_cap", "factory_source_session_id", "factory_delivery"}
+            if key
+            not in {
+                "user_authored",
+                "factory_level_cap",
+                "factory_source_session_id",
+                "factory_delivery",
+            }
         }
 
     if body.type == "terminal_command":
@@ -9646,6 +9652,9 @@ def _stable_id_reuse_is_exact_retry(
         )
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    for payload in (persisted_payload, request_payload):
+        if isinstance(options := payload.get("startup_options"), dict):
+            options.pop("user_authored", None)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {

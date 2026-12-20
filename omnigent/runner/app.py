@@ -8436,13 +8436,14 @@ def create_runner_app(
                 if _session_harness_name(conv_id) == _CODEX_NATIVE_HARNESS
                 else None
             )
+            _native_submission = None
             try:
                 # Register before harness I/O: the pane can run before response.created.
                 if conv_id in native_factory_sessions and harness_name in {
                     "claude-native",
                     "codex-native",
                 }:
-                    native_turn_openers.submit(
+                    _native_submission = native_turn_openers.submit(
                         conv_id, uuid.uuid4().hex, _turn_message_bodies.get(conv_id, body)
                     )
                 async with client.stream(
@@ -8480,6 +8481,7 @@ def create_runner_app(
                             conv_id,
                             _fail_status,
                         )
+                        native_turn_openers.discard_submission(conv_id, _native_submission)
                         _on_proxy_stream_end(
                             conv_id,
                             error=_rejection,
@@ -9081,6 +9083,8 @@ def create_runner_app(
                     input_identity=turn_input_identity,
                 )
                 _publish_event(conv_id, _overflow_fail)
+                if _response_id is None:
+                    native_turn_openers.discard_submission(conv_id, _native_submission)
                 _on_proxy_stream_end(conv_id, error=_error, owner_response_id=_response_id)
                 yield _response_failed_event(
                     _error,
@@ -9183,6 +9187,8 @@ def create_runner_app(
                     input_identity=turn_input_identity,
                 )
                 _publish_event(conv_id, _http_fail)
+                if _response_id is None:
+                    native_turn_openers.discard_submission(conv_id, _native_submission)
                 _on_proxy_stream_end(conv_id, error=_error, owner_response_id=_response_id)
                 yield _response_failed_event(
                     _error,
@@ -9198,6 +9204,8 @@ def create_runner_app(
                     _report_held_refusal()
                 raise
             finally:
+                if _response_id is None:
+                    native_turn_openers.discard_submission(conv_id, _native_submission)
                 # A dead harness cannot run its elicitation awaiter's finally block.
                 # Only this stream's SDK tools died; other approval owners may survive.
                 for elicitation_id in _sdk_turn_elicitations:

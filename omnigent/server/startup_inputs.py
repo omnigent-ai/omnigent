@@ -817,7 +817,7 @@ class ManagedStartupInputs:
 
         :param automatic: What sends an input nobody typed, e.g. ``"ticket_update"``.
             Allowlisted automatic kinds are counted into a catch-up note;
-            other kinds fail visibly.
+            other kinds keep the ordinary saved-input lifecycle.
         """
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (
@@ -825,12 +825,6 @@ class ManagedStartupInputs:
             _stable_id_reuse_is_exact_retry,
         )
 
-        if automatic is None and (
-            headers.get(ORCHESTRATION_SOURCE_HEADER)
-            or headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
-            or event.workflow_run_id is not None
-        ):
-            automatic = "agent_message"
         try:
             SessionStartupInput.model_validate(event.model_dump())
         except ValueError as exc:
@@ -860,6 +854,11 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    user_authored=not (
+                        headers.get(ORCHESTRATION_SOURCE_HEADER)
+                        or headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+                        or event.workflow_run_id is not None
+                    ),
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
                     factory_delivery=factory_delivery,
@@ -1729,7 +1728,10 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
-                user_authored=not (options and (options.automatic or options.scheduled_run)),
+                user_authored=not (
+                    options
+                    and (not options.user_authored or options.automatic or options.scheduled_run)
+                ),
             )
             event = SessionEventInput(
                 type=item.type,

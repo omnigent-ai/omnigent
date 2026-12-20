@@ -59,10 +59,12 @@ class NativeTurnOpeners:
             current.ready.set()
         self._submitted.pop(session_id, None)
 
-    def submit(self, session_id: str, response_id: str, body: Mapping[str, object]) -> None:
+    def submit(
+        self, session_id: str, response_id: str, body: Mapping[str, object]
+    ) -> _OpeningInput | None:
         content = body.get("content")
         if not isinstance(content, list):
-            return
+            return None
         submitted = _OpeningInput(
             copy.deepcopy(content),
             response_id,
@@ -74,12 +76,28 @@ class NativeTurnOpeners:
             if current is not None:
                 current.ready.set()
             self._turns[session_id] = submitted
+        return submitted
+
+    def discard_submission(self, session_id: str, submitted: _OpeningInput | None) -> None:
+        """Remove only the input whose delivery ended before response.created."""
+        if submitted is None:
+            return
+        submitted.ended = True
+        submitted.ready.set()
+        if self._turns.get(session_id) is submitted:
+            self.forget(session_id)
+        elif submitted in self._submitted.get(session_id, ()):
+            self._submitted[session_id].remove(submitted)
 
     def pane_status(
         self, session_id: str, status: str, *, same_id_resume: bool = False
     ) -> str | None:
         """Bind a pane edge to its submitted turn, independently of receipt headers."""
         current = self._turns.get(session_id)
+        if same_id_resume and current is not None and current.ended:
+            if status == "failed":
+                self.forget(session_id)
+            return None
         if status in {"running", "waiting"} and (
             current is None or (current.ended and not same_id_resume)
         ):
@@ -192,7 +210,11 @@ class NativeTurnOpeners:
                     current.ready.set()
                 current.ended = False
                 current.native_response_id = current.response_id = response_id
-            elif evidence.get("status") == "idle":
+            elif evidence.get("status") == "idle" and (
+                # Claude's Stop frame can name a transcript ID rather than the pane alias.
+                not str(current.native_response_id).startswith("codex_")
+                or response_id in (None, current.native_response_id)
+            ):
                 # A blocked Stop can resume this exact response, never a later turn.
                 current.ended = True
                 current.ready.set()

@@ -10790,18 +10790,22 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
-            # Native person inputs bypass the ordinary forwarder's actor recording.
+            # A non-person input changes the actor only when no turn is live.
             # Recheck Factory live before adding its per-input label write.
             if (
-                user_authored
-                and created_by is not None
+                created_by is not None
                 and factory is not None
                 and conv.project_id is not None
                 and factory.may_be_enabled()
                 and await asyncio.to_thread(factory.session_events_open, conv.project_id)
+                and (
+                    user_authored
+                    or _session_status_cache.get(session_id, conv.live_status)
+                    not in _MID_TURN_STATUSES
+                )
             ):
                 await _record_turn_actor(conversation_store, session_id, created_by)
-                if pending_id is not None and startup_input is None:
+                if pending_id is not None and startup_input is None and user_authored:
                     pending_inputs.mark_opener_eligible(session_id, pending_id)
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")

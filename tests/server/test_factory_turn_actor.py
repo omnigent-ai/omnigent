@@ -12,7 +12,6 @@ from typing import Any
 import httpx
 import pytest
 from sqlalchemy import delete
-from starlette.datastructures import Headers
 
 from omnigent.db.db_models import SqlConversationItem, current_workspace_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
@@ -25,9 +24,9 @@ from omnigent.harnesses.codex_native import forwarder as codex_forwarder
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.native._native_post_delivery import post_external_session_status
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import pending_inputs
 from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.mcp_identity import session_turn_user
 from omnigent.server.routes._sessions.common import (
     _session_active_response_cache,
     _session_forwarded_input_ids,
@@ -42,7 +41,6 @@ from omnigent.server.routes._sessions.orchestration import (
     _relinquish_session_live_state,
 )
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -630,14 +628,6 @@ async def test_native_factory_writes_keep_the_opening_sender(
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user(BOB)
     permissions.grant(BOB, session_id, LEVEL_EDIT)
-    queued = await ManagedStartupInputs(store, client._transport.app.state.host_registry).enqueue(
-        store.create_conversation().id,
-        SessionEventInput(**_message("Queued agent input")),
-        user_id=BOB,
-        headers=Headers({ORCHESTRATION_SOURCE_HEADER: session_id}),
-        first=False,
-    )
-    assert queued.data.startup_options.automatic == "agent_message"
     conversation = store.get_conversation(session_id)
     assert conversation is not None
     spec = AgentSpec(
@@ -647,7 +637,11 @@ async def test_native_factory_writes_keep_the_opening_sender(
     )
 
     class EarlyRunningHarness(_ScriptedHarnessClient):
+        reject = False
+
         def stream(self, *args, **kwargs):
+            if self.reject:
+                raise httpx.ConnectError("Harness delivery unavailable")
             if not self.posted_bodies:
                 runner_app.state.session_resource_registry._session_status_publisher(
                     session_id, "running"
@@ -826,7 +820,12 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 await status("idle", "first", pane=harness == "claude-native")
                 assert session_id not in _session_active_response_cache
                 assert session_id not in _session_response_opener_cache
+                fake_harness.reject = True
+                await send("Rejected person input", BOB, "rejected")
+                fake_harness.reject = False
                 await status("running", "unsubmitted", pane=True)
+                await tool("ticket_get", {"ticket_id": ticket["id"]})
+                assert tool_headers[-1].get("x-omnigent-turn-attribution") == "opener-or-owner"
                 await tool(
                     "ticket_comment", {"ticket_id": ticket["id"], "text": "Unsubmitted wake"}
                 )
@@ -836,7 +835,9 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 assert not failed and events["data"][-1]["user_id"] == ALICE, events
                 assert _session_active_response_cache[session_id] != previous_response
                 await status("idle", "unsubmitted", pane=True)
-                await send("Peer agent message", BOB, "second", person=False)
+                await send("Peer agent message", ALICE, "second", person=False)
+                await tool("ticket_get", {"ticket_id": ticket["id"]})
+                assert session_turn_user(store.get_conversation(session_id), ALICE) == ALICE
                 await mirror("Peer agent message", "second")
                 notification = await tool("ticket_create", {"title": "Early notification write"})
                 failed, events = await _call(
@@ -849,7 +850,7 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 failed, events = await _call(
                     client, agent, "ticket_events", ticket_id=legacy["id"]
                 )
-                assert not failed and events["data"][0]["user_id"] == BOB, events
+                assert not failed and events["data"][0]["user_id"] == ALICE, events
                 await status("running", "second")
                 await tool("ticket_comment", {"ticket_id": notification["id"], "text": "Running"})
                 failed, events = await _call(
