@@ -2254,6 +2254,7 @@ function WorkspacePanelImpl({
     files?: string;
     changes?: string;
     shell?: string;
+    sideChat?: string;
   }>({ conversationId });
   useEffect(() => {
     if (lastResources.current.conversationId !== conversationId) {
@@ -2267,9 +2268,19 @@ function WorkspacePanelImpl({
     } else if (rightRailTab === "files" || rightRailTab === "changes") {
       resources[rightRailTab] = undefined;
     }
+    if (sideChats.selected !== null && subagentSessionIdFromTab(sideChats.selected) === null) {
+      resources.sideChat = sideChats.selected;
+    }
     if (resources.files && !openFiles.includes(resources.files)) delete resources.files;
     if (resources.changes && !openFiles.includes(resources.changes)) delete resources.changes;
-  }, [conversationId, openFiles, rightRailTab, selectedFilePath, selectedTerminalKey]);
+  }, [
+    conversationId,
+    openFiles,
+    rightRailTab,
+    selectedFilePath,
+    selectedTerminalKey,
+    sideChats.selected,
+  ]);
   const reusableShellKey = availableShellKeys.find((key) => !closingTerminalKeys.includes(key));
   const defaultShell = resolveDefaultShell(sessionAgent?.terminals ?? []);
   const canCreateShell = defaultShell !== null && isEditorLevel(permissionLevel);
@@ -2395,7 +2406,10 @@ function WorkspacePanelImpl({
       }
     } else if (id === "sidechat") {
       if (existingSideChat !== undefined) {
-        sideChats.select(existingSideChat);
+        const previous = lastResources.current.sideChat;
+        sideChats.select(
+          previous && sideChats.tabs.includes(previous) ? previous : existingSideChat,
+        );
         onRightRailTabChange("sidechat");
       } else {
         onNewSideChat?.();
