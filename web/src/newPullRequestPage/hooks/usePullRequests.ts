@@ -45,6 +45,7 @@ import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullReque
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import {
   pullRequestRefreshPreference,
   selectedPullRequestPollMs,
@@ -2206,6 +2207,17 @@ export interface PullRequestMergeOptions {
   /** The PR's merge state and auto-merge, where the answer carries them. */
   merge_state_status?: string | null;
   auto_merge?: PullRequestAutoMerge | null;
+  /**
+   * GitHub's default commit message by method, where asked for. Present, even empty, only
+   * where the host can merge with a chosen message.
+   */
+  commit_messages?: Partial<Record<PullRequestMergeMethod, PullRequestMergeCommitMessage>>;
+}
+
+/** A merge or squash commit's message. */
+export interface PullRequestMergeCommitMessage {
+  title: string;
+  body: string;
 }
 
 /** The merge options query, read through the session's host. */
@@ -2249,6 +2261,43 @@ export function usePullRequestMergeOptions(
 }
 
 /**
+ * The merge dialog's options with GitHub's default commit messages for the head it confirms.
+ * Read apart from the button's options, which every listed PR shares and needs no messages.
+ */
+export function usePullRequestMergeCommitMessages(
+  conversationId: string,
+  prUrl: string,
+  headSha: string,
+) {
+  const served = usePullRequestMethodServed(conversationId, "getMergeOptions");
+  return useQuery({
+    queryKey: pullRequestRecordKey(
+      "pr-page-github-merge-options",
+      prUrl,
+      sessionRecordOwner(conversationId),
+      "commit-messages",
+      headSha,
+    ),
+    queryFn: () =>
+      fetchPullRequestEditResource<PullRequestMergeOptions>(
+        conversationId,
+        "merge-options",
+        { prUrl },
+        {
+          method: "getMergeOptions",
+          call: (workspace) => workspace.getMergeOptions({ prUrl, includeCommitMessages: true }),
+        },
+      ),
+    select: (options) => options.commit_messages ?? null,
+    enabled: served,
+    gcTime: 5 * 60_000,
+    // A refusal won't change on a retry; a failed read hides the fields, so GitHub's default stays.
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
+    staleTime: 5 * 60_000,
+  });
+}
+
+/**
  * Reads the merge options as the cache holds them when called, for a click that mustn't act on
  * an answer a later failed read replaced. Null unless the latest read succeeded.
  */
@@ -2273,6 +2322,9 @@ export interface PullRequestMergeRequest {
   /** The account the dialog showed. The merge runs as it, through a route that a
    *  server or host unable to bind it refuses, and it becomes the PR's account. */
   account?: string;
+  /** The merge or squash commit's title and body the user wrote; unset keeps GitHub's. */
+  commitTitle?: string;
+  commitBody?: string;
 }
 
 const MERGE_AS_UNSUPPORTED =
@@ -2307,6 +2359,8 @@ function mergeOnHost(conversationId: string, request: PullRequestMergeRequest) {
     prUrl: request.prUrl,
     mergeMethod: request.mergeMethod,
     expectedHeadOid: request.expectedHead,
+    commitTitle: request.commitTitle,
+    commitBody: request.commitBody,
   };
   if (request.account === undefined) {
     return fetchPullRequestEditResource<PullRequestMergeResult>(
