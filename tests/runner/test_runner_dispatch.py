@@ -2676,6 +2676,67 @@ async def test_copilot_model_override_reaches_the_sdk_as_the_providers_model_id(
     assert [kwargs["model"] for kwargs in state["create_kwargs"]] == [wire_model]
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "first_model", "second_model"),
+    [
+        ("sonnet", "opus", "claude-sonnet-4-6", "claude-opus-4-8"),
+        ("sonnet", "vendor/unlisted-model", "claude-sonnet-4-6", "vendor/unlisted-model"),
+    ],
+    ids=["alias-to-alias", "alias-to-concrete-id"],
+)
+def test_copilot_model_switch_changes_the_spawn_env_model_that_respawns_the_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+    second: str,
+    first_model: str,
+    second_model: str,
+) -> None:
+    """A mid-session ``/model`` switch yields a new resolved model, so the harness respawns.
+
+    The Copilot executor keeps the model it was launched with over a per-turn
+    value; that is only safe because the process manager compares the spawn
+    env's model with the running process's and respawns on a difference.
+    """
+    from omnigent.runtime.harnesses.process_manager import (
+        _LIVE_MODEL_CONFIG_HARNESSES,
+        _model_env_key,
+    )
+    from omnigent.spec.types import ProviderAuth
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    (tmp_path / "config.yaml").write_text(
+        "providers:\n"
+        "  router:\n"
+        "    kind: gateway\n"
+        "    anthropic:\n"
+        "      base_url: https://llm.example.com\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+        "      models:\n"
+        "        default: sonnet\n"
+        "        sonnet: claude-sonnet-4-6\n"
+        "        opus: claude-opus-4-8\n"
+        "    openai:\n"
+        "      base_url: https://llm.example.com/v1\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name="x",
+        executor=ExecutorSpec(
+            type="omnigent", config={"harness": "copilot"}, auth=ProviderAuth(name="router")
+        ),
+    )
+    assert "copilot" not in _LIVE_MODEL_CONFIG_HARNESSES
+    key = _model_env_key("copilot")
+    before = _build_spawn_env_from_spec(spec, "copilot", model_override=first)
+    after = _build_spawn_env_from_spec(spec, "copilot", model_override=second)
+    assert before is not None and after is not None
+    assert (before[key], after[key]) == (first_model, second_model)
+
+
 def test_build_spawn_env_routes_hermes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The dispatch chain routes ``hermes`` to its builder.
 
