@@ -2968,17 +2968,20 @@ describe("Workspace rail maximize", () => {
     // armed from INSIDE it. Armed from the title-bar trigger (outside), a pointer
     // that never crosses the card leaves it with no pointerenter and therefore no
     // pointerleave, so the card used to sit open indefinitely.
+    vi.useFakeTimers();
     mockConversations([{ id: "conv_abc", permission_level: null }]);
     renderShell("/c/conv_abc");
 
     fireEvent.pointerEnter(screen.getByRole("button", { name: /open sidebar/i }));
-    await waitFor(() => expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "true"));
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "true");
 
     // Pointer over something that is not the card, the trigger, or a popper.
     fireEvent.pointerMove(screen.getByTestId("url-params"));
-    await waitFor(() =>
-      expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "false"),
-    );
+    await act(() => vi.advanceTimersByTimeAsync(199));
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "true");
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "false");
   });
 
   it("keeps peeking while the pointer is over the card itself", async () => {
