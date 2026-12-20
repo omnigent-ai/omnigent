@@ -90,8 +90,7 @@ def _fallback_candidate_names(name: str) -> list[str]:
     pathext = os.environ.get("PATHEXT") or _WINDOWS_DEFAULT_PATHEXT
     extensions = [ext for ext in pathext.split(";") if ext]
     names = [name + ext for ext in extensions]
-    suffix = os.path.splitext(name)[1].upper()
-    if any(suffix == ext.upper() for ext in extensions):
+    if any(name.upper().endswith(ext.upper()) for ext in extensions):
         names.insert(0, name)
     return names
 

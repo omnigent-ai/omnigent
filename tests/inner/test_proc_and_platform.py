@@ -942,13 +942,15 @@ def test_resolve_cli_binary_falls_back_to_global_dir(monkeypatch, tmp_path):
     """A binary off PATH is still found in a common global install dir.
 
     This is the nvm case: the host daemon's frozen PATH omits the bin dir,
-    but the binary is present on disk.
+    but the binary is present on disk. It is a POSIX scenario: Windows never
+    resolves an extensionless file.
     """
     fallback_dir = tmp_path / "bin"
     fallback_dir.mkdir()
     tool = fallback_dir / "tool"
     tool.write_text("#!/bin/sh\n")
     tool.chmod(0o755)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", False)
     monkeypatch.delenv("OMNIGENT_TESTCLI_PATH", raising=False)
     monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
     monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
