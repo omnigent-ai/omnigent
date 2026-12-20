@@ -316,8 +316,10 @@ class MacChromeViewer extends EventEmitter {
     this.stateAgain = false;
     // Set while this viewer switches tabs, when the shown tab is about to change under it.
     this.showing = 0;
+    // The tab last asked for, which the shown one (`targetId`) catches up to as switches run.
+    this.requestedTarget = null;
     this.replacing = null;
-    this.requests = { opened: new Map(), failed: new Set() };
+    this.requests = { opened: new Map(), failed: new Set(), pending: new Set() };
 
     this.onPageMessage = (_event, method, params) => this.pageEvent(method, params);
     this.onPageDetach = (_event, reason) => this.pageDetached(reason);
@@ -327,6 +329,8 @@ class MacChromeViewer extends EventEmitter {
       if (changedSessionId === this.sessionId) outsideStep(() => this.tabsChanged());
     };
     this.onConnectionClose = () => this.close(VIEWER_CLOSE.failed, "Mac Chrome exited");
+    this.onBrowserEvent = (method, params, eventSessionId) =>
+      this.browserEvent(method, params, eventSessionId);
     this.ackTimer = null;
   }
 
@@ -336,6 +340,7 @@ class MacChromeViewer extends EventEmitter {
     this.port.on("close", () => this.close());
     this.port.start();
     this.connection.on("close", this.onConnectionClose);
+    this.connection.on("event", this.onBrowserEvent);
     this.tabs.on?.("changed", this.onTabsChanged);
     this.ackTimer = setInterval(() => this.ackStale(), ACK_TIMEOUT_MS / 2);
     // A viewer never keeps the app alive on its own.
@@ -573,6 +578,28 @@ class MacChromeViewer extends EventEmitter {
       void this.still();
     } else if (method === "Page.navigatedWithinDocument") {
       void this.sendState();
+    } else if (method === "Page.javascriptDialogOpening") {
+      this.answerDialog(params);
+    }
+  }
+
+  // A screencast can't show a dialog and an open one stops the page, so it's answered as the
+  // runner's viewer does. In an agent's tab the agent's guard may answer first; that's the same.
+  answerDialog(params) {
+    const kind = typeof params?.type === "string" ? params.type : "dialog";
+    const accept = kind === "alert" || kind === "beforeunload";
+    this.cdp("Page.handleJavaScriptDialog", { accept }).catch(() => {});
+    this.notice(
+      `The page opened a dialog (${kind}), which was ${accept ? "accepted" : "dismissed"}.`,
+    );
+  }
+
+  // Chrome refuses every download (macChromeAgent.js); the agent hears of one in its own tabs,
+  // and the pane says so for the tab it shows, which the agent may never have used.
+  browserEvent(method, params, sessionId) {
+    if (this.closed || sessionId || method !== "Browser.downloadWillBegin") return;
+    if (params?.frameId === this.targetId) {
+      this.notice("The page tried to download a file; the desktop blocked it.");
     }
   }
 
@@ -620,14 +647,17 @@ class MacChromeViewer extends EventEmitter {
   }
 
   switchTo(targetId) {
+    this.requestedTarget = targetId;
     // Counted from the moment it's queued, so an agent's pick seen meanwhile doesn't undo it.
     this.showing += 1;
-    return this.serially(`show:${targetId}`, () =>
+    return this.serially(`show:${targetId}`, () => {
+      // Asked for something else since: that switch, queued after this one, shows it.
+      if (this.requestedTarget !== targetId) return null;
       // A tab that can't be shown leaves nothing to stream: the pane reattaches.
-      this.show(targetId).catch((error) => {
+      return this.show(targetId).catch((error) => {
         this.close(VIEWER_CLOSE.failed, `Mac Chrome tab: ${error.message}`);
-      }),
-    ).finally(() => {
+      });
+    }).finally(() => {
       this.showing -= 1;
     });
   }
@@ -637,7 +667,8 @@ class MacChromeViewer extends EventEmitter {
       this.failTabAction("select_tab", typeof id === "string" ? id : null, "That tab is gone.");
       return;
     }
-    if (id !== this.targetId) await this.switchTo(id);
+    // Against the latest pick, not the shown tab: a switch still under way is about to change it.
+    if (id !== (this.requestedTarget ?? this.targetId)) await this.switchTo(id);
   }
 
   async newTab(message) {
@@ -645,11 +676,13 @@ class MacChromeViewer extends EventEmitter {
       typeof message.request_id === "string" && REQUEST_ID_RE.test(message.request_id)
         ? message.request_id
         : null;
-    // A request asked again on this connection opens no second tab.
-    if (requestId && (this.requests.opened.has(requestId) || this.requests.failed.has(requestId))) {
+    // A request asked again on this connection opens no second tab, even while the first opens.
+    const { opened, failed, pending } = this.requests;
+    if (requestId && (opened.has(requestId) || failed.has(requestId) || pending.has(requestId))) {
       void this.sendState();
       return;
     }
+    if (requestId) pending.add(requestId);
     const url = message.url === undefined ? BLANK_URL : viewerNavigableUrl(message.url);
     try {
       if (url === null) throw new Error("Only http and https pages open here.");
@@ -664,6 +697,8 @@ class MacChromeViewer extends EventEmitter {
       if (requestId) this.remember(this.requests.failed, requestId);
       this.failTabAction("new_tab", null, `The tab couldn't open: ${error.message}`);
       void this.sendState();
+    } finally {
+      if (requestId) pending.delete(requestId);
     }
   }
 
@@ -690,7 +725,6 @@ class MacChromeViewer extends EventEmitter {
     else void this.sendState();
   }
 
-  /** The shown tab went away: show another of the session's tabs, or a fresh blank one. */
   /**
    * Show another tab in place of one that went. A close, the tab list's change and the page's
    * detach all ask for this; they share one switch rather than reattaching three times.
@@ -824,6 +858,7 @@ class MacChromeViewer extends EventEmitter {
     this.closed = true;
     clearInterval(this.ackTimer);
     this.connection.off("close", this.onConnectionClose);
+    this.connection.off("event", this.onBrowserEvent);
     this.tabs.off?.("changed", this.onTabsChanged);
     try {
       this.port.close();

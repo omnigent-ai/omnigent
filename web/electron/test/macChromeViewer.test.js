@@ -236,9 +236,20 @@ describe("macChromeViewer attach", () => {
   });
 
   it("opens a blank tab for a session that has none", async () => {
-    const tabs = fakeTabs([]);
-    const { chrome } = await attached({ tabs });
-    assert.equal(chrome.sent("Target.attachToTarget")[0].params.targetId, "C".repeat(32));
+    const chrome = fakeChrome();
+    const tabs = new MacChromeTabs(chrome.connection);
+    await tabs.start();
+    const { port } = await attached({ tabs, chrome });
+    const [created] = tabs.sessionTabs("conv_1").map((tab) => tab.targetId ?? tab);
+    assert.ok(created);
+    assert.equal(chrome.sent("Target.attachToTarget")[0].params.targetId, created);
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      created,
+    );
   });
 });
 
@@ -296,15 +307,11 @@ describe("macChromeViewer frame pacing", () => {
     });
     // At most one restart is queued behind the one running.
     assert.ok(chrome.sent("Page.startScreencast").length - startsBefore <= 2);
-  });
-
-  it("clamps the viewport to sane bounds", async () => {
-    const { chrome, port } = await attached();
+    // Sizes past sane bounds are clamped.
     port.send({ type: "resize", width: 10, height: 99999 });
     await settle(20);
-    const [override] = chrome.sent("Emulation.setDeviceMetricsOverride");
-    assert.equal(override.params.width, 200);
-    assert.equal(override.params.height, 2160);
+    const clamped = chrome.sent("Emulation.setDeviceMetricsOverride").at(-1).params;
+    assert.deepEqual([clamped.width, clamped.height], [200, 2160]);
   });
 });
 
@@ -329,6 +336,19 @@ describe("macChromeViewer input", () => {
       "Input.insertText",
     ]);
     assert.ok(sent.every((method) => VIEWER_INPUT_METHODS.includes(method)));
+    // Mapped as the runner maps them: a release has no buttons held and one click.
+    assert.deepEqual(
+      mouseEventParams({ event: "up", x: 1, y: 2, button: "right", buttons: 99, click_count: 9 }),
+      {
+        type: "mouseReleased",
+        x: 1,
+        y: 2,
+        button: "right",
+        buttons: 0,
+        modifiers: 0,
+        clickCount: 1,
+      },
+    );
   });
 
   it("runs Mac editing commands for Cmd and Option chords", () => {
@@ -360,6 +380,9 @@ describe("macChromeViewer input", () => {
       keyEventParams({ event: "down", key: "a", modifiers: 0, text: "a" }).commands,
       undefined,
     );
+    assert.equal(keyEventParams({ event: "down", key: "Enter", code: "Enter" }).type, "rawKeyDown");
+    assert.equal(keyEventParams({ event: "down", key: "x".repeat(65) }).key, "");
+    assert.equal(keyEventParams({ event: "press" }), null);
   });
 
   it("always sends a release, even with the input cap reached", async () => {
@@ -378,24 +401,6 @@ describe("macChromeViewer input", () => {
     assert.equal(chrome.sent("Input.dispatchMouseEvent").at(-1).params.type, "mouseReleased");
     chrome.release("Input.dispatchKeyEvent");
     chrome.release("Input.dispatchMouseEvent");
-  });
-
-  it("maps pane messages as the runner does", () => {
-    assert.deepEqual(
-      mouseEventParams({ event: "up", x: 1, y: 2, button: "right", buttons: 99, click_count: 9 }),
-      {
-        type: "mouseReleased",
-        x: 1,
-        y: 2,
-        button: "right",
-        buttons: 0,
-        modifiers: 0,
-        clickCount: 1,
-      },
-    );
-    assert.equal(keyEventParams({ event: "down", key: "Enter", code: "Enter" }).type, "rawKeyDown");
-    assert.equal(keyEventParams({ event: "down", key: "x".repeat(65) }).key, "");
-    assert.equal(keyEventParams({ event: "press" }), null);
   });
 
   it("keeps one pointer move in flight, sends the newest, and sums wheel turns", async () => {
@@ -482,6 +487,29 @@ describe("macChromeViewer tabs", () => {
     );
   });
 
+  it("ends on the latest pick when the user picks again while a switch is under way", async () => {
+    const { chrome, port, tabs } = await attached();
+    chrome.hold("Page.stopScreencast");
+    port.send({ type: "select_tab", id: TAB_B });
+    await settle();
+    // Back to A before the switch to B has left A.
+    port.send({ type: "select_tab", id: TAB_A });
+    await settle();
+    chrome.release("Page.stopScreencast");
+    await settle(40);
+    chrome.release("Page.stopScreencast");
+    await settle(40);
+    assert.equal(tabs.shown, TAB_A);
+    assert.deepEqual(chrome.sent("Target.activateTarget").at(-1).params, { targetId: TAB_A });
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      TAB_A,
+    );
+  });
+
   it("refuses a tab the session doesn't own", async () => {
     const { port } = await attached({ tabs: fakeTabs([TAB_A]) });
     port.send({ type: "select_tab", id: TAB_B });
@@ -492,8 +520,22 @@ describe("macChromeViewer tabs", () => {
   });
 
   it("opens one tab per request id and reports it in state", async () => {
-    const { chrome, port, tabs } = await attached({ tabs: fakeTabs([TAB_A]) });
+    const tabs = fakeTabs([TAB_A]);
+    // The first request's tab is still opening when the same request comes again.
+    let finishOpening;
+    const opening = new Promise((resolve) => {
+      finishOpening = resolve;
+    });
+    const openTab = tabs.openTab;
+    tabs.openTab = async (...args) => {
+      await opening;
+      return openTab(...args);
+    };
+    const { chrome, port } = await attached({ tabs });
     port.send({ type: "new_tab", url: "https://example.com/", request_id: "r1" });
+    port.send({ type: "new_tab", url: "https://example.com/", request_id: "r1" });
+    await settle();
+    finishOpening();
     await settle(20);
     port.send({ type: "new_tab", url: "https://example.com/", request_id: "r1" });
     await settle(20);
@@ -521,22 +563,6 @@ describe("macChromeViewer tabs", () => {
       .filter((message) => message.type === "state")
       .at(-1);
     assert.deepEqual(state.failed_requests, ["r2"]);
-  });
-
-  it("shows another of the session's tabs once the shown one closes", async () => {
-    const { chrome, port, tabs } = await attached();
-    port.send({ type: "close_tab", id: TAB_A });
-    await settle(20);
-    assert.deepEqual(tabs.closed, [TAB_A]);
-    chrome.event("Target.detachedFromTarget", { sessionId: chrome.sessionOf(TAB_A) });
-    await settle(20);
-    assert.equal(
-      port
-        .json()
-        .filter((message) => message.type === "state")
-        .at(-1).tab_id,
-      TAB_B,
-    );
   });
 });
 
@@ -736,6 +762,44 @@ describe("macChromeViewer recovering from a lost tab", () => {
         .filter((message) => message.type === "state")
         .at(-1).tab_id,
       second,
+    );
+  });
+});
+
+describe("macChromeViewer notices", () => {
+  it("answers a page's dialog, which a screencast can't show, and says so", async () => {
+    const { chrome, port } = await attached();
+    const session = chrome.sessionOf(TAB_A);
+    chrome.event("Page.javascriptDialogOpening", { type: "alert", message: "hi" }, session);
+    chrome.event("Page.javascriptDialogOpening", { type: "confirm", message: "sure?" }, session);
+    await settle();
+    assert.deepEqual(
+      chrome.sent("Page.handleJavaScriptDialog").map((command) => command.params.accept),
+      [true, false],
+    );
+    assert.deepEqual(
+      port
+        .json()
+        .filter((message) => message.type === "notice")
+        .map((message) => message.message),
+      [
+        "The page opened a dialog (alert), which was accepted.",
+        "The page opened a dialog (confirm), which was dismissed.",
+      ],
+    );
+  });
+
+  it("says when the shown tab's download was blocked, and only for that tab", async () => {
+    const { chrome, port } = await attached();
+    chrome.event("Browser.downloadWillBegin", { frameId: TAB_B, guid: "g1" });
+    chrome.event("Browser.downloadWillBegin", { frameId: TAB_A, guid: "g2" });
+    await settle();
+    assert.deepEqual(
+      port
+        .json()
+        .filter((message) => message.type === "notice")
+        .map((message) => message.message),
+      ["The page tried to download a file; the desktop blocked it."],
     );
   });
 });
