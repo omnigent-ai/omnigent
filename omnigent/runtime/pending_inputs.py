@@ -119,8 +119,19 @@ from typing import Any, Literal
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
-from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
+from omnigent.native.input_matching import (
+    _attachment_count as _attachment_count,
+)
+from omnigent.native.input_matching import (
+    _collapse_whitespace as _collapse_whitespace,
+)
+from omnigent.native.input_matching import (
+    _content_text as _content_text,
+)
+from omnigent.native.input_matching import (
+    _strip_generated_markers as _strip_generated_markers,
+)
 
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
@@ -133,14 +144,6 @@ _TTL_S: float = 600.0
 # real queue: nobody sends this many messages within the TTL with none echoed
 # back.
 _MAX_ENTRIES_PER_CONVERSATION = 64
-
-# One attachment reference line a native executor prepends to a pasted message
-# ("[Attached: /tmp/x.png]", "[Attached file: …]", "[Attachment x could not be
-# loaded]"), anchored to the start of the text. The matcher removes exactly as
-# many of these as the queued message has file blocks, so a marker-like phrase
-# the person typed is never mistaken for a generated one.
-_ONE_LEADING_ATTACHMENT_MARKER_RE = re.compile(rf"^\s*(?:{ATTACHMENT_MARKER_STRIP_PATTERN})\s*")
-_ATTACHMENT_BLOCK_TYPES = frozenset({"input_image", "input_file"})
 
 # Words Claude Code's composer treats as /exit when sent on their own.
 _CLAUDE_EXIT_WORDS = frozenset({"exit", "quit", ":q", ":q!", ":wq", ":wq!"})
@@ -1311,20 +1314,6 @@ def _drained_input(entry: _Entry) -> DrainedInput:
     )
 
 
-def _content_text(content: list[dict[str, Any]]) -> str:
-    """Extract text blocks from a pending-input content list."""
-    parts: list[str] = []
-    for block in content:
-        if not isinstance(block, dict):
-            continue
-        block_type = block.get("type")
-        if block_type in {"input_text", "text", "output_text"}:
-            text = block.get("text")
-            if isinstance(text, str):
-                parts.append(text)
-    return "\n".join(parts)
-
-
 def _first_match(texts: list[str], needle: str, interrupted: list[bool]) -> int | None:
     """
     Index of the first non-empty text equal to ``needle``, preferring a live one.
@@ -1368,11 +1357,6 @@ def _prefer_live(candidates: list[int], interrupted: list[bool]) -> int | None:
     return first
 
 
-def _collapse_whitespace(text: str) -> str:
-    """Collapse whitespace runs so paste and mirror spacing differences cancel out."""
-    return " ".join(text.split())
-
-
 def _is_command_entry(entry: _Entry, *, claude_commands: bool) -> bool:
     """
     Whether a queued entry is a command the agent runs itself, not a prompt.
@@ -1392,35 +1376,6 @@ def _is_command_entry(entry: _Entry, *, claude_commands: bool) -> bool:
     if text.startswith("/"):
         return True
     return claude_commands and (text.startswith("!") or text.lower() in _CLAUDE_EXIT_WORDS)
-
-
-def _attachment_count(content: list[dict[str, Any]]) -> int:
-    """Number of file blocks in queued content — one generated marker line each."""
-    return sum(
-        1
-        for block in content
-        if isinstance(block, dict) and block.get("type") in _ATTACHMENT_BLOCK_TYPES
-    )
-
-
-def _strip_generated_markers(text: str, count: int) -> str:
-    """
-    Drop up to ``count`` generated attachment marker lines from the front of a mirror.
-
-    Stops early when the text has fewer leading marker lines, so nothing but
-    the executor's own prefix is ever removed.
-
-    :param text: Mirrored transcript text, e.g.
-        ``"[Attached: /tmp/x.png]\\n\\nlook at this"``.
-    :param count: File blocks on the queued message the mirror is compared to.
-    :returns: The text behind the generated markers, e.g. ``"look at this"``.
-    """
-    for _ in range(count):
-        stripped, removed = _ONE_LEADING_ATTACHMENT_MARKER_RE.subn("", text, count=1)
-        if not removed:
-            break
-        text = stripped
-    return text
 
 
 def _shell_command_text(content: list[dict[str, Any]]) -> str:

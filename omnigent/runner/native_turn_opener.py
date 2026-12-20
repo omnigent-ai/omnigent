@@ -11,13 +11,13 @@ from typing import Any
 from uuid import uuid4
 
 from omnigent.native.input_diagnostics import input_attributes
-from omnigent.runner.proxy_mcp_manager import McpTurnContext
-from omnigent.runtime.pending_inputs import (
+from omnigent.native.input_matching import (
     _attachment_count,
     _collapse_whitespace,
     _content_text,
     _strip_generated_markers,
 )
+from omnigent.runner.proxy_mcp_manager import McpTurnContext
 
 
 @dataclass
