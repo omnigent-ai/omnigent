@@ -8618,9 +8618,8 @@ describe("Factory board groups", () => {
       name: /Dropped ticket/,
     });
     expect(card).toHaveAttribute("data-cancelled");
-    expect(
-      within(card).getByRole("img", { name: "priority: Revisit the cancelled work" }),
-    ).toBeInTheDocument();
+    expect(card.querySelector(".lucide-tag")).toBeNull();
+    expect(within(card).queryByRole("img")).toBeNull();
   });
 
   it("folds end stages into Finished in every lane, reading none of their cells until opened", async () => {
@@ -9491,11 +9490,14 @@ describe("Factory board retained state", () => {
     expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
   });
 
-  it("keeps compact card labels readable and tooltips separate from ticket actions", async () => {
+  it("removes generic tag chips from compact cards, keeps attention and detail labels, and isolates tooltips", async () => {
     const viewer = "owner@example.com";
     identity.owner = viewer;
     const labels = [
       { key: "priority", value: "Check the redirect before the next release" },
+      { key: "context", value: "" },
+      { key: "assignee", value: "Builder" },
+      { key: "approved", value: "" },
       { key: "needs-human", value: "Choose a release window" },
     ];
     const agent = {
@@ -9519,6 +9521,8 @@ describe("Factory board retained state", () => {
       level: LEVEL_EDIT,
       betaAvailable: true,
       override: (_method, path, _body, url) => {
+        if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`)
+          return [200, ticket({ labels })];
         if (path.endsWith("/read-state")) return [500, {}];
         if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
           return [
@@ -9564,10 +9568,10 @@ describe("Factory board retained state", () => {
       expect(owner).not.toHaveAttribute("aria-current", "true");
       fireEvent.pointerLeave(trigger, { pointerType: "mouse" });
     };
-    const label = within(card).getByRole("img", {
-      name: "priority: Check the redirect before the next release",
-    });
-    await staysOffCard(label, "priority: Check the redirect before the next release", card);
+    expect(card.querySelector(".lucide-tag")).toBeNull();
+    expect(within(card).queryByRole("img", { name: /priority|context/ })).toBeNull();
+    expect(within(card).getByRole("img", { name: "assignee: Builder" })).toBeInTheDocument();
+    await staysOffCard(within(card).getByRole("img", { name: "Approved" }), "Approved", card);
     await staysOffCard(
       within(card).getByRole("img", { name: "Needs a person: Choose a release window" }),
       "Needs a person: Choose a release window",
@@ -9594,6 +9598,12 @@ describe("Factory board retained state", () => {
     );
     fireEvent.click(card);
     expect(card).toHaveAttribute("aria-current", "true");
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    expect(
+      await within(panel).findByText("priority: Check the redirect before the next release"),
+    ).toBeVisible();
+    expect(within(panel).getByText("context", { exact: true })).toBeVisible();
+    expect(within(panel).getByRole("button", { name: "Add or remove labels" })).toBeVisible();
     expect(card).toHaveClass("bg-muted");
     expect(mine).not.toHaveAttribute("aria-current");
     expect(mine).toHaveClass(
@@ -9636,7 +9646,8 @@ describe("Factory board retained state", () => {
     const chip = screen.getByRole("img", { name: "Approved at 3b43db9" });
     expect(chip).toHaveClass("bg-success/15", "text-success");
     expect(chip.querySelector("svg")).toHaveClass("lucide-circle-check");
-    expect(screen.getByRole("img", { name: "kind: ux" })).toHaveClass("text-muted-foreground");
+    expect(screen.queryByRole("img", { name: "kind: ux" })).toBeNull();
+    expect(compact.container.querySelector(".lucide-tag")).toBeNull();
     fireEvent.pointerMove(chip, { pointerType: "mouse" });
     expect(await screen.findByRole("tooltip")).toHaveTextContent("Approved at 3b43db9");
     compact.unmount();
@@ -9658,7 +9669,7 @@ describe("Factory board retained state", () => {
         <button type="button" aria-pressed={touched} onTouchStart={() => setTouched(true)}>
           <TicketLabelChips
             compact
-            labels={[{ key: "priority", value: "Check the redirect" }]}
+            labels={[{ key: "approved", value: "" }]}
             ask={undefined}
             viewerId={null}
           />
@@ -9667,7 +9678,7 @@ describe("Factory board retained state", () => {
     }
     render(<TouchAction />);
     const action = screen.getByRole("button");
-    const label = screen.getByRole("img", { name: "priority: Check the redirect" });
+    const label = screen.getByRole("img", { name: "Approved" });
     fireEvent.pointerMove(label, { pointerType: "mouse" });
     fireEvent.touchStart(await screen.findByRole("tooltip"));
     expect(action).toHaveAttribute("aria-pressed", "false");
