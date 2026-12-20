@@ -29,6 +29,7 @@ import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY } from "@/lib/sidebarHiddenNavItems";
+import * as clipboard from "@/lib/clipboard";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { CREATED_BY_SESSION_LABEL_KEY } from "./CreatedBySession";
 // Integration tests for the Sidebar's session list. The search box no
@@ -2422,6 +2423,82 @@ describe("Sidebar Edit sidebar", () => {
         name: "Edit sidebar…",
       }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps Copy link and Open in new tab above Edit sidebar… on a link row", async () => {
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue();
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    onTestFinished(() => {
+      copy.mockRestore();
+      open.mockRestore();
+    });
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    fireEvent.contextMenu(screen.getByTestId("inbox-button"));
+    const menu = screen.getByTestId("sidebar-nav-item-menu");
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Copy link", "Open in new tab", "Edit sidebar…"]);
+    expect(within(menu).getByRole("separator")).toBeInTheDocument();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy link" }));
+    expect(copy).toHaveBeenCalledWith(`${window.location.origin}/inbox`);
+
+    fireEvent.contextMenu(screen.getByTestId("inbox-button"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in new tab" }));
+    expect(open).toHaveBeenCalledWith(
+      `${window.location.origin}/inbox`,
+      "_blank",
+      "noopener,noreferrer",
+    );
+  });
+
+  it("returns focus to the row the dialog came from, or to More once that row is hidden", async () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+
+    let dialog = openEditSidebarFrom(screen.getByTestId("scheduled-tasks-nav"));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("scheduled-tasks-nav")).toHaveFocus());
+
+    dialog = openEditSidebarFrom(screen.getByTestId("inbox-button"));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    const more = screen.getByRole("button", { name: "More sidebar items" });
+    await waitFor(() => expect(more).toHaveFocus());
+  });
+
+  it("lists a hidden extension row under More with its route", () => {
+    localStorage.setItem(
+      SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
+      JSON.stringify(["extension:acme.review.primary-nav"]),
+    );
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, undefined, [TEST_EXTENSION]);
+
+    expect(screen.queryByTestId("extension-nav-acme.review.primary-nav")).toBeNull();
+    expect(
+      within(openMoreMenu()).getByRole("menuitem", { name: "Extension Inbox" }),
+    ).toHaveAttribute("href", "/extensions/acme.review/inbox");
+  });
+
+  it("runs New session's own click from More: back to My sessions, and the drawer closes", () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["new-session"]));
+    mockConversations([
+      conv("conv_mine", "Claude Code"),
+      conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+    ]);
+    const onClose = vi.fn();
+    renderSidebar(true, "/inbox", undefined, undefined, [], onClose);
+    showSharedTab();
+    expect(screen.queryByText("conv_mine")).toBeNull();
+
+    fireEvent.click(within(openMoreMenu()).getByRole("menuitem", { name: "New session" }));
+    expect(screen.getByText("conv_mine")).toBeInTheDocument();
+    expect(screen.queryByText("conv_shared")).toBeNull();
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });
 

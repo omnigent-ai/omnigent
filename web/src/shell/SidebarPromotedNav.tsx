@@ -3,21 +3,30 @@
 
 import {
   createContext,
+  useCallback,
   useContext,
-  useMemo,
+  useRef,
   useState,
   type KeyboardEvent,
   type MouseEvent,
   type ReactElement,
   type ReactNode,
+  type RefObject,
 } from "react";
-import { MoreHorizontalIcon, SlidersHorizontalIcon, type LucideIcon } from "lucide-react";
+import {
+  ExternalLinkIcon,
+  LinkIcon,
+  MoreHorizontalIcon,
+  SlidersHorizontalIcon,
+  type LucideIcon,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
+  ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -30,12 +39,16 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
 import { setSidebarNavItemHidden } from "@/lib/sidebarHiddenNavItems";
-import { Link } from "@/lib/routing";
+import { Link, useRebasePath } from "@/lib/routing";
+import { getShareableAppLink } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
 
+import { copyLinkWithToast } from "./copyLinkWithToast";
 import { SIDEBAR_HOVER_HIGHLIGHT, SIDEBAR_ROW } from "./sidebarStyles";
 
 const EDIT_SIDEBAR_LABEL = "Edit sidebar…";
+// Marks each promoted row, so focus can fall back to the first one still on screen.
+const ROW_ATTRIBUTE = "data-promoted-nav-row";
 
 /** A promoted nav row, as the edit dialog and the More menu show it. */
 export interface PromotedNavItem {
@@ -48,7 +61,10 @@ export interface PromotedNavItem {
   onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
 }
 
-const EditSidebarContext = createContext<(() => void) | null>(null);
+/** Opens the Edit sidebar dialog; focus goes back to `source` when it closes, if still shown. */
+type OpenEditSidebar = (source: HTMLElement | null) => void;
+
+const EditSidebarContext = createContext<OpenEditSidebar | null>(null);
 
 /** The keys that ask for a context menu from the keyboard. */
 function isKeyboardMenuKey(event: KeyboardEvent): boolean {
@@ -56,11 +72,16 @@ function isKeyboardMenuKey(event: KeyboardEvent): boolean {
 }
 
 /**
- * Gives a promoted row the Edit sidebar… context menu: right-click, long-press on touch,
- * or Shift+F10 and the Menu key. Outside {@link PromotedNavCustomization} the row is unchanged.
+ * Gives a promoted row its context menu: right-click, long-press on touch, or Shift+F10 and
+ * the Menu key. A link row (`to`) keeps Copy link and Open in new tab, which the browser's own
+ * menu offered, above Edit sidebar…. Outside {@link PromotedNavCustomization} the row is unchanged.
  */
-export function PromotedNavItemMenu({ children }: { children: ReactElement }) {
+export function PromotedNavItemMenu({ to, children }: { to?: string; children: ReactElement }) {
   const openEditSidebar = useContext(EditSidebarContext);
+  const rebasePath = useRebasePath();
+  const triggerRef = useRef<HTMLSpanElement | null>(null);
+  // Set when Edit sidebar… opens the dialog, which then owns focus instead of the row.
+  const openedDialogRef = useRef(false);
   if (!openEditSidebar) return children;
   // Not every browser turns the keys into a contextmenu event, so the row sends its own.
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -77,19 +98,55 @@ export function PromotedNavItemMenu({ children }: { children: ReactElement }) {
       }),
     );
   };
+  const link = () => getShareableAppLink(to ?? "/", rebasePath);
   return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild onKeyDown={onKeyDown}>
+    <ContextMenu onOpenChange={(open) => open && (openedDialogRef.current = false)}>
+      <ContextMenuTrigger
+        asChild
+        ref={triggerRef}
+        onKeyDown={onKeyDown}
+        {...{ [ROW_ATTRIBUTE]: "" }}
+      >
         {children}
       </ContextMenuTrigger>
-      <ContextMenuContent data-testid="sidebar-nav-item-menu">
-        <ContextMenuItem onSelect={openEditSidebar}>
+      <ContextMenuContent
+        data-testid="sidebar-nav-item-menu"
+        onCloseAutoFocus={(event) => {
+          if (openedDialogRef.current) event.preventDefault();
+        }}
+      >
+        {to !== undefined && (
+          <>
+            <ContextMenuItem onSelect={() => copyLinkWithToast(link())}>
+              <LinkIcon aria-hidden />
+              Copy link
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={() => window.open(link(), "_blank", "noopener,noreferrer")}>
+              <ExternalLinkIcon aria-hidden />
+              Open in new tab
+            </ContextMenuItem>
+            <ContextMenuSeparator />
+          </>
+        )}
+        <ContextMenuItem
+          onSelect={() => {
+            openedDialogRef.current = true;
+            openEditSidebar(triggerRef.current);
+          }}
+        >
           <SlidersHorizontalIcon aria-hidden />
           {EDIT_SIDEBAR_LABEL}
         </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>
   );
+}
+
+/** Where focus goes when the dialog closes: its source if still shown, else More, else the first row. */
+function focusAfterEditSidebar(source: HTMLElement | null, more: HTMLElement | null) {
+  const target = [source, more].find((element) => element?.isConnected);
+  const fallback = (source ?? more)?.ownerDocument.querySelector<HTMLElement>(`[${ROW_ATTRIBUTE}]`);
+  (target ?? fallback)?.focus();
 }
 
 /**
@@ -106,31 +163,54 @@ export function PromotedNavCustomization({
   children: ReactNode;
 }) {
   const [editing, setEditing] = useState(false);
-  const openEditSidebar = useMemo(() => () => setEditing(true), []);
+  const sourceRef = useRef<HTMLElement | null>(null);
+  const moreRef = useRef<HTMLButtonElement | null>(null);
+  const openEditSidebar = useCallback<OpenEditSidebar>((source) => {
+    sourceRef.current = source;
+    setEditing(true);
+  }, []);
   const hiddenItems = items.filter((item) => hidden.has(item.id));
   return (
     <EditSidebarContext.Provider value={openEditSidebar}>
       {children}
       {hiddenItems.length > 0 && (
-        <MoreNavRow hiddenItems={hiddenItems} onEditSidebar={openEditSidebar} />
+        <MoreNavRow
+          triggerRef={moreRef}
+          hiddenItems={hiddenItems}
+          onEditSidebar={openEditSidebar}
+        />
       )}
-      <EditSidebarDialog open={editing} onOpenChange={setEditing} items={items} hidden={hidden} />
+      <EditSidebarDialog
+        open={editing}
+        onOpenChange={setEditing}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          focusAfterEditSidebar(sourceRef.current, moreRef.current);
+        }}
+        items={items}
+        hidden={hidden}
+      />
     </EditSidebarContext.Provider>
   );
 }
 
 function MoreNavRow({
+  triggerRef,
   hiddenItems,
   onEditSidebar,
 }: {
+  triggerRef: RefObject<HTMLButtonElement | null>;
   hiddenItems: readonly PromotedNavItem[];
-  onEditSidebar: () => void;
+  onEditSidebar: OpenEditSidebar;
 }) {
+  const openedDialogRef = useRef(false);
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={(open) => open && (openedDialogRef.current = false)}>
       <DropdownMenuTrigger asChild>
         <Button
+          ref={triggerRef}
           variant="ghost"
+          aria-label="More sidebar items"
           className={cn(
             SIDEBAR_ROW,
             "w-full justify-start border-0 font-normal mobile-touch-target",
@@ -142,7 +222,13 @@ function MoreNavRow({
           More
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" data-testid="sidebar-more-nav-menu">
+      <DropdownMenuContent
+        align="start"
+        data-testid="sidebar-more-nav-menu"
+        onCloseAutoFocus={(event) => {
+          if (openedDialogRef.current) event.preventDefault();
+        }}
+      >
         {hiddenItems.map(({ id, label, icon: Icon, to, onClick }) => (
           <DropdownMenuItem key={id} asChild data-testid={`sidebar-more-nav-${id}`}>
             <Link to={to} onClick={onClick} componentId={`sidebar.more.${id}`}>
@@ -152,7 +238,12 @@ function MoreNavRow({
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={onEditSidebar}>
+        <DropdownMenuItem
+          onSelect={() => {
+            openedDialogRef.current = true;
+            onEditSidebar(triggerRef.current);
+          }}
+        >
           <SlidersHorizontalIcon aria-hidden />
           {EDIT_SIDEBAR_LABEL}
         </DropdownMenuItem>
@@ -164,17 +255,23 @@ function MoreNavRow({
 function EditSidebarDialog({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   items,
   hidden,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus: (event: Event) => void;
   items: readonly PromotedNavItem[];
   hidden: ReadonlySet<string>;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent aria-describedby={undefined} data-testid="edit-sidebar-dialog">
+      <DialogContent
+        aria-describedby={undefined}
+        data-testid="edit-sidebar-dialog"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle>Edit sidebar</DialogTitle>
         </DialogHeader>

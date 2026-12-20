@@ -1982,7 +1982,7 @@ function SidebarImpl({
             tab; onNavClick still closes the sidebar on a plain mobile tap. */}
               <PromotedNavCustomization items={promotedNavItems} hidden={hiddenNavItems}>
                 {isNavItemShown("new-session") && (
-                  <PromotedNavItemMenu>
+                  <PromotedNavItemMenu to="/">
                     <Button
                       asChild
                       className={cn(
@@ -2021,7 +2021,7 @@ function SidebarImpl({
                 )}
                 {/* Keep Scheduled in the primary nav group with the same row treatment as New session. */}
                 {automationsEnabled && isNavItemShown("automations") && (
-                  <PromotedNavItemMenu>
+                  <PromotedNavItemMenu to="/tasks">
                     <Button
                       asChild
                       className={cn(
@@ -2051,7 +2051,7 @@ function SidebarImpl({
                   </PromotedNavItemMenu>
                 )}
                 {workflowsPageEnabled && isNavItemShown("workflows") && (
-                  <PromotedNavItemMenu>
+                  <PromotedNavItemMenu to="/workflows">
                     <Button
                       asChild
                       className={cn(
@@ -2078,7 +2078,7 @@ function SidebarImpl({
                   </PromotedNavItemMenu>
                 )}
                 {isNavItemShown("inbox") && (
-                  <PromotedNavItemMenu>
+                  <PromotedNavItemMenu to="/inbox">
                     <Button
                       asChild
                       variant="ghost"
@@ -2149,7 +2149,7 @@ function SidebarImpl({
                   hidden={hiddenNavItems}
                 />
                 {usagePageEnabled && isNavItemShown("usage") && (
-                  <PromotedNavItemMenu>
+                  <PromotedNavItemMenu to={navDestinations.usage.to}>
                     <Button
                       asChild
                       variant="ghost"

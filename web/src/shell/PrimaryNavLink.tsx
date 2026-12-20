@@ -75,7 +75,7 @@ export function PrimaryNavLink({
       }
     : undefined;
   return (
-    <PromotedNavItemMenu>
+    <PromotedNavItemMenu to={to}>
       <Button
         asChild
         variant="ghost"
