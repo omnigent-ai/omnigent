@@ -64,6 +64,7 @@ async def _with_turn(db_uri: str, session: dict[str, str]) -> dict[str, str]:
             store,
             runner,
             created_by=ALICE,
+            user_authored=True,
         )
     turn_id = f"resp_{uuid.uuid4().hex}"
     await _deliver_runner_events(

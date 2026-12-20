@@ -330,6 +330,7 @@ def test_forward_event_sends_only_authenticated_caller_to_runner(
                 store,
                 client,
                 created_by=created_by,
+                user_authored=True,
             )
 
     # A multi-user server forwards no caller for a turn without an actor.

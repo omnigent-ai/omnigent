@@ -359,7 +359,7 @@ class StartupInputOptions(BaseModel):
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
     automatic: str | None = None
     #: Server-owned person provenance, excluded from retry identity.
-    user_authored: SkipJsonSchema[bool] = True
+    user_authored: SkipJsonSchema[bool] = False
     #: Server-only cap retained with a forwarded input, never copied from client options.
     factory_level_cap: SkipJsonSchema[int | None] = None
     factory_source_session_id: SkipJsonSchema[str | None] = None

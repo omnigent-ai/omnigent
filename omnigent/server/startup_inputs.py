@@ -1732,13 +1732,11 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
-                user_authored=not (
+                user_authored=bool(
                     options
-                    and (
-                        not options.user_authored
-                        or options.factory_delivery
-                        or options.automatic
-                        or options.scheduled_run
+                    and options.user_authored
+                    and not (
+                        options.factory_delivery or options.automatic or options.scheduled_run
                     )
                 ),
             )

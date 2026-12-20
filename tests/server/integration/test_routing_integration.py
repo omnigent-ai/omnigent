@@ -125,6 +125,7 @@ async def test_router_overrides_llm_supplied_child_model(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
     refreshed = conv_store.get_conversation(child.id)
@@ -174,6 +175,7 @@ async def test_another_spelling_of_the_routed_model_is_no_override(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
     decisions = _routing_decisions(conv_store, child.id)
@@ -223,6 +225,7 @@ async def test_routed_model_publishes_session_model_event(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
     model_events = [
@@ -273,6 +276,7 @@ async def test_the_router_source_reaches_the_transcript_item_and_the_sse(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
     decisions = _routing_decisions(conv_store, child.id)
@@ -819,6 +823,7 @@ async def test_child_of_a_pinned_parent_is_routed_in_the_parents_family(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
     assert set(routing_client.offered[0]) == expected_harnesses
@@ -910,6 +915,7 @@ async def test_child_of_an_auto_parent_keeps_cross_harness_candidates(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
     assert set(routing_client.offered[0]) == {"claude-sdk", "codex", "pi"}
@@ -990,6 +996,7 @@ async def test_named_worker_child_of_an_auto_parent_stays_on_its_own_harness(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
     # Only the child's own harness was on offer.
@@ -1115,6 +1122,7 @@ async def test_child_spawn_gate_follows_the_parents_subagent_switch(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
     refreshed = conv_store.get_conversation(child.id)
@@ -1351,6 +1359,7 @@ async def _route_one_turn(conv: Any, conv_store: SqlAlchemyConversationStore) ->
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
     decisions = _routing_decisions(conv_store, conv.id)
     assert len(decisions) == 1
@@ -1788,6 +1797,7 @@ async def test_turn_candidates_come_from_the_panes_own_vocabulary(
                     body,
                     conv_store,
                     runner_client,
+                    user_authored=True,
                 )
     finally:
         orchestration_module._model_options_cache.pop(conv.id, None)
@@ -1842,6 +1852,7 @@ async def test_a_genie_session_is_never_routed(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
     assert len(routing_client.calls) == (1 if routed else 0)
@@ -1893,6 +1904,7 @@ async def _send_child_message(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
 
 
@@ -2032,6 +2044,7 @@ async def test_a_routing_outage_still_delivers_the_turn(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
             )
     # The turn happened.
     assert item_id

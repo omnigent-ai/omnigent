@@ -226,6 +226,7 @@ async def test_retry_does_not_persist_derived_context(
             runner,
             created_by=BOB,
             sender_context=enabled,
+            user_authored=not workflow_run,
         )
         for enabled in (first_enabled, not first_enabled)
     ]
