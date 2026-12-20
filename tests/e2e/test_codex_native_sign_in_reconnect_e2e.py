@@ -19,6 +19,7 @@ import pytest
 
 from tests._helpers.live_server import terminate_process
 from tests._helpers.native_session import create_native_session
+from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, send_user_text
 
@@ -54,34 +55,21 @@ def _opened_pages(log: Path) -> list[str]:
     return log.read_text().split() if log.exists() else []
 
 
-def _sign_in_pending(client: httpx.Client, session_id: str) -> bool:
+def _sign_in_notices(client: httpx.Client, session_id: str) -> list[dict]:
     items = client.get(
         f"/v1/sessions/{session_id}/items", params={"order": "asc", "limit": 100}
     ).json()["data"]
-    return any(
-        item["type"] == "error" and item.get("code") == "databricks_sign_in_pending"
+    return [
+        item
         for item in items
-    )
+        if item["type"] == "error" and item.get("code") == "databricks_sign_in_pending"
+    ]
 
 
 def _refused_for_sign_in(client: httpx.Client, session_id: str) -> bool:
     snapshot = client.get(f"/v1/sessions/{session_id}").json()
     error = snapshot.get("last_task_error") or {}
     return snapshot["status"] == "failed" and error.get("code") == "databricks_sign_in_pending"
-
-
-def _item_types(client: httpx.Client, session_id: str) -> list[str]:
-    items = client.get(f"/v1/sessions/{session_id}/items", params={"limit": 100}).json()
-    return [item["type"] for item in items["data"]]
-
-
-def _wait(poll, *, timeout: float, describe) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if poll():
-            return
-        time.sleep(0.5)
-    raise AssertionError(describe())
 
 
 class SignInStack(NamedTuple):
@@ -140,11 +128,7 @@ def _start_waiting_sessions(sign_in: SignInStack, count: int) -> list[str]:
         session_id = create_native_session(client, stack.base_url, harness="codex")["session_id"]
         bind_session_runner(client.patch, stack.base_url, session_id, stack.runner_id)
         session_ids.append(session_id)
-    _wait(
-        lambda: set(session_ids) <= set(_opened_pages(sign_in.opened_log)),
-        timeout=60,
-        describe=lambda: f"not every launcher opened its sign-in page\n{stack.log_tail()}",
-    )
+    poll_until(lambda: set(session_ids) <= set(_opened_pages(sign_in.opened_log)), timeout_s=60)
     return session_ids
 
 
@@ -154,22 +138,20 @@ def test_waiting_codex_sessions_report_sign_in_and_reconnect_opens_no_sign_in_pa
     stack, client, opened_log, runner_env = sign_in_stack
     session_ids = _start_waiting_sessions(sign_in_stack, _WAITING_SESSIONS + 1)
     waiting, idle_control = session_ids[:-1], session_ids[-1]
-    _wait(
-        lambda: all(_sign_in_pending(client, session_id) for session_id in session_ids),
-        timeout=_PRE_SEND_WINDOW_S,
-        describe=lambda: (
-            f"after {_PRE_SEND_WINDOW_S:.0f}s an unsent session reports no pending sign-in; "
-            f"item types {[_item_types(client, session_id) for session_id in session_ids]}"
-        ),
+    poll_until(
+        lambda: all(_sign_in_notices(client, session_id) for session_id in session_ids),
+        timeout_s=_PRE_SEND_WINDOW_S,
     )
+    for session_id in session_ids:
+        notices = _sign_in_notices(client, session_id)
+        assert [notice.get("level") for notice in notices] == ["info"], notices
     for session_id in waiting:
         send_user_text(
             client, session_id=session_id, text="Summarize the README in this workspace."
         )
-    _wait(
+    poll_until(
         lambda: all(_refused_for_sign_in(client, session_id) for session_id in waiting),
-        timeout=90,
-        describe=lambda: f"the sign-in card never appeared\n{stack.log_tail()}",
+        timeout_s=90,
     )
     opened_before = len(_opened_pages(opened_log))
 
@@ -180,12 +162,9 @@ def test_waiting_codex_sessions_report_sign_in_and_reconnect_opens_no_sign_in_pa
     deadline = time.monotonic() + _RECONNECT_WINDOW_S
     while time.monotonic() < deadline:
         reopened = _opened_pages(opened_log)[opened_before:]
-        if len(reopened) > 1:
+        if reopened:
             break
         time.sleep(0.5)
-    reopened = _opened_pages(opened_log)[opened_before:]
-    assert idle_control not in reopened, reopened
-    assert len(reopened) <= 1, (
-        f"runner reconnect opened {len(reopened)} sign-in pages for sessions "
-        f"{reopened}; waiting sessions {waiting}"
-    )
+    assert _opened_pages(opened_log)[opened_before:] == [], f"waiting sessions {waiting}"
+    notices = _sign_in_notices(client, idle_control)
+    assert [notice.get("level") for notice in notices] == ["info"], notices

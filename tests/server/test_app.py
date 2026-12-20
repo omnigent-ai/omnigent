@@ -3313,7 +3313,10 @@ async def test_on_runner_connect_logs_deferred_init_events(
     routed = RoutedRunner(runner_id=runner_id, client=object())  # type: ignore[arg-type]
     app.state.runner_router.client_for_session_resources = lambda *_a, **_k: routed  # type: ignore[assignment]
 
+    initialized: list[str] = []
+
     async def _initialize(conv: Conversation, *_a: object, **_k: object) -> httpx.Response:
+        initialized.append(conv.id)
         return httpx.Response(
             201,
             json={"session_init_protocol_version": 2, "terminal_ready": True},
@@ -3329,6 +3332,7 @@ async def test_on_runner_connect_logs_deferred_init_events(
     with caplog.at_level(logging.INFO):
         await captured["callback"](runner_id, connection)  # type: ignore[operator]
 
+    assert sorted(initialized) == sorted([active.id, failed_id, sign_in_prompt_id])
     deferred_events = [
         r
         for r in caplog.records
