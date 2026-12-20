@@ -2097,7 +2097,6 @@ async def test_reconnect_tears_down_only_sessions_the_server_reports_deleted(
     """
     from omnigent.runner import create_runner_app
     from omnigent.terminals.registry import TerminalRegistry
-    from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
     from tests.runner.helpers import make_test_terminal_instance
 
     request = httpx.Request("GET", "http://server/v1/sessions")
@@ -2128,7 +2127,6 @@ async def test_reconnect_tears_down_only_sessions_the_server_reports_deleted(
             ("claude", "main"): make_test_terminal_instance("claude", session_id, tmp_path)
         }
     app = create_runner_app(
-        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
         server_client=_SessionLookupServerClient(lookups),  # type: ignore[arg-type]
         terminal_registry=terminals,
     )

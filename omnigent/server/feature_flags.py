@@ -116,6 +116,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    SUBAGENT_DELETE_TEARDOWN = "subagent_delete_teardown"
 
 
 class FeatureIntent(StrEnum):
@@ -838,6 +839,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.SUBAGENT_DELETE_TEARDOWN,
+        description=(
+            "Deleting a session also asks each sub-agent's runner to tear down its "
+            "terminals and forwarders"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
 )
 
 
@@ -1021,6 +1032,14 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def subagent_delete_teardown_enabled() -> bool:
+    """
+    Whether deleting a session asks each sub-agent's runner to tear it down, right now.
+    Read before any sub-agent routing lookup, so off costs no reads or runner requests.
+    """
+    return _serving_feature_enabled(Feature.SUBAGENT_DELETE_TEARDOWN)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

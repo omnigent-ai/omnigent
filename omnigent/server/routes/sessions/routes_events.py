@@ -130,7 +130,7 @@ from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
 )
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, subagent_delete_teardown_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.routes._auth_helpers import (
@@ -1006,52 +1006,65 @@ async def _resume_codex_side_chat(
     return conv
 
 
-# Sub-agent runner teardowns in flight at once while a session tree is deleted.
+# Bound the sub-agent runner teardowns that deleting one session tree requests.
+_DESCENDANT_RUNNER_DELETE_LIMIT = 200
 _DESCENDANT_RUNNER_DELETE_CONCURRENCY = 8
 
 
-async def _delete_on_runner(
-    session_id: str,
-    runner_router: RunnerRouter | None,
-    *,
-    conversation: Conversation | None = None,
-) -> bool:
-    """Ask the session's runner to tear down its local resources, best effort.
-
-    :returns: ``False`` when no runner could be asked, ``True`` otherwise.
-    """
-    try:
-        runner_client = await _get_runner_client(
-            session_id, runner_router, conversation=conversation, for_control=True
-        )
-    except OmnigentError as exc:
-        _logger.info(
-            "Skipping runner-side cleanup for %s; proceeding with server-side delete: %s",
-            session_id,
-            exc,
-        )
-        return False
-    if runner_client is None:
-        return False
+async def _delete_session_on_runner(session_id: str, runner_client: httpx.AsyncClient) -> None:
+    """Ask a runner to tear down a session's local resources, best effort."""
     try:
         # Allow initialization, forwarder, and resource cleanup to finish.
         await runner_client.delete(f"/v1/sessions/{session_id}", timeout=60.0)
     except (httpx.HTTPError, ConnectionError):
         _logger.warning("Runner cleanup failed for %s, falling back", session_id)
-    return True
 
 
-async def _delete_descendants_on_runners(
+async def _descendant_runner_client(
+    descendant_id: str, runner_router: RunnerRouter
+) -> httpx.AsyncClient | None:
+    """Resolve a sub-agent's runner from its routing labels, or ``None`` if unreachable."""
+    try:
+        routed = await asyncio.to_thread(
+            runner_router.client_for_session_control, descendant_id, label_keys=ROUTING_LABEL_KEYS
+        )
+    except WrongReplicaError as exc:
+        # This replica can't reach that host; it tears the sub-agent down when it reconnects.
+        _logger.warning(
+            "Sub-agent %s was not torn down: its host %s is on another replica",
+            descendant_id,
+            exc.host_id,
+        )
+        return None
+    except (LookupError, httpx.HTTPError, OmnigentError) as exc:
+        _logger.info("Skipping runner-side cleanup for sub-agent %s: %s", descendant_id, exc)
+        return None
+    return routed.client
+
+
+async def _teardown_descendants_on_runners(
     descendant_ids: list[str], runner_router: RunnerRouter | None
 ) -> None:
     """Tear down each sub-agent on its own runner; the parent's teardown never reaches them."""
-    slots = asyncio.Semaphore(_DESCENDANT_RUNNER_DELETE_CONCURRENCY)
+    if not descendant_ids or runner_router is None or not subagent_delete_teardown_enabled():
+        return
+    if len(descendant_ids) > _DESCENDANT_RUNNER_DELETE_LIMIT:
+        _logger.warning(
+            "Tearing down only %d of %d sub-agents on their runners",
+            _DESCENDANT_RUNNER_DELETE_LIMIT,
+            len(descendant_ids),
+        )
+    pending = iter(descendant_ids[:_DESCENDANT_RUNNER_DELETE_LIMIT])
 
-    async def _delete(descendant_id: str) -> None:
-        async with slots:
-            await _delete_on_runner(descendant_id, runner_router)
+    async def _drain(router: RunnerRouter) -> None:
+        for descendant_id in pending:
+            runner_client = await _descendant_runner_client(descendant_id, router)
+            if runner_client is not None:
+                await _delete_session_on_runner(descendant_id, runner_client)
 
-    await asyncio.gather(*(_delete(descendant_id) for descendant_id in descendant_ids))
+    await asyncio.gather(
+        *(_drain(runner_router) for _ in range(_DESCENDANT_RUNNER_DELETE_CONCURRENCY))
+    )
 
 
 async def _recover_retry_session(
@@ -5431,12 +5444,25 @@ def register_events_routes(
         descendant_ids = await _best_effort_stop(session_id, conversation_store, runner_router)
         # Runner cleanup is best effort, so a session stays deletable while its
         # runner is offline; that runner tears down deleted sessions on reconnect.
-        if not await _delete_on_runner(session_id, runner_router, conversation=conv):
+        runner_client: httpx.AsyncClient | None = None
+        try:
+            runner_client = await _get_runner_client(
+                session_id, runner_router, conversation=conv, for_control=True
+            )
+        except OmnigentError as exc:
+            _logger.info(
+                "Skipping runner-side cleanup for %s; proceeding with server-side delete: %s",
+                session_id,
+                exc,
+            )
+        if runner_client is not None:
+            await _delete_session_on_runner(session_id, runner_client)
+        else:
             from omnigent.runtime import get_terminal_registry
 
             with contextlib.suppress(RuntimeError):
                 await get_terminal_registry().cleanup_conversation(session_id)
-        await _delete_descendants_on_runners(descendant_ids, runner_router)
+        await _teardown_descendants_on_runners(descendant_ids, runner_router)
         # Opt-in git worktree cleanup: only when delete_branch=true and
         # the session has a server-created worktree. Runs after runner
         # teardown but before the irreversible file cleanup below: an
