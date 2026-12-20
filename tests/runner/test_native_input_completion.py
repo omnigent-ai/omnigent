@@ -29,11 +29,11 @@ async def test_native_opener_waits_for_its_receipt_and_survives_steering():
     opening = [{"type": "input_text", "text": "Open the turn"}]
     steering = [{"type": "input_text", "text": "Another person's notification"}]
     rejected = openers.submit("session", "rejected", {"content": steering})
-    submitted = openers.submit("session", "delivery", {"content": opening})
+    submitted = openers.submit("session", "delivery", {"content": opening, "user_authored": True})
     openers.discard_submission("session", rejected)
     assert list(openers._submitted["session"]) == [submitted]
     openers.forget("session")
-    openers.submit("session", "delivery", {"content": opening})
+    openers.submit("session", "delivery", {"content": opening, "user_authored": True})
     openers.accept("session", "codex_first")
     waiting = asyncio.create_task(openers.context("session", timeout_s=1))
     await asyncio.sleep(0)
@@ -80,7 +80,7 @@ async def test_native_opener_without_a_saved_receipt_times_out():
     identity = {"input_stable_id": "a" * 32}
     openers = NativeTurnOpeners()
     content = [{"type": "input_text", "text": "Open the turn"}]
-    openers.submit("session", "delivery", {"content": content, **identity})
+    openers.submit("session", "delivery", {"content": content, "user_authored": True, **identity})
     openers.observe(
         "session",
         "native_receipt",
@@ -98,19 +98,55 @@ async def test_native_opener_without_a_saved_receipt_times_out():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pane_first", [False, True])
-async def test_native_opener_never_adopts_a_live_pane_turn(pane_first):
+@pytest.mark.parametrize("response_id", ["native-first", "native-next"])
+async def test_native_opener_waits_for_an_in_flight_native_status(response_id):
+    openers = NativeTurnOpeners()
+    content = [{"type": "input_text", "text": "Open the turn"}]
+    openers.submit("session", "delivery", {"content": content, "user_authored": True})
+    openers.observe(
+        "session",
+        "native_receipt",
+        {
+            "content": content,
+            "response_id": "native-first",
+            "persisted_item_id": "a" * 32,
+        },
+    )
+    openers.observe(
+        "session", "native_status", {"status": "running", "response_id": "native-first"}
+    )
+    openers.observe("session", "native_status_pending", {"status": "running"})
+    waiting = asyncio.create_task(openers.context("session", timeout_s=1))
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    openers.observe("session", "native_status", {"status": "running", "response_id": response_id})
+    context = await waiting
+    if response_id == "native-first":
+        assert context is not None and context.response_id == response_id
+        assert context.opening_item_id == "a" * 32
+    else:
+        assert context is None
+        assert await openers.context("session") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pane_first", "person"), [(False, False), (False, True), (True, True)])
+async def test_native_opener_never_adopts_a_live_pane_turn(pane_first, person):
     openers = NativeTurnOpeners()
     if pane_first:
         openers.pane_status("session", "running")
     content = [{"type": "input_text", "text": "Open the submitted turn"}]
-    openers.submit("session", "delivery", {"content": content, "user_authored": True})
+    openers.submit(
+        "session", "delivery", {"content": content, **({"user_authored": True} if person else {})}
+    )
     response_id = openers.pane_status("session", "running")
     receipt = {"content": content, "response_id": response_id, "persisted_item_id": "a" * 32}
-    assert bool(openers.receipt_headers("session", receipt)) is not pane_first
-    openers.observe("session", "native_receipt", receipt)
+    assert bool(openers.receipt_headers("session", receipt)) is (person and not pane_first)
+    openers.observe(
+        "session", "native_receipt" if person else "native_receipt_unverified", receipt
+    )
     context = await openers.context("session")
-    assert (context is None) is pane_first
+    assert (context is not None) is (person and not pane_first)
     openers.pane_status("session", "idle")
     assert openers.pane_status("session", "running") != response_id
     assert await openers.context("session") is None
@@ -125,7 +161,7 @@ async def test_native_opener_keeps_a_stop_that_arrives_before_the_opening_receip
     opening = [{"type": "input_text", "text": "Open the turn"}]
     following = [{"type": "input_text", "text": "Next person's turn"}]
     boundary = {"path": "transcript.jsonl", "anchor": 20}
-    openers.submit("session", "delivery-first", {"content": opening})
+    openers.submit("session", "delivery-first", {"content": opening, "user_authored": True})
     if stop_before_receipt:
         openers.observe("session", "claude_boundary", boundary)
         openers.observe("session", "native_status", {"status": "idle", "turn_completed": True})
@@ -142,7 +178,7 @@ async def test_native_opener_keeps_a_stop_that_arrives_before_the_opening_receip
     )
     if not stop_before_receipt:
         openers.observe("session", "claude_boundary", boundary)
-    openers.submit("session", "delivery-next", {"content": following})
+    openers.submit("session", "delivery-next", {"content": following, "user_authored": True})
     receipt = {
         "content": following,
         "persisted_item_id": "b" * 32,

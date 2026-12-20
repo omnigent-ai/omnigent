@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 from sqlalchemy import delete
+from starlette.datastructures import Headers
 
 from omnigent.db.db_models import SqlConversationItem, current_workspace_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
@@ -616,6 +617,128 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["notification", "legacy-factory-delivery"])
+async def test_sdk_notification_keeps_the_opening_sender(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    legacy: bool,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    session_id, _ = _session_of(agent)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.update_conversation(session_id, harness_override="claude-sdk")
+    conversation = store.get_conversation(session_id)
+    assert conversation is not None
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, session_id, LEVEL_EDIT)
+    app = client._transport.app
+    app.state.tunnel_registry = {conversation.runner_id: object()}
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    delivered = asyncio.Event()
+    async with httpx.AsyncClient(
+        base_url="http://runner.example.com",
+        transport=httpx.MockTransport(lambda request: httpx.Response(202, json={"queued": True})),
+    ) as runner:
+
+        async def dispatch(
+            context: StartupInputContext, target_id: str, event: SessionEventInput
+        ) -> dict[str, Any]:
+            result = await _dispatch_session_event_to_runner_impl(
+                target_id,
+                conversation,
+                event,
+                store,
+                runner,
+                agent_name=None,
+                file_store=None,
+                artifact_store=None,
+                created_by=context.user_id,
+                user_authored=context.user_authored,
+                startup_input=context,
+            )
+            delivered.set()
+            return {"item_id": result.item_id}
+
+        inputs.dispatch = dispatch
+        try:
+            await inputs.enqueue(
+                session_id,
+                SessionEventInput(**_message("Open the turn")),
+                user_id=BOB,
+                headers=Headers(),
+                first=False,
+            )
+            assert await inputs.deliver_pending(app, session_id)
+            await asyncio.wait_for(delivered.wait(), 10)
+            await poll_until_async(lambda: not inputs._drains, timeout_s=10)
+            await _deliver_runner_events(
+                store,
+                session_id,
+                [
+                    {
+                        "type": "session.status",
+                        "status": "running",
+                        "response_id": "sdk-turn",
+                    }
+                ],
+            )
+            delivered.clear()
+            if legacy:
+                saved = await inputs.enqueue(
+                    session_id,
+                    SessionEventInput(**_message("Another person's notification")),
+                    user_id=ALICE,
+                    headers=Headers(),
+                    first=False,
+                    factory_delivery=True,
+                )
+                with store._conv_session("test_setup") as session:
+                    row = session.get(
+                        SqlConversationItem,
+                        (
+                            current_workspace_id(),
+                            session_id,
+                            saved.id,
+                            saved.created_at,
+                        ),
+                    )
+                    assert row is not None
+                    data = json.loads(row.data)
+                    data["startup_options"] = {"factory_delivery": True}
+                    row.data = json.dumps(data)
+                assert store.get_item(session_id, saved.id).data.startup_options.user_authored
+                assert await inputs.deliver_pending(app, session_id)
+            else:
+                assert (
+                    await deliver_turn_result(
+                        app,
+                        inputs,
+                        conversation,
+                        "Another person's notification",
+                        user_id=ALICE,
+                        stable_id=uuid.uuid4().hex,
+                        factory_delivery=True,
+                    )
+                    == "delivering"
+                )
+            await asyncio.wait_for(delivered.wait(), 10)
+            failed, ticket = await _call(
+                client, agent, "ticket_create", title="Attributed SDK write"
+            )
+            assert not failed, ticket
+            failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
+            assert not failed and events["data"][0]["user_id"] == BOB, events
+        finally:
+            await inputs.shutdown()
+            _relinquish_session_live_state(session_id)
+            _publish_status(session_id, "idle", persist_live_status=False)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
 async def test_native_factory_writes_keep_the_opening_sender(
     client_for: Any,  # noqa: F811
@@ -874,7 +997,6 @@ async def test_native_factory_writes_keep_the_opening_sender(
                     client, agent, "ticket_events", ticket_id=notification["id"]
                 )
                 assert not failed and events["data"][0]["user_id"] == ALICE, events
-                assert tool_headers[-1] == {}
                 await status("running", "second")
                 assert _session_response_opener_cache.get(session_id) is None
                 active_response = _session_active_response_cache[session_id]

@@ -68,7 +68,7 @@ class NativeTurnOpeners:
         submitted = _OpeningInput(
             copy.deepcopy(content),
             response_id,
-            user_authored=body.get("user_authored", True) is True,
+            user_authored=body.get("user_authored", False) is True,
         )
         self._submitted.setdefault(session_id, deque(maxlen=16)).append(submitted)
         current = self._turns.get(session_id)

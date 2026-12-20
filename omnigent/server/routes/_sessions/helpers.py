@@ -6040,8 +6040,8 @@ def _publish_status(
     native_opener = _session_native_response_opener_cache.get(session_id)
     if status in ("running", "waiting"):
         native_status = failure_origin in {"external_session_status", "relayed_runner_status"}
-        if native_status and response_id:
-            if native_opener is None or native_opener[0] != response_id:
+        if native_status and response_id and native_opener is not None:
+            if native_opener[0] != response_id:
                 native_opener = (response_id, None)
             _session_native_response_opener_cache[session_id] = native_opener
         if native_opener is not None and (

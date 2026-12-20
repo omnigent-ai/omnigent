@@ -9430,12 +9430,19 @@ def _runner_reject_detail(response: httpx.Response) -> str:
 
 
 async def _record_turn_actor(
-    conversation_store: ConversationStore, session_id: str, created_by: str | None
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    created_by: str | None,
+    *,
+    user_authored: bool,
 ) -> None:
-    """Record the trusted author before forwarding; system inputs leave it alone."""
-    if created_by is not None:
+    """Record person inputs, and non-person senders only while no turn is live."""
+    if created_by is not None and (
+        user_authored
+        or _session_status_cache.get(conv.id, conv.live_status) not in _MID_TURN_STATUSES
+    ):
         await asyncio.to_thread(
-            conversation_store.set_labels, session_id, {_TURN_ACTOR_LABEL: created_by}
+            conversation_store.set_labels, conv.id, {_TURN_ACTOR_LABEL: created_by}
         )
 
 
@@ -9454,6 +9461,7 @@ async def _forward_event_to_runner(
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
     sender_context: bool = False,
+    user_authored: bool = True,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9615,18 +9623,9 @@ async def _forward_event_to_runner(
         caller_user_id = RESERVED_USER_LOCAL
     if caller_user_id is not None:
         runner_body["caller_user_id"] = caller_user_id
-    # Persist the turn-initiating actor so /policies/evaluate and MCP
-    # tools/call can read it back on any server replica.  Skip system-driven
-    # forwards (sub-agent results, parent-wake carry created_by=None) — they
-    # must not stomp the in-flight turn's actor.
-    # Known gap: a queued message from user B can overwrite this label while
-    # user A's turn is still executing tool calls on a shared session.  The
-    # runner's _active_turns guard prevents two turns from running on the same
-    # session concurrently, but the label is written at server-forward time
-    # (before the runner queues the message), not at runner-turn-start time.
-    # For the common case (sequential users or single-user sessions) this is
-    # correct; strictly concurrent shared-session use is an accepted gap.
-    await _record_turn_actor(conversation_store, session_id, created_by)
+    # Queued person inputs can still change the fallback label before acceptance;
+    # verified opener proof takes precedence over it while the previous turn runs.
+    await _record_turn_actor(conversation_store, conv, created_by, user_authored=user_authored)
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
     # merges these into the harness tool list (_merge_request_client_tools).
@@ -10798,13 +10797,14 @@ async def _dispatch_session_event_to_runner_impl(
                 and conv.project_id is not None
                 and factory.may_be_enabled()
                 and await asyncio.to_thread(factory.session_events_open, conv.project_id)
-                and (
-                    user_authored
-                    or _session_status_cache.get(session_id, conv.live_status)
-                    not in _MID_TURN_STATUSES
-                )
             ):
-                await _record_turn_actor(conversation_store, session_id, created_by)
+                # Only Factory native dispatch opts into status-owned response tracking.
+                _session_native_response_opener_cache.setdefault(
+                    session_id, (_session_active_response_cache.get(session_id, ""), None)
+                )
+                await _record_turn_actor(
+                    conversation_store, conv, created_by, user_authored=user_authored
+                )
                 if pending_id is not None and startup_input is None and user_authored:
                     pending_inputs.mark_opener_eligible(session_id, pending_id)
             if pending_id is not None:
@@ -10923,6 +10923,7 @@ async def _dispatch_session_event_to_runner_impl(
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         sender_context=sender_context,
+        user_authored=user_authored and (startup_input is None or startup_input.user_authored),
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

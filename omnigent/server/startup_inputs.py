@@ -1734,7 +1734,12 @@ class ManagedStartupInputs:
                 factory_source_session_id=options.factory_source_session_id if options else None,
                 user_authored=not (
                     options
-                    and (not options.user_authored or options.automatic or options.scheduled_run)
+                    and (
+                        not options.user_authored
+                        or options.factory_delivery
+                        or options.automatic
+                        or options.scheduled_run
+                    )
                 ),
             )
             event = SessionEventInput(
