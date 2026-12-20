@@ -36,3 +36,9 @@ class FakeChromeBrowserViewer:
 
     def of_type(self, kind: str) -> list[dict[str, Any]]:
         return [message for message in self.messages if message["type"] == kind]
+
+
+def decode_viewer_frame(frame: bytes) -> tuple[dict[str, Any], bytes]:
+    """Split a binary frame the bridge sent into its JSON header and JPEG."""
+    header_length = int.from_bytes(frame[:4], "big")
+    return json.loads(frame[4 : 4 + header_length]), frame[4 + header_length :]

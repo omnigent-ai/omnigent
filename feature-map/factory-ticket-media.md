@@ -13,13 +13,19 @@ The ticket's activity shows it as an external link; each create still files a ne
   the mounted board (`ticket=new`). Expand, restore, close and phone layouts use
   the existing ticket layout. Files and Summary URL state remains available on close.
 - `media-editors`: Creation, description edits and comments accept picked, pasted
-  or dropped images and supported videos. Uploads use the existing Factory file
-  routes and size caps. Uploaded references live in the existing text drafts;
-  pending selections can be cancelled and failed selections retried or removed
-  across panel navigation. Cancelled late responses never insert a draft link.
+  or dropped images, supported videos and Markdown or plain-text files. Uploads use
+  the existing Factory file routes and size caps. Images and videos insert inline
+  media references; text files insert a link named after the file, which opens the
+  shared file viewer and is not inlined. Draft file chips open that viewer, and so do
+  posted text-file links in descriptions and comments. Text files are capped at 10 MB
+  in the picker, as on the server. Uploaded references live in the existing
+  text drafts; pending selections can be cancelled and failed selections retried or
+  removed across panel navigation. Cancelled late responses never insert a draft link.
 - `authenticated-previews`: Ticket Markdown and draft previews resolve only this
   project's Factory files. Metadata and content reads retain project permissions;
   image decoding uses the existing safe image loader and video uses controls.
+- `agent-images`: Agents attach workspace PNG, JPEG, GIF or WebP images to a ticket.
+  The server checks the bytes, and the agent's image output previews inline on the ticket.
 - `recovery`: Pending or failed uploads block submission, including command-enter.
   Save failures preserve text and media links. Retrying a save does not reupload
   media or create an extra ticket. Removing a reference does not delete a file
@@ -32,22 +38,39 @@ The ticket's activity shows it as an external link; each create still files a ne
 
 Open a Factory project as an Editor and choose New ticket from the header or an
 empty stage lane. Add a title, description
-and media, then Create ticket. On an existing ticket, choose the title or its pencil
-in the ticket body to edit its title, or choose Edit description. The title in the
-compact top bar is read-only. The title pencil focuses the Title input; Escape
-cancels idle edits and returns focus to that title button. You can also use the
-comment composer. Viewers can read existing media but cannot upload or edit.
-Videos also open from the project's Files view using its existing file viewer.
+and media, then Create ticket. On an existing ticket, choose the pencil beside the
+title in the ticket body to edit it in place, with ✓ and ✕ at the field's end.
+Leaving the field or pressing Enter saves; Escape or ✕ cancels, and focus returns to
+the pencil. Choose Edit description to edit the description. The title in the
+compact top bar is read-only. You can also use the comment composer. Viewers can read existing media but cannot upload or edit.
+Uploaded files also open in the shared viewer from the project's Files view or a
+ticket's Attachments section. Its hosted URL uses `?artifact=<file-id>` and retains
+`ticket=<ticket-id>` for a ticket upload. In the viewer, File actions → Copy link
+to file copies that URL, and Open in new tab opens the hosted viewer in a new
+browser tab.
+
+Agents use `sys_files_upload` with a workspace-relative `path`, `factory_project_id`
+and `factory_ticket_id` together. The upload uses the versioned image route,
+`POST /v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1`, and returns
+a file ID, URL and image Markdown for a description or comment. Uploading alone
+records the image as a ticket output.
+An agent's non-image file output or saved link shows in the ticket's activity as a
+row named by its title, or its filename, that opens the file in the shared viewer.
 
 ### Completed-ticket final update
 
 From the project's Board, select a completed ticket's card to open its panel.
 When the board groups end stages in a folded **Finished** strip, open that strip
 first. Alternatively, open the direct link,
-`/projects/<project-name>?ticket=<ticket-id>`. Board search results, related-ticket
+`/projects/<project-name>?ticket=<ticket-id>`, or a ticket's short link,
+`/projects/<project-id>/T-<number>`. A short link finds the ticket by its number in
+that project, then opens the same panel; an unknown number, a ticket you can't read
+or a server without Factory shows a not-found page. **Copy link** copies the short
+link, and the number button copies `T-<number>` as a rich-text link to it; a ticket
+without a number still copies the direct link. Board search results, related-ticket
 links, ticket links in Files and ticket links in Factory chat cards (router
-activity, and comments routed to a role or relayed in review) open the same
-panel. Chat card links retain the project ID so projects with the same
+activity, comments routed to a role or relayed in review, and a ticket handed
+to the Reviewer as **Ready for review**) open the same panel. Chat card links retain the project ID so projects with the same
 name open the correct board and ticket. For a completed ticket,
 each entry point shows the latest final update directly below the description.
 It includes the full Markdown, timestamp and authenticated project
@@ -79,6 +102,8 @@ videos under 50 MB. Reuse the existing project's ticket when verifying edits.
   Markdown references, including code literals and project boundaries.
 - `tests/server/routes/test_factory_file_routes.py`: Existing upload validation
   and attachment scenarios cover bounded video, permission checks and safe download headers.
+- `tests/server/routes/test_factory_agent_images.py`: Agent workspace uploads cover
+  detected image types, ticket outputs, permissions and refusal on older servers.
 - Real server: attach an image and a short video in the inline panel, save it,
   edit the description and comment with media; reload and verify both previews.
 
@@ -130,3 +155,5 @@ create a ticket. Failed local selections survive panel navigation in the same
 window/query client; after a full reload they must be selected again. Completed
 uploads remain recoverable as saved draft links. Shared chat upload policy and
 Factory activation are unchanged.
+Older servers without the versioned image route refuse agent image uploads; the
+tool does not fall back to a session upload or the ordinary attachment route.

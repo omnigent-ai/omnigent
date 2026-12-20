@@ -297,12 +297,14 @@ def _run_hooks(
 def _spawn_permission_request_hook(
     settings: dict[str, Any], payload: str, *, cwd: Path, env: dict[str, str]
 ) -> subprocess.Popen[bytes]:
-    """Start the ``PermissionRequest`` hook exactly as Claude does: one process,
-    payload on stdin, left running while the user decides."""
+    """Start the ``PermissionRequest`` hook exactly as Claude does: a shell
+    running the command from the settings, payload on stdin, left running
+    while the user decides. The shell stays: the command can begin with
+    ``PATH=...; export PATH;`` prefixes, which ``exec`` cannot wrap."""
     commands = _matching_hook_commands(settings, "PermissionRequest", "EnterWorktree")
     assert len(commands) == 1, f"expected one PermissionRequest hook, got {commands}"
     proc = subprocess.Popen(
-        ["/bin/sh", "-c", f"exec {commands[0][0]}"],
+        ["/bin/sh", "-c", commands[0][0]],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

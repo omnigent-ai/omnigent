@@ -1,3 +1,6 @@
+import { useQuery } from "@tanstack/react-query";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
 import { useCallback, useEffect, type KeyboardEvent, type ReactNode } from "react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -39,7 +42,15 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 export function ProjectHomePage() {
   const { projectName = "" } = useParams<{ projectName: string }>();
   const isMobile = useIsMobileViewport();
-  const { projectId, canCreateSession } = useFactoryProject(projectName);
+  const { projectId, canCreateSession, permissionLevel, owner } = useFactoryProject(projectName);
+  // Share the open project's display record with navigation, including its owner.
+  useQuery({
+    queryKey: projectByIdKey(projectId),
+    queryFn: () => getProject(projectId!),
+    enabled: projectId !== null && !owner,
+    staleTime: 30_000,
+    retry: false,
+  });
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -108,6 +119,7 @@ export function ProjectHomePage() {
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      <ProjectFileViewerHost projectId={projectId} level={permissionLevel} />
       {/* Only the lanes and the panel scroll; the page stays put. */}
       <PageScroll
         className="overflow-hidden"

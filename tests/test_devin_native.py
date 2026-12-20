@@ -604,7 +604,7 @@ class TestAgentInstructionsPreamble:
 
 
 class TestLaunchArgs:
-    """Omnigent owns resume, workspace trust and the transcript export."""
+    """Omnigent owns resume and the transcript export."""
 
     def test_missing_cli_still_rejects_launch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from omnigent.harnesses.devin_native import main as devin_native
@@ -635,11 +635,17 @@ class TestLaunchArgs:
             "/b/transcript.atif.json",
         ]
 
-    def test_disables_workspace_trust_prompt(self) -> None:
-        # An un-dismissable trust prompt would wedge the runner-owned pane.
+    def test_respects_workspace_trust_by_default(self) -> None:
         args = self._args()
         assert "--respect-workspace-trust" in args
-        assert args[args.index("--respect-workspace-trust") + 1] == "false"
+        assert args[args.index("--respect-workspace-trust") + 1] == "true"
+
+    @pytest.mark.parametrize(
+        "passthrough",
+        [["--respect-workspace-trust", "false"], ["--respect-workspace-trust=false"]],
+    )
+    def test_explicit_workspace_trust_override(self, passthrough: list[str]) -> None:
+        assert self._args(passthrough=passthrough)[-len(passthrough) :] == passthrough
 
     def test_resume_and_model_and_mode(self) -> None:
         args = self._args(resume_id="fancy-spring", model="swe-2-high", permission_mode="smart")
@@ -1093,7 +1099,7 @@ class TestReservedLaunchArgs:
     def test_rejects_overriding_the_policy_gate_and_transcript(self) -> None:
         # --config carries the Omnigent hooks block: replacing it would disable
         # the PreToolUse policy gate. --export is where the forwarder reads.
-        for flag in ("--config", "--export", "--respect-workspace-trust"):
+        for flag in ("--config", "--export"):
             with pytest.raises(RuntimeError, match="Omnigent-owned"):
                 self._args([flag, "/tmp/other"])
 

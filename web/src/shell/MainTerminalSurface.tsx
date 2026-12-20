@@ -8,7 +8,7 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { MainTerminalView } from "./MainTerminalView";
 import { useMarkPanesViewFallback, usePanesView } from "./panesViewGate";
 import { PublishedTerminalView } from "./PublishedTerminalView";
-import { useFloatingPanesShown } from "./useFloatingPanes";
+import { useWideTabsSidebar } from "./useTabsSidebar";
 
 // The panes view loads only where it shows, so its code stays out of the session page's bundle
 // with workspace_sidebar_v2 off.
@@ -23,8 +23,7 @@ export interface MainTerminalSurfaceProps extends ComponentProps<typeof MainTerm
 
 export function MainTerminalSurface({ chatShown, splittable, ...props }: MainTerminalSurfaceProps) {
   const panesView = usePanesView();
-  // With floating panes the session's panes are cards on the sidebar's color.
-  const floatingPanes = useFloatingPanesShown();
+  const wideTabsSidebar = useWideTabsSidebar();
   if (panesView) {
     // Nothing shows while it loads, so no terminal attaches here before the panes take it. If
     // the panes view fails to render, the session keeps its chat and gets the Terminal view.
@@ -35,7 +34,11 @@ export function MainTerminalSurface({ chatShown, splittable, ...props }: MainTer
         fallback={<PanesViewFallback {...props} splittable={splittable} />}
       >
         <Suspense fallback={null}>
-          <SplitPanesMainView {...props} chatShown={chatShown} cards={floatingPanes} />
+          <SplitPanesMainView
+            {...props}
+            chatShown={chatShown}
+            removesEndedPanes={wideTabsSidebar}
+          />
         </Suspense>
       </RenderErrorBoundary>
     );

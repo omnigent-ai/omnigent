@@ -18,7 +18,7 @@ import { ProjectHomeTitle } from "./ProjectHomeHeader";
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
 
-const ownership = vi.hoisted(() => ({ owned: true }));
+const ownership = vi.hoisted(() => ({ owned: true, real: false }));
 const actions = vi.hoisted(() => ({
   openRename: () => undefined,
   openSettings: () => undefined,
@@ -33,28 +33,44 @@ vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
   useIsMobileViewport: () => false,
 }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "owner@example.com" }));
-vi.mock("@/hooks/useConversations", async (importOriginal) => ({
-  ...(await importOriginal<typeof ConversationsModule>()),
-  useProjects: () => ({
-    data: ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : [],
-    isPending: false,
-    isSuccess: true,
-  }),
-  useProjectConfig: () => ({ data: {} }),
-}));
+vi.mock("@/hooks/useConversations", async (importOriginal) => {
+  const actual = await importOriginal<typeof ConversationsModule>();
+  return {
+    ...actual,
+    // The refresh cases read the real hook against the stubbed HTTP list; the rest fake it.
+    useProjects: (...args: Parameters<typeof actual.useProjects>) =>
+      ownership.real
+        ? actual.useProjects(...args)
+        : {
+            data: ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : [],
+            isPending: false,
+            isSuccess: true,
+          },
+    useProjectConfig: () => ({ data: {} }),
+  };
+});
 vi.mock("@/components/ProjectIconPicker", () => ({ ProjectLandingIcon: () => null }));
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: () => ({ actions, dialogs: null }) }));
 vi.mock("@/spaces/ui/SpaceView", () => ({
   SpaceView: ({
     space,
     renderToolbar,
+    ticketsProject,
+    ticketsViewerId,
   }: {
     space: Space;
     renderToolbar: (commentsButton: React.ReactNode) => React.ReactNode;
+    ticketsProject?: { id: string; name: string };
+    ticketsViewerId?: string | null;
   }) => {
     const [draft, setDraft] = useState("");
     return (
-      <div data-testid="mock-space-view" data-space-id={space.id}>
+      <div
+        data-testid="mock-space-view"
+        data-space-id={space.id}
+        data-tickets-project={JSON.stringify(ticketsProject ?? null)}
+        data-tickets-viewer={JSON.stringify(ticketsViewerId ?? null)}
+      >
         <div role="toolbar">{renderToolbar(<button type="button">Comments</button>)}</div>
         <div>Space content for {space.name}</div>
         <input
@@ -126,7 +142,10 @@ function stubServer({
           board_readers: [],
           ...(omitHomeSpaceField ? {} : { home_space_id: state.homeSpaceId }),
         }
-      : {}),
+      : // A member's response carries the field too; only the owner condition keeps it quiet.
+        omitHomeSpaceField
+        ? {}
+        : { home_space_id: null }),
   });
 
   vi.stubGlobal(
@@ -142,6 +161,9 @@ function stubServer({
           data: ownership.owned ? [] : [{ id: PROJECT_ID, name: "Payments" }],
           next_cursor: null,
         });
+      }
+      if (url.pathname === "/v1/sessions/projects" && method === "GET") {
+        return Response.json(ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : []);
       }
       if (url.pathname === `${PROJECT}/factory` && method === "GET") {
         return Response.json(settings());
@@ -160,6 +182,10 @@ function stubServer({
       }
       if (url.pathname === `${PROJECT}/identities` && method === "GET") {
         return Response.json({ data: [], next_cursor: null });
+      }
+      // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
+      if (url.pathname === `${PROJECT}/factory/mandate-proposals` && method === "GET") {
+        return Response.json({ items: [], next_cursor: null });
       }
       if (url.pathname.endsWith("/spend") && method === "GET") {
         return Response.json({
@@ -241,6 +267,7 @@ function renderWithProviders(
 afterEach(() => {
   cleanup();
   ownership.owned = true;
+  ownership.real = false;
   vi.unstubAllGlobals();
 });
 
@@ -276,6 +303,104 @@ describe("Factory Home Space", () => {
     const view = await screen.findByTestId("mock-space-view");
     expect(view).toHaveAttribute("data-space-id", "overview_1");
     expect(within(view).getByText("Space content for Project Overview")).toBeInTheDocument();
+    // The Home space is bound to this project, so its tickets are readable to the space.
+    expect(view).toHaveAttribute(
+      "data-tickets-project",
+      JSON.stringify({ id: PROJECT_ID, name: "Payments" }),
+    );
+    // Ownership reads compare tickets with the viewer's own Factory id.
+    expect(view).toHaveAttribute("data-tickets-viewer", JSON.stringify("owner@example.com"));
+  });
+
+  it("shows the Home tab on an open page once the Lead links a space, with no reload", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    ownership.real = true;
+    try {
+      const server = stubServer({ homeSpaceId: null });
+      renderWithProviders(
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+      );
+      const nav = await screen.findByRole("navigation", { name: "Project views" });
+      expect(within(nav).queryByRole("link", { name: "Home" })).toBeNull();
+
+      // The Lead links the space from its own session; the page gets no event for it.
+      server.homeSpaceId = "overview_1";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      await waitFor(() =>
+        expect(
+          within(screen.getByRole("navigation", { name: "Project views" })).getByRole("link", {
+            name: "Home",
+          }),
+        ).toBeInTheDocument(),
+      );
+
+      // Once linked, the board's clock stops re-reading settings.
+      const settingsReads = () =>
+        server.requests.filter((r) => r.path === `${PROJECT}/factory` && r.method === "GET").length;
+      const linkedReads = settingsReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(95_000);
+      });
+      expect(settingsReads()).toBe(linkedReads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not re-read settings on the board's clock when Spaces are off, the viewer isn't the owner or the field is omitted", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    ownership.real = true;
+    const scenarios = [
+      {
+        spaces: false,
+        owned: true,
+        linked: null,
+        omit: false,
+        tabs: ["Board", "Summary", "Rules"],
+      },
+      {
+        spaces: true,
+        owned: false,
+        linked: null,
+        omit: false,
+        tabs: ["Board", "Summary", "Rules"],
+      },
+      { spaces: true, owned: true, linked: null, omit: true, tabs: ["Board", "Summary", "Rules"] },
+    ];
+    const check = async (scenario: (typeof scenarios)[number]) => {
+      ownership.owned = scenario.owned;
+      const server = stubServer({
+        homeSpaceId: scenario.linked,
+        omitHomeSpaceField: scenario.omit,
+      });
+      const { unmount } = renderWithProviders(
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+        { spaces: scenario.spaces },
+      );
+      const nav = await screen.findByRole("navigation", { name: "Project views" });
+      const settingsReads = () =>
+        server.requests.filter((r) => r.path === `${PROJECT}/factory` && r.method === "GET").length;
+      const before = settingsReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(65_000);
+      });
+      expect(settingsReads(), JSON.stringify(scenario)).toBe(before);
+      expect(
+        within(nav)
+          .getAllByRole("link")
+          .map((el) => el.textContent),
+      ).toEqual(scenario.tabs);
+      unmount();
+    };
+    try {
+      await check(scenarios[0]);
+      await check(scenarios[1]);
+      await check(scenarios[2]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("hides the Home tab when spaces is disabled or the viewer is not the owner", async () => {
@@ -311,6 +436,8 @@ describe("Factory Home Space", () => {
     const onUnlink = vi.fn();
     renderWithProviders(
       <FactoryProjectHomeSpace
+        projectId={PROJECT_ID}
+        projectName="Payments"
         spaceId="deleted_1"
         active
         onChangeSpace={onChangeSpace}
@@ -329,6 +456,8 @@ describe("Factory Home Space", () => {
     const server = stubServer({ homeSpaceId: "overview_1" });
     renderWithProviders(
       <FactoryProjectHomeSpace
+        projectId={PROJECT_ID}
+        projectName="Payments"
         spaceId="overview_1"
         active
         onChangeSpace={vi.fn()}

@@ -81,6 +81,7 @@ from omnigent.host.workspace_service import (
     start_workspace_socket,
 )
 from omnigent.host.workspace_tokens import mint_token
+from omnigent.runner import pull_request_metadata
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry, deliver_workspace_reply
 from omnigent.workspace_fs import WorkspaceReader, single_child_chain
@@ -1054,8 +1055,7 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
     # Only the server's route serves pull requests, and it lists only what the caller may
     # call; tests/host/test_workspace_api_pull_requests.py covers both.
     pull_requests = {name for name, method in WORKSPACE_METHODS.items() if method.pull_request}
-    # The pull request methods' own feature comes and goes with them.
-    pull_requests.add(WRITE_ACCOUNT_FEATURE)
+    pull_requests.update({WRITE_ACCOUNT_FEATURE, pull_request_metadata.CAPABILITY})
     listed = set(response.capabilities) - pull_requests
     assert listed ^ (_RG_METHODS - _WITH_RG) == {
         "ListDirectory",
@@ -1077,6 +1077,7 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
         "comparison.repository",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "ListRepositoryRefs",
         "ListBranchCommits",
         "branch_commits",

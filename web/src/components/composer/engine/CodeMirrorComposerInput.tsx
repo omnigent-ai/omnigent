@@ -61,6 +61,7 @@ import type {
   ComposerTokenAt,
 } from "./composerInput";
 import { killStops, readlineKeys } from "./codeMirrorReadline";
+import { byWordBinding } from "./codeMirrorWords";
 
 /** What the editor takes from the app, handed in by the loader. */
 export interface CodeMirrorComposerEnvironment {
@@ -496,11 +497,11 @@ function bindsControlOption(binding: KeyBinding): boolean {
  * CodeMirror's editing keys, minus two kinds. Enter would insert a newline before the composer
  * decides to send; an unclaimed Enter still inserts one through the browser's own input
  * handling. And no Control+Option chord, such as the macOS Emacs keymap's ⌃⌥H, is claimed.
+ * The word keys stop at word boundaries inside Chinese and Japanese text.
  */
-export const COMPOSER_EDITING_KEYMAP: readonly KeyBinding[] = [
-  ...historyKeymap,
-  ...standardKeymap,
-].filter((binding) => binding.key !== "Enter" && !bindsControlOption(binding));
+export const COMPOSER_EDITING_KEYMAP: readonly KeyBinding[] = [...historyKeymap, ...standardKeymap]
+  .filter((binding) => binding.key !== "Enter" && !bindsControlOption(binding))
+  .map(byWordBinding);
 
 /** Find, next and previous. Not Mod-d or Mod-Shift-l, which select occurrences. */
 export const COMPOSER_SEARCH_KEYMAP: readonly KeyBinding[] = searchKeymap.filter((binding) =>
@@ -532,7 +533,9 @@ function theme(heightMode: ComposerInputHeightMode): Extension {
     ".cm-content": { padding: "0", caretColor: "currentColor", minHeight: "1lh" },
     ".cm-content:focus-visible": { outline: "none" },
     ".cm-line": { padding: "0" },
-    ".cm-placeholder": { color: "var(--muted-foreground)" },
+    // Beside an inline-block or an image the caret is as tall as the line, not as its text.
+    ".cm-placeholder": { color: "var(--muted-foreground)", display: "inline" },
+    ".cm-widgetBuffer:has(+ .cm-placeholder)": { display: "none" },
     // The default panel is a light grey box; this one reads as part of the composer.
     ".cm-panels": { backgroundColor: "transparent", color: "inherit" },
   });

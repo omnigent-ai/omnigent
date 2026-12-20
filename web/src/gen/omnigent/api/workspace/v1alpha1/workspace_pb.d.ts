@@ -766,7 +766,8 @@ export declare type ComparisonUnavailable = Message<"omnigent.api.workspace.v1al
   shallow: boolean;
 
   /**
-   * For GIT_FAILED: Git's last error line, or the signal that stopped it.
+   * For GIT_FAILED: the command and exit code, a known problem, or the signal
+   * that stopped it. Git's output is included only when verbose errors are enabled.
    *
    * @generated from field: string detail = 4;
    */
@@ -1352,6 +1353,154 @@ export declare type ReadBaseFileResponse = Message<"omnigent.api.workspace.v1alp
 export declare const ReadBaseFileResponseSchema: GenMessage<ReadBaseFileResponse>;
 
 /**
+ * The patch between `base` and `head`, as `git diff` writes it, for the files a
+ * listing of those two commits names beneath the folder. INVALID_ARGUMENT for a
+ * malformed name, path or cursor; NOT_FOUND when the clone lacks either commit;
+ * FAILED_PRECONDITION when a snapshot head is no longer kept, so the client lists
+ * the comparison again.
+ *
+ * @generated from message omnigent.api.workspace.v1alpha1.ReadComparisonPatchRequest
+ */
+export declare type ReadComparisonPatchRequest = Message<"omnigent.api.workspace.v1alpha1.ReadComparisonPatchRequest"> & {
+  /**
+   * As ReadBaseFileRequest's `repository`. Paths are relative to that folder.
+   *
+   * @generated from field: string repository = 1;
+   */
+  repository: string;
+
+  /**
+   * Full commit names, e.g. a WorkingCopyBase's `base`, and its `snapshot.commit`
+   * or committed `head`.
+   *
+   * @generated from field: string base = 2;
+   */
+  base: string;
+
+  /**
+   * @generated from field: string head = 3;
+   */
+  head: string;
+
+  /**
+   * Only these of the comparison's files, at most 1,000; empty for all of them.
+   *
+   * @generated from field: repeated string paths = 4;
+   */
+  paths: string[];
+
+  /**
+   * A page's `next_start_after`: the files after it.
+   *
+   * @generated from field: string start_after = 5;
+   */
+  startAfter: string;
+
+  /**
+   * Ignore whitespace when comparing lines, as `git diff -w`.
+   *
+   * @generated from field: bool ignore_whitespace = 6;
+   */
+  ignoreWhitespace: boolean;
+
+  /**
+   * Patch bytes a page holds at most; 0 means the server's limit. Larger values
+   * are lowered to it. A page always holds at least one file.
+   *
+   * @generated from field: uint64 maximum_bytes = 7;
+   */
+  maximumBytes: bigint;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.ReadComparisonPatchRequest.
+ * Use `create(ReadComparisonPatchRequestSchema)` to create a new message.
+ */
+export declare const ReadComparisonPatchRequestSchema: GenMessage<ReadComparisonPatchRequest>;
+
+/**
+ * Each file in order, then one `page`.
+ *
+ * @generated from message omnigent.api.workspace.v1alpha1.ReadComparisonPatchResponse
+ */
+export declare type ReadComparisonPatchResponse = Message<"omnigent.api.workspace.v1alpha1.ReadComparisonPatchResponse"> & {
+  /**
+   * @generated from oneof omnigent.api.workspace.v1alpha1.ReadComparisonPatchResponse.part
+   */
+  part: {
+    /**
+     * @generated from field: omnigent.api.workspace.v1alpha1.FilePatch file = 1;
+     */
+    value: FilePatch;
+    case: "file";
+  } | {
+    /**
+     * @generated from field: omnigent.api.workspace.v1alpha1.PatchPage page = 2;
+     */
+    value: PatchPage;
+    case: "page";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.ReadComparisonPatchResponse.
+ * Use `create(ReadComparisonPatchResponseSchema)` to create a new message.
+ */
+export declare const ReadComparisonPatchResponseSchema: GenMessage<ReadComparisonPatchResponse>;
+
+/**
+ * @generated from message omnigent.api.workspace.v1alpha1.FilePatch
+ */
+export declare type FilePatch = Message<"omnigent.api.workspace.v1alpha1.FilePatch"> & {
+  /**
+   * As the listing names it.
+   *
+   * @generated from field: string path = 1;
+   */
+  path: string;
+
+  /**
+   * The file's `diff --git` block, or two for a type change. Empty when Git
+   * shows no change for it, e.g. one in whitespace alone with `ignore_whitespace`.
+   *
+   * @generated from field: bytes patch = 2;
+   */
+  patch: Uint8Array;
+
+  /**
+   * None is sent: its patch is over the server's limit for one file, or one of
+   * its blobs is over ReadBaseFile's read limit and Git isn't asked for it.
+   *
+   * @generated from field: bool too_large = 3;
+   */
+  tooLarge: boolean;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.FilePatch.
+ * Use `create(FilePatchSchema)` to create a new message.
+ */
+export declare const FilePatchSchema: GenMessage<FilePatch>;
+
+/**
+ * @generated from message omnigent.api.workspace.v1alpha1.PatchPage
+ */
+export declare type PatchPage = Message<"omnigent.api.workspace.v1alpha1.PatchPage"> & {
+  /**
+   * Set when files remain: ask again with it as `start_after`.
+   *
+   * @generated from field: string next_start_after = 1;
+   */
+  nextStartAfter: string;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.PatchPage.
+ * Use `create(PatchPageSchema)` to create a new message.
+ */
+export declare const PatchPageSchema: GenMessage<PatchPage>;
+
+/**
  * FAILED_PRECONDITION when the path isn't a symlink.
  *
  * @generated from message omnigent.api.workspace.v1alpha1.ReadLinkTextRequest
@@ -1757,6 +1906,14 @@ export declare type GetPullRequestRequest = Message<"omnigent.api.workspace.v1al
    * @generated from field: string pr_url = 1;
    */
   prUrl: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 2;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2390,6 +2547,14 @@ export declare type UpdatePullRequestDetailsRequest = Message<"omnigent.api.work
    * @generated from field: optional string body = 3;
    */
   body?: string | undefined;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2432,6 +2597,14 @@ export declare type UpdateLabelsRequest = Message<"omnigent.api.workspace.v1alph
    * @generated from field: repeated string remove = 3;
    */
   remove: string[];
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2497,6 +2670,14 @@ export declare type UpdateReviewersRequest = Message<"omnigent.api.workspace.v1a
    * @generated from field: repeated omnigent.api.workspace.v1alpha1.Reviewer remove = 3;
    */
   remove: Reviewer[];
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2592,6 +2773,14 @@ export declare type MergePullRequestRequest = Message<"omnigent.api.workspace.v1
    * @generated from field: string expected_head_oid = 3;
    */
   expectedHeadOid: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2641,6 +2830,14 @@ export declare type MergePullRequestAsAccountRequest = Message<"omnigent.api.wor
    * @generated from field: string account = 4;
    */
   account: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 5;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2705,6 +2902,14 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
    * @generated from field: repeated string pr_urls = 1;
    */
   prUrls: string[];
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 2;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -3374,6 +3579,14 @@ export declare type SetPullRequestStateRequest = Message<"omnigent.api.workspace
    * @generated from field: string state = 2;
    */
   state: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 3;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -3413,6 +3626,14 @@ export declare type SetPullRequestDraftRequest = Message<"omnigent.api.workspace
    * @generated from field: bool draft = 2;
    */
   draft: boolean;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 3;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -4902,6 +5123,18 @@ export declare const WorkspaceService: GenService<{
     methodKind: "server_streaming";
     input: typeof ReadBaseFileRequestSchema;
     output: typeof ReadBaseFileResponseSchema;
+  },
+  /**
+   * Streams the patch between two commits of a comparison, one file at a time, in
+   * pages: the files ListWorkingCopyChanges lists for them, beneath the same folder.
+   * A working-copy comparison's head is its snapshot commit.
+   *
+   * @generated from rpc omnigent.api.workspace.v1alpha1.WorkspaceService.ReadComparisonPatch
+   */
+  readComparisonPatch: {
+    methodKind: "server_streaming";
+    input: typeof ReadComparisonPatchRequestSchema;
+    output: typeof ReadComparisonPatchResponseSchema;
   },
   /**
    * Captures the working copy as a snapshot, or joins the capture already

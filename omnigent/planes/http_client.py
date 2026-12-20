@@ -112,7 +112,7 @@ class HttpTurnDelivery(_HttpPlaneClient):
                             _logger.error("Invalid turn-delivery acknowledgement")
                             return None
                         return True
-                    if response.status_code in (404, 409, 422):
+                    if response.status_code in (404, 409, 422, 429):
                         major, separator, minor = response.headers.get(
                             PLANE_API_HEADER, ""
                         ).partition(".")
@@ -126,14 +126,31 @@ class HttpTurnDelivery(_HttpPlaneClient):
                             error = PlaneError.model_validate(response.json())
                         except (ValueError, ValidationError):
                             return None
-                        expected = {404: "gone", 409: "conflict", 422: "invalid"}[
+                        expected = {404: "gone", 409: "conflict", 422: "invalid", 429: "capacity"}[
                             response.status_code
                         ]
                         if error.code != expected:
                             return None
+                        if response.status_code == 429:
+                            from omnigent.stores.factory_delivery import (
+                                RECEIPT_MAX_AGE,
+                                FactoryDeliveryDeferred,
+                            )
+
+                            if error.retry_after is not None:
+                                raise FactoryDeliveryDeferred(
+                                    max(0, min(error.retry_after, RECEIPT_MAX_AGE))
+                                )
+                            return None
+                        if response.status_code == 409:
+                            return True
                         if response.status_code == 422:
                             _logger.error("Turn delivery request was refused as invalid")
-                        return response.status_code == 409
+                        return (
+                            False
+                            if response.status_code == 404 or error.delivery_refused
+                            else None
+                        )
                     if response.status_code == 503 and attempt == 0:
                         continue
                     return None
@@ -223,7 +240,9 @@ class HttpRoleSessions(_HttpPlaneClient):
             request = request.model_copy(update={"authority": RoleSessionAuthority.capture()})
         slice_key = request.fields.get("host_id")
         headers = {OMNIGENT_SLICE_KEY_HEADER: slice_key} if isinstance(slice_key, str) else {}
-        delegated = request.starter_authority is not None or request.started_by is not None
+        delegated = request.starter_authority is not None or (
+            request.started_by is not None and request.identity_source is None
+        )
         path = DELEGATED_ROLE_SESSION_PATH if delegated else ROLE_SESSION_PATH
         try:
             async with asyncio.timeout(self._timeout):
@@ -244,6 +263,7 @@ class HttpRoleSessions(_HttpPlaneClient):
                                         "browser_agent_tools",
                                         "started_by",
                                         "starter_authority",
+                                        "stopped_session_id",
                                     )
                                     if getattr(request, field) is None
                                 }
