@@ -571,6 +571,33 @@ function observeLanePages() {
   };
 }
 
+function observeLaneResizes() {
+  const observers = new Map<object, { root?: Element; resize: () => void }>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(callback: ResizeObserverCallback) {
+        observers.set(this, {
+          resize: () => callback([], this as unknown as ResizeObserver),
+        });
+      }
+      observe(root: Element) {
+        observers.get(this)!.root = root;
+      }
+      disconnect() {
+        observers.delete(this);
+      }
+    },
+  );
+  return async (root: HTMLElement) => {
+    await act(async () => {
+      for (const observer of [...observers.values()]) {
+        if (observer.root === root) observer.resize();
+      }
+    });
+  };
+}
+
 beforeEach(async () => {
   vi.stubGlobal(
     "fetch",
@@ -9720,10 +9747,13 @@ describe("Factory board retained state", () => {
       identity.owner = "owner@example.com";
       mockProjectFolderMenu();
       const approachEnd = observeLanePages();
+      const resizeLane = observeLaneResizes();
       let nextPageUnavailable = true;
       let releasePage: (() => void) | undefined;
       let holdPage = true;
       let releaseManualPage: (() => void) | undefined;
+      let holdRefresh = false;
+      let releaseRefresh: (() => void) | undefined;
       const recorded = serve({
         owned: true,
         level: LEVEL_MANAGE,
@@ -9775,6 +9805,12 @@ describe("Factory board retained state", () => {
                     : "lane-next",
               },
             ];
+            if (!more && holdRefresh) {
+              holdRefresh = false;
+              return new Promise((resolve) => {
+                releaseRefresh = () => resolve(reply);
+              });
+            }
             if (last && !filtered) {
               return new Promise((resolve) => {
                 releaseManualPage = () => resolve(reply);
@@ -9835,7 +9871,19 @@ describe("Factory board retained state", () => {
       await approachEnd(scrollBox, false);
       expect(pageRequests()).toHaveLength(1);
       nextPageUnavailable = false;
+      holdRefresh = true;
+      let refresh: Promise<void> | undefined;
+      act(() => {
+        refresh = client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+      });
+      await waitFor(() => expect(releaseRefresh).toBeDefined());
       fireEvent.click(within(lane).getByRole("button", { name: "Try again" }));
+      expect(within(lane).getByRole("alert")).toHaveTextContent("Couldn’t load more tickets.");
+      expect(pageRequests()).toHaveLength(1);
+      await act(async () => {
+        releaseRefresh!();
+        await refresh;
+      });
       expect(await within(lane).findByRole("link", { name: /Second card/ })).toHaveTextContent(
         "Unread",
       );
@@ -9881,7 +9929,7 @@ describe("Factory board retained state", () => {
       const filteredLane = screen.getByTestId("factory-lane-open");
       const filteredScroll = filteredCard.closest(".overflow-y-auto") as HTMLElement;
       Object.defineProperties(filteredScroll, {
-        scrollHeight: { configurable: true, value: 2000 },
+        scrollHeight: { configurable: true, value: 3000 },
         clientHeight: { configurable: true, value: 600 },
       });
       fireEvent.scroll(filteredScroll, { target: { scrollTop: 0 } });
@@ -9897,6 +9945,30 @@ describe("Factory board retained state", () => {
         ),
       );
       expect(within(filteredLane).queryByRole("status")).toBeNull();
+      expect(within(filteredLane).getByRole("button", { name: "Show more tickets" })).toHaveClass(
+        "sr-only",
+      );
+      Object.defineProperty(filteredScroll, "scrollHeight", {
+        configurable: true,
+        get: () =>
+          within(filteredLane)
+            .getByRole("button", { name: "Show more tickets" })
+            .classList.contains("sr-only")
+            ? 590
+            : 620,
+      });
+      await resizeLane(filteredScroll);
+      expect(
+        within(filteredLane).getByRole("button", { name: "Show more tickets" }),
+      ).not.toHaveClass("sr-only");
+      await resizeLane(filteredScroll);
+      expect(
+        within(filteredLane).getByRole("button", { name: "Show more tickets" }),
+      ).not.toHaveClass("sr-only");
+      expect(pageRequests()).toHaveLength(5);
+      Object.defineProperty(filteredScroll, "scrollHeight", { configurable: true, value: 3000 });
+      fireEvent.scroll(filteredScroll, { target: { scrollTop: 0 } });
+      await resizeLane(filteredScroll);
       expect(within(filteredLane).getByRole("button", { name: "Show more tickets" })).toHaveClass(
         "sr-only",
       );

@@ -2053,6 +2053,8 @@ function LanePageLoader({
   const [scrollEpoch, setScrollEpoch] = useState(0);
   const [controlFocused, setControlFocused] = useState(false);
   const [continuationFailed, setContinuationFailed] = useState(false);
+  const [retryRequested, setRetryRequested] = useState(false);
+  const [resizeEpoch, setResizeEpoch] = useState(0);
   const [scrollMeasurement, setScrollMeasurement] = useState<{
     data: typeof query.data;
     updatedAt: number;
@@ -2075,7 +2077,18 @@ function LanePageLoader({
         atBottom: root.scrollTop + root.clientHeight >= root.scrollHeight - 1,
       });
     }
-  }, [scrollRoot, query.data, query.dataUpdatedAt, query.isFetching]);
+  }, [scrollRoot, query.data, query.dataUpdatedAt, query.isFetching, resizeEpoch]);
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      // Hide the fallback before measuring so its own height cannot create overflow.
+      setScrollMeasurement(null);
+      setResizeEpoch((value) => value + 1);
+    });
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [scrollRoot]);
   const fetchNextPage = query.fetchNextPage;
   const fetchMore = useCallback(async () => {
     try {
@@ -2098,6 +2111,13 @@ function LanePageLoader({
     scopeKey: String(scrollEpoch),
     paused,
   });
+  useEffect(() => {
+    if (!retryRequested || query.isFetching) return;
+    setRetryRequested(false);
+    budget.current.count = 1;
+    setContinuationFailed(false);
+    load(false);
+  }, [retryRequested, query.isFetching, load]);
   useEffect(() => {
     const root = scrollRoot.current;
     if (!root || !query.hasNextPage || paused) return;
@@ -2148,9 +2168,7 @@ function LanePageLoader({
             variant="ghost"
             size="xs"
             onClick={() => {
-              budget.current.count = 1;
-              setContinuationFailed(false);
-              if (continuationFailed || query.isFetchNextPageError) load(false);
+              if (continuationFailed || query.isFetchNextPageError) setRetryRequested(true);
               else void query.refetch();
             }}
           >
