@@ -59,6 +59,7 @@ import {
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
+  type FactoryWorkRules,
   type Ticket,
   type TicketEdit,
   type ProjectIdentity,
@@ -148,6 +149,7 @@ export function FactoryTicketPanel(props: ComponentProps<typeof FactoryTicketPan
 function FactoryTicketPanelBody({
   projectId,
   ticketId,
+  kinds,
   stages,
   stageSettingsFingerprint,
   canEdit,
@@ -160,6 +162,7 @@ function FactoryTicketPanelBody({
 }: {
   projectId: string;
   ticketId: string;
+  kinds?: FactoryWorkRules["kinds"];
   stages: FactoryStage[];
   stageSettingsFingerprint?: string;
   canEdit: boolean;
@@ -365,7 +368,13 @@ function FactoryTicketPanelBody({
   }
   const barPrefix = factoryTicketNumberWithFallback(ticket.number, stage?.name ?? ticket.stage_id);
   // The Assignee picker already shows who has the ticket, so the labels row leaves it out.
-  const rowLabels = ticket.labels.filter((label) => label.key !== ASSIGNEE_LABEL);
+  const rowLabels = ticket.labels
+    .filter((label) => label.key !== ASSIGNEE_LABEL)
+    .map((label) => {
+      if (label.key !== "kind") return label;
+      const kind = kinds?.find((item) => item.id === label.value);
+      return kind ? { ...label, value: kind.name } : label;
+    });
   const attachments = (
     <FactoryTicketAttachments
       projectId={projectId}

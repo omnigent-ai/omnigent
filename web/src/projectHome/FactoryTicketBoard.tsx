@@ -1028,6 +1028,7 @@ function FactoryProjectHome({
           >
             {ticketId === FACTORY_NEW_TICKET ? (
               <FactoryNewTicketPanel
+                kinds={settings.data.work_rules?.kinds ?? []}
                 projectId={projectId}
                 canEdit={canEditBoard(level)}
                 level={level}
@@ -1039,6 +1040,7 @@ function FactoryProjectHome({
             ) : (
               <FactoryTicketPanel
                 key={ticketId}
+                kinds={settings.data.work_rules?.kinds}
                 projectId={projectId}
                 ticketId={ticketId}
                 stages={stages}

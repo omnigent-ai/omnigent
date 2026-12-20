@@ -40,8 +40,9 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
-/** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
+/** Filters within a condition must all match. */
 export interface ApprovalCondition {
+  no_kind?: boolean;
   kinds: string[];
   risk: boolean | null;
   requester: "any" | "owner" | "non_owner" | "external";
@@ -51,6 +52,7 @@ export interface ApprovalRule {
   name: string;
   enabled: boolean;
   required: boolean;
+  ask_at?: "start" | "completion";
   when: ApprovalCondition[];
 }
 export interface FactoryWorkRules {
@@ -59,15 +61,8 @@ export interface FactoryWorkRules {
   kinds: {
     id: string;
     name: string;
-    file_by?: string;
     start?: { instructions?: string };
-    land?: { owner?: FactoryLandingProfile | null; non_owner?: FactoryLandingProfile | null };
   }[];
-}
-
-export interface FactoryLandingProfile {
-  allowed: boolean;
-  requires: string[];
 }
 
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
@@ -84,11 +79,10 @@ export interface FactorySettings {
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
-  approval_defaults?: ApprovalRule[];
   work_rules?: FactoryWorkRules | null;
   work_rules_fingerprint?: string;
-  /** Present only for owners on servers supporting inline kind creation and removal. */
-  custom_kind_ids?: string[];
+  software_template?: FactoryWorkRules;
+  approval_limits?: { ordinary: number; confirmation_key: string };
   kind_limit_reached?: boolean;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
@@ -869,7 +863,9 @@ export function listFactoryLineStats(
 
 export async function updateWorkRules(
   projectId: string,
-  rules: FactoryWorkRules | { action: "add" | "remove"; value: string },
+  rules:
+    | FactoryWorkRules
+    | { action: "add" | "remove"; value: string; start?: { instructions?: string } },
   fingerprint: string | undefined,
 ): Promise<FactorySettings> {
   const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
@@ -1209,6 +1205,7 @@ export interface TicketSignOffs {
     key: string;
     name: string;
     required: boolean;
+    ask_at?: "start" | "completion";
     applies: boolean;
     recorded: boolean;
     scope: "ticket" | "commit";
@@ -1272,7 +1269,7 @@ export function getTicketPullRequestStatuses(
 /** File a ticket in the project's first stage. */
 export function createTicket(
   projectId: string,
-  ticket: { title: string; description: string },
+  ticket: { title: string; description: string; labels?: TicketLabel[] },
 ): Promise<Ticket> {
   // A new ticket only adds, so one the rate limiter refused waits out the limit and is sent again.
   return send(projectPath(projectId, "/tickets"), "POST", ticket, false, {

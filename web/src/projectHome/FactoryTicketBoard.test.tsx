@@ -3921,7 +3921,23 @@ describe("Factory ticket board levels", () => {
     const recorded = serve({
       owned,
       level,
+      extraSettings: () => ({
+        work_rules: {
+          format: 2,
+          approvals: [],
+          kinds: [{ id: "kind-generated", name: "Announcement" }],
+        },
+      }),
       override: (method, path, body) => {
+        if (
+          level === LEVEL_EDIT &&
+          method === "GET" &&
+          path === `/v1/projects/${PROJECT_ID}/tickets/${NEW_TICKET_ID}`
+        )
+          return [
+            200,
+            ticket({ id: NEW_TICKET_ID, labels: [{ key: "kind", value: "kind-generated" }] }),
+          ];
         if (method === "POST" && path.endsWith("/comments"))
           postedComment = (body as { text: string }).text;
         if (
@@ -3955,6 +3971,13 @@ describe("Factory ticket board levels", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
       target: { value: "Record who changed what." },
     });
+    const picker = screen.getByRole("button", { name: "Ticket kind" });
+    expect(picker).toHaveTextContent("No kind");
+    if (level === LEVEL_EDIT) {
+      fireEvent.pointerDown(picker, { button: 0, pointerType: "mouse", ctrlKey: false });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "Announcement" }));
+      expect(picker).toHaveTextContent("Announcement");
+    }
     fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
@@ -3962,10 +3985,16 @@ describe("Factory ticket board levels", () => {
     expect(recorded).toContainEqual({
       method: "POST",
       path: `/v1/projects/${PROJECT_ID}/tickets`,
-      body: { title: "Add an audit log", description: "Record who changed what." },
+      body: {
+        title: "Add an audit log",
+        description: "Record who changed what.",
+        ...(level === LEVEL_EDIT ? { labels: [{ key: "kind", value: "kind-generated" }] } : {}),
+      },
     });
 
     const panel = await screen.findByTestId("factory-ticket-panel");
+    if (level === LEVEL_EDIT)
+      expect(await within(panel).findByText("kind: Announcement")).toBeVisible();
     fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
       target: { value: "Starting on this." },
     });
@@ -12804,15 +12833,15 @@ describe("Config contents", () => {
           : legacy
             ? {}
             : {
+                work_rules_fingerprint: level >= LEVEL_MANAGE ? "1" : undefined,
                 work_rules: {
-                  format: 1,
+                  format: 2,
+                  approvals: [],
                   kinds: [
                     {
                       id: "maintenance",
                       name: "Maintenance",
-                      file_by: "owner",
                       start: { instructions: "Discuss scope first" },
-                      land: { owner: { allowed: true, requires: ["approved"] }, non_owner: null },
                     },
                   ],
                 },
@@ -12936,7 +12965,8 @@ describe("Config contents", () => {
           ? [
               "Edit mandate",
               "Edit stages",
-              ...(owner ? ["Edit"] : []),
+              ...(!legacy ? ["Edit"] : []),
+              ...(owner ? ["Edit approvals"] : []),
               "Share",
               ...(owner ? ["Edit board readers"] : []),
             ]
@@ -12959,7 +12989,13 @@ describe("Config contents", () => {
     }
     if (scenario === "contents") {
       select("Approvals");
-      expect(within(rules).getByText(/Effective sign-off policy: Not available yet/)).toBeVisible();
+      expect(
+        within(rules).getByText(
+          legacy || "invalidRules" in row
+            ? /Effective sign-off policy: Not available yet/
+            : /No approvals configured/,
+        ),
+      ).toBeVisible();
       select("Ticket kinds");
       if ("invalidRules" in row)
         expect(
@@ -12973,9 +13009,7 @@ describe("Config contents", () => {
         ).toBeVisible();
       else {
         expect(within(rules).getByText("Discuss scope first")).toBeVisible();
-        expect(
-          within(rules).getByText(/Non-owner landing profile \(configured\): Not configured/),
-        ).toBeVisible();
+        expect(within(rules).queryByText(/landing profile/)).toBeNull();
       }
       select("Approvals");
       expect(within(rules).queryByText(/Router:/)).toBeNull();
@@ -13147,25 +13181,21 @@ describe("Config contents", () => {
   describe("owner work rules", () => {
     const project = `/v1/projects/${PROJECT_ID}`;
     const entry = "/projects/Payments?tab=rules&rules_section=kinds";
-    const owner = { allowed: true, requires: ["approved"] };
-    const feature = {
-      id: "feature",
-      name: "Feature",
-      file_by: "existing_editors",
-      start: { instructions: "", extra: true },
-      land: { owner, non_owner: { allowed: true, requires: ["approved", "product-ok"] } },
-    };
+    const feature = { id: "feature", name: "Feature", start: { instructions: "" } };
     const bug = { id: "bug", name: "Bug" };
-    const defaults = { format: 1, kinds: [feature, bug], extra: "keep" };
-    const updated = {
-      ...feature,
-      name: "Enhancement",
-      file_by: "owner",
-      start: { ...feature.start, instructions: "Plan" },
-      land: {
-        owner,
-        non_owner: { allowed: false, requires: ["approved", "product-ok", "risk-ok"] },
-      },
+    const defaults = { format: 2, kinds: [feature, bug], approvals: [] };
+    const updated = { ...feature, name: "Enhancement", start: { instructions: "Plan" } };
+    const template = {
+      ...defaults,
+      approvals: [
+        {
+          key: "approved",
+          name: "Technical review",
+          enabled: true,
+          required: true,
+          when: [{ kinds: [], requester: "any" as const, risk: null }],
+        },
+      ],
     };
     const updatedBug = { ...bug, start: { instructions: "Reproduce" } };
     const updatedRules = { ...defaults, kinds: [updated, bug] };
@@ -13178,14 +13208,21 @@ describe("Config contents", () => {
       const section = within(await screen.findByRole("region", { name: "Approval rules" }));
       expect(screen.queryByRole("region", { name: "Ticket kinds" })).toBeNull();
       fireEvent.click(section.getByText("Edit approvals"));
-      fireEvent.click(section.getByText("Remove approval"));
-      fireEvent.click(section.getByText("Restore Technical review"));
       fireEvent.click(section.getByLabelText("Enabled"));
       fireEvent.click(section.getByText("Add approval"));
       fireEvent.change(section.getAllByLabelText("Approval name")[1], {
         target: { value: "Legal" },
       });
       await chooseRule(section.getAllByRole("button", { name: "Risk label" })[1], "Without risk");
+      await chooseRule(section.getAllByRole("button", { name: "Ask when" })[1], "Before starting");
+      fireEvent.pointerDown(section.getAllByRole("button", { name: "Ticket kinds" })[1], {
+        button: 0,
+        pointerType: "mouse",
+        ctrlKey: false,
+      });
+      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Bug" }));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Feature" }));
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
       server.refuse = true;
       fireEvent.click(section.getByText("Save approvals"));
       expect(await section.findByRole("alert")).toHaveTextContent("Shorten the instructions");
@@ -13198,12 +13235,15 @@ describe("Config contents", () => {
           format: 2,
           approvals: [
             { key: "approved", enabled: false },
-            { key: "", name: "Legal", required: false, when: [{ risk: false }] },
+            {
+              key: "",
+              name: "Legal",
+              required: true,
+              ask_at: "start",
+              when: [{ risk: false, kinds: ["bug", "feature"] }],
+            },
           ],
-          kinds: [
-            { id: "feature", land: { non_owner: { allowed: true, requires: [] } } },
-            { id: "bug" },
-          ],
+          kinds: [{ id: "feature" }, { id: "bug" }],
         },
       });
       fireEvent.click(section.getByText("Edit approvals"));
@@ -13215,11 +13255,50 @@ describe("Config contents", () => {
       expect(writes()[2]).toMatchObject({ work_rules: { format: 2, approvals: [] } });
     });
 
+    it("keeps converted owner confirmation outside the ordinary approval limit", async () => {
+      const { server, writes } = serveWorkRules();
+      const confirmation = {
+        ...template.approvals[0],
+        key: "f".repeat(32),
+        name: "Owner confirmation",
+      };
+      server.saved = {
+        ...defaults,
+        approvals: [
+          confirmation,
+          ...Array.from({ length: 19 }, (_, i) => ({
+            ...template.approvals[0],
+            key: String(i).padStart(32, "0"),
+            name: `Review ${i}`,
+          })),
+        ],
+      };
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approval rules" }));
+      fireEvent.click(section.getByText("Edit approvals"));
+      const add = section.getByText("Add approval");
+      expect(add).toBeEnabled();
+      fireEvent.click(add);
+      expect(add).toBeDisabled();
+      fireEvent.change(section.getAllByLabelText("Approval name")[20], {
+        target: { value: "Legal" },
+      });
+      fireEvent.click(section.getByText("Save approvals"));
+      await section.findByText("Edit approvals");
+      const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
+      expect(saved).toHaveLength(21);
+      expect(saved?.[0]).toMatchObject(confirmation);
+      expect(saved?.[20]).toMatchObject({ name: "Legal", key: "" });
+      fireEvent.click(section.getByText("Edit approvals"));
+      fireEvent.click(section.getAllByText("Remove approval")[0]);
+      expect(section.getByText("Add approval")).toBeDisabled();
+    });
+
     async function chooseRule(trigger: HTMLElement, name: string) {
       fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse", ctrlKey: false });
       fireEvent.click(await screen.findByRole("menuitemradio", { name }));
     }
-    function serveWorkRules(unified = false) {
+    function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
       const server = {
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
@@ -13231,22 +13310,9 @@ describe("Config contents", () => {
         level: LEVEL_MANAGE,
         betaAvailable: true,
         extraSettings: () => ({
-          work_rules: server.saved ?? defaults,
-          approval_defaults: unified
-            ? [
-                {
-                  key: "approved",
-                  name: "Technical review",
-                  enabled: true,
-                  required: true,
-                  when: [{ kinds: [], requester: "any", risk: null }],
-                },
-              ]
-            : undefined,
-          custom_kind_ids:
-            server.saved?.kinds
-              .filter((kind) => kind.id === "kind-generated")
-              .map((kind) => kind.id) ?? [],
+          work_rules: server.saved ?? (unified ? template : defaults),
+          software_template: software,
+          approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
@@ -13290,10 +13356,8 @@ describe("Config contents", () => {
                 stages: { stages: [] },
                 mandate: "",
                 work_rules: server.saved,
-                custom_kind_ids:
-                  server.saved?.kinds
-                    .filter((kind) => kind.id === "kind-generated")
-                    .map((kind) => kind.id) ?? [],
+                software_template: software,
+                approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
                 work_rules_fingerprint: String(server.revision),
               },
             ];
@@ -13306,9 +13370,68 @@ describe("Config contents", () => {
       return { server, writes, preconditions };
     }
 
-    async function openEditor(source: string | RegExp = /Backend defaults/, kindName = "Feature") {
+    it("starts empty and previews a software template before applying it", async () => {
+      const { server, writes } = serveWorkRules();
+      server.saved = { format: 2, kinds: [], approvals: [] };
+      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approval rules" }));
+      fireEvent.click(section.getByText("Preview Software development template"));
+      expect(section.getByLabelText("Feature")).toBeChecked();
+      fireEvent.click(section.getByLabelText("Bug"));
+      server.revision++;
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      expect(await section.findByRole("alert")).toHaveTextContent("Settings changed");
+      expect(section.getByText("Apply template")).toBeDisabled();
+      fireEvent.click(section.getByText("Close preview"));
+      fireEvent.click(section.getByText("Preview Software development template"));
+      fireEvent.click(section.getByLabelText("Bug"));
+      expect(writes()).toEqual([]);
+      fireEvent.click(section.getByText("Apply template"));
+      await waitFor(() =>
+        expect(writes()).toEqual([{ work_rules: { ...template, kinds: [feature] } }]),
+      );
+    });
+
+    it.each(["kind-generated", "bug"])(
+      "resolves the template Feature name against %s",
+      async (id) => {
+        const { server, writes } = serveWorkRules(false, {
+          ...template,
+          approvals: [
+            {
+              ...template.approvals[0],
+              key: "product-ok",
+              name: "Product approval",
+              when: [{ kinds: ["feature"], requester: "non_owner", risk: null }],
+            },
+          ],
+        });
+        const existing = { id, name: "FEATURE" };
+        server.saved = { format: 2, kinds: [existing], approvals: [] };
+        renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+        const section = within(await screen.findByRole("region", { name: "Approval rules" }));
+        fireEvent.click(section.getByText("Preview Software development template"));
+        if (id === "bug") {
+          expect(section.getByText(/Rename the conflicting kinds/)).toBeVisible();
+          expect(section.getByText("Apply template")).toBeDisabled();
+          return;
+        }
+        expect(await section.findByText(/FEATURE · Requested by someone else/)).toBeVisible();
+        fireEvent.click(section.getByText("Apply template"));
+        await waitFor(() =>
+          expect(writes()[0]).toMatchObject({
+            work_rules: {
+              kinds: [existing, bug],
+              approvals: [{ when: [{ kinds: [existing.id] }] }],
+            },
+          }),
+        );
+      },
+    );
+
+    async function openEditor(kindName = "Feature") {
       const client = renderHome(true, entry);
-      await screen.findByText(source);
+      await screen.findByRole("button", { name: "Edit " + kindName });
       const rules = within(regions()[0]);
       const click = (name: string) => fireEvent.click(rules.getByRole("button", { name }));
       const change = (name: string, value: string) =>
@@ -13332,12 +13455,7 @@ describe("Config contents", () => {
       const { server, writes, preconditions } = serveWorkRules();
       server.refuse = true;
       const { rules, click, change } = await openEditor();
-      const landing = within(await rules.findByRole("group", { name: "Non-owner landing" }));
-      expect(landing.getByRole("checkbox", { name: "Review" })).toBeDisabled();
-      expect(landing.getByRole("checkbox", { name: "Product approval" })).toBeDisabled();
-      fireEvent.click(landing.getByRole("checkbox", { name: "Risk approval" }));
-      await chooseRule(landing.getByRole("button", { name: "Non-owner landing" }), "Blocked");
-      fireEvent.click(rules.getByRole("checkbox", { name: "Owner-only filing" }));
+      await rules.findByLabelText("Kind name");
       change("Kind name", "Enhancement");
       change("Start guidance", "Plan first");
       const otherClient = renderHome(true, entry);
@@ -13348,7 +13466,7 @@ describe("Config contents", () => {
       server.refuse = false;
       change("Start guidance", "Plan");
       click("Save changes");
-      await rules.findByText("Saved project rules");
+      await rules.findByText("Changes saved");
       expect(preconditions).toEqual(['"0"', '"0"']);
       expect(writes()[1]).toEqual({ work_rules: updatedRules });
       expect(otherClient.getQueryData(factoryKeys.settings(PROJECT_ID))).toMatchObject({
@@ -13358,7 +13476,7 @@ describe("Config contents", () => {
 
     it("retains a stale draft and preserves the registry across retry and reload", async () => {
       const { server, writes, preconditions } = serveWorkRules();
-      const stale = await openEditor(undefined, "Bug");
+      const stale = await openEditor("Bug");
       await stale.rules.findByLabelText("Kind name");
       // Another tab saves after this editor has read the defaults.
       server.saved = updatedRules;
@@ -13380,10 +13498,9 @@ describe("Config contents", () => {
 
       cleanup();
       stale.client.clear();
-      const { rules, click, change } = await openEditor("Saved project rules", "Enhancement");
+      const { rules, click, change } = await openEditor("Enhancement");
       expect(await rules.findByLabelText("Kind name")).toHaveValue("Enhancement");
-      expect(rules.getByLabelText("Non-owner landing")).toBeDisabled();
-      expect(rules.getByRole("checkbox", { name: "Owner-only filing" })).toBeDisabled();
+      expect(rules.queryByLabelText("Owner-only filing")).toBeNull();
       click("Cancel");
       click("Add kind");
       await rules.findByLabelText("Kind name");
@@ -13413,7 +13530,10 @@ describe("Config contents", () => {
       owned: true,
       level: LEVEL_MANAGE,
       betaAvailable: true,
-      extraSettings: () => ({ work_rules: { format: 1, kinds: [{ id: "bug", name: "Bug" }] } }),
+      extraSettings: () => ({
+        work_rules_fingerprint: "0",
+        work_rules: { format: 2, approvals: [], kinds: [{ id: "bug", name: "Bug" }] },
+      }),
       override(method, path) {
         if (fail && method === "GET" && path === settingsPath) return [503, {}];
         return serveLead(method, path);
@@ -13424,8 +13544,6 @@ describe("Config contents", () => {
     const reads = () =>
       recorded.filter(({ method, path }) => method === "GET" && path === settingsPath);
     const initialReads = reads().length;
-    // Servers without kind actions still support editing existing rules.
-    expect(rules.queryByRole("button", { name: /^(Add kind|Remove )/ })).toBeNull();
     fireEvent.click(rules.getByRole("button", { name: "Edit Bug" }));
     expect(rules.getByText("Loading work rules…")).toBeVisible();
     fireEvent.click(await rules.findByRole("button", { name: "Cancel" }));
