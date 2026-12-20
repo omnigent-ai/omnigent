@@ -2538,6 +2538,9 @@ function ProjectFolder({
   const orderedMenuActions = { ...menuActions, ordering };
 
   const enclosingFolder = useMemo(() => ({ id: projectId, name }), [projectId, name]);
+  const sessionError = shared ? sharedRows.isError : query.isError;
+  const sessionFetching = shared ? sharedRows.isFetching : query.isFetching;
+  const retrySessions = shared ? sharedRows.refetch : query.refetch;
   let footer: ReactNode = null;
   if (loadingFirstPage) {
     footer = (
@@ -2552,7 +2555,7 @@ function ProjectFolder({
         </p>
       </div>
     );
-  } else if (!shared && query.isError) {
+  } else if (sessionError) {
     footer = (
       <div className="pl-6">
         <p className={cn(SIDEBAR_ROW, "flex w-full items-center gap-1 text-left text-destructive")}>
@@ -2560,8 +2563,8 @@ function ProjectFolder({
           <button
             type="button"
             className="font-medium underline-offset-4 hover:underline disabled:opacity-50"
-            disabled={query.isFetching}
-            onClick={() => void query.refetch()}
+            disabled={sessionFetching}
+            onClick={() => void retrySessions()}
           >
             Retry
           </button>
@@ -2674,7 +2677,7 @@ function ProjectFolder({
           onProjectAssigned={onProjectAssigned}
           reorderGroup={reorderable ? `project:${name}` : undefined}
           emptyMessage={
-            loadingFirstPage || (!shared && query.isError) ? undefined : archived ? (
+            loadingFirstPage || sessionError ? undefined : archived ? (
               "No archived sessions"
             ) : placeholder ? (
               "No sessions"

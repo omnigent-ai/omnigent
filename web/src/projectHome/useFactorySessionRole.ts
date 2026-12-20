@@ -1,8 +1,29 @@
-import { type Query, queryOptions, useQueries, useQuery } from "@tanstack/react-query";
-import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
+import {
+  type Query,
+  queryOptions,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import type { Conversation } from "@/hooks/useConversations";
 import { getSessionState } from "@/hooks/useSessionState";
-import { factoryKeys, LEAD_IDENTITY_ID, type ProjectIdentity } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  LEAD_IDENTITY_ID,
+  type ProjectIdentity,
+  type IdentityPage,
+} from "@/lib/factoryApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
 import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
@@ -241,11 +262,74 @@ export function useSidebarSharedTeamSessions(
   const featureOn = useFactoryFeature();
   const projects = useMemo(() => (projectId ? [projectId] : []), [projectId]);
   const refused = useRefusedTeams(projects);
+  const canRead = featureOn && expanded && !!projectId && !refused.has(projectId);
   const roster = useQuery({
     ...roleIdentities(projectId ?? ""),
     ...sidebarObserver,
-    enabled: featureOn && expanded && !!projectId && !refused.has(projectId),
+    enabled: canRead,
   });
+  const client = useQueryClient();
+  const registerSummarySessions = useContext(SidebarDataContext)?.registerSummarySessions;
+  const watchKey = useId();
+  const canWatch = canRead && !roster.isError;
+  const watchedIds = useMemo(
+    () =>
+      canWatch
+        ? (roster.data?.data ?? [])
+            .slice(0, 100)
+            .flatMap((role) =>
+              !role.retired && role.active_session ? [role.active_session.id] : [],
+            )
+        : [],
+    [canWatch, roster.data],
+  );
+  useEffect(() => {
+    if (!watchedIds.length) return;
+    registerSummarySessions?.(watchKey, watchedIds);
+    return () => registerSummarySessions?.(watchKey, null);
+  }, [registerSummarySessions, watchKey, watchedIds]);
+  useEffect(() => {
+    if (!canWatch || !projectId || !watchedIds.length) return;
+    const watched = new Set(watchedIds);
+    return sessionUpdatesSocket.subscribe((frame) => {
+      if (frame.type !== "snapshot" && frame.type !== "changed" && frame.type !== "removed") return;
+      const items = new Map(
+        frame.type === "removed"
+          ? []
+          : frame.items.filter((item) => watched.has(item.id)).map((item) => [item.id, item]),
+      );
+      const removed = new Set(frame.type === "removed" ? frame.ids : []);
+      if (!items.size && ![...removed].some((id) => watched.has(id))) return;
+      client.setQueryData<IdentityPage>(factoryKeys.identities(projectId), (previous) => {
+        if (!previous) return previous;
+        return {
+          ...previous,
+          data: previous.data.map((role) => {
+            const summary = role.active_session;
+            if (!summary || !watched.has(summary.id)) return role;
+            if (removed.has(summary.id)) return { ...role, active_session: null };
+            const item = items.get(summary.id);
+            if (!item) return role;
+            const row = { ...identitySessionRow(summary, projectId, ownerId), ...item };
+            return {
+              ...role,
+              active_session: {
+                id: row.id,
+                title: row.title ?? null,
+                state:
+                  getSessionState(row)?.kind === "awaiting"
+                    ? "waiting for approval"
+                    : (row.status ?? "idle"),
+                pending_elicitations_count: row.pending_elicitations_count ?? 0,
+                blocked_on: row.blocked_on ?? null,
+                updated_at: row.updated_at,
+              },
+            };
+          }),
+        };
+      });
+    });
+  }, [canWatch, client, projectId, ownerId, watchedIds]);
   const sessions = useMemo<Conversation[]>(() => {
     if (!featureOn || !projectId || roster.isError || refused.has(projectId)) return [];
     const loaded = new Map(
@@ -268,7 +352,13 @@ export function useSidebarSharedTeamSessions(
     }
     return [...byId.values()];
   }, [featureOn, projectId, ownerId, loadedSessions, roster.data, roster.isError, refused]);
-  return useMemo(() => ({ sessions, isLoading: roster.isLoading }), [sessions, roster.isLoading]);
+  return {
+    sessions,
+    isLoading: roster.isLoading,
+    isError: canRead && roster.isError,
+    isFetching: roster.isFetching,
+    refetch: roster.refetch,
+  };
 }
 
 export function useFactorySessionTeam({
