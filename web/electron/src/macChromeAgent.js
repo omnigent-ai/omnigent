@@ -187,6 +187,20 @@ function refusedNavigation(verdict) {
 
 class ActionRefusal extends Error {}
 
+/** Whether an action's result holds anything of a page: data, pixels, or an error's text. */
+function carriesPageData(result) {
+  if (result?.ok !== true || result.dataUrl) return true;
+  if (result.result === undefined) return false;
+  try {
+    const parsed = JSON.parse(result.result);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return true;
+    const { ok: _ok, ...data } = parsed;
+    return Object.keys(data).length > 0;
+  } catch {
+    return true;
+  }
+}
+
 const CHANGED_DURING_READ_ERROR =
   "the page changed more than once while the action read it; take a snapshot to see where it is";
 
@@ -524,8 +538,10 @@ function createMacChromeAgent(
     }
     // A read that saw the page change more than once may hold a document in between, which
     // neither check below is about: it is withheld whole.
-    const refusalNow = () =>
-      (!navigation && tab.contents.commits - commitsBefore > 1
+    // An action whose result says nothing of a page (a click's bare ok) stays done; only what
+    // it read is withheld.
+    const refusalNow = (result) =>
+      (!navigation && tab.contents.commits - commitsBefore > 1 && carriesPageData(result)
         ? CHANGED_DURING_READ_ERROR
         : null) ??
       readRefusal(tab) ??
@@ -546,7 +562,7 @@ function createMacChromeAgent(
       if (refused) return withDialogs(tab, { ok: false, error: refused });
       throw error;
     }
-    const refused = refusalNow();
+    const refused = refusalNow(result);
     return withDialogs(tab, refused ? { ok: false, error: refused } : result);
   }
 

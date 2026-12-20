@@ -69,19 +69,25 @@ function holdStartedBy(method, params) {
   return null;
 }
 
+// `retires`: once Chrome takes it, the hold is over. A drag's cancel doesn't end its
+// interception, which is turned off after.
 function holdEndedBy(method, params) {
   const type = params?.type;
   if (method === "Input.dispatchKeyEvent" && type === "keyUp") {
-    return `key:${params.code || params.key}`;
+    return { hold: `key:${params.code || params.key}`, retires: true };
   }
   if (method === "Input.dispatchMouseEvent" && type === "mouseReleased" && params?.button) {
-    return `mouse:${params.button}`;
+    return { hold: `mouse:${params.button}`, retires: true };
   }
   // A drag the page started with interception on ends by cancelling it, never by dropping.
-  if (method === "Input.dispatchDragEvent" && type === "dragCancel") return "drags";
-  if (method === "Input.setInterceptDrags" && params?.enabled === false) return "drags";
+  if (method === "Input.dispatchDragEvent" && type === "dragCancel") {
+    return { hold: "drags", retires: false };
+  }
+  if (method === "Input.setInterceptDrags" && params?.enabled === false) {
+    return { hold: "drags", retires: true };
+  }
   if (method === "Page.setInterceptFileChooserDialog" && params?.enabled === false) {
-    return "file-chooser";
+    return { hold: "file-chooser", retires: true };
   }
   return null;
 }
@@ -96,11 +102,30 @@ function stepRefusal(method, params) {
   const step = steps.getStore();
   if (!step || UNCHECKED_METHODS.has(method)) return null;
   const released = holdEndedBy(method, params);
-  if (released && step.held.has(released)) return null;
+  if (released && step.held.has(released.hold)) return null;
   const refused = step.refusal();
   const held = refused ? null : holdStartedBy(method, params);
   if (held) step.held.add(held);
   return refused;
 }
 
-module.exports = { StepRefusal, UNCHECKED_METHODS, outsideStep, runStep, stepRefusal };
+/**
+ * What to do once Chrome takes `method`, for the step sending it (its reply comes outside the
+ * step): a release it took ends its hold, so a later release of the same key or button (after
+ * a press the guard refused) is no longer the step's to send. One that fails leaves the hold,
+ * for the cleanup to release again.
+ */
+function stepTaken(method, params) {
+  const step = steps.getStore();
+  const released = step ? holdEndedBy(method, params) : null;
+  return released?.retires ? () => step.held.delete(released.hold) : null;
+}
+
+module.exports = {
+  StepRefusal,
+  UNCHECKED_METHODS,
+  outsideStep,
+  runStep,
+  stepRefusal,
+  stepTaken,
+};
