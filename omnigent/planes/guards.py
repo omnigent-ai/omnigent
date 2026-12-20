@@ -49,6 +49,7 @@ CONVERSATION_READS = frozenset(
         "get_daily_cost_state",
         "list_daily_cost_states",
         "get_session_owner",
+        "get_session_owner_bounded",
         "get_session_owner_authority",
         "list_runner_session_statuses",
         "sessions_with_pending_inputs",

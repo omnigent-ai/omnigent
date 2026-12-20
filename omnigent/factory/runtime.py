@@ -65,10 +65,11 @@ from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, identity_launch_labels
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
-from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
+from omnigent.planes.api import CostEvent, SessionEvents, TicketWrites, TurnEndedEvent
 from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
+from omnigent.server.feature_flags import DeploymentGate
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -106,6 +107,7 @@ if TYPE_CHECKING:
     from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
+    from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
 
@@ -216,11 +218,19 @@ class _SessionReads:
     runtime: FactoryRuntime
     label_keys: tuple[str, ...]
     owners: dict[tuple[int, str], str | None] = field(default_factory=dict)
+    active_projects: dict[tuple[int, str], Project] = field(default_factory=dict)
 
 
 _SESSION_READS: contextvars.ContextVar[_SessionReads | None] = contextvars.ContextVar(
     "factory_session_reads", default=None
 )
+
+
+def factory_background_context() -> contextvars.Context:
+    """Keep workspace and authority while dropping operation-local session read state."""
+    context = contextvars.copy_context()
+    context.run(_SESSION_READS.set, None)
+    return context
 
 
 @dataclass(frozen=True)
@@ -408,6 +418,8 @@ class FactoryRuntime:
     :param ticket_numbers_ready: Whether stable ticket-number storage is ready.
         None follows factory_tables_ready.
     :param register_session_delete_hook: Register where this process owns session deletes.
+    :param ticket_writes: Optional project-plane writer for agent ticket actions.
+    :param ticket_writes_enabled: Live deployment gate; off keeps the existing local actions.
     """
 
     def __init__(
@@ -418,6 +430,7 @@ class FactoryRuntime:
         access_provider: ProjectAccessProvider,
         may_be_enabled: Callable[[], bool] | None = None,
         conversation_store: ConversationStore | None = None,
+        permission_store: PermissionStore | None = None,
         session_owner: Callable[[Conversation], str | None] | None = None,
         authenticated: bool = True,
         project_store: ProjectStore | None = None,
@@ -435,7 +448,11 @@ class FactoryRuntime:
         ticket_numbers_ready: Callable[[], bool] | None = None,
         owner_handoffs_enabled: Callable[[], bool] | None = None,
         register_session_delete_hook: bool = True,
+        ticket_writes: TicketWrites | None = None,
+        ticket_writes_enabled: DeploymentGate = False,
     ) -> None:
+        self.ticket_writes = ticket_writes
+        self.ticket_writes_enabled = ticket_writes_enabled
         self._storage_location = storage_location
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
@@ -484,6 +501,7 @@ class FactoryRuntime:
         self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
+        self.permission_store = permission_store
         self._session_owner = session_owner
         self.authenticated = authenticated
         self._project_store = project_store
@@ -622,9 +640,15 @@ class FactoryRuntime:
             return None
 
     @contextmanager
-    def bounded_session_reads(self, label_keys: tuple[str, ...]) -> Iterator[None]:
-        """Project session reads and reuse bounded root ownership for one operation."""
-        token = _SESSION_READS.set(_SessionReads(self, label_keys))
+    def bounded_session_reads(
+        self, label_keys: tuple[str, ...], *, active_projects: Sequence[Project] = ()
+    ) -> Iterator[None]:
+        """Project session reads and reuse ownership and already-active projects per operation."""
+        reads = _SessionReads(self, label_keys)
+        reads.active_projects.update(
+            ((current_workspace_id(), project.id), project) for project in active_projects
+        )
+        token = _SESSION_READS.set(reads)
         try:
             yield
         finally:
@@ -1691,9 +1715,24 @@ class FactoryRuntime:
         assert self._project_store is not None
         projects: dict[str, Project] = {}
         wanted = dict.fromkeys(parsed for value in project_ids if (parsed := parse_id(value)))
+        reads = _SESSION_READS.get()
+        known = (
+            {
+                key: reads.active_projects[(current_workspace_id(), key)]
+                for key in wanted
+                if (current_workspace_id(), key) in reads.active_projects
+            }
+            if reads is not None and reads.runtime is self
+            else {}
+        )
+        for key in known:
+            wanted.pop(key)
         for chunk in batched(wanted, MAX_LEVELS_BATCH):
             projects.update(self._project_store.get_for_access(chunk))
-        return {key: project for key, project in projects.items() if self.project_active(project)}
+        return {
+            **known,
+            **{key: project for key, project in projects.items() if self.project_active(project)},
+        }
 
     def _session_projects(
         self, user_id: str | None, sessions: Sequence[Conversation]
