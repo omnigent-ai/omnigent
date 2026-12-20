@@ -2338,6 +2338,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 imported=IMPORT_SOURCE_LABEL_KEY in labels.get(cid, {}),
                 runner_last_seen=binding.runner_last_seen,
                 inherited_host_id=inherited_host_ids.get(cid),
+                routing_resolved=binding.host_id is not None or cid in inherited_host_ids,
             )
             for cid, binding in requested.items()
         }

@@ -315,8 +315,6 @@ export const FilesPanel = memo(function FilesPanel({
     enabled: true,
   });
   const workspaceRoot = envQuery.data?.root ?? null;
-  // The picker browses the host's filesystem, the same source the new-session
-  // workspace chip uses.
   // Absolute path currently browsed. Null tracks the workspace root. Seeded
   // from the per-conversation cache so the location survives a remount.
   const [browseLocation, setBrowseLocation] = useState<string | null>(

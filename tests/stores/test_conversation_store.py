@@ -8717,20 +8717,30 @@ def test_get_session_connectivity_inherits_the_routing_host(
     for session_id in session_ids:
         session = conversation_store.get_conversation(session_id)
         assert session is not None
-        routed = (
-            routing_host_id(session, conversation_store)
-            if session.kind == "sub_agent" and session.host_id is None
-            else None
-        )
-        assert result[session_id].inherited_host_id == expected.get(session_id) == routed
+        connectivity = result[session_id]
+        routed = routing_host_id(session, conversation_store)
+        inherited = routed if session.kind == "sub_agent" and session.host_id is None else None
+        assert connectivity.inherited_host_id == expected.get(session_id) == inherited
+        # Side chats route through their source, which the batch does not walk.
+        resolved = session.host_id is not None or session.kind == "sub_agent"
+        assert connectivity.routing_resolved is resolved
+        if resolved:
+            assert (connectivity.host_id or connectivity.inherited_host_id) == routed
         alone = conversation_store.get_session_connectivity([session_id])
         assert set(alone) == {session_id}
-        assert alone[session_id].inherited_host_id == routed
-    id_list_sizes = [
-        id_list.count("?") for id_list in re.findall(r"\.id IN \(([^)]*)\)", "\n".join(statements))
-    ]
-    assert id_list_sizes
-    assert max(id_list_sizes) <= batch_size
+        assert alone[session_id].inherited_host_id == inherited
+    id_list_sizes = []
+    for statement in statements:
+        for match in re.finditer(r"\.id IN \(", statement):
+            depth, size = 1, 1
+            for char in statement[match.end() :]:
+                depth += {"(": 1, ")": -1}.get(char, 0)
+                if depth == 0:
+                    break
+                if char == "," and depth == 1:
+                    size += 1
+            id_list_sizes.append(size)
+    assert 1 < max(id_list_sizes) <= batch_size
 
 
 def test_get_session_connectivity_reports_needs_workspace_for_fork(

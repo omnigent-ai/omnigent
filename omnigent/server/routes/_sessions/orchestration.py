@@ -11008,9 +11008,12 @@ async def _settle_orphaned_running_rows(
         if result is None or result.runner_online:
             continue
         # A hostless sub-agent shares its parent's runner, so the hold is the tunnel host's.
-        host_id = conv.host_id or await asyncio.to_thread(
-            routing_host_id, conv, conversation_store
-        )
+        if result.routing_resolved:
+            host_id = result.routing_host_id
+        else:
+            host_id = conv.host_id or await asyncio.to_thread(
+                routing_host_id, conv, conversation_store
+            )
         if host_id is not None and result.host_online is not True:
             # A sleeping host can resume its runner; a read must not end that
             # bounded wait on another replica.

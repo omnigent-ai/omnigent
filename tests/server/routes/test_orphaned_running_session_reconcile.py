@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import time
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import Mock
 
 import httpx
@@ -81,6 +81,20 @@ def _seed_running_session(db_uri: str, *, runner_fresh: bool) -> str:
     # this replica is actively relaying).
     _session_status_cache.pop(conv.id, None)
     return conv.id
+
+
+@pytest.fixture
+def routing_walks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the sessions whose routing host reconciliation walks for again."""
+    walked: list[str] = []
+    resolve = orchestration.routing_host_id
+
+    def record(conv: Any, *args: Any, **kwargs: Any) -> str | None:
+        walked.append(conv.id)
+        return resolve(conv, *args, **kwargs)
+
+    monkeypatch.setattr(orchestration, "routing_host_id", record)
+    return walked
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -336,6 +350,7 @@ def _seed_running_child(db_uri: str, *, runner_fresh: bool) -> tuple[str, str]:
 async def test_child_sessions_reconciles_orphaned_running_child(
     client: httpx.AsyncClient,
     db_uri: str,
+    routing_walks: list[str],
 ) -> None:
     """Runners poll this list for in-flight sub-agents, so a child whose
     runner is confirmed gone must read settled there too, as in the list."""
@@ -346,6 +361,8 @@ async def test_child_sessions_reconciles_orphaned_running_child(
     row = next(c for c in resp.json()["data"] if c["id"] == child_id)
     assert row["busy"] is False
     assert row["current_task_status"] == "completed"
+    # Liveness already found no host above the child.
+    assert child_id not in routing_walks
 
 
 # ── Facet 4: hostless sub-agents inherit their parent's sleeping-host hold ──
@@ -393,6 +410,7 @@ async def test_child_sessions_holds_hostless_child_within_parent_host_hold(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
+    routing_walks: list[str],
 ) -> None:
     """A hostless child whose parent's host is asleep inside the hold keeps running.
 
@@ -409,6 +427,8 @@ async def test_child_sessions_holds_hostless_child_within_parent_host_hold(
     child = SqlAlchemyConversationStore(db_uri).get_conversation(child_id)
     assert child is not None
     assert child.live_status == "running"
+    # The hold reuses the parent host that liveness resolved.
+    assert child_id not in routing_walks
 
 
 async def test_child_sessions_settles_hostless_child_after_parent_host_hold_expires(

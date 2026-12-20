@@ -1984,11 +1984,18 @@ class SessionLiveness:
         on this replica (the version lives in the in-memory host
         registry, not the hosts table, so a host connected to another
         replica reads ``None`` here).
+    :param routing_host_id: The host ``host_online`` describes, which the
+        session's requests route through. Meaningful only when
+        ``routing_resolved``.
+    :param routing_resolved: Whether ``routing_host_id`` is the session's
+        resolved routing host, so callers need not walk its ancestors again.
     """
 
     runner_online: bool
     host_online: bool | None
     host_version: str | None = None
+    routing_host_id: str | None = None
+    routing_resolved: bool = False
 
 
 async def _apply_liveness_to_items(

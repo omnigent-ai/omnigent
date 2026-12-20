@@ -584,6 +584,10 @@ class SessionConnectivity:
         its requests route through, as
         :func:`~omnigent.runner.routing.routing_host_id` resolves it.
         ``None`` otherwise.
+    :param routing_resolved: Whether ``host_id or inherited_host_id`` is
+        already what :func:`~omnigent.runner.routing.routing_host_id`
+        returns, including ``None``. ``False`` for a hostless session that
+        is not a sub-agent, such as a side chat.
     """
 
     runner_id: str | None
@@ -592,6 +596,7 @@ class SessionConnectivity:
     imported: bool = False
     runner_last_seen: int | None = None
     inherited_host_id: str | None = None
+    routing_resolved: bool = False
 
 
 @dataclass(frozen=True)

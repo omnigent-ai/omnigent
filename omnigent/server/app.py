@@ -4976,6 +4976,8 @@ def create_app(
                 runner_online=runner_online,
                 host_online=host_online,
                 host_version=host_version,
+                routing_host_id=bound_host_id,
+                routing_resolved=conn.routing_resolved,
             )
         return result
 
