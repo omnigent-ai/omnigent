@@ -97,13 +97,15 @@ async def test_failure_and_timeout_return_none(monkeypatch: pytest.MonkeyPatch) 
     assert all(client.stopped for client in _FakeClient.instances)
 
 
-async def test_missing_sdk_returns_none_without_a_warning(
+async def test_missing_sdk_names_the_fix_without_a_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.delitem(sys.modules, "copilot")
     monkeypatch.setattr(copilot_models.importlib.util, "find_spec", lambda _name: None)
 
-    assert await _rows() is None
+    rows, reason = await copilot_models.copilot_model_listing()
+    assert rows is None
+    assert reason == copilot_models.MISSING_SDK_REASON
     assert "unavailable" not in caplog.text
     assert _FakeClient.instances == []
 
