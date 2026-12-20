@@ -244,6 +244,7 @@ function parsePlace(kind: string, id: string | undefined, params: Params): Works
     case "agent":
       return { kind, id: needsId(kind, id) };
     case "chat":
+    case "space":
       return id === undefined || id === "" ? { kind } : { kind, id };
     case "search": {
       noId(kind, id);
@@ -398,6 +399,7 @@ function placeId(place: WorkspacePlace): string | undefined {
     case "agent":
       return place.id;
     case "chat":
+    case "space":
       return place.id;
     default:
       return undefined;

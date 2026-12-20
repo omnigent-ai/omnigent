@@ -23,6 +23,7 @@ import {
 import { FILE_TREE_THEME, WORKSPACE_FILE_TREE_CLASS } from "@/components/file-tree/fileTreeStyle";
 import { useTreeRowTooltip } from "@/components/file-tree/treeRowTooltip";
 import {
+  folderListingRefusal,
   type WorkspaceFile,
   listingCutOff,
   useWorkspaceDirectories,
@@ -91,7 +92,7 @@ export interface FilesTreeProps {
   reveal: FilesTreeReveal | null;
   /** The viewed file, relative to the browsed folder; the tree opens down to it once per file. */
   activeFile?: string | null;
-  /** Reveal Active File: opens down to the viewed file again and brings it into view. */
+  /** Reveal active file: opens down to the viewed file again and brings it into view. */
   activeReveal?: FilesTreeActiveReveal | null;
   /** The tree took up `activeReveal`, so the request can be let go. */
   onActiveRevealHandled?: (key: number) => void;
@@ -477,7 +478,10 @@ function FilesTreeRows(props: FilesTreeProps) {
   );
   const cutOffListing = cutOffListings.find(({ folder }) => folder === shownCutOffFolder);
   const status = treeStatus({
-    failed,
+    failed:
+      failed === undefined
+        ? undefined
+        : { folder: failed, refusal: folderListingRefusal(directories.get(failed)?.error) },
     pending,
     cutOff: cutOffListing && {
       count: cutOffListing.entries.length,
@@ -548,11 +552,15 @@ function treeStatus({
   pending,
   cutOff,
 }: {
-  failed?: string;
+  failed?: { folder: string; refusal: string | null };
   pending?: string;
   cutOff?: { count: number; name: string };
 }): string | null {
-  if (failed !== undefined) return `Couldn’t load ${failed.split("/").at(-1)}.`;
+  if (failed !== undefined) {
+    const name = failed.folder.split("/").at(-1);
+    // The server's reason, e.g. that the folder is outside what the session can open.
+    return failed.refusal ? `Couldn’t load ${name}: ${failed.refusal}` : `Couldn’t load ${name}.`;
+  }
   if (pending !== undefined) return `Loading ${pending.split("/").at(-1)}…`;
   if (cutOff)
     return `Showing the first ${cutOff.count.toLocaleString("en-US")} entries of ${cutOff.name}.`;
@@ -659,7 +667,7 @@ function useRevealFolder(
  * Expands the folders above `file` one listing at a time, then selects its row and
  * brings it into view without moving focus. Each tree does this once per viewed file:
  * the same file again, after a refresh or a remount, leaves the reader's folders as
- * they are, unless a Reveal Active File `request` asks for it again. A folder collapsed
+ * they are, unless a Reveal active file `request` asks for it again. A folder collapsed
  * while a deeper listing loads ends the reveal, so it stays shut, across a remount too.
  */
 function useRevealActiveFile({
@@ -686,7 +694,7 @@ function useRevealActiveFile({
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
   // `seenOpen`: the folders above the file this reveal has seen open, by it or already.
-  // `asked`: a Reveal Active File request, which carries on though its file has closed.
+  // `asked`: a Reveal active file request, which carries on though its file has closed.
   const pending = useRef<{ file: string; seenOpen: Set<string>; asked: boolean } | null>(null);
   const handledRequest = useRef<number | null>(null);
   const latestHandled = useRef(onRequestHandled);

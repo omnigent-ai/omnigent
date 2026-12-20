@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import math
 import threading
@@ -238,6 +239,14 @@ def _sse_safe_attributes(event: dict[str, Any]) -> dict[str, object]:
         value = event.get(key)
         if value is not None and not isinstance(value, (dict, list)):
             attrs[key] = value
+    if event.get("type") in ("response.elicitation_request", "response.elicitation_resolved"):
+        elicitation_id = event.get("elicitation_id")
+        if isinstance(elicitation_id, str) and 0 < len(elicitation_id) <= 256:
+            # Caller-defined ids can contain capabilities or text; retain only correlation.
+            with contextlib.suppress(UnicodeEncodeError):
+                attrs["elicitation_id_sha256"] = hashlib.sha256(
+                    elicitation_id.encode("utf-8")
+                ).hexdigest()
     if event.get("type") == "session.status":
         count = event.get("background_task_count")
         if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
@@ -594,10 +603,10 @@ async def subscribe(
                 except TimeoutError:
                     # Queue was idle past the heartbeat deadline. Emit
                     # a synthetic keepalive. Its wire bytes give the
-                    # route's ``request.is_disconnected()`` check and
-                    # the client's SSE read-timeout something to fire
-                    # against if the socket has gone half-open (e.g.
-                    # after a laptop sleep).
+                    # server's disconnect detection and the client's
+                    # SSE read-timeout something to fire against if
+                    # the socket has gone half-open (e.g. after a
+                    # laptop sleep).
                     yield {"type": "session.heartbeat"}
                     continue
             if item is _DONE:

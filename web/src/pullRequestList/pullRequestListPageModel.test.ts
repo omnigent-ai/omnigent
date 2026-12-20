@@ -12,7 +12,6 @@ import {
   DEFAULT_PAGE_DISPLAY,
   effectivePageSort,
   pageSortAvailable,
-  githubAvatarUrl,
   groupPageRows,
   initials,
   isDefaultDisplay,
@@ -27,6 +26,7 @@ import {
   showsGroupHeader,
   sortAfterHeaderClick,
   sortPageRows,
+  withHeldRow,
   pageDisplayModified,
   pageSortOptions,
   SEARCH_ORDER_DISPLAY,
@@ -505,16 +505,6 @@ describe("pageCi", () => {
 });
 
 describe("avatars", () => {
-  it("reads GitHub's public picture only for github.com logins", () => {
-    expect(githubAvatarUrl("ada-l", "github.com")).toBe(
-      "https://avatars.githubusercontent.com/ada-l?s=64",
-    );
-    expect(githubAvatarUrl("ada", "github.example.com")).toBeUndefined();
-    expect(githubAvatarUrl("ada", null)).toBeUndefined();
-    expect(githubAvatarUrl("renovate[bot]", "github.com")).toBeUndefined();
-    expect(githubAvatarUrl("org/team", "github.com")).toBeUndefined();
-  });
-
   it.each([
     ["Ada Lovelace", "AL"],
     ["olaf-geirsson_data", "OG"],
@@ -681,5 +671,24 @@ describe("rowLinkTooltip", () => {
       sessionSource: { session: null, alsoIn: [{ id: "child-b", name: "Docs" }] },
     });
     expect(rowLinkTooltip(own, "#1")).toBe("Fix retries\nacme/app\nAlso in Docs");
+  });
+});
+
+describe("withHeldRow", () => {
+  const listed = [row({ number: 1, state: "draft" }), row({ number: 2 })];
+
+  it("puts the held row in place of its current one, keeping the order", () => {
+    const held = row({ number: 1, state: "draft", title: "As the menu opened" });
+    const now = [row({ number: 1, state: "open" }), row({ number: 2 })];
+    expect(withHeldRow(now, held)).toEqual([held, now[1]]);
+  });
+
+  it("returns the rows unchanged with nothing held", () => {
+    expect(withHeldRow(listed, null)).toBe(listed);
+  });
+
+  it("doesn't bring back a held row the list no longer has", () => {
+    const remaining = [row({ number: 2 })];
+    expect(withHeldRow(remaining, listed[0]!)).toBe(remaining);
   });
 });

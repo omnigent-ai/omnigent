@@ -985,6 +985,35 @@ def _read_build_info() -> tuple[float, str] | None:
     return ts, sha
 
 
+def format_version() -> str:
+    """Render the version line shown by ``--version`` and ``version``.
+
+    Always includes the package version. When the build hook in
+    ``setup.py`` wrote ``omnigent/_build_info.py``, the line is
+    additionally annotated with the short commit SHA and the build
+    time in ISO-8601 UTC. For source checkouts that have never
+    been built, only the bare version prints.
+
+    :returns: Either ``"omnigent 0.1.0"`` (no build info), or
+        ``"omnigent 0.1.0 (010cf77c, built 2026-05-21T14:34:45Z)"``.
+    """
+    import datetime
+
+    from omnigent.version import VERSION
+
+    info = _read_build_info()
+    if info is None:
+        return f"omnigent {VERSION}"
+    epoch, sha = info
+    when = datetime.datetime.fromtimestamp(epoch, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if sha:
+        # Short SHA (first 8 chars): enough to disambiguate in bug
+        # reports without making the line unwieldy.
+        return f"omnigent {VERSION} ({sha[:8]}, built {when})"
+    # _build_info exists but has no SHA (built without git available).
+    return f"omnigent {VERSION} (built {when})"
+
+
 def _get_distribution() -> importlib.metadata.Distribution | None:
     """Resolve our installed distribution, or ``None`` if not installed.
 

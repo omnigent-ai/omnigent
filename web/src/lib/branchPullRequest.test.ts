@@ -1,3 +1,4 @@
+// @vitest-environment node
 // The host's branch list as the branch's PR, a question or none, and the user's choice.
 
 import { afterEach, describe, expect, it, vi } from "vitest";

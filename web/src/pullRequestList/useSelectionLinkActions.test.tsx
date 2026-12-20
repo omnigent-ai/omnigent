@@ -30,40 +30,42 @@ const allTwoBlocked =
   "Your browser blocked all 2 pull requests from opening. Allow pop-ups for this site, then try again.";
 const oneBlocked =
   "Your browser blocked the pull request from opening. Allow pop-ups for this site, then try again.";
-/** Waits out the Toaster's close animation, after which a dismissed toast is marked removed. */
+/** Longer than the Toaster's close animation, after which a dismissed toast is marked removed. */
+const CLOSE_ANIMATION_MS = 500;
 const settle = () =>
   act(async () => {
-    await new Promise((resolve) => {
-      setTimeout(resolve, 500);
-    });
+    await vi.advanceTimersByTimeAsync(CLOSE_ANIMATION_MS + 1);
   });
 
 beforeEach(() => {
+  vi.useFakeTimers();
   outcome.mockReset().mockReturnValue("blocked");
   render(<Toaster />);
 });
 afterEach(() => {
   toast.dismiss();
   cleanup();
+  vi.useRealTimers();
 });
 
 describe("openSelectionLinks's blocked notice", () => {
-  it("stays, with the new count, when Open the Rest is blocked again, and goes once they open", async () => {
+  it("stays, with the new count, when Open the rest is blocked again, and goes once they open", async () => {
     outcome.mockImplementation((_conversation, href) =>
       href === linkTo(1).href ? "opened" : "blocked",
     );
     act(() => openSelectionLinks("conv_1", [linkTo(1), linkTo(2), linkTo(3)]));
-    fireEvent.click(await screen.findByRole("button", { name: "Open the Rest" }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    fireEvent.click(screen.getByRole("button", { name: "Open the rest" }));
     await settle();
     expect(shownNotices()).toEqual([expect.stringContaining(allTwoBlocked)]);
-    expect(screen.getByRole("button", { name: "Try Again" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
     expect(outcome.mock.calls.slice(3)).toEqual([
       ["conv_1", linkTo(2).href],
       ["conv_1", linkTo(3).href],
     ]);
 
     outcome.mockReturnValue("opened");
-    fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await settle();
     expect(shownNotices()).toEqual([]);
   });
@@ -85,7 +87,7 @@ describe("openSelectionLinks's blocked notice", () => {
     // Retrying one opens just its own and leaves the other's.
     outcome.mockClear();
     const firstNotice = screen.getByText(allTwoBlocked).closest("[data-sonner-toast]")!;
-    fireEvent.click(within(firstNotice as HTMLElement).getByRole("button", { name: "Try Again" }));
+    fireEvent.click(within(firstNotice as HTMLElement).getByRole("button", { name: "Try again" }));
     await settle();
     expect(outcome.mock.calls.map(([, href]) => href)).toEqual([linkTo(1).href, linkTo(2).href]);
     expect(shownNotices()).toEqual([expect.stringContaining(oneBlocked)]);

@@ -15,6 +15,7 @@ import {
   openWorkspaceFileLink,
   openWorkspaceLink,
   resetWorkspaceTabsSessionsForTests,
+  showWorkspacePullRequests,
   showsOnlyEmptyNewTab,
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
@@ -500,5 +501,46 @@ describe("a tab's landing", () => {
     await store.open({ place: { kind: "pulls" } }, { opener: "user" });
     expect(store.landing(store.selectedTabId()!)?.choices).toBe(sessionChoiceCount("s1"));
     expect(sessionChoiceCount("s1")).toBeGreaterThan(0);
+  });
+});
+
+describe("showWorkspacePullRequests", () => {
+  const PR_B = "https://github.com/acme/app/pull/12";
+  const bTab = (view: "summary" | "changes"): WorkspaceTab => ({
+    id: "b",
+    place: { kind: "pull", url: PR_B, view },
+    openedBy: "restore",
+  });
+  const shown = () => {
+    const { store } = workspaceTabsSession("s1");
+    return { tabs: store.tabs().length, selected: store.selectedTabId(), b: store.findTab("b") };
+  };
+
+  it("shows the section a link names in the PR's tab already open behind another", async () => {
+    seedTabs([FILES_TAB, bTab("summary"), A_TAB]);
+    await showWorkspacePullRequests("s1", { kind: "pull", url: `${PR_B}/files` });
+    const after = shown();
+    expect(after.tabs).toBe(3);
+    expect(after.selected).toBe("b");
+    expect(after.b?.place).toEqual({ kind: "pull", url: PR_B, view: "changes" });
+    // From Changes, a link to its Commits moves it on again.
+    await showWorkspacePullRequests("s1", { kind: "pull", url: `${PR_B}/commits` });
+    expect(shown().b?.place).toEqual({ kind: "pull", url: PR_B, view: "commits" });
+  });
+
+  it("moves the selected PR's own tab to the section a link in it names", async () => {
+    seedTabs([FILES_TAB, bTab("summary")]);
+    await showWorkspacePullRequests("s1", { kind: "pull", url: `${PR_B}/files` });
+    const after = shown();
+    expect(after.tabs).toBe(2);
+    expect(after.b?.place).toMatchObject({ kind: "pull", url: PR_B, view: "changes" });
+  });
+
+  it("keeps the section a tab shows for a link to the PR itself", async () => {
+    seedTabs([FILES_TAB, bTab("changes"), A_TAB]);
+    await showWorkspacePullRequests("s1", { kind: "pull", url: PR_B });
+    const after = shown();
+    expect(after.selected).toBe("b");
+    expect(after.b?.place).toMatchObject({ view: "changes" });
   });
 });
