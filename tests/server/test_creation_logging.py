@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import httpx
 import pytest
 
@@ -9,6 +11,25 @@ from omnigent import debug_logging
 from omnigent.server import creation_logging
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent
+
+
+def test_runner_connect_wait_metric_respects_telemetry_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from opentelemetry import metrics
+
+    meter = Mock()
+    monkeypatch.setattr(metrics, "get_meter", lambda _name: meter)
+    monkeypatch.delenv("OMNIGENT_TELEMETRY_ENABLED", raising=False)
+    creation_logging.record_runner_connect_wait(1.5, "connected")
+    meter.create_histogram.assert_not_called()
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
+    creation_logging.record_runner_connect_wait(1.5, "connected")
+    meter.create_histogram.return_value.record.assert_called_once_with(
+        1.5, {"outcome": "connected"}
+    )
 
 
 def test_creation_stage_accumulates_repeated_measurements(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -43,7 +64,7 @@ def test_creation_stage_records_failed_work(monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "invalid", "managed_failure", "child_failure"])
 async def test_creation_request_correlation_and_classification(
-    client: httpx.AsyncClient, outcome: str
+    client: httpx.AsyncClient, outcome: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     agent = await create_test_agent(client, name="logging-test")
     agent_id = agent["id"]
@@ -55,10 +76,27 @@ async def test_creation_request_correlation_and_classification(
     elif outcome == "invalid":
         body = {"agent_id": 42}
 
-    with capture_debug_rows("server") as rows:
+    caplog.clear()
+    with (
+        capture_debug_rows("server") as rows,
+        caplog.at_level(logging.INFO, logger="omnigent.server.app"),
+    ):
         response = await client.post("/v1/sessions", json=body)
         # Reads and unrelated requests must not grow the creation denominator.
         await client.get("/v1/sessions")
+
+    completion_records = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "Session creation request finished"
+    ]
+    expected_level = {
+        "success": logging.INFO,
+        "invalid": logging.WARNING,
+        "managed_failure": logging.WARNING,
+        "child_failure": logging.WARNING,
+    }[outcome]
+    assert [record.levelno for record in completion_records] == [expected_level]
 
     starts = [row for row in rows if row["event_name"] == "session_creation_started"]
     ends = [
@@ -126,6 +164,7 @@ async def test_session_created_logs_parent_session_id_for_child(
     ]
     assert len(parent_created) == 1
     assert "parent_session_id" not in parent_created[0]["attributes"]
+    assert "created_by_session_id" not in parent_created[0]["attributes"]
     assert parent_created[0]["attributes"]["harness"] == "claude-sdk"
 
     child_agent = await create_test_agent(
@@ -309,3 +348,22 @@ async def test_bundle_creation_links_persistence_before_launch_failure(
     end = next(row for row in rows if row["event_name"] == final_name)
     assert end["session_id"] == created[0]["session_id"]
     assert (response.status_code >= 400) is managed
+
+
+@pytest.mark.parametrize("creator", [None, "manager"])
+def test_independent_creation_reports_authorized_creator(creator: str | None) -> None:
+    debug_logging.reset_request_audit_attrs()
+    try:
+        creation_logging.creation_metadata(
+            parent_session_id=None, host_type="managed", created_by_session_id=creator
+        )
+        with capture_debug_rows("server") as rows:
+            creation_logging.session_created("worker", created_by_session_id=creator)
+        attrs = rows[0]["attributes"]
+        assert attrs.get("created_by_session_id") == creator
+        assert "parent_session_id" not in attrs
+        assert attrs["session_kind"] == "default"
+        assert debug_logging.current_request_audit_attrs().get("created_by_session_id") == creator
+    finally:
+        debug_logging.reset_request_audit_attrs()
+        debug_logging.set_current_session_id(None)

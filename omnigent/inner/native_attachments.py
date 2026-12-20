@@ -46,6 +46,10 @@ _ATTACHMENT_RETRY_STATUSES = frozenset({408, 500, 502, 503, 504})
 # marker line for the consumers that regex-match it (forwarders, title
 # seeding): brackets end the match early, newlines break the line shape.
 _MARKER_UNSAFE = re.compile(r"[\[\]\r\n]")
+# Marker-breaking and control characters, kept out of filenames and reference lines.
+_FILENAME_UNSAFE = re.compile(r"[\[\]\x00-\x1f\x7f\ud800-\udfff]")
+_MAX_FILENAME_BYTES = 200
+_MAX_FILENAME_SUFFIX_CHARS = 16
 FRAMEWORK_NOTICE_BLOCK_TYPE = "_omnigent_framework_notice"
 
 # Maps a data-URI MIME type to the file extension used when no filename
@@ -94,27 +98,57 @@ def parse_data_uri(uri: str) -> DataUri:
     return DataUri(mime_type=mime_part, base64_payload=payload)
 
 
+def decode_data_uri(uri: str) -> tuple[bytes, str] | None:
+    """
+    Decode a ``data:`` URI's payload, as materializing an attachment does.
+
+    :param uri: Data URI string, e.g. ``"data:image/png;base64,iVBOR..."``.
+    :returns: ``(raw_bytes, mime_type)``, or ``None`` when the URI has no
+        payload or the payload is not valid base64.
+    """
+    try:
+        parsed = parse_data_uri(uri)
+        return base64.b64decode(parsed.base64_payload), parsed.mime_type
+    except (ValueError, binascii.Error):
+        return None
+
+
 # Upload limits for files that the harness opens with filesystem tools.
 # The server enforces these per session, including copies between sessions.
 MAX_FILESYSTEM_ATTACHMENT_UPLOAD_BYTES: int = 50 * 1024 * 1024
 MAX_SESSION_FILESYSTEM_ATTACHMENTS: int = 20
 MAX_SESSION_FILESYSTEM_ATTACHMENT_BYTES: int = 200 * 1024 * 1024
 
-# These formats require the harness's filesystem tools by default. Match by
-# extension because browsers can mislabel Office documents as ZIP or generic
-# binary data.
-DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset(
+# Older runtimes recognize only these extensions without a delivery record.
+_LEGACY_FILESYSTEM_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset(
     {".zip", ".docx", ".xlsx", ".pptx", ".db", ".sqlite", ".sqlite3"}
+)
+# Match by extension because browsers can mislabel binary files.
+DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS: frozenset[str] = (
+    _LEGACY_FILESYSTEM_ATTACHMENT_EXTENSIONS | {".mp4", ".mov", ".webm"}
 )
 
 # Harnesses supporting uploads and history restoration for these file formats.
 FILESYSTEM_ATTACHMENT_HARNESSES: frozenset[str] = frozenset({"claude-native", "codex-native"})
 
+# These adapters already render uploaded attachments as local file paths.
+FILESYSTEM_ATTACHMENT_UPLOAD_HARNESSES: frozenset[str] = FILESYSTEM_ATTACHMENT_HARNESSES | {
+    "pi-native",
+    "cursor-native",
+    "kiro-native",
+    "goose-native",
+    "antigravity-native",
+    "qwen-native",
+    "kimi-native",
+    "hermes-native",
+    "devin-native",
+}
+
 # Advertised by builds that can deliver and restore these attachments.
 CAP_FILESYSTEM_ATTACHMENTS = "filesystem_attachments"
 
 # Advertised by builds that follow the delivery recorded for an upload, so a
-# type outside the default extensions also reaches the harness as a file.
+# type outside the legacy extensions also reaches the harness as a file.
 CAP_FILESYSTEM_ATTACHMENT_DELIVERY = "filesystem_attachment_delivery"
 
 # Key recording how an upload is delivered, in its ``source_metadata`` and on
@@ -151,7 +185,8 @@ def requires_filesystem(filename: str | None) -> bool:
     Whether an attachment needs a harness that can open local files.
 
     :param filename: The original filename, e.g. ``"report.docx"``.
-    :returns: True for supported archives, Office documents, and databases.
+    :returns: True for supported archives, Office documents, databases, and
+        MP4, MOV, and WebM videos.
     """
     return DEFAULT_FILESYSTEM_ATTACHMENT_POLICY.matches(filename)
 
@@ -181,9 +216,13 @@ def filesystem_attachment_capability(filenames: Iterable[str | None]) -> str:
 
     :param filenames: Names of files delivered as files, e.g. ``["a.zip"]``.
     :returns: :data:`CAP_FILESYSTEM_ATTACHMENT_DELIVERY` when any name is
-        outside the default extensions, else :data:`CAP_FILESYSTEM_ATTACHMENTS`.
+        outside the legacy extensions, else :data:`CAP_FILESYSTEM_ATTACHMENTS`.
     """
-    if all(requires_filesystem(filename) for filename in filenames):
+    if all(
+        filename is not None
+        and PurePath(filename).suffix.lower() in _LEGACY_FILESYSTEM_ATTACHMENT_EXTENSIONS
+        for filename in filenames
+    ):
         return CAP_FILESYSTEM_ATTACHMENTS
     return CAP_FILESYSTEM_ATTACHMENT_DELIVERY
 
@@ -287,11 +326,106 @@ def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Pat
     if decoded is None:
         return None
     raw_bytes, filename = decoded
+    return _write_attachment(attachment_cache_dir(bridge_dir), filename, raw_bytes)
 
+
+# Workspace folder holding uploads too large to inline, relative to the
+# session's working directory so the agent's file tools can open them.
+WORKSPACE_ATTACHMENT_DIR = PurePath(".omnigent", "uploads")
+
+# Text uploads above this many raw bytes are delivered to the workspace.
+TEXT_INLINE_BUDGET_BYTES: int = 512 * 1024
+
+# Keeps uploads out of version control when the workspace is a repository.
+_WORKSPACE_ATTACHMENT_GITIGNORE = b"*\n"
+
+
+def materialize_workspace_attachment(
+    filename: str | None, raw_bytes: bytes, workspace: Path
+) -> Path | None:
+    """
+    Write an upload under the session workspace for the agent's file tools.
+
+    Uses the same safe naming and no-follow writes as
+    :func:`materialize_attachment`, so a repository cannot redirect the write
+    through a planted symlink.
+
+    :param filename: The upload's name, e.g. ``"export.csv"``; any directory
+        part is dropped. ``None`` gets a generated name.
+    :param raw_bytes: The file contents to write.
+    :param workspace: Absolute session working directory, e.g. ``Path("/repo")``.
+    :returns: Path to the written file under :data:`WORKSPACE_ATTACHMENT_DIR`,
+        or ``None`` when it could not be written.
+    """
+    if not workspace.is_dir():
+        # Creating the uploads folder would bring back a workspace that was removed.
+        return None
+    # Named by content when unnamed, so replaying history reuses the same file.
+    default = f"attachment_{hashlib.sha256(raw_bytes).hexdigest()[:12]}.txt"
+    # A dot-named upload would be masked by sandboxes that hide nested dotfiles.
+    name = _safe_attachment_filename(filename, default).lstrip(".") or default
+    return _write_attachment(workspace / WORKSPACE_ATTACHMENT_DIR, name, raw_bytes, gitignore=True)
+
+
+def workspace_attachment_reference_line(
+    path: Path,
+    *,
+    filename: str,
+    media_type: str,
+    size_bytes: int,
+    line_count: int,
+    long_lines: bool = False,
+) -> str:
+    """
+    Model-facing line that points at an upload delivered to the workspace.
+
+    Opens with the ``[Attached: <path>]`` shape :func:`attachment_reference_line`
+    uses, so transcript consumers recognize it.
+
+    :param path: Where the upload was written, e.g. ``Path("/repo/.omnigent/uploads/a.csv")``.
+    :param filename: The upload's name as the user sent it, e.g. ``"a.csv"``.
+    :param media_type: The upload's MIME type, e.g. ``"text/csv"``.
+    :param size_bytes: The written file's size in bytes.
+    :param line_count: The file's line count, to help page through it.
+    :param long_lines: Whether some lines are too long to read whole, so the
+        agent reads byte ranges instead.
+    :returns: The reference text.
+    """
+    name = _FILENAME_UNSAFE.sub("_", filename)
+    media_type = _FILENAME_UNSAFE.sub("_", media_type)
+    how_to_read = (
+        "Some of its lines are very long, so read byte ranges with sys_os_shell "
+        "(for example head -c or dd) instead of whole lines."
+        if long_lines
+        else "Read it with sys_os_read, using offset and limit to page through it."
+    )
+    return (
+        f"[Attached: {path}]\n"
+        f"The user attached {name} ({media_type}, {size_bytes:,} bytes, "
+        f"{line_count:,} lines). It is too large to include in this message, so it "
+        f"was saved at the path above. {how_to_read}"
+    )
+
+
+def _write_attachment(
+    attachments_dir: Path, filename: str, raw_bytes: bytes, *, gitignore: bool = False
+) -> Path | None:
+    """
+    Write *raw_bytes* as *filename* inside *attachments_dir* without following symlinks.
+
+    :param attachments_dir: Destination; its parent is created when missing.
+    :param filename: Safe base filename, e.g. ``"diagram.png"``.
+    :param raw_bytes: Decoded attachment payload.
+    :param gitignore: Also place a ``.gitignore`` ignoring the folder's contents,
+        before the upload so an upload named ``.gitignore`` cannot take its place.
+    :returns: The written path, or ``None`` when the write was refused or failed.
+    """
     if filename in (".", "..") or os.sep in filename:
         return None
-
-    attachments_dir = attachment_cache_dir(bridge_dir)
+    if not _no_follow_writes_supported():
+        # Without no-follow writes a planted symlink could redirect the file.
+        _logger.warning("Cannot write attachments safely on this platform")
+        return None
     try:
         attachments_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         root_fd = os.open(attachments_dir.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -305,10 +439,19 @@ def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Pat
             )
         finally:
             os.close(root_fd)
-    except OSError:
+    except (OSError, ValueError):
         _logger.warning("Refusing to materialize into %s", attachments_dir, exc_info=True)
         return None
     try:
+        if (
+            gitignore
+            and _place_no_follow(dir_fd, ".gitignore", _WORKSPACE_ATTACHMENT_GITIGNORE) != "placed"
+        ):
+            # Without the ignore rule the upload could be staged into the repository.
+            _logger.warning(
+                "Refusing to materialize into %s without its .gitignore", attachments_dir
+            )
+            return None
         stem, suffix = os.path.splitext(filename)
         digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
         for name in (filename, f"{stem}_{digest}{suffix}"):
@@ -320,7 +463,7 @@ def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Pat
                 return attachments_dir / name
         _logger.warning("Attachment names for %s already hold other content", filename)
         return None
-    except OSError:
+    except (OSError, ValueError):
         _logger.warning("Failed to materialize attachment %s", filename, exc_info=True)
         return None
     finally:
@@ -347,22 +490,50 @@ def _decode_attachment_block(block: Mapping[str, object]) -> tuple[bytes, str] |
             )
         return None
 
-    try:
-        parsed = parse_data_uri(data_uri)
-        raw_bytes = base64.b64decode(parsed.base64_payload)
-    except (ValueError, binascii.Error):
-        _logger.warning("Failed to decode data URI for attachment", exc_info=True)
+    decoded = decode_data_uri(data_uri)
+    if decoded is None:
+        _logger.warning("Failed to decode data URI for attachment")
         return None
+    raw_bytes, mime_type = decoded
 
-    ext = MIME_TO_EXT.get(parsed.mime_type, "")
-    filename = block.get("filename")
-    if not isinstance(filename, str) or not filename:
-        filename = f"attachment_{uuid.uuid4().hex[:8]}{ext}"
-    else:
-        # ``.name`` drops any directory part, so "../../etc/passwd" becomes
-        # "passwd" and a traversal attempt can't escape the destination dir.
-        filename = Path(filename).name or f"attachment_{uuid.uuid4().hex[:8]}{ext}"
-    return raw_bytes, _MARKER_UNSAFE.sub("_", filename)
+    ext = MIME_TO_EXT.get(mime_type, "")
+    default = f"attachment_{uuid.uuid4().hex[:8]}{ext}"
+    return raw_bytes, _safe_attachment_filename(block.get("filename"), default)
+
+
+def _safe_attachment_filename(filename: object, default: str) -> str:
+    """
+    Reduce a client-supplied filename to a base name safe to write and quote.
+
+    :param filename: The upload's name, e.g. ``"../../etc/passwd"``.
+    :param default: Name used when *filename* is missing or empty.
+    :returns: A name with no directory part and no marker-breaking
+        characters, e.g. ``"passwd"``.
+    """
+    # ``.name`` drops any directory part, so "../../etc/passwd" becomes
+    # "passwd" and a traversal attempt can't escape the destination dir.
+    name = Path(filename).name if isinstance(filename, str) and filename else ""
+    name = _FILENAME_UNSAFE.sub("_", name or default)
+    stem, suffix = os.path.splitext(name)
+    if len(suffix) > _MAX_FILENAME_SUFFIX_CHARS:
+        stem, suffix = name, ""
+    # Leaves room under the 255-byte name limit for the collision digest.
+    room = _MAX_FILENAME_BYTES - len(suffix.encode())
+    stem = stem.encode()[:room].decode("utf-8", errors="ignore")
+    return f"{stem}{suffix}" or default
+
+
+def _no_follow_writes_supported() -> bool:
+    """
+    Whether this platform has the primitives :func:`_write_attachment` relies on.
+
+    Windows lacks ``O_NOFOLLOW``, ``O_DIRECTORY`` and ``dir_fd`` support.
+
+    :returns: ``True`` when attachments can be written without following symlinks.
+    """
+    return all(
+        hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK", "fchmod")
+    ) and all(function in os.supports_dir_fd for function in (os.open, os.mkdir, os.unlink))
 
 
 def _place_no_follow(
@@ -376,8 +547,9 @@ def _place_no_follow(
     :param raw_bytes: Decoded attachment payload.
     :returns: ``"placed"`` when the name now holds *raw_bytes* (freshly
         created, or an identical regular file reused with its execute bits
-        cleared); ``"taken"`` when it holds other content or is not a regular
-        file; ``"symlink"`` when it is a symlink.
+        cleared); ``"taken"`` when it holds other content, is not a regular
+        file, or is an executable hardlinked elsewhere; ``"symlink"`` when it
+        is a symlink.
     :raises OSError: When writing a new file fails part-way.
     """
     try:
@@ -393,8 +565,14 @@ def _place_no_follow(
             return "taken"
         if _read_fd(fd, info.st_size) != raw_bytes:
             return "taken"
+        mode = stat.S_IMODE(info.st_mode)
+        if not mode & 0o111:
+            return "placed"
+        # Clearing execute bits on a hardlink would also change the file it links to.
+        if info.st_nlink > 1:
+            return "taken"
         try:
-            os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o111)
+            os.fchmod(fd, mode & ~0o111)
         except OSError:
             # A reused file must not stay executable; if the bits can't be
             # cleared, fall through to the collision name instead.
@@ -465,8 +643,11 @@ UNRESOLVED_ATTACHMENT_MARKER_PATTERN = r"\[Attachment [^\]]+ could not be loaded
 
 # TUI forwarders strip local file paths from mirrored chat bubbles.
 # Codex's binary file inputs also use the "[Attached file: ...]" shape.
+# Only absolute paths are materialized uploads; a workspace-relative marker is
+# an inline "@file" mention from the web composer and stays in the sentence.
 ATTACHMENT_MARKER_STRIP_PATTERN = (
-    rf"\[Attached(?: file)?:[^\]]*\]|{UNRESOLVED_ATTACHMENT_MARKER_PATTERN}"
+    r"\[Attached(?: file)?: (?:/|[A-Za-z]:[\\/]|\\\\)[^\]]*\]"
+    rf"|{UNRESOLVED_ATTACHMENT_MARKER_PATTERN}"
 )
 
 
@@ -579,13 +760,28 @@ def framework_notice_block(source_metadata: Mapping[str, object]) -> dict[str, o
     return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "source_metadata": dict(source_metadata)}
 
 
-def framework_notices(content: object) -> list[str]:
-    """Extract transient framework notices from structured content."""
+def framework_text_notice_block(text: str) -> dict[str, object]:
+    """Carry server-written context beside a message, never inside its text."""
+    # Not ``text``: content flattening, here and on older hosts, must skip it.
+    return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "context": text}
+
+
+def framework_notices(content: object, *, written: bool = True) -> list[str]:
+    """Extract transient framework notices from structured content.
+
+    :param written: Include server-written notices, such as the sender; ``False``
+        keeps only attachment notices.
+    """
     if not isinstance(content, list):
         return []
     notices: list[str] = []
     for block in content:
         if not isinstance(block, dict) or block.get("type") != FRAMEWORK_NOTICE_BLOCK_TYPE:
+            continue
+        server_text = block.get("context")
+        if isinstance(server_text, str):
+            if written:
+                notices.append(server_text)
             continue
         text = resize_notice(block.get("source_metadata"))
         if text:
@@ -812,7 +1008,15 @@ async def resolve_session_item_file_references(
     :returns: The same items with resolvable attachment blocks rewritten
         to carry ``image_url`` / ``file_data`` data URIs.
     """
+    messages: list[dict[str, Any]] = []
     for item in items:
+        if item.get("type") == "compaction":
+            snapshot = item.get("compacted_messages")
+            if isinstance(snapshot, list):
+                messages.extend(message for message in snapshot if isinstance(message, dict))
+        else:
+            messages.append(item)
+    for item in messages:
         content = item.get("content")
         if item.get("type") != "message" or not isinstance(content, list):
             continue

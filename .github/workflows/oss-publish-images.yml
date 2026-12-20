@@ -68,7 +68,7 @@ jobs:
     # Skipped on reconcile_floating dispatches — that only drives the
     # reconcile-floating retag job.
     if: github.repository == 'omnigent-ai/omnigent' && !inputs.reconcile_floating
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Multi-arch: the linux/arm64 leg cross-builds under QEMU emulation on this
     # amd64 runner, which roughly doubles the host-image build time (emulated
     # npm/pip native steps). Cold-cache server, host, and provider image builds
@@ -95,7 +95,7 @@ jobs:
           enable-cache: false
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -290,11 +290,11 @@ jobs:
     permissions:
       contents: read
       packages: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Log in to GHCR (read-only)
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -365,7 +365,7 @@ jobs:
     permissions:
       contents: read
       packages: write # retag within GHCR via GITHUB_TOKEN
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -382,7 +382,7 @@ jobs:
           enable-cache: false
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

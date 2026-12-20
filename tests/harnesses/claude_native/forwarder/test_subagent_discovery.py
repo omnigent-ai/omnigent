@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
+import omnigent.util.http_retry as http_retry
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
@@ -100,6 +101,81 @@ async def test_subagent_watcher_registers_a_task_named_spawn(
     assert start_paths == {"a-worker": "/v1/sessions/conv_root/events"}
     assert state.subagents["a-worker"].child_conversation_id == "conv_a-worker"
     assert state.subagents["a-worker"].parent_subagent_id is None
+
+
+async def test_a_rate_limited_registration_holds_back_its_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 429 on one sub-agent's registration holds back the siblings found in the same poll.
+
+    They stay unregistered and register on a later poll, once the shared gate opens.
+    """
+    monkeypatch.setattr(http_retry.random, "random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
+    for index in range(3):
+        _seed_subagent_on_disk(
+            transcript_path=transcript_path,
+            subagent_id=f"w{index}",
+            agent_type="Explore",
+            description=f"sibling {index}",
+            tool_use_id=f"toolu_w{index}",
+        )
+    registrations: list[str] = []
+    rate_limited = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") != "external_subagent_start":
+            return httpx.Response(202, json={})
+        subagent_id = body["data"]["subagent_id"]
+        registrations.append(subagent_id)
+        if rate_limited:
+            return httpx.Response(429, json={})
+        return httpx.Response(
+            202, json={"queued": False, "child_session_id": f"conv_{subagent_id}"}
+        )
+
+    # A millisecond step keeps the per-registration retry short in real time; the gate's
+    # own clock is pinned, so it stays closed until the test advances it.
+    gate = http_retry.RateLimitGate(base_s=0.001)
+    start_retries = forwarder._PostRetryTracker(base_delay_s=0.0, rate_limit_gate=gate)
+    state = forwarder.SubagentForwardState(subagents={})
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+
+        async def poll() -> None:
+            nonlocal state
+            state = await forwarder._forward_available_subagents(
+                client=client,
+                parent_session_id="conv_root",
+                bridge_dir=bridge_dir,
+                transcript_path=transcript_path,
+                state=state,
+                agent_name="claude-native-ui",
+                start_retry_tracker=start_retries,
+                item_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+                status_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+            )
+
+        await poll()
+        assert registrations == ["w0"]
+        assert state.subagents == {}
+        rate_limited = False
+        now[0] += 1.0
+        await asyncio.sleep(0.01)
+        await poll()
+
+    assert sorted(registrations[1:]) == ["w0", "w1", "w2"]
+    assert {sid: entry.child_conversation_id for sid, entry in state.subagents.items()} == {
+        "w0": "conv_w0",
+        "w1": "conv_w1",
+        "w2": "conv_w2",
+    }
 
 
 async def test_subagent_watcher_posts_external_subagent_start_for_new_meta(
@@ -187,8 +263,14 @@ async def test_subagent_watcher_posts_external_subagent_start_for_new_meta(
         server.server_close()
 
 
+@pytest.mark.parametrize(
+    ("parent_spawn", "server_requires_tool_id"),
+    [("tool", False), ("slash_command", False), ("slash_command", True)],
+)
 async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
     tmp_path: Path,
+    parent_spawn: str,
+    server_requires_tool_id: bool,
 ) -> None:
     """Nested Claude agents register under their immediate Omnigent parent."""
     bridge_dir = tmp_path / "bridge"
@@ -240,6 +322,20 @@ async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
             )
             + "\n"
         )
+    if parent_spawn == "slash_command":
+        # Forked slash commands have no tool call; native metadata identifies
+        # their children even before the corresponding spawn record is flushed.
+        transcript_path.write_text("", encoding="utf-8")
+        parent_transcript.write_text("", encoding="utf-8")
+        parent_meta_path = parent_transcript.with_suffix(".meta.json")
+        parent_meta = json.loads(parent_meta_path.read_text(encoding="utf-8"))
+        parent_meta.pop("toolUseId")
+        parent_meta.update(description="/code-review example", spawnDepth=1)
+        parent_meta_path.write_text(json.dumps(parent_meta), encoding="utf-8")
+        child_meta_path = child_transcript.with_suffix(".meta.json")
+        child_meta = json.loads(child_meta_path.read_text(encoding="utf-8"))
+        child_meta.update(parentAgentId="z-parent", spawnDepth=2)
+        child_meta_path.write_text(json.dumps(child_meta), encoding="utf-8")
     start_paths: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -247,6 +343,15 @@ async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
         if body.get("type") != "external_subagent_start":
             return httpx.Response(202, json={})
         subagent_id = body["data"]["subagent_id"]
+        if parent_spawn == "slash_command" and subagent_id == "z-parent":
+            assert "tool_use_id" not in body["data"]
+            if server_requires_tool_id:
+                return httpx.Response(
+                    400,
+                    json={
+                        "message": "external_subagent_start requires non-empty data.tool_use_id"
+                    },
+                )
         start_paths[subagent_id] = request.url.path
         return httpx.Response(
             202,
@@ -257,12 +362,30 @@ async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
         transport=httpx.MockTransport(handler),
         base_url="http://ap",
     ) as client:
+        if server_requires_tool_id:
+            rejected = await forwarder._forward_available_subagents(
+                client=client,
+                parent_session_id="conv_root",
+                bridge_dir=bridge_dir,
+                transcript_path=transcript_path,
+                state=forwarder.SubagentForwardState(subagents={}),
+                agent_name="claude-native-ui",
+                start_retry_tracker=forwarder._PostRetryTracker(
+                    base_delay_s=0.0, max_permanent_attempts=1
+                ),
+                item_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+                status_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+            )
+            assert rejected.subagents == {}
+            assert forwarder._read_subagent_forward_state(bridge_dir) == rejected
+            assert not (bridge_dir / "dead_letter.jsonl").exists()
+            server_requires_tool_id = False
         state = await forwarder._forward_available_subagents(
             client=client,
             parent_session_id="conv_root",
             bridge_dir=bridge_dir,
             transcript_path=transcript_path,
-            state=forwarder.SubagentForwardState(subagents={}),
+            state=forwarder._read_subagent_forward_state(bridge_dir),
             agent_name="claude-native-ui",
             start_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
             item_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
@@ -301,6 +424,35 @@ async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
 
     assert start_paths["b-grandchild"] == "/v1/sessions/conv_a-child/events"
     assert restarted.subagents["b-grandchild"].parent_subagent_id == "a-child"
+
+
+@pytest.mark.parametrize(
+    ("lineage", "accepted"),
+    [
+        ({"spawnDepth": 1}, True),
+        ({"parentAgentId": "parent", "spawnDepth": 2}, True),
+        ({"parentAgentId": "parent"}, True),
+        ({"toolUseId": "toolu_spawn"}, True),
+        ({}, False),
+        ({"spawnDepth": 2}, False),
+        ({"spawnDepth": True}, False),
+        ({"spawnDepth": 1, "toolUseId": None}, False),
+        ({"spawnDepth": 1, "toolUseId": ""}, False),
+        ({"parentAgentId": ""}, False),
+        ({"parentAgentId": "worker"}, False),
+        ({"parentAgentId": "parent", "spawnDepth": 1}, False),
+    ],
+)
+def test_subagent_metadata_requires_a_spawn_call_or_explicit_lineage(
+    tmp_path: Path, lineage: dict[str, Any], accepted: bool
+) -> None:
+    """A missing tool call is valid only when native metadata proves the parent."""
+    meta_path = tmp_path / "agent-worker.meta.json"
+    meta_path.write_text(
+        json.dumps({"agentType": "general-purpose", "description": "/code-review", **lineage}),
+        encoding="utf-8",
+    )
+    assert (forwarder._read_subagent_meta(meta_path) is not None) is accepted
 
 
 async def test_subagent_watcher_parks_child_of_a_parked_parent(

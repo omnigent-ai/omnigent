@@ -1,7 +1,9 @@
-// Header split/close controls for the main terminal view (flag-gated, desktop owners).
+// Header split/close controls for the classic main terminal view (flag-gated, desktop owners).
+// The panes view splits from its panes and their keys instead.
 
-import { useState, type ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { Columns2Icon, Rows2Icon, XIcon } from "lucide-react";
+import { SPLIT_TERMINAL_KEYS } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -14,6 +16,7 @@ import { showToast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useTerminalSplitHotkey } from "@/hooks/useTerminalSplitHotkey";
 import {
   findAgentTerminal,
   isAgentTerminalKey,
@@ -34,11 +37,13 @@ import {
   type TerminalSplitAxis,
 } from "@/lib/terminalSplitLayout";
 import { CloseShellDialog } from "./CloseShellDialog";
+import { usePanesViewShown } from "./panesViewGate";
+import { useShellCloseRequest } from "./shellCloseCheck";
 import { resolveDefaultShell, writePreferredShell } from "./preferredShell";
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { updateTerminalSplit, useTerminalSplitPanes } from "./terminalSplitPanesStore";
 
-export function TerminalSplitControls({
+export const TerminalSplitControls = memo(function TerminalSplitControls({
   conversationId,
   permissionLevel = null,
 }: {
@@ -46,6 +51,7 @@ export function TerminalSplitControls({
   permissionLevel?: number | null;
 }) {
   const enabled = isFeatureEnabled(useServerInfo(), "splittable_terminal_view_ui");
+  const panesView = usePanesViewShown(conversationId);
   const terminalFirst = useTerminalFirst();
   const isMobile = useIsMobileViewport();
   const { data: agent } = useSessionAgent(conversationId);
@@ -53,12 +59,21 @@ export function TerminalSplitControls({
   const create = useCreateTerminal(conversationId);
   const deleteTerminal = useDeleteTerminal(conversationId);
   const split = useTerminalSplitPanes(conversationId);
-  // The shell a pending close targets, fixed when the dialog opens.
-  const [closeTarget, setCloseTarget] = useState<TerminalInfo | null>(null);
+  // The shells a pending close targets, fixed when the dialog opens.
+  const closeShell = useShellCloseRequest<TerminalInfo>(
+    conversationId,
+    "split_controls_close",
+    // MainTerminalView prunes each pane once its terminal leaves the list.
+    (closing) => {
+      for (const terminal of eachTerminalOnce(closing)) deleteTerminal.mutate(terminal.id);
+    },
+  );
+  const closing = eachTerminalOnce(closeShell.pending?.items ?? []);
   const agentTerminal = findAgentTerminal(terminals);
   const declaredShells = agent?.terminals ?? [];
   if (
     !enabled ||
+    panesView ||
     isMobile ||
     !terminalFirst?.isTerminalFirst ||
     terminalFirst.isShellView ||
@@ -83,7 +98,7 @@ export function TerminalSplitControls({
     split && !focusedShell && !isAgentTerminalKey(split.focusedKey) ? split.focusedKey : null;
   const closePane = () => {
     if (focusedShell) {
-      setCloseTarget(focusedShell);
+      closeShell.request(focusedShell, [focusedShell.id]);
       return;
     }
     updateTerminalSplit(conversationId, (current) => {
@@ -95,8 +110,8 @@ export function TerminalSplitControls({
 
   const splitWith = (shell: string, axis: TerminalSplitAxis) => {
     writePreferredShell(shell);
-    create.mutate(shell, {
-      onSuccess: (info) => {
+    create.launch(shell, {
+      onOpen: (info) => {
         const newKey = terminalTabKey(info);
         updateTerminalSplit(conversationId, (current) => {
           const layout = current?.layout ?? agentKey;
@@ -105,7 +120,19 @@ export function TerminalSplitControls({
           return { layout: splitTerminalLayout(layout, target, newKey, axis), focusedKey: newKey };
         });
       },
-      onError: (error) => showToast(`Couldn't open a shell: ${error.message}`),
+      onError: (error, opened) => {
+        if (opened) {
+          const openedKey = terminalTabKey(opened);
+          updateTerminalSplit(conversationId, (current) => {
+            const layout = current && removeTerminalLayoutKey(current.layout, openedKey);
+            if (!layout || typeof layout === "string") return undefined;
+            const keys = terminalLayoutKeys(layout);
+            const focusedKey = keys.includes(current.focusedKey) ? current.focusedKey : keys[0];
+            return { layout, focusedKey };
+          });
+        }
+        showToast(`Couldn't open a shell: ${error.message}`);
+      },
     });
   };
 
@@ -113,6 +140,7 @@ export function TerminalSplitControls({
     <div className="hidden items-center md:flex" data-testid="terminal-split-controls">
       <SplitMenu
         label="Split right"
+        axis="columns"
         icon={<Columns2Icon className="size-3.5" />}
         disabled={create.isPending}
         shells={shellOptions}
@@ -120,6 +148,7 @@ export function TerminalSplitControls({
       />
       <SplitMenu
         label="Split down"
+        axis="rows"
         icon={<Rows2Icon className="size-3.5" />}
         disabled={create.isPending}
         shells={shellOptions}
@@ -141,36 +170,46 @@ export function TerminalSplitControls({
         </HeaderTooltip>
       )}
       <CloseShellDialog
-        open={closeTarget !== null}
-        shellLabel={closeTarget && terminalDisplayLabel(closeTarget)}
-        onCancel={() => setCloseTarget(null)}
-        onConfirm={() => {
-          // MainTerminalView prunes the pane once the terminal leaves the list.
-          if (closeTarget) deleteTerminal.mutate(closeTarget.id);
-          setCloseTarget(null);
-        }}
+        open={closeShell.pending !== null}
+        shellCount={closing.length}
+        shellLabel={closing.length === 1 ? terminalDisplayLabel(closing[0]) : null}
+        busy={closeShell.pending?.busy}
+        onCancel={closeShell.cancel}
+        onConfirm={closeShell.confirm}
       />
     </div>
   );
+});
+
+/** A shell closed twice before its check answered is still one shell to ask about and kill. */
+function eachTerminalOnce(terminals: readonly TerminalInfo[]): TerminalInfo[] {
+  return [...new Map(terminals.map((terminal) => [terminal.id, terminal])).values()];
 }
 
 /** One split direction: a header icon opening the shell-type picker, default first. */
 function SplitMenu({
   label,
+  axis,
   icon,
   disabled,
   shells,
   onPick,
 }: {
   label: string;
+  axis: TerminalSplitAxis;
   icon: ReactNode;
   disabled: boolean;
   shells: string[];
   onPick: (shell: string) => void;
 }) {
+  // The chord skips the picker and opens the default shell. It stays bound while a
+  // create is pending so a second press is still claimed instead of reaching the PTY.
+  useTerminalSplitHotkey(axis, () => {
+    if (!disabled) onPick(shells[0]);
+  });
   return (
     <DropdownMenu>
-      <HeaderTooltip label={label}>
+      <HeaderTooltip label={label} shortcut={SPLIT_TERMINAL_KEYS[axis]}>
         <DropdownMenuTrigger asChild>
           <Button
             type="button"
@@ -198,12 +237,22 @@ function SplitMenu({
   );
 }
 
-function HeaderTooltip({ label, children }: { label: string; children: ReactNode }) {
+function HeaderTooltip({
+  label,
+  shortcut,
+  children,
+}: {
+  label: string;
+  shortcut?: string[];
+  children: ReactNode;
+}) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>{children}</TooltipTrigger>
       {/* The header sits at top-0, so a top-side tooltip would be clipped. */}
-      <TooltipContent side="bottom">{label}</TooltipContent>
+      <TooltipContent side="bottom" shortcut={shortcut}>
+        {label}
+      </TooltipContent>
     </Tooltip>
   );
 }

@@ -15,12 +15,13 @@ import pytest
 
 from omnigent._runner_startup import RunnerStartupProgress
 from omnigent.harnesses.codex_native import main as codex_native
+from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 from tests.harnesses.codex_native.session._support import (
     _write_source_rollout,
 )
 
 
-def test_wrapper_spec_raw_instructions_resolves_prompt(tmp_path: Path) -> None:
+def test_wrapper_spec_startup_instructions_resolves_prompt(tmp_path: Path) -> None:
     """The ``omnigent codex`` wrapper's own materialized spec is resolvable.
 
     Its ``prompt`` field is real ``AgentSpec.instructions`` content, not
@@ -28,16 +29,17 @@ def test_wrapper_spec_raw_instructions_resolves_prompt(tmp_path: Path) -> None:
     like any other codex-native author instructions.
     """
     spec_path = codex_native._materialize_codex_agent_spec(tmp_path, model=None)
-    result = codex_native._wrapper_spec_raw_instructions(spec_path)
+    result = codex_native._wrapper_spec_startup_instructions(spec_path)
     assert result is not None
     assert "Codex is running in the session terminal" in result
+    assert result.endswith(WORKSPACE_IMAGE_INSTRUCTION)
 
 
-def test_wrapper_spec_raw_instructions_degrades_on_malformed_spec(tmp_path: Path) -> None:
+def test_wrapper_spec_startup_instructions_degrades_on_malformed_spec(tmp_path: Path) -> None:
     """A malformed wrapper spec must not block the terminal launch."""
     bad_spec = tmp_path / "bad.yaml"
     bad_spec.write_text("not: [valid, agent, spec")
-    assert codex_native._wrapper_spec_raw_instructions(bad_spec) is None
+    assert codex_native._wrapper_spec_startup_instructions(bad_spec) == WORKSPACE_IMAGE_INSTRUCTION
 
 
 @pytest.mark.asyncio
@@ -157,13 +159,59 @@ async def test_prepare_codex_terminal_resumes_with_launch_provider(
     overrides: list[str],
     expected_provider: str | None,
 ) -> None:
-    """CLI cold resume applies the configured provider before attaching the TUI."""
+    """
+    CLI cold resume applies the configured provider before attaching the TUI.
+
+    When a managed config outranks that provider, Codex 0.166+ refuses the
+    resume and names its effective provider; the rollout is restamped and the
+    resume retried under that provider.
+    """
     from unittest.mock import AsyncMock
 
+    from omnigent.harnesses.codex_native import app_server as codex_app_server
     from omnigent.harnesses.codex_native.app_server import NativeCodexLaunch
 
-    server = SimpleNamespace(start=AsyncMock(), close=AsyncMock(), codex_cli_version=(0, 156, 1))
-    preload = AsyncMock(side_effect=RuntimeError("stop after resume"))
+    server = SimpleNamespace(start=AsyncMock(), close=AsyncMock(), codex_cli_version=(0, 166, 0))
+    rollout = _write_source_rollout(
+        codex_home=tmp_path / "codex-home", thread_id="thread_test", source_cwd=str(tmp_path)
+    )
+    later_records = rollout.read_bytes().split(b"\n", 1)[1]
+    resumes: list[dict[str, Any]] = []
+
+    class _ManagedProviderClient:
+        """Preload client for a Codex whose managed config forces ``Databricks``."""
+
+        async def connect(self) -> None:
+            """:returns: None."""
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            """
+            Refuse the launch provider, then stop the launch on the retry.
+
+            :param method: JSON-RPC method, always ``"thread/resume"``.
+            :param params: Resume params.
+            :raises CodexAppServerResponseError: For the first resume.
+            :raises RuntimeError: For the retried resume.
+            """
+            assert method == "thread/resume"
+            resumes.append(params)
+            if len(resumes) == 1:
+                raise codex_app_server.CodexAppServerResponseError(
+                    {
+                        "code": -32600,
+                        "message": "provider mismatch",
+                        "data": {
+                            "type": "modelProviderMismatch",
+                            "modelProvider": expected_provider or "openai",
+                            "currentModelProvider": "Databricks",
+                        },
+                    }
+                )
+            raise RuntimeError("stop after resume")
+
+        async def close(self) -> None:
+            """:returns: None."""
+
     monkeypatch.setattr("omnigent.harnesses.codex_native.bridge._BRIDGE_ROOT", tmp_path)
     monkeypatch.setattr(
         codex_native,
@@ -176,14 +224,20 @@ async def test_prepare_codex_terminal_resumes_with_launch_provider(
         ),
     )
     monkeypatch.setattr(codex_native, "_find_running_codex_terminal", AsyncMock(return_value=None))
-    monkeypatch.setattr(codex_native, "_ensure_local_codex_resume_rollout", AsyncMock())
+    monkeypatch.setattr(
+        codex_native, "_ensure_local_codex_resume_rollout", AsyncMock(return_value=rollout)
+    )
     monkeypatch.setattr(
         codex_native,
         "resolve_native_codex_launch",
         lambda **_kwargs: NativeCodexLaunch(overrides, "test-model", profile),
     )
     monkeypatch.setattr(codex_native, "build_codex_native_server", lambda **_kwargs: server)
-    monkeypatch.setattr(codex_native, "preload_codex_thread_for_resume", preload)
+    monkeypatch.setattr(
+        codex_app_server,
+        "client_for_transport",
+        lambda *_args, **_kwargs: _ManagedProviderClient(),
+    )
 
     with pytest.raises(RuntimeError, match="stop after resume"):
         await codex_native._prepare_codex_terminal(
@@ -197,8 +251,10 @@ async def test_prepare_codex_terminal_resumes_with_launch_provider(
             model=None,
         )
 
-    preload.assert_awaited_once()
-    assert preload.await_args.kwargs["model_provider"] == expected_provider
+    assert [resume.get("modelProvider") for resume in resumes] == [expected_provider, "Databricks"]
+    session_meta, rest = rollout.read_bytes().split(b"\n", 1)
+    assert json.loads(session_meta)["payload"]["model_provider"] == "Databricks"
+    assert rest == later_records
     server.close.assert_awaited_once()
 
 
@@ -686,6 +742,306 @@ async def test_prepare_codex_terminal_via_daemon_overlaps_create_and_host_wait(
     assert prepared.session_id == "conv_new"
     assert order.index("host:start") < order.index("create:end")
     assert host_waits == 1
+
+
+@pytest.mark.asyncio
+async def test_prepare_codex_terminal_via_daemon_live_resume_on_another_host(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    Resuming a session another host serves finds its terminal there.
+
+    Only the replica holding that host's tunnels serves the terminal; asking with
+    this machine's key is refused as ``wrong_replica``. The session's host is also
+    recorded for the attach handshake, and the terminal marked remote.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Temporary directory for bridge state.
+    :returns: None.
+    """
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.session_host import get_session_host, set_session_host
+
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1")
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
+    )
+    original_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """
+        Serve the session from any replica, its terminal only from its host's.
+
+        :param request: Incoming mock HTTP request.
+        :returns: Mock Omnigent response.
+        """
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_remote":
+            return httpx.Response(
+                200,
+                json={
+                    "labels": {"omnigent.wrapper": "codex-native-ui"},
+                    "external_session_id": "thread_remote",
+                    "host_id": "host_remote",
+                },
+            )
+        if request.method == "GET" and path.endswith("/resources/terminals/terminal_codex_main"):
+            if request.headers.get(OMNIGENT_SLICE_KEY_HEADER) != "host_remote":
+                return httpx.Response(
+                    400, json={"error": {"code": "wrong_replica", "slice_key": "host_remote"}}
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "terminal_codex_main",
+                    "metadata": {"tmux_socket": "/tmp/remote.sock", "tmux_target": "main"},
+                },
+            )
+        return httpx.Response(500, json={"error": {"message": f"unexpected {path}"}})
+
+    transport = httpx.MockTransport(handler)
+
+    def client_factory(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        """
+        Inject the mock Omnigent transport into clients created by the helper.
+
+        :param args: Positional ``httpx.AsyncClient`` args.
+        :param kwargs: Keyword ``httpx.AsyncClient`` args.
+        :returns: Async client using the mock transport.
+        """
+        kwargs["transport"] = transport
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(codex_native.httpx, "AsyncClient", client_factory)
+
+    try:
+        prepared = await codex_native._prepare_codex_terminal_via_daemon(
+            base_url="https://example.com",
+            headers={},
+            session_id="conv_remote",
+            session_bundle=None,
+            codex_args=(),
+            model=None,
+            host_id="host_local",
+            workspace="/repo",
+        )
+
+        assert prepared.reattached is True
+        assert prepared.terminal_id == "terminal_codex_main"
+        assert prepared.remote_host_id == "host_remote"
+        assert get_session_host("conv_remote") == "host_remote"
+    finally:
+        set_session_host("conv_remote", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound_runner", ["runner_old", None])
+async def test_prepare_codex_terminal_via_daemon_resume_from_offline_host_launches_here(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bound_runner: str | None,
+) -> None:
+    """
+    A session whose host has no running terminal or runner resumes on this machine.
+
+    The terminal lookup goes to the session's host, but the replacement runner is
+    launched, bound and served here, so those requests carry this machine's key
+    and the terminal is not marked remote.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Temporary directory for bridge state.
+    :param bound_runner: The session's offline runner, or ``None`` when none is bound.
+    :returns: None.
+    """
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.session_host import get_session_host, set_session_host
+
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1")
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
+    )
+    original_async_client = httpx.AsyncClient
+    keys: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """
+        Serve a session whose own host has neither its terminal nor its runner.
+
+        :param request: Incoming mock HTTP request.
+        :returns: Mock Omnigent response.
+        """
+        path = request.url.path
+        key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+        keys.append((request.method, path, key))
+        if request.method == "GET" and path == "/v1/sessions/conv_remote":
+            return httpx.Response(
+                200,
+                json={
+                    "labels": {"omnigent.wrapper": "codex-native-ui"},
+                    "host_id": "host_remote",
+                    "runner_id": bound_runner,
+                },
+            )
+        if request.method == "GET" and path.endswith("/resources/terminals/terminal_codex_main"):
+            if key == "host_remote":
+                return httpx.Response(404, json={"error": {"message": "no terminal"}})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "terminal_codex_main",
+                    "metadata": {"tmux_socket": "/tmp/codex.sock", "tmux_target": "main"},
+                },
+            )
+        if request.method == "GET" and path == "/v1/hosts/host_local":
+            return httpx.Response(200, json={"status": "online"})
+        if request.method == "GET" and path == "/v1/runners/runner_old/status":
+            return httpx.Response(200, json={"online": False})
+        if request.method == "GET" and path == "/v1/runners/runner_new/status":
+            return httpx.Response(200, json={"online": True})
+        if request.method == "POST" and path == "/v1/hosts/host_local/runners":
+            return httpx.Response(200, json={"runner_id": "runner_new"})
+        if request.method in {"PATCH", "POST"}:
+            return httpx.Response(200, json={"id": "terminal_codex_main"})
+        return httpx.Response(500, json={"error": {"message": f"unexpected {path}"}})
+
+    transport = httpx.MockTransport(handler)
+
+    def client_factory(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        """
+        Inject the mock Omnigent transport into clients created by the helper.
+
+        :param args: Positional ``httpx.AsyncClient`` args.
+        :param kwargs: Keyword ``httpx.AsyncClient`` args.
+        :returns: Async client using the mock transport.
+        """
+        kwargs["transport"] = transport
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(codex_native.httpx, "AsyncClient", client_factory)
+
+    try:
+        prepared = await codex_native._prepare_codex_terminal_via_daemon(
+            base_url="https://example.com",
+            headers={},
+            session_id="conv_remote",
+            session_bundle=None,
+            codex_args=(),
+            model=None,
+            host_id="host_local",
+            workspace="/repo",
+        )
+
+        assert prepared.reattached is True
+        assert prepared.remote_host_id is None
+        assert get_session_host("conv_remote") == "host_local"
+        launch = keys.index(("POST", "/v1/hosts/host_local/runners", "host_local"))
+        assert all(key == "host_local" for _, _, key in keys[launch:])
+    finally:
+        set_session_host("conv_remote", None)
+
+
+@pytest.mark.asyncio
+async def test_prepare_codex_terminal_via_daemon_resume_recreates_terminal_on_live_remote_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A session whose host runner is live but has no terminal gets one on that runner.
+
+    The runner is reused rather than replaced, the terminal is created and read on
+    the session's host, and the terminal is marked remote.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Temporary directory for bridge state.
+    :returns: None.
+    """
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.session_host import get_session_host, set_session_host
+
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1")
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
+    )
+    original_async_client = httpx.AsyncClient
+    keys: list[tuple[str, str, str | None]] = []
+    terminal_created = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """
+        Serve a session whose host runner is online without a Codex terminal.
+
+        :param request: Incoming mock HTTP request.
+        :returns: Mock Omnigent response.
+        """
+        nonlocal terminal_created
+        path = request.url.path
+        key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+        keys.append((request.method, path, key))
+        if request.method == "GET" and path == "/v1/sessions/conv_remote":
+            return httpx.Response(
+                200,
+                json={
+                    "labels": {"omnigent.wrapper": "codex-native-ui"},
+                    "host_id": "host_remote",
+                    "runner_id": "runner_live",
+                },
+            )
+        if request.method == "GET" and path == "/v1/hosts/host_local":
+            return httpx.Response(200, json={"status": "online"})
+        if request.method == "GET" and path == "/v1/runners/runner_live/status":
+            return httpx.Response(200, json={"online": key == "host_remote"})
+        if path.endswith("/resources/terminals") and request.method == "POST":
+            terminal_created = key == "host_remote"
+            return httpx.Response(200, json={"id": "terminal_codex_main"})
+        if request.method == "GET" and path.endswith("/resources/terminals/terminal_codex_main"):
+            if not terminal_created:
+                return httpx.Response(404, json={"error": {"message": "no terminal"}})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "terminal_codex_main",
+                    "metadata": {"tmux_socket": "/tmp/remote.sock", "tmux_target": "main"},
+                },
+            )
+        if request.method == "PATCH" and path == "/v1/sessions/conv_remote":
+            return httpx.Response(200, json={})
+        return httpx.Response(500, json={"error": {"message": f"unexpected {path}"}})
+
+    transport = httpx.MockTransport(handler)
+
+    def client_factory(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        """
+        Inject the mock Omnigent transport into clients created by the helper.
+
+        :param args: Positional ``httpx.AsyncClient`` args.
+        :param kwargs: Keyword ``httpx.AsyncClient`` args.
+        :returns: Async client using the mock transport.
+        """
+        kwargs["transport"] = transport
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(codex_native.httpx, "AsyncClient", client_factory)
+
+    try:
+        prepared = await codex_native._prepare_codex_terminal_via_daemon(
+            base_url="https://example.com",
+            headers={},
+            session_id="conv_remote",
+            session_bundle=None,
+            codex_args=(),
+            model=None,
+            host_id="host_local",
+            workspace="/repo",
+        )
+
+        assert prepared.remote_host_id == "host_remote"
+        assert get_session_host("conv_remote") == "host_remote"
+        assert not [path for method, path, _ in keys if method == "POST" and "/runners" in path]
+        reuse = keys.index(("GET", "/v1/runners/runner_live/status", "host_remote"))
+        assert all(key == "host_remote" for _, _, key in keys[reuse:])
+    finally:
+        set_session_host("conv_remote", None)
 
 
 @pytest.mark.asyncio

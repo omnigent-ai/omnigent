@@ -21,14 +21,24 @@ import type { ActiveSelection, SaveStatus } from "./codeViewerHelpers";
 // need the props, not a real DOM editor).
 const h = vi.hoisted(() => ({
   editorProps: null as {
-    options?: { readOnly?: boolean; fontWeight?: string };
+    options?: {
+      readOnly?: boolean;
+      fontWeight?: string;
+      wordWrap?: string;
+      wordBasedSuggestions?: string;
+    };
     theme?: string;
     language?: string;
   } | null,
 }));
 vi.mock("@monaco-editor/react", () => ({
   Editor: (props: {
-    options?: { readOnly?: boolean; fontWeight?: string };
+    options?: {
+      readOnly?: boolean;
+      fontWeight?: string;
+      wordWrap?: string;
+      wordBasedSuggestions?: string;
+    };
     theme?: string;
     language?: string;
   }) => {
@@ -126,7 +136,7 @@ function setupHooks(
     discardAndApplyExternal: vi.fn(),
     dismissExternalUpdate: vi.fn(),
     markSaved: vi.fn(),
-    reconcileServerContent: vi.fn().mockReturnValue(false),
+    beginServerCheck: vi.fn(() => () => "write"),
   });
   vi.mocked(writeHook.useWriteFileContent).mockReturnValue({
     isPending: overrides.isPending ?? false,
@@ -140,7 +150,11 @@ function setupHooks(
 }
 
 function renderEditor(
-  props: { truncated?: boolean; onSaveStatusChange?: (s: SaveStatus) => void } = {},
+  props: {
+    path?: string;
+    truncated?: boolean;
+    onSaveStatusChange?: (s: SaveStatus) => void;
+  } = {},
 ) {
   return render(
     <MonacoCodeEditor
@@ -295,6 +309,51 @@ describe("MonacoCodeEditor read-only / truncated gating", () => {
 
     await waitFor(() => expect(h.editorProps).not.toBeNull());
     expect(h.editorProps?.options?.fontWeight).toBe("500");
+  });
+});
+
+describe("MonacoCodeEditor word suggestions", () => {
+  it.each(["notes.md", "notes.markdown", "src/a.ts", "notes.txt"])(
+    "disables word suggestions only when %s is Markdown",
+    async (path) => {
+      renderEditor({ path });
+      await waitFor(() => expect(h.editorProps).not.toBeNull());
+
+      if (path === "notes.md" || path === "notes.markdown") {
+        expect(h.editorProps?.options?.wordBasedSuggestions).toBe("off");
+      } else {
+        expect(h.editorProps?.options).not.toHaveProperty("wordBasedSuggestions");
+      }
+    },
+  );
+});
+
+describe("MonacoCodeEditor word wrap", () => {
+  it("leaves long lines unwrapped by default", async () => {
+    renderEditor();
+    await waitFor(() => expect(h.editorProps).not.toBeNull());
+    expect(h.editorProps?.options?.wordWrap).toBe("off");
+  });
+
+  it("passes the wrap toggle to the live editor's options", async () => {
+    const { rerender } = renderEditor();
+    await waitFor(() => expect(h.editorProps?.options?.wordWrap).toBe("off"));
+
+    rerender(
+      <MonacoCodeEditor
+        content="const x = 1;"
+        conversationId="conv_1"
+        path="src/a.ts"
+        isSettled={true}
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        wrapLines
+      />,
+    );
+
+    // Preservation of edits and selection across the toggle is checked in the E2E.
+    expect(h.editorProps?.options?.wordWrap).toBe("on");
   });
 });
 

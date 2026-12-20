@@ -1,4 +1,4 @@
-"""Startup settings for persistent task scheduling."""
+"""Startup and runtime settings for scheduled tasks."""
 
 from typing import Self
 
@@ -10,11 +10,15 @@ class ScheduledTaskSchedulerConfig(BaseModel):
 
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid", allow_inf_nan=False)
 
-    poll_seconds: float = Field(default=30, gt=0)
+    host_reconnect_grace_seconds: float = Field(default=180, gt=0)
+    startup_retry_seconds: float = Field(default=30, gt=0)
+    # Short enough for a timer of a few minutes to fire close to its time.
+    poll_seconds: float = Field(default=15, gt=0)
     renewal_seconds: float = Field(default=30, gt=0)
     lease_seconds: int = Field(default=120, gt=0)
     batch_size: int = Field(default=100, gt=0)
     max_startups: int = Field(default=100, gt=0)
+    recovery_seconds: float = Field(default=30, gt=0)
 
     @model_validator(mode="after")
     def check_renewal_interval(self) -> Self:
