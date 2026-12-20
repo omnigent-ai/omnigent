@@ -465,11 +465,14 @@ async def test_one_slack_channel_per_project(make: Any, concurrent: bool) -> Non
 
 
 @pytest.mark.asyncio
-async def test_pilot_hook_refuses_new_shares_and_links_for_its_owner_but_keeps_existing_ones(
+async def test_pilot_hook_allows_viewers_but_gates_higher_shares_and_new_links(
     make: Any, db_uri: str
 ) -> None:
-    """Bob's pilot seat ends: his new shares and links are refused, including a Manager's
-    share on his project, while his existing share and link still list and revoke."""
+    """Viewer grants stay available outside the pilot; higher grants and new links do not.
+    Existing shares and links remain readable and revocable.
+    """
+    from omnigent.server.auth import SharingMode
+
     pilot = {ALICE, BOB}
     app, alice, alice_project, _ = await make("factory", opted_in=True, people=True)
     app.state.factory_sharing_allowed = lambda owner_id: owner_id in pilot
@@ -507,14 +510,15 @@ async def test_pilot_hook_refuses_new_shares_and_links_for_its_owner_but_keeps_e
         ).status_code == 200
 
         pilot.discard(BOB)
-        # Bob's new share and link are refused, and so is Alice's Manager share on his project.
-        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})).status_code == 403
+        # Higher grants still need the owner's pilot seat, even when a Manager grants them.
+        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "editor"})).status_code == 403
         # Retrying a link that already exists returns it, not a refusal.
         retried = await bob.post(bob_links, json={"channel_id": "C0BOB"})
         assert retried.status_code == 200 and retried.json()["id"] == link_id
         assert (
-            await alice.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})
+            await alice.put(f"{bob_shares}/{DANA}", json={"level": "manager"})
         ).status_code == 403
+        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})).status_code == 200
 
         # Existing grants and links still read, list and revoke, and stay listed as Bob's.
         carol = {"X-Forwarded-Email": CAROL}
@@ -529,6 +533,8 @@ async def test_pilot_hook_refuses_new_shares_and_links_for_its_owner_but_keeps_e
         assert (await bob.delete(f"{bob_links}/{link_id}")).json()["deleted"] is True
         assert (await bob.post(bob_links, json={"channel_id": "C0NEW"})).status_code == 403
         assert _claim(app, "C0NEW") is None
+        app.state.factory_sharing_mode = lambda: SharingMode.OFF
+        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})).status_code == 403
 
 
 @pytest.mark.asyncio
