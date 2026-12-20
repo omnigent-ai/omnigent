@@ -6,7 +6,7 @@ import { getOmnigentPersistSessionList } from "@/lib/host";
 import { requestResult, transactionDone } from "@/lib/indexedDbRequests";
 
 import { mergeEntries } from "./merge";
-import type { CatalogEntry, CatalogKey, EffectiveReader } from "./types";
+import type { CatalogEntry, CatalogKey, EffectiveReader, SessionHost } from "./types";
 import { parseStoredEntry, validLogin } from "./validate";
 
 export const PULL_REQUEST_METADATA_DATABASE = "omnigent-pr-metadata";
@@ -39,6 +39,10 @@ interface StoredNamespace {
   userId: string;
   generation: string;
   effectiveReaders: Record<string, EffectiveReader>;
+  /** By session: its current host, which every tab and a reload must agree on. */
+  sessionHosts?: Record<string, SessionHost>;
+  /** By the scheduler's reader key: when each of its calls in the last minute was sent. */
+  rateWindow?: Record<string, number[]>;
   revokedAt?: number;
 }
 
@@ -102,14 +106,58 @@ function validEffectiveReaders(value: unknown): Record<string, EffectiveReader> 
   return readers;
 }
 
-/** Merge `incoming` into `into`: per repository, the newer answer's reader wins. */
-export function mergeEffectiveReaders(
-  into: Record<string, EffectiveReader>,
-  incoming: Readonly<Record<string, EffectiveReader>>,
-): Record<string, EffectiveReader> {
+/** The session hosts `value` holds that are well formed. */
+export function validSessionHosts(value: unknown): Record<string, SessionHost> {
+  const hosts: Record<string, SessionHost> = {};
+  if (typeof value !== "object" || value === null) return hosts;
+  for (const [sessionId, host] of Object.entries(value as Record<string, unknown>)) {
+    const candidate = host as Partial<SessionHost> | null;
+    if (
+      candidate &&
+      typeof candidate.hostId === "string" &&
+      typeof candidate.movedAt === "number" &&
+      Number.isFinite(candidate.movedAt)
+    )
+      hosts[sessionId] = { hostId: candidate.hostId, movedAt: candidate.movedAt };
+  }
+  return hosts;
+}
+
+/** Merge `incoming` into `into`: per session, the host it moved to last. */
+export function mergeSessionHosts(
+  into: Readonly<Record<string, SessionHost>>,
+  incoming: Readonly<Record<string, SessionHost>>,
+): Record<string, SessionHost> {
   const merged = { ...into };
+  for (const [sessionId, host] of Object.entries(incoming)) {
+    const known = merged[sessionId];
+    if (!known || host.movedAt > known.movedAt) merged[sessionId] = host;
+  }
+  return merged;
+}
+
+/**
+ * Merge `incoming` into `into`: per repository, the newer answer's reader, compared only within
+ * the session's current host. Each host stamps on its own clock, so an old host's later
+ * `read_at` says nothing, and its readers are dropped.
+ */
+export function mergeEffectiveReaders(
+  into: Readonly<Record<string, EffectiveReader>>,
+  incoming: Readonly<Record<string, EffectiveReader>>,
+  sessionHosts: Readonly<Record<string, SessionHost>> = {},
+): Record<string, EffectiveReader> {
+  const merged: Record<string, EffectiveReader> = {};
+  const current = (key: string, reader: EffectiveReader) => {
+    const [sessionId] = JSON.parse(key) as [string];
+    const host = sessionHosts[sessionId];
+    return !host || host.hostId === reader.hostId;
+  };
+  for (const [key, reader] of Object.entries(into)) if (current(key, reader)) merged[key] = reader;
   for (const [key, reader] of Object.entries(incoming)) {
-    if (!merged[key] || reader.readAt > merged[key].readAt) merged[key] = reader;
+    if (!current(key, reader)) continue;
+    const known = merged[key];
+    if (!known || known.hostId !== reader.hostId || reader.readAt > known.readAt)
+      merged[key] = reader;
   }
   return merged;
 }
@@ -117,6 +165,7 @@ export function mergeEffectiveReaders(
 export interface LoadedNamespace {
   generation: string;
   effectiveReaders: Record<string, EffectiveReader>;
+  sessionHosts: Record<string, SessionHost>;
   entries: CatalogEntry[];
 }
 
@@ -125,6 +174,7 @@ export interface FlushRequest {
   upserts: readonly CatalogEntry[];
   deletes: readonly CatalogKey[];
   effectiveReaders: Readonly<Record<string, EffectiveReader>>;
+  sessionHosts: Readonly<Record<string, SessionHost>>;
   /** Re-read inside the transaction: a flag that turned off writes nothing. */
   enabled: () => boolean;
 }
@@ -134,6 +184,7 @@ export type FlushResult =
       status: "committed";
       entries: CatalogEntry[];
       effectiveReaders: Record<string, EffectiveReader>;
+      sessionHosts: Record<string, SessionHost>;
     }
   | { status: "revoked" }
   | { status: "disabled" };
@@ -220,6 +271,7 @@ export class PullRequestMetadataStore {
     return {
       generation: record.generation,
       effectiveReaders: validEffectiveReaders(record.effectiveReaders),
+      sessionHosts: validSessionHosts(record.sessionHosts),
       entries: loaded,
     };
   }
@@ -274,14 +326,24 @@ export class PullRequestMetadataStore {
       written.push(merged);
     }
     for (const key of request.deletes) entries.delete(entryId(this.namespace.id, key));
+    record.sessionHosts = mergeSessionHosts(
+      validSessionHosts(record.sessionHosts),
+      request.sessionHosts,
+    );
     record.effectiveReaders = mergeEffectiveReaders(
       validEffectiveReaders(record.effectiveReaders),
       request.effectiveReaders,
+      record.sessionHosts,
     );
     namespaces.put(record);
     await this.evict(entries);
     await done;
-    return { status: "committed", entries: written, effectiveReaders: record.effectiveReaders };
+    return {
+      status: "committed",
+      entries: written,
+      effectiveReaders: record.effectiveReaders,
+      sessionHosts: record.sessionHosts,
+    };
   }
 
   /** Evict the least recently used entries to below 90% of a cap the namespace is over. */
@@ -305,6 +367,7 @@ export class PullRequestMetadataStore {
   async read(ids: readonly string[]): Promise<{
     entries: Map<string, CatalogEntry>;
     effectiveReaders: Record<string, EffectiveReader>;
+    sessionHosts: Record<string, SessionHost>;
   }> {
     const transaction = this.database.transaction([ENTRIES, NAMESPACES], "readonly");
     const done = transactionDone(transaction);
@@ -320,7 +383,49 @@ export class PullRequestMetadataStore {
       transaction.objectStore(NAMESPACES).get(this.namespace.id),
     )) as StoredNamespace | undefined;
     await done;
-    return { entries: found, effectiveReaders: validEffectiveReaders(record?.effectiveReaders) };
+    return {
+      entries: found,
+      effectiveReaders: validEffectiveReaders(record?.effectiveReaders),
+      sessionHosts: validSessionHosts(record?.sessionHosts),
+    };
+  }
+
+  /**
+   * Count a call about to be sent for `readerKey`, unless `cap` calls went in the last
+   * `windowMs`: in one transaction, so every tab and a new leader share the same window.
+   *
+   * @returns Whether the call may go now.
+   */
+  async reserveCall(
+    readerKey: string,
+    now: number,
+    cap: number,
+    windowMs: number,
+  ): Promise<boolean> {
+    const transaction = this.database.transaction([NAMESPACES], "readwrite");
+    const done = transactionDone(transaction);
+    const namespaces = transaction.objectStore(NAMESPACES);
+    const record = (await requestResult(namespaces.get(this.namespace.id))) as
+      StoredNamespace | undefined;
+    if (!record || record.revokedAt !== undefined) {
+      transaction.abort();
+      await done.catch(() => {});
+      return false;
+    }
+    const windows: Record<string, number[]> = {};
+    // Keep only the last minute of every reader's sends, and only well-formed times.
+    for (const [key, times] of Object.entries(record.rateWindow ?? {})) {
+      const recent = Array.isArray(times)
+        ? times.filter((time) => typeof time === "number" && now - time < windowMs)
+        : [];
+      if (recent.length) windows[key] = recent;
+    }
+    const sent = windows[readerKey] ?? [];
+    const allowed = sent.length < cap;
+    if (allowed) windows[readerKey] = [...sent, now];
+    namespaces.put({ ...record, rateWindow: windows } satisfies StoredNamespace);
+    await done;
+    return allowed;
   }
 
   /**
@@ -340,6 +445,7 @@ export class PullRequestMetadataStore {
       scope: this.namespace.scope,
       userId: this.namespace.userId,
       effectiveReaders: {},
+      sessionHosts: {},
       generation: newGeneration(),
       revokedAt: now,
     } satisfies StoredNamespace);

@@ -24,6 +24,8 @@ export interface ReadAnswer {
   validators?: readonly GroupValidators[];
   /** The user asked for it: only such an answer may replace `MERGED`. */
   refresh?: boolean;
+  /** When this tab sent the call it answers, on the browser's clock; see the session's host. */
+  sentAt?: number;
 }
 
 export function emptyEntry(key: CatalogKey, identity: Identity, now: number): CatalogEntry {
@@ -237,4 +239,18 @@ export function mergeEntries(stored: CatalogEntry, mine: CatalogEntry): CatalogE
     applyMissing(merged, missingAt);
   }
   return merged;
+}
+
+/**
+ * The host's clock stepped back: keep the values but forget their stamps and ETags, so the
+ * next answer of each group replaces them and reads them without validators.
+ */
+export function clearStamps(entry: CatalogEntry): void {
+  for (const field of CATALOG_FIELDS) {
+    const stamp = entry.setAt[field];
+    if (stamp) entry.setAt[field] = { readAt: 0, source: stamp.source };
+  }
+  entry.validators = {};
+  entry.confirmedAt = {};
+  if (entry.missingAt !== undefined) entry.missingAt = 0;
 }
