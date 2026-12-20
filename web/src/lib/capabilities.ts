@@ -18,7 +18,6 @@
 import { ApiError, parseRetryAfterMs } from "./apiError";
 import { hostFetch } from "./host";
 import { isRetryableRequestError, queryRetryDelay } from "./queryRetry";
-import { isSandboxRepoInCatalog, isValidSandboxRepoUrl } from "./sandboxRepositories";
 import { isNetworkFailure, observeServerResponse } from "./serverRestart";
 import {
   effectiveQuickPickEnabled,
@@ -1139,27 +1138,6 @@ export function sandboxOptionLabel(provider: string | null): string {
     SANDBOX_PROVIDER_NAMES[provider] ??
     provider.replace(/(?:^|_)+([^_]|$)/g, (_, c, i) => `${i && c ? " " : ""}${c.toUpperCase()}`);
   return `${name} Sandbox`;
-}
-
-/**
- * Warning for a Factory project whose roles would launch on a sandbox provider
- * that lists the repositories it can open, when ``url`` isn't one of them.
- *
- * @returns The warning text, or `null` when the provider lists none or lists ``url``.
- */
-export function sandboxRepoCatalogWarning(
-  info: ServerInfo | "loading",
-  provider: string | null,
-  url: string,
-): string | null {
-  const catalog =
-    info !== "loading" && provider
-      ? (info.sandbox_provider_capabilities?.[provider]?.repo_catalog ?? [])
-      : [];
-  if (catalog.length === 0 || !isValidSandboxRepoUrl(url) || isSandboxRepoInCatalog(url, catalog))
-    return null;
-  const supported = catalog.map((repo) => repo.name).join(", ");
-  return `${sandboxOptionLabel(provider)} can't open this repository yet, so this project's roles will need a local host. Supported: ${supported}.`;
 }
 
 /**

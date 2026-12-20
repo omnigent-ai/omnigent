@@ -32,11 +32,7 @@ import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import {
-  isFeatureEnabled,
-  sandboxOptionLabel,
-  sandboxRepoCatalogWarning,
-} from "@/lib/capabilities";
+import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
@@ -51,7 +47,7 @@ import { factoryKeys } from "@/lib/factoryApi";
 import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
-import { sandboxRepoProblem } from "@/lib/sandboxRepositories";
+import { isSandboxRepoInCatalog, sandboxRepoProblem } from "@/lib/sandboxRepositories";
 import {
   clearProjectLaunchDefaults,
   projectConfigWithLaunch,
@@ -351,8 +347,8 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
-    if (factoryEnabled && repositoryChanged) {
-      if (repositories.length > 0 && pendingRepoUrl.trim() !== "") {
+    if (factoryEnabled && (repositoryEdited || (catalogMode && !unsupportedRepository))) {
+      if (!catalogMode && repositories.length > 0 && pendingRepoUrl.trim() !== "") {
         setRepositoryProblem(
           sandboxRepoProblem(pendingRepoUrl, "")?.message ??
             "Finish or clear the repository URL before saving.",
@@ -360,7 +356,11 @@ export function ProjectSettingsDialog({
         return;
       }
       const url = repositoryDraft.url.trim();
-      const branch = repositoryDraft.branch.trim();
+      const branch = catalogMode ? "" : repositoryDraft.branch.trim();
+      if (catalogMode && unsupportedRepository) {
+        setRepositoryProblem(unsupportedRepositoryMessage);
+        return;
+      }
       const problem = sandboxRepoProblem(url, branch);
       setRepositoryProblem(problem?.message ?? null);
       if (problem) return;
@@ -484,18 +484,26 @@ export function ProjectSettingsDialog({
   // The host the agent picker's readiness badges check against (its config
   // hints show whether a harness is set up there). Null when no concrete host.
   const warningHost = onlineHosts.find((h) => h.host_id === browsableHostId) ?? null;
-  const repositoryDraft = repositories[0] ?? { url: pendingRepoUrl, branch: "" };
   const offered = info !== "loading" ? info.sandbox_providers : undefined;
   const savedProvider = stored?.sandbox_provider;
   const effectiveProvider =
     savedProvider != null && (!offered?.length || offered.includes(savedProvider))
       ? savedProvider
       : sandboxProvider;
-  // Roles get a sandbox only on a sandbox host: the project's provider, else the server's default.
-  const repositoryWarning =
-    factoryEnabled && hostId === SANDBOX_HOST_CHOICE
-      ? sandboxRepoCatalogWarning(info, effectiveProvider, repositoryDraft.url)
-      : null;
+  const repositoryCatalog =
+    info !== "loading" && effectiveProvider
+      ? (info.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
+      : [];
+  const catalogMode = hostId === SANDBOX_HOST_CHOICE && repositoryCatalog.length > 0;
+  const repositoryDraft = repositories[0] ?? { url: catalogMode ? "" : pendingRepoUrl, branch: "" };
+  const unsupportedRepository =
+    catalogMode &&
+    repositoryDraft.url !== "" &&
+    !isSandboxRepoInCatalog(repositoryDraft.url, repositoryCatalog);
+  const repositoryEdited = catalogMode
+    ? repositoryDraft.url !== (stored?.repository?.url ?? "")
+    : repositoryChanged;
+  const unsupportedRepositoryMessage = `${sandboxOptionLabel(effectiveProvider)} can't open this repository. Pick one above, or choose your own laptop or devbox under Host.`;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -665,34 +673,65 @@ export function ProjectSettingsDialog({
           {factoryEnabled && (
             <Field label="Repository" hint="Cloned into new sandbox sessions">
               <fieldset disabled={isLoading} className="contents">
-                <SandboxRepositoryPicker
-                  selections={repositories}
-                  onChange={(next) => {
-                    setRepositories(next);
-                    setRepositoryChanged(true);
-                    setRepositoryProblem(null);
-                  }}
-                  maxRepos={1}
-                  pendingUrl={pendingRepoUrl}
-                  onPendingUrlChange={(url) => {
-                    setPendingRepoUrl(url);
-                    setRepositoryChanged(true);
-                    setRepositoryProblem(null);
-                  }}
-                  testIdPrefix="project-settings-repo"
-                />
+                {catalogMode ? (
+                  <Select
+                    value={repositoryDraft.url || NONE}
+                    disabled={isLoading}
+                    onValueChange={(value) => {
+                      setRepositories(value === NONE ? [] : [{ url: value, branch: "" }]);
+                      setRepositoryChanged(true);
+                      setRepositoryProblem(null);
+                    }}
+                    onOpenChange={onDropdownOpenChange}
+                  >
+                    <SelectTrigger aria-label="Repository" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={NONE}>Provider default</SelectItem>
+                      {repositoryDraft.url &&
+                        !repositoryCatalog.some((repo) => repo.url === repositoryDraft.url) && (
+                          <SelectItem value={repositoryDraft.url} disabled>
+                            {repositoryDraft.url}
+                          </SelectItem>
+                        )}
+                      {repositoryCatalog.map((repo) => (
+                        <SelectItem key={repo.url} value={repo.url}>
+                          {repo.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <SandboxRepositoryPicker
+                    selections={repositories}
+                    onChange={(next) => {
+                      setRepositories(next);
+                      setRepositoryChanged(true);
+                      setRepositoryProblem(null);
+                    }}
+                    maxRepos={1}
+                    pendingUrl={pendingRepoUrl}
+                    onPendingUrlChange={(url) => {
+                      setPendingRepoUrl(url);
+                      setRepositoryChanged(true);
+                      setRepositoryProblem(null);
+                    }}
+                    testIdPrefix="project-settings-repo"
+                  />
+                )}
               </fieldset>
               {repositoryProblem && (
                 <p className="mt-1.5 text-destructive text-sm" role="alert">
                   {repositoryProblem}
                 </p>
               )}
-              {repositoryWarning && (
+              {unsupportedRepository && !repositoryProblem && (
                 <p
-                  className="mt-1.5 text-sm text-warning"
-                  data-testid="project-settings-repo-warning"
+                  className="mt-1.5 text-sm text-muted-foreground"
+                  data-testid="project-settings-repo-note"
                 >
-                  {repositoryWarning}
+                  {unsupportedRepositoryMessage}
                 </p>
               )}
             </Field>

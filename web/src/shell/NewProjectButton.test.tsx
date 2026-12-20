@@ -831,34 +831,94 @@ describe("NewProjectButton project repositories", () => {
     );
   });
 
-  // The warning needs Factory on and a sandbox Run on whose catalog lacks the repository.
-  it("warns when the chosen sandbox can't open the repository for Factory roles", () => {
+  it.each([false, true])(
+    "offers only catalog repositories and creates with the picked URL (Factory available: %s)",
+    async (factory) => {
+      const catalogUrl = "https://github.com/example-org/catalog-repo";
+      mocks.serverInfo = {
+        ...projectServerInfo,
+        features: { ...projectServerInfo.features, factory },
+        sandbox_provider_capabilities: {
+          modal: { repo_catalog: [{ name: "Catalog repo", url: catalogUrl }] },
+        },
+      };
+      renderButton([laptop]);
+      nameProject("Garden");
+      chooseRepositorySource();
+      typeRepository(repoUrl, "dev");
+      selectRunOn("Modal Sandbox");
+      expect(screen.queryByLabelText("Repository URL")).toBeNull();
+      expect(screen.queryByLabelText("Branch")).toBeNull();
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+        "Provider default",
+        "Catalog repo",
+      ]);
+      fireEvent.click(screen.getByRole("option", { name: "Catalog repo" }));
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() =>
+        expect(mocks.createProject).toHaveBeenCalledWith(
+          {
+            name: "Garden",
+            ...(factory ? { factoryEnabled: true } : {}),
+            config: {
+              host_id: "__sandbox__",
+              sandbox_provider: "modal",
+              repository: { url: catalogUrl },
+            },
+          },
+          expect.any(Object),
+        ),
+      );
+      expect(mocks.cloneRepository).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "ignores free-form inputs in catalog mode (selected repository: %s)",
+    async (selected) => {
+      mocks.serverInfo = {
+        ...projectServerInfo,
+        sandbox_provider_capabilities: {
+          modal: { repo_catalog: [{ name: "Example repo", url: repoUrl }] },
+        },
+      };
+      renderButton([laptop]);
+      nameProject("Garden");
+      chooseRepositorySource();
+      typeRepository(repoUrl, "dev");
+      if (selected) fireEvent.click(screen.getByTestId("new-project-repo-add"));
+      else typeRepository("unfinished", "dev");
+      selectRunOn("Modal Sandbox");
+      if (!selected) {
+        fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+        fireEvent.click(screen.getByRole("option", { name: "Example repo" }));
+      }
+      expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(
+        "Example repo",
+      );
+      expect(screen.queryByLabelText(/Branch/)).toBeNull();
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() =>
+        expect(mocks.createProject.mock.calls[0][0].config.repository).toEqual({ url: repoUrl }),
+      );
+    },
+  );
+
+  it("keeps the free-form picker for local hosts and sandboxes without a catalog", () => {
     mocks.serverInfo = {
       ...projectServerInfo,
-      features: { ...projectServerInfo.features, factory: true },
       sandbox_provider_capabilities: {
-        modal: {
-          repo_catalog: [
-            { name: "example-repo", url: "https://github.com/example-org/example-repo" },
-          ],
-        },
+        modal: { repo_catalog: [{ name: "Example repo", url: repoUrl }] },
       },
     };
     renderButton([laptop]);
-    nameProject("Garden");
     chooseRepositorySource();
-    typeRepository(repoUrl);
-    expect(screen.queryByTestId("new-project-repo-warning")).toBeNull();
-
-    selectRunOn("Modal Sandbox");
-    expect(screen.getByTestId("new-project-repo-warning")).toHaveTextContent(
-      "Modal Sandbox can't open this repository yet, so this project's roles will need a local host. Supported: example-repo.",
-    );
+    expect(screen.getByLabelText("Repository URL")).toBeVisible();
     selectRunOn("Daytona Sandbox");
-    expect(screen.queryByTestId("new-project-repo-warning")).toBeNull();
-    selectRunOn("Modal Sandbox");
-    fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
-    expect(screen.queryByTestId("new-project-repo-warning")).toBeNull();
+    expect(screen.getByLabelText("Repository URL")).toBeVisible();
+    expect(screen.getByLabelText("Branch")).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
   });
 
   it("offers no repository source when there is no host to run on", () => {

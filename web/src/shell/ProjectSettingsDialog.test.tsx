@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -1458,7 +1458,7 @@ describe("ProjectSettingsDialog", () => {
       );
     });
 
-    // Outside Factory there is no field or warning, and the stored repository saves untouched.
+    // Outside Factory the stored repository saves untouched.
     it("leaves a non-Factory project's dialog and saved repository unchanged", async () => {
       serverInfoMock.value = {
         ...serverInfoMock.value,
@@ -1468,14 +1468,82 @@ describe("ProjectSettingsDialog", () => {
       await openSettings({ repository: { url: repoUrl } });
 
       expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
-      expect(screen.queryByTestId("project-settings-repo-warning")).toBeNull();
+      expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
       fireEvent.click(screen.getByTestId("project-settings-save"));
       await waitFor(() =>
         expect(projectPatch).toHaveBeenCalledWith("p_1", { repository: { url: repoUrl } }),
       );
     });
 
-    // A stored sandbox provider names the warning, which never blocks Save and leaves with the sandbox.
+    it("offers only catalog repositories and saves a picked URL without a branch", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({ host_id: "__sandbox__" });
+      expect(screen.queryByLabelText("Repository URL")).toBeNull();
+      expect(screen.queryByLabelText(/Branch/)).toBeNull();
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+        "Provider default",
+        "universe",
+        "runtime",
+      ]);
+      fireEvent.click(screen.getByRole("option", { name: "runtime" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          repository: { url: catalog[1].url },
+        }),
+      );
+    });
+
+    it("clears the repository with Provider default", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({
+        host_id: "__sandbox__",
+        repository: { url: catalog[0].url, branch: "dev" },
+      });
+      expect(screen.queryByLabelText(/Branch/)).toBeNull();
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      fireEvent.click(screen.getByRole("option", { name: "Provider default" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", { host_id: "__sandbox__" }),
+      );
+    });
+
+    it("keeps an unsupported saved repository while saving an unrelated change", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({ host_id: "__sandbox__", repository: { url: repoUrl } });
+      expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(repoUrl);
+      expect(screen.getByTestId("project-settings-repo-note")).toHaveTextContent(
+        "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host.",
+      );
+      fireEvent.click(screen.getByTestId("project-settings-worktree"));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          repository: { url: repoUrl },
+          use_worktree: true,
+        }),
+      );
+    });
+
     it.each([
       {
         scenario: "without a provider list",
@@ -1502,7 +1570,7 @@ describe("ProjectSettingsDialog", () => {
         defaultProvider: "modal",
       },
     ])(
-      "warns when the project's sandbox provider can't open its repository $scenario",
+      "lists the effective provider catalog $scenario",
       async ({ providers, saved, defaultProvider }) => {
         factoryEnabledMock.value = true;
         serverInfoMock.value = {
@@ -1518,20 +1586,19 @@ describe("ProjectSettingsDialog", () => {
         };
         await openSettings(config);
 
-        expect(screen.getByTestId("project-settings-repo-warning")).toHaveTextContent(
-          "Modal Sandbox can't open this repository yet, so this project's roles will need a local host. Supported: universe, runtime.",
-        );
-        fireEvent.click(screen.getByTestId("project-settings-save"));
-        await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", config));
-
-        // Roles on a local host clone any repository.
-        chooseHost("Laptop");
-        expect(screen.queryByTestId("project-settings-repo-warning")).toBeNull();
+        fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+        const options = within(screen.getByRole("listbox")).getAllByRole("option");
+        expect(options.map((option) => option.textContent)).toEqual([
+          "Provider default",
+          repoUrl,
+          "universe",
+          "runtime",
+        ]);
+        expect(screen.getByRole("option", { name: repoUrl })).toHaveAttribute("data-disabled");
       },
     );
 
-    // A local host gets no warning; choosing the sandbox warns with the server's default provider.
-    it("warns once the sandbox is chosen as the project's host", async () => {
+    it("blocks an edited unsupported repository when switching from a local host to the sandbox", async () => {
       factoryEnabledMock.value = true;
       serverInfoMock.value = {
         ...serverInfoMock.value,
@@ -1539,13 +1606,70 @@ describe("ProjectSettingsDialog", () => {
         sandbox_provider: "modal",
         sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
       };
-      await openSettings({ host_id: "h1", workspace: "/work/repo", repository: { url: repoUrl } });
-      expect(screen.queryByTestId("project-settings-repo-warning")).toBeNull();
-
+      const { onOpenChange } = await openSettings({ host_id: "h1", workspace: "/work/repo" });
+      expect(screen.getByLabelText("Repository URL")).toBeVisible();
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
+      fireEvent.click(screen.getByTestId("project-settings-repo-add"));
       chooseHost("Modal Sandbox");
-      expect(screen.getByTestId("project-settings-repo-warning")).toHaveTextContent(
-        "Modal Sandbox can't open this repository yet, so this project's roles will need a local host. Supported: universe, runtime.",
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host.",
       );
+      expect(projectPatch).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toBeVisible();
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      fireEvent.click(screen.getByRole("option", { name: "universe" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          repository: { url: catalog[0].url },
+        }),
+      );
+    });
+
+    it("ignores pending free-form text in catalog mode", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        managed_sandboxes_enabled: true,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({ host_id: "h1", workspace: "/work/repo" });
+      fireEvent.change(screen.getByLabelText("Repository URL"), {
+        target: { value: "unfinished" },
+      });
+      chooseHost("Modal Sandbox");
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      fireEvent.click(screen.getByRole("option", { name: "universe" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          repository: { url: catalog[0].url },
+        }),
+      );
+    });
+
+    it("keeps the free-form picker on a local host even with a sandbox catalog", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({ host_id: "h1", workspace: "/work/repo" });
+      expect(screen.getByLabelText("Repository URL")).toBeVisible();
+      expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
+    });
+
+    it("keeps the free-form picker on a sandbox without a catalog", async () => {
+      factoryEnabledMock.value = true;
+      await openSettings({ host_id: "__sandbox__" });
+      expect(screen.getByLabelText("Repository URL")).toBeVisible();
+      expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
     });
   });
 
