@@ -11,6 +11,7 @@ const views = vi.hoisted(() => ({
   latest: null as null | {
     onStateChange?: (state: ConnectionState | null) => void;
     active?: boolean;
+    shown?: boolean;
     focusOnConnect?: boolean;
   },
 }));
@@ -117,5 +118,17 @@ describe("TerminalPaneSurface", () => {
     connect();
     act(() => views.latest?.onStateChange?.(null));
     expect(onStateChange.mock.calls).toEqual([[{ kind: "connected" }], [null]]);
+  });
+});
+
+describe("TerminalPaneSurface shown", () => {
+  it("passes whether the pane is on screen apart from whether it has the keyboard", async () => {
+    await renderSurface({ active: false, shown: true });
+    expect(views.latest).toMatchObject({ active: false, shown: true });
+  });
+
+  it("counts an active pane as shown when the caller doesn't say", async () => {
+    await renderSurface({ active: true });
+    expect(views.latest).toMatchObject({ active: true, shown: true });
   });
 });

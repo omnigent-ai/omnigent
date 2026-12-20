@@ -171,6 +171,7 @@ describe("archive flow", () => {
     // Radix menu opens on pointerdown; pick the Archived filter.
     fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0 });
     fireEvent.click(screen.getByTestId("session-filter-archived"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
 
     fireEvent.click(screen.getByTestId("quick-archive-conversation"));
 

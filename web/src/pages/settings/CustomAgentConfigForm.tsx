@@ -24,6 +24,7 @@ import {
 } from "@/lib/agentConfig";
 import type { AgentConfigRevision } from "@/lib/agentsApi";
 import { randomUUID } from "@/lib/randomUUID";
+import { usePendingWork } from "@/hooks/usePendingWork";
 import { ApiError } from "@/lib/sessionsApi";
 import { CUSTOM_AGENT_DETAIL_ENTRY } from "./search/catalog/customAgents";
 import { settingsControlProps } from "./search/settingsControl";
@@ -71,12 +72,7 @@ export function CustomAgentConfigForm({
     }
   }
   const dirty = Boolean(validation || Object.keys(patch).length);
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  usePendingWork(dirty ? { kind: "agent", name } : null);
 
   async function reload() {
     setConfirm(null);
@@ -208,7 +204,7 @@ export function CustomAgentConfigForm({
                 Harness
                 <select
                   {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "harness")}
-                  className="h-9 w-full rounded-md border border-input bg-background px-3"
+                  className="h-9 w-full cursor-pointer rounded-md border border-input bg-background px-3"
                   value={draft.harness}
                   onChange={(e) => setDraft({ ...draft, harness: e.target.value })}
                 >
@@ -448,7 +444,7 @@ function MCPFields({
               <select
                 data-settings-row-field="transport"
                 aria-label={`Transport for ${serverName}`}
-                className="ml-2 rounded-md border border-input bg-background p-1"
+                className="ml-2 cursor-pointer rounded-md border border-input bg-background p-1"
                 value={server.transport}
                 onChange={(e) => onChange({ transport: e.target.value, credentials: [] })}
               >
@@ -574,7 +570,7 @@ function MCPFields({
                         <select
                           data-settings-row-field="action"
                           aria-label={`Action for ${credential.name}`}
-                          className="rounded border border-input bg-background p-1 text-ui"
+                          className="cursor-pointer rounded border border-input bg-background p-1 text-ui"
                           value={credential.action}
                           onChange={(e) =>
                             update({

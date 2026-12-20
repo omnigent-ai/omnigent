@@ -189,9 +189,40 @@ export function attachmentAccept(policy?: FilesystemAttachmentsInfo | null): str
   ].join(",");
 }
 
+/** File-picker filter for Factory uploads, which accept only inline-readable types. */
+export function factoryFileAccept(): string {
+  return [
+    "image/*",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "video/ogg",
+    "video/x-m4v",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".ogv",
+    ".m4v",
+    "application/pdf",
+    "text/*",
+    "application/json",
+    ...TEXT_CODE_EXTENSIONS,
+  ].join(",");
+}
+
 function extensionOf(filename: string): string {
   const dot = filename.lastIndexOf(".");
   return dot >= 0 ? filename.slice(dot).toLowerCase() : "";
+}
+
+/** Only use the filename to recognize text when the stored type is generic. */
+export function isProjectTextFile(mime: string, filename: string): boolean {
+  return (
+    (mime.startsWith("text/") && mime !== "text/html") ||
+    mime === "application/xml" ||
+    TEXT_LIKE_APPLICATION_MIMES.has(mime) ||
+    (mime === "application/octet-stream" && TEXT_CODE_EXTENSIONS.has(extensionOf(filename)))
+  );
 }
 
 /**

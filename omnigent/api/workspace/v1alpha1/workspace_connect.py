@@ -21,7 +21,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, DEFAULT_READ_MAX_BYTES, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .workspace_pb2 import AddPendingReviewCommentRequest, AddPendingReviewCommentResponse, AddReactionRequest, AddReactionResponse, ComparePullRequestRangeRequest, ComparePullRequestRangeResponse, CreateCommentRequest, CreateCommentResponse, CreateReviewThreadRequest, CreateReviewThreadResponse, DeleteCommentRequest, DeleteCommentResponse, DeletePendingReviewCommentRequest, DeletePendingReviewCommentResponse, DequeuePullRequestRequest, DequeuePullRequestResponse, DisableAutoMergeRequest, DisableAutoMergeResponse, DiscardPendingReviewRequest, DiscardPendingReviewResponse, EditCommentRequest, EditCommentResponse, EnableAutoMergeRequest, EnableAutoMergeResponse, EnqueuePullRequestRequest, EnqueuePullRequestResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetCommitDiffRequest, GetCommitDiffResponse, GetMergeOptionsRequest, GetMergeOptionsResponse, GetMergeQueueRequest, GetMergeQueueResponse, GetMergeReadinessRequest, GetMergeReadinessResponse, GetPendingReviewRequest, GetPendingReviewResponse, GetPullRequestDiffRequest, GetPullRequestDiffResponse, GetPullRequestListStatsRequest, GetPullRequestListStatsResponse, GetPullRequestNativeStackRequest, GetPullRequestNativeStackResponse, GetPullRequestRequest, GetPullRequestResponse, GetPullRequestStackRequest, GetPullRequestStackResponse, ListBranchCommitsRequest, ListBranchCommitsResponse, ListBranchPullRequestsRequest, ListBranchPullRequestsResponse, ListDirectoryRequest, ListDirectoryResponse, ListLabelsRequest, ListLabelsResponse, ListPullRequestCommitsRequest, ListPullRequestCommitsResponse, ListPullRequestFilesRequest, ListPullRequestFilesResponse, ListRepositoryRefsRequest, ListRepositoryRefsResponse, ListReviewThreadCommentsRequest, ListReviewThreadCommentsResponse, ListReviewThreadsRequest, ListReviewThreadsResponse, ListReviewerCandidatesRequest, ListReviewerCandidatesResponse, ListWorkingCopyChangesRequest, ListWorkingCopyChangesResponse, LookupPullRequestRequest, LookupPullRequestResponse, MergePullRequestAsAccountRequest, MergePullRequestAsAccountResponse, MergePullRequestRequest, MergePullRequestResponse, PreviewReviewerPingRequest, PreviewReviewerPingResponse, ReadBaseFileRequest, ReadBaseFileResponse, ReadFileRequest, ReadFileResponse, ReadLinkTextRequest, ReadLinkTextResponse, ReadPullRequestImageRequest, ReadPullRequestImageResponse, RemoveReactionRequest, RemoveReactionResponse, ReplyToReviewThreadRequest, ReplyToReviewThreadResponse, ResolveRepositoryContextRequest, ResolveRepositoryContextResponse, ResolveWorkingCopyBaseRequest, ResolveWorkingCopyBaseResponse, SearchCompletionsRequest, SearchCompletionsResponse, SearchFilesRequest, SearchFilesResponse, SearchReviewersRequest, SearchReviewersResponse, SearchTextRequest, SearchTextResponse, SendReviewerPingRequest, SendReviewerPingResponse, SetPullRequestAccountRequest, SetPullRequestAccountResponse, SetPullRequestDraftRequest, SetPullRequestDraftResponse, SetPullRequestStateRequest, SetPullRequestStateResponse, SetReviewThreadResolvedRequest, SetReviewThreadResolvedResponse, StartPendingReviewRequest, StartPendingReviewResponse, StatPathRequest, StatPathResponse, SubmitPendingReviewRequest, SubmitPendingReviewResponse, SubmitReviewRequest, SubmitReviewResponse, SubmitReviewVerdictRequest, SubmitReviewVerdictResponse, UpdateLabelsRequest, UpdateLabelsResponse, UpdatePendingReviewCommentRequest, UpdatePendingReviewCommentResponse, UpdatePullRequestDetailsRequest, UpdatePullRequestDetailsResponse, UpdateReviewersRequest, UpdateReviewersResponse, UploadAttachmentRequest, UploadAttachmentResponse
+from .workspace_pb2 import AddPendingReviewCommentRequest, AddPendingReviewCommentResponse, AddReactionRequest, AddReactionResponse, CaptureWorkingCopyRequest, CaptureWorkingCopyResponse, ComparePullRequestRangeRequest, ComparePullRequestRangeResponse, CreateCommentRequest, CreateCommentResponse, CreateReviewThreadRequest, CreateReviewThreadResponse, DeleteCommentRequest, DeleteCommentResponse, DeletePendingReviewCommentRequest, DeletePendingReviewCommentResponse, DequeuePullRequestRequest, DequeuePullRequestResponse, DisableAutoMergeRequest, DisableAutoMergeResponse, DiscardPendingReviewRequest, DiscardPendingReviewResponse, EditCommentRequest, EditCommentResponse, EnableAutoMergeRequest, EnableAutoMergeResponse, EnqueuePullRequestRequest, EnqueuePullRequestResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetCommitDiffRequest, GetCommitDiffResponse, GetMergeOptionsRequest, GetMergeOptionsResponse, GetMergeQueueRequest, GetMergeQueueResponse, GetMergeReadinessRequest, GetMergeReadinessResponse, GetPendingReviewRequest, GetPendingReviewResponse, GetPullRequestDiffRequest, GetPullRequestDiffResponse, GetPullRequestListStatsRequest, GetPullRequestListStatsResponse, GetPullRequestNativeStackRequest, GetPullRequestNativeStackResponse, GetPullRequestRequest, GetPullRequestResponse, GetPullRequestStackRequest, GetPullRequestStackResponse, ListBranchCommitsRequest, ListBranchCommitsResponse, ListBranchPullRequestsRequest, ListBranchPullRequestsResponse, ListDirectoryRequest, ListDirectoryResponse, ListLabelsRequest, ListLabelsResponse, ListPullRequestCommitsRequest, ListPullRequestCommitsResponse, ListPullRequestFilesRequest, ListPullRequestFilesResponse, ListRepositoryRefsRequest, ListRepositoryRefsResponse, ListReviewThreadCommentsRequest, ListReviewThreadCommentsResponse, ListReviewThreadsRequest, ListReviewThreadsResponse, ListReviewerCandidatesRequest, ListReviewerCandidatesResponse, ListWorkingCopyChangesRequest, ListWorkingCopyChangesResponse, LookupPullRequestRequest, LookupPullRequestResponse, MergePullRequestAsAccountRequest, MergePullRequestAsAccountResponse, MergePullRequestRequest, MergePullRequestResponse, PreviewReviewerPingRequest, PreviewReviewerPingResponse, ReadBaseFileRequest, ReadBaseFileResponse, ReadComparisonPatchRequest, ReadComparisonPatchResponse, ReadFileRequest, ReadFileResponse, ReadLinkTextRequest, ReadLinkTextResponse, ReadPullRequestImageRequest, ReadPullRequestImageResponse, RemoveReactionRequest, RemoveReactionResponse, ReplyToReviewThreadRequest, ReplyToReviewThreadResponse, ResolveRepositoryContextRequest, ResolveRepositoryContextResponse, ResolveWorkingCopyBaseRequest, ResolveWorkingCopyBaseResponse, SearchCompletionsRequest, SearchCompletionsResponse, SearchFilesRequest, SearchFilesResponse, SearchReviewersRequest, SearchReviewersResponse, SearchTextRequest, SearchTextResponse, SendReviewerPingRequest, SendReviewerPingResponse, SetPullRequestAccountRequest, SetPullRequestAccountResponse, SetPullRequestDraftRequest, SetPullRequestDraftResponse, SetPullRequestStateRequest, SetPullRequestStateResponse, SetReviewThreadResolvedRequest, SetReviewThreadResolvedResponse, StartPendingReviewRequest, StartPendingReviewResponse, StatPathRequest, StatPathResponse, SubmitPendingReviewRequest, SubmitPendingReviewResponse, SubmitReviewRequest, SubmitReviewResponse, SubmitReviewVerdictRequest, SubmitReviewVerdictResponse, UpdateLabelsRequest, UpdateLabelsResponse, UpdatePendingReviewCommentRequest, UpdatePendingReviewCommentResponse, UpdatePullRequestDetailsRequest, UpdatePullRequestDetailsResponse, UpdateReviewersRequest, UpdateReviewersResponse, UploadAttachmentRequest, UploadAttachmentResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -90,6 +90,24 @@ class WorkspaceService(Protocol):
     def read_base_file(self, request: ReadBaseFileRequest, ctx: RequestContext[ReadBaseFileRequest, ReadBaseFileResponse], /) -> AsyncIterator[ReadBaseFileResponse]:
         """
         Streams a file's content at a commit, as ReadFile streams a working file.
+        """
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def read_comparison_patch(self, request: ReadComparisonPatchRequest, ctx: RequestContext[ReadComparisonPatchRequest, ReadComparisonPatchResponse], /) -> AsyncIterator[ReadComparisonPatchResponse]:
+        """
+        Streams the patch between two commits of a comparison, one file at a time, in
+        pages: the files ListWorkingCopyChanges lists for them, beneath the same folder.
+        A working-copy comparison's head is its snapshot commit.
+        """
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def capture_working_copy(self, request: CaptureWorkingCopyRequest, ctx: RequestContext[CaptureWorkingCopyRequest, CaptureWorkingCopyResponse], /) -> AsyncIterator[CaptureWorkingCopyResponse]:
+        """
+        Captures the working copy as a snapshot, or joins the capture already
+        running, and streams its state until it finishes. Closing the stream never
+        stops the capture, which other callers and the host's own refresh share.
+        Feature "comparison.working_copy_snapshot"; a host lists the method only
+        with snapshots on.
         """
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -558,6 +576,28 @@ class WorkspaceServiceASGIApplication(ConnectASGIApplication[WorkspaceService]):
                         stream_type=StreamType.SERVER_STREAM,
                     ),
                     function=svc.read_base_file,
+                ),
+                "/omnigent.api.workspace.v1alpha1.WorkspaceService/ReadComparisonPatch": Endpoint.server_stream(
+                    method=MethodInfo(
+                        name="ReadComparisonPatch",
+                        service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
+                        input=ReadComparisonPatchRequest,
+                        output=ReadComparisonPatchResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                        stream_type=StreamType.SERVER_STREAM,
+                    ),
+                    function=svc.read_comparison_patch,
+                ),
+                "/omnigent.api.workspace.v1alpha1.WorkspaceService/CaptureWorkingCopy": Endpoint.server_stream(
+                    method=MethodInfo(
+                        name="CaptureWorkingCopy",
+                        service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
+                        input=CaptureWorkingCopyRequest,
+                        output=CaptureWorkingCopyResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                        stream_type=StreamType.SERVER_STREAM,
+                    ),
+                    function=svc.capture_working_copy,
                 ),
                 "/omnigent.api.workspace.v1alpha1.WorkspaceService/ReadLinkText": Endpoint.unary(
                     method=MethodInfo(
@@ -1438,6 +1478,58 @@ class WorkspaceServiceClient(ConnectClient):
                 service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
                 input=ReadBaseFileRequest,
                 output=ReadBaseFileResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+                stream_type=StreamType.SERVER_STREAM,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def read_comparison_patch(
+        self,
+        request: ReadComparisonPatchRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AsyncIterator[ReadComparisonPatchResponse]:
+        """
+        Streams the patch between two commits of a comparison, one file at a time, in
+        pages: the files ListWorkingCopyChanges lists for them, beneath the same folder.
+        A working-copy comparison's head is its snapshot commit.
+        """
+        return self.execute_server_stream(
+            request=request,
+            method=MethodInfo(
+                name="ReadComparisonPatch",
+                service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
+                input=ReadComparisonPatchRequest,
+                output=ReadComparisonPatchResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+                stream_type=StreamType.SERVER_STREAM,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def capture_working_copy(
+        self,
+        request: CaptureWorkingCopyRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AsyncIterator[CaptureWorkingCopyResponse]:
+        """
+        Captures the working copy as a snapshot, or joins the capture already
+        running, and streams its state until it finishes. Closing the stream never
+        stops the capture, which other callers and the host's own refresh share.
+        Feature "comparison.working_copy_snapshot"; a host lists the method only
+        with snapshots on.
+        """
+        return self.execute_server_stream(
+            request=request,
+            method=MethodInfo(
+                name="CaptureWorkingCopy",
+                service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
+                input=CaptureWorkingCopyRequest,
+                output=CaptureWorkingCopyResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
                 stream_type=StreamType.SERVER_STREAM,
             ),
@@ -2873,6 +2965,24 @@ class WorkspaceServiceSync(Protocol):
         """
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def read_comparison_patch(self, request: ReadComparisonPatchRequest, ctx: RequestContext[ReadComparisonPatchRequest, ReadComparisonPatchResponse], /) -> Iterator[ReadComparisonPatchResponse]:
+        """
+        Streams the patch between two commits of a comparison, one file at a time, in
+        pages: the files ListWorkingCopyChanges lists for them, beneath the same folder.
+        A working-copy comparison's head is its snapshot commit.
+        """
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def capture_working_copy(self, request: CaptureWorkingCopyRequest, ctx: RequestContext[CaptureWorkingCopyRequest, CaptureWorkingCopyResponse], /) -> Iterator[CaptureWorkingCopyResponse]:
+        """
+        Captures the working copy as a snapshot, or joins the capture already
+        running, and streams its state until it finishes. Closing the stream never
+        stops the capture, which other callers and the host's own refresh share.
+        Feature "comparison.working_copy_snapshot"; a host lists the method only
+        with snapshots on.
+        """
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def read_link_text(self, request: ReadLinkTextRequest, ctx: RequestContext[ReadLinkTextRequest, ReadLinkTextResponse], /) -> ReadLinkTextResponse:
         """
         Reads a symlink's own text, without following it.
@@ -3336,6 +3446,28 @@ class WorkspaceServiceWSGIApplication(ConnectWSGIApplication):
                         stream_type=StreamType.SERVER_STREAM,
                     ),
                     function=service.read_base_file,
+                ),
+                "/omnigent.api.workspace.v1alpha1.WorkspaceService/ReadComparisonPatch": EndpointSync.server_stream(
+                    method=MethodInfo(
+                        name="ReadComparisonPatch",
+                        service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
+                        input=ReadComparisonPatchRequest,
+                        output=ReadComparisonPatchResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                        stream_type=StreamType.SERVER_STREAM,
+                    ),
+                    function=service.read_comparison_patch,
+                ),
+                "/omnigent.api.workspace.v1alpha1.WorkspaceService/CaptureWorkingCopy": EndpointSync.server_stream(
+                    method=MethodInfo(
+                        name="CaptureWorkingCopy",
+                        service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
+                        input=CaptureWorkingCopyRequest,
+                        output=CaptureWorkingCopyResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                        stream_type=StreamType.SERVER_STREAM,
+                    ),
+                    function=service.capture_working_copy,
                 ),
                 "/omnigent.api.workspace.v1alpha1.WorkspaceService/ReadLinkText": EndpointSync.unary(
                     method=MethodInfo(
@@ -4216,6 +4348,58 @@ class WorkspaceServiceClientSync(ConnectClientSync):
                 service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
                 input=ReadBaseFileRequest,
                 output=ReadBaseFileResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+                stream_type=StreamType.SERVER_STREAM,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def read_comparison_patch(
+        self,
+        request: ReadComparisonPatchRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> Iterator[ReadComparisonPatchResponse]:
+        """
+        Streams the patch between two commits of a comparison, one file at a time, in
+        pages: the files ListWorkingCopyChanges lists for them, beneath the same folder.
+        A working-copy comparison's head is its snapshot commit.
+        """
+        return self.execute_server_stream(
+            request=request,
+            method=MethodInfo(
+                name="ReadComparisonPatch",
+                service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
+                input=ReadComparisonPatchRequest,
+                output=ReadComparisonPatchResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+                stream_type=StreamType.SERVER_STREAM,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def capture_working_copy(
+        self,
+        request: CaptureWorkingCopyRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> Iterator[CaptureWorkingCopyResponse]:
+        """
+        Captures the working copy as a snapshot, or joins the capture already
+        running, and streams its state until it finishes. Closing the stream never
+        stops the capture, which other callers and the host's own refresh share.
+        Feature "comparison.working_copy_snapshot"; a host lists the method only
+        with snapshots on.
+        """
+        return self.execute_server_stream(
+            request=request,
+            method=MethodInfo(
+                name="CaptureWorkingCopy",
+                service_name="omnigent.api.workspace.v1alpha1.WorkspaceService",
+                input=CaptureWorkingCopyRequest,
+                output=CaptureWorkingCopyResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
                 stream_type=StreamType.SERVER_STREAM,
             ),

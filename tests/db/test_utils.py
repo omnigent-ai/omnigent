@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -49,6 +51,7 @@ from omnigent.entities.conversation import (
     ResourceEventData,
     SlashCommandData,
 )
+from tests.budgets import budget
 
 
 @pytest.fixture(autouse=True)
@@ -635,6 +638,92 @@ def test_alembic_env_override_preserves_percent_encoded_database_url(
 
 
 # ── _initialize_or_verify_schema ────────────────────────
+
+
+@pytest.fixture
+def migration_directory(tmp_path: Path) -> Callable[[str], Path]:
+    """Write a minimal migration directory for independent head lookups."""
+
+    def write(revision: str) -> Path:
+        location = tmp_path / revision
+        versions = location / "versions"
+        versions.mkdir(parents=True)
+        (versions / "head.py").write_text(f"revision = {revision!r}\ndown_revision = None\n")
+        return location
+
+    return write
+
+
+def test_migration_head_is_shared_across_database_uris(
+    migration_directory: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Different databases using the same installed scripts load the head once."""
+    from alembic.script import ScriptDirectory
+
+    location = migration_directory("shared_head")
+    config = _build_alembic_config("sqlite://")
+    config.set_main_option("script_location", str(location))
+    monkeypatch.setattr("omnigent.db.utils._build_alembic_config", lambda _uri: config)
+    load = ScriptDirectory.get_current_head
+    loads = []
+
+    def count_load(script: ScriptDirectory) -> str | None:
+        loads.append(script.dir)
+        return load(script)
+
+    monkeypatch.setattr(ScriptDirectory, "get_current_head", count_load)
+
+    callers_ready = Barrier(8, timeout=budget(10.0))
+
+    def read_head(index: int) -> str:
+        callers_ready.wait()
+        return _get_head_db_revision(f"sqlite:///concurrent-{index}.db")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(read_head, range(8))) == ["shared_head"] * 8
+
+    assert _get_head_db_revision("sqlite:///first.db") == "shared_head"
+    config.set_main_option("script_location", str(location / ".." / location.name))
+    assert _get_head_db_revision("sqlite:///second.db") == "shared_head"
+    assert len(loads) == 1
+
+
+@pytest.mark.parametrize("separate_versions", [False, True])
+def test_migration_head_cache_separates_script_and_version_locations(
+    migration_directory: Callable[[str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    separate_versions: bool,
+) -> None:
+    """A different script directory or version location has its own head."""
+    first = migration_directory("first_head")
+    second = migration_directory("second_head")
+    config = _build_alembic_config("sqlite://")
+    config.set_main_option("script_location", str(first))
+    monkeypatch.setattr("omnigent.db.utils._build_alembic_config", lambda _uri: config)
+
+    assert _get_head_db_revision("sqlite:///first.db") == "first_head"
+    if separate_versions:
+        config.set_main_option("version_locations", str(second / "versions"))
+    else:
+        config.set_main_option("script_location", str(second))
+    assert _get_head_db_revision("sqlite:///second.db") == "second_head"
+
+
+def test_migration_head_cache_separates_recursive_version_discovery(
+    migration_directory: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recursive discovery can find a newer head in the same directory."""
+    location = migration_directory("parent_head")
+    nested = location / "versions" / "nested"
+    nested.mkdir()
+    (nested / "child.py").write_text("revision = 'child_head'\ndown_revision = 'parent_head'\n")
+    config = _build_alembic_config("sqlite://")
+    config.set_main_option("script_location", str(location))
+    monkeypatch.setattr("omnigent.db.utils._build_alembic_config", lambda _uri: config)
+
+    assert _get_head_db_revision("sqlite:///first.db") == "parent_head"
+    config.set_main_option("recursive_version_locations", "true")
+    assert _get_head_db_revision("sqlite:///second.db") == "child_head"
 
 
 def _make_db_at_revision(db_path: Path, revision: str) -> str:
