@@ -3665,7 +3665,9 @@ function ComposerImpl(
       dirtyRef.current = true;
     },
     textareaRef,
-    isMobile,
+    // Enter picks a mention wherever it doesn't insert a newline (a desktop browser window
+    // in the tablet range included); the layout flag only decides presentation.
+    isMobile: preventsKeyboardSubmit,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
   });
 
@@ -4350,7 +4352,8 @@ function ComposerImpl(
     textareaRef,
     prefix: skillPrefix,
     status: skillsStatus,
-    mobile: isMobile,
+    // Keyboard policy, not layout: Enter completes wherever it can send.
+    mobile: preventsKeyboardSubmit,
     mobileEnterCompletes: false,
     escapeClearsOnlyWithContent: true,
     allowOpen: inputFocused && draft.quotes.length === 0 && files.length === 0,

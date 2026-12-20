@@ -54,25 +54,37 @@ describe("usePreventsKeyboardSubmit", () => {
     ["a phone-width browser window", { width: 390, coarse: false }, true],
     ["a phone", { width: 390, coarse: true }, true],
     ["a tablet in landscape", { width: 1180, coarse: true }, true],
-    ["a large touch screen", { width: 1440, coarse: true }, true],
+    // The desktop layout keeps Enter-to-send for a touch pointer too, e.g. an iPad Pro in
+    // landscape with a Magic Keyboard.
+    ["a large touch screen", { width: 1440, coarse: true }, false],
   ])("for %s", (_name, device, prevents) => {
     mockDevice(device);
     expect(renderHook(() => usePreventsKeyboardSubmit()).result.current).toBe(prevents);
   });
 
-  it("keeps Enter-to-send in a phone-width desktop app window", () => {
-    mockDevice({ width: 390, coarse: false });
+  it.each([
+    ["a phone-width", { width: 390, coarse: false }],
+    ["a wide touch-screen", { width: 1440, coarse: true }],
+    ["a phone-width touch-screen", { width: 390, coarse: true }],
+  ])("keeps Enter-to-send in %s desktop app window", (_name, device) => {
+    mockDevice(device);
     vi.stubGlobal("omnigentDesktop", { kind: "electron" });
     expect(renderHook(() => usePreventsKeyboardSubmit()).result.current).toBe(false);
   });
 
-  it("keeps Enter-to-send in a phone-width desktop window such as the floating New Agent panel", () => {
-    mockDevice({ width: 390, coarse: false });
-    const wrapper = ({ children }: { children: ReactNode }) => (
-      <DesktopWindowContext.Provider value={true}>{children}</DesktopWindowContext.Provider>
-    );
-    expect(renderHook(() => usePreventsKeyboardSubmit(), { wrapper }).result.current).toBe(false);
-  });
+  it.each([
+    ["a phone-width", { width: 390, coarse: false }],
+    ["a touch-screen", { width: 390, coarse: true }],
+  ])(
+    "keeps Enter-to-send in %s desktop window such as the floating New Agent panel",
+    (_name, device) => {
+      mockDevice(device);
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <DesktopWindowContext.Provider value={true}>{children}</DesktopWindowContext.Provider>
+      );
+      expect(renderHook(() => usePreventsKeyboardSubmit(), { wrapper }).result.current).toBe(false);
+    },
+  );
 
   it("follows the window as it is resized", () => {
     const setDevice = mockDevice({ width: 1000, coarse: false });

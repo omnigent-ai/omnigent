@@ -1,12 +1,11 @@
 // Reactive "does plain Enter insert a newline instead of sending?" hook.
 //
-// Chosen from the device rather than from the responsive layout. The mobile
-// layout reaches 1180px so tablets get it, but a desktop browser window that
-// narrow still has a hardware keyboard with Shift+Enter. Enter stays a newline
-// where the on-screen keyboard is the only one: a touch-primary pointer, or a
-// phone-width window in the mobile layout. The desktop app and the floating
-// New Agent panel never use the mobile layout, so they keep Enter-to-send at
-// every width.
+// Chosen from the device inside the mobile layout. The mobile layout reaches
+// 1180px so tablets get it, but a desktop browser window that narrow still has
+// a hardware keyboard, so Enter keeps sending there. Inside the mobile layout,
+// Enter stays a newline on a touch-primary pointer or at phone width. Outside
+// it (wide windows, the desktop app, the floating New Agent panel), Enter-to-send
+// stays at every width and pointer.
 
 import { useSyncExternalStore } from "react";
 
@@ -39,9 +38,9 @@ function getSnapshot(): number {
 }
 
 /**
- * True when plain Enter should insert a newline and sending needs the Send
- * button: on a touch-primary device, or in a phone-width mobile layout. False
- * in a desktop browser window of any other width, so the
+ * True when plain Enter should insert a newline: in the mobile layout, on a
+ * touch-primary device or at phone width. False in the desktop layout (any
+ * pointer) and in a tablet-range desktop browser window, so the
  * "Submit with ⌘ + Enter" preference decides. Reactive, SSR-safe (false on the
  * server).
  */
@@ -50,5 +49,5 @@ export function usePreventsKeyboardSubmit(): boolean {
   const state = useSyncExternalStore(subscribe, getSnapshot, () => 0);
   const coarsePointer = (state & 1) !== 0;
   const phoneWidth = (state & 2) !== 0;
-  return coarsePointer || (mobileLayout && phoneWidth);
+  return mobileLayout && (coarsePointer || phoneWidth);
 }

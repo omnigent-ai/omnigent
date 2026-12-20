@@ -5891,7 +5891,8 @@ function NewChatLandingContent({
     textareaRef,
     prefix: skillPrefix,
     status: skillsStatus,
-    mobile: isMobileViewport,
+    // Keyboard policy, not layout: Enter completes wherever it can send.
+    mobile: preventsKeyboardSubmit,
     mobileEnterCompletes: true,
     escapeClearsOnlyWithContent: false,
     allowOpen: inputFocused,

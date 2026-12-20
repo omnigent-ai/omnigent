@@ -10134,6 +10134,33 @@ describe("NewChatLandingScreen skills menu", () => {
     });
   });
 
+  it.each([
+    ["a wide desktop browser window", false],
+    ["a half-screen desktop browser window", true],
+  ])(
+    "keeps an inline partial slash token from starting on Enter in %s while skills load",
+    async (_name, halfScreen) => {
+      if (halfScreen) onTestFinished(forceHalfScreenBrowserWindow());
+      mockSkills({ skillsStatus: "loading" });
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as Response);
+      renderLanding();
+      typeMessage("please /rev");
+      const input = screen.getByTestId("new-chat-landing-input");
+      fireEvent.keyDown(input, { key: "Enter" });
+      // Starting a session is asynchronous; give a started launch time to show up.
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+      expect(setPendingInitialPromptMock).not.toHaveBeenCalled();
+      expect(input).toHaveValue("please /rev");
+    },
+  );
+
   it("keeps Create disabled with the loading reason when the composer blurs mid-discovery", async () => {
     // A lone partial token typed while skills are still loading keeps
     // Create blocked even after the textarea loses focus — the pending
@@ -11672,6 +11699,27 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
 // drills into that group's page with a Back row. jsdom's matchMedia mock
 // reports non-mobile, so these tests force the `max-width` query to match.
 // ---------------------------------------------------------------------------
+
+/**
+ * A 1000px desktop browser window with a mouse: the mobile layout (below 1181px), but a
+ * hardware keyboard, so plain Enter keeps sending. Returns a restore function.
+ */
+function forceHalfScreenBrowserWindow(): () => void {
+  const real = window.matchMedia;
+  window.matchMedia = ((query: string) => ({
+    matches: query === `(max-width: ${MOBILE_BREAKPOINT_PX - 0.02}px)`,
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia;
+  return () => {
+    window.matchMedia = real;
+  };
+}
 
 function forceMobileViewport(): () => void {
   const real = window.matchMedia;
