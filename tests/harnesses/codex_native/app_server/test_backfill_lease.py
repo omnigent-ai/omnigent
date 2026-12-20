@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import time
 from pathlib import Path
 from typing import cast
@@ -122,6 +125,28 @@ def test_recover_orphaned_backfill_lease_survives_unreadable_state_db(
     corrupt_home.mkdir()
     (corrupt_home / "state_5.sqlite").write_bytes(b"not a sqlite db")
     assert not app_server._recover_orphaned_codex_backfill_lease(corrupt_home, tmp_path / "bridge")
+
+
+def test_backfill_lease_check_skips_without_sqlite(tmp_path: Path) -> None:
+    """The app server imports on a Python without ``_sqlite3``; a held lease reads as not held."""
+    state_db = _seed_codex_state_db(
+        tmp_path / "codex-home", status="running", updated_at=int(time.time())
+    )
+    script = textwrap.dedent(
+        f"""
+        import sys
+        sys.modules["_sqlite3"] = None  # import _sqlite3 -> ImportError
+        from pathlib import Path
+        from omnigent.harnesses.codex_native import app_server
+        assert app_server._backfill_lease_is_running(Path({str(state_db)!r})) is False
+        print("ok")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300, check=False
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert result.stdout.strip().endswith("ok")
 
 
 async def test_start_expires_orphaned_backfill_lease_before_spawn(
