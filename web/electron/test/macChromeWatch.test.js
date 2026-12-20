@@ -26,6 +26,11 @@ const ADDRESSES = {
   "other.example": ["151.101.1.140"],
   "intranet.corp": ["10.1.2.3"],
   "rebind.example": ["93.184.215.15"],
+  // Names that resolve only to loopback, as Okta FastPass's does, and ones that don't.
+  "fastpass.authenticatorlocalprod.com": ["127.0.0.1"],
+  "127.0.0.1.nip.io": ["127.0.0.1"],
+  "10.0.0.1.nip.io": ["10.0.0.1"],
+  "mixed.example": ["127.0.0.1", "10.0.0.1"],
 };
 
 async function setup({ resolveHost, now } = {}) {
@@ -50,17 +55,29 @@ async function setup({ resolveHost, now } = {}) {
 }
 
 describe("macChromeWatch — requests", () => {
-  it("lets public requests through and blocks private ones, the Mac's own localhost included", async () => {
+  it("lets public requests and the Mac's own loopback through, and blocks other private ones", async () => {
     const { browser, targetId } = await setup();
-    assert.equal(
-      (await browser.request(targetId, "https://public.example/a.png")).method,
-      "Fetch.continueRequest",
-    );
     for (const url of [
+      "https://public.example/a.png",
       "http://localhost:3000/",
-      "http://127.0.0.1:8080/",
+      "http://127.0.0.1:65151/probe",
+      "http://127.0.0.2:8080/",
       "http://[::1]/",
+      "https://fastpass.authenticatorlocalprod.com:65151/probe",
+      "http://127.0.0.1.nip.io/",
+      "ws://localhost:3000/socket",
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one request per case
+      assert.equal((await browser.request(targetId, url)).method, "Fetch.continueRequest", url);
+    }
+    for (const url of [
+      "http://10.0.0.1/",
       "http://192.168.1.1/",
+      "http://172.16.0.1/",
+      "http://100.64.0.1/",
+      "http://[fe80::1]/",
+      "http://10.0.0.1.nip.io/",
+      "http://mixed.example/",
       "http://169.254.169.254/latest/meta-data/",
       "https://intranet.corp/",
       "https://unresolvable.example/",
@@ -197,7 +214,7 @@ describe("macChromeWatch — child frames and workers", () => {
         "Network.enable",
       ]);
       assert.equal(watch.documentError(), null);
-      const decision = await browser.request(targetId, "http://127.0.0.1:9/", { sessionId: "SW1" });
+      const decision = await browser.request(targetId, "http://192.168.1.1/", { sessionId: "SW1" });
       assert.equal(decision.method, "Fetch.failRequest");
     });
 

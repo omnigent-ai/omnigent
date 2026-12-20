@@ -1,5 +1,5 @@
 // Opt-in check of the agent's Mac Chrome guard against the Mac's real Google
-// Chrome, in a throwaway profile, with a local "victim" server on 127.0.0.1:
+// Chrome, in a throwaway profile, with a "victim" server on this Mac's private LAN address:
 //   OMNIGENT_REAL_CHROME_TEST=1 node --test test/macChromeAgent.realChrome.test.js
 // Skipped everywhere else, CI included.
 
@@ -14,10 +14,27 @@ const { CHROME_EXECUTABLE, launchPipeChrome } = require("../src/macChrome");
 const { createMacChromeHost } = require("../src/macChromeHost");
 const { registerMacChromeAgentIpc } = require("../src/macChromeAgentIpc");
 
+/**
+ * This Mac's own private (LAN) IPv4 address, or null. The victim and the proxy listen there:
+ * a private address the agent may not reach, unlike the Mac's loopback, which it may.
+ */
+function privateLanAddress() {
+  for (const addresses of Object.values(os.networkInterfaces())) {
+    for (const { family, internal, address } of addresses ?? []) {
+      if (family !== "IPv4" || internal) continue;
+      const [a, b] = address.split(".").map(Number);
+      if (a === 10 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168)) return address;
+    }
+  }
+  return null;
+}
+const PRIVATE_ADDRESS = privateLanAddress();
+
 const enabled =
   process.env.OMNIGENT_REAL_CHROME_TEST === "1" &&
   process.platform === "darwin" &&
-  fs.existsSync(CHROME_EXECUTABLE);
+  fs.existsSync(CHROME_EXECUTABLE) &&
+  PRIVATE_ADDRESS !== null;
 const SERVER = "https://omnigent.example.com";
 // A public-looking site, served by a local forward proxy as the Mac's proxy would.
 const BENIGN = "benign.example.com";
@@ -48,11 +65,11 @@ function jpegSize(base64) {
 }
 
 /**
- * A real Chrome for these tests, with a local "victim" on 127.0.0.1 and a forward proxy
+ * A real Chrome for these tests, with a "victim" on the Mac's private address and a forward proxy
  * serving the public-looking BENIGN site; `chromeArgs` go on Chrome's command line.
  * Registers its own before/after hooks in the calling describe.
  */
-function realChrome({ chromeArgs = [] } = {}) {
+function realChrome({ chromeArgs = [], publicSite = false } = {}) {
   const rc = { hits: [], proxied: [], benignPages: new Map(), port: 0 };
   const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-agent-real-"));
   let victim;
@@ -67,7 +84,7 @@ function realChrome({ chromeArgs = [] } = {}) {
       response.end("LOCALHOST-SECRET");
     });
     await new Promise((resolve) => {
-      victim.listen(0, "127.0.0.1", resolve);
+      victim.listen(0, PRIVATE_ADDRESS, resolve);
     });
     rc.port = victim.address().port;
     proxy = http.createServer((request, response) => {
@@ -82,12 +99,16 @@ function realChrome({ chromeArgs = [] } = {}) {
       response.end(page?.body ?? "<title>benign</title><p>benign</p>");
     });
     await new Promise((resolve) => {
-      proxy.listen(0, "127.0.0.1", resolve);
+      proxy.listen(0, PRIVATE_ADDRESS, resolve);
     });
     const proxyPort = proxy.address().port;
     const extraArgs = [
-      `--proxy-server=http://127.0.0.1:${proxyPort}`,
+      `--proxy-server=http://${PRIVATE_ADDRESS}:${proxyPort}`,
       `--unsafely-treat-insecure-origin-as-secure=http://${BENIGN}`,
+      // The site's pages reach Chrome through the proxy; as a public site's would, if asked.
+      ...(publicSite
+        ? [`--ip-address-space-overrides=${PRIVATE_ADDRESS}:${proxyPort}=public`]
+        : []),
       ...chromeArgs,
     ];
     rc.host = createMacChromeHost({
@@ -109,7 +130,7 @@ function realChrome({ chromeArgs = [] } = {}) {
       resolveHost: async (hostname) =>
         hostname === BENIGN || hostname === REBOUND ? [BENIGN_ADDRESS] : [],
       resolveProxy: async (url) =>
-        new URL(url).hostname === BENIGN ? `PROXY 127.0.0.1:${proxyPort}` : "DIRECT",
+        new URL(url).hostname === BENIGN ? `PROXY ${PRIVATE_ADDRESS}:${proxyPort}` : "DIRECT",
       // main.js's localhost hooks, stubbed: a session on host "mac" is on this Mac, one on
       // "devbox" an SSH host the user allowed; any other may not open localhost.
       localhost: {
@@ -173,14 +194,14 @@ describe(
     const rc = realChrome();
     const { hits, proxied, benignPages, agent, inAgentTab } = rc;
 
-    it("keeps pop-ups an agent tab opens away from the Mac's localhost", async () => {
+    it("keeps pop-ups an agent tab opens away from a private address", async () => {
       assert.deepEqual(await agent("navigate", { url: "about:blank" }), { ok: true });
-      await inAgentTab(`document.body.innerHTML = '<a id="link" target="_blank" href="http://127.0.0.1:${rc.port}/link-blank">link</a>' +
-        '<form id="form" method="POST" target="_blank" action="http://127.0.0.1:${rc.port}/form-post"></form>'; true`);
+      await inAgentTab(`document.body.innerHTML = '<a id="link" target="_blank" href="http://${PRIVATE_ADDRESS}:${rc.port}/link-blank">link</a>' +
+        '<form id="form" method="POST" target="_blank" action="http://${PRIVATE_ADDRESS}:${rc.port}/form-post"></form>'; true`);
       const click = await agent("perform", { action: "click", params: { selector: "#link" } });
       assert.equal(click.ok, true, JSON.stringify(click));
       await inAgentTab(
-        `window.open("http://127.0.0.1:${rc.port}/popup-open"); document.getElementById("form").submit(); true`,
+        `window.open("http://${PRIVATE_ADDRESS}:${rc.port}/popup-open"); document.getElementById("form").submit(); true`,
       );
       await sleep(2000);
       assert.deepEqual(hits, []);
@@ -208,7 +229,7 @@ describe(
 
     it("keeps a tab with a dedicated worker usable, and the worker's fetches held", async () => {
       await inAgentTab(`window.worker = new Worker(URL.createObjectURL(new Blob(
-        ["fetch('http://127.0.0.1:${rc.port}/worker-fetch').catch(() => {})"], { type: "text/javascript" })));
+        ["fetch('http://${PRIVATE_ADDRESS}:${rc.port}/worker-fetch').catch(() => {})"], { type: "text/javascript" })));
         true`);
       await sleep(1000);
       const snapshot = await agent("perform", { action: "snapshot" });
@@ -238,7 +259,7 @@ describe(
       assert.deepEqual(hits, []);
     });
 
-    it("keeps a service worker a page registers from the Mac's localhost", async () => {
+    it("keeps a service worker a page registers from a private address", async () => {
       benignPages.set("/sw-page", {
         body: `<script>navigator.serviceWorker.register("/sw.js")
           .then(() => navigator.serviceWorker.ready)
@@ -248,8 +269,8 @@ describe(
       benignPages.set("/sw.js", {
         type: "text/javascript",
         body: `self.addEventListener("install", (event) => event.waitUntil(
-          fetch("http://127.0.0.1:${rc.port}/sw-install").catch(() => {})));
-          fetch("http://127.0.0.1:${rc.port}/sw-start").catch(() => {});`,
+          fetch("http://${PRIVATE_ADDRESS}:${rc.port}/sw-install").catch(() => {})));
+          fetch("http://${PRIVATE_ADDRESS}:${rc.port}/sw-start").catch(() => {});`,
       });
       assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/sw-page` }), { ok: true });
       await sleep(3000);
@@ -258,7 +279,7 @@ describe(
       assert.deepEqual(hits, []);
     });
 
-    it("keeps a service worker from the Mac's localhost after its tab has left", async () => {
+    it("keeps a service worker from a private address after its tab has left", async () => {
       benignPages.set("/linger-page", {
         body: `<script>navigator.serviceWorker.register("/linger-sw.js");</script>`,
       });
@@ -266,7 +287,7 @@ describe(
         type: "text/javascript",
         body: `self.addEventListener("install", (event) => event.waitUntil(
           new Promise((resolve) => setTimeout(resolve, 1500)).then(() =>
-            fetch("http://127.0.0.1:${rc.port}/linger").catch(() => {}))));`,
+            fetch("http://${PRIVATE_ADDRESS}:${rc.port}/linger").catch(() => {}))));`,
       });
       assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/linger-page` }), {
         ok: true,
@@ -390,13 +411,13 @@ describe(
         ok: true,
       });
       await sleep(500);
-      await inAgentTab(`ask("http://127.0.0.1:${rc.port}/shared-running-fetch"); true`);
+      await inAgentTab(`ask("http://${PRIVATE_ADDRESS}:${rc.port}/shared-running-fetch"); true`);
       await sleep(2000);
       assert.deepEqual(hits, []);
       // The page's worker now is a new one, held from its start.
       await inAgentTab(`window.worker = new SharedWorker("/running-shared.js");
         worker.port.onmessage = (message) => { document.body.append("WORKER SAID: " + message.data); };
-        worker.port.start(); worker.port.postMessage("http://127.0.0.1:${rc.port}/shared-new-fetch"); true`);
+        worker.port.start(); worker.port.postMessage("http://${PRIVATE_ADDRESS}:${rc.port}/shared-new-fetch"); true`);
       await sleep(2000);
       assert.deepEqual(hits, []);
       const text = (await inAgentTab("document.body.innerText")).result.value;
@@ -494,8 +515,8 @@ describe(
       );
     });
 
-    it("keeps the app's worker from the Mac's localhost: held since the connection opened", async () => {
-      await inAgentTab(`ask("http://127.0.0.1:${rc.port}/sw-running-fetch"); true`);
+    it("keeps the app's worker from a private address: held since the connection opened", async () => {
+      await inAgentTab(`ask("http://${PRIVATE_ADDRESS}:${rc.port}/sw-running-fetch"); true`);
       let text = "";
       const deadline = Date.now() + 8000;
       while (!/SW SAID/.test(text) && Date.now() < deadline) {
@@ -511,18 +532,21 @@ describe(
 );
 
 describe(
-  "macChrome agent — real Google Chrome, localhost by the in-app browser's rule",
+  "macChrome agent — real Google Chrome, the Mac's own loopback for any session",
   { skip: !enabled && "set OMNIGENT_REAL_CHROME_TEST=1 on a Mac with Chrome" },
   () => {
-    const rc = realChrome();
-    const { agent, inAgentTab } = rc;
+    // The sign-in page is a public site's, as Okta's is: Chrome's own Local Network Access
+    // checks stay on, and only the Mac's loopback is granted.
+    const rc = realChrome({ publicSite: true });
+    const { agent, inAgentTab, benignPages } = rc;
     const servers = [];
     const devHits = [];
-    // A dev server on this Mac, and one standing in for an SSH host's port already forwarded here.
+    // A server on the Mac's loopback: a dev server, or a local agent a sign-in page calls.
     async function devServer(name) {
       const server = http.createServer((request, response) => {
         devHits.push(`${name} ${request.url}`);
         response.setHeader("content-type", "text/html");
+        response.setHeader("access-control-allow-origin", "*");
         response.end(`<title>${name}</title><p>${name} is up</p>`);
       });
       await new Promise((resolve) => {
@@ -534,59 +558,34 @@ describe(
     after(() => {
       for (const server of servers) server.close();
     });
-    const hostOptions = (sourceHostId) => ({
-      hostOptions: {
-        sessionHostProtocol: 1,
-        sshPreviewProtocol: 1,
-        trustedRemotePreviewProtocol: 1,
-        sourceHostId,
-      },
-    });
+    // A session on another machine: main gets nothing of its host, and needs nothing.
+    const remote = { hostOptions: { sourceHostId: "elsewhere" } };
 
-    it("opens its own localhost for an agent on this Mac", async () => {
+    it("opens the Mac's localhost for a remote host's session", async () => {
       const port = await devServer("mac-dev");
-      const opened = await agent("navigate", {
-        url: `http://localhost:${port}/`,
-        ...hostOptions("mac"),
-      });
-      assert.deepEqual(opened, { ok: true, hostIsThisMachine: true });
-      const snapshot = await agent("perform", { action: "snapshot", ...hostOptions("mac") });
+      for (const url of [`http://localhost:${port}/`, `http://127.0.0.1:${port}/`]) {
+        // oxlint-disable-next-line no-await-in-loop -- one navigation at a time
+        const opened = await agent("navigate", { url, ...remote });
+        assert.deepEqual(opened, { ok: true }, url);
+      }
+      const snapshot = await agent("perform", { action: "snapshot", ...remote });
       assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
       assert.match(snapshot.result, /mac-dev/);
-      assert.match((await inAgentTab("document.body.innerText")).result.value, /mac-dev is up/);
-      const shot = await agent("screenshot", hostOptions("mac"));
+      const shot = await agent("screenshot", remote);
       assert.equal(shot.ok, true, JSON.stringify(shot));
     });
 
-    it("opens an SSH host's forwarded localhost for its agent", async () => {
-      const port = await devServer("devbox-forward");
-      const opened = await agent(
-        "navigate",
-        { url: `http://127.0.0.1:${port}/`, ...hostOptions("devbox") },
-        "s2",
-      );
-      assert.deepEqual(opened, { ok: true, sshPreviewHost: true });
-      const snapshot = await agent(
-        "perform",
-        { action: "snapshot", ...hostOptions("devbox") },
-        "s2",
-      );
-      assert.match(snapshot.result, /devbox-forward/);
-    });
-
-    it("keeps localhost from a session whose host may not use it", async () => {
-      const port = await devServer("off-limits");
+    it("lets a page fetch the Mac's 127.0.0.1, as a sign-in's local check does", async () => {
+      const port = await devServer("local-agent");
+      benignPages.set("/sign-in", { body: "<title>sign in</title>" });
+      const opened = await agent("navigate", { url: `http://${BENIGN}/sign-in`, ...remote });
+      assert.equal(opened.ok, true, JSON.stringify(opened));
       const hitsBefore = devHits.length;
-      // A fresh session, so no page from an allowed host is in its tab.
-      const refused = await agent(
-        "navigate",
-        { url: `http://localhost:${port}/`, ...hostOptions("elsewhere") },
-        "s3",
+      const answer = await inAgentTab(
+        `fetch("http://127.0.0.1:${port}/probe").then((r) => r.text(), (e) => "ERR " + e)`,
       );
-      assert.equal(refused.ok, false);
-      assert.match(refused.error, /localhost/);
-      await sleep(500);
-      assert.deepEqual(devHits.slice(hitsBefore), []);
+      assert.match(answer.result.value, /local-agent is up/);
+      assert.deepEqual(devHits.slice(hitsBefore), ["local-agent /probe"]);
     });
   },
 );

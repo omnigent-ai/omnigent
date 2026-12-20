@@ -5,7 +5,6 @@
  */
 
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
-import type { BrowserHostOptions } from "@/lib/nativeBridge";
 
 export interface MacChromeAgentRequest {
   sessionId: string;
@@ -18,8 +17,6 @@ export interface MacChromeAgentRequest {
   step?: number;
   op: "navigate" | "screenshot" | "perform" | "tabs";
   deadlineAt: number;
-  /** The session's host, as the in-app browser gets it; main decides from it where localhost is allowed. */
-  hostOptions?: BrowserHostOptions;
   url?: string;
   action?: string;
   params?: Record<string, unknown>;

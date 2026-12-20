@@ -229,12 +229,12 @@ server or the host. The Mac needs the desktop app and Google Chrome in
   session, on its first browser action. **⋯** > **Stop this session's agent
   using this Chrome** takes that back, and the agent's next browser action asks
   again; after a "Don't Allow", **⋯** > **Let this session's agent use this
-  Chrome…** asks again at once. Agents open http(s) pages only. As in the app's
-  own browser, they can open this Mac's `localhost` (`127.0.0.1`, `[::1]`,
-  `*.localhost`) only when the session runs on this Mac or on a host you allowed
-  (a managed remote host, a trusted remote host, an allowed SSH preview host), where a remote
-  host's ports arrive through its existing forward; never other private or
-  metadata addresses. Once the agent has used a tab, that tab's rule holds for
+  Chrome…** asks again at once. Agents open http(s) pages only. They can always
+  open this Mac's own loopback (`localhost`, `127.0.0.0/8`, `[::1]`,
+  `*.localhost`, and names that resolve only to loopback), whichever host the
+  session runs on, so sign-in checks that call a local agent (such as Okta
+  FastPass) work. They never open other private or metadata addresses, or names
+  that resolve to them. Once the agent has used a tab, that tab's rule holds for
   your own browsing in it too, and the tab says when it blocked a page.
   Agents with a limited network, and a session you share with others, always use
   the app's own browser.
