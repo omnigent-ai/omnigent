@@ -7,6 +7,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,7 +15,13 @@ import pytest
 from fastapi.responses import JSONResponse
 
 from omnigent.harness_plugins import CODEX_NATIVE_CODING_AGENT
-from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.harnesses.codex_native.bridge import (
+    CODEX_STARTUP_PENDING_CODE,
+    CodexNativeBridgeState,
+    write_bridge_startup_error,
+    write_bridge_state,
+)
+from omnigent.runner.codex.goal import CodexGoalRunner, codex_bridge_not_loaded
 
 
 class _FakeCodexClient:
@@ -56,17 +63,17 @@ def _make_runner(
     safe_detail: str = "safe detail",
     bridge_is_inactive: Callable[[str, object], bool] | None = None,
 ) -> CodexGoalRunner:
-    async def _bridge_state_for_session(
+    async def _bridge_state_and_dir_for_session(
         conv_id: str,
         *,
         action: str,
         missing_state_log_level: int = logging.WARNING,
-    ) -> object | None:
+    ) -> tuple[object | None, Path]:
         del conv_id, action, missing_state_log_level
-        return bridge_state
+        return bridge_state, Path("/nonexistent/codex-bridge")
 
     return CodexGoalRunner(
-        bridge_state_for_session=_bridge_state_for_session,
+        bridge_state_and_dir_for_session=_bridge_state_and_dir_for_session,
         client_safe_error_detail=lambda exc, *, context: f"{safe_detail}: {context}: {exc}",
         logger=logging.getLogger("tests.codex_goal_runner"),
         bridge_is_inactive=bridge_is_inactive,
@@ -147,23 +154,53 @@ def test_goal_result_requires_result_object() -> None:
         CodexGoalRunner._goal_result({}, action="read")
 
 
-@pytest.mark.asyncio
-async def test_request_returns_bridge_error_without_loaded_bridge() -> None:
-    runner = _make_runner(None)
-
-    result = await runner._request(
-        "conv_1",
-        action="read",
-        method="thread/goal/get",
-        params={},
+def _bridge_state_for(session_id: str) -> CodexNativeBridgeState:
+    return CodexNativeBridgeState(
+        session_id=session_id,
+        socket_path="ws://127.0.0.1:1",
+        thread_id="thread_1",
+        codex_home="/tmp/codex-home",
     )
 
-    assert isinstance(result, JSONResponse)
-    assert result.status_code == 502
-    assert _json_response(result) == {
-        "error": "codex_native_goal_failed",
-        "detail": "Codex-native goal read requires a loaded Codex bridge.",
-    }
+
+def _write_bridge(bridge_dir: Path, case: str) -> None:
+    if case == "startup_pending":
+        write_bridge_startup_error(
+            bridge_dir, "Codex is still starting.", code=CODEX_STARTUP_PENDING_CODE
+        )
+    elif case == "startup_failed":
+        write_bridge_startup_error(
+            bridge_dir, "Codex stopped before it could start.", code="codex_thread_not_started"
+        )
+    elif case == "undecodable_startup_record":
+        (bridge_dir / "startup_error.json").write_bytes(b"\xff\xfe{")
+    elif case == "malformed_state":
+        (bridge_dir / "state.json").write_text("{not json", encoding="utf-8")
+    elif case == "own_state":
+        write_bridge_state(bridge_dir, _bridge_state_for("conv_1"))
+    elif case == "other_session_state":
+        write_bridge_state(bridge_dir, _bridge_state_for("conv_other"))
+
+
+@pytest.mark.parametrize(
+    ("case", "not_loaded"),
+    [
+        ("no_files", True),
+        ("startup_pending", True),
+        ("undecodable_startup_record", True),
+        # Codex published this session's thread after the caller's lookup.
+        ("own_state", True),
+        ("startup_failed", False),
+        ("malformed_state", False),
+        ("other_session_state", False),
+    ],
+)
+def test_codex_bridge_not_loaded_reads_the_bridge_files(
+    tmp_path: Path, case: str, not_loaded: bool
+) -> None:
+    _write_bridge(tmp_path, case)
+
+    assert codex_bridge_not_loaded(tmp_path, "conv_1") is not_loaded
 
 
 @pytest.mark.asyncio
@@ -248,17 +285,24 @@ async def test_request_maps_generic_exception_to_safe_detail(
 
 
 @pytest.mark.parametrize(
-    ("method", "stage", "error", "empty"),
+    ("method", "stage", "error", "require_live", "status_code"),
     [
-        ("thread/goal/get", "connect", ConnectionRefusedError(), True),
-        ("thread/goal/get", "connect", FileNotFoundError(), True),
-        ("thread/goal/get", "connect", RuntimeError("handshake failed"), False),
-        ("thread/goal/get", "request", ConnectionRefusedError(), False),
-        ("thread/goal/set", "connect", ConnectionRefusedError(), False),
+        ("thread/goal/get", "connect", ConnectionRefusedError(), False, 200),
+        ("thread/goal/get", "connect", FileNotFoundError(), False, 200),
+        ("thread/goal/get", "connect", ConnectionRefusedError(), True, 503),
+        ("thread/goal/get", "connect", FileNotFoundError(), True, 503),
+        ("thread/goal/get", "connect", RuntimeError("handshake failed"), False, 503),
+        ("thread/goal/get", "request", ConnectionRefusedError(), False, 503),
+        ("thread/goal/set", "connect", ConnectionRefusedError(), False, 503),
     ],
 )
 async def test_inactive_bridge_only_changes_read_connection_refusal(
-    monkeypatch: pytest.MonkeyPatch, method: str, stage: str, error: Exception, empty: bool
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    stage: str,
+    error: Exception,
+    require_live: bool,
+    status_code: int,
 ) -> None:
     fake_client = _FakeCodexClient(
         connect_exc=error if stage == "connect" else None,
@@ -271,13 +315,16 @@ async def test_inactive_bridge_only_changes_read_connection_refusal(
     )
     runner = _make_runner(bridge_is_inactive=lambda _conv_id, _state: True)
 
-    result = await runner._request("conv_1", action="read", method=method, params={})
+    result = await runner._request(
+        "conv_1", action="read", method=method, params={}, require_live=require_live
+    )
 
-    if empty:
-        assert result == {"goal": None}
+    if status_code == 200:
+        assert result == {"goal": None, "available": False}
     else:
         assert isinstance(result, JSONResponse)
-        assert result.status_code == 503
+        assert result.status_code == status_code
+        assert _json_response(result)["error"] == "codex_native_goal_failed"
     assert len(fake_client.request_calls) == (1 if stage == "request" else 0)
     assert fake_client.closed
 
@@ -304,7 +351,91 @@ async def test_get_allows_absent_goal() -> None:
 
     response = await runner.get("conv_1")
 
-    assert _json_response(response) == {"goal": None}
+    assert _json_response(response) == {"goal": None, "available": True}
+
+
+@pytest.mark.parametrize("require_live", [False, True])
+async def test_get_preserves_unavailable_reads(
+    monkeypatch: pytest.MonkeyPatch, require_live: bool
+) -> None:
+    fake_client = _FakeCodexClient(response={"result": {"goal": None, "available": False}})
+    monkeypatch.setitem(
+        sys.modules,
+        "omnigent.harnesses.codex_native.app_server",
+        SimpleNamespace(client_for_transport=lambda *_args, **_kwargs: fake_client),
+    )
+    runner = _make_runner()
+
+    response = await runner.get("conv_1", require_live=require_live)
+
+    assert fake_client.connect_calls == 1
+    assert fake_client.request_calls == [("thread/goal/get", {"threadId": "thread_1"})]
+    assert fake_client.closed is True
+    if require_live:
+        assert response.status_code == 503
+        assert _json_response(response) == {
+            "error": "codex_native_goal_failed",
+            "detail": "Codex-native goal read requires a live Codex bridge.",
+        }
+    else:
+        assert response.status_code == 200
+        assert _json_response(response) == {"goal": None, "available": False}
+
+
+async def test_get_marks_a_native_goal_available(upstream_goal: dict[str, object]) -> None:
+    runner = _make_runner()
+    runner._request = AsyncMock(return_value={"goal": upstream_goal})  # type: ignore[method-assign]
+
+    response = await runner.get("conv_1")
+
+    assert _json_response(response) == {
+        "goal": CodexGoalRunner._goal_to_api(upstream_goal),
+        "available": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("payload", "detail"),
+    [
+        ({}, "invalid goal object"),
+        ({"available": True}, "invalid goal object"),
+        ({"available": False}, "invalid goal object"),
+    ]
+    + [
+        ({"goal": None, "available": value}, "invalid availability")
+        for value in (None, 0, 1, "true", "false", [], {})
+    ],
+)
+async def test_get_rejects_malformed_read_envelopes(
+    payload: dict[str, object], detail: str
+) -> None:
+    runner = _make_runner()
+    runner._request = AsyncMock(return_value=payload)  # type: ignore[method-assign]
+
+    response = await runner.get("conv_1")
+
+    assert response.status_code == 503
+    assert _json_response(response) == {
+        "error": "codex_native_goal_failed",
+        "detail": f"Codex-native goal read returned {detail}.",
+    }
+
+
+async def test_get_rejects_an_unavailable_native_goal(
+    upstream_goal: dict[str, object],
+) -> None:
+    runner = _make_runner()
+    runner._request = AsyncMock(  # type: ignore[method-assign]
+        return_value={"goal": upstream_goal, "available": False}
+    )
+
+    response = await runner.get("conv_1")
+
+    assert response.status_code == 503
+    assert _json_response(response) == {
+        "error": "codex_native_goal_failed",
+        "detail": "Codex-native goal read returned invalid availability.",
+    }
 
 
 @pytest.mark.asyncio
@@ -438,8 +569,8 @@ async def test_handle_event_rejects_non_codex_session() -> None:
     }
 
 
-@pytest.mark.asyncio
-async def test_handle_event_goal_get_and_clear_delegate() -> None:
+@pytest.mark.parametrize("require_live", [False, True])
+async def test_handle_event_goal_get_and_clear_delegate(require_live: bool) -> None:
     runner = _make_runner()
     runner.get = AsyncMock(return_value=JSONResponse({"goal": None}))  # type: ignore[method-assign]
     runner.clear = AsyncMock(return_value=JSONResponse({"cleared": True}))  # type: ignore[method-assign]
@@ -447,7 +578,7 @@ async def test_handle_event_goal_get_and_clear_delegate() -> None:
     get_response = await runner.handle_event(
         "conv_1",
         "goal_get",
-        {},
+        {"require_live": True} if require_live else {},
         session_harness_name=lambda _conv_id: CODEX_NATIVE_CODING_AGENT.harness,
     )
     clear_response = await runner.handle_event(
@@ -461,7 +592,7 @@ async def test_handle_event_goal_get_and_clear_delegate() -> None:
     assert isinstance(clear_response, JSONResponse)
     assert _json_response(get_response) == {"goal": None}
     assert _json_response(clear_response) == {"cleared": True}
-    runner.get.assert_awaited_once_with("conv_1")
+    runner.get.assert_awaited_once_with("conv_1", require_live=require_live)
     runner.clear.assert_awaited_once_with("conv_1")
 
 
