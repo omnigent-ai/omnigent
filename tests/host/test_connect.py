@@ -70,6 +70,8 @@ from omnigent.host.frames import (
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
     HostFsRequestFrame,
+    HostFsResultFrame,
+    HostFsWriteFrame,
     HostHarnessLoginCancelFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginFrame,
@@ -8466,36 +8468,52 @@ async def test_disconnect_mid_login_start_closes_session_and_clears_busy(
     assert host._active_harness_logins == {}
 
 
-async def test_dispatch_store_secret_uses_orphan_reaper_guard(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("handler", "frame", "result"),
+    [
+        (
+            "_handle_store_secret",
+            HostStoreSecretFrame(
+                request_id="guard", harness="codex", kind="key", secret_value="not-used"
+            ),
+            HostStoreSecretResultFrame(request_id="guard", status="ok"),
+        ),
+        (
+            "_handle_detect_credentials",
+            HostDetectCredentialsFrame(request_id="guard"),
+            HostDetectCredentialsResultFrame(request_id="guard"),
+        ),
+        (
+            "_handle_fs_request",
+            HostFsRequestFrame(request_id="guard", op="status", workspace="/w", session_id="s"),
+            HostFsResultFrame(request_id="guard", status="ok"),
+        ),
+        (
+            "_handle_fs_write",
+            HostFsWriteFrame(request_id="guard", op="merge", workspace="/w", session_id="s"),
+            HostFsResultFrame(request_id="guard", status="ok"),
+        ),
+    ],
+)
+async def test_dispatch_subprocess_frames_use_orphan_reaper_guard(
+    monkeypatch: pytest.MonkeyPatch, handler: str, frame: object, result: object
 ) -> None:
-    """Credential writes run inside the subprocess guard."""
+    """Frames whose handlers spawn git, gh or credential probes run inside the subprocess guard."""
     host = _make_host_process()
-    guarded: list[Callable[[], HostStoreSecretResultFrame]] = []
-    expected = HostStoreSecretResultFrame(request_id="secret-guard", status="ok")
+    guarded: list[Callable[[], object]] = []
 
-    async def _guard(
-        operation: Callable[[], HostStoreSecretResultFrame],
-    ) -> HostStoreSecretResultFrame:
+    async def _guard(operation: Callable[[], object]) -> object:
         guarded.append(operation)
         return operation()
 
     monkeypatch.setattr(host, "_run_host_subprocess_in_thread", _guard)
-    monkeypatch.setattr(host, "_handle_store_secret", lambda frame: expected)
+    monkeypatch.setattr(host, handler, lambda _frame: result)
     tunnel = _FakeTunnel()
 
-    await host._dispatch_host_frame(  # type: ignore[arg-type]
-        tunnel,
-        HostStoreSecretFrame(
-            request_id="secret-guard",
-            harness="codex",
-            kind="key",
-            secret_value="not-used",
-        ),
-    )
+    await host._dispatch_host_frame(tunnel, frame)  # type: ignore[arg-type]
 
     assert len(guarded) == 1
-    assert decode_host_frame(tunnel.sent[0]) == expected
+    assert decode_host_frame(tunnel.sent[0]) == result
 
 
 @pytest.mark.parametrize("operation", ["install", "credential"])
@@ -13854,7 +13872,7 @@ def test_host_serves_a_pr_the_server_vouches_for(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Reads and writes serve a PR this host never recorded once the server vouches for it."""
-    from omnigent.host.frames import HostFsResultFrame, HostFsWriteFrame
+    from omnigent.host.frames import HostFsWriteFrame
     from omnigent.runner import github_resource
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
@@ -14567,7 +14585,7 @@ def test_github_attachment_upload_is_served_on_host(
     """The host decodes the tunnelled file and uploads it when the runner is offline."""
     import base64
 
-    from omnigent.host.frames import HostFsResultFrame, HostFsWriteFrame
+    from omnigent.host.frames import HostFsWriteFrame
     from omnigent.runner import github_resource
     from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
 

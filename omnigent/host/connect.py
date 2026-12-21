@@ -7312,12 +7312,13 @@ class HostProcess:
             self._workspace_calls[key] = (frame.method, task)
         try:
             # Closed on cancel too, so a stopped read releases what it holds.
-            async with contextlib.aclosing(
-                serve_tunnel_call(self._workspace_reader, frame)
-            ) as replies:
-                # Reply per message so a long ReadFile stays within the per-reply timeout.
-                async for reply in replies:
-                    await self._send_text(ws, self._encode_frame(reply))
+            with self._host_subprocess_op():
+                async with contextlib.aclosing(
+                    serve_tunnel_call(self._workspace_reader, frame)
+                ) as replies:
+                    # Reply per message so a long ReadFile stays within the per-reply timeout.
+                    async for reply in replies:
+                        await self._send_text(ws, self._encode_frame(reply))
         finally:
             if self._workspace_calls.get(key, (None, None))[1] is task:
                 del self._workspace_calls[key]
@@ -7619,7 +7620,9 @@ class HostProcess:
         elif isinstance(frame, HostDetectCredentialsFrame):
             # Ambient detection may probe files / a localhost socket, so run it
             # off the event loop.
-            credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
+            credentials_result = await self._run_host_subprocess_in_thread(
+                lambda: self._handle_detect_credentials(frame)
+            )
             await self._send_text(ws, self._encode_frame(credentials_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
             self._remember_disk_path(Path(frame.repo_path).expanduser().parent)
@@ -7639,11 +7642,15 @@ class HostProcess:
         elif isinstance(frame, HostFsRequestFrame):
             # Git status and directory walks can block, so run the read
             # off the event loop and reply when it completes.
-            fs_result = await asyncio.to_thread(self._handle_fs_request, frame)
+            fs_result = await self._run_host_subprocess_in_thread(
+                lambda: self._handle_fs_request(frame)
+            )
             await self._send_text(ws, self._encode_frame(fs_result))
         elif isinstance(frame, HostFsWriteFrame):
             # gh/git writes can block; run off the event loop and reply back.
-            fs_write_result = await asyncio.to_thread(self._handle_fs_write, frame)
+            fs_write_result = await self._run_host_subprocess_in_thread(
+                lambda: self._handle_fs_write(frame)
+            )
             await self._send_text(ws, self._encode_frame(fs_write_result))
         elif isinstance(frame, HostSkillsFrame):
             skills_result = await asyncio.to_thread(self._handle_skills, frame)
