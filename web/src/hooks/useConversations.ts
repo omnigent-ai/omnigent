@@ -24,9 +24,11 @@ import { revokePermission } from "@/lib/permissionsApi";
 import {
   useInfiniteQuery,
   useMutation,
+  useMutationState,
   useQuery,
   useQueryClient,
   type QueryClient,
+  type MutationKey,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
@@ -2761,6 +2763,12 @@ export interface ProjectSummary {
   muted?: boolean;
 }
 
+async function fetchProjects(signal?: AbortSignal): Promise<ProjectSummary[]> {
+  const res = await authenticatedFetch("/v1/sessions/projects", { signal });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  return (await res.json()) as ProjectSummary[];
+}
+
 /**
  * Fetch the caller's projects from `GET /v1/sessions/projects`, which
  * dual-reads first-class projects (with id, incl. empty ones) and legacy
@@ -2772,11 +2780,7 @@ export function useProjects({
 }: { enabled?: boolean; subscribed?: boolean } = {}) {
   return useQuery<ProjectSummary[]>({
     queryKey: ["projects"],
-    queryFn: async ({ signal }) => {
-      const res = await authenticatedFetch("/v1/sessions/projects", { signal });
-      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-      return (await res.json()) as ProjectSummary[];
-    },
+    queryFn: ({ signal }) => fetchProjects(signal),
     staleTime: 30_000,
     // A `projects_changed` push reaches only the updates streams on the replica
     // that handled the write, so this poll picks up projects made elsewhere.
@@ -3561,6 +3565,67 @@ export function useCreateProject() {
   });
 }
 
+export const PROJECT_HEADER_RENAME_KEY = ["project-rename", "header"] as const;
+
+// Consumed navigation stays consumed across title remounts and expires with the mutation.
+const handledProjectRenameNavigation = new WeakMap<object, { current: boolean }>();
+
+// Attempts keep invocation order; only successful saves can own cache updates.
+let projectRenameAttempt = 0;
+const successfulProjectRenameVersions = new Map<string, number>();
+
+interface ProjectRenameVariables {
+  id: string | null;
+  oldName: string;
+  newName: string;
+}
+
+/** Header rename outcomes stay with the query client when its title unmounts. */
+export function useProjectRenames() {
+  return useMutationState({
+    filters: { mutationKey: PROJECT_HEADER_RENAME_KEY, exact: true },
+    select: (mutation) => {
+      const { state } = mutation;
+      let navigationHandled = handledProjectRenameNavigation.get(mutation);
+      if (!navigationHandled) {
+        navigationHandled = { current: false };
+        handledProjectRenameNavigation.set(mutation, navigationHandled);
+      }
+      const target = state.variables as ProjectRenameVariables | undefined;
+      return {
+        target,
+        status: state.status,
+        projectId: (state.data as string | undefined) ?? target?.id ?? null,
+        error: state.error,
+        navigationHandled,
+      };
+    },
+  });
+}
+
+/** Resolve this tab's unfinished header rename by id while its old route is still open. */
+export function useProjectNameResolution(
+  projectName: string,
+  projects: ProjectSummary[] | undefined,
+): ProjectSummary | undefined {
+  const renames = useProjectRenames();
+  const namedProject = projects?.find((project) => project.name === projectName);
+  if (namedProject) return namedProject;
+  const rename = renames
+    .filter(
+      (operation) =>
+        !operation.navigationHandled.current &&
+        operation.target?.oldName === projectName &&
+        operation.projectId !== null &&
+        (operation.status === "pending" ||
+          operation.status === "success" ||
+          operation.error instanceof ProjectMembersNotMovedError),
+    )
+    .at(-1);
+  if (!rename) return namedProject;
+  return projects?.find((project) => project.id === rename.projectId) ?? namedProject;
+}
+
 /**
  * Rename a project. A first-class project renames its row via
  * `PATCH /v1/projects/{id}`; a label-only folder (`id === null`) is promoted on
@@ -3573,27 +3638,34 @@ export function useCreateProject() {
  * members that were still matched by the legacy label don't get stranded in an
  * `oldName` folder, and nothing ends up matching two folders at once.
  */
-export function useRenameProject() {
+export function useRenameProject({ mutationKey }: { mutationKey?: MutationKey } = {}) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({
-      id,
-      oldName,
-      newName,
-    }: {
-      id: string | null;
-      oldName: string;
-      newName: string;
-    }) => {
+    mutationKey,
+    mutationFn: async ({ id, oldName, newName }: ProjectRenameVariables) => {
+      projectRenameAttempt += 1;
+      const version = projectRenameAttempt;
       // The target project id: rename the existing row (first-class), or
       // create one on demand (label-only folder being promoted).
-      let projectId: string;
-      if (id !== null) {
-        await apiRenameProject(id, newName);
-        projectId = id;
+      let projectId = id;
+      if (projectId !== null) {
+        await apiRenameProject(projectId, newName);
       } else {
         projectId = (await apiCreateProject(newName)).id;
       }
+      const savedProjectId = projectId;
+      successfulProjectRenameVersions.set(
+        savedProjectId,
+        Math.max(successfulProjectRenameVersions.get(savedProjectId) ?? 0, version),
+      );
+      const cacheSavedName = () => {
+        if (successfulProjectRenameVersions.get(savedProjectId) !== version) return;
+        queryClient.setQueryData<ProjectSummary[]>(["projects"], (projects) =>
+          projects?.map((project) =>
+            project.id === projectId ? { ...project, name: newName } : project,
+          ),
+        );
+      };
       // Reconcile the folder's members either way. During the dual-read
       // transition a member can still sit in the oldName folder via the legacy
       // omni_project label; re-file each onto project_id and clear that label so
@@ -3601,12 +3673,13 @@ export function useRenameProject() {
       // is left behind in an oldName folder.
       // The name is saved by now, so callers can tell this failure from a refused rename.
       const membersNotMoved = (error: unknown): never => {
+        cacheSavedName();
         throw new ProjectMembersNotMovedError(
           error instanceof Error ? error.message : String(error),
         );
       };
       const members = await fetchAllProjectSessions(oldName).catch(membersNotMoved);
-      await Promise.all(
+      const moves = await Promise.allSettled(
         members
           .filter(
             (member) =>
@@ -3625,7 +3698,10 @@ export function useRenameProject() {
             // otherwise report success while leaving members behind.
             if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
           }),
-      ).catch(membersNotMoved);
+      );
+      const failedMove = moves.find((move) => move.status === "rejected");
+      if (failedMove?.status === "rejected") membersNotMoved(failedMove.reason);
+      cacheSavedName();
       // Return the resolved id so a caller promoting a label-only folder can
       // target the just-created row for a follow-up write instead of passing
       // the stale `null` and re-creating it (which 409s on the duplicate name).

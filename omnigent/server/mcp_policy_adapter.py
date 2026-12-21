@@ -285,6 +285,8 @@ class McpPolicyAdapter:
                 "file_comments",
                 "session_interrupt",
                 "reviewer_set",
+                "home_space_set",
+                "stages_set",
                 "slack_thread_reply_slot",
                 "slack_thread_reply_record",
                 "line_stats_record",
@@ -338,6 +340,17 @@ class McpPolicyAdapter:
                     == (turn_id, item_id)
                 ):
                     actor = {**(actor or {}), "run_as": item.created_by}
+                    if params["name"] in {
+                        "home_space_set",
+                        "ticket_create",
+                        "ticket_update",
+                        "ticket_comment",
+                        "project_ticket_file",
+                    }:
+                        # Preserve verified opener attribution across a changed turn label.
+                        from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY
+
+                        actor[OPENER_PROOF_ACTOR_KEY] = item.created_by
 
         async def execute(
             arguments: dict[str, Any], execution_actor: dict[str, str] | None

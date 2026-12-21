@@ -175,6 +175,11 @@ from omnigent.server.routes._errors import (
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
+from omnigent.server.routes._mac_chrome_input import (
+    foreign_child_labels,
+    stamp_provenance_tracking,
+    tree_tracked,
+)
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
@@ -348,6 +353,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
@@ -2947,6 +2953,9 @@ def register_core_routes(
                 **project_resolution.launch_labels,
             }
         _scope_muted_label_seed(parsed_metadata.labels, user_id)
+        stamp_provenance_tracking(
+            request, parsed_metadata.labels, parent_session_id=parsed_metadata.parent_session_id
+        )
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
         apply_browser_agent_tools_creation_labels(parsed_metadata.labels, request.headers)
@@ -3139,6 +3148,20 @@ def register_core_routes(
                 validate_branch_name(git_options.branch_name)
             except WorktreeError as exc:
                 raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
+        if parent_conv is not None and await asyncio.to_thread(
+            tree_tracked, parent_conv, conversation_store
+        ):
+            # As on the JSON path: a child by anyone but the tree's owner (a reader may
+            # upload one) reaches the tree through its title and results, so it marks it.
+            if foreign := await foreign_child_labels(
+                parent_conv,
+                user_id,
+                {},
+                multi_user=permission_store is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            ):
+                parsed_metadata.labels = {**(parsed_metadata.labels or {}), **foreign}
 
         async def create(parsed_metadata: SessionCreateMetadata) -> CreatedSessionResponse:
             git_branch: str | None = None
@@ -6793,6 +6816,11 @@ def register_core_routes(
         if body.side_chat:
             extra_labels[SIDE_CHAT_LABEL_KEY] = "1"
             extra_labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source_id
+            # The anchor for the parent's "N side chats" link, recorded only when the
+            # caller names a response. An unknown `up_to_response_id` is rejected by
+            # the fork itself, so it is recorded as given.
+            if body.up_to_response_id is not None:
+                extra_labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] = body.up_to_response_id
 
         # A managed fork's chosen sandbox host id is born with the row, as on a
         # create: the caller routes the fork by it until its host binds, so no
@@ -7029,6 +7057,18 @@ def register_core_routes(
                     _delete_stored_session_bundle_after_failure, artifact_store, clone_location
                 )
 
+        # Mac Chrome provenance, read only for a tracked source tree, whatever
+        # ``chrome_browser`` reads for this request: a fork by anyone but the source tree's
+        # owner holds another person's input.
+        forked_by_owner: bool | None = None
+        if await asyncio.to_thread(tree_tracked, source, conversation_store):
+            forked_by_owner = await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
+                source,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
         try:
             new_conv = await asyncio.to_thread(
                 conversation_store.fork_conversation,
@@ -7070,6 +7110,7 @@ def register_core_routes(
                 file_id_map=fork_file_id_map,
                 created_by=user_id,
                 side_chat_parent_id=source.id if body.side_chat else None,
+                forked_by_owner=forked_by_owner,
             )
         except LookupError as exc:
             await drop_unused_copy()
