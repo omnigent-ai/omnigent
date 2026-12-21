@@ -28,6 +28,16 @@ _PREFIX_DESCRIPTION = (
     "Only paths at or under this prefix, matched on whole path segments, "
     "e.g. '/projects/api'. Omit for all memories."
 )
+_SCOPE_DESCRIPTION = (
+    "Omit for the user's own memory. In a Factory role's session, 'project' is the "
+    "project's shared memory, which the Lead writes and every role reads; 'agent' is "
+    "memory kept with the role's own agent, shared by each project that runs that agent."
+)
+
+
+def _scope_property() -> dict[str, Any]:
+    """The optional ``scope`` argument, as a fresh schema object for each tool."""
+    return {"type": "string", "enum": ["agent", "project"], "description": _SCOPE_DESCRIPTION}
 
 
 def _schema(name: str, description: str, properties: dict[str, Any], required: list[str]):
@@ -79,6 +89,7 @@ class MemorySearchTool(Tool):
                     "maximum": MAX_SEARCH_LIMIT,
                     "description": "Maximum results (default 10).",
                 },
+                "scope": _scope_property(),
             },
             ["query"],
         )
@@ -106,7 +117,10 @@ class MemoryGetTool(Tool):
         return _schema(
             self.name(),
             self.description(),
-            {"path": {"type": "string", "description": _PATH_DESCRIPTION}},
+            {
+                "path": {"type": "string", "description": _PATH_DESCRIPTION},
+                "scope": _scope_property(),
+            },
             ["path"],
         )
 
@@ -139,6 +153,7 @@ class MemoryListTool(Tool):
                     "type": "string",
                     "description": "next_page_token from the previous memory_list result.",
                 },
+                "scope": _scope_property(),
             },
             [],
         )
@@ -176,6 +191,7 @@ class MemoryWriteTool(Tool):
                     "maxLength": MAX_DESCRIPTION_LENGTH,
                     "description": "One-line summary returned by memory_list and memory_search.",
                 },
+                "scope": _scope_property(),
             },
             ["path", "content"],
         )
@@ -202,6 +218,9 @@ class MemoryDeleteTool(Tool):
         return _schema(
             self.name(),
             self.description(),
-            {"path": {"type": "string", "description": _PATH_DESCRIPTION}},
+            {
+                "path": {"type": "string", "description": _PATH_DESCRIPTION},
+                "scope": _scope_property(),
+            },
             ["path"],
         )

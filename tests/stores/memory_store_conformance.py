@@ -85,6 +85,45 @@ class MemoryStoreConformance:
         assert loaded is not None
         assert loaded.content == "alice secret"
 
+    @pytest.mark.parametrize("owner_type", ["agent", "project"])
+    def test_owner_types_with_the_same_id_stay_apart(
+        self, store: MemoryStore, owner_type: str
+    ) -> None:
+        user = MemoryActor("user", "shared-id")
+        owner = MemoryActor(owner_type, "shared-id")
+        store.write(user, "/a", "user body")
+        store.write(owner, "/a", "typed body")
+        store.write(owner, "/b", "typed only")
+
+        assert store.get(owner, "/a").content == "typed body"
+        assert store.get(user, "/a").content == "user body"
+        assert sorted(entry.path for entry in store.list(owner).entries) == ["/a", "/b"]
+        assert [entry.path for entry in store.list(user).entries] == ["/a"]
+        assert store.delete(owner, "/a") is True
+        assert store.get(user, "/a").content == "user body"
+
+    @pytest.mark.parametrize("owner_type", ["agent", "project"])
+    def test_typed_owners_page_through_every_entry_once(
+        self, store: MemoryStore, owner_type: str
+    ) -> None:
+        owner = MemoryActor(owner_type, "a1b2")
+        store.write(ALICE, "/other", "user entry")
+        expected = [f"/p/e{i:02d}" for i in range(5)]
+        for path in expected:
+            store.write(owner, path, "x")
+
+        seen: list[str] = []
+        token = None
+        while True:
+            page = store.list(owner, path_prefix="/p", page_token=token, page_size=2)
+            seen += [entry.path for entry in page.entries]
+            token = page.next_page_token
+            if token is None:
+                break
+
+        assert sorted(seen) == expected
+        assert len(seen) == len(expected)
+
     def test_workspaces_are_isolated(self, store: MemoryStore) -> None:
         with workspace_scope(1):
             store.write(ALICE, "/p", "workspace one")
