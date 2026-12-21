@@ -835,6 +835,16 @@ _PROJECT_CONFIG_REFUSAL = (
             "provider unavailable",
             "codex_provider_changed",
         ),
+        (
+            -32600,
+            {
+                "type": "modelProviderPolicyConflict",
+                "modelProvider": "previous",
+                "requiredModelProvider": "gateway",
+            },
+            "provider not allowed",
+            "codex_provider_changed",
+        ),
         (-32600, {"type": "modelProviderMismatch"}, "provider unavailable", None),
         (
             -32600,
@@ -867,6 +877,7 @@ _PROJECT_CONFIG_REFUSAL = (
     ids=[
         "mismatch",
         "missing-provider",
+        "policy-conflict",
         "missing-detail",
         "unrelated-type",
         "internal-error",
@@ -1686,7 +1697,7 @@ def test_shell_followup_waits_for_a_model_turn(
     """An accepted shell turn must finish before ordinary input starts inference."""
     _FakeCodexNativeClient.requests = []
     _FakeCodexNativeClient.created = []
-    monkeypatch.setattr(codex_native_executor, "_SHELL_TURN_WAIT_SECONDS", 0)
+    monkeypatch.setattr(codex_native_executor, "_SHELL_TURN_WAIT_SECONDS", 0.01)
     _seed_bridge(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
@@ -1694,8 +1705,6 @@ def test_shell_followup_waits_for_a_model_turn(
         shell_observed = asyncio.Event()
 
         class _RunningShellClient(_FakeCodexNativeClient):
-            native_active_turn_id = "turn_shell"
-
             async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
                 if method == "turn/steer" and params["input"] == []:
                     shell_observed.set()
@@ -1714,6 +1723,9 @@ def test_shell_followup_waits_for_a_model_turn(
                     "",
                 )
             ]
+        queued = read_bridge_state(tmp_path)
+        assert queued is not None and queued.pending_shell_command_id is not None
+        _RunningShellClient.native_active_turn_id = "turn_shell"
         update_active_turn_id(tmp_path, "turn_shell")
         followup_executor = CodexNativeExecutor(bridge_dir=tmp_path) if restart else executor
 
@@ -1844,7 +1856,6 @@ def test_unobserved_shell_blocks_followup_after_executor_restart(
         pending = asyncio.create_task(followup())
         await asyncio.wait_for(fence_submitted.wait(), 2)
         assert not pending.done()
-        # A passive idle snapshot can precede queued shell startup; the fence cannot.
         idle_bridge = read_bridge_state(tmp_path)
         assert idle_bridge is not None and idle_bridge.active_turn_id is None
         if replacement_field is not None:

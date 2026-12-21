@@ -32,10 +32,23 @@ const sidebarNamingUserA = {
   pinned: { data: undefined },
 } as unknown as ContextType<typeof SidebarDataContext>;
 
-function Providers({ children }: { children: ReactNode }) {
+function Providers({
+  children,
+  factoryAvailable = false,
+}: {
+  children: ReactNode;
+  factoryAvailable?: boolean;
+}) {
   return (
     <QueryClientProvider client={new QueryClient()}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, session_mute: true }}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          session_mute: true,
+          factory_available: factoryAvailable,
+          features: { ...FALLBACK_SERVER_INFO.features, factory: false },
+        }}
+      >
         <MemoryRouter>{children}</MemoryRouter>
       </CapabilitiesProvider>
     </QueryClientProvider>
@@ -45,6 +58,34 @@ function Providers({ children }: { children: ReactNode }) {
 afterEach(clearSessionMuteState);
 
 describe("useSessionCommandFacts", () => {
+  it("marks Factory role sessions for the shared command availability gate", () => {
+    const { result } = renderHook(
+      () =>
+        useSessionCommandFacts({
+          ...filed,
+          labels: { "omnigent.project_identity_id": "reviewer-role" },
+        }),
+      { wrapper: ({ children }) => <Providers factoryAvailable>{children}</Providers> },
+    );
+    expect(result.current?.factoryRole).toBe(true);
+  });
+  it("refreshes role action facts when Factory availability changes live", () => {
+    let factoryAvailable = false;
+    const labelled = { ...filed, labels: { "omnigent.project_identity_id": "reviewer-role" } };
+    const { result, rerender } = renderHook(() => useSessionCommandFacts(labelled), {
+      wrapper: ({ children }) => (
+        <Providers factoryAvailable={factoryAvailable}>{children}</Providers>
+      ),
+    });
+    expect(result.current?.factoryRole).toBe(false);
+    factoryAvailable = true;
+    rerender();
+    expect(result.current?.factoryRole).toBe(true);
+    factoryAvailable = false;
+    rerender();
+    expect(result.current?.factoryRole).toBe(false);
+  });
+
   it("follows its project being muted and unmuted, apart from the session's own mute", () => {
     const { result } = renderHook(() => useSessionCommandFacts(filed), { wrapper: Providers });
     expect(result.current).toMatchObject({ muted: false, mutedByProject: false });

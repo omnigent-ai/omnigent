@@ -6,14 +6,16 @@ import asyncio
 import contextlib
 import json
 import logging
+import weakref
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.entities.conversation import COMPACTION_SUMMARY_REPLAY_PROMPT
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.entities.session_resources import SessionResourceView
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
@@ -22,6 +24,7 @@ from omnigent.runner import create_runner_app
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
+from omnigent.runner.session_history import SessionHistory, build_session_history
 from omnigent.scheduled_context import SCHEDULED_RUN_HEADER
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests._helpers.polling import poll_until_async
@@ -124,6 +127,8 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
     hc = _ScriptedHarnessClient(
         [
             _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.heartbeat", "input_held": True}),
+            _sse({"type": "response.heartbeat"}),
             _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
         ]
     )
@@ -131,6 +136,7 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
         process_manager=_FakeProcessManager(hc),  # type: ignore[arg-type]
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
+    session_id = "a" * 32
     identity = {
         "input_stable_id": "a" * 32,
         "pending_id": "pending_" + "b" * 32,
@@ -139,7 +145,7 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
     }
     async with _runner_client(app) as client:
         response = await client.post(
-            "/v1/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/events",
+            f"/v1/sessions/{session_id}/events",
             json={
                 "type": "message",
                 "role": "user",
@@ -152,12 +158,17 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
         )
         assert response.status_code == 202
         for _ in range(200):
-            if hc.posted_bodies:
+            if hc.posted_bodies and not app.state.active_turns:
                 break
             await asyncio.sleep(0.01)
     assert len(hc.posted_bodies) == 1
     request = MessageEvent.model_validate(hc.posted_bodies[0]).to_create_request()
     assert request.model_dump(include=set(identity)) == identity
+    queue = app.state.session_event_queues[session_id]
+    published = [queue.get_nowait() for _ in range(queue.qsize())]
+    held, plain = [event for event in published if event["type"] == "response.heartbeat"]
+    assert {key: held.get(key) for key in identity} == identity
+    assert not set(identity) & set(plain)
 
 
 def _build_blocking_app(
@@ -853,55 +864,117 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("identity", ["pending", "stable_id", "input_stable_id"])
 async def test_repeated_forward_of_a_queued_or_running_message_is_dropped(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, identity: str, db_uri: str, tmp_path: Path
 ) -> None:
-    """A re-forward under the same pending id reaches the terminal once, not twice.
+    """Native mirroring must not let a lost-ack retry restart an accepted input."""
+    async with contextlib.AsyncExitStack() as clients:
+        monkeypatch.setattr(claude_native_bridge, "post_tools_changed", lambda *_a, **_k: None)
+        gate = asyncio.Event()
+        app, _pm, harness = _build_native_app(gate)
+        running_id = "pending_" + "a" * 32
+        queued_id = "pending_" + "b" * 32
 
-    The server forwards a message again under its pending id after its own wait
-    for the first forward gives up, while the runner may still hold that first
-    forward. A repeat of the running message, or of one queued behind it, is
-    dropped; the same id after its turn has ended is a new send.
-    """
-    monkeypatch.setattr(claude_native_bridge, "post_tools_changed", lambda *_a, **_k: None)
-    gate = asyncio.Event()
-    app, _pm, harness = _build_native_app(gate)
-    running_id = "pending_" + "a" * 32
-    queued_id = "pending_" + "b" * 32
+        session_id = "11b4a5755857531509b492c3f9a7a1a6"
+        server_client = None
+        if identity != "pending":
+            from omnigent.runtime import pending_inputs
+            from omnigent.runtime.agent_cache import AgentCache
+            from omnigent.server.app import create_app
+            from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+            from omnigent.stores.artifact_store.local import LocalArtifactStore
+            from omnigent.stores.conversation_store.sqlalchemy_store import (
+                SqlAlchemyConversationStore,
+            )
+            from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+            from tests.server.helpers import create_test_agent
 
-    async def post(client: httpx.AsyncClient, text: str, pending_id: str) -> str:
-        response = await client.post(
-            "/v1/sessions/11b4a5755857531509b492c3f9a7a1a6/events",
-            json={
-                "type": "message",
-                "role": "user",
-                "model": "test-agent",
-                "agent_id": "0c5de81a62eeb73d54466214cf37e5db",
-                "content": [{"type": "input_text", "text": text}],
-                "pending_id": pending_id,
-            },
-        )
-        assert response.status_code == 202, response.text
-        return response.json()["status"]
+            artifacts = LocalArtifactStore(str(tmp_path / "mirror-artifacts"))
+            server = create_app(
+                agent_store=SqlAlchemyAgentStore(db_uri),
+                file_store=SqlAlchemyFileStore(db_uri),
+                conversation_store=SqlAlchemyConversationStore(db_uri),
+                artifact_store=artifacts,
+                agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+            )
+            server_client = await clients.enter_async_context(
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=server), base_url="http://server"
+                )
+            )
+            agent = await create_test_agent(server_client)
+            created = await server_client.post("/v1/sessions", json={"agent_id": agent["id"]})
+            assert created.status_code == 201, created.text
+            session_id = created.json()["id"]
+            running_id, queued_id = [
+                pending_inputs.record(
+                    session_id, [{"type": "input_text", "text": text}], stable_id=token * 32
+                )
+                for text, token in [("1", "a"), ("2", "b")]
+            ]
 
-    def settled(turns: int) -> bool:
-        return len(harness.turn_latest_texts) == turns and not app.state.active_turns
+        async def post(client: httpx.AsyncClient, text: str, pending_id: str) -> str:
+            response = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "agent_id": "0c5de81a62eeb73d54466214cf37e5db",
+                    "content": [{"type": "input_text", "text": text}],
+                    "pending_id": pending_id,
+                    **(
+                        {identity: ("a" if text == "1" else "b") * 32}
+                        if identity != "pending"
+                        else {}
+                    ),
+                },
+            )
+            assert response.status_code == 202, response.text
+            return response.json()["status"]
 
-    async with _runner_client(app) as client:
-        assert await post(client, "1", running_id) == "accepted"
-        await poll_until_async(lambda: bool(harness.posted_bodies), timeout_s=budget(5))
-        assert await post(client, "1", running_id) == "duplicate"
-        assert await post(client, "2", queued_id) == "buffered"
-        assert await post(client, "2", queued_id) == "duplicate"
+        def settled(turns: int) -> bool:
+            return len(harness.turn_latest_texts) == turns and not app.state.active_turns
 
-        gate.set()
-        await poll_until_async(lambda: settled(2), timeout_s=budget(5))
-        assert harness.turn_latest_texts == ["1", "2"]
+        async with _runner_client(app) as client:
+            assert await post(client, "1", running_id) == "accepted"
+            await poll_until_async(lambda: bool(harness.posted_bodies), timeout_s=budget(5))
+            assert await post(client, "1", running_id) == "duplicate"
+            assert await post(client, "2", queued_id) == "buffered"
+            assert await post(client, "2", queued_id) == "duplicate"
 
-        assert await post(client, "1", running_id) == "accepted"
-        await poll_until_async(lambda: settled(3), timeout_s=budget(5))
+            gate.set()
+            await poll_until_async(lambda: settled(2), timeout_s=budget(5))
+            assert harness.turn_latest_texts == ["1", "2"]
 
-    assert harness.turn_latest_texts == ["1", "2", "1"]
+            if server_client is not None:
+                # The real transcript route persists both echoes and releases pending input IDs.
+                for text in ["1", "2"]:
+                    mirrored = await server_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "external_conversation_item",
+                            "data": {
+                                "item_type": "message",
+                                "item_data": {
+                                    "role": "user",
+                                    "content": [{"type": "input_text", "text": text}],
+                                },
+                                "response_id": "native-transcript",
+                                "source_id": f"native-transcript:{text}",
+                            },
+                        },
+                    )
+                    assert mirrored.status_code == 202, mirrored.text
+                assert not pending_inputs.snapshot_for(session_id)
+                assert await post(client, "1", running_id) == "duplicate"
+                assert harness.turn_latest_texts == ["1", "2"]
+            else:
+                # Legacy pending-only identities still expire at turn end.
+                assert await post(client, "1", running_id) == "accepted"
+                await poll_until_async(lambda: settled(3), timeout_s=budget(5))
+                assert harness.turn_latest_texts == ["1", "2", "1"]
 
 
 @pytest.mark.asyncio
@@ -1577,6 +1650,265 @@ class _FakeServerClient:
                 return {"data": page, "has_more": has_more}
 
         return _Resp()
+
+
+def _build_history_helpers(
+    server_client: _FakeServerClient | httpx.AsyncClient,
+    last_server_item_id: dict[str, str],
+) -> SessionHistory:
+    async def unexpected_persist(_session_id: str, _items: list[dict[str, Any]]) -> None:
+        raise AssertionError("Loading history must not persist items")
+
+    return build_session_history(
+        _background_tasks=set(),
+        _last_server_item_id=last_server_item_id,
+        _persist_cancellation_items=unexpected_persist,
+        _session_histories={},
+        _session_spec_cache={},
+        server_client=cast(httpx.AsyncClient, server_client),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot_kind", ["summary", "snapshot", "empty-snapshot", "no-summary"])
+@pytest.mark.parametrize(
+    ("compaction_indices", "drop_index"),
+    [
+        ((), None),
+        ((), 349),
+        ((), 999),
+        ((0,), None),
+        ((349,), None),
+        ((250,), None),
+        ((249,), None),
+        ((150,), None),
+        ((149,), None),
+        ((149,), 250),
+        ((49,), None),
+        ((10, 149, 250), None),
+        ((300, 340), None),
+        ((149, 349), 349),
+        ((249, 250), 250),
+        ((250,), 250),
+        ((250,), 349),
+        ((250,), 0),
+    ],
+)
+async def test_history_load_prunes_to_latest_retained_compaction(
+    snapshot_kind: str,
+    compaction_indices: tuple[int, ...],
+    drop_index: int | None,
+) -> None:
+    history: list[dict[str, Any]] = [
+        {
+            "id": f"item_{index}",
+            "type": "message",
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": [{"type": "input_text", "text": f"message {index}"}],
+        }
+        for index in range(350)
+    ]
+    snapshot = [{"type": "message", "role": "assistant", "content": "snapshot context"}]
+    for index in compaction_indices:
+        history[index] = {
+            "id": f"item_{index}",
+            "type": "compaction",
+        }
+        if snapshot_kind != "no-summary":
+            history[index]["summary"] = f"summary {index}"
+        if snapshot_kind in ("snapshot", "empty-snapshot"):
+            history[index]["compacted_messages"] = snapshot if snapshot_kind == "snapshot" else []
+
+    latest_compaction = max(
+        (index for index in compaction_indices if index != drop_index), default=-1
+    )
+    expected = [
+        item
+        for index, item in enumerate(history)
+        if index > latest_compaction and index != drop_index
+    ]
+    if latest_compaction >= 0:
+        if snapshot_kind == "snapshot":
+            expected = snapshot + expected
+        else:
+            summary = "" if snapshot_kind == "no-summary" else f"summary {latest_compaction}"
+            expected = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": COMPACTION_SUMMARY_REPLAY_PROMPT}],
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": summary}],
+                },
+                *expected,
+            ]
+
+    server_client = _FakeServerClient(history)
+    last_server_item_id = {"history": "previous_anchor"}
+    helpers = _build_history_helpers(server_client, last_server_item_id)
+    loaded = await helpers.load_history_as_input(
+        "history", drop_item_id=f"item_{drop_index}" if drop_index is not None else None
+    )
+
+    assert loaded == expected
+    assert last_server_item_id == {"history": "item_349"}
+    assert server_client.get_calls == [
+        {
+            "limit": "100",
+            "order": "asc",
+            **({"after": f"item_{100 * page_index - 1}"} if page_index else {}),
+        }
+        for page_index in range(4)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_history_load_releases_compacted_pages_while_paginating() -> None:
+    class TrackedItem(dict[str, Any]):
+        pass
+
+    seen_items: list[weakref.ReferenceType[TrackedItem]] = []
+    live_item_counts: list[int] = []
+    history: list[dict[str, Any]] = [
+        {
+            "id": f"item_{index}",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": str(index)}],
+        }
+        for index in range(1000)
+    ]
+    for index in range(99, 900, 100):
+        history[index] = {
+            "id": f"item_{index}",
+            "type": "compaction",
+            "summary": f"summary {index}",
+        }
+
+    class CopyingServerClient(_FakeServerClient):
+        """Track decoded item lifetimes separately from the server's source items."""
+
+        async def get(
+            self, url: str, *, params: dict[str, str] | None = None, timeout: float = 10.0
+        ) -> Any:
+            response = await super().get(url, params=params, timeout=timeout)
+            payload = response.json()
+            decoded = [TrackedItem(item) for item in payload["data"]]
+            seen_items.extend(weakref.ref(item) for item in decoded)
+            live_item_counts.append(sum(reference() is not None for reference in seen_items))
+            response.json = lambda: {**payload, "data": decoded}
+            return response
+
+    server_client = CopyingServerClient(history)
+    last_server_item_id: dict[str, str] = {}
+    helpers = _build_history_helpers(server_client, last_server_item_id)
+
+    assert await helpers.load_history_as_input("history") == helpers.convert_raw_items_to_input(
+        history
+    )
+    assert last_server_item_id == {"history": "item_999"}
+    assert len(server_client.get_calls) == 10
+    assert len(seen_items) == 1000
+    assert max(live_item_counts) <= 200
+
+
+@pytest.mark.asyncio
+async def test_history_load_empty_preserves_existing_anchor() -> None:
+    server_client = _FakeServerClient([])
+    last_server_item_id = {"history": "previous_anchor"}
+    helpers = _build_history_helpers(server_client, last_server_item_id)
+
+    assert await helpers.load_history_as_input("history") == []
+    assert last_server_item_id == {"history": "previous_anchor"}
+    assert server_client.get_calls == [{"limit": "100", "order": "asc"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [404, 503, "connection"])
+@pytest.mark.parametrize("failure_page", [1, 2, 3])
+@pytest.mark.parametrize("compacted", [False, True])
+async def test_history_load_http_failure_keeps_chronological_prefix(
+    failure: int | str,
+    failure_page: int,
+    compacted: bool,
+) -> None:
+    history = [
+        {
+            "id": f"item_{index}",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": str(index)}],
+        }
+        for index in range(250)
+    ]
+    if compacted:
+        for index in (50, 150):
+            history[index] = {
+                "id": f"item_{index}",
+                "type": "compaction",
+                "summary": f"summary {index}",
+            }
+
+    class FailingServerClient(_FakeServerClient):
+        async def get(
+            self, url: str, *, params: dict[str, str] | None = None, timeout: float = 10.0
+        ) -> Any:
+            assert params is not None
+            if len(self.get_calls) + 1 == failure_page:
+                self.get_calls.append(dict(params))
+                if failure == "connection":
+                    raise httpx.ConnectError("history endpoint unavailable")
+                return httpx.Response(cast(int, failure))
+            return await super().get(url, params=params, timeout=timeout)
+
+    server_client = FailingServerClient(history)
+    last_server_item_id = {"history": "previous_anchor"}
+    helpers = _build_history_helpers(server_client, last_server_item_id)
+    expected_count = (failure_page - 1) * 100
+    expected = helpers.convert_raw_items_to_input(
+        [item for item in history[:expected_count] if item["id"] != "item_150"]
+    )
+
+    assert await helpers.load_history_as_input("history", drop_item_id="item_150") == expected
+    assert last_server_item_id == {
+        "history": f"item_{expected_count - 1}" if expected_count else "previous_anchor"
+    }
+    assert server_client.get_calls == [
+        {
+            "limit": "100",
+            "order": "asc",
+            **({"after": f"item_{100 * page_index - 1}"} if page_index else {}),
+        }
+        for page_index in range(failure_page)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_page", [1, 2])
+async def test_history_load_invalid_json_is_not_retried(invalid_page: int) -> None:
+    calls: list[dict[str, str]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(dict(request.url.params))
+        if len(calls) == invalid_page:
+            return httpx.Response(200, text="invalid JSON")
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "item_100", "type": "message"}], "has_more": True},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://history.test"
+    ) as server_client:
+        helpers = _build_history_helpers(server_client, {})
+        with pytest.raises(ValueError):
+            await helpers.load_history_as_input("history")
+
+    assert len(calls) == invalid_page
+    assert all(call["order"] == "asc" for call in calls)
 
 
 def _build_recovery_app(

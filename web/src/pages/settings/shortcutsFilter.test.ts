@@ -55,11 +55,7 @@ describe("filterShortcutPage", () => {
 
   it("finds rows by the keys the page shows", () => {
     expect(labels("esc")).toEqual(
-      expect.arrayContaining([
-        "Decline approval prompt",
-        "Cancel pending question",
-        "Stop response",
-      ]),
+      expect.arrayContaining(["Decline approval prompt", "Stop response"]),
     );
     expect(labels("esc")).not.toContain("Send message");
   });
