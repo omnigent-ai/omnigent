@@ -288,6 +288,8 @@ export interface SendOptions {
    * dedup recognises the retry and does not re-dispatch to the runner.
    */
   stableId?: string;
+  /** Told the send's stable id as soon as it is chosen, so a caller can recognise its failure. */
+  onStableId?: (stableId: string) => void;
   /**
    * Reuse the optimistic bubble already on the target entry (pushed by
    * `beginLocalConversation`) instead of pushing a fresh one, so the navigate-
@@ -1146,6 +1148,11 @@ export interface ConversationState {
     /** Carried over from `failedSendDraft.serverRefused`; see there. */
     serverRefused?: boolean;
     delivered: boolean;
+    /**
+     * Restored ahead of quotes added since the send: the first quote's text before it as the
+     * restore left it, and as it was before. Delivery puts back `original` only while unchanged.
+     */
+    beforeQuotes?: { restored: string; original: string };
   } | null;
   /**
    * When a send last latched THIS conversation's `status` to "streaming", or
@@ -3372,6 +3379,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         restoredDraft.stableId === reusableRetryId &&
         restoredDraft.serverRefused === true;
     const stableId = opts?.stableId ?? reusableRetryId ?? randomUUID().replace(/-/g, "");
+    opts?.onStableId?.(stableId);
     // Sending while a response is already streaming is allowed — the
     // session API queues item-typed events and the server delivers them
     // into the running task's inbox. Keep `activeResponse` untouched in
@@ -4324,6 +4332,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // Targets the session the command posted to: a backgrounded
         // conversation must still roll its echo back, and settling the VISIBLE
         // one would clobber an unrelated chat.
+        // A denied skill never ran, so its quoted draft goes back to its own composer.
+        if (opts?.replyDraft) restoreQuotedSkillDraft(sessionId, opts.replyDraft);
         setterFor(sessionId)((s) => {
           const patch: Partial<ChatState> = {
             pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
@@ -4366,6 +4376,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       failSet((s) => ({
         pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
       }));
+      // A quoted draft comes back only when the skill can't have run: it failed before its POST
+      // (binding the session), or the error proves the runner never got it. An unanswered POST,
+      // or a coded 5xx such as `runner_unavailable`, may have run the skill.
+      const neverPosted = postedSessionId === null;
+      if (opts?.replyDraft && (neverPosted || provesNotDelivered(err)) && failTarget !== null) {
+        restoreQuotedSkillDraft(failTarget, opts.replyDraft);
+      }
       if (!alreadyStreaming) {
         finalizeActive(failSet, "failed", message, null);
         failSet({ status: "idle" });
@@ -6038,6 +6055,12 @@ function setterFor(conversationId: string | null): Setter {
   const entry = conversationRegistry.peek(conversationId);
   if (entry === undefined) return () => {};
   return entrySetter(entry);
+}
+
+/** Hand a quoted skill that never ran back to the composer of the session it was sent to. */
+function restoreQuotedSkillDraft(conversationId: string, replyDraft: StoredReplyDraft): void {
+  const text = serializeReplyDraft(replyDraft);
+  setterFor(conversationId)({ failedSendDraft: { conversationId, text, files: [], replyDraft } });
 }
 
 /**

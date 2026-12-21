@@ -6,16 +6,21 @@ import asyncio
 import json
 import logging
 import random
+import sys
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from fastapi import Request
@@ -31,10 +36,11 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
-from omnigent.entities import Project
-from omnigent.factory import notifications, ticket_store, tickets
+from omnigent.entities import Conversation, Project
+from omnigent.factory import background, notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, QUESTION, Ask, normalize_question
+from omnigent.factory.assignees import ASSIGNEE_LABEL, identity_assignee
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.identity_store import (
@@ -43,7 +49,12 @@ from omnigent.factory.identity_store import (
     ProjectIdentity,
     reviewer_settings,
 )
-from omnigent.factory.notifications import FactoryNotifications, TurnActor, turn_level
+from omnigent.factory.notifications import (
+    FactoryNotifications,
+    TurnActor,
+    delivery_id,
+    turn_level,
+)
 from omnigent.factory.responder import (
     ASKER,
     ASSIGNEE,
@@ -53,6 +64,7 @@ from omnigent.factory.responder import (
     ROUTER,
     WORKER,
     comment_turn,
+    relay_ask,
     relay_turn,
     review_turn,
     ticket_batch_turn,
@@ -83,8 +95,11 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
 from tests.server.test_factory_lifecycle import _app
@@ -114,8 +129,11 @@ class _Sessions:
     def __init__(self) -> None:
         self.turns: list[_Turn] = []
         self.refused: set[str] = set()
+        self.deferred: set[str] = set()
 
-    async def __call__(self, session: Any, text: str, **options: Any) -> bool:
+    async def __call__(self, session: Any, text: str, **options: Any) -> bool | None:
+        if session.id in self.deferred:
+            return None
         if session.id in self.refused:
             return False
         self.turns.append(
@@ -137,7 +155,14 @@ class _Sessions:
 
 
 class _Board:
-    def __init__(self, db_uri: str) -> None:
+    def __init__(
+        self,
+        db_uri: str,
+        *,
+        session_owner: Callable[[Conversation], str | None] | None = None,
+        permission_store: PermissionStore | None = None,
+        ticket_numbers_ready: Callable[[], bool] | None = None,
+    ) -> None:
         self.db_uri = db_uri
         self.conversations = SqlAlchemyConversationStore(db_uri)
         self.owners: dict[str, str] = {}
@@ -149,8 +174,10 @@ class _Board:
             enabled_for=self._enabled,
             access_provider=SqlProjectShareProvider(db_uri),
             conversation_store=self.conversations,
+            permission_store=permission_store,
             project_store=SqlAlchemyProjectStore(db_uri),
-            session_owner=lambda session: self.owners.get(session.id, OWNER),
+            session_owner=session_owner or (lambda session: self.owners.get(session.id, OWNER)),
+            ticket_numbers_ready=ticket_numbers_ready,
         )
         self.sent = _Sessions()
         self.worker = FactoryNotifications(
@@ -291,6 +318,34 @@ def _digest_event(
         1_800_000_001,
         NOTIFICATION_DIGEST_PENDING,
     )
+
+
+def test_ticket_digest_keeps_owner_context_per_ticket_and_sender() -> None:
+    actor = EventActor(user_id=OWNER, session_id="c" * 32)
+    events = [
+        _digest_event(
+            index,
+            ticket_id,
+            actor,
+            "comment",
+            {"text": "Follow-up needed", "ticket_owner_id": owner_id},
+        )
+        for index, ticket_id, owner_id in (
+            (1, "a" * 32, "first@example.test"),
+            (2, "b" * 32, "second@example.test"),
+            (3, "a" * 32, None),
+        )
+    ]
+    text = ticket_batch_turn(events)
+    first, second = text.split(f"Ticket `{'b' * 32}`", 1)
+    assert 'Ticket owner at event: "first@example.test"' in first
+    assert "Ticket owner at event: null" in first
+    assert "second@example.test" not in first
+    assert 'Ticket owner at event: "second@example.test"' in second
+    assert "first@example.test" not in second
+    assert f"From session {actor.session_id}:" in first
+    assert f"From session {actor.session_id}:" in second
+    assert all(event.actor == actor for event in events)
 
 
 def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
@@ -474,8 +529,6 @@ async def test_unavailable_digest_recipient_backs_off_until_original_expiry(
 def test_ticket_batch_turn_stays_within_batch_size_and_keeps_its_fence(count: int) -> None:
     """Long comments are trimmed to their line, and a digest too big for its batch shrinks
     the trim until it fits, without letting a delimiter run close the fence."""
-    from dataclasses import replace
-
     events = [
         replace(
             _card_event(number, EventActor(session_id=_CARD_SESSION)),
@@ -584,7 +637,7 @@ def _card_event(
         ),
         *(
             pytest.param(
-                relay_turn(_CARD_TICKET, _CARD_SESSION, "Fixed in abc.", to_reviewer=to_reviewer),
+                relay_turn(_CARD_TICKET, _CARD_SESSION, "Fixed in abc.", author=author, ask=ask),
                 f"Session `{_CARD_SESSION}`, {role}, commented on ticket `{'b' * 32}`, which is "
                 "in review.\n\n"
                 + _card_fence(
@@ -592,21 +645,45 @@ def _card_event(
                     f"Ticket comment from session {_CARD_SESSION}",
                     "Ticket title: Prepare release\n\nFixed in abc.",
                 )
-                + f"\n\n{then} Reply with omnigent_factory__ticket_comment.",
+                + f"\n\n{then}",
                 id=f"relay-{side}",
             )
-            for side, to_reviewer, role, then in [
+            for side, author, ask, role, then in [
                 (
                     "to-reviewer",
-                    True,
+                    "worker",
+                    "review",
                     "the ticket's worker",
-                    "Re-review what it points to and post your findings.",
+                    "Re-review what it points to and post your findings. "
+                    "Reply with omnigent_factory__ticket_comment.",
                 ),
                 (
                     "to-worker",
-                    False,
+                    "the_reviewer",
+                    "address",
                     "the Reviewer",
-                    "Address what it raises, then say on the ticket what changed.",
+                    "Address what it raises. Then reply on the ticket with what you changed or "
+                    'why no change is needed, ending with "Ready for re-review"; include the new '
+                    "commit SHA if you changed something. "
+                    "Reply with omnigent_factory__ticket_comment.",
+                ),
+                (
+                    "to-worker-read",
+                    "co_reviewer",
+                    "read",
+                    "another reviewer",
+                    "Read it and act on anything it asks for. If it asks for work, reply on the "
+                    'ticket with what you changed or why no change is needed, ending with "Ready '
+                    'for re-review"; include the new commit SHA if you changed something. If it '
+                    "asks for nothing, no reply is needed. "
+                    "Reply with omnigent_factory__ticket_comment.",
+                ),
+                (
+                    "lead-info",
+                    "lead",
+                    "info",
+                    "the Lead",
+                    "It's for your information. No reply is needed.",
                 ),
             ]
         ),
@@ -1013,11 +1090,11 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
     lookup = board.factory.project_session
     checked = []
 
-    def unavailable(project, session_id):
+    def unavailable(project, session_id, **options):
         if session_id in many:
             checked.append(session_id)
             return None
-        return lookup(project, session_id)
+        return lookup(project, session_id, **options)
 
     monkeypatch.setattr(board.factory, "project_session", unavailable)
     board.comment(project, paged, "Anyone still working?")
@@ -1041,7 +1118,7 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
 async def test_mentions_go_to_each_named_role_or_else_the_router(
     board: _Board, retry_case: str | None
 ) -> None:
-    """Mentioned roles settle handoffs before an unavailable role falls back to the router."""
+    """Mentioned recipients stay frozen while an ambiguous delivery waits for a retry."""
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
@@ -1089,19 +1166,21 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
             board.factory, board.sent, batch_writes_enabled=lambda: True
         )
         await board.worker.run_pass()
-        assert board.sent.to() == [builder.active_session_id, lead]
+        remaining = [tester.active_session_id] if retry_case == "retirement" else []
+        assert board.sent.to() == [*remaining, lead]
         assert MENTIONED in board.sent.turns[0].text
-        assert board.states(project, ticket)[0] == NOTIFICATION_QUEUED
+        assert board.states(project, ticket)[0] == (
+            NOTIFICATION_AWAITING_WORKER if remaining else NOTIFICATION_QUEUED
+        )
         comments = [
             event
             for event in board.factory.tickets.list_events(project.id, ticket).items
             if event.kind == "comment"
         ]
-        assert comments[0].payload[ticket_store.HANDOFF_PAYLOAD_KEY] == {
-            "pending": [],
-            "answered": [builder.active_session_id],
-        }
-        assert not board.factory.tickets.awaiting_worker(project.id, ticket)
+        handoff = comments[0].payload[ticket_store.HANDOFF_PAYLOAD_KEY]
+        assert handoff["pending"] == remaining
+        assert handoff["answered"] == [builder.active_session_id]
+        assert board.factory.tickets.awaiting_worker(project.id, ticket) is bool(remaining)
         return
     await board.worker.run_pass()
     assert board.sent.to() == [builder.active_session_id, tester.active_session_id, lead]
@@ -1228,36 +1307,6 @@ async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
     assert {event.project_id for event in skipped_page.items} == {deleted.id}
     # The off owner's flag was read for that owner and in their scope.
     assert ("off@example.com", 0, "off@example.com") in board.flag_reads
-
-
-@pytest.mark.asyncio
-async def test_an_event_leaves_pending_once_and_a_retry_saves_the_same_turn(
-    board: _Board,
-) -> None:
-    project = board.project()
-    lead = board.lead(project)
-    ticket = board.ticket(project)
-    board.comment(project, ticket, "Ship it?")
-    [event] = [
-        event
-        for event in board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
-        if event.kind == "comment"
-    ]
-    # A crash after the turn was saved, before the event moved, repeats the same turn.
-    decoded = board.factory.tickets.notification_event(event)
-    assert decoded is not None
-    assert await board.worker._event(project, decoded) == NOTIFICATION_QUEUED
-    await board.worker.run_pass()
-    assert board.sent.to() == [lead, lead]
-    assert len({turn.stable_id for turn in board.sent.turns}) == 1
-    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
-    # Another server that read the same page can't move it again, and nothing repeats.
-    tickets_store = board.factory.tickets
-    assert not tickets_store.set_notification_state(
-        event, NOTIFICATION_DIGEST, expected=NOTIFICATION_PENDING
-    )
-    await board.worker.run_pass()
-    assert len(board.sent.turns) == 2
 
 
 @pytest.mark.asyncio
@@ -1531,16 +1580,16 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
         from omnigent.factory import notifications
 
         monkeypatch.setattr(notifications, "RELAY_LIMIT", 3)
-        board.sent.refused.add(reviewing)
-        board.comment(project, ticket, "Retry after reconnect", by=worker)
+        board.sent.deferred.add(reviewing)
+        board.comment(project, ticket, "Retry after reconnect at 4f9c2ab", by=worker)
         for _ in range(4):
             assert await board.worker.run_pass()
         assert board.states(project, ticket)[-1] == NOTIFICATION_PENDING
-        board.sent.refused.clear()
+        board.sent.deferred.clear()
         await board.worker.run_pass()
         assert board.states(project, ticket)[-1] == NOTIFICATION_QUEUED
-        assert "Retry after reconnect" in board.sent.turns[-1].text
-        board.comment(project, ticket, "Budget reached", by=worker)
+        assert "Retry after reconnect at 4f9c2ab" in board.sent.turns[-1].text
+        board.comment(project, ticket, "Budget reached at 5e6f7a8", by=worker)
         await board.worker.run_pass()
         # A routine agent comment past the relay budget is skipped, not digested.
         assert board.states(project, ticket)[-1] == NOTIFICATION_SKIPPED
@@ -1578,44 +1627,266 @@ async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> N
 
 @pytest.mark.asyncio
 async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) -> None:
-    """Additional reviewers receive neither worker relays nor a duplicate review handoff."""
+    """Each listed reviewer gets one review handoff, once it runs. Another listed reviewer's
+    comment goes to the worker, never to the first reviewer, and its mention of the Lead goes
+    to the router's digest."""
     project = board.project()
     board.lead(project)
-    first = board.role(project, "First reviewer")
+    first = board.role(project, "First reviewer", running=False)
     second = board.role(project, "Second reviewer")
+    third = board.role(project, "Third reviewer", running=False)
     worker = board.session(project)
     board.factory.settings.update(
-        project.id, actor_user_id=OWNER, changes=reviewer_settings([first.id, second.id])
+        project.id,
+        actor_user_id=OWNER,
+        changes=reviewer_settings([first.id, second.id, third.id]),
     )
     project = board.factory.project(project.id)
     assert project is not None
-    reviewing, also_listed = first.active_session_id, second.active_session_id
-    assert reviewing is not None and also_listed is not None
-    ticket = board.ticket(project, worker, reviewing, also_listed)
+    also_listed = second.active_session_id
+    assert also_listed is not None
+    ticket = board.ticket(project, worker, also_listed)
     tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
+    # The handoff waits for the first reviewer, then reaches both reviewers once.
     await board.worker.run_pass()
-    [handoff] = board.sent.turns
-    assert (handoff.session_id, handoff.automatic) == (reviewing, "ticket_update")
-    # A worker's comment still goes to the first reviewer, but the second reviewer's
-    # doesn't, just as the first reviewer's own comments don't.
-    board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
-    board.comment(project, ticket, "Second opinion: @Lead looks fine.", by=also_listed)
+    assert board.sent.turns == []
+    reviewing = board.session(project, first)
     with recorded_statements(engines=[sa.Engine]) as statements:
         await board.worker.run_pass()
-    # The mention wakes the router by digest. One role listing serves the whole pass, the
-    # planning hop and the digest's router lookup alike.
-    assert board.states(project, ticket)[1] == NOTIFICATION_DIGEST_PENDING
+    # Each reviewer's session lookup reads only the labels it checks.
+    label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
+    assert len(label_reads) == 2 and all('labels."key" IN' in sql for sql in label_reads)
+    handoffs = [(turn.session_id, turn.automatic) for turn in board.sent.turns]
+    assert handoffs == [(reviewing, "ticket_update"), (also_listed, "ticket_update")]
+    # The third reviewer isn't running, so the move stays pending and reaches it once it starts.
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_PENDING
+    # A held move whose ticket leaves review gives the late reviewer nothing, even from a
+    # fresh notifier that never saw the earlier handoffs.
+    finished = board.ticket(project, worker)
+    tickets.update_ticket(board.factory, board.agent(project, worker), finished, stage_id="review")
+    await board.worker.run_pass()
+    assert board.sent.to()[2:] == [reviewing, also_listed]
+    tickets.update_ticket(board.factory, board.agent(project, worker), finished, stage_id="done")
+    board.worker = FactoryNotifications(
+        board.factory, board.sent, elect_scanner=lambda: True, batch_writes_enabled=lambda: True
+    )
+    late = board.session(project, third)
+    await board.worker.run_pass()
+    # Repeats carry the stable ids already delivered, which the real delivery deduplicates.
+    delivered = {(turn.session_id, turn.stable_id) for turn in board.sent.turns}
+    assert len(delivered) == 5 and [turn for turn in delivered if turn[0] == late] == [
+        (late, delivery_id(board.factory.tickets.list_events(project.id, ticket).items[-1], late))
+    ]
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_QUEUED
+    assert board.states(project, finished, "updated")[0] == NOTIFICATION_QUEUED
+    before = len(board.sent.turns)
+    # A worker's comment goes to the first reviewer. The second reviewer's goes to the worker
+    # as another reviewer's, never to the first reviewer.
+    board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
+    board.comment(project, ticket, "Second opinion: looks fine.", by=also_listed)
+    board.comment(project, ticket, "@Lead please check the rollout.", by=also_listed)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    assert board.states(project, ticket, "comment")[-1] == NOTIFICATION_DIGEST_PENDING
+    # One role listing serves the whole pass, the worker's relay and the other reviewer's alike.
     role_listings = [sql for sql in statements if "ORDER BY project_identities.created_at" in sql]
     assert len(role_listings) == 1
     # The first reviewer's reply goes to the worker, not to the other reviewer, even
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
     await board.worker.run_pass()
-    _handoff, relayed, replied = board.sent.turns
+    relayed, opinion, replied = board.sent.turns[before:]
     assert relayed.session_id == reviewing and "Ready: commit abc1234." in relayed.text
+    assert opinion.session_id == worker and "another reviewer, commented" in opinion.text
     assert replied.session_id == worker and "One blocking finding." in replied.text
-    assert also_listed not in board.sent.to()
-    assert not any("Second opinion" in turn.text for turn in board.sent.turns)
+    assert opinion.session_id != also_listed and also_listed not in board.sent.to()[before:]
+
+
+_RE_REVIEW = "Re-review what it points to and post your findings."
+_ADDRESS = (
+    "Address what it raises. Then reply on the ticket with what you changed or why no change is "
+    'needed, ending with "Ready for re-review"; include the new commit SHA if you changed '
+    "something."
+)
+_INFO = "It's for your information. No reply is needed."
+_WORKER = "the ticket's worker"
+
+
+@pytest.mark.parametrize(
+    ("author", "text", "relayed"),
+    [
+        ("worker", "CI is green at abc1234.", None),
+        ("worker", "Pushed 4f9c2ab with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
+        ("worker", "@Reviewer the log is attached.", ("reviewer", _WORKER, _RE_REVIEW)),
+        ("preview", "Pushed 9d8e7f6 with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
+        (
+            "reviewer",
+            "@Engineer add a regression test for the retry before merging",
+            ("worker", "the Reviewer", _ADDRESS),
+        ),
+        ("reliability", "Blocking: 4f9c2ab loops.", ("worker", "another reviewer", _ADDRESS)),
+        ("lead", "Status: waiting on CI.", ("reviewer", "the Lead", _INFO)),
+    ],
+    ids=[
+        "status",
+        "new-head-past-gate-ok",
+        "mention",
+        "preview-engineer",
+        "mention-of-worker",
+        "co-reviewer",
+        "lead",
+    ],
+)
+@pytest.mark.asyncio
+async def test_review_relays_ask_for_action_only_when_there_is_some(
+    board: _Board, author: str, text: str, relayed: tuple[str, str, str] | None
+) -> None:
+    """A relay asks for work only when the comment needs it; a worker's status doesn't wake."""
+    project = board.project()
+    sessions = {"lead": board.lead(project)}
+    roles = {
+        "worker": board.role(project, "Engineer"),
+        "reviewer": board.role(project, "Reviewer"),
+        "reliability": board.role(project, "Reliability Reviewer"),
+        "preview": board.role(project, "Preview Engineer"),
+    }
+    for key, role in roles.items():
+        assert role.active_session_id is not None
+        sessions[key] = role.active_session_id
+    # The first reviewer and one more listed reviewer, whose comments go to the worker.
+    board.factory.settings.update(
+        project.id,
+        actor_user_id=OWNER,
+        changes=reviewer_settings([roles["reviewer"].id, roles["reliability"].id]),
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    ticket = board.ticket(project, sessions["worker"], sessions["reviewer"])
+    tickets.update_ticket(
+        board.factory,
+        board.person(project),
+        ticket,
+        stage_id="review",
+        # The gate label already moved to the new head the Reviewer hasn't approved.
+        add_labels=[
+            {"key": "approved", "value": "abc1234" + "0" * 33},
+            {"key": "gate-ok", "value": "4f9c2ab" + "0" * 33},
+            {"key": ASSIGNEE_LABEL, "value": identity_assignee(roles["worker"].id)},
+        ],
+    )
+    board.comment(project, ticket, text, by=sessions[author])
+    await board.worker.run_pass()
+    handoffs = [turn for turn in board.sent.turns if turn.automatic == "ticket_update"]
+    relays = [turn for turn in board.sent.turns if turn.automatic != "ticket_update"]
+    assert [turn.session_id for turn in handoffs] == [
+        sessions["reviewer"],
+        sessions["reliability"],
+    ]
+    if relayed is None:
+        assert relays == []
+        return
+    recipient, role_name, then = relayed
+    [relay] = relays
+    assert relay.session_id == sessions[recipient]
+    assert f", {role_name}, commented on ticket" in relay.text
+    reply = "" if then == _INFO else " Reply with omnigent_factory__ticket_comment."
+    assert relay.text.split("TICKET_COMMENT>>>\n\n", 1)[1] == then + reply
+
+
+@pytest.mark.parametrize(
+    ("author", "text", "ask"),
+    [
+        ("the_reviewer", "Not approved yet: one issue to fix", "address"),
+        ("the_reviewer", "Thanks, noted. No blockers left.", "info"),
+        (
+            "the_reviewer",
+            "Thanks for the update. The retry still never stops; please add a backoff.",
+            "read",
+        ),
+        ("the_reviewer", "Approved once you fix the off-by-one in paging.", "read"),
+        ("the_reviewer", "Thanks. Remove the retry loop.", "read"),
+        ("worker", "Status: session " + "c" * 31 + "1 is done.", "info"),
+        ("worker", "Status: request 123e4567-e89b-12d3-a456-426614174000 is done.", "info"),
+        ("worker", "Not ready yet. Pushed 9d8e7f6.", "review"),
+        ("worker", "Re-review this patch.", "review"),
+        ("worker", "Review this patch, please.", "review"),
+        ("worker", "Fixed both findings. Ready for Re-Review.", "review"),
+        ("worker", "Review notes: none.", "info"),
+        ("reviewer", "Pushed 4f9c2ab with the fix.", "review"),
+        ("worker", "Not ready for re-review; CI is still running", "info"),
+        ("worker", "Don't review this again yet", "info"),
+        ("worker", "Don\u2019t review this again yet.", "info"),
+        ("worker", "No need for re-review please.", "info"),
+        ("worker", "The retry didn't stop before and it's ready for re-review", "review"),
+        ("worker", "Fixed it and review now.", "review"),
+        ("worker", "Fixed it; review now.", "review"),
+        ("worker", "I will review this patch myself.", "info"),
+        ("worker", "The failure happens when you review this output.", "info"),
+        ("worker", "The failure happens when you review it again.", "info"),
+        ("worker", "I didn't change anything \u2013 Ready for re-review", "review"),
+        ("worker", "I didn't change anything - ready for re-review", "review"),
+        ("the_reviewer", "Blocking: none. LGTM.", "info"),
+        ("worker", "Ready for your review.", "review"),
+        ("the_reviewer", "Approved. No changes requested.", "info"),
+        ("the_reviewer", "No changes requested. Please add a backoff.", "address"),
+        ("the_reviewer", "Approved, no changes requested \u2014 but fix Z", "address"),
+        ("the_reviewer", "No changes requested, but please fix the typo.", "address"),
+        ("worker", "Ready for a second\nreview.", "review"),
+        ("the_reviewer", "Blocking: none. One blocking finding: the retry loops.", "address"),
+        ("the_reviewer", "Blocking: none of the retry paths back off.", "address"),
+        ("the_reviewer", "Blocking: nothing retries after a 503.", "address"),
+        ("the_reviewer", "Blocker: 0-byte uploads are dropped.", "address"),
+    ],
+)
+def test_relay_ask_reads_the_request_in_a_comment(author: str, text: str, ask: str) -> None:
+    assert relay_ask(text, author=author) == ask
+
+
+def test_relay_ask_is_linear_on_newline_runs() -> None:
+    # A newline is a clause break; a quadratic rescan takes seconds on 20,000 of them.
+    started = time.perf_counter()
+    assert relay_ask("\n" * 20_000, author="worker") == "info"
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize(
+    "fix_reply",
+    [
+        "Fixed both findings and pushed 9d8e7f6.",
+        "The retry is already capped, so I didn't change anything \u2014 Ready for re-review",
+    ],
+    ids=["changed", "no-change"],
+)
+@pytest.mark.asyncio
+async def test_a_blocker_is_addressed_and_the_fix_wakes_the_reviewer(
+    board: _Board, fix_reply: str
+) -> None:
+    """The worker's reply wakes the Reviewer when it cites a new commit or asks for a re-review,
+    even when it changed nothing."""
+    project = board.project()
+    reviewer = board.role(project, "Reviewer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    assert reviewer.active_session_id is not None
+    worker = board.session(project)
+    ticket = board.ticket(project, worker, reviewer.active_session_id)
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    await board.worker.run_pass()
+    board.comment(
+        project, ticket, "Blocking: the retry never stops.", by=reviewer.active_session_id
+    )
+    await board.worker.run_pass()
+    _handoff, address = board.sent.turns
+    assert address.session_id == worker
+    assert address.text.endswith(_ADDRESS + " Reply with omnigent_factory__ticket_comment.")
+    board.comment(project, ticket, fix_reply, by=worker)
+    await board.worker.run_pass()
+    rereview = board.sent.turns[-1]
+    assert rereview.session_id == reviewer.active_session_id
+    assert rereview.text.endswith(_RE_REVIEW + " Reply with omnigent_factory__ticket_comment.")
 
 
 @pytest.mark.asyncio
@@ -1790,7 +2061,7 @@ async def test_event_cap_provenance_is_private_and_does_not_route_notifications(
     await board.worker.run_pass()
     board.sent.turns.clear()
     as_capped = FactoryCaller(OWNER, project, LEVEL_EDIT, capped, level_cap=LEVEL_EDIT)
-    tickets.comment_on_ticket(factory, as_capped, ticket, text="Ready.")
+    tickets.comment_on_ticket(factory, as_capped, ticket, text="Ready for review.")
     comment = factory.tickets.list_events(project.id, ticket, limit=100).items[-1]
     assert comment.actor.level_cap == LEVEL_EDIT
     assert ACTOR_LEVEL_CAP_PAYLOAD_KEY not in comment.payload
@@ -1967,6 +2238,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     inputs = ManagedStartupInputs(board.conversations, HostRegistry())
     attempts: list[str] = []
     duplicate_inputs: list[bool] = []
+    writer_enabled = [recovery != "router-writer-off"]
 
     async def save_input(session: Any, text: str, options: dict[str, Any]) -> None:
         saved = await inputs.enqueue(
@@ -1987,6 +2259,9 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         duplicate_inputs.append(saved.deduplicated)
 
     async def remote(session: Any, text: str, **options: Any) -> bool | None:
+        if recovery == "router-writer-off" and writer_enabled[0]:
+            writer_enabled[0] = False
+            return await board.sent(session, text, **options)
         if session.id == responder:
             if first_save:
                 claimed.set()
@@ -2038,7 +2313,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         board.factory,
         remote,
         clock=board.worker._clock,
-        batch_writes_enabled=lambda: recovery != "router-writer-off",
+        batch_writes_enabled=lambda: writer_enabled[0],
     )
     receiver = FactoryNotifications(
         other.factory,
@@ -2057,6 +2332,19 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
     monkeypatch.setattr(receiver, "run_pass", scan)
     try:
+        if recovery == "router-writer-off":
+            writer_enabled[0] = True
+            switched = board.ticket(project)
+            board.comment(project, switched, "@Lead turn the writer off during delivery")
+            await writer.run_pass()
+            switched_event = board.factory.tickets.first_event(project.id, switched, "comment")
+            assert switched_event is not None
+            switched_event = board.factory.tickets.notification_event(switched_event)
+            assert switched_event is not None
+            frozen = switched_event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
+            assert frozen["current"] and "done" not in frozen
+            assert switched_event.notification_state == NOTIFICATION_QUEUED
+            board.sent.turns.clear()
         if first_save:
             if recovery == "worker-dead-claim":
                 monkeypatch.setattr(notifications, "DELIVERY_TIMEOUT_SECONDS", 0.01)
@@ -2347,54 +2635,174 @@ async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bo
         return await board.sent(*args, **kwargs)
 
     worker = FactoryNotifications(
-        board.factory, deliver, owns_project=(lambda key: key == project.id) if hook else None
+        board.factory,
+        deliver,
+        owned_projects=AsyncMock(return_value={project.id}) if hook else None,
+        batch_writes_enabled=lambda: True,
     )
     await worker.run_pass()
     assert rejected == ([ErrorCode.UNAUTHORIZED] if revoke else [])
     assert board.sent.to() == ([] if revoke else [lead])
     assert board.states(project, ticket) == [
-        NOTIFICATION_PENDING if revoke else NOTIFICATION_QUEUED
+        NOTIFICATION_ROUTER_PENDING if revoke else NOTIFICATION_QUEUED
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("throws", [False, True])
-async def test_project_owners_split_delivery(board: _Board, throws: bool) -> None:
-    first, second = board.project("1" * 32), board.project("2" * 32)
-    first_lead, second_lead = board.lead(first), board.lead(second)
-    board.comment(first, board.ticket(first), "First")
+@pytest.mark.parametrize("mode", ["split", "exception", "timeout", "no-hook"])
+async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: str) -> None:
+    first, second, third = (board.project(digit * 32) for digit in "123")
+    first_lead, second_lead, third_lead = map(board.lead, (first, second, third))
+    ticket = board.ticket(first)
+    for text in ("First", "Again"):
+        board.comment(first, ticket, text)
     tickets.create_ticket(board.factory, board.person(second), title="Second")
-    checked = []
-
-    def owns_second(project_id: str) -> bool:
-        checked.append(project_id)
-        if throws and project_id == first.id:
-            raise RuntimeError("ownership unavailable")
-        return project_id == second.id
-
-    other = _Sessions()
-    worker = FactoryNotifications(
-        board.factory, other, owns_project=owns_second, batch_writes_enabled=lambda: True
+    board.comment(third, board.ticket(third), "Third")
+    with workspace_scope(7):
+        away = board.project(first.id)
+        away_lead = board.lead(away)
+        board.comment(away, board.ticket(away), "Away")
+    store = board.factory.tickets
+    monkeypatch.setattr(
+        store, "pending_notifications", partial(store.pending_notifications, limit=3)
     )
-    with recorded_statements(board.db_uri, own_work_only=True) as statements:
-        await worker.run_pass()
-    assert other.to() == [second_lead]
-    assert checked == [first.id, second.id]
-    assert sum("FROM projects " in sql for sql in statements) == 2  # immediate and digest
-    assert sum("FROM users " in sql for sql in statements) == 2
+    checked = []
+    release = asyncio.Event()
+
+    async def owned_projects(project_ids):
+        checked.append(list(project_ids))
+        if mode == "exception":
+            if first.id in project_ids:
+                raise RuntimeError("ownership unavailable")
+            return {third.id}
+        if mode == "timeout":
+            await release.wait()
+        return {second.id, third.id} if second.id in project_ids else set()
+
+    if mode == "timeout":
+        monkeypatch.setattr(background, "OWNED_PROJECTS_TIMEOUT_SECONDS", 0.01)
+    other = _Sessions()
+    now = time.time() - notifications.RELAY_WINDOW_SECONDS - 1
+    worker = FactoryNotifications(
+        board.factory,
+        other,
+        clock=lambda: now,
+        owned_projects=None if mode == "no-hook" else owned_projects,
+        batch_writes_enabled=lambda: True,
+    )
+    expired = (0, first.id, "expired")
+    fresh = (0, first.id, ticket)
+    worker._relays[expired] = deque([("old", now)])
+    now += notifications.RELAY_WINDOW_SECONDS + 1
+    worker._relays[fresh] = deque([("recent", now)])
+    retry = (0, first.id, "input")
+    worker._defer_batch(retry)
+    second_retry = (0, second.id, "input")
+    worker._defer_batch(second_retry)
+    backoff = worker._retry_at[retry]
+    delivery = asyncio.create_task(asyncio.Event().wait())
+    worker._poll_delivery_tasks[delivery] = first.id
+    try:
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            await worker.run_pass()
+        if mode == "no-hook":
+            assert set(other.to()) == {first_lead, second_lead, third_lead, away_lead}
+            return
+        assert second_retry in worker._retry_at
+        assert expired not in worker._relays
+        if mode == "split":
+            assert fresh not in worker._relays
+            assert retry not in worker._retry_at
+            assert delivery not in worker._poll_delivery_tasks
+            assert delivery.cancelled()
+        else:
+            assert worker._relays[fresh] == deque([("recent", now)])
+            assert worker._retry_at[retry] == backoff
+            assert worker._poll_delivery_tasks[delivery] == first.id
+            assert not delivery.done()
+        if mode == "timeout":
+            now += notifications.RELAY_WINDOW_SECONDS
+            await worker.run_pass()  # The previous lookup is still outstanding.
+            assert fresh not in worker._relays
+            assert worker._retry_at[retry] == backoff
+            assert worker._poll_delivery_tasks[delivery] == first.id
+            assert not delivery.done()
+    finally:
+        release.set()
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+    expected = [[first.id, second.id], [third.id]]
+    assert checked == (expected[:1] if mode == "timeout" else expected)
+    assert board.states(first, ticket) == [NOTIFICATION_PENDING] * 2
+    assert other.to() == {"split": [second_lead], "exception": [third_lead], "timeout": []}[mode]
+    reads = {"split": 2, "exception": 1, "timeout": 0}[mode]  # immediate and digest
+    assert sum("FROM projects " in sql for sql in statements) == reads
+    assert sum("FROM users " in sql for sql in statements) == reads
     replica = FactoryNotifications(
-        board.factory, board.sent, owns_project=lambda key: key == first.id
+        board.factory, board.sent, owned_projects=AsyncMock(return_value={first.id})
     )
     await replica.run_pass()
-    assert board.sent.to() == [first_lead]
+    assert set(board.sent.to()) == {first_lead, away_lead}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", [True, False], ids=["owner-reread", "no-hook"])
+async def test_poll_skips_stale_candidates_and_retries_failed_reads(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, hook: bool
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    for text in ("Already delivered", "Claimed elsewhere"):
+        board.comment(project, ticket, text)
+    store = board.factory.tickets
+    page = store.pending_notifications([NOTIFICATION_PENDING]).items
+    first, claimed = page
+    board.comment(project, ticket, "Retry me")
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        owned_projects=AsyncMock(return_value={project.id}) if hook else None,
+        batch_writes_enabled=lambda: True,
+    )
+    read = store.notification_event
+
+    def race(event: TicketEvent) -> TicketEvent | None:
+        if event.id == first.id:
+            assert store.set_notification_state(event, NOTIFICATION_QUEUED)
+            return read(event)
+        if event.id == claimed.id:
+            current = read(event)
+            assert store.set_notification_state(event, NOTIFICATION_ROUTER_PENDING)
+            return current
+        raise SQLAlchemyError("refresh unavailable")
+
+    if hook:
+        with monkeypatch.context() as fault:
+            fault.setattr(store, "notification_event", race)
+            assert await worker.run_pass()
+    else:
+        # Both states change between the candidate scan and opening the page.
+        assert store.set_notification_state(first, NOTIFICATION_QUEUED)
+        assert store.set_notification_state(claimed, NOTIFICATION_ROUTER_PENDING)
+        assert not await worker._scoped_project_events(project, page)
+    assert board.sent.turns == []
+    assert board.states(project, ticket) == [
+        NOTIFICATION_QUEUED,
+        NOTIFICATION_ROUTER_PENDING,
+        NOTIFICATION_PENDING,
+    ]
+    await worker.run_pass()
+    assert board.sent.to() == [lead, lead]
+    assert "Claimed elsewhere" in board.sent.turns[0].text
+    assert "Retry me" in board.sent.turns[1].text
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 3
 
 
 @pytest.mark.asyncio
 async def test_quiet_project_loss_and_gate(board: _Board) -> None:
-    checked = []
-    worker = FactoryNotifications(
-        board.factory, board.sent, owns_project=lambda key: checked.append(key) or key == "kept"
-    )
+    checked = AsyncMock(return_value={"kept"})
+    worker = FactoryNotifications(board.factory, board.sent, owned_projects=checked)
     lost, kept = (0, "lost", "input"), (0, "kept", "input")
     for key in (lost, kept):
         worker._defer_batch(key)
@@ -2403,10 +2811,11 @@ async def test_quiet_project_loss_and_gate(board: _Board) -> None:
     worker._enabled = lambda: False
     with recorded_statements(engines=[sa.Engine]) as statements:
         await worker.run_pass()
-    assert statements == checked == []
+    assert statements == []
+    checked.assert_not_called()
     worker._enabled = lambda: True
     await worker.run_pass()
-    assert sorted(checked) == ["kept", "lost"]
+    checked.assert_awaited_once_with(("lost", "kept"))
     for cache in (worker._retry_at, worker._latest_delivery, worker._candidate_cursors):
         assert list(cache) == [kept]
 
@@ -2423,11 +2832,64 @@ async def test_foreign_page_advances_without_retry(board: _Board, monkeypatch: p
         store, "pending_notifications", partial(store.pending_notifications, limit=1)
     )
     monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
-    worker = FactoryNotifications(board.factory, board.sent, owns_project=lambda _: False)
+    worker = FactoryNotifications(
+        board.factory, board.sent, owned_projects=AsyncMock(return_value=set())
+    )
     assert not await worker.run_pass()
     assert worker._lane_cursors[0] is not None
     assert board.states(project, ticket) == [NOTIFICATION_PENDING] * 2
     assert board.sent.turns == []
+
+
+@pytest.mark.asyncio
+async def test_a_negative_interval_scale_stops_the_project_poll_until_it_changes(
+    board, monkeypatch
+) -> None:
+    # The sharded loop reads the scale before its pass, so while off it reads nothing and
+    # delivers nothing; the first pass after the scale turns positive resumes delivery.
+    sleeps: list[float] = []
+    slept = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        slept.set()
+        await resume.wait()
+        resume.clear()
+
+    monkeypatch.setattr(
+        notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
+    )
+    checked = AsyncMock(return_value={"quiet"})
+    scale = [-1.0]
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        owned_projects=checked,
+        elect_scanner=lambda: True,
+        interval_scale=lambda: scale[0],
+    )
+    worker._defer_batch((0, "quiet", "input"))
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            worker.start(turn_end_enabled=lambda: True)
+            await asyncio.wait_for(slept.wait(), 5)
+            slept.clear()
+            resume.set()
+            await asyncio.wait_for(slept.wait(), 5)
+        assert statements == []
+        checked.assert_not_called()
+        assert sleeps == [notifications.POLL_SECONDS, notifications.POLL_SECONDS]
+        scale[0] = 1.0
+        slept.clear()
+        with recorded_statements(engines=[sa.Engine]) as resumed:
+            resume.set()
+            await asyncio.wait_for(slept.wait(), 5)
+        checked.assert_awaited_once_with(("quiet",))
+        assert any("project_ticket_events" in sql for sql in resumed)
+        assert sleeps[-1] == notifications.LEASE_POLL_SECONDS
+    finally:
+        await worker.stop()
 
 
 @pytest.mark.asyncio
@@ -2442,11 +2904,11 @@ async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, s
     monkeypatch.setattr(
         notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
     )
-    checked = []
+    checked = AsyncMock(return_value={"quiet"})
     worker = FactoryNotifications(
         board.factory,
         board.sent,
-        owns_project=lambda key: checked.append(key) or True,
+        owned_projects=checked,
         elect_scanner=lambda: True,
         batch_writes_enabled=lambda: digests,
     )
@@ -2457,11 +2919,12 @@ async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, s
             worker.wake()
             assert await asyncio.wait_for(interval, 5) == 60
         if not scans:
-            assert statements == checked == []
+            assert statements == []
+            checked.assert_not_called()
             return
-        assert checked == ["quiet"]
+        checked.assert_awaited_once_with(("quiet",))
         assert sum("project_ticket_events" in sql for sql in statements) == scans
-        assert sum("beta_factory_queue" in sql for sql in statements) == (2 if digests else 0)
+        assert not any("beta_factory_queue" in sql for sql in statements)
     finally:
         await worker.stop()
 
@@ -2742,6 +3205,109 @@ async def test_unavailable_beta_preserves_legacy_cadence(
         runtime.close()
 
 
+def _raise_scale() -> float:
+    raise RuntimeError("flag store unavailable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scale, expected",
+    [
+        (2.0, 60.0),
+        (0.5, 15.0),
+        (0, 30.0),
+        (float("nan"), 30.0),
+        (float("inf"), 30.0),
+        ("2", 30.0),
+        (True, 30.0),
+        (_raise_scale, 30.0),
+    ],
+)
+async def test_interval_scale_multiplies_the_wait_between_passes(
+    board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, scale: object, expected: float
+) -> None:
+    # Only a positive finite number changes the wait; zero and non-numbers keep the built-in one.
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        beta_ready=lambda: False,
+    )
+    checked = asyncio.Event()
+    intervals = []
+
+    async def record_wait(awaitable, timeout):
+        intervals.append(timeout)
+        checked.set()
+        return await asyncio.wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(
+        notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait}))
+    )
+    worker = FactoryNotifications(
+        runtime,
+        board.sent,
+        elect_scanner=lambda: True,
+        interval_scale=scale if callable(scale) else lambda: scale,
+    )
+    try:
+        worker.start(turn_end_enabled=lambda: True)
+        await asyncio.wait_for(checked.wait(), 5)
+        assert intervals == pytest.approx([expected], abs=1e-6)
+    finally:
+        await worker.stop()
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_negative_interval_scale_turns_delivery_off_until_it_changes(
+    db_uri: str, board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Off runs no pass and takes no lease, so even a local wake issues no SQL; a positive
+    # scale read on the next wake resumes delivery.
+    from tests._helpers.statements import recorded_statements
+
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        beta_ready=lambda: False,
+    )
+    checked = asyncio.Event()
+    wait_for = asyncio.wait_for
+    intervals: list[float] = []
+
+    async def record_wait(awaitable, timeout):
+        intervals.append(timeout)
+        checked.set()
+        return await wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(notifications.asyncio, "wait_for", record_wait)
+    scale = [-1.0]
+    worker = FactoryNotifications(
+        runtime, board.sent, elect_scanner=lambda: True, interval_scale=lambda: scale[0]
+    )
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            worker.start(turn_end_enabled=lambda: True)
+            await wait_for(checked.wait(), 5)
+            checked.clear()
+            worker.wake()
+            await wait_for(checked.wait(), 5)
+        assert statements == []
+        assert intervals == pytest.approx([30.0, 30.0], abs=1e-6)
+        assert worker._lease_until == 0
+        scale[0] = 1.0
+        checked.clear()
+        with recorded_statements(engines=[sa.Engine]) as resumed:
+            worker.wake()
+            await wait_for(checked.wait(), 5)
+        assert resumed != []
+    finally:
+        await worker.stop()
+        runtime.close()
+
+
 @pytest.mark.asyncio
 async def test_outbox_lease_race_and_live_off_handover(board: _Board, db_uri: str) -> None:
     # Competing real transactions and expired ownership expose dialect-specific election bugs.
@@ -2789,7 +3355,21 @@ async def test_outbox_lease_race_and_live_off_handover(board: _Board, db_uri: st
 
 
 @pytest.mark.asyncio
-async def test_leased_and_legacy_scanners_share_durable_delivery_ids(board: _Board) -> None:
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        "none",
+        "route-move",
+        "native-skip",
+        "closed-recipient",
+        "done-recipient",
+        "title-edit",
+        "settlement",
+    ],
+)
+async def test_leased_and_legacy_scanners_share_durable_delivery_ids(
+    board: _Board, interruption: str
+) -> None:
     # Mixed versions may overlap after claiming; real saved inputs must deduplicate the turn.
     project = board.project()
     lead = board.conversations.create_conversation(
@@ -2798,15 +3378,31 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(board: _Boa
     board.conversations.set_labels(lead, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
     board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, lead)
     board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
-    ticket = board.ticket(project)
-    board.comment(project, ticket, "@Lead please investigate")
+    recipient = (
+        board.conversations.create_conversation(
+            project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="outbox-runner"
+        ).id
+        if interruption == "title-edit"
+        else lead
+    )
+    board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
+    ticket = board.ticket(project, *([recipient] if interruption == "title-edit" else []))
+    board.comment(
+        project,
+        ticket,
+        "Please investigate" if interruption == "title-edit" else "@Lead please investigate",
+    )
     inputs = ManagedStartupInputs(board.conversations, HostRegistry())
     app = SimpleNamespace(
         state=SimpleNamespace(host_sharded=True, feature_flags=board.flags, tunnel_registry={})
     )
     delivery = InProcessTurnDelivery(app, inputs)
+    lost_ack = interruption in {"route-move", "native-skip", "title-edit"}
+    acknowledgements = 0
+    first_saved, release_ack = asyncio.Event(), asyncio.Event()
 
     async def deliver(session, text, *, actor, stable_id, automatic):
+        nonlocal acknowledgements
         result = await delivery.deliver(
             session.id,
             TurnDeliveryRequest(
@@ -2818,18 +3414,1077 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(board: _Boa
                 automatic=automatic,
             ),
         )
+        acknowledgements += 1
+        if lost_ack and acknowledgements == 1:
+            first_saved.set()
+            await release_ack.wait()
+            return None
         return True if result else result
 
-    current = FactoryNotifications(board.factory, deliver, elect_scanner=lambda: True)
-    legacy = FactoryNotifications(board.factory, deliver)
+    current = FactoryNotifications(
+        board.factory,
+        deliver,
+        elect_scanner=lambda: True,
+        batch_writes_enabled=lambda: interruption != "title-edit",
+    )
+    legacy = FactoryNotifications(
+        board.factory, deliver, batch_writes_enabled=lambda: interruption != "title-edit"
+    )
     try:
-        await asyncio.gather(current._run_owned_pass(), legacy.run_pass())
+        live = None
+        if interruption in {"closed-recipient", "done-recipient"}:
+            live = board.conversations.create_conversation(
+                project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="outbox-runner"
+            ).id
+            board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
+            [event] = [
+                event
+                for event in board.factory.tickets.list_events(project.id, ticket).items
+                if event.kind == "comment"
+            ]
+            route = {
+                "deliveries": [
+                    {"session": session_id, "text": "Frozen turn", "worker": False}
+                    for session_id in (lead, live)
+                ],
+                "automatic": "ticket_update",
+                "relay": False,
+                "hold": False,
+            }
+            event = board.factory.tickets.reserve_notification_route(event, route)
+            assert event is not None
+            if interruption == "done-recipient":
+                assert await deliver(
+                    board.conversations.get_conversation(lead),
+                    "Frozen turn",
+                    actor=TurnActor(OWNER),
+                    stable_id=delivery_id(event, lead),
+                    automatic="ticket_update",
+                )
+                assert board.factory.tickets.record_notification_route_outcomes(
+                    event, route, {lead: True}
+                )
+            board.conversations.set_labels(lead, {"omnigent.closed": "true"})
+        if lost_ack:
+            first_owner = asyncio.create_task(current._run_owned_pass())
+            try:
+                await asyncio.wait_for(first_saved.wait(), budget(5))
+                if interruption == "route-move":
+                    replacement = board.conversations.create_conversation(
+                        project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="outbox-runner"
+                    ).id
+                    board.conversations.set_labels(
+                        replacement, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+                    )
+                    board.factory.identities.set_active_session(
+                        project.id, LEAD_IDENTITY_UUID, replacement
+                    )
+                    board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
+                elif interruption == "title-edit":
+                    tickets.update_ticket(
+                        board.factory, board.person(project), ticket, title="A revised title"
+                    )
+                else:
+                    from omnigent.runtime.pending_inputs import DrainedInput
+                    from omnigent.server.routes._sessions.orchestration import (
+                        _build_skipped_native_items,
+                    )
+
+                    [saved] = board.conversations.list_pending_inputs(lead)
+                    board.conversations.append(
+                        lead,
+                        _build_skipped_native_items(
+                            lead,
+                            board.conversations.get_conversation(lead),
+                            [
+                                DrainedInput(
+                                    "pending_example",
+                                    saved.data.content,
+                                    created_by=saved.created_by,
+                                    stable_id=saved.id,
+                                )
+                            ],
+                        ),
+                    )
+                await legacy.run_pass()
+            finally:
+                release_ack.set()
+                await first_owner
+            if interruption == "route-move":
+                assert board.conversations.list_pending_inputs(replacement) == []
+        elif interruption == "settlement":
+            event = board.factory.tickets.first_event(project.id, ticket, "comment")
+            event = board.factory.tickets.notification_event(event)
+            result = await current._event(project, event)
+            assert result is not None
+            claimed, state = result
+            assert claimed.notification_state == NOTIFICATION_ROUTER_PENDING
+            assert state == NOTIFICATION_QUEUED
+            [saved] = board.conversations.list_pending_inputs(lead)
+            assert saved.id == delivery_id(event, lead)
+            assert not await current._settle_all([event], state)
+            assert await current._event(project, event) is None
+            assert board.states(project, ticket) == [NOTIFICATION_ROUTER_PENDING]
+            await legacy.run_pass()
+            assert board.conversations.list_pending_inputs(lead) == [saved]
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+            assert not board.factory.tickets.set_notification_state(claimed, NOTIFICATION_DIGEST)
+            assert acknowledgements == 1
+        elif interruption == "closed-recipient":
+            destination_reads = []
+
+            def count_destination_reads(
+                _connection, _cursor, statement, _parameters, context, _many
+            ):
+                sql = " ".join(statement.lower().split()).replace('"', "").replace("`", "")
+                if sql.startswith("select") and " from conversations " in f" {sql} ":
+                    if any(
+                        values.get("conversation_id") in (lead, bytes.fromhex(lead))
+                        for values in context.compiled_parameters or []
+                    ):
+                        destination_reads.append(statement)
+
+            sa.event.listen(sa.Engine, "before_cursor_execute", count_destination_reads)
+            try:
+                with recorded_statements(engines=[sa.Engine]) as statements:
+                    await current._run_owned_pass()
+            finally:
+                sa.event.remove(sa.Engine, "before_cursor_execute", count_destination_reads)
+            assert len(destination_reads) == 1
+            with recorded_statements(engines=[sa.Engine]) as receipt_queries:
+                assert not board.factory.notification_input_saved(
+                    project, lead, delivery_id(event, lead)
+                )
+            statements.extend(receipt_queries)
+            for statement in statements:
+                sql = " ".join(statement.lower().split()).replace('"', "").replace("`", "")
+                if sql.startswith("select") and "from conversation_labels" in sql:
+                    assert (
+                        "conversation_labels.key in (" in sql or "conversation_labels.key =" in sql
+                    )
+        else:
+            await asyncio.gather(current._run_owned_pass(), legacy.run_pass())
         await legacy.run_pass()
-        pending = board.conversations.list_pending_inputs(lead)
-        assert len(pending) == 1
-        assert "please investigate" in str(pending[0].data)
+        if interruption == "settlement":
+            assert acknowledgements == 1
+        if lost_ack and interruption != "title-edit":
+            assert acknowledgements == 2
+        pending = board.conversations.list_pending_inputs(recipient)
+        if interruption == "title-edit":
+            assert len(pending) == 1
+            assert board.conversations.list_pending_inputs(lead) == []
+            assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
+        elif live is not None:
+            assert len(board.conversations.list_pending_inputs(live)) == 1
+            assert len(pending) == (1 if interruption == "done-recipient" else 0)
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+            settled = board.factory.tickets.notification_event(event)
+            done = settled.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]["done"]
+            assert done == {lead: interruption == "done-recipient", live: True}
+        elif interruption == "native-skip":
+            assert pending == []
+            assert len(board.conversations.list_items(lead).data) == 2
+        else:
+            assert len(pending) == 1
+            assert "please investigate" in str(pending[0].data)
     finally:
         await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ordering", ["acceptance-first", "refusal-first", "pending-changed", "router-late"]
+)
+async def test_a_stale_refusal_preserves_the_other_owners_accepted_route(
+    board: _Board, ordering: str
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    recipient = board.conversations.create_conversation(
+        project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="route-runner"
+    ).id
+    board.conversations.touch_runner_liveness(["route-runner"], int(time.time()))
+    ticket = board.ticket(project, recipient)
+    board.comment(project, ticket, "Please investigate")
+    event = next(
+        event
+        for event in board.factory.tickets.list_events(project.id, ticket).items
+        if event.kind == "comment"
+    )
+    route = {
+        "deliveries": [
+            {"session": recipient, "text": "Frozen turn", "worker": ordering != "router-late"}
+        ],
+        "automatic": None,
+        "relay": False,
+        "hold": False,
+    }
+    first_owner = board.factory.tickets.reserve_notification_route(event, route)
+    assert first_owner is not None
+    if ordering == "router-late":
+        assert board.factory.tickets.set_notification_state(
+            first_owner, NOTIFICATION_ROUTER_PENDING
+        )
+        first_owner = board.factory.tickets.notification_event(first_owner)
+        assert first_owner is not None
+    second_owner = board.factory.tickets.notification_event(first_owner)
+    assert second_owner is not None
+    inputs = ManagedStartupInputs(board.conversations, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(host_sharded=True, feature_flags=board.flags, tunnel_registry={})
+    )
+    delivery = InProcessTurnDelivery(app, inputs)
+    saved, release_ack = asyncio.Event(), asyncio.Event()
+
+    async def save_then_ack():
+        assert (
+            await delivery.deliver(
+                recipient,
+                TurnDeliveryRequest(
+                    workspace_id=0,
+                    project_id=project.id,
+                    stable_id=delivery_id(event, recipient),
+                    text="Frozen turn",
+                    user_id=OWNER,
+                ),
+            )
+            is True
+        )
+        saved.set()
+        await release_ack.wait()
+        return board.factory.tickets.record_notification_route_outcomes(
+            first_owner, route, {recipient: True}
+        )
+
+    first_attempt = asyncio.create_task(save_then_ack())
+    try:
+        await asyncio.wait_for(saved.wait(), budget(5))
+        board.conversations.set_labels(recipient, {"omnigent.closed": "true"})
+        if ordering == "acceptance-first":
+            release_ack.set()
+            assert await first_attempt is not None
+        reconciled = board.factory.tickets.record_notification_route_outcomes(
+            second_owner, route, {recipient: False}
+        )
+        assert reconciled is not None
+        expected_current = route
+        if ordering != "acceptance-first":
+            inflight, refused = board.session(project), board.session(project)
+            fallback = {
+                **route,
+                "deliveries": (
+                    [
+                        {"session": session_id, "text": "Next worker", "worker": True}
+                        for session_id in (inflight, refused)
+                    ]
+                    if ordering == "pending-changed"
+                    else [{"session": lead, "text": "Fallback", "worker": False}]
+                ),
+            }
+            reserved = board.factory.tickets.reserve_notification_route(reconciled, fallback)
+            assert reserved is not None
+            if ordering == "pending-changed":
+                reserved = board.factory.tickets.record_notification_route_outcomes(
+                    reserved, fallback, {refused: False}
+                )
+                assert reserved is not None
+            assert board.factory.tickets.set_notification_state(
+                reserved,
+                NOTIFICATION_HANDOFF_PENDING
+                if ordering == "pending-changed"
+                else NOTIFICATION_ROUTER_PENDING,
+                worker_session_ids=[inflight] if ordering == "pending-changed" else None,
+            )
+            release_ack.set()
+            reconciled = await first_attempt
+            assert reconciled is not None
+            if ordering != "router-late":
+                assert reconciled.payload[ticket_store.HANDOFF_PAYLOAD_KEY]["pending"] == (
+                    [inflight, recipient] if ordering == "pending-changed" else [recipient]
+                )
+            expected_current = fallback
+        durable = reconciled.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
+        assert durable["done"][recipient] is True and durable["current"] == expected_current
+        if ordering == "pending-changed":
+            assert durable["done"][refused] is False
+            assert inflight not in durable["done"]
+        await board.worker.run_pass()
+        assert board.sent.to() == []
+        assert board.states(project, ticket) == [
+            NOTIFICATION_QUEUED if ordering == "router-late" else NOTIFICATION_AWAITING_WORKER
+        ]
+        assert len(board.conversations.list_pending_inputs(recipient)) == 1
+        assert board.conversations.list_pending_inputs(lead) == []
+        if ordering == "pending-changed":
+            latest = board.factory.tickets.notification_event(reconciled)
+            assert latest is not None
+            assert latest.payload[ticket_store.HANDOFF_PAYLOAD_KEY]["pending"] == [
+                inflight,
+                recipient,
+            ]
+    finally:
+        release_ack.set()
+        await first_attempt
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replace_router", [False, True], ids=["original-router", "replacement-router"]
+)
+async def test_refused_link_progress_stays_bounded_and_resumes_at_fallback(
+    board: _Board, replace_router: bool
+) -> None:
+    from omnigent.db.db_models import (
+        PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+        SqlProjectTicketEvent,
+    )
+
+    project = board.project()
+
+    def router_session() -> str:
+        session = board.conversations.create_conversation(
+            project_id=project.id,
+            agent_id=uuid.uuid4().hex,
+            runner_id="router-runner",
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
+        board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, session.id)
+        return session.id
+
+    lead = router_session()
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Please investigate")
+    event = board.factory.tickets.first_event(project.id, ticket, "comment")
+    assert event is not None
+    store = board.factory.tickets
+    sample = [uuid.uuid5(uuid.NAMESPACE_OID, str(index)).hex for index in range(128)]
+    domain = envelope.FACTORY_ENVELOPE_DOMAIN
+    overhead = len(envelope.seal({"done": {}}, domain=domain))
+    per_entry = (
+        len(envelope.seal({"done": dict.fromkeys(sample, False)}, domain=domain)) - overhead
+    ) // len(sample)
+    count = PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES // per_entry + len(sample)
+    recipients = [uuid.uuid5(uuid.NAMESPACE_OID, str(index)).hex for index in range(count)]
+    assert len(envelope.seal({"done": dict.fromkeys(recipients, False)}, domain=domain)) > (
+        PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+    )
+    legacy = None
+    legacy_links = []
+    for recipient in sample:
+        linked = store.link_session(project.id, ticket, recipient)
+        assert linked is not None
+        legacy_links.append(linked)
+        legacy = {
+            "deliveries": [{"session": recipient, "text": "Refused", "worker": True}],
+            "automatic": None,
+            "relay": False,
+            "hold": False,
+        }
+        event = store.reserve_notification_route(event, legacy)
+        assert event is not None
+        event = store.record_notification_route_outcomes(event, legacy, {recipient: False})
+        assert event is not None
+    assert legacy is not None
+    for linked in sorted(
+        legacy_links, key=lambda link: (link.created_at, link.session_id), reverse=True
+    ):
+        completed = {
+            **legacy,
+            "deliveries": [{"session": linked.session_id, "text": "Refused", "worker": True}],
+            "after": f"{linked.created_at}:{linked.session_id}",
+            "router": lead,
+        }
+        event = store.reserve_notification_route(event, completed)
+        assert event is not None
+        assert event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]["current"] is None
+    first = None
+    for index, recipient in enumerate(recipients[len(sample) :]):
+        candidate = {
+            "deliveries": [{"session": recipient, "text": "Refused", "worker": True}],
+            "automatic": None,
+            "relay": False,
+            "hold": False,
+            "after": f"{event.created_at - index - 1}:{recipient}",
+            "router": lead,
+        }
+        if first is None:
+            first = candidate
+        event = store.reserve_notification_route(event, candidate)
+        assert event is not None
+        event = store.record_notification_route_outcomes(event, candidate, {recipient: False})
+        assert event is not None
+        with store._session("measure_notification_payload") as session:
+            size = session.scalar(
+                sa.select(sa.func.length(SqlProjectTicketEvent.payload)).where(
+                    SqlProjectTicketEvent.workspace_id == event.workspace_id,
+                    SqlProjectTicketEvent.project_id == event.project_id,
+                    SqlProjectTicketEvent.ticket_id == event.ticket_id,
+                    SqlProjectTicketEvent.id == event.id,
+                )
+            )
+        assert size <= PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+    assert first is not None
+    event = store.reserve_notification_route(event, legacy)
+    assert event is not None
+    assert event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]["current"] is None
+    event = store.reserve_notification_route(event, first)
+    assert event is not None
+    route = event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
+    assert route["current"] is None and route["done"] == {}
+    original = lead
+    if replace_router:
+        lead = router_session()
+    board.conversations.touch_runner_liveness(["router-runner"], int(time.time()))
+    inputs = ManagedStartupInputs(board.conversations, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(host_sharded=True, feature_flags=board.flags, tunnel_registry={})
+    )
+    delivery = InProcessTurnDelivery(app, inputs)
+
+    async def deliver(session, text, *, actor, stable_id, automatic):
+        return await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=0,
+                project_id=project.id,
+                stable_id=stable_id,
+                text=text,
+                user_id=actor.user_id,
+                automatic=automatic,
+            ),
+        )
+
+    restarted = FactoryNotifications(board.factory, deliver, batch_writes_enabled=lambda: True)
+    try:
+        await restarted.run_pass()
+        await restarted.run_pass()
+        [saved] = board.conversations.list_pending_inputs(lead)
+        assert saved.id == delivery_id(event, lead)
+        if replace_router:
+            assert board.conversations.list_pending_inputs(original) == []
+        assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transport",
+    [
+        "inprocess",
+        "http",
+        "writer-off",
+        "writer-off-http",
+        "hard-cap",
+        "staggered-capacity",
+        "lost-ack-peer",
+        "offline-peer",
+        "lost-ack-deferred",
+        "digest",
+        "digest-http",
+        "digest-hard-cap",
+        "singleton",
+        "singleton-http",
+        "short-wait",
+        "digest-writer-off",
+    ],
+)
+async def test_receipt_capacity_retries_admission_past_the_delivery_deadline(
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+    caplog: pytest.LogCaptureFixture,
+    notification_outcomes: Callable[[], dict[str, int]],
+) -> None:
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+    from omnigent.planes.http_client import HttpTurnDelivery
+    from omnigent.stores.factory_delivery import RECEIPT_MAX_AGE, receipt_bucket
+    from tests.stores.test_pending_conversation_inputs import _input
+
+    clock = [1_800_000_000]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: clock[0]
+    )
+    project = board.project()
+    recipient = board.conversations.create_conversation(
+        project_id=project.id,
+        agent_id=uuid.uuid4().hex,
+        runner_id="capacity-runner",
+        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+    ).id
+    board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, recipient)
+    peer = None
+    if transport in ("lost-ack-peer", "offline-peer"):
+        role = board.role(project, "Helper", running=False)
+        peer = board.conversations.create_conversation(
+            project_id=project.id,
+            agent_id=uuid.uuid4().hex,
+            runner_id="offline-runner" if transport == "offline-peer" else "capacity-runner",
+            labels={PROJECT_IDENTITY_LABEL_KEY: role.id},
+        ).id
+        board.factory.identities.set_active_session(project.id, role.id, peer)
+    capacity_peer = (
+        board.conversations.create_conversation(
+            project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="capacity-runner"
+        ).id
+        if transport == "staggered-capacity"
+        else None
+    )
+    ticket = board.ticket(project)
+    clock[0] += 60
+    board.comment(
+        project, ticket, "@Helper and @Lead please investigate" if peer else "Please investigate"
+    )
+    event = board.factory.tickets.first_event(project.id, ticket, "comment")
+    assert event is not None
+    reserved_kind = (
+        transport.split("-", 1)[0] if transport.startswith(("digest", "singleton")) else None
+    )
+    members = [event]
+    healthy_event = healthy_batch = healthy_recipient = None
+    if reserved_kind:
+        assert board.factory.tickets.set_notification_state(event, NOTIFICATION_DIGEST_PENDING)
+        event = replace(event, notification_state=NOTIFICATION_DIGEST_PENDING)
+        members = [event]
+        if reserved_kind == "digest":
+            members.append(
+                board.factory.tickets.append_event(
+                    project.id,
+                    ticket,
+                    kind="updated",
+                    actor=EventActor(OWNER),
+                    payload={"title": "Another update"},
+                    notification_state=NOTIFICATION_DIGEST_PENDING,
+                )
+            )
+            members = [board.factory.tickets.notification_event(member) for member in members]
+            batch = board.factory.tickets.reserve_notification_batch(
+                members, session_id=recipient, text=ticket_batch_turn(members)
+            )
+            assert batch is not None
+            stable_id = batch.input_id
+        else:
+            reserved = board.factory.tickets.reserve_notification_singleton(
+                event, session_id=recipient
+            )
+            assert reserved is not None
+            stable_id = FactoryNotifications._singleton_input_id(event)
+        clock[0] += 1
+        healthy_recipient = board.conversations.create_conversation(
+            project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="capacity-runner"
+        ).id
+        healthy_event = board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=EventActor(OWNER),
+            payload={"title": "Healthy update"},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        healthy_event = board.factory.tickets.notification_event(healthy_event)
+        healthy_batch = board.factory.tickets.reserve_notification_batch(
+            [healthy_event], session_id=healthy_recipient, text=ticket_batch_turn([healthy_event])
+        )
+        assert healthy_batch is not None
+        clock[0] -= 1
+    else:
+        stable_id = delivery_id(event, recipient)
+    bucket = receipt_bucket(stable_id)
+
+    def colliding_ids(input_id: str) -> list[str]:
+        target = receipt_bucket(input_id)
+        return list(
+            islice(
+                (
+                    f"{index:032x}"
+                    for index in range(30_000)
+                    if receipt_bucket(f"{index:032x}") == target
+                ),
+                10,
+            )
+        )
+
+    colliders = colliding_ids(stable_id)
+    assert len(colliders) == 10
+
+    def refill(session_id: str, ids: list[str]) -> None:
+        for stable in ids:
+            item = _input("Earlier turn", factory_source=True).model_copy(
+                update={"stable_id": stable}
+            )
+            [saved] = board.conversations.append(session_id, [item])
+            assert board.conversations.transition_pending_input(
+                session_id, saved.id, expected="in_progress", status=None
+            )
+
+    seed_age = RECEIPT_MAX_AGE - 1 if transport == "short-wait" else 60
+    clock[0] -= seed_age
+    if capacity_peer:
+        clock[0] -= 24 * 3600
+        refill(capacity_peer, colliding_ids(delivery_id(event, capacity_peer))[:5])
+        clock[0] += 24 * 3600
+    refill(recipient, colliders[:5])
+    clock[0] += seed_age
+    inputs = ManagedStartupInputs(board.conversations, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            host_sharded=True,
+            feature_flags=board.flags,
+            tunnel_registry={},
+            session_inputs=inputs,
+            factory=board.factory,
+        )
+    )
+    lose_for = peer if peer else recipient
+    lost_replies = []
+
+    class LostAcknowledgement(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.sink = httpx.ASGITransport(
+                app=create_session_plane_app(app, auth=SharedTokenAuth("example-token")),
+                raise_app_exceptions=False,
+            )
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            response = await self.sink.handle_async_request(request)
+            if (
+                transport.startswith("lost-ack")
+                and lose_for in request.url.path
+                and response.status_code == 200
+                and len(lost_replies) < 2
+            ):
+                lost_replies.append(request.url.path)
+                await response.aclose()
+                raise httpx.ReadTimeout("Acknowledgement lost after save", request=request)
+            return response
+
+        async def aclose(self) -> None:
+            await self.sink.aclose()
+
+    delivery = (
+        HttpTurnDelivery(token="example-token", transport=LostAcknowledgement())
+        if transport == "http"
+        or transport.endswith("-http")
+        or transport.startswith("lost-ack")
+        or transport == "digest-writer-off"
+        else InProcessTurnDelivery(app, inputs)
+    )
+    sink_calls = []
+
+    async def deliver(session, text, *, actor, stable_id, automatic):
+        sink_calls.append(session.id)
+        return await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=0,
+                project_id=project.id,
+                stable_id=stable_id,
+                text=text,
+                user_id=actor.user_id,
+                automatic=automatic,
+            ),
+        )
+
+    async def run_at(now: int) -> list[str]:
+        clock[0] = now
+        board.conversations.touch_runner_liveness(["capacity-runner"], now)
+        restarted = FactoryNotifications(
+            board.factory,
+            deliver,
+            clock=lambda: clock[0],
+            batch_writes_enabled=lambda: board.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+        )
+        with recorded_statements(engines=[sa.Engine]) as queries:
+            await restarted.run_pass()
+        return [
+            sql
+            for sql in queries
+            if sql.lstrip().upper().startswith("UPDATE") and "project_ticket_events" in sql
+        ]
+
+    try:
+        if reserved_kind:
+            if transport == "digest-writer-off":
+                # The remote sink still admits receipts while this sender is opted out.
+                board.flags = resolve_feature_flags(
+                    {FEATURES_ENV_VAR: "factory,-factory_digest_writes"}
+                )
+            await run_at(event.created_at + 2)
+            [healthy] = board.conversations.list_pending_inputs(healthy_recipient)
+            assert healthy.id == healthy_batch.input_id
+            assert (
+                board.factory.tickets.notification_event(healthy_event).notification_state
+                == NOTIFICATION_QUEUED
+            )
+            assert board.conversations.list_pending_inputs(recipient) == []
+            assert sink_calls == [recipient, healthy_recipient]
+            latest = board.factory.tickets.notification_event(event)
+            if transport == "digest-writer-off":
+                assert notification_outcomes() == {"failed": 1, "delivered": 1}
+                assert "immediate_route" not in latest.payload[ticket_store.BATCH_PAYLOAD_KEY]
+                return
+            budget = latest.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]["capacity"][
+                recipient
+            ]
+            retry_at = event.created_at - 60 + RECEIPT_MAX_AGE
+            until = retry_at + notifications.PENDING_MAX_AGE_SECONDS
+            assert budget == {"retry_at": retry_at, "until": until}
+            for member in members:
+                saved_event = board.factory.tickets.notification_event(member)
+                assert (
+                    saved_event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"][
+                        "capacity"
+                    ][recipient]
+                    == budget
+                )
+                if reserved_kind == "digest":
+                    assert ticket_store.notification_batch(saved_event).input_id == stable_id
+            assert await run_at(event.created_at + 30) == []
+            assert await run_at(event.created_at + notifications.PENDING_MAX_AGE_SECONDS + 1) == []
+            assert sink_calls == [recipient, healthy_recipient]
+            if transport in ("digest", "singleton"):
+                for stored in (False, True):
+                    clock[0] = event.created_at + (
+                        notifications.PENDING_MAX_AGE_SECONDS + 1 if stored else 10
+                    )
+                    flag_reads = []
+
+                    def writer_enabled(flag_reads=flag_reads):
+                        flag_reads.append(True)
+                        return board.flags.enabled(Feature.FACTORY_DIGEST_WRITES)
+
+                    waiting = FactoryNotifications(
+                        board.factory,
+                        deliver,
+                        clock=lambda: clock[0],
+                        batch_writes_enabled=writer_enabled,
+                    )
+                    snapshot = (
+                        latest
+                        if stored
+                        else replace(
+                            latest,
+                            payload={
+                                **latest.payload,
+                                ticket_store.BATCH_PAYLOAD_KEY: {
+                                    **latest.payload[ticket_store.BATCH_PAYLOAD_KEY],
+                                    "immediate_route": {},
+                                },
+                            },
+                        )
+                    )
+                    if not stored:
+                        waiting._defer_batch((event.workspace_id, project.id, stable_id))
+                    calls = []
+                    watched = {
+                        notifications.turn_level.__code__,
+                        notifications.ticket_batch_turn.__code__,
+                    }
+
+                    def observe_calls(
+                        frame, profile_event, _argument, watched=watched, calls=calls
+                    ):
+                        if profile_event == "call" and frame.f_code in watched:
+                            calls.append(frame.f_code.co_name)
+
+                    previous_main, previous_threads = sys.getprofile(), threading.getprofile()
+                    threading.setprofile_all_threads(observe_calls)
+                    try:
+                        with recorded_statements(
+                            engines=[sa.Engine], own_work_only=True
+                        ) as queries:
+                            if reserved_kind == "digest":
+                                assert await waiting._deliver_batch(
+                                    project, ticket_store.notification_batch(snapshot)
+                                )
+                            else:
+                                assert await waiting._deliver_singleton(
+                                    project, snapshot, waiting._pass_roles_for(project)
+                                )
+                    finally:
+                        threading.setprofile_all_threads(previous_threads)
+                        sys.setprofile(previous_main)
+                    assert calls == [] and flag_reads == [] and queries == []
+            if transport == "digest-hard-cap":
+                clock[0] = retry_at + 1
+                refill(recipient, colliders[5:])
+                await run_at(clock[0])
+                latest = board.factory.tickets.notification_event(event)
+                later = ticket_store.notification_batch(latest).capacity[recipient]
+                assert later == {"retry_at": until, "until": until}
+                await run_at(until + 1)
+                assert board.conversations.list_pending_inputs(recipient) == []
+                expected_state = NOTIFICATION_SKIPPED
+            else:
+                await run_at(retry_at + 1)
+                [saved] = board.conversations.list_pending_inputs(recipient)
+                assert saved.id == stable_id
+                expected_state = NOTIFICATION_QUEUED
+            assert sink_calls == [recipient, healthy_recipient, recipient]
+            assert board.conversations.list_pending_inputs(healthy_recipient) == [healthy]
+            assert all(
+                board.factory.tickets.notification_event(member).notification_state
+                == expected_state
+                for member in members
+            )
+            return
+        if transport.startswith("writer-off"):
+            # Flip the real provider after constructing both endpoints.
+            board.flags = resolve_feature_flags(
+                {FEATURES_ENV_VAR: "factory,-factory_digest_writes"}
+            )
+            app.state.feature_flags = board.flags
+
+            def receipt_value():
+                with board.conversations._conv_session("inspect_delivery_receipt") as session:
+                    return session.get(SqlConversationLabel, (0, recipient, bucket)).value
+
+            before = receipt_value()
+            await run_at(event.created_at)
+            [saved] = board.conversations.list_pending_inputs(recipient)
+            assert saved.id == stable_id
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+            assert receipt_value() == before
+            # Main acknowledges an existing id even when the retry's identity changes.
+            assert (
+                await delivery.deliver(
+                    recipient,
+                    TurnDeliveryRequest(
+                        workspace_id=0,
+                        project_id=project.id,
+                        stable_id=stable_id,
+                        text="Changed retry",
+                        user_id="another@example.com",
+                    ),
+                )
+                is True
+            )
+            assert board.conversations.list_pending_inputs(recipient) == [saved]
+            assert receipt_value() == before
+            return
+
+        frozen = {
+            "deliveries": [
+                *(
+                    [{"session": peer, "text": "Please investigate", "worker": True}]
+                    if peer
+                    else []
+                ),
+                *(
+                    [{"session": capacity_peer, "text": "Please investigate", "worker": False}]
+                    if capacity_peer
+                    else []
+                ),
+                {"session": recipient, "text": "Please investigate", "worker": False},
+            ],
+            "automatic": None,
+            "relay": False,
+            "hold": False,
+        }
+        reserved = board.factory.tickets.reserve_notification_route(event, frozen)
+        assert reserved is not None
+        assert board.factory.tickets.set_notification_state(reserved, NOTIFICATION_ROUTER_PENDING)
+        first_writes = await run_at(event.created_at)
+        retry_at = event.created_at - 60 + RECEIPT_MAX_AGE
+        until = retry_at + notifications.PENDING_MAX_AGE_SECONDS
+        if peer and transport == "offline-peer":
+            peer_id = delivery_id(event, peer)
+            assert board.conversations.list_pending_inputs(peer) == []
+            assert board.conversations.list_pending_inputs(recipient) == []
+            assert not board.conversations.factory_delivery_saved(peer, peer_id)
+            assert await run_at(event.created_at + 30) == []
+            board.conversations.touch_runner_liveness(["offline-runner"], event.created_at + 3600)
+            await run_at(event.created_at + 3600)
+            [saved] = board.conversations.list_pending_inputs(peer)
+            assert saved.id == peer_id
+            assert board.conversations.list_pending_inputs(recipient) == []
+            assert sink_calls == [peer, recipient, peer, peer]
+            assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+            assert await run_at(event.created_at + 7200) == []
+            assert sink_calls == [peer, recipient, peer, peer]
+            await run_at(retry_at + 1)
+            assert board.conversations.list_pending_inputs(peer) == [saved]
+            [saved_recipient] = board.conversations.list_pending_inputs(recipient)
+            assert saved_recipient.id == stable_id
+            assert sink_calls == [peer, recipient, peer, peer, recipient]
+            assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
+            return
+        if peer:
+            [saved] = board.conversations.list_pending_inputs(peer)
+            peer_id = delivery_id(event, peer)
+            assert saved.id == peer_id and len(lost_replies) == 2
+            assert board.conversations.transition_pending_input(
+                peer, peer_id, expected="in_progress", status=None
+            )
+            # Recovery is delayed until another append can prune the lost-ack receipt.
+            clock[0] = event.created_at + RECEIPT_MAX_AGE + 1
+            prune_id = colliding_ids(peer_id)[0]
+            refill(peer, [prune_id])
+            assert not board.conversations.factory_delivery_saved(peer, peer_id)
+            await run_at(clock[0])
+            assert board.conversations.list_pending_inputs(peer) == []
+            [saved] = board.conversations.list_pending_inputs(recipient)
+            assert saved.id == stable_id
+            assert sink_calls == [peer, recipient, recipient]
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+            return
+
+        second_writes = await run_at(event.created_at + 30)
+        if transport == "short-wait":
+            assert second_writes == [] and sink_calls == [recipient]
+            latest = board.factory.tickets.notification_event(event)
+            saved_budget = latest.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"][
+                "capacity"
+            ][recipient]
+            retry_at = event.created_at + int(notifications.RETRY_MAX_SECONDS)
+            assert saved_budget["retry_at"] == retry_at
+            await run_at(retry_at - 1)
+            assert sink_calls == [recipient]
+            await run_at(retry_at)
+            [saved] = board.conversations.list_pending_inputs(recipient)
+            assert saved.id == stable_id and sink_calls == [recipient, recipient]
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+            return
+        if capacity_peer:
+            earlier_retry = retry_at - 24 * 3600
+            await run_at(earlier_retry + 1)
+            [saved] = board.conversations.list_pending_inputs(capacity_peer)
+            assert saved.id == delivery_id(event, capacity_peer)
+            assert board.conversations.list_pending_inputs(recipient) == []
+            assert len(first_writes) == 1 and second_writes == []
+            assert sink_calls == [capacity_peer, recipient, capacity_peer]
+            await run_at(retry_at + 1)
+            [saved] = board.conversations.list_pending_inputs(recipient)
+            assert saved.id == stable_id
+            assert len(board.conversations.list_pending_inputs(capacity_peer)) == 1
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+            return
+        assert len(first_writes) == 1 and second_writes == [] and sink_calls == [recipient]
+        await run_at(event.created_at + notifications.PENDING_MAX_AGE_SECONDS + 1)
+        assert sink_calls == [recipient]
+        assert all(
+            board.conversations.factory_delivery_saved(recipient, previous)
+            for previous in colliders[:5]
+        )
+        if transport == "hard-cap":
+            clock[0] = retry_at + 1
+            refill(recipient, colliders[5:])
+            later_writes = await run_at(clock[0])
+            assert sink_calls == [recipient, recipient] and len(later_writes) == 1
+            await run_at(until + 1)
+            assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+            assert "skipped after receipt admission deadline" in caplog.text
+            assert sink_calls == [recipient, recipient]
+        else:
+            await run_at(retry_at + 1)
+            [saved] = board.conversations.list_pending_inputs(recipient)
+            assert saved.id == stable_id and sink_calls == [recipient, recipient]
+            if transport == "lost-ack-deferred":
+                assert len(lost_replies) == 2
+                assert board.conversations.transition_pending_input(
+                    recipient, stable_id, expected="in_progress", status=None
+                )
+                clock[0] += RECEIPT_MAX_AGE + 1
+                refill(recipient, colliders[5:6])
+                assert not board.conversations.factory_delivery_saved(recipient, stable_id)
+                # Still before the old tier-wide 50h cap, but outside this save's window.
+                assert clock[0] < event.created_at + 50 * 3600
+                await run_at(clock[0])
+                assert board.conversations.list_pending_inputs(recipient) == []
+                assert sink_calls == [recipient, recipient]
+                assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+            else:
+                assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+        latest = board.factory.tickets.notification_event(event)
+        assert latest is not None
+        route = latest.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
+        expected_retry = until if transport == "hard-cap" else retry_at
+        assert route.get("capacity", {}).get(recipient) == {
+            "retry_at": expected_retry,
+            "until": until,
+        }
+        with recorded_statements(engines=[sa.Engine]) as unchanged:
+            assert (
+                board.factory.tickets.defer_notification_capacity(
+                    latest, {recipient: (retry_at - 1, until)}
+                )
+                == latest
+            )
+        assert unchanged == []
+    finally:
+        if isinstance(delivery, HttpTurnDelivery):
+            await delivery.aclose()
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [404, 409, 422])
+async def test_old_sink_responses_preserve_delivery_and_fallback_outcomes(
+    board: _Board, status: int
+) -> None:
+    from omnigent.planes.api import PLANE_API_HEADER, PLANE_API_VERSION
+    from omnigent.planes.http_client import HttpTurnDelivery
+
+    project = board.project()
+    lead = board.conversations.create_conversation(
+        project_id=project.id,
+        agent_id=uuid.uuid4().hex,
+        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+    ).id
+    board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, lead)
+    responder = board.session(project)
+    ticket = board.ticket(project, responder)
+    board.comment(project, ticket, "Please continue")
+    attempts = []
+
+    def old_sink(request):
+        attempts.append((request.url.path, json.loads(request.content)["stable_id"]))
+        if lead in request.url.path:
+            return httpx.Response(200, json={"result": "saved"})
+        return httpx.Response(
+            status,
+            headers={PLANE_API_HEADER: PLANE_API_VERSION},
+            json={
+                "code": {404: "gone", 409: "conflict", 422: "invalid"}[status],
+                "message": "Refused",
+            },
+        )
+
+    transport = HttpTurnDelivery(token="example-token", transport=httpx.MockTransport(old_sink))
+
+    async def deliver(session, text, *, actor, stable_id, automatic):
+        return await transport.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=0,
+                project_id=project.id,
+                stable_id=stable_id,
+                text=text,
+                user_id=actor.user_id,
+                automatic=automatic,
+            ),
+        )
+
+    worker = FactoryNotifications(board.factory, deliver, batch_writes_enabled=lambda: True)
+    try:
+        await worker.run_pass()
+        await worker.run_pass()
+        assert len(attempts) == (1 if status == 409 else 2)
+        assert responder in attempts[0][0] and lead not in attempts[0][0]
+        if status == 404:
+            assert board.conversations.get_conversation(responder).agent_id is None
+            assert lead in attempts[1][0] and responder not in attempts[1][0]
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+        else:
+            assert len(set(attempts)) == 1
+            assert board.states(project, ticket) == [
+                NOTIFICATION_AWAITING_WORKER if status == 409 else NOTIFICATION_HANDOFF_PENDING
+            ]
+    finally:
+        await transport.aclose()
 
 
 @pytest.mark.asyncio
@@ -3046,7 +4701,7 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         if delivery_error is not None:
             raise delivery_error("private failure details")
         delivered.append(event.id)
-        return NOTIFICATION_QUEUED
+        return event, NOTIFICATION_QUEUED
 
     if delivery_error is not None:
         monkeypatch.setattr(board.worker, "_event", deliver)
@@ -3087,7 +4742,16 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         monkeypatch.setattr(
             board.worker, "_clock", lambda: created_at + notifications.PENDING_MAX_AGE_SECONDS
         )
-        assert not await board.worker.run_pass()
+        with recorded_statements(board.db_uri) as statements:
+            assert not await board.worker.run_pass()
+        assert (
+            sum(
+                statement.lstrip().upper().startswith("UPDATE")
+                and "project_ticket_events" in statement
+                for statement in statements
+            )
+            == 1
+        )
         assert good["id"] in {
             event.id
             for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
@@ -3212,7 +4876,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     if refused:
         if comment_delay:
             clock[0] += 10
-        board.sent.refused.add(router.active_session_id)
+        board.sent.deferred.add(router.active_session_id)
         await board.worker.run_pass()
         assert board.sent.turns == []
         creation_state = board.states(project, first["id"], "created")
@@ -3221,7 +4885,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
         )
         if not comment_delay:
             assert board.states(project, first["id"]) == [ticket_store.NOTIFICATION_BATCH_PENDING]
-        board.sent.refused.clear()
+        board.sent.deferred.clear()
         clock[0] += notifications.RETRY_SECONDS
         if comment_delay:
             # Restart after creation expires; the refused mention is only 40 seconds old.
@@ -3702,13 +5366,16 @@ async def test_an_expired_refused_digest_counts_once_its_receipt_outage_clears(
     board.factory.tickets.set_notification_state(
         source, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
     )
+    source = replace(source, notification_state=NOTIFICATION_DIGEST_PENDING)
     batch = board.factory.tickets.reserve_notification_batch(
         [source], session_id=lead, text=ticket_batch_turn([source])
     )
     assert batch is not None
     board.sent.refused.add(lead)
     worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
-    assert await worker._deliver_digest(project, batch, batch.input_id)
+    replica = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    for sender in (worker, replica):
+        assert await sender._deliver_digest(project, batch, batch.input_id)
     clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
 
     receipt = board.factory.notification_input_saved
@@ -3728,8 +5395,9 @@ async def test_an_expired_refused_digest_counts_once_its_receipt_outage_clears(
     assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 0
 
     storage_down[0] = False
-    worker._attempted_batches.clear()
-    assert not await worker._deliver_digest(project, batch, batch.input_id)
+    for sender in (worker, replica):
+        sender._attempted_batches.clear()
+        assert not await sender._deliver_digest(project, batch, batch.input_id)
     assert board.states(project, ticket["id"], "created") == [NOTIFICATION_SKIPPED]
     assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
 
@@ -3773,6 +5441,7 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
         board.factory.tickets.set_notification_state(
             source, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
         )
+        source = replace(source, notification_state=NOTIFICATION_DIGEST_PENDING)
         batch = board.factory.tickets.reserve_notification_batch(
             [source], session_id=lead, text=ticket_batch_turn([source])
         )
@@ -4624,6 +6293,8 @@ class _Unreachable(_Sessions):
     async def __call__(self, session: Any, text: str, **options: Any) -> bool | None:
         self.attempted.append(options["stable_id"])
         if len(self.attempted) == 1:
+            if self.mode == "cancelled":
+                await asyncio.Event().wait()
             if self.mode == "raises":
                 raise ConnectionError("session plane unreachable")
             return None
@@ -4631,18 +6302,16 @@ class _Unreachable(_Sessions):
 
 
 class _Rendezvous(_Sessions):
-    """Holds each turn until two have arrived, so a push and a pass deliver one event together."""
+    """Hold both deliveries while another claimant changes the event state."""
 
     def __init__(self) -> None:
         super().__init__()
         self.arrived = 0
-        self.both = asyncio.Event()
+        self.release = asyncio.Event()
 
     async def __call__(self, session: Any, text: str, **options: Any) -> bool:
         self.arrived += 1
-        if self.arrived == 2:
-            self.both.set()
-        await asyncio.wait_for(self.both.wait(), 5)
+        await self.release.wait()
         return await super().__call__(session, text, **options)
 
 
@@ -4734,7 +6403,7 @@ async def test_a_pushed_creation_and_first_comment_settle_as_the_outbox_does(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["unreachable", "raises"])
+@pytest.mark.parametrize("mode", ["unreachable", "raises", "cancelled"])
 async def test_a_failed_push_is_delivered_by_the_outbox_with_the_same_id(
     board: _Board, mode: str
 ) -> None:
@@ -4744,7 +6413,17 @@ async def test_a_failed_push_is_delivered_by_the_outbox_with_the_same_id(
     flaky = _Unreachable(mode)
     board.worker._deliver = flaky
     changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
-    await board.worker.after_write(changes)
+    if mode == "cancelled":
+        push = asyncio.create_task(board.worker.after_write(changes))
+        try:
+            await poll_until_async(lambda: bool(flaky.attempted), timeout_s=budget(3))
+            push.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await push
+        finally:
+            await asyncio.wait_for(board.worker.stop(), budget(3))
+    else:
+        await board.worker.after_write(changes)
     # The router claim may already be recorded; either unsettled state is the outbox's.
     [state] = board.states(project, ticket)
     assert state in (NOTIFICATION_PENDING, NOTIFICATION_ROUTER_PENDING)
@@ -4766,12 +6445,74 @@ async def test_a_push_racing_the_outbox_delivers_the_event_twice_under_one_id(
     rendezvous = _Rendezvous()
     board.worker._deliver = rendezvous
     changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
-    # Both paths reach delivery before either settles, so both must deliver.
-    await asyncio.gather(board.worker.after_write(changes), board.worker.run_pass())
+    # Poll after the push claims the router, while the same state is still retryable.
+    push = asyncio.create_task(board.worker.after_write(changes))
+    await poll_until_async(lambda: rendezvous.arrived == 1, timeout_s=budget(3))
+    poll = asyncio.create_task(board.worker.run_pass())
+    try:
+        await poll_until_async(lambda: rendezvous.arrived == 2, timeout_s=budget(3))
+        # Neither router delivery may settle a subsequent worker handoff.
+        assert board.factory.tickets.set_notification_state(
+            changes[0].events[0],
+            NOTIFICATION_HANDOFF_PENDING,
+            expected=NOTIFICATION_ROUTER_PENDING,
+            worker_session_ids=[board.session(project)],
+        )
+    finally:
+        rendezvous.release.set()
+        await asyncio.gather(push, poll)
     assert rendezvous.arrived == 2
     assert rendezvous.to() == [lead, lead]
     assert len({turn.stable_id for turn in rendezvous.turns}) == 1
-    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+
+
+@pytest.mark.asyncio
+async def test_losing_poll_ownership_preserves_push_and_owned_work(board: _Board) -> None:
+    lost, kept = board.project("1" * 32), board.project("2" * 32)
+    pushed_lead, owned_lead = board.lead(lost), board.lead(kept)
+    ticket, owned_ticket = board.ticket(lost), board.ticket(kept)
+    changes = _written(lambda: board.comment(lost, ticket, "Request push"))
+    owned = _written(lambda: board.comment(kept, owned_ticket, "Owned poll"))
+    attempts: list[asyncio.Future[None]] = []
+
+    async def deliver(session: Any, text: str, **options: Any) -> bool:
+        if session.id == pushed_lead:
+            attempt = asyncio.get_running_loop().create_future()
+            attempts.append(attempt)
+            await attempt
+        return await board.sent(session, text, **options)
+
+    worker = FactoryNotifications(
+        board.factory, deliver, owned_projects=AsyncMock(return_value={lost.id, kept.id})
+    )
+    for change in [*changes, *owned]:
+        worker._record_relay(change.events[0])
+    poll = asyncio.create_task(worker.run_pass())
+    try:
+        await poll_until_async(lambda: len(attempts) == 1, timeout_s=budget(10))
+        push = asyncio.create_task(worker.after_write(changes))
+        try:
+            await poll_until_async(lambda: len(attempts) == 2, timeout_s=budget(3))
+            resolve = board.factory.project_ownership.for_tick(AsyncMock(return_value={kept.id}))
+            await worker._drop_lost_projects(resolve)
+            poll_attempt, push_attempt = attempts
+            assert poll_attempt.cancelled()
+            assert not push_attempt.cancelled()
+            await asyncio.wait_for(poll, budget(3))
+            assert board.sent.to() == [owned_lead]
+            assert list(worker._relays) == [(0, kept.id, owned_ticket)]
+            assert not push.done()
+            push_attempt.set_result(None)
+            await push
+        finally:
+            push.cancel()
+            await asyncio.gather(push, return_exceptions=True)
+    finally:
+        poll.cancel()
+        await asyncio.gather(poll, return_exceptions=True)
+    assert board.sent.to() == [owned_lead, pushed_lead]
+    assert board.states(lost, ticket) == [NOTIFICATION_QUEUED]
 
 
 @pytest.mark.asyncio
@@ -4802,29 +6543,42 @@ async def test_a_full_push_queue_skips_the_push_and_leaves_the_event_pending(
     assert board.sent.to() == [lead]
 
 
+def _controlled_push_deadline(monkeypatch: pytest.MonkeyPatch) -> asyncio.Timeout:
+    """Arm the real timeout only after the intended race boundary is reached."""
+    deadline = asyncio.timeout(None)
+    monkeypatch.setattr(
+        notifications,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"timeout": lambda _delay: deadline})),
+    )
+    return deadline
+
+
 @pytest.mark.asyncio
 async def test_expiry_stops_planning_before_the_next_event(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Expiry during one event's planning must leave the next event untouched."""
     project = board.project()
     board.lead(project)
     ticket = board.ticket(project)
-    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 0.05)
+    deadline = _controlled_push_deadline(monkeypatch)
     changes = [
         *_written(lambda: board.comment(project, ticket, "one")),
         *_written(lambda: board.comment(project, ticket, "two")),
     ]
     planned: list[str] = []
-    original = board.worker._event
 
-    async def slow(project_arg: Project, event: TicketEvent, *args: Any) -> int | None:
+    async def slow(project_arg: Project, event: TicketEvent, *args: Any) -> None:
         planned.append(event.id)
-        await asyncio.sleep(0.2)
-        return await original(project_arg, event, *args)
+        deadline.reschedule(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
 
     monkeypatch.setattr(board.worker, "_event", slow)
-    await board.worker.after_write(changes)
+    async with asyncio.timeout(budget(10)):
+        await board.worker.after_write(changes)
     # The first event's planning was cut short; the second never started.
+    assert deadline.expired()
     assert len(planned) == 1
 
 
@@ -4832,10 +6586,11 @@ async def test_expiry_stops_planning_before_the_next_event(
 async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Expiry must join a pending state write before another push can acquire its lock."""
     project = board.project()
     board.lead(project)
     ticket = board.ticket(project)
-    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 0.3)
+    deadline = _controlled_push_deadline(monkeypatch)
     changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
     started = threading.Event()
     release = threading.Event()
@@ -4845,24 +6600,23 @@ async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
 
     def blocking(event: Any, state: int, **options: Any) -> bool:
         started.set()
-        release.wait(5)
+        assert release.wait(budget(30)), "Notification write was not released"
         result = original(event, state, **options)
         settled.append(state)
         return result
 
     monkeypatch.setattr(store, "set_notification_state", blocking)
     task = asyncio.create_task(board.worker.after_write(changes))
-    from tests._helpers.polling import poll_until_async
-
-    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
-    loop = asyncio.get_running_loop()
-    past_deadline = loop.time() + 0.5
-    # The deadline passes while the write is still in its thread, and the lock stays held.
-    await poll_until_async(
-        lambda: loop.time() >= past_deadline and board.worker._push_lock.locked(), timeout_s=5
-    )
-    release.set()
-    await asyncio.wait_for(task, 5)
+    try:
+        await poll_until_async(started.is_set, timeout_s=budget(10))
+        deadline.reschedule(asyncio.get_running_loop().time())
+        await poll_until_async(deadline.expired, timeout_s=budget(10))
+        assert not task.done()
+        assert board.worker._push_lock.locked()
+        assert settled == []
+    finally:
+        release.set()
+        await asyncio.wait_for(task, budget(10))
     assert settled and not board.worker._push_lock.locked()
 
 

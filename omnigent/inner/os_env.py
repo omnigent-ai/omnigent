@@ -47,9 +47,10 @@ from .credential_proxy import (
     CredentialProxyRuntime,
     CredentialRewriteRule,
     MaterializedFile,
+    MtlsIdentityRule,
     prepare_credential_proxy_runtime,
 )
-from .datamodel import CredentialProxySpec, OSEnvSpec
+from .datamodel import CredentialProxySpec, EgressRuleEntry, OSEnvSpec
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .sandbox import (
     HOST_SANDBOX_BACKEND_ENV,
@@ -66,7 +67,12 @@ from .sandbox import (
     with_additional_read_roots,
     with_additional_write_roots,
 )
-from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
+from .tcp_egress import (
+    TcpEgressBroker,
+    apply_tcp_egress_env,
+    attach_tcp_egress_to_policy,
+    start_tcp_egress_broker,
+)
 
 if TYPE_CHECKING:
     from ._bwrap_shell_request import BwrapShellRequest
@@ -472,7 +478,7 @@ class _HelperProcessClient:
         shell_path: str,
         sandbox: SandboxPolicy,
         start_in_scratch: bool = False,
-        egress_rules: list[str] | None = None,
+        egress_rules: list[EgressRuleEntry] | None = None,
         egress_allow_private_destinations: bool = False,
         copy_on_write_environment: CopyOnWriteEnvironment | None = None,
         relaunch_when_stale: bool = False,
@@ -929,6 +935,9 @@ class _HelperProcessClient:
                 credential_rewrites=(
                     credential_runtime.rewrites if credential_runtime is not None else None
                 ),
+                mtls_identities=(
+                    credential_runtime.mtls_identities if credential_runtime is not None else None
+                ),
             )
 
         if sandbox.git_ssh and self._tmpdir is not None:
@@ -938,9 +947,7 @@ class _HelperProcessClient:
         if sandbox.tcp_egress and self._tmpdir is not None:
             self._tcp_egress_broker = start_tcp_egress_broker(sandbox.tcp_egress, self._tmpdir)
             apply_tcp_egress_env(env, self._tcp_egress_broker)
-            sandbox = replace(
-                sandbox, tcp_egress_socket_path=str(self._tcp_egress_broker.socket_path)
-            )
+            sandbox = attach_tcp_egress_to_policy(sandbox, self._tcp_egress_broker)
 
         if sandbox.active and self._tmpdir is not None:
             set_sandbox_env(env, self._tmpdir)
@@ -1178,6 +1185,7 @@ class _HelperProcessClient:
         env: dict[str, str],
         *,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
     ) -> SandboxPolicy:
         """Start the egress MITM proxy and inject env vars.
 
@@ -1255,6 +1263,7 @@ class _HelperProcessClient:
             allow_private_destinations=self._egress_allow_private_destinations,
             require_auth=True,
             credential_rewrites=credential_rewrites,
+            mtls_identities=mtls_identities,
             model_access=self._model_access,
             request_body_transform=gateway_body_transform(self._model_access.base_url)
             if self._model_access is not None
@@ -1325,7 +1334,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
     shell_path: str
     _fork_dir: Path | None = None
     _start_in_scratch: bool = False
-    _egress_rules: list[str] | None = None
+    _egress_rules: list[EgressRuleEntry] | None = None
     _egress_allow_private_destinations: bool = False
 
     _copy_on_write_environment: CopyOnWriteEnvironment | None = None
