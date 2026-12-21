@@ -153,6 +153,42 @@ describe("useAutoGrowTextarea", () => {
     expect(growth).toHaveLength(2);
   });
 
+  it("re-measures only a box the last measure did not size", () => {
+    // Every measure collapses and re-sizes the textarea, three layouts each. The
+    // observer's first report after observe() and the report of the measure's own
+    // height write show the box it just sized, which would measure the same.
+    const growth: number[] = [];
+    const { getByTestId } = render(<Harness value="x" onGrowth={(px) => growth.push(px)} />);
+    const ta = getByTestId("ta") as HTMLTextAreaElement;
+    stubScrollHeight(ta, 40);
+    let width = 300;
+    ta.getBoundingClientRect = () => ({ width, height: parseFloat(ta.style.height) }) as DOMRect;
+    const report = (inlineSize: number, blockSize: number) =>
+      roCallback?.(
+        [{ borderBoxSize: [{ inlineSize, blockSize }] } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+
+    // The mount measure found no layout, so the first box is measured.
+    report(300, 20);
+    expect(ta.style.height).toBe("40px");
+    expect(growth).toEqual([0, 20]);
+
+    // The measure's own height write comes back unchanged: nothing to redo.
+    report(300, 40);
+    expect(growth).toEqual([0, 20]);
+
+    // A narrower box re-wraps the draft, so it is measured again.
+    width = 280;
+    report(280, 40);
+    expect(growth).toEqual([0, 20, 20]);
+
+    // So does more padding at the same border box: the content box narrowed.
+    ta.style.paddingLeft = "8px";
+    report(280, 40);
+    expect(growth).toEqual([0, 20, 20, 20]);
+  });
+
   it("reports no growth while the element has no layout", () => {
     // Mid route swap scrollHeight reads 0 and the height is left alone. The
     // growth has to be published anyway: a caller offsetting its layout by the
