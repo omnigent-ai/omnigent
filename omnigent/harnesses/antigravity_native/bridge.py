@@ -1678,7 +1678,9 @@ def record_completed_agy_turn(
                 {"cascade_id": cascade_id, "last_user_input_time": last_user_input_time},
             )
         except OSError:
-            _logger.warning("Could not record agy turn completion for %s", bridge_dir, exc_info=True)
+            _logger.warning(
+                "Could not record agy turn completion for %s", bridge_dir, exc_info=True
+            )
 
 
 def read_completed_agy_turn(bridge_dir: Path) -> tuple[str, str] | None:
