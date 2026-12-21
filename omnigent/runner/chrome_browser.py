@@ -106,6 +106,9 @@ from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 _logger = logging.getLogger(__name__)
 
 CHROME_BROWSER_CDP_URL_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_CDP_URL"
+# Set ("1") by a host that holds its Chrome's loopback grant itself; a viewer then gives none,
+# since its leaving would take the host's grant back. Older hosts don't hold one.
+CHROME_BROWSER_LOOPBACK_HELD_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_LOOPBACK_HELD"
 
 # Application close codes; the web pane stops on "not configured" and retries the rest.
 WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED: Final[int] = 4404
@@ -186,10 +189,10 @@ _APP_LINK_INTERVAL_S: Final[float] = 5.0
 # How often the shown page is checked for a sign-in this Chrome profile can't finish, while it
 # is on one of their sites: the identity provider shows it without navigating.
 _SIGN_IN_WALL_POLL_S: Final[float] = 2.0
-# How often a viewer of an operator's own Chrome renews its loopback grant, which Chrome takes
-# back whenever any client that granted it leaves, such as another viewer.
-_LOOPBACK_RENEW_S: Final[float] = 2.0
-_LOOPBACK_GRANT: Final[dict[str, Any]] = {
+# How often a loopback grant is renewed: Chrome takes it back, browser-wide, whenever any
+# client that granted it leaves, such as another viewer.
+LOOPBACK_RENEW_S: Final[float] = 2.0
+LOOPBACK_GRANT: Final[dict[str, Any]] = {
     "permission": {"name": "loopback-network"},
     "setting": "granted",
 }
@@ -334,6 +337,13 @@ def configured_cdp_url(environ: Mapping[str, str] | None = None) -> str | None:
     """Return the operator's DevTools endpoint, or ``None`` when unset or blank."""
     value = (environ if environ is not None else os.environ).get(CHROME_BROWSER_CDP_URL_ENV, "")
     return value.strip() or None
+
+
+def configured_loopback_held(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether this runner's host holds its Chrome's loopback grant itself."""
+    return (environ if environ is not None else os.environ).get(
+        CHROME_BROWSER_LOOPBACK_HELD_ENV, ""
+    ).strip() == "1"
 
 
 def configured_state_file(environ: Mapping[str, str] | None = None) -> Path | None:
@@ -826,8 +836,8 @@ class ChromeBrowserSession:
         profile_state: ProfileStateReader | None = None,
         grant_loopback: bool = False,
     ) -> None:
-        """:param grant_loopback: Hold Chrome's loopback grant while this viewer is attached.
-        For an operator's own Chrome; a host that owns Chrome holds the grant itself.
+        """:param grant_loopback: Hold Chrome's loopback grant while this viewer is attached,
+        when no host holds it.
         """
         self._viewer = viewer
         self._cdp = cdp
@@ -1413,17 +1423,19 @@ class ChromeBrowserSession:
             await asyncio.Event().wait()
         while True:
             try:
-                await self._cdp.command("Browser.setPermission", _LOOPBACK_GRANT)
-            except (CdpCommandError, TimeoutError) as exc:
+                await self._cdp.command("Browser.setPermission", LOOPBACK_GRANT)
+            except CdpCommandError as exc:
                 # A Chrome without the permission keeps refusing those pages; it still works.
                 _logger.info("Chrome browser loopback access not granted: %s", exc)
                 await asyncio.Event().wait()
+            except TimeoutError:
+                _logger.debug("Chrome browser loopback grant timed out; trying again")
             except ConnectionError as exc:
                 raise ChromeBrowserError(
                     "Chrome browser disconnected",
                     close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
                 ) from exc
-            await asyncio.sleep(_LOOPBACK_RENEW_S)
+            await asyncio.sleep(LOOPBACK_RENEW_S)
 
     async def _watch_sign_in_walls(self) -> None:
         """Tell the viewer when the shown page refuses this Chrome profile, and when it stops."""
@@ -1952,6 +1964,7 @@ async def bridge_chrome_browser_to_websocket(
     cdp_url: str | None = None,
     session_id: str | None = None,
     state_file: Path | None = None,
+    loopback_held: bool | None = None,
 ) -> None:
     """
     Stream the configured Chrome to an accepted viewer WebSocket until it closes.
@@ -1962,8 +1975,12 @@ async def bridge_chrome_browser_to_websocket(
     :param session_id: The viewer's session, which owns the tabs it sees when
         the host owns Chrome.
     :param state_file: The host's state file; defaults to the runner's environment.
+    :param loopback_held: The host holds Chrome's loopback grant, so this viewer gives none;
+        defaults to the runner's environment.
     """
     endpoint = cdp_url if cdp_url is not None else configured_cdp_url()
+    if loopback_held is None:
+        loopback_held = configured_loopback_held()
     state_path = state_file if state_file is not None else configured_state_file()
     ownership = (
         TabOwnership(session_id, state_path, runner_id=os.environ.get(RUNNER_ID_ENV_VAR) or None)
@@ -2004,7 +2021,7 @@ async def bridge_chrome_browser_to_websocket(
             ownership=ownership,
             profile_setup=profile_setup,
             profile_state=ProfileStateReader(state_path),
-            grant_loopback=state_path is None,
+            grant_loopback=not loopback_held,
         ).run()
     except ChromeBrowserError as exc:
         if exc.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE and ownership is not None:

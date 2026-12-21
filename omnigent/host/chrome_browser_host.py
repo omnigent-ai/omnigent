@@ -36,7 +36,11 @@ from pydantic import ValidationError
 
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
+    CHROME_BROWSER_LOOPBACK_HELD_ENV,
+    LOOPBACK_GRANT,
+    LOOPBACK_RENEW_S,
     MAX_DEVICE_SCALE_FACTOR,
+    CdpCommandError,
     CdpConnection,
     configured_cdp_url,
     connect_cdp,
@@ -488,6 +492,7 @@ class ChromeBrowserHost:
         self._ready_pid: int | None = None
         # Holds Chrome's loopback grant: Chrome drops a DevTools client's grants when it leaves.
         self._loopback_holder: CdpConnection | None = None
+        self._loopback_renewal: asyncio.Task[None] | None = None
 
     @property
     def mode(self) -> ChromeBrowserMode:
@@ -531,6 +536,7 @@ class ChromeBrowserHost:
         return {
             CHROME_BROWSER_CDP_URL_ENV: self.cdp_url,
             CHROME_BROWSER_STATE_FILE_ENV: str(self._state_file),
+            CHROME_BROWSER_LOOPBACK_HELD_ENV: "1",
         }
 
     def prepare(self) -> None:
@@ -871,14 +877,10 @@ class ChromeBrowserHost:
             return process
 
     async def _grant_loopback(self) -> None:
-        """Let pages reach this host's own loopback through Chrome's Local Network Access check.
+        """Grant browser-wide loopback access, keeping the connection so Chrome keeps it.
 
-        Headless Chrome can't ask, so it refuses public pages that call a local agent, such as
-        a sign-in's device check (Okta FastPass). The agent's tabs are held to the host's watch
-        as before, which allows loopback; Chrome keeps its checks for other private addresses.
-        A Chrome without the permission keeps refusing those pages; it still runs. The
-        connection that granted it stays open while Chrome runs, since Chrome takes the grant
-        back when that client leaves.
+        Renewed while Chrome runs, since any other granting client leaving takes it back.
+        A failure doesn't stop Chrome starting.
         """
         await self._release_loopback()
         try:
@@ -891,11 +893,7 @@ class ChromeBrowserHost:
             return
         try:
             await asyncio.wait_for(
-                cdp.command(
-                    "Browser.setPermission",
-                    {"permission": {"name": "loopback-network"}, "setting": "granted"},
-                ),
-                timeout=_PROBE_TIMEOUT_S,
+                cdp.command("Browser.setPermission", LOOPBACK_GRANT), timeout=_PROBE_TIMEOUT_S
             )
         except Exception as exc:  # noqa: BLE001
             _logger.info("Chrome browser loopback access not granted: %s", exc)
@@ -903,8 +901,27 @@ class ChromeBrowserHost:
                 await cdp.close()
             return
         self._loopback_holder = cdp
+        self._loopback_renewal = asyncio.create_task(self._renew_loopback(cdp))
+
+    @staticmethod
+    async def _renew_loopback(cdp: CdpConnection) -> None:
+        while True:
+            await asyncio.sleep(LOOPBACK_RENEW_S)
+            try:
+                await cdp.command("Browser.setPermission", LOOPBACK_GRANT)
+            except TimeoutError:
+                continue
+            except (CdpCommandError, ConnectionError) as exc:
+                # Chrome refused it now, or is gone; a relaunch grants again.
+                _logger.info("Chrome browser loopback grant not renewed: %s", exc)
+                return
 
     async def _release_loopback(self) -> None:
+        renewal, self._loopback_renewal = self._loopback_renewal, None
+        if renewal is not None:
+            renewal.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await renewal
         holder, self._loopback_holder = self._loopback_holder, None
         if holder is not None:
             with contextlib.suppress(Exception):

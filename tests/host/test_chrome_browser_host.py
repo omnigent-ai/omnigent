@@ -42,8 +42,10 @@ from omnigent.host.chrome_browser_host import (
 )
 from omnigent.host.daemon_lifecycle import HostDaemonRecord, write_daemon_record
 from omnigent.process_logging import DATA_DIR_ENV_VAR
+from omnigent.runner import chrome_browser as chrome_browser_module
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
+    CHROME_BROWSER_LOOPBACK_HELD_ENV,
     WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
     TabOwnership,
     bridge_chrome_browser_to_websocket,
@@ -110,6 +112,8 @@ async def _bridge(
             cdp_url=chrome_host.cdp_url,
             session_id=session_id,
             state_file=chrome_host.state_file,
+            # As in a runner this host started (``runner_env``).
+            loopback_held=True,
         )
     )
 
@@ -128,14 +132,9 @@ async def test_start_prepares_a_private_profile_and_a_saved_port(
     assert host.runner_env() == {
         CHROME_BROWSER_CDP_URL_ENV: f"http://127.0.0.1:{host.port}",
         CHROME_BROWSER_STATE_FILE_ENV: str(host.state_file),
+        CHROME_BROWSER_LOOPBACK_HELD_ENV: "1",
     }
     assert await _answers(host.cdp_url)
-    # Pages may call this host's own loopback, as a sign-in's device check does: headless
-    # Chrome can't ask, so the host grants it at launch.
-    grants = (root / "profile" / PERMISSIONS_FILE).read_text().splitlines()
-    assert [json.loads(line) for line in grants] == [
-        {"permission": {"name": "loopback-network"}, "setting": "granted"}
-    ]
 
 
 _LOOPBACK_GRANT = {"permission": {"name": "loopback-network"}, "setting": "granted"}
@@ -146,31 +145,65 @@ def _grants(profile: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-async def test_the_host_holds_chromes_loopback_grant_while_viewers_come_and_go(
-    host: ChromeBrowserHost, tmp_path: Path
+def _bridge_viewer(
+    viewer: _FakeViewer, cdp_url: str, *, loopback_held: bool, state_file: Path | None = None
+) -> asyncio.Task[None]:
+    return asyncio.create_task(
+        bridge_chrome_browser_to_websocket(
+            viewer,
+            read_only=False,
+            cdp_url=cdp_url,
+            session_id="session-a" if state_file is not None else None,
+            state_file=state_file,
+            loopback_held=loopback_held,
+        )
+    )
+
+
+def _granted_after_revoke(profile: Path) -> bool:
+    lines = _grants(profile)
+    revoked = [i for i, line in enumerate(lines) if line == {"revoked": True}]
+    return bool(revoked) and _LOOPBACK_GRANT in lines[revoked[-1] + 1 :]
+
+
+async def test_the_host_holds_chromes_loopback_grant_and_renews_it(
+    host: ChromeBrowserHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Chrome takes a grant back when the client that gave it leaves, so the host keeps it."""
+    """Chrome takes a grant back when any client that gave it leaves, so the host keeps it."""
+    monkeypatch.setattr(chrome_browser_host_module, "LOOPBACK_RENEW_S", 0.05)
+    profile = tmp_path / "chrome-browser" / "profile"
     await host.start()
     assert await host.wait_until_launched(timeout=15)
+    assert _grants(profile)[0] == _LOOPBACK_GRANT
+
+    # A viewer of this host gives no grant, so its leaving takes nothing back.
     viewer = _FakeViewer()
-    bridge = await _bridge(viewer, host, "session-a")
+    bridge = _bridge_viewer(viewer, host.cdp_url, loopback_held=True, state_file=host.state_file)
     await poll_until_async(lambda: viewer.of_type("state"), timeout_s=10)
     viewer.disconnect()
     await bridge
+    assert {"revoked": True} not in _grants(profile)
 
-    # Only the host granted, and a viewer leaving took nothing back.
-    assert _grants(tmp_path / "chrome-browser" / "profile") == [_LOOPBACK_GRANT]
+    # One that does, as under an older host, takes it back as it leaves; the host renews it.
+    viewer = _FakeViewer()
+    bridge = _bridge_viewer(viewer, host.cdp_url, loopback_held=False, state_file=host.state_file)
+    await poll_until_async(lambda: viewer.of_type("state"), timeout_s=10)
+    viewer.disconnect()
+    await bridge
+    await poll_until_async(lambda: _granted_after_revoke(profile), timeout_s=5)
 
 
-async def test_a_viewer_of_an_operators_own_chrome_holds_its_loopback_grant(
-    tmp_path: Path,
+async def test_viewers_of_an_operators_own_chrome_hold_and_renew_its_loopback_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No host owns this Chrome, so its viewer gives the grant, browser-wide, while it stays."""
+    """No host owns this Chrome: its viewers give the grant, browser-wide, and renew it."""
+    monkeypatch.setattr(chrome_browser_module, "LOOPBACK_RENEW_S", 0.05)
     profile = tmp_path / "own-chrome"
     profile.mkdir()
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
+    cdp_url = f"http://127.0.0.1:{port}"
     chrome = subprocess.Popen(
         [
             sys.executable,
@@ -179,28 +212,28 @@ async def test_a_viewer_of_an_operators_own_chrome_holds_its_loopback_grant(
             f"--user-data-dir={profile}",
         ]
     )
+
+    def answers() -> bool:
+        try:
+            return httpx.get(f"{cdp_url}/json/version", trust_env=False).is_success
+        except httpx.HTTPError:
+            return False
+
     try:
-
-        def answers() -> bool:
-            try:
-                return httpx.get(
-                    f"http://127.0.0.1:{port}/json/version", trust_env=False
-                ).is_success
-            except httpx.HTTPError:
-                return False
-
         await poll_until_async(answers, timeout_s=15)
-        viewer = _FakeViewer()
-        bridge = asyncio.create_task(
-            bridge_chrome_browser_to_websocket(
-                viewer, read_only=False, cdp_url=f"http://127.0.0.1:{port}", state_file=None
-            )
-        )
-        await poll_until_async(lambda: _grants(profile), timeout_s=10)
+        first, second = _FakeViewer(), _FakeViewer()
+        bridges = [
+            _bridge_viewer(first, cdp_url, loopback_held=False),
+            _bridge_viewer(second, cdp_url, loopback_held=False),
+        ]
+        await poll_until_async(lambda: len(_grants(profile)) >= 2, timeout_s=10)
         assert _grants(profile)[0] == _LOOPBACK_GRANT
-        viewer.disconnect()
-        await bridge
-        await poll_until_async(lambda: _grants(profile)[-1] == {"revoked": True}, timeout_s=5)
+        # One viewer leaving takes the grant back; the other renews it.
+        first.disconnect()
+        await bridges[0]
+        await poll_until_async(lambda: _granted_after_revoke(profile), timeout_s=5)
+        second.disconnect()
+        await bridges[1]
     finally:
         chrome.terminate()
         chrome.wait(timeout=10)
