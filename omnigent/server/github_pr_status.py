@@ -10,10 +10,12 @@ marker rather than disappearing from a partial answer.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from cachetools import LRUCache
@@ -47,9 +49,13 @@ _NO_CHECKS = {"failing": 0, "pending": 0, "total": 0, "partial": False}
 _RETRY_PUBLIC = frozenset({401, 403, 404})
 #: Longest pause GitHub's rate-limit headers may set.
 _PAUSE_MAX_S = 3600.0
+_AUTHENTICATED_RATE_LIMIT_PAUSE_S = 60.0
 
 _cache: WorkspaceScopedCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+)
+_status_locks: WorkspaceScopedCache[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Lock] = (
+    WorkspaceScopedCache(WeakValueDictionary)
 )
 #: How long an account's merge-check reads stop after GitHub refuses its token.
 ACCOUNT_PAUSE_S = 900.0
@@ -57,6 +63,10 @@ ACCOUNT_PAUSE_S = 900.0
 SETTLED_MAX = 4096
 # Until when each account's merge-check reads are paused, on the caller's clock.
 _account_paused_until: WorkspaceScopedCache[str, float] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
+# GitHub's retry window applies to the account's later polls and other PRs too.
+_authenticated_rate_limited_until: WorkspaceScopedCache[str, float] = WorkspaceScopedCache(
     lambda: LRUCache(maxsize=4096)
 )
 # PRs closed unmerged or merged long ago, whose state a merge check no longer needs.
@@ -119,17 +129,25 @@ def _rate_limited(response: httpx.Response) -> bool:
     )
 
 
+def _rate_limit_pause_s(response: httpx.Response, *, epoch_now: float, fallback_s: float) -> float:
+    """Bound a provider cooldown, falling back when its timing cannot pause reads."""
+    try:
+        if "retry-after" in response.headers:
+            pause = float(response.headers["retry-after"])
+        else:
+            pause = float(response.headers.get("x-ratelimit-reset", "")) - epoch_now
+    except ValueError:
+        pause = fallback_s
+    if not math.isfinite(pause) or pause <= 0:
+        pause = fallback_s
+    return min(pause, _PAUSE_MAX_S)
+
+
 def _pause_public(response: httpx.Response) -> None:
     global _public_paused_until
     now = time.time()
-    try:
-        if "retry-after" in response.headers:
-            until = now + float(response.headers["retry-after"])
-        else:
-            until = float(response.headers.get("x-ratelimit-reset", ""))
-    except ValueError:
-        until = now + PUBLIC_CACHE_TTL_S
-    _public_paused_until = max(_public_paused_until, min(until, now + _PAUSE_MAX_S))
+    pause = _rate_limit_pause_s(response, epoch_now=now, fallback_s=PUBLIC_CACHE_TTL_S)
+    _public_paused_until = max(_public_paused_until, now + pause)
 
 
 def account_paused(scope: str, now: float) -> bool:
@@ -160,12 +178,14 @@ def _client_fetch(
     client: httpx.AsyncClient,
     token: str | None,
     *,
+    scope: str,
     public_fallback: bool = True,
     paused_scope: str | None = None,
     now: Callable[[], float] = time.monotonic,
 ) -> Fetch:
     """Read paths as *token*'s account, then without credentials when it can't see them.
 
+    Rate limits pause authenticated reads under *scope* across batches.
     With *public_fallback* off, it never reads without credentials. With *paused_scope*,
     a 403 or 429 on the token pauses that account's reads for :data:`ACCOUNT_PAUSE_S`.
     """
@@ -177,6 +197,8 @@ def _client_fetch(
             # Checked as each read starts, so reads queued behind a refused one don't go out.
             if public and time.time() < _public_paused_until:
                 raise GitHubReadError(path, reason="rate_limited")
+            if not public and now() < _authenticated_rate_limited_until.get(scope, float("-inf")):
+                raise GitHubReadError(path, reason="rate_limited")
             if not public and paused_scope is not None and account_paused(paused_scope, now()):
                 raise GitHubReadError(path, reason="rate_limited")
             try:
@@ -187,6 +209,15 @@ def _client_fetch(
                 return None
         if public and _rate_limited(response):
             _pause_public(response)
+        elif not public and _rate_limited(response):
+            until = now() + _rate_limit_pause_s(
+                response,
+                epoch_now=time.time(),
+                fallback_s=_AUTHENTICATED_RATE_LIMIT_PAUSE_S,
+            )
+            _authenticated_rate_limited_until[scope] = max(
+                _authenticated_rate_limited_until.get(scope, until), until
+            )
         if not public and paused_scope is not None and response.status_code in (403, 429):
             _pause_account(paused_scope, response, now())
         return response
@@ -326,20 +357,25 @@ async def _status(
     cached = _cache.get((scope, url))
     if cached is not None and cached[0] > now():
         return cached[1]
-    # A few PRs at a time, each through its CI, so the first ones finish before the deadline.
-    async with slots:
-        status = await _read_status(url, fetch)
-    current = now()
-    # Drop expired entries so the cache holds only PRs viewed in the last few minutes.
-    for key, (expires, _) in _cache.items():
-        if expires <= current:
-            _cache.pop(key, None)
-    if status is not None and (
-        status.get("availability") != "unavailable" or status.get("reason") == "inaccessible"
-    ):
-        ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
-        _cache[(scope, url)] = (current + ttl, status)
-    return status
+    lock_key = (asyncio.get_running_loop(), scope, url)
+    async with _status_locks.setdefault(lock_key, asyncio.Lock()):
+        cached = _cache.get((scope, url))
+        if cached is not None and cached[0] > now():
+            return cached[1]
+        # A few PRs at a time, each through its CI, so the first ones finish before the deadline.
+        async with slots:
+            status = await _read_status(url, fetch)
+        current = now()
+        # Drop expired entries so the cache holds only PRs viewed in the last few minutes.
+        for key, (expires, _) in _cache.items():
+            if expires <= current:
+                _cache.pop(key, None)
+        if status is not None and (
+            status.get("availability") != "unavailable" or status.get("reason") == "inaccessible"
+        ):
+            ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
+            _cache[(scope, url)] = (current + ttl, status)
+        return status
 
 
 async def pull_request_statuses(
@@ -362,8 +398,9 @@ async def pull_request_statuses(
 
     Successful and inaccessible statuses are cached under *scope*:
     :data:`CACHE_TTL_S` for an account's reads, :data:`PUBLIC_CACHE_TTL_S` for reads
-    without credentials. Transient failures remain uncached. Reads still going at
-    *deadline_s* stop uncached and report that they timed out.
+    without credentials. Concurrent misses share a cache fill; transient failures
+    remain uncached. Reads still going at *deadline_s* stop uncached and report that
+    they timed out.
 
     :param urls: Canonical ``https://github.com/<owner>/<repo>/pull/<n>`` URLs; others
         have no status.
@@ -389,6 +426,7 @@ async def pull_request_statuses(
                 fetch=_client_fetch(
                     client,
                     token,
+                    scope=scope,
                     public_fallback=public_fallback,
                     paused_scope=scope if pause_account else None,
                     now=now,
@@ -427,6 +465,8 @@ def clear_cache() -> None:
     """Forget cached statuses and any rate-limit pause (tests)."""
     global _public_paused_until
     _cache.clear()
+    _status_locks.clear()
     _account_paused_until.clear()
+    _authenticated_rate_limited_until.clear()
     _settled.clear()
     _public_paused_until = 0.0

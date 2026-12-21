@@ -1,9 +1,16 @@
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // A Factory project's Team: its Lead and its roles with their instructions for this
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
 import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
@@ -48,7 +55,6 @@ import { ConnectHostInstructions } from "@/shell/NewChatDialog";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { personName } from "./factoryTicketLabels";
-import { FactoryRoleKpiValues, ROLE_KPI_DAYS } from "./FactoryProjectKpiValues";
 import {
   APPROVAL_SKIPPING_MODES,
   IdentitySessionSettings,
@@ -142,7 +148,6 @@ export function FactoryTeamDialog({
   projectId,
   projectName,
   access,
-  betaAvailable = false,
   initialSelection = LEAD_IDENTITY_ID,
   reviewWorkflow,
   onClose,
@@ -150,8 +155,6 @@ export function FactoryTeamDialog({
   projectId: string;
   projectName: string;
   access: TeamAccess;
-  /** Role KPIs are a beta feature: without it the dialog never asks for them. */
-  betaAvailable?: boolean;
   /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
   initialSelection?: string;
   /** Whether this project has an automatic review handoff stage. */
@@ -184,7 +187,6 @@ export function FactoryTeamDialog({
         <FactoryTeamEditor
           projectId={projectId}
           access={access}
-          betaAvailable={betaAvailable}
           focusOnEntry={initialSelection === TEAM_ROUTING}
           initialSelection={initialSelection}
           reviewWorkflow={reviewWorkflow}
@@ -199,24 +201,25 @@ export function FactoryTeamEditor({
   projectId,
   access,
   active = true,
-  betaAvailable = false,
   focusOnEntry = false,
   initialSelection = LEAD_IDENTITY_ID,
   reviewWorkflow,
   rulesRefusal = false,
+  routingStatus,
   onSelectionChange,
 }: {
   projectId: string;
   access: TeamAccess;
   /** Keeps the page shell mounted without running its editor or reads while it is hidden. */
   active?: boolean;
-  betaAvailable?: boolean;
   /** Moves focus only when an action has just entered this editor. */
   focusOnEntry?: boolean;
   initialSelection?: string;
   reviewWorkflow: boolean;
   /** Turns identity-route denials into the durable Rules refusal state. */
   rulesRefusal?: boolean;
+  /** Shown at the top of Routing, above the router and reviewer choices. */
+  routingStatus?: ReactNode;
   onSelectionChange?: (selection: string, replace?: boolean) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -226,8 +229,7 @@ export function FactoryTeamEditor({
   const activeRef = useRef(active);
   const queryClient = useQueryClient();
   const identities = useQuery({
-    queryKey: factoryKeys.identities(projectId),
-    queryFn: () => listIdentities(projectId),
+    ...factoryIdentitiesOptions(projectId),
     enabled: active,
   });
   const accessDenied =
@@ -316,7 +318,7 @@ export function FactoryTeamEditor({
       data-testid="factory-team-editor"
     >
       {active && accessDenied && (
-        <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+        <p role="status">Config is unavailable. Reload the page to check access again.</p>
       )}
       {active && !accessDenied && identities.isError && identities.data !== undefined && (
         <div role="alert" className="text-sm text-destructive">
@@ -336,6 +338,13 @@ export function FactoryTeamEditor({
             Try again
           </Button>
         </div>
+      )}
+      {active && rulesRefusal && identities.isSuccess && (
+        <TeamRoutingSummary
+          projectId={projectId}
+          page={identities.data}
+          updatedAt={identities.dataUpdatedAt}
+        />
       )}
       {active && !accessDenied && identities.data !== undefined && (
         <div className="flex flex-col gap-4 @min-[36rem]/team:flex-row">
@@ -407,6 +416,7 @@ export function FactoryTeamEditor({
               <p className="text-sm text-muted-foreground">
                 Who receives the board’s routed events, and who reviews changes.
               </p>
+              {routingStatus}
               <RoutingChoices
                 projectId={projectId}
                 identities={all}
@@ -436,7 +446,6 @@ export function FactoryTeamEditor({
                   projectId={projectId}
                   identity={current}
                   access={access}
-                  betaAvailable={betaAvailable}
                   leadSessionControls={identities.data.lead_session_controls === true}
                   onDeleted={() => selectAfterWrite(LEAD_IDENTITY_ID, current.id)}
                 />
@@ -566,6 +575,74 @@ function useIdentityWriteState(projectId: string, identityId: string) {
 
 export const REVIEWER_HANDOFF_MISSING_MESSAGE = "Automatic review handoffs need a configured role.";
 const REVIEWER_EDIT_ACCESS_MESSAGE = "Only project owners and Managers can edit reviewers.";
+
+function TeamRoutingSummary({
+  projectId,
+  page,
+  updatedAt,
+}: {
+  projectId: string;
+  page: IdentityPage;
+  updatedAt: number;
+}) {
+  const client = useQueryClient();
+  const more = useInfiniteQuery({
+    // Extra pages belong to one roster snapshot, even when the cursor is unchanged.
+    queryKey: [
+      ...factoryKeys.identities(projectId),
+      "routing-summary",
+      page.next_cursor,
+      updatedAt,
+    ],
+    gcTime: 0,
+    enabled: false,
+    initialPageParam: page.next_cursor,
+    queryFn: ({ pageParam, signal }) => listIdentities(projectId, { after: pageParam, signal }),
+    getNextPageParam: (last, _pages, _last, cursors) =>
+      last.next_cursor && !cursors.includes(last.next_cursor) ? last.next_cursor : undefined,
+  });
+  const refused = more.error instanceof ApiError && [401, 403, 404].includes(more.error.status);
+  useEffect(() => {
+    if (refused) client.setQueryData(["factory", projectId, "rules-refused"], true);
+  }, [refused, client, projectId]);
+  if (refused) return null;
+  const extra = more.data?.pages.flatMap((item) => item.data) ?? [];
+  const name = (id: string) => [...page.data, ...extra].find((role) => role.id === id)?.name ?? id;
+  const reviewers =
+    page.reviewer_identity_ids ??
+    (page.reviewer_identity_id ? [page.reviewer_identity_id] : undefined);
+  return (
+    <div className="space-y-1 rounded-lg border p-3 text-sm">
+      <p>
+        Router:{" "}
+        {page.router_identity_id === undefined
+          ? "Not available yet"
+          : page.router_identity_id === null
+            ? "Not configured"
+            : name(page.router_identity_id)}
+      </p>
+      <p>
+        Ordered reviewers:{" "}
+        {reviewers
+          ? reviewers.map(name).join(" → ") || "None configured"
+          : page.reviewer_identity_id === null
+            ? "None configured"
+            : "Not available yet"}
+      </p>
+      {extra.length > 0 && <p>Additional roles: {extra.map((role) => role.name).join(", ")}</p>}
+      {page.next_cursor && (!more.data || more.hasNextPage) && (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={more.isFetching}
+          onClick={() => void more.fetchNextPage()}
+        >
+          {more.isError ? "Retry roles" : "Load more roles"}
+        </Button>
+      )}
+    </div>
+  );
+}
 
 export function reviewerAssignmentSupported(page: IdentityPage | undefined): boolean {
   return (
@@ -944,14 +1021,12 @@ function IdentityPane({
   projectId,
   identity,
   access,
-  betaAvailable,
   leadSessionControls,
   onDeleted,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
-  betaAvailable: boolean;
   leadSessionControls: boolean;
   onDeleted: () => void;
 }) {
@@ -993,11 +1068,21 @@ function IdentityPane({
     typeof overrides.permission_mode === "string" &&
     APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
   const tooLarge = instructionsTooLong(instructions);
+  // The agent the role itself was given — the copy of the project's default,
+  // whose id the role derives — is no choice at all, so it reads as the
+  // project's default; an explicitly chosen agent — the stored one when it
+  // isn't the role's copy, or a new pick in this form — is custom.
+  const fromProjectDefault =
+    identity.agent_is_role_copy === true && agentId === identityAgentId(identity);
+  const ownerSetKeys =
+    identity.owner_set?.filter(
+      (key) => !(key === "agent_id" && identity.agent_is_role_copy === true),
+    ) ?? [];
   const customSettings =
-    agentId !== null ||
+    (agentId !== null && !fromProjectDefault) ||
     Object.keys(submittedOverrides).length > 0 ||
     // Settings only the owner sees count for others; the owner's own draft speaks for itself.
-    (!access.owner && (identity.owner_set?.length ?? 0) > 0);
+    (!access.owner && ownerSetKeys.length > 0);
   const save = useMutation({
     mutationKey,
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
@@ -1100,10 +1185,19 @@ function IdentityPane({
           <IdentitySessionSettings
             projectId={projectId}
             overrides={overrides}
-            agentId={agentId}
+            agentId={fromProjectDefault ? null : agentId}
+            agentChanged={agentId !== identityAgentId(identity)}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
-            permission={identity}
+            permission={
+              !access.owner ||
+              (overrides.harness === identity.session_overrides.harness &&
+                overrides.host_id === identity.session_overrides.host_id &&
+                overrides.model === identity.session_overrides.model &&
+                overrides.cost_control === identity.session_overrides.cost_control)
+                ? identity
+                : undefined
+            }
             onAgentChange={(next) => {
               setAgentId(next);
               setSaved(null);
@@ -1154,18 +1248,6 @@ function IdentityPane({
         <InlineError error={save.error} />
         {saved && <SavedNote>{saved}</SavedNote>}
       </form>
-      {betaAvailable && !identity.is_lead && (
-        <section
-          aria-label={`${identity.name} KPIs`}
-          className="flex flex-col gap-2 border-t border-border/60 pt-3"
-        >
-          <h4 className="text-sm font-medium">{identity.name} KPIs · Beta</h4>
-          <p className="text-xs text-muted-foreground">
-            This role’s own measures, over the last {ROLE_KPI_DAYS} completed days.
-          </p>
-          <FactoryRoleKpiValues projectId={projectId} identityId={identity.id} />
-        </section>
-      )}
       {access.canManage && !identity.is_lead && (
         <ManagerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
       )}
@@ -1602,8 +1684,9 @@ function ReviewerChoices({
     <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviews changes</legend>
       <p className="text-muted-foreground">
-        Any selected role may approve changes. Tickets entering review go to the first role. Choose
-        up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
+        Any selected role may approve changes. Tickets entering review go to every selected role.
+        Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
+        person.
       </p>
       {identityIds.length === 0 ? (
         <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />
