@@ -79,7 +79,7 @@ describe("editorMenuEntries", () => {
     expect(rows(entries)).not.toContain("Add comment");
   });
 
-  it("leads with Search Text in Workspace and its shortcut for a selection", () => {
+  it("leads with Search text in workspace and its shortcut for a selection", () => {
     const entries = editorMenuEntries({
       ...READ_ONLY,
       hasSelection: true,
@@ -87,7 +87,7 @@ describe("editorMenuEntries", () => {
     });
     expect(entries[0]).toMatchObject({
       action: "search-workspace",
-      label: "Search Text in Workspace…",
+      label: "Search text in workspace…",
       shortcut: "palette.text",
     });
     expect(entries[1]).toEqual({ kind: "separator", key: "separator-1" });

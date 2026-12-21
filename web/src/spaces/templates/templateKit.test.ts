@@ -258,6 +258,8 @@ interface ActionRow {
   action: string;
   status: string;
   summary?: string | null;
+  requestedAt?: string | null;
+  params?: Record<string, unknown> | null;
 }
 interface ActionFailure {
   message: string;
@@ -279,6 +281,7 @@ interface ActionTools {
   mergeActions: (items: ActionRow[]) => void;
   openAction: (name: string) => ActionRow | null;
   lastTracked: (...names: string[]) => ActionRow | null;
+  latestAction: (names: string[], belongs?: (action: ActionRow) => boolean) => ActionRow | null;
   reconcileUnresolved: (items: unknown[]) => boolean;
 }
 interface FreshDoc extends Doc {
@@ -928,6 +931,8 @@ describe("interaction helpers", () => {
 
 interface TaskRecord {
   id: string;
+  /** The record's version: a rewrite by the agent changes it. */
+  version?: string;
   updatedAt?: string;
   value: {
     title: string;
@@ -942,6 +947,8 @@ interface PendingInput {
   waits: (sessionId: string) => boolean;
   start: () => void;
   answer: (taskId: string, sessionId: string, button: Element) => Promise<void>;
+  settled: (task: TaskRecord) => boolean;
+  taskWaits: (task: TaskRecord, recordWaits: boolean) => boolean;
 }
 const taskKit = new Function(
   `${SPACE_INTERACTION_HELPERS}\n${SPACE_TASK_HELPERS}\nreturn { createTaskCards, createPendingInput, conversationCard, saveTextEntry };`,
@@ -973,7 +980,8 @@ function fakeSessions({ canList = true }: { canList?: boolean } = {}) {
   const fake = {
     starts: 0,
     stopped: 0,
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      ((items: { sessionId: string }[], change?: { answeredSessionIds: string[] }) => void) | null,
     onError: null as ((error: Error) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
     show: (): Promise<{ answered: boolean }> => Promise.resolve({ answered: true }),
@@ -983,7 +991,10 @@ function fakeSessions({ canList = true }: { canList?: boolean } = {}) {
     sessions: {
       canList,
       onPendingInputChange: (
-        listener: (items: { sessionId: string }[]) => void,
+        listener: (
+          items: { sessionId: string }[],
+          change?: { answeredSessionIds: string[] },
+        ) => void,
         onError: (error: Error) => void,
       ) => {
         fake.starts += 1;
@@ -1024,7 +1035,7 @@ function taskCardsFor(
     errLine: () => null,
     getTasks: () => [...tasks],
     getRelated: () => null,
-    waiting: (task: TaskRecord) => needs.includes(task.value.status),
+    waiting: (task: TaskRecord) => pending.taskWaits(task, needs.includes(task.value.status)),
     rel: () => "now",
     openSessionBtn: (sessionId: string) =>
       sessionId ? node("button", { type: "button" }, "Open session") : null,
@@ -1133,6 +1144,23 @@ describe("task and conversation helpers", () => {
       if (!disclosure) expect(panel.textContent?.match(/Waiting on a review/g)).toHaveLength(1);
     },
   );
+
+  it.each([
+    { session_id: "w1", line: "Open its session to see what it needs." },
+    { session_id: undefined, line: "No question was recorded for this task." },
+  ])("explains a waiting task that has no ask text", ({ session_id, line }) => {
+    const task: TaskRecord = {
+      id: "t1",
+      value: { title: "Task 90", status: "needs_input", ask: "", session_id },
+    };
+    const panel = taskCardsFor(
+      [task],
+      taskKit.createPendingInput(null, new Map(), () => {}, String),
+    ).needsPanel([task]);
+    document.body.append(panel);
+    expect(panel.textContent).toContain("Task 90");
+    expect(panel.textContent).toContain(line);
+  });
 
   it("offers Answer only for a task whose session Omnigent reports waiting", async () => {
     const sessions = fakeSessions();
@@ -1258,7 +1286,7 @@ describe("task and conversation helpers", () => {
 describe("task guide sections", () => {
   it("preserves the full Hill climber guide byte-for-byte", () => {
     expect(createHash("sha256").update(HILL_CLIMBER_GUIDE).digest("hex")).toBe(
-      "ff2a34d0d1dc998a67f1a500100e916dde6a6d28cf556a4b7241f874b2f2ec7f",
+      "b67cf5b6ef2e0514a0ff24dc45ce0d6f1865b0902d3ee7c34c4534e759b8b6b9",
     );
   });
 
@@ -1301,7 +1329,7 @@ describe("task guide sections", () => {
     expect(guide).toContain("the shepherd session must not own it");
     expect(guide).toContain("a child session's timer is kept only in that runner");
     expect(guide).toContain("sys_session_send only reaches direct children");
-    expect(guide).toContain("cancel the timer and clear `stall_timer_id`");
+    expect(guide).toContain("cancel the timer and omit `stall_timer_id`");
     expect(guide).toContain("Check the PR's review status.");
   });
 
@@ -1403,5 +1431,200 @@ describe("bounded metric chart helpers", () => {
         .map((ref) => ref.label),
     ).toEqual(["Baseline", "Target", "Threshold"]);
     expect(chartKit.metricChartReferences({ baseline: 0 }).map((ref) => ref.v)).toEqual([0]);
+  });
+});
+
+describe("latest action", () => {
+  const row = (id: string, requestedAt: string | null, status: string, params = {}): ActionRow => ({
+    id,
+    action: "evaluate",
+    status,
+    requestedAt,
+    params,
+  });
+
+  it("picks the newest request by time, not by arrival order", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([
+      row("late", "2026-12-02T10:02:00Z", "failed"),
+      row("early", "2026-12-02T10:01:00Z", "done"),
+    ]);
+    expect(tools.latestAction(["evaluate"])?.id).toBe("late");
+  });
+
+  it("lets a later success supersede an earlier failure", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([
+      row("failed", "2026-12-02T10:01:00Z", "failed"),
+      row("done", "2026-12-02T10:03:00Z", "done"),
+    ]);
+    expect(tools.latestAction(["evaluate"])?.status).toBe("done");
+  });
+
+  it("skips actions that belong to another target", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([
+      row("mine", "2026-12-02T10:01:00Z", "failed", { climb_id: "c1" }),
+      row("theirs", "2026-12-02T10:05:00Z", "failed", { climb_id: "c2" }),
+    ]);
+    expect(
+      tools.latestAction(["evaluate"], (action: ActionRow) => action.params?.climb_id === "c1")?.id,
+    ).toBe("mine");
+  });
+
+  it("falls back to arrival order when a request has no time", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([row("first", null, "failed"), row("second", null, "done")]);
+    expect(tools.latestAction(["evaluate"])?.id).toBe("second");
+  });
+
+  it("returns nothing when no action has one of the names", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([row("only", "2026-12-02T10:01:00Z", "failed")]);
+    expect(tools.latestAction(["revise"])).toBeNull();
+  });
+
+  it("sorts a request this page just sent after an older failure", async () => {
+    const { tools, actions } = actionHarness(() => Promise.resolve({ actionId: "receipt-1" }));
+    tools.mergeActions([row("old", "2000-01-01T00:00:00Z", "failed")]);
+    await tools.act("eval", "evaluate", { climb_id: "c1" }, undefined, undefined, false, undefined);
+    expect(actions.get("receipt-1")?.requestedAt).toBeTruthy();
+    expect(tools.latestAction(["evaluate"])?.id).toBe("receipt-1");
+  });
+});
+
+describe("createPendingInput settlement", () => {
+  const task = (id: string, version: string, status: string, sessionId = "w1"): TaskRecord => ({
+    id,
+    version,
+    value: { title: id, status, session_id: sessionId },
+  });
+  // Omnigent's report: the sessions still waiting, and which of the previous ones were answered.
+  const report = (
+    sessions: ReturnType<typeof fakeSessions>,
+    waiting: string[],
+    answered: string[] = [],
+  ) =>
+    sessions.listener!(
+      waiting.map((sessionId) => ({ sessionId })),
+      {
+        answeredSessionIds: answered,
+      },
+    );
+  const started = () => {
+    const sessions = fakeSessions();
+    const pending = taskKit.createPendingInput(sessions.client, new Map(), () => {}, String);
+    pending.start();
+    return { sessions, pending };
+  };
+  const answeredLabel = () =>
+    (document.body.textContent ?? "").split("Answered · the agent is continuing").length - 1;
+
+  it("settles a waiting -> answered transition, and clears on record rewrite or restart", () => {
+    const { sessions, pending } = started();
+    const taskV1 = task("t1", "v1", "needs_input");
+    report(sessions, ["w1"]);
+    // Rendered while it waited; both reports then arrive before the next render reads taskWaits.
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    report(sessions, [], ["w1"]);
+    expect(pending.taskWaits(taskV1, true)).toBe(false);
+    expect(pending.settled(taskV1)).toBe(true);
+
+    // Rewriting the task record to a new version clears settlement.
+    const taskV2 = task("t1", "v2", "needs_input");
+    expect(pending.settled(taskV2)).toBe(false);
+    expect(pending.taskWaits(taskV2, true)).toBe(true);
+
+    // Asking again on the same session clears prior settlement; switching sessions does too.
+    expect(pending.settled(taskV1)).toBe(true);
+    report(sessions, ["w1"]);
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    report(sessions, [], ["w1"]);
+    expect(pending.settled(taskV1)).toBe(true);
+    const switched = task("t1", "v1", "needs_input", "w2");
+    expect(pending.settled(switched)).toBe(false);
+    expect(pending.taskWaits(switched, true)).toBe(true);
+
+    // Confirming an answer after an intermediate empty in-flight report still settles the task.
+    report(sessions, ["w1"]);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    report(sessions, []);
+    expect(pending.settled(taskV1)).toBe(false);
+    report(sessions, [], ["w1"]);
+    expect(pending.settled(taskV1)).toBe(true);
+
+    // Permission failure + watch restart resets prior settlement both before and after the first report.
+    sessions.onError!(new Error("denied"));
+    expect(pending.status).toBe("denied");
+    pending.start();
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    report(sessions, []);
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+  });
+
+  it("does not settle a record rewritten before the first read after the clear", () => {
+    const { sessions, pending } = started();
+    report(sessions, ["w1"]);
+    expect(pending.taskWaits(task("t1", "v1", "needs_input"), true)).toBe(true);
+    report(sessions, [], ["w1"]);
+    // The agent rewrites the record before the queued render reads it.
+    const rewritten = task("t1", "v2", "needs_input");
+    expect(pending.settled(rewritten)).toBe(false);
+    expect(pending.taskWaits(rewritten, true)).toBe(true);
+  });
+
+  it("never settles a record version the viewer did not render while its session waited", () => {
+    const { sessions, pending } = started();
+    report(sessions, ["w1"]);
+    // Waiting and answered before any render: the version seen then is unknown.
+    report(sessions, [], ["w1"]);
+    const taskV1 = task("t1", "v1", "needs_input");
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+  });
+
+  it("keeps a task on its record when its waiting session leaves the loaded window unanswered", () => {
+    const { sessions, pending } = started();
+    const taskV1 = task("t1", "v1", "needs_input");
+    report(sessions, ["w1"]);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    // Pushed out of the sidebar's loaded rows while its request is still open: not an answer.
+    report(sessions, []);
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    expect(pending.waits("w1")).toBe(false);
+    document.body.replaceChildren(taskCardsFor([taskV1], pending).tasksCard(null));
+    expect(document.body.textContent).not.toContain("Answered");
+    expect(document.body.textContent).toContain("Needs input ↑");
+  });
+
+  it("never relabels a done, skipped, or failed task that shares the answered session", () => {
+    const { sessions, pending } = started();
+    const open = task("t1", "v1", "needs_input");
+    const done = task("t2", "v1", "done");
+    const skipped = task("t3", "v1", "skipped");
+    const failed = task("t4", "v1", "failed");
+    report(sessions, ["w1"]);
+    expect(pending.taskWaits(failed, false)).toBe(false);
+    for (const item of [open, done, skipped, failed]) {
+      pending.taskWaits(item, item.value.status === "needs_input");
+    }
+    report(sessions, [], ["w1"]);
+    expect(pending.settled(open)).toBe(true);
+    expect(pending.settled(done)).toBe(false);
+    expect(pending.settled(skipped)).toBe(false);
+    expect(pending.settled(failed)).toBe(false);
+    expect(pending.taskWaits(done, false)).toBe(false);
+    expect(pending.taskWaits(failed, false)).toBe(false);
+    document.body.replaceChildren(
+      taskCardsFor([open, done, skipped, failed], pending).tasksCard(null),
+    );
+    expect(answeredLabel()).toBe(1);
+    expect(document.body.textContent).toContain("done");
+    expect(document.body.textContent).toContain("skipped");
+    expect(document.body.textContent).toContain("failed");
   });
 });

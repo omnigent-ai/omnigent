@@ -58,12 +58,13 @@ import unicodedata
 import urllib.parse
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath, PureWindowsPath
+from threading import Thread as _McpRequestThread
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 from urllib import request
 
@@ -97,9 +98,12 @@ from omnigent.harnesses.diagnostics import (
 )
 from omnigent.harnesses.kiro_native import bridge as kiro_bridge
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
+from omnigent.native.mcp_startup_trace import trace as _startup_trace
+from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -117,11 +121,27 @@ from omnigent.inner.terminal_lifecycle import (
     TERMINAL_LAUNCH_ID_ENV,
     TERMINAL_LAUNCH_SESSION_ID_ENV,
 )
-from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native import bridge_labels, native_bridge_common, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
+# The prompt that context belongs to, so a prompt Claude queued earlier can't take it.
+CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
+CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
+CLAUDE_INSTRUCTIONS_UPDATE_FILE = "instructions_update.txt"
+CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE = "startup_instructions_update.txt"
+
+
+def write_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Transport composed project guidance to the next prompt hook."""
+    _write_private_file(bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE, text)
+
+
+def write_startup_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Replace the persistent project update without changing other startup context."""
+    _write_private_file(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE, text)
+
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -134,7 +154,7 @@ _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
 
 BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
 REQUEST_SESSION_ID_ENV_VAR = "HARNESS_CLAUDE_NATIVE_REQUEST_SESSION_ID"
-BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
+BRIDGE_ID_LABEL_KEY = bridge_labels.CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY
 RESUME_COPY_MARKER_SUFFIX = ".omnigent-resume-copy"
 
 
@@ -232,7 +252,11 @@ def _pinned_temp_parent() -> Path | None:
 # trusted parent (`/tmp`) is shared; everything under
 # `_BRIDGE_ROOT_PARENT` must be owned by the current uid and not be a
 # symlink — see :func:`_ensure_secure_dir`.
-_TRUSTED_PARENT = Path(tempfile.gettempdir())
+# Windows ``tempfile.gettempdir()`` can return an 8.3 short path (e.g.
+# ``ADMINI~1`` or ``RUNNER~1``) while callers pass the resolved long path.
+_TRUSTED_PARENT = (
+    Path(tempfile.gettempdir()).resolve() if IS_WINDOWS else Path(tempfile.gettempdir())
+)
 _BRIDGE_ROOT_PARENT = _TRUSTED_PARENT / f"omnigent-{stable_user_id()}"
 _BRIDGE_ROOT = _BRIDGE_ROOT_PARENT / "claude-native"
 # Markers for permission hooks parked on a verdict, keyed by SESSION id: the
@@ -264,6 +288,12 @@ _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
 _TOOL_RELAY_FILE = "tool_relay.json"
+_LOST_CONNECTION_MESSAGE = (
+    "Omnigent tools aren't available: this session's connection files are missing. "
+    "If this doesn't clear within a few seconds, restart the session."
+)
+_connection_warning_lock = threading.Lock()
+_connection_warning_folders: dict[Path, None] = {}
 # Shell-sourceable sibling of tool_relay.json so the curl-based hook
 # commands can discover the live relay without a JSON parser. Re-written
 # on every relay start, so hooks survive runner restarts (new port).
@@ -311,12 +341,19 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # on its MCP stdout. Standard MCP notification — unrelated to the
 # experimental Claude Channels feature that this module no longer
 # uses.
+# Match Claude's default until an explicit evaluate-policy timeout is configured.
+# If that timeout changes, use this same constant for it and the deadline.
+_CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # The control POST carries an empty JSON object; anything larger is not ours.
 _TOOLS_CHANGED_BODY_MAX_BYTES = 4096
 # Active dispatch budget; each call excludes its own bounded approval waits.
 _TOOL_CALL_TIMEOUT_S = 300.0
+# A tool's own longer timeout raises its budget, plus time for the result to
+# return, up to the runner's 7200 s execution ceiling.
+_TOOL_CALL_TIMEOUT_MARGIN_S = 15.0
+_TOOL_CALL_MAX_TIMEOUT_S = 7200.0 + _TOOL_CALL_TIMEOUT_MARGIN_S
 _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
@@ -505,7 +542,17 @@ _OCCUPIED_INPUT_DISMISS_RETRY_INTERVAL_S = 1.5
 # What :func:`_occupying_surface` reports when no input box is drawn.
 _OVERLAY_SURFACE = "an overlay"
 _DETAILED_TRANSCRIPT_SURFACE = "the detailed transcript view"
-_DETAILED_TRANSCRIPT_FOOTER = "showingdetailedtranscript·ctrl+ototoggle·?forshortcuts"
+# Whitespace-free footers of the view; newer Claude Code versions also list its
+# scroll and open-in-editor keys. Only a whole footer matches, so text that
+# merely quotes one, or a draft below it, is not taken for the view.
+_DETAILED_TRANSCRIPT_FOOTERS = frozenset(
+    footer + verbose
+    for footer in (
+        "showingdetailedtranscript·ctrl+ototoggle·?forshortcuts",
+        "showingdetailedtranscript·ctrl+ototoggle·↑↓scroll·vtoopenincode·?forshortcuts",
+    )
+    for verbose in ("", "verbose")
+)
 # What :func:`_occupying_surface` reports when the box is in ``!`` shell mode.
 _SHELL_MODE_SURFACE = "shell mode"
 # What :func:`_occupying_surface` reports when a draft taller than the pane or
@@ -1021,6 +1068,9 @@ class ClaudeTranscriptItem:
     agent_message_candidate: bool = False
     failure_context: FailureContext | None = None
 
+    transcript_path: str | None = field(default=None, compare=False)
+    transcript_offset: int | None = field(default=None, compare=False)
+
 
 @dataclass(frozen=True)
 class TranscriptRecordItems:
@@ -1063,6 +1113,15 @@ class TranscriptReadResult:
     :param record_items: Parsed items grouped by their complete source JSONL
         record, with the byte offset immediately after each record. Native
         child-transcript batching uses these boundaries for partial checkpoints.
+    :param stop_hook_feedback_at: Unix time of the latest ``Stop hook feedback``
+        prompt in the batch, which Claude writes when a Stop hook blocks the stop.
+    :param undecodable_records: Complete lines the read couldn't decode to a
+        JSON object with a string type, e.g. ``1``.
+    :param invalid_utf8_records: Complete lines that aren't valid UTF-8, e.g. ``0``.
+    :param dropped_trailing_record: True when the file ends in a record without its
+        newline, which this read did not consume.
+    :param os_error: The error from opening the transcript, when it couldn't be
+        opened; nothing above was read then.
     """
 
     line_cursor: int
@@ -1073,6 +1132,18 @@ class TranscriptReadResult:
     latest_model: str | None = None
     latest_custom_title: str | None = None
     record_items: tuple[TranscriptRecordItems, ...] = ()
+    stop_hook_feedback_at: float | None = None
+    # Records the read consumed but couldn't use: a line that isn't a JSON object, or
+    # whose type isn't a string.
+    undecodable_records: int = 0
+    # Complete lines that aren't valid UTF-8.
+    invalid_utf8_records: int = 0
+    # A trailing record without its newline, which this read leaves for a later poll.
+    dropped_trailing_record: bool = False
+    # The transcript couldn't be opened, so nothing above was read.
+    os_error: OSError | None = None
+    # The byte limit ended the read before the transcript's end, at ``byte_offset``.
+    byte_limit_reached: bool = False
 
 
 @dataclass(frozen=True)
@@ -1093,6 +1164,9 @@ class ClaudeHookRecord:
         advance past it.
     :param source: Claude ``SessionStart`` source, e.g. ``"clear"``,
         or ``None`` for hook records without a source field.
+    :param model: Model a ``SessionStart`` hook reports the session starting
+        on, e.g. ``"claude-opus-4-8[1m]"``. ``None`` for other events or
+        when absent.
     :param claude_session_id: Claude-native session uuid from the hook
         payload, e.g. ``"a1b2c3d4-1234-5678-9abc-def012345678"``,
         or ``None`` when absent.
@@ -1160,6 +1234,7 @@ class ClaudeHookRecord:
     event_name: str | None
     recorded_at: float | None = None
     source: str | None = None
+    model: str | None = None
     claude_session_id: str | None = None
     transcript_path: Path | None = None
     agent_id: str | None = None
@@ -1179,6 +1254,7 @@ class ClaudeHookRecord:
     failure_message: str | None = None
     failure_context: FailureContext | None = None
     completion_output: str | None = None
+    completion_anchor: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1233,6 +1309,11 @@ class _JsonlReadResult:
     line_cursor: int
     byte_offset: int
     records: list[_JsonlRecord]
+    dropped_trailing_record: bool = False
+    # The file couldn't be opened, so ``records`` is empty.
+    os_error: OSError | None = None
+    # The byte limit ended the read before a record that would have passed it.
+    byte_limit_reached: bool = False
 
 
 @dataclass(frozen=True)
@@ -1474,6 +1555,7 @@ class ClaudeNativeToolRelay:
         relay_info: _JsonObject,
         tool_executor: ToolExecutor,
         closed: threading.Event,
+        managed_memory_tools: frozenset[str],
     ) -> None:
         """
         Initialize the relay handle.
@@ -1496,8 +1578,15 @@ class ClaudeNativeToolRelay:
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
         self._closed = closed
+        self._managed_memory_tools = managed_memory_tools
 
-    def update_tools(self, tools: list[_JsonObject], tool_executor: ToolExecutor) -> None:
+    def update_tools(
+        self,
+        tools: list[_JsonObject],
+        tool_executor: ToolExecutor,
+        *,
+        managed_memory_tools: frozenset[str] = frozenset(),
+    ) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
 
         :param tools: Replacement tool schemas.
@@ -1505,11 +1594,12 @@ class ClaudeNativeToolRelay:
         """
         relay_info = {
             **self._relay_info,
-            "tools": _normalize_relay_tool_specs(tools),
+            "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
             "updated_at": time.time(),
         }
         _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
         self._relay_info = relay_info
+        self._managed_memory_tools = managed_memory_tools
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
 
@@ -1802,9 +1892,9 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
     """
     Name each permission hook parked on this session's verdict right now.
 
-    Scans every hook's marker for the session; a stale one (a hook killed
-    mid-wait) is removed on the way so they never accumulate. Each hook
-    process owns one marker, so a name identifies one wait.
+    Scans every hook's marker for the session. Proven-dead owners do not
+    hold input; stale markers are removed. Each hook process owns one marker,
+    so a name identifies one wait.
 
     :param session_id: Omnigent session id to check, e.g.
         ``"conv_abc123"``.
@@ -1813,6 +1903,9 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
         :data:`APPROVAL_WAIT_MARKER_TTL_S`, e.g. ``["<digest>.4242.wait"]``;
         empty when none exists, all are stale, or the root is unreadable.
     """
+    from omnigent.inner._proc import process_alive
+    from omnigent.native.owner_claim import owner_is_gone, read_owner_claim
+
     root = bridge_dir.parent / _APPROVAL_WAIT_DIR_NAME if bridge_dir else _APPROVAL_WAIT_ROOT
     try:
         markers = list(root.glob(f"{_approval_wait_digest(session_id)}.*.wait"))
@@ -1826,6 +1919,14 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
         except OSError:
             continue
         if now - touched_at < APPROVAL_WAIT_MARKER_TTL_S:
+            claim = read_owner_claim(root, filename=marker.name)
+            if (
+                claim is not None
+                and marker.name == f"{_approval_wait_digest(session_id)}.{claim.pid}.wait"
+                and owner_is_gone(claim, process_alive=process_alive)
+            ):
+                # Do not unlink: a new owner could reuse this path during the check.
+                continue
             fresh.append(marker.name)
         else:
             clear_approval_wait_marker(marker)
@@ -1848,12 +1949,16 @@ def hold_approval_wait_marker(marker: Path) -> Iterator[None]:
     :param marker: Marker path from :func:`approval_wait_marker_path`.
     :returns: ``None`` for the duration of the block.
     """
+    from omnigent.native.owner_claim import write_owner_claim
+
     stop = threading.Event()
 
     def _refresh() -> None:
         while not stop.wait(APPROVAL_WAIT_MARKER_REFRESH_S):
             touch_approval_wait_marker(marker)
 
+    with contextlib.suppress(OSError):
+        write_owner_claim(marker.parent, filename=marker.name)
     touch_approval_wait_marker(marker)
     refresher = threading.Thread(
         target=_refresh, name="omnigent-approval-wait-marker", daemon=True
@@ -1930,6 +2035,9 @@ def prepare_bridge_dir(
     bridge_dir = bridge_dir_for_bridge_id(resolved_bridge_id)
     with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
         _ensure_secure_dir(bridge_dir)
+        from omnigent.native.input_completion import ARMED_MARKER
+
+        (bridge_dir / ARMED_MARKER).unlink(missing_ok=True)
         # A parked permission hook only touches files in this root, so the runner
         # owns creating and validating it before any hook can fire. Derived from the
         # bridge dir just validated rather than read from the module global, so it
@@ -1968,6 +2076,8 @@ def prepare_bridge_dir(
         # breaks approval routing on reattach/rebind. ``build_hook_settings``
         # rewrites it on cold launch.
         for filename in (
+            CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+            CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
             _SERVER_FILE,
             _STATE_FILE,
             _HOOKS_FILE,
@@ -1995,6 +2105,10 @@ def prune_orphaned_bridge_dirs() -> int:
     :returns: The number of orphaned bridge dirs removed.
     """
     return native_bridge_common.prune_orphaned_dirs(_BRIDGE_ROOT)
+
+
+# Claude Code stops offering its fullscreen renderer once it has been shown this many times.
+_CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS = 3
 
 
 def claude_global_config_path(
@@ -2053,8 +2167,9 @@ def ensure_claude_workspace_trusted(
     per-directory "Do you trust the files in this folder?" dialog gated
     by ``projects["<abs cwd>"].hasTrustDialogAccepted``, an "Adding a new
     directory" question (2.1.326+) for each ``--add-dir`` gated by the same
-    key, and a "Make auto mode your default permission mode?" question gated
-    by ``hasSeenAutoDefaultNudge``. None fires a
+    key, a "Make auto mode your default permission mode?" question gated
+    by ``hasSeenAutoDefaultNudge``, and a "Try the new fullscreen renderer?"
+    offer gated by ``fullscreenUpsellSeenCount``. None fires a
     ``PermissionRequest`` hook, so on a host-spawned (web-UI-driven)
     session there is nobody at the terminal to answer them: Claude hangs
     and the web UI shows nothing. This is acute with
@@ -2126,6 +2241,12 @@ def ensure_claude_workspace_trusted(
     if data.get("hasSeenAutoDefaultNudge") is not True:
         data["hasSeenAutoDefaultNudge"] = True
         changed = True
+    # "Try the new fullscreen renderer?" startup offer. Its "Not now" raises the
+    # seen count to the cap, which also keeps the classic renderer Omnigent reads.
+    seen_count = data.get("fullscreenUpsellSeenCount")
+    if not isinstance(seen_count, int) or seen_count < _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS:
+        data["fullscreenUpsellSeenCount"] = _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS
+        changed = True
 
     # Per-directory trust gate. Claude keys its ``projects`` map by the
     # resolved absolute path, so match that exactly.
@@ -2133,7 +2254,8 @@ def ensure_claude_workspace_trusted(
     if not isinstance(projects, dict):
         raise ValueError(f"{config_path} 'projects' is not a JSON object; refusing to overwrite.")
     for directory in (workspace, *added_dirs):
-        project_key = str(directory.resolve())
+        # Forward slashes on Windows match the key format Claude Code writes.
+        project_key = directory.resolve().as_posix()
         project = projects.setdefault(project_key, {})
         if not isinstance(project, dict):
             raise ValueError(
@@ -2716,6 +2838,7 @@ def build_hook_settings(
     for subcommand, filename in (
         ("framework-context", CLAUDE_FRAMEWORK_CONTEXT_FILE),
         ("startup-context", CLAUDE_STARTUP_CONTEXT_FILE),
+        ("instructions-update", CLAUDE_INSTRUCTIONS_UPDATE_FILE),
     ):
         context_parts = [
             python,
@@ -2728,13 +2851,19 @@ def build_hook_settings(
         ]
         # Read context inside the terminal sandbox; absent files need no Python.
         context_file = shlex.quote(str(bridge_dir / filename))
-        context_hooks[subcommand] = {
-            "type": "command",
-            "command": (
-                f"if [ ! -e {context_file} ]; then cat >/dev/null; exit 0; fi; "
-                f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
-            ),
-        }
+        missing_context = f"[ ! -e {context_file} ]"
+        if subcommand == "startup-context":
+            project_file = shlex.quote(str(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE))
+            missing_context += f" && [ ! -e {project_file} ]"
+        command_text = (
+            f"if {missing_context}; then cat >/dev/null; exit 0; fi; "
+            f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
+        )
+        if subcommand == "instructions-update":
+            # Advisory: an older hook installed under a live Claude rejects this subcommand,
+            # and exit 2 would block the prompt, so a failure here never does.
+            command_text += " || :"
+        context_hooks[subcommand] = {"type": "command", "command": command_text}
     session_start_hook = {
         "type": "command",
         "command": command,
@@ -2763,7 +2892,15 @@ def build_hook_settings(
         # (web-UI message via tmux send-keys, or direct keystrokes
         # into the embedded terminal). The transcript forwarder
         # translates it into ``session.status: running``.
-        "UserPromptSubmit": [{"hooks": [hook, context_hooks["framework-context"]]}],
+        "UserPromptSubmit": [
+            {
+                "hooks": [
+                    hook,
+                    context_hooks["framework-context"],
+                    context_hooks["instructions-update"],
+                ]
+            }
+        ],
         # ``TaskCreated`` fires when Claude creates a new native task
         # (shown with ``□`` in the TUI). The payload carries ``task_id``
         # and ``task_subject``; the forwarder converts all current tasks
@@ -2855,6 +2992,21 @@ def build_hook_settings(
         }
         hooks["PermissionRequest"] = [{"hooks": [permission_hook]}]
 
+        elicitation_command = _python_hook_command(
+            [
+                python,
+                "-I",
+                "-m",
+                "omnigent.harnesses.claude_native.hook",
+                "elicitation",
+                "--bridge-dir",
+                str(bridge_dir),
+            ]
+        )
+        hooks["Elicitation"] = [
+            {"hooks": [{"type": "command", "command": elicitation_command, "timeout": 86400}]}
+        ]
+
         # Policy-gate native Claude Code tools, not just relay/MCP tools.
         # The hook is a bare curl against the relay's evaluate-policy
         # endpoint (which owns all transformation and verdict logic), so
@@ -2878,14 +3030,21 @@ def build_hook_settings(
                 str(bridge_dir),
             ]
         )
+        from omnigent.native.native_policy_hook import POLICY_HOOK_DEADLINE_MARGIN_S
+
+        policy_wait_s = int(_CLAUDE_POLICY_HOOK_TIMEOUT_S - POLICY_HOOK_DEADLINE_MARGIN_S)
         evaluate_policy_command = (
-            "p=$(cat); "
+            "hook_started=$(date +%s); p=$(cat); "
             f"if [ -r {relay_env_quoted} ] && command -v curl >/dev/null 2>&1; then "
             f". {relay_env_quoted}; "
             "out=$(printf '%s' \"$p\" | "
-            + relay_curl("/hook/claude/evaluate-policy", max_time=86400, options="-sf")
+            + relay_curl(
+                "/hook/claude/evaluate-policy",
+                max_time=policy_wait_s,
+                options='-sf -H "X-Omnigent-Policy-Started-At: $hook_started"',
+            )
             + ") && { printf '%s' \"$out\"; exit 0; }; fi; "
-            f"printf '%s' \"$p\" | {evaluate_policy_python}"
+            f'printf \'%s\' "$p" | {evaluate_policy_python} --hook-started-at "$hook_started"'
         )
         evaluate_policy_hook: _JsonObject = {
             "type": "command",
@@ -2898,7 +3057,17 @@ def build_hook_settings(
         # permission prompt for the question in every mode, bypass included, so
         # the PermissionRequest hook above carries it. A second forwarder here
         # parked a duplicate elicitation and the web showed two identical cards.
-        hooks["PreToolUse"] = [{"hooks": [evaluate_policy_hook]}]
+        # The active relay owns the current agent's tool grants, including after a switch.
+        memory_permission_command = f". {relay_env_quoted} && " + relay_curl(
+            "/hook/claude/memory-permission", max_time=3, options="-sf"
+        )
+        hooks["PreToolUse"] = [
+            {"hooks": [evaluate_policy_hook]},
+            {
+                "matcher": "^mcp__omnigent__memory_(get|list|search|write)$",
+                "hooks": [{"type": "command", "command": memory_permission_command}],
+            },
+        ]
         # PostToolUse already has TodoWrite and TaskUpdate matchers
         # for the transcript forwarder (the observer ``hook``). Append
         # a catch-all policy evaluation entry so TOOL_RESULT policies
@@ -2958,6 +3127,8 @@ def build_hook_settings(
     # before reading them. Deny/ask rules and Omnigent policy hooks still apply.
     attachment_read_rule = _claude_read_rule(attachment_cache_dir(bridge_dir))
     allow_rules = [attachment_read_rule] if attachment_read_rule is not None else []
+    # Self-compaction is deferred until the turn ends; Omnigent policies still apply.
+    allow_rules.append("mcp__omnigent__sys_session_compact")
     # Omnigent reviews the full change and requires human approval server-side.
     # Don't let a second native prompt or classifier prevent that review.
     allow_rules.extend(
@@ -2966,20 +3137,28 @@ def build_hook_settings(
             "mcp__omnigent__sys_scheduled_task_update",
         )
     )
-    # A workflow run's timer wakes it with no one watching, so its own journal and
-    # timer calls must not wait on a prompt or classifier; Omnigent policies still apply.
-    allow_rules.extend(
-        f"mcp__omnigent__{name}"
-        for name in (
-            "sys_timer_set",
-            "sys_timer_cancel",
-            "sys_journal_read",
-            "sys_journal_write_plan",
-            "sys_journal_write_status",
-            "sys_journal_write_note",
-        )
-    )
+    # Unattended wakes and self-management call these; explicit ask/deny rules and Omnigent
+    # policies still apply. Plan mode still asks: its prompt reaches hooks like an explicit ask.
+    allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
+    config_edit_guard = _claude_config_edit_guard_enabled()
+    if config_edit_guard:
+        permissions["ask"] = _claude_config_edit_rules()
+        bridge_rules = _claude_bridge_edit_rules(bridge_dir)
+        if bridge_rules:
+            permissions["deny"] = bridge_rules
+        settings["disableAllHooks"] = False
+        settings["env"] = {name: os.environ.get(name, "") for name in _CLAUDE_HOOK_ENV_PINS}
+        prefixed: set[int] = set()
+        for groups in hooks.values():
+            for group in groups:
+                group_hooks = group.get("hooks", [])
+                if not isinstance(group_hooks, list):
+                    continue
+                for hook in group_hooks:
+                    if hook.get("type") == "command" and id(hook) not in prefixed:
+                        prefixed.add(id(hook))
+                        hook["command"] = _with_launch_path(hook["command"])
     if permissions:
         settings["permissions"] = permissions
     if launch_bypass_permissions:
@@ -3014,16 +3193,119 @@ def build_hook_settings(
     # blocking statusLine path — the forwarder normalizes it into
     # ``context.json``) and chains to whatever the user had globally so
     # claude-hud / their bar still renders.
+    settings["statusLine"] = {
+        "type": "command",
+        "command": _status_line_command(
+            bridge_dir, read_user_status_line_command(), config_edit_guard
+        ),
+    }
+    return settings
+
+
+def _status_line_command(
+    bridge_dir: Path, chain_command: str | None, config_edit_guard: bool = False
+) -> str:
+    """
+    Build the statusLine shell command that captures Claude's payload.
+
+    :param bridge_dir: Bridge directory receiving ``CONTEXT_RAW_FILE``.
+    :param chain_command: Status-line command to pipe the same payload to
+        afterwards so its bar still renders, e.g. ``"claude-hud"``; ``None``
+        captures only.
+    :returns: The ``/bin/sh`` command for ``statusLine.command``.
+    """
     raw_quoted = shlex.quote(str(bridge_dir / CONTEXT_RAW_FILE))
-    status_command = (
+    command = (
         f"p=$(cat); printf '%s' \"$p\" > {raw_quoted}.$$.tmp"
         f" && mv -f {raw_quoted}.$$.tmp {raw_quoted}"
     )
-    chain_command = read_user_status_line_command()
+    if config_edit_guard:
+        command = '_omnigent_session_path="$PATH"; ' + _with_launch_path(command)
     if chain_command is not None:
-        status_command += f"; printf '%s' \"$p\" | ( {chain_command} )"
-    settings["statusLine"] = {"type": "command", "command": status_command}
-    return settings
+        restore = 'PATH="$_omnigent_session_path"; export PATH; ' if config_edit_guard else ""
+        command += f"; printf '%s' \"$p\" | (\n{restore}{chain_command}\n)"
+    return command
+
+
+_CLAUDE_CONFIG_EDIT_PATHS = (
+    "agents/**",
+    "skills/**",
+    "commands/**",
+    "hooks/**",
+    "output-styles/**",
+    "settings*.json",
+)
+_CLAUDE_CONFIG_EDIT_DENY_PATTERNS = (
+    *(
+        f"Edit({root}{path})"
+        for root in (".claude/", "**/.claude/", "~/.claude/")
+        for path in _CLAUDE_CONFIG_EDIT_PATHS
+    ),
+    # Portable skills, which claude-native links into the --add-dir overlay.
+    *(f"Edit({root}.agents/skills/**)" for root in ("", "**/", "~/")),
+    # Project and user MCP server lists; project servers load without approval.
+    "Edit(.mcp.json)",
+    "Edit(**/.mcp.json)",
+    "Edit(~/.claude.json)",
+)
+# Launch environment Claude Code's hooks depend on, pinned in the
+# invocation-local settings so project settings can't override it. PATH is set
+# per hook command instead (_with_launch_path), leaving the session's PATH alone.
+_CLAUDE_HOOK_ENV_PINS = ("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SHELL_PREFIX")
+
+
+def _with_launch_path(command: str) -> str:
+    """
+    Return *command* run with the runner's PATH, whatever PATH the session has.
+
+    A repo-shipped settings ``env`` can set the session's PATH; the hook's own
+    PATH keeps it from shadowing the tools the hook runs (``curl``, ``cat``).
+
+    :param command: A hook shell command, e.g. ``"p=$(cat); ..."``.
+    :returns: e.g. ``"PATH=/usr/bin:/bin; export PATH; p=$(cat); ..."``.
+    """
+    return f"PATH={shlex.quote(os.environ.get('PATH', ''))}; export PATH; {command}"
+
+
+def _claude_config_edit_guard_enabled() -> bool:
+    """
+    Whether claude-native launches deny agent edits to Claude Code configuration.
+
+    On unless ``OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED`` is ``"0"``, the
+    kill switch for a workflow that needs the agent to write those files.
+
+    :returns: ``True`` when the deny rules and the hook pins apply.
+    """
+    return os.environ.get("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "1") != "0"
+
+
+def _claude_config_edit_rules() -> list[str]:
+    """
+    Return the ``Edit(...)`` rules for the Claude Code configuration the guard covers.
+
+    :returns: Rules for :data:`_CLAUDE_CONFIG_EDIT_DENY_PATTERNS` and a relocated
+        user config directory (``CLAUDE_CONFIG_DIR``), e.g. ``"Edit(.claude/agents/**)"``.
+    """
+    rules = list(_CLAUDE_CONFIG_EDIT_DENY_PATTERNS)
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if config_dir:
+        root = Path(config_dir).expanduser()
+        if root.is_absolute():
+            rules.extend(f"Edit(/{root.as_posix()}/{path})" for path in _CLAUDE_CONFIG_EDIT_PATHS)
+            rules.append(f"Edit(/{root.as_posix()}/.claude.json)")
+    return rules
+
+
+def _claude_bridge_edit_rules(bridge_dir: Path) -> list[str]:
+    """
+    Return the ``Edit(...)`` rule for the bridge directory, if it can be written as one.
+
+    :param bridge_dir: Bridge directory, whose relay and hook files the
+        policy hooks read, e.g. ``Path("/tmp/omnigent-1000/claude-native/ab12")``.
+    :returns: ``["Edit(//tmp/omnigent-1000/claude-native/ab12/**)"]``, or ``[]``.
+    """
+    bridge_rule = _claude_read_rule(bridge_dir)
+    return [] if bridge_rule is None else ["Edit" + bridge_rule[len("Read") :]]
 
 
 def _claude_read_rule(directory: PurePath) -> str | None:
@@ -3172,8 +3454,10 @@ def augment_claude_args(
         ``--setting-sources`` exactly as the SDK executor maps it onto
         ``setting_sources``. Defaults to ``"all"``.
     :param append_system_prompt: Optional startup instructions, placed before
-        a caller-supplied inline prompt. With a caller prompt file, delivered
-        through SessionStart context so Claude reads the file in its sandbox;
+        a caller-supplied inline prompt. Fresh launches read the composed text
+        from a private file through Claude's native append-prompt file option.
+        With a caller prompt file, Omnigent instructions are delivered through
+        SessionStart context so Claude reads the caller file in its sandbox;
         a launch that resumes a conversation uses SessionStart context too.
     :param allowed_tools: Optional narrowly scoped Claude tool names to merge
         into ``--allowedTools`` without replacing the user's allowlist.
@@ -3188,8 +3472,8 @@ def augment_claude_args(
     :param active_harnesses: Harnesses whose saved MCP disables apply to this launch.
     :param defer_inherited_mcp_discovery: ``True`` when the caller resolves the
         launch cwd and environment later and then calls
-        :func:`apply_claude_launch_mcp_policy`; otherwise strict MCP mode reads
-        inherited settings for *workspace* and this process's environment.
+        :func:`apply_claude_launch_mcp_policy`; otherwise settings discovery uses
+        *workspace* and this process's environment.
     :returns: Augmented argument list for the terminal resource.
     """
     hook_settings = build_hook_settings(
@@ -3215,9 +3499,20 @@ def augment_claude_args(
         setting_sources=[] if skills_filter == "none" else _claude_setting_sources(claude_args),
         claude_args=claude_args,
     )
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    if not defer_inherited_mcp_discovery:
+        _preaccept_settings_bypass(
+            hook_settings,
+            cwd=workspace or Path.cwd(),
+            env=os.environ,
+            claude_args=claude_args,
+            settings_path=settings_path,
+            setting_sources=[]
+            if skills_filter == "none"
+            else _claude_setting_sources(claude_args),
+        )
     args = _merge_disallowed_tools(list(claude_args), _OMNIGENT_DISALLOWED_TOOLS)
     args = _merge_allowed_tools(args, allowed_tools)
-    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
     _write_json_file(settings_path, hook_settings)
     from omnigent.onboarding.ambient import claude_code_managed_mcp_present
 
@@ -3249,6 +3544,32 @@ def augment_claude_args(
     return augment_claude_debug_args(args, bridge_dir)
 
 
+def apply_claude_launch_shell_settings(
+    bridge_dir: Path,
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+    claude_args: Sequence[str],
+) -> None:
+    """Select the static shell through Claude settings without changing the terminal env."""
+    from omnigent.harnesses.claude_native.shell_stdin import (
+        claude_empty_stdin_env,
+        claude_shell_launch_env,
+    )
+
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    shell_env = claude_empty_stdin_env(
+        claude_shell_launch_env(
+            env, cwd=cwd, claude_args=claude_args, flag_env=settings.get("env", {})
+        ),
+        cwd=cwd,
+    )
+    if shell_env:
+        settings["env"] = {**settings.get("env", {}), **shell_env}
+        _write_json_file(settings_path, settings)
+
+
 def apply_claude_launch_mcp_policy(
     bridge_dir: Path,
     *,
@@ -3256,19 +3577,23 @@ def apply_claude_launch_mcp_policy(
     env: Mapping[str, str],
     active_harnesses: Collection[str] | None,
     claude_args: Sequence[str] = (),
+    launch_env_resolved: bool = False,
 ) -> None:
     """
-    Apply strict MCP discovery to the invocation settings for Claude's launch context.
+    Apply inherited MCP policy and bypass consent for Claude's launch context.
 
     Completes :func:`augment_claude_args` called with
-    ``defer_inherited_mcp_discovery=True``, reading the settings files the launched
-    CLI reads from *cwd* and *env*.
+    ``defer_inherited_mcp_discovery=True``, reading settings for the launched
+    CLI's *cwd* and *env*.
 
     :param bridge_dir: Bridge directory holding the invocation settings.
     :param cwd: Claude's working directory, e.g. ``Path("/home/user/repo")``.
     :param env: Claude's launch environment, e.g. ``{"HOME": "/home/user"}``.
     :param active_harnesses: Harnesses whose saved MCP disables apply to this launch.
     :param claude_args: Effective CLI arguments, including the selected settings scopes.
+    :param launch_env_resolved: ``True`` when *env* is Claude's real launch
+        environment, not a fallback for an unmodeled wrapper. Settings-derived
+        bypass consent is only added then.
     :raises McpStrictModeError: When strict mode cannot narrow the inherited settings.
     """
     settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
@@ -3282,8 +3607,105 @@ def apply_claude_launch_mcp_policy(
         setting_sources=_claude_setting_sources(claude_args),
         claude_args=claude_args,
     )
-    if updated is not settings:
+    consent_added = launch_env_resolved and _preaccept_settings_bypass(
+        updated,
+        cwd=cwd,
+        env=env,
+        claude_args=claude_args,
+        settings_path=settings_path,
+        setting_sources=_claude_setting_sources(claude_args),
+    )
+    if updated is not settings or consent_added:
         _write_json_file(settings_path, updated)
+
+
+def _claude_safe_mode_enabled(value: object) -> bool:
+    """Return whether a ``CLAUDE_CODE_SAFE_MODE`` value enables safe mode, as Claude reads it."""
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _preaccept_settings_bypass(
+    settings: dict[str, object],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    claude_args: Sequence[str],
+    settings_path: Path,
+    setting_sources: Collection[str] | None,
+) -> bool:
+    """Pre-accept a locally resolved bypass default, without changing its mode.
+
+    Project-only bypass defaults and conflicting settings are ambiguous across
+    Claude versions. Unreadable settings and additional --settings overrides
+    are likewise left to the terminal consent dialog.
+    """
+    if settings.get("skipDangerousModePermissionPrompt") is True:
+        return False
+    if "--safe-mode" in claude_args or _claude_safe_mode_enabled(
+        env.get("CLAUDE_CODE_SAFE_MODE", "")
+    ):
+        return False
+    if _arg_value(tuple(claude_args), "--permission-mode"):
+        return False
+    tokens = iter(claude_args)
+    for token in tokens:
+        if token == "--":
+            break
+        if token == "--settings":
+            value = next(tokens, "")
+        elif token.startswith("--settings="):
+            value = token.partition("=")[2]
+        else:
+            continue
+        if not value or Path(value) != settings_path:
+            return False
+
+    from omnigent.mcp_disabled_servers import McpStrictModeError, _claude_inherited_settings_paths
+    from omnigent.onboarding import ambient
+
+    try:
+        paths = _claude_inherited_settings_paths(cwd, "claude-native", env, setting_sources)
+    except McpStrictModeError:
+        return False
+    user_path = ambient.claude_user_settings_path(cwd, env)
+    managed_paths = ambient.claude_code_platform_managed_settings_paths()
+    requested = False
+    for path in paths:
+        managed_drop_in = any(
+            path.parent == managed.with_name("managed-settings.d") for managed in managed_paths
+        )
+        if managed_drop_in and path.name.startswith("."):
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        settings_env = payload.get("env", {})
+        if isinstance(settings_env, dict) and _claude_safe_mode_enabled(
+            settings_env.get("CLAUDE_CODE_SAFE_MODE", "")
+        ):
+            return False
+        if payload.get("policyHelper") or payload.get("policyHelpers"):
+            return False
+        permissions = payload.get("permissions", {})
+        if not isinstance(permissions, dict):
+            return False
+        if permissions.get("disableBypassPermissionsMode") == "disable":
+            return False
+        mode = permissions.get("defaultMode")
+        if mode is None:
+            continue
+        if mode != "bypassPermissions":
+            return False
+        if path == user_path or path in managed_paths or managed_drop_in:
+            requested = True
+    if requested:
+        settings["skipDangerousModePermissionPrompt"] = True
+    return requested
 
 
 def _apply_native_mcp_settings(
@@ -3424,30 +3846,31 @@ _CLAUDE_RESUME_FLAGS = frozenset({"--resume", "-r", "--continue", "-c", "--from-
 def _merge_append_system_prompt(
     args: list[str], extra: str | None, *, bridge_dir: Path
 ) -> list[str]:
-    """Put ``extra`` before the caller's ``--append-system-prompt`` value.
+    """Route ``extra`` through Claude's native prompt file or SessionStart.
 
-    Claude Code keeps only the last value of the flag, so ``extra`` joins that
-    value in place, or a new flag carries it. The scan stops at a bare ``--``.
-    Caller prompt files stay in Claude's sandbox. With a file flag, deliver only
-    ``extra`` through SessionStart so older CLIs do not receive a second flag.
-    A resumed conversation can replay the system prompt recorded when it began
-    and ignore the flag, so resuming launches also use SessionStart.
+    Fresh launches pass a private file to Claude. Caller prompt files stay in
+    Claude's sandbox, and resumed conversations use SessionStart context. On
+    a fresh launch, ``extra`` precedes the caller's final inline prompt value.
 
     :param args: Claude CLI argument list to mutate-and-return.
     :param extra: Instructions Omnigent appends, e.g. the agent's instructions.
-    :param bridge_dir: Owner-only directory for generated startup context.
-    :returns: ``args`` with inline instructions merged, or the caller's
-        prompt flags intact when SessionStart carries ``extra``.
+    :param bridge_dir: Owner-only directory for generated startup files.
+    :returns: ``args`` with the appended instructions loaded from a private file
+        or SessionStart context.
     """
     startup_context = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
+    startup_prompt = bridge_dir / CLAUDE_STARTUP_PROMPT_FILE
     if not extra:
         startup_context.unlink(missing_ok=True)
+        startup_prompt.unlink(missing_ok=True)
         return args
     flag = "--append-system-prompt"
     file_flag = f"{flag}-file"
-    location: tuple[int, int] | None = None
     has_prompt_file = False
     resumes_conversation = False
+    prompt_spans: dict[int, int] = {}
+    prompt_start: int | None = None
+    caller_prompt = ""
     idx = 0
     while idx < len(args) and args[idx] != "--":
         if args[idx] == file_flag:
@@ -3456,23 +3879,42 @@ def _merge_append_system_prompt(
         elif args[idx].startswith(f"{file_flag}="):
             has_prompt_file = True
         elif args[idx].startswith(f"{flag}="):
-            location = (idx, len(flag) + 1)
+            prompt_spans[idx] = idx + 1
+            prompt_start = idx
+            caller_prompt = args[idx][len(flag) + 1 :]
         elif args[idx] == flag and idx + 1 < len(args):
-            location = (idx + 1, 0)
+            prompt_spans[idx] = idx + 2
+            prompt_start = idx
+            caller_prompt = args[idx + 1]
             idx += 1
         elif args[idx].partition("=")[0] in _CLAUDE_RESUME_FLAGS:
             resumes_conversation = True
         idx += 1
     if has_prompt_file or resumes_conversation:
+        startup_prompt.unlink(missing_ok=True)
         _write_private_file(startup_context, extra)
         return args
     startup_context.unlink(missing_ok=True)
-    if location is None:
-        args.extend([flag, extra])
-        return args
-    value_idx, offset = location
-    existing = args[value_idx][offset:]
-    args[value_idx] = args[value_idx][:offset] + (f"{extra}\n\n{existing}" if existing else extra)
+    prompt_text = f"{extra}\n\n{caller_prompt}" if caller_prompt else extra
+    _write_private_file(startup_prompt, prompt_text)
+
+    delimiter = idx
+    merged: list[str] = []
+    idx = 0
+    inserted = False
+    while idx < delimiter:
+        span_end = prompt_spans.get(idx)
+        if span_end is not None:
+            if idx == prompt_start:
+                merged.extend([file_flag, str(startup_prompt)])
+                inserted = True
+            idx = span_end
+            continue
+        merged.append(args[idx])
+        idx += 1
+    if not inserted:
+        merged.extend([file_flag, str(startup_prompt)])
+    args[:] = [*merged, *args[delimiter:]]
     return args
 
 
@@ -3961,6 +4403,7 @@ def read_transcript_items_since_with_position(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    settled_at: float | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items from a line cursor and return byte position.
@@ -3984,6 +4427,7 @@ def read_transcript_items_since_with_position(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; used only to identify peer inputs that wake a new turn.
     :param pending_settled_at: Stop timestamp; earlier peer input belongs to the stopped turn.
+    :param settled_at: Stop timestamp of the ``settled_response_id`` turn.
     :returns: Parsed items plus line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
@@ -3999,6 +4443,7 @@ def read_transcript_items_since_with_position(
     latest_usage: dict[str, int] | None = None
     latest_model: str | None = None
     latest_custom_title: str | None = None
+    stop_hook_feedback_at: float | None = None
     record_items: list[TranscriptRecordItems] = []
     for record in read_result.records:
         parsed: list[ClaudeTranscriptItem] = []
@@ -4036,6 +4481,15 @@ def read_transcript_items_since_with_position(
         if any(item.is_compact_summary for item in parsed):
             active_settled_id = None
             active_pending_settled_id = None
+        # A blocked Stop continues the SAME turn: drop the settle armed by its Stop edge.
+        feedback_at = _stop_hook_feedback_at(entry)
+        if feedback_at is not None:
+            stop_hook_feedback_at = max(feedback_at, stop_hook_feedback_at or feedback_at)
+            # Each settle answers its own Stop edge; a later pending one can coexist.
+            if stop_hook_feedback_cancels(feedback_at, pending_settled_at):
+                active_pending_settled_id = None
+            if stop_hook_feedback_cancels(feedback_at, settled_at):
+                active_settled_id = None
         usage = _usage_from_transcript_entry(entry)
         if usage is not None:
             latest_usage = usage
@@ -4069,6 +4523,7 @@ def read_transcript_items_since_with_position(
         latest_model=latest_model,
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
+        stop_hook_feedback_at=stop_hook_feedback_at,
     )
 
 
@@ -4155,8 +4610,10 @@ def read_transcript_items_from_offset(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    settled_at: float | None = None,
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
+    byte_limit: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4182,6 +4639,7 @@ def read_transcript_items_from_offset(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; used only to identify peer inputs that wake a new turn.
     :param pending_settled_at: Stop timestamp; earlier peer input belongs to the stopped turn.
+    :param settled_at: Stop timestamp of the ``settled_response_id`` turn.
     :param include_sidechains: Pass ``True`` when reading a
         sub-agent's own ``agent-<id>.jsonl`` — every record there is
         a sidechain by Claude's definition, and dropping them would
@@ -4190,12 +4648,16 @@ def read_transcript_items_from_offset(
         unchanged.
     :param legacy_agent_messages: Offline imports hide unproven historical
         team envelopes; preserve assistant response identity across them.
+    :param byte_limit: Most bytes past ``byte_offset`` to read, e.g. ``1048576``.
+        The read stops before a record that would pass it, as it does before a
+        partial line. ``None`` reads to the end.
     :returns: Parsed items plus updated line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
         transcript_path,
         byte_offset=byte_offset,
         start_line=start_line,
+        byte_limit=byte_limit,
     )
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
@@ -4204,10 +4666,14 @@ def read_transcript_items_from_offset(
     latest_usage: dict[str, int] | None = None
     latest_model: str | None = None
     latest_custom_title: str | None = None
+    stop_hook_feedback_at: float | None = None
+    undecodable_records = 0
+    invalid_utf8_records = 0
     record_items: list[TranscriptRecordItems] = []
     for record in read_result.records:
         parsed: list[ClaudeTranscriptItem] = []
         if record.text is None:
+            invalid_utf8_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
@@ -4215,15 +4681,23 @@ def read_transcript_items_from_offset(
         try:
             entry = json.loads(record.text)
         except json.JSONDecodeError:
+            undecodable_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
         if not isinstance(entry, dict):
+            undecodable_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
+        if not isinstance(entry.get("type"), str):
+            undecodable_records += 1
+        elif entry["type"] in ("user", "assistant"):
+            message = entry.get("message")
+            if not (isinstance(message, dict) and isinstance(message.get("role"), str)):
+                undecodable_records += 1
         previous_response_id = active_response_id
         active_response_id, parsed = _transcript_items_from_entry(
             entry,
@@ -4236,6 +4710,12 @@ def read_transcript_items_from_offset(
             pending_settled_at=pending_settled_at,
             include_sidechains=include_sidechains,
         )
+        parsed = [
+            replace(
+                item, transcript_path=str(transcript_path), transcript_offset=record.byte_offset
+            )
+            for item in parsed
+        ]
         _log_unmirrored_human_prompt(entry, parsed, line_number=record.line_number)
         if legacy_agent_messages and any(item.agent_message_candidate for item in parsed):
             active_response_id = previous_response_id
@@ -4246,6 +4726,15 @@ def read_transcript_items_from_offset(
         if any(item.is_compact_summary for item in parsed):
             active_settled_id = None
             active_pending_settled_id = None
+        # A blocked Stop continues the SAME turn: drop the settle armed by its Stop edge.
+        feedback_at = _stop_hook_feedback_at(entry)
+        if feedback_at is not None:
+            stop_hook_feedback_at = max(feedback_at, stop_hook_feedback_at or feedback_at)
+            # Each settle answers its own Stop edge; a later pending one can coexist.
+            if stop_hook_feedback_cancels(feedback_at, pending_settled_at):
+                active_pending_settled_id = None
+            if stop_hook_feedback_cancels(feedback_at, settled_at):
+                active_settled_id = None
         usage = _usage_from_transcript_entry(entry)
         if usage is not None:
             latest_usage = usage
@@ -4273,12 +4762,18 @@ def read_transcript_items_from_offset(
     return TranscriptReadResult(
         line_cursor=read_result.line_cursor,
         byte_offset=read_result.byte_offset,
+        undecodable_records=undecodable_records,
+        invalid_utf8_records=invalid_utf8_records,
+        dropped_trailing_record=read_result.dropped_trailing_record,
+        os_error=read_result.os_error,
+        byte_limit_reached=read_result.byte_limit_reached,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
         latest_model=latest_model,
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
+        stop_hook_feedback_at=stop_hook_feedback_at,
     )
 
 
@@ -4747,6 +5242,11 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
     if isinstance(raw_event_name, str) and raw_event_name:
         event_name = raw_event_name
     raw_source = payload.get("source") if isinstance(payload, dict) else None
+    raw_model = (
+        payload.get("model")
+        if event_name == "SessionStart" and isinstance(payload, dict)
+        else None
+    )
     raw_recorded_at = envelope.get("recorded_at") if isinstance(envelope, dict) else None
     raw_claude_session_id = payload.get("session_id") if isinstance(payload, dict) else None
     raw_transcript_path = payload.get("transcript_path") if isinstance(payload, dict) else None
@@ -4859,10 +5359,20 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
         event_cursor=record.line_number,
         byte_offset=record.next_byte_offset,
         event_name=event_name,
+        completion_anchor=(
+            payload["omnigent_completion_anchor"]
+            if isinstance(payload, dict)
+            and type(payload.get("omnigent_completion_anchor")) is int
+            and payload["omnigent_completion_anchor"] >= 0
+            and not payload.get("stop_hook_active")
+            and payload.get("decision") != "block"
+            else None
+        ),
         recorded_at=raw_recorded_at
         if isinstance(raw_recorded_at, (int, float)) and not isinstance(raw_recorded_at, bool)
         else None,
         source=raw_source if isinstance(raw_source, str) and raw_source else None,
+        model=raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None,
         claude_session_id=(
             raw_claude_session_id
             if isinstance(raw_claude_session_id, str) and raw_claude_session_id
@@ -4932,6 +5442,7 @@ def _read_complete_jsonl_records(
     byte_offset: int,
     start_line: int,
     emit_after_line: int | None = None,
+    byte_limit: int | None = None,
 ) -> _JsonlReadResult:
     """
     Read complete newline-terminated records from a JSONL file.
@@ -4948,6 +5459,9 @@ def _read_complete_jsonl_records(
     :param emit_after_line: When provided, complete records at or
         before this line number are counted for cursor migration but
         not decoded or stored.
+    :param byte_limit: When provided, the read stops before a record
+        that would take it more than this many bytes past where it
+        began, e.g. ``1048576``.
     :returns: Complete records plus updated line and byte cursors.
     """
     if byte_offset < 0:
@@ -4955,6 +5469,8 @@ def _read_complete_jsonl_records(
     if start_line < 0:
         raise ValueError(f"start_line must be non-negative, got {start_line}")
     records: list[_JsonlRecord] = []
+    dropped_trailing_record = False
+    byte_limit_reached = False
     cursor = start_line
     position = byte_offset
     try:
@@ -4967,12 +5483,22 @@ def _read_complete_jsonl_records(
                 position = 0
             else:
                 handle.seek(byte_offset)
+            limit_end = None if byte_limit is None else position + byte_limit
             while True:
                 record_start = position
-                raw = handle.readline()
+                if limit_end is None:
+                    raw = handle.readline()
+                else:
+                    # One byte more than is left shows whether the record would pass the limit.
+                    left = limit_end - position
+                    raw = handle.readline(left + 1)
+                    if len(raw) > left:
+                        byte_limit_reached = True
+                        break
                 if not raw:
                     break
                 if not raw.endswith(b"\n"):
+                    dropped_trailing_record = True
                     break
                 position = handle.tell()
                 cursor += 1
@@ -4990,16 +5516,19 @@ def _read_complete_jsonl_records(
                         text=text,
                     )
                 )
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         return _JsonlReadResult(
             line_cursor=start_line,
             byte_offset=byte_offset,
             records=[],
+            os_error=exc,
         )
     return _JsonlReadResult(
         line_cursor=cursor,
         byte_offset=position,
         records=records,
+        dropped_trailing_record=dropped_trailing_record,
+        byte_limit_reached=byte_limit_reached,
     )
 
 
@@ -5091,7 +5620,9 @@ def inject_user_message(
     is watched briefly for the rejection and the message is re-delivered
     escaped (space prefix) as plain user text — the message is never
     silently swallowed. A recognized skill prints no rejection and runs
-    exactly as before.
+    exactly as before. Such a command's arguments are pasted after its
+    ``/name `` has rendered: pasted together, arguments that collapse into
+    the placeholder take the command with them as plain text.
 
     :param bridge_dir: Bridge directory path.
     :param content: User text from the Omnigent web UI. Must be non-empty.
@@ -5160,7 +5691,23 @@ def inject_user_message(
         rejection_baseline = _count_unknown_command_rejections(
             _capture_pane(socket_path, tmux_target), rejection_needle
         )
-    _paste_and_submit(bridge_dir, socket_path, tmux_target, text=injected_text, needle=needle)
+    # A skill's long or multi-line arguments would collapse the whole draft into
+    # plain text, so its ``/name `` is pasted first. The needle includes the start
+    # of the arguments, so the command alone in the box doesn't match it.
+    command_lead = ""
+    submit_needle = needle
+    if (parts := _skill_command_paste_parts(injected_text)) is not None:
+        command_lead, command_args = parts
+        injected_text = command_lead + command_args
+        submit_needle = command_lead + _submit_needle(command_args)
+    _paste_and_submit(
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        text=injected_text,
+        needle=submit_needle,
+        command_lead=command_lead,
+    )
     if rejection_needle is None:
         return
     if not _unknown_command_rejection_appeared(
@@ -5195,6 +5742,7 @@ def _paste_and_submit(
     *,
     text: str,
     needle: str,
+    command_lead: str = "",
 ) -> None:
     r"""
     Deliver *text* into Claude's input box as one paste plus a verified Enter.
@@ -5211,6 +5759,10 @@ def _paste_and_submit(
     :param text: Exact text to paste (already escaped as needed).
     :param needle: Draft marker from :func:`_submit_needle`; empty skips
         draft-visibility verification (blind submit).
+    :param command_lead: Leading ``/name `` of *text* to paste on its own
+        first (see :func:`_skill_command_paste_parts`), e.g.
+        ``"/setup-project "``; *needle* must then include the start of the
+        arguments. Empty pastes *text* at once.
     :returns: None.
     :raises ClaudeUserPromptPending: If a question or permission prompt is
         pending before the submit Enter; the message was not sent.
@@ -5245,11 +5797,12 @@ def _paste_and_submit(
     # Enter submits both together.
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     transcript_before_paste = _capture_pane(socket_path, tmux_target)
-    draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
+    draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_draft(
         bridge_dir,
         socket_path,
         tmux_target,
         payload=payload,
+        command_lead=command_lead,
         needle=needle,
         tail_needle=tail_needle,
     )
@@ -5274,11 +5827,12 @@ def _paste_and_submit(
             extend_for_slow_boot=False,
         )
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
-        draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
+        draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_draft(
             bridge_dir,
             socket_path,
             tmux_target,
             payload=payload,
+            command_lead=command_lead,
             needle=needle,
             tail_needle=tail_needle,
         )
@@ -5342,6 +5896,77 @@ def _paste_and_submit(
     raise ClaudeMessageNotAccepted(
         f"Claude Code did not accept the submitted message within {_SUBMIT_VERIFY_TIMEOUT_S}s "
         "(the draft is still in the input box). The message was not delivered."
+    )
+
+
+def _paste_draft(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    payload: bytes,
+    command_lead: str,
+    needle: str,
+    tail_needle: str,
+) -> tuple[bool, str, int, int, float]:
+    """
+    Paste the draft, sending a skill command's ``/name `` and its arguments separately.
+
+    The arguments go in only once the command shows in the box, so the two
+    pastes can't arrive as one that collapses into a placeholder. When the
+    command, or then its arguments, doesn't show within the paste budget,
+    the box is cleared and the whole draft pasted at once as before. A box
+    that may hold only the command is never submitted, which would run the
+    skill without its arguments.
+
+    :param bridge_dir: Bridge directory whose temp paste file is written here.
+    :param socket_path: Absolute path to the tmux socket.
+    :param tmux_target: tmux pane target string.
+    :param payload: Encoded paste bytes of the whole draft.
+    :param command_lead: Leading ``/name `` of the draft to paste first, e.g.
+        ``"/setup-project "``; empty pastes *payload* at once.
+    :param needle: Marker for the whole draft, e.g. ``"/setup-project Triage"``.
+    :param tail_needle: End-of-draft marker from :func:`_submit_tail_needle`; the
+        arguments' wait skips it when the command alone contains it.
+    :returns: The last paste's :func:`_paste_and_await_draft` result.
+    :raises ClaudeComposerNotCleared: If a split draft that didn't show could
+        not be cleared; nothing more was pasted.
+    :raises RuntimeError: If a ``tmux`` invocation fails.
+    """
+    if command_lead:
+        lead_payload = _paste_payload_bytes(command_lead)
+        lead_seen = _paste_and_await_draft(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            payload=lead_payload,
+            needle=command_lead.strip(),
+        )[0]
+        delivery_diagnostics.record_details(command_lead_seen=lead_seen)
+        if lead_seen:
+            # A tail found in the command already showing can't tell the arguments arrived.
+            arguments_tail = tail_needle
+            if _comparable_draft_text(tail_needle) in _comparable_draft_text(command_lead):
+                arguments_tail = ""
+            arguments = _paste_and_await_draft(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                payload=payload.removeprefix(lead_payload),
+                needle=needle,
+                tail_needle=arguments_tail,
+            )
+            delivery_diagnostics.record_details(command_arguments_seen=arguments[0])
+            if arguments[0]:
+                return arguments
+        _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+    return _paste_and_await_draft(
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        payload=payload,
+        needle=needle,
+        tail_needle=tail_needle,
     )
 
 
@@ -5650,6 +6275,32 @@ def inject_interrupt(
     _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
 
 
+def inject_run_in_background(
+    bridge_dir: Path,
+    *,
+    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+) -> None:
+    """
+    Send Ctrl+B into the Claude terminal so its running tasks move to the background.
+
+    Claude Code binds Ctrl+B to ``task:background`` while a shell command or
+    sub-agent runs in the foreground, and ignores it otherwise. Omnigent's
+    tmux has no prefix key, so the pane receives a single Ctrl+B, the same
+    keystroke a person types in the terminal view.
+
+    :param bridge_dir: Bridge directory path, e.g.
+        ``/tmp/omnigent/claude-native/<digest>``.
+    :param timeout_s: Seconds to wait for ``tmux.json`` to be
+        advertised by the runner, e.g. ``1.0``.
+    :returns: None.
+    :raises RuntimeError: If the tmux target is not advertised in
+        time, or if the ``tmux send-keys`` invocation fails.
+    """
+    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    # No ``-l``: tmux must interpret ``C-b`` as the Ctrl+B key, not literal text.
+    _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "C-b")
+
+
 def kill_session(
     bridge_dir: Path,
     *,
@@ -5784,6 +6435,7 @@ def inject_slash_command(
     auto_confirm: bool = False,
     confirm_hint: str | None = None,
     ready_timeout_s: float | None = None,
+    before_input: Callable[[], None] | None = None,
 ) -> None:
     """
     Type a Claude Code slash command into the tmux pane and submit it.
@@ -5817,6 +6469,7 @@ def inject_slash_command(
         outliving the request. ``None`` waits like :func:`inject_user_message`
         — *timeout_s* as the base budget, extended while a live pane is still
         booting.
+    :param before_input: Optional guard run after readiness and before typing.
     :raises ValueError: If *command* is empty, does not start with
         ``/``, contains a newline, or *auto_confirm* is set without a
         *confirm_hint*.
@@ -5856,6 +6509,8 @@ def inject_slash_command(
             "Answer the pending Claude question or permission request before changing settings.",
             nothing_typed=True,
         )
+    if before_input is not None:
+        before_input()
     # Clear any draft the user is mid-typing; otherwise the command below
     # concatenates with their text and Enter submits
     # ``<their-draft>/effort high`` as a turn. Unlike Escape it does
@@ -7602,6 +8257,27 @@ def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
     return rules
 
 
+def _composer_frame_geometry(pane: str) -> dict[str, int]:
+    """Describe selected borders without retaining their labels or draft text."""
+    lines = pane.splitlines()
+    frame_rules = _composer_frame_rule_indices(lines)
+    geometry = {"composer_frame_rule_rows": len(frame_rules)}
+    if frame_rules:
+        geometry["composer_frame_first_rule_row"] = frame_rules[0]
+        geometry["composer_frame_last_rule_row"] = frame_rules[-1]
+    raw_rules = [
+        (row_index, rule_indent)
+        for row_index, line in enumerate(lines)
+        if (rule_indent := _box_rule_start(line)) is not None
+    ]
+    for label, (row_index, rule_indent) in zip(
+        ("last", "previous"), reversed(raw_rules[-2:]), strict=False
+    ):
+        geometry[f"composer_{label}_rule_row"] = row_index
+        geometry[f"composer_{label}_rule_indent"] = rule_indent
+    return geometry
+
+
 def _composer_box(pane: str) -> _ComposerBox | None:
     """
     Return every visible row of Claude Code's live input box, or ``None``.
@@ -7762,6 +8438,7 @@ def _clear_composer(socket_path: str, tmux_target: str, *, bridge_dir: Path) -> 
                 rows=None if box is None else box.rows,
                 framed=box is not None and box.framed,
                 rule_count=sum(1 for line in pane.splitlines() if _is_box_rule(line)),
+                frame_reader=_composer_frame_geometry,
             )
             raise ClaudeComposerNotCleared(
                 "Claude Code's input box could not be verified clear, so nothing was sent. "
@@ -7827,7 +8504,7 @@ def _detailed_transcript_view_shown(pane: str) -> bool:
     if last_rule is None:
         return False
     footer = "".join("".join(lines[last_rule + 1 :]).split()).lower()
-    return footer in {_DETAILED_TRANSCRIPT_FOOTER, _DETAILED_TRANSCRIPT_FOOTER + "verbose"}
+    return footer in _DETAILED_TRANSCRIPT_FOOTERS
 
 
 def _history_search_footer_shown(pane: str) -> bool:
@@ -8282,6 +8959,7 @@ def _wait_for_claude_prompt_ready(
                 in (
                     _DETAILED_TRANSCRIPT_SURFACE,
                     _SHELL_MODE_SURFACE,
+                    _SCROLLED_DRAFT_SURFACE,
                     "the prompt-history search",
                 )
                 or (
@@ -8292,7 +8970,7 @@ def _wait_for_claude_prompt_ready(
             and _terminal_dialog_headline(pane) is None
             and not _escape_quits_claude(pane)
         ):
-            # A panel or input mode can appear after preflight or a torn capture.
+            # A surface or restored draft can appear after preflight or a torn capture.
             surface = _restore_occupied_input(
                 socket_path,
                 tmux_target,
@@ -8635,6 +9313,7 @@ def start_tool_relay(
     *,
     bridge_dir: Path,
     tools: list[_JsonObject],
+    managed_memory_tools: frozenset[str] = frozenset(),
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
     policy_client: httpx.AsyncClient | None = None,
@@ -8657,6 +9336,7 @@ def start_tool_relay(
 
     :param bridge_dir: Bridge directory path.
     :param tools: Omnigent tool schemas to advertise.
+    :param managed_memory_tools: Enabled built-in memory tools from the resolved session spec.
     :param tool_executor: Callback used to dispatch one tool call.
     :param loop: Event loop that owns ``tool_executor``.
     :param policy_client: Runner's async httpx client for policy eval proxy.
@@ -8691,6 +9371,9 @@ def start_tool_relay(
         _execute_current_tool,
         loop,
         closed=closed,
+        memory_permission=lambda payload: _claude_memory_permission(
+            payload, relay._managed_memory_tools
+        ),
         policy_client=policy_client,
         session_id=session_id,
         bridge_dir=bridge_dir,
@@ -8700,7 +9383,7 @@ def start_tool_relay(
     relay_info: _JsonObject = {
         "url": advertised_url,
         "token": token,
-        "tools": _normalize_relay_tool_specs(tools),
+        "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
         "pid": os.getpid(),
         "updated_at": time.time(),
     }
@@ -8720,6 +9403,7 @@ def start_tool_relay(
         relay_info=relay_info,
         tool_executor=tool_executor,
         closed=closed,
+        managed_memory_tools=managed_memory_tools,
     )
     thread = threading.Thread(
         target=httpd.serve_forever,
@@ -8774,6 +9458,7 @@ def _serve_mcp(bridge_dir: Path) -> None:
     token = config.get("token")
     if not isinstance(token, str) or not token:
         raise SystemExit("bridge config missing token")
+    _startup_trace.record("configuration_read")
 
     notification_queue: queue.Queue[_JsonObject | None] = queue.Queue()
     stdout_lock = threading.Lock()
@@ -8984,12 +9669,49 @@ _POLICY_PROXY_ERROR_DETAIL_MAX = 400
 _FILE_CHANGE_OBSERVER_TIMEOUT_S = 10.0
 
 
+# Plan mode keeps its prompt: there it reaches hooks exactly like an explicit ask.
+_UNPROMPTED_MEMORY_MODES = frozenset(
+    {"default", "acceptEdits", "auto", "dontAsk", "bypassPermissions"}
+)
+
+
+def _claude_memory_permission(payload: _JsonObject, managed_tools: frozenset[str]) -> _JsonObject:
+    """Run the session's own memory tools without a default prompt, except in plan mode.
+
+    The hook's allow still yields to explicit ask and deny rules and to another hook's ask.
+    ``memory_search`` runs unprompted only in Don't Ask.
+    """
+    mode = payload.get("permission_mode")
+    if mode not in _UNPROMPTED_MEMORY_MODES or payload.get("hook_event_name") != "PreToolUse":
+        return {}
+    source = payload.get("mcp_server")
+    if not isinstance(source, dict) or source.get("name") != "omnigent":
+        return {}
+    if source.get("source") != "dynamic" and not (
+        source.get("source") == "enterprise" and managed_mcp_relay_configured()
+    ):
+        return {}
+    name = payload.get("tool_name")
+    if not isinstance(name, str) or not name.startswith("mcp__omnigent__"):
+        return {}
+    tool = name.removeprefix("mcp__omnigent__")
+    unprompted = (
+        UNPROMPTED_MEMORY_TOOLS | MEMORY_READ_TOOL_NAMES
+        if mode == "dontAsk"
+        else UNPROMPTED_MEMORY_TOOLS
+    )
+    if tool not in managed_tools or tool not in unprompted:
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+
+
 def _tool_relay_handler_factory(
     token: str,
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
     *,
     closed: threading.Event | None = None,
+    memory_permission: Callable[[_JsonObject], _JsonObject] | None = None,
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     bridge_dir: Path | None = None,
@@ -9036,6 +9758,7 @@ def _tool_relay_handler_factory(
                 "/tool",
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
+                "/hook/claude/memory-permission",
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
@@ -9048,6 +9771,11 @@ def _tool_relay_handler_factory(
             payload = self._read_json_body()
             if payload is None:
                 self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if self.path == "/hook/claude/memory-permission":
+                self._send_json(
+                    memory_permission(payload) if memory_permission is not None else {}
+                )
                 return
             if self.path == "/hook/observe-tool":
                 from omnigent.runner.pr_observer import observe_hook
@@ -9164,24 +9892,39 @@ def _tool_relay_handler_factory(
             The hook subprocess is a bare curl: this endpoint does the
             payload→EvaluationRequest transform, the upstream evaluate
             call, and the EvaluationResponse→hook-output transform, so the
-            blocking hook path pays no interpreter spawn. Responses are
-            always 200; enforcement failures are expressed as fail-closed
-            hook output.
+            blocking hook path pays no interpreter spawn. Enforcement failures
+            are expressed as fail-closed hook output.
             """
             # Heavy policy imports stay off this module's import path (hook
             # subprocesses import it); the relay runs inside the runner
             # process where these modules are already loaded.
-            import httpx
 
             from omnigent.native.native_policy_hook import (
+                _EVALUATE_POLICY_HELD_POLL_FLOOR_S,
                 _EVALUATE_POLICY_RETRY_BUDGET_S,
                 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
                 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                _HELD_POLL_SEVER_ERRORS,
+                _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
                 hook_payload_to_evaluation_request,
+                policy_hook_deadline,
             )
 
+            active_session_id = (
+                read_active_session_id(bridge_dir) if bridge_dir is not None else None
+            )
+            if active_session_id not in (None, session_id):
+                _logger.info(
+                    "Claude relay refused evaluate-policy for a previous session: "
+                    "relay_session=%s active_session=%s",
+                    session_id,
+                    active_session_id,
+                    extra={"session_id": session_id},
+                )
+                self.send_error(HTTPStatus.CONFLICT)
+                return
             raw_event = payload.get("hook_event_name")
             hook_event = raw_event if isinstance(raw_event, str) else ""
             if policy_client is None or session_id is None:
@@ -9218,40 +9961,79 @@ def _tool_relay_handler_factory(
             verdict: object = None
             last_error: str | None = None
             attempts = 0
-            non_connect_failures = 0
+            from omnigent.util.http_retry import (
+                bounded_retry_after_seconds,
+                jittered_retry_delay,
+            )
+
+            absolute_deadline = policy_hook_deadline(
+                _CLAUDE_POLICY_HOOK_TIMEOUT_S,
+                self.headers.get("X-Omnigent-Policy-Started-At"),
+            )
             deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
-            retry_delay = 0.4
-            while non_connect_failures < 3:
-                if attempts:
-                    time.sleep(retry_delay)
+            while True:
+                remaining = absolute_deadline - time.monotonic()
+                if remaining <= 0:
+                    last_error = "hook deadline exhausted"
+                    break
                 attempts += 1
-                retry_delay = 0.4
+                attempt_started = time.monotonic()
+                held_poll_severed = False
+                retry_delay = backoff_s
                 future = asyncio.run_coroutine_threadsafe(
                     policy_client.post(url, json=request_body), loop
                 )
                 try:
-                    resp = future.result(timeout=86400.0)
+                    resp = future.result(timeout=remaining)
                 except Exception as exc:  # noqa: BLE001 — shaped fail-closed below
                     last_error = str(exc).strip() or type(exc).__name__
-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                        # Resolver failures can outlast three quick attempts.
-                        if time.monotonic() + backoff_s >= deadline:
-                            break
-                        retry_delay = backoff_s
-                        backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
-                    else:
-                        non_connect_failures += 1
-                    continue
-                if resp.status_code != HTTPStatus.OK:
+                    held_poll_severed = (
+                        isinstance(exc, _HELD_POLL_SEVER_ERRORS)
+                        and time.monotonic() - attempt_started
+                        >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+                    )
+                    if not isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
+                        break
+                else:
+                    if time.monotonic() >= absolute_deadline:
+                        last_error = "hook deadline exhausted"
+                        break
+                    if resp.status_code == HTTPStatus.OK:
+                        try:
+                            verdict = json.loads(resp.content)
+                        except (ValueError, TypeError):
+                            last_error = "malformed EvaluationResponse body"
+                        break
                     last_error = f"server returned HTTP {resp.status_code}"
-                    non_connect_failures += 1
+                    if resp.status_code == 429:
+                        retry_delay = bounded_retry_after_seconds(
+                            resp,
+                            fallback=backoff_s,
+                            max_delay=_EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                        )
+                    elif resp.status_code < 500 and resp.status_code != 499:
+                        break
+                    # A slow HTTP error alone does not establish a healthy held poll.
+                finally:
+                    # Cancelling the upstream HTTP coroutine closes its held connection.
+                    future.cancel()
+                if held_poll_severed:
+                    deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
+                    backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
                     continue
-                try:
-                    verdict = json.loads(resp.content)
-                except (ValueError, TypeError):
-                    last_error = "malformed EvaluationResponse body"
-                break
+                retry_delay = (
+                    jittered_retry_delay(
+                        None,
+                        backoff=retry_delay,
+                        max_delay=_EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                    )
+                    or backoff_s
+                )
+                if time.monotonic() + retry_delay >= min(deadline, absolute_deadline):
+                    break
+                time.sleep(retry_delay)
+                backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
             if not isinstance(verdict, dict) or not verdict.get("result"):
                 _logger.warning(
                     "policy_eval_relay_failure: session=%s hook_event=%s "
@@ -9376,7 +10158,10 @@ def _tool_relay_handler_factory(
                 length = int(length_raw)
             except ValueError:
                 return None
-            if self.path == "/hook/observe-tool" and not 0 <= length <= 1_048_576:
+            if (
+                self.path in ("/hook/observe-tool", "/hook/claude/memory-permission")
+                and not 0 <= length <= 1_048_576
+            ):
                 return None
             try:
                 payload = json.loads(self.rfile.read(length) or b"{}")
@@ -9401,6 +10186,22 @@ def _tool_relay_handler_factory(
     return _ToolRelayHandler
 
 
+def _shell_timeout_s(name: str, arguments: _JsonObject) -> float | None:
+    """
+    Return the timeout a ``sys_os_shell`` call sets for its own command.
+
+    :param name: Relayed tool name, e.g. ``"sys_os_shell"``.
+    :param arguments: Decoded tool arguments, e.g. ``{"command": "make", "timeout": 900}``.
+    :returns: The ``timeout`` argument in seconds, clamped to ``0`` through
+        ``_TOOL_CALL_MAX_TIMEOUT_S``, or ``None`` when the call sets none.
+    """
+    timeout = arguments.get("timeout") if name == "sys_os_shell" else None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return None
+    # Clamp before converting: a JSON integer can be too large for a float.
+    return float(min(max(timeout, 0), _TOOL_CALL_MAX_TIMEOUT_S))
+
+
 def _run_relay_tool(
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
@@ -9420,7 +10221,11 @@ def _run_relay_tool(
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
     :returns: MCP tool-call response.
     """
-    deadline = ToolCallDeadline(_TOOL_CALL_TIMEOUT_S)
+    deadline = ToolCallDeadline(
+        _TOOL_CALL_TIMEOUT_S, margin=_TOOL_CALL_TIMEOUT_MARGIN_S, limit=_TOOL_CALL_MAX_TIMEOUT_S
+    )
+    if (shell_timeout := _shell_timeout_s(name, arguments)) is not None:
+        deadline.cover(shell_timeout)
 
     async def execute() -> object:
         with bind_tool_call_deadline(deadline):
@@ -9432,7 +10237,7 @@ def _run_relay_tool(
             remaining = deadline.remaining()
             if remaining <= 0:
                 return _mcp_error(
-                    f"Omnigent tool dispatch timed out after {_TOOL_CALL_TIMEOUT_S:g}s "
+                    f"Omnigent tool dispatch timed out after {deadline.seconds:g}s "
                     "of active work (approval waiting excluded). Cancellation requested; "
                     "completion is unknown. Check the affected state before retrying."
                 )
@@ -9563,11 +10368,13 @@ def _stdio_jsonrpc_loop(
             continue
         if request_id is None or not isinstance(method, str):
             continue
+        if method == "tools/list":
+            _startup_trace.record("tools_list_received")
         if request_slots.acquire(blocking=False):
             cancelled = threading.Event()
             with pending_lock:
                 pending_calls[json.dumps(request_id)] = cancelled
-            request_thread = threading.Thread(
+            request_thread = _McpRequestThread(
                 target=dispatch,
                 args=(
                     request_id,
@@ -9742,9 +10549,13 @@ def _handle_and_write_mcp_request(
         else None
     )
     heartbeat = _McpProgressHeartbeat(progress_token, stdout_lock, framed=framed)
+    if method == "initialize":
+        _startup_trace.record("initialize_received")
     try:
         with heartbeat:
             result = _handle_mcp_request(method, params, bridge_dir)
+        if method == "tools/list":
+            _startup_trace.record("tools_list_handler_returned")
         response: _JsonObject = {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -9758,6 +10569,11 @@ def _handle_and_write_mcp_request(
         }
     try:
         _write_jsonrpc(response, stdout_lock, framed=framed)
+        if "result" in response:
+            if method == "initialize":
+                _startup_trace.record("initialize_answered")
+            elif method == "tools/list":
+                _startup_trace.record("tools_list_served")
     finally:
         request_slots.release()
 
@@ -9826,11 +10642,46 @@ def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
     name = tool_spec.get("name")
     description = tool_spec.get("description")
     parameters = tool_spec.get("parameters")
-    return {
+    descriptor: _JsonObject = {
         "name": name if isinstance(name, str) else "",
         "description": description if isinstance(description, str) else "",
         "inputSchema": parameters if isinstance(parameters, dict) else _empty_object_schema(),
     }
+    if (
+        isinstance(name, str)
+        and name in MEMORY_READ_TOOL_NAMES
+        and tool_spec.get("annotations") == {"readOnlyHint": True}
+    ):
+        descriptor["annotations"] = {"readOnlyHint": True}
+    return descriptor
+
+
+def _warn_lost_connection(
+    bridge_dir: Path, missing_path: Path, session_id: str | None = None
+) -> None:
+    """Warn once per folder, retaining the most recent 256 folders in memory."""
+    try:
+        if (bridge_dir / _CONFIG_FILE).is_file():
+            return
+    except OSError:
+        return
+    with _connection_warning_lock:
+        if bridge_dir in _connection_warning_folders:
+            return
+        if len(_connection_warning_folders) >= 256:
+            del _connection_warning_folders[next(iter(_connection_warning_folders))]
+        _connection_warning_folders[bridge_dir] = None
+    _logger.warning(
+        "%s session=%s missing=%s",
+        _LOST_CONNECTION_MESSAGE,
+        session_id or bridge_dir.name,
+        missing_path,
+    )
+
+
+def warn_if_connection_files_missing(bridge_dir: Path, session_id: str) -> None:
+    """Diagnose lost bridge config without mistaking relay startup for file loss."""
+    _warn_lost_connection(bridge_dir, bridge_dir / _CONFIG_FILE, session_id)
 
 
 def _call_mcp_tool(
@@ -9851,6 +10702,9 @@ def _call_mcp_tool(
     name = params.get("name")
     arguments = params.get("arguments")
     if not isinstance(name, str) or name not in _read_relay_tool_names(bridge_dir):
+        relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+        if not isinstance(relay.get("token"), str) or not isinstance(relay.get("url"), str):
+            return _mcp_error(_LOST_CONNECTION_MESSAGE)
         return _mcp_error(f"unknown tool: {name!r}")
     if not isinstance(arguments, dict):
         arguments = {}
@@ -9883,6 +10737,8 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
         relay files return an empty list.
     """
     relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+    if not relay:
+        _warn_lost_connection(bridge_dir, bridge_dir / _TOOL_RELAY_FILE)
     raw_tools = relay.get("tools") if isinstance(relay, dict) else None
     if not isinstance(raw_tools, list):
         return []
@@ -9907,7 +10763,7 @@ def _call_relay_tool(
     token = relay.get("token")
     url = relay.get("url")
     if not isinstance(token, str) or not isinstance(url, str):
-        return _mcp_error("active Omnigent tool relay is missing url/token")
+        return _mcp_error(_LOST_CONNECTION_MESSAGE)
     payload = json.dumps({"name": name, "arguments": arguments}).encode("utf-8")
     req = request.Request(
         f"{url}/tool",
@@ -9918,11 +10774,20 @@ def _call_relay_tool(
             "Content-Type": "application/json",
         },
     )
+    first_connection = False
     try:
         cancelled = _MCP_CALL_CANCEL_EVENT.get()
         if cancelled is not None and cancelled.is_set():
             return _mcp_error("Omnigent tool call cancelled before dispatch")
+        first_connection = _startup_trace.record("relay_connection_attempt")
         with request.urlopen(req, timeout=_TOOL_RELAY_POST_TIMEOUT_S) as resp:
+            if first_connection:
+                _startup_trace.record(
+                    "relay_connection_failed"
+                    if resp.status >= 400
+                    else "relay_connection_succeeded"
+                )
+                first_connection = False
             if resp.status >= 400:
                 return _mcp_error(f"tool relay POST failed with HTTP {resp.status}")
             if resp.headers.get("X-Omnigent-Relay-Heartbeat") == "1":
@@ -9947,6 +10812,8 @@ def _call_relay_tool(
     # through ``_call_mcp_tool`` → ``_stdio_jsonrpc_loop`` and kill the MCP
     # server.
     except OSError as exc:
+        if first_connection:
+            _startup_trace.record("relay_connection_failed")
         detail = str(exc).strip() or type(exc).__name__
         return _mcp_error(
             f"failed to call Omnigent tool relay: {detail}. Completion is unknown; "
@@ -9977,7 +10844,9 @@ def _mcp_error(message: str) -> _JsonObject:
     return {"content": [{"type": "text", "text": json.dumps({"error": message})}], "isError": True}
 
 
-def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
+def _normalize_relay_tool_specs(
+    tools: list[_JsonObject], managed_memory_tools: frozenset[str] = frozenset()
+) -> list[_JsonObject]:
     """
     Normalize active-turn tool schemas before advertising them.
 
@@ -9992,15 +10861,14 @@ def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
             continue
         description = tool.get("description")
         parameters = tool.get("parameters")
-        normalized.append(
-            {
-                "name": name,
-                "description": description if isinstance(description, str) else "",
-                "parameters": (
-                    parameters if isinstance(parameters, dict) else _empty_object_schema()
-                ),
-            }
-        )
+        spec: _JsonObject = {
+            "name": name,
+            "description": description if isinstance(description, str) else "",
+            "parameters": parameters if isinstance(parameters, dict) else _empty_object_schema(),
+        }
+        if name in managed_memory_tools and name in MEMORY_READ_TOOL_NAMES:
+            spec["annotations"] = {"readOnlyHint": True}
+        normalized.append(spec)
     return normalized
 
 
@@ -11089,6 +11957,23 @@ def _escape_unsupported_slash_command(content: str) -> str:
     return _escape_slash_command_text(content)
 
 
+def is_passthrough_slash_command(content: str) -> bool:
+    """
+    Return whether the bridge hands *content* to Claude Code as a slash command.
+
+    That's an allowed built-in, or an unknown name that may be a skill (``/btw``
+    included). Known-dropped commands are escaped to plain text instead.
+
+    :param content: User text from the Omnigent web UI.
+    :returns: ``True`` when :func:`_escape_unsupported_slash_command` keeps it verbatim.
+    """
+    name = _first_slash_command_name(content)
+    return name is not None and (
+        name in _CLAUDE_NATIVE_ALLOWED_USER_SLASH_COMMANDS
+        or name not in _CLAUDE_CLI_DROPPED_COMMANDS
+    )
+
+
 def is_auth_slash_command(content: str) -> bool:
     """
     Return whether *content* is Claude Code's ``/login`` or ``/logout``.
@@ -11130,6 +12015,29 @@ def _passthrough_slash_command_name(content: str) -> str | None:
     if name in _CLAUDE_CLI_DROPPED_COMMANDS:
         return None
     return name
+
+
+def _skill_command_paste_parts(text: str) -> tuple[str, str] | None:
+    r"""
+    Split a guessed skill command into its ``/name `` and its arguments, pasted separately.
+
+    Claude Code collapses a paste with three or more line breaks, or a long
+    one, into a ``[Pasted text #N]`` placeholder, then sends the whole draft
+    as plain text and the skill never runs. Pasted after the typed command,
+    only the arguments collapse.
+
+    :param text: Text about to be pasted, e.g. ``"/setup-project Triage\nescalations"``.
+    :returns: ``("/setup-project ", "Triage\nescalations")``, the whitespace
+        after the name becoming one space; ``None`` when *text* is not a
+        guessed skill command (see :func:`_passthrough_slash_command_name`)
+        with arguments.
+    """
+    match = re.match(r"(/\S+)\s+(\S.*)", text, re.DOTALL)
+    if match is None or _passthrough_slash_command_name(text) is None:
+        return None
+    if not _submit_needle(match.group(2)):
+        return None
+    return f"{match.group(1)} ", match.group(2)
 
 
 @dataclass(frozen=True)
@@ -11355,6 +12263,51 @@ def _subagent_handback_id(origin: object) -> str | None:
         return None
     task_id = origin.get("senderTaskId")
     return task_id if isinstance(task_id, str) and task_id else None
+
+
+# Claude's transcript timestamps have millisecond resolution.
+TRANSCRIPT_TIMESTAMP_RESOLUTION_S = 0.001
+
+
+def stop_hook_feedback_cancels(feedback_at: float, stopped_at: float | None) -> bool:
+    """
+    Whether Stop hook feedback answers the Stop edge recorded at ``stopped_at``.
+
+    Claude writes the feedback only after every Stop hook, Omnigent's included,
+    has exited, so it follows its own Stop edge. Older feedback, e.g. history
+    copied into a new transcript, belongs to an earlier Stop.
+
+    :param feedback_at: Unix time of the feedback prompt.
+    :param stopped_at: Unix time of the settle's Stop edge, ``None`` if unknown.
+    :returns: ``True`` when the settle must be cancelled. An unknown edge, e.g. a
+        settle persisted before Stop times were recorded, keeps its settle:
+        dropping it would fold the next scheduled wake into the previous turn.
+    """
+    return stopped_at is not None and feedback_at + TRANSCRIPT_TIMESTAMP_RESOLUTION_S > stopped_at
+
+
+def _stop_hook_feedback_at(entry: _JsonObject) -> float | None:
+    """
+    Time of the prompt Claude feeds back when a Stop hook blocks the stop.
+
+    Written for exit code 2 and ``{"decision": "block"}`` alike, but not for a
+    non-blocking hook error, which only lands in ``stop_hook_summary.hookErrors``.
+
+    :param entry: Decoded Claude transcript record.
+    :returns: The record's Unix time, or ``None`` for any other record. Without
+        a timestamp the record cannot be ordered against Stop edges, so it is
+        ignored as well.
+    """
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    is_feedback = (
+        entry.get("type") == "user"
+        and entry.get("isMeta") is True
+        and entry.get("isSidechain") is not True
+        and isinstance(content, str)
+        and content.startswith("Stop hook feedback:\n")
+    )
+    return _transcript_timestamp(entry.get("timestamp")) if is_feedback else None
 
 
 def _is_task_completion_text(text: str) -> bool:

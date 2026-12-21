@@ -510,12 +510,16 @@ function MonacoCodeEditorInner({
       fontWeight: String(font.weight),
       automaticLayout: true,
       renderLineHighlight: canEdit ? "line" : "none",
+      // No language service here, so occurrences are plain text matches: noise, not references.
+      occurrencesHighlight: "off",
       // Read-only buffers still allow selection + copy; just hide the caret.
       cursorStyle: canEdit ? "line" : "underline-thin",
       // Toggling only updates options on the live editor, so edits and cursor survive.
       wordWrap: wrapLines ? "on" : "off",
+      // In Markdown prose, word suggestions can take an Enter meant to start a new line.
+      ...(lang === "markdown" ? { wordBasedSuggestions: "off" as const } : {}),
     };
-  }, [canEdit, wrapLines]);
+  }, [canEdit, wrapLines, lang]);
 
   // Apply live code-font changes to the mounted editor. Monaco is a fixed-pixel
   // widget with no CSS-variable path like the chrome font, so the new

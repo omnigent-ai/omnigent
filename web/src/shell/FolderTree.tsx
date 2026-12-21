@@ -113,51 +113,57 @@ function compareTreeNodes(sort: ChangedSort) {
   };
 }
 
-function buildTree(files: WorkspaceFile[], sort: ChangedSort = "alpha"): TreeNode[] {
+export function buildTree(files: WorkspaceFile[], sort: ChangedSort = "alpha"): TreeNode[] {
   const root: DirNode = { type: "dir", name: "", path: "", children: [] };
+  // Overlaid listings can contain a file and a directory with the same name.
+  const directoryIndexes = new Map<DirNode, Map<string, DirNode>>();
+  function directoriesIn(parent: DirNode): Map<string, DirNode> {
+    let directories = directoryIndexes.get(parent);
+    if (!directories) {
+      directories = new Map();
+      directoryIndexes.set(parent, directories);
+    }
+    return directories;
+  }
 
   for (const file of files) {
     const parts = file.path.split("/");
     let node = root;
 
+    for (let i = 0; i < parts.length - 1; i++) {
+      const part = parts[i];
+      const directories = directoriesIn(node);
+      let dir = directories.get(part);
+      if (!dir) {
+        dir = { type: "dir", name: part, path: parts.slice(0, i + 1).join("/"), children: [] };
+        directories.set(part, dir);
+        node.children.push(dir);
+      }
+      node = dir;
+    }
+
     if (file.type === "directory") {
       // Explicit directory entry — create a lazy DirNode whose children will
       // be fetched on demand when the user expands it.
-      for (let i = 0; i < parts.length - 1; i++) {
-        const part = parts[i];
-        let dir = node.children.find((c): c is DirNode => c.type === "dir" && c.name === part);
-        if (!dir) {
-          dir = { type: "dir", name: part, path: parts.slice(0, i + 1).join("/"), children: [] };
-          node.children.push(dir);
-        }
-        node = dir;
-      }
       const lastName = parts[parts.length - 1];
+      const directories = directoriesIn(node);
       // Avoid adding a duplicate if a non-lazy DirNode already exists (e.g.
       // created while processing a nested file entry).
-      if (!node.children.find((c) => c.type === "dir" && c.name === lastName)) {
-        node.children.push({
+      if (!directories.has(lastName)) {
+        const dir: DirNode = {
           type: "dir",
           name: lastName,
           path: file.path,
           children: [],
           modifiedAt: file.modified_at,
           lazy: true,
-        });
+        };
+        directories.set(lastName, dir);
+        node.children.push(dir);
       }
       continue;
     }
 
-    // File entry — build intermediate DirNodes from path segments.
-    for (let i = 0; i < parts.length - 1; i++) {
-      const part = parts[i];
-      let dir = node.children.find((c): c is DirNode => c.type === "dir" && c.name === part);
-      if (!dir) {
-        dir = { type: "dir", name: part, path: parts.slice(0, i + 1).join("/"), children: [] };
-        node.children.push(dir);
-      }
-      node = dir;
-    }
     node.children.push({ type: "file", name: parts[parts.length - 1], file });
   }
 

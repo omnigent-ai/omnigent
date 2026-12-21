@@ -32,8 +32,8 @@ from omnigent.host.workspace_git.runner import GitError, start_owned_process, tr
 from omnigent.host.workspace_git.working_copy import list_working_copy_changes
 from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.runner.environment_filesystem import (
-    _lstat_beneath,
     _validate_path,
+    lstat_beneath,
     read_regular_file_beneath,
 )
 from omnigent.workspace_content_search import literal_glob
@@ -80,10 +80,17 @@ def _parent(path: str) -> str:
     return path.rsplit("/", 1)[0] if "/" in path else ""
 
 
-def ordered_directories(directories: Sequence[str], earlier: Sequence[str]) -> list[str]:
-    """Keep ``directories`` in order, without the root or any at or beneath an earlier one."""
+def ordered_directories(
+    directories: Sequence[str], earlier: Sequence[str], *, limit: int | None = None
+) -> list[str]:
+    """Keep directories in order, without the root or any at or beneath an earlier one.
+
+    Stop after ``limit`` kept directories, when given.
+    """
     kept: list[str] = []
     for directory in directories:
+        if limit is not None and len(kept) >= limit:
+            break
         if directory and not any(beneath(directory, listed) for listed in [*earlier, *kept]):
             kept.append(directory)
     return kept
@@ -103,7 +110,7 @@ def weighted_change_directories(changes: Sequence[tuple[str, int]]) -> list[str]
         if parent:
             weights[parent] = weights.get(parent, 0) + lines + 1
     ordered = sorted(weights, key=lambda directory: (-weights[directory], directory))
-    return ordered_directories(ordered, [])[:MAX_CHANGED_DIRECTORIES]
+    return ordered_directories(ordered, [], limit=MAX_CHANGED_DIRECTORIES)
 
 
 async def _changed_directories(root: Path, kind: ComparisonKind) -> list[str] | None:
@@ -253,7 +260,7 @@ def _text_files(root: Path, paths: Sequence[str]) -> list[str]:
 
 
 def _real_directory(root: Path, path: str) -> bool:
-    found = _lstat_beneath(root, path)
+    found = lstat_beneath(root, path)
     return found is not None and stat.S_ISDIR(found.st_mode)
 
 

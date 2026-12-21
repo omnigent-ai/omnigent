@@ -319,7 +319,7 @@ main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
 .sugg .actions { margin-top: auto; padding-top: 6px; }
 .group-title { margin: 22px 0 10px; font-size: 13px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.05em; }
 .stepper { display: flex; gap: 0; margin: 12px 0 16px; }
-.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--muted); font-size: 13px; }
+.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--text-2); font-size: 13px; }
 .step.done { border-color: var(--accent); color: var(--text-2); }
 .step.current { border-color: var(--accent); color: var(--text); font-weight: 600; }
 .step.failed { border-color: var(--crit); color: var(--crit-ink); font-weight: 600; }
@@ -624,7 +624,7 @@ const PAGE_SCRIPT = `
     }, { intervalMs: POLL_INTERVAL_MS[name], limit: 100, walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS });
   });
 
-  const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
+  const { act, openAction, lastTracked, latestAction, reconcileUnresolved } = createActionTools({
     client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview, hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
     retryBlockedReason: preStartRetryBlock,
@@ -643,6 +643,15 @@ const PAGE_SCRIPT = `
   function samePreStartBinding(key, binding, w) {
     return sameRecordBinding(binding, w, key === "eval" ? null : w && w.value.plan ? w.value.plan.revision ?? null : null);
   }
+  // A pre-start request's error applies only while the watch is still at a stage that request acts on.
+  // An unresolved request keeps its error, because its retry may still be needed.
+  const PRE_START_STAGES = { eval: ["new", "not_feasible", "evaluating"], rev: ["planned"], go: ["planned"] };
+  function clearStalePreStartErrors(w) {
+    const stage = w ? w.value.stage : null;
+    for (const key of Object.keys(PRE_START_STAGES)) {
+      if (errs.has(key) && !unresolved.has(key) && !PRE_START_STAGES[key].includes(stage)) errs.delete(key);
+    }
+  }
   function invalidatePreStartRetries(watches) {
     const current = newestWatch(watches);
     for (const key of ["eval", "rev", "go"]) {
@@ -657,7 +666,8 @@ const PAGE_SCRIPT = `
     const original = binding || (errs.get(key) && errs.get(key).binding);
     if (original && !samePreStartBinding(key, original, w)) return "This request belongs to a different target or plan.";
     if (w && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== w.id) return "This request belongs to a different target.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
+    if (key === "eval" && w && w.value.stage === "evaluating" && !checkStopped(w)) return "The check is still running, or its status is not known yet.";
     const evaluationRecovery = key === "eval" && unresolved.has(key) && w && w.value.stage === "planned";
     if (!w || (!allowed.includes(w.value.stage) && !evaluationRecovery)) return "The watch has moved past this step.";
     const names = { eval: "evaluate_watch", rev: "revise_plan", go: "start_watch" };
@@ -731,6 +741,7 @@ const PAGE_SCRIPT = `
   function errLine(key) {
     const e = errs.get(key);
     if (!e) return null;
+    if (e.neutral) return h("p", { class: "sub small-text", role: "status" }, e.message);
     const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
     return h("p", { class: "error", role: "alert" }, e.message + " ",
       e.retry ? h("button", { type: "button", class: "link", disabled: !!blocked, onclick: () => e.retry() }, "Retry") : null,
@@ -770,7 +781,7 @@ const PAGE_SCRIPT = `
     }
     const ok = a.status === "done";
     return h("div", { class: "stack" },
-      h("div", { class: "row small-text " + (ok ? "sub" : "error") }, ok ? "✓ Finished" : "Ended: " + a.status.replace(/_/g, " ")),
+      h("div", { class: "row small-text " + (ok ? "sub" : "error") }, ok ? "✓ Finished" : actionEndedText(a)),
       a.summary ? md(a.summary, "small-text") : null);
   }
   function detailsBox(id, title, body, cls) {
@@ -789,21 +800,21 @@ const PAGE_SCRIPT = `
   function theWatch() { return newestWatch(store.watches); }
   const mine = (coll, w) => [...store[coll].values()].filter((d) => w && d.value.watch_id === w.id);
   const primaryOf = (w) => mine("series", w)[0] || null;
+  // A waiting task's session asks the person; Answer shows that session's own question there.
+  const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
   // A task of an already-triaged change is retired: never waiting, so never offered to answer.
   const changeTriaged = (t) => {
     const ch = t.value.change_id && store.changes.get(t.value.change_id);
     return !!ch && ["ignored", "dismissed"].includes(ch.value.status);
   };
   const waiting = (t) =>
-    !changeTriaged(t) && NEEDS.includes(t.value.status);
+    !changeTriaged(t) && pendingInput.taskWaits(t, NEEDS.includes(t.value.status));
   // A change with tasks that still wait cannot be triaged from under them.
   const linkedWaiting = (changeId) =>
     mine("tasks", theWatch()).filter(
       (t) => t.value.change_id === changeId && waiting(t),
     );
   const waitingTasks = (w) => mine("tasks", w).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
-  // A waiting task's session asks the person; Answer shows that session's own question there.
-  const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
     getTasks: (w) => mine("tasks", w), getRelated: (t) => t.value.change_id && store.changes.get(t.value.change_id),
     waiting, rel, openSessionBtn, detailsBox, pending: pendingInput,
@@ -815,6 +826,19 @@ const PAGE_SCRIPT = `
     return null;
   }
   const planWaiting = (w) => !!w && w.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev") && unresolved.size === 0;
+  // Both edges count as inside. Safe integers are exact in binary, so they are compared as they are.
+  // Fractions such as 1.5 ± 0.3 are a few ulps off, so they get an allowance of a few ulps of the
+  // largest operand; operands near overflow are halved first, so the difference cannot overflow.
+  const withinBand = (value, center, half) => {
+    if ([value, center, half].every(Number.isSafeInteger)) return Math.abs(value - center) <= half;
+    const largest = Math.max(Math.abs(value), Math.abs(center), Math.abs(half));
+    const slack = 2 * Number.EPSILON * largest;
+    return largest < Number.MAX_VALUE / 4
+      ? Math.abs(value - center) <= half + slack
+      : Math.abs(value / 2 - center / 2) <= half / 2 + slack / 2;
+  };
+  // The finite edges of the band: an edge that overflows is not drawn or listed.
+  const bandEdgesOf = (st) => (isNum(st.target) && isNum(st.tolerance) ? [st.target - st.tolerance, st.target + st.tolerance] : []).filter(isNum);
   function stats(w) {
     const s = primaryOf(w);
     const metric = (w && w.value.metric) || {};
@@ -827,7 +851,7 @@ const PAGE_SCRIPT = `
     const latest = pts.length ? pts[pts.length - 1].value : null;
     const previous = pts.length > 1 ? pts[pts.length - 2].value : null;
     let inBand = null;
-    if (isNum(latest) && isNum(target)) inBand = !isNum(tolerance) || Math.abs(latest - target) <= tolerance;
+    if (isNum(latest) && isNum(target)) inBand = !isNum(tolerance) || withinBand(latest, target, tolerance);
     return { series: s, dir, unit, pts, target, tolerance, latest, previous, inBand, name: v.name || metric.name || "Metric" };
   }
   function openChanges(w) {
@@ -871,6 +895,7 @@ const PAGE_SCRIPT = `
     if (!ui.demo && !loaded.__first) content = [h("p", { class: "muted" }, h("span", { class: "spinner" }), " Loading…")];
     else {
       const w = theWatch();
+      if (!ui.demo) clearStalePreStartErrors(w);
       content = [ui.demo ? demoBanner() : null, w ? renderWatch(w) : renderPick()];
     }
     main.replaceChildren();
@@ -1021,7 +1046,7 @@ const PAGE_SCRIPT = `
           v.updated_at ? h("span", { class: "muted small-text" }, "· updated " + rel(v.updated_at)) : null),
         h("h2", { style: "margin-top:6px" }, v.title),
         v.description ? md(v.description, "sub") : null),
-      stepper(v.stage),
+      running ? null : stepper(v.stage),
       running ? renderWatching(w) : renderPre(w),
     ];
   }
@@ -1109,12 +1134,43 @@ const PAGE_SCRIPT = `
       }
     });
   }
+  // An action's target: the one watch record, or none recorded in its request.
+  const forWatch = (w) => (a) => !a.params || !a.params.watch_id || a.params.watch_id === w.id;
+  // Stopped only when this page's newest check has finished AND a read of the watch started after
+  // that finish still shows it evaluating. A verdict saved meanwhile is loaded and shown instead.
+  const stopChecks = new Map();
+  function checkStopped(w) {
+    const last = latestAction(["evaluate_watch"], forWatch(w));
+    if (!last || OPEN.includes(last.status)) return false;
+    const key = w.id + ":" + last.id;
+    if (!stopChecks.has(key)) {
+      stopChecks.set(key, "pending");
+      cols.watches.get(w.id).then((fresh) => {
+        if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
+        else { stopChecks.set(key, "moved"); if (fresh) setLocal("watches", fresh); }
+        scheduleRender();
+      }, () => { stopChecks.delete(key); setTimeout(scheduleRender, 1000); });
+    }
+    return stopChecks.get(key) === "stopped";
+  }
+  // A completed check without a verdict can be requested again.
+  function checkStalledCard(w) {
+    const ctxId = "ctx-eval";
+    const again = () => act("eval", "evaluate_watch", (drafts[ctxId] || "").trim() ? { watch_id: w.id, context: drafts[ctxId].trim() } : { watch_id: w.id }, undefined, undefined, false, preStartBinding("eval", w));
+    return h("div", { class: "card stack attn-soft" },
+      h("h3", {}, "The check did not finish"),
+      h("p", { class: "sub small-text" }, "No check is running, and this KPI has no verdict yet. Check again, with anything the agent missed."),
+      field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, queries, connections (optional)", "data-omnigent-requires": "action" }),
+      h("div", { class: "row" },
+        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Check again")),
+      errLine("reset"));
+  }
   function renderPre(w) {
     const v = w.value, out = [];
     const working = workingAction();
-    const last = lastTracked("evaluate_watch", "revise_plan", "start_watch");
+    // The newest outcome, from the ledger too, so a failure stays visible after a reload.
+    const last = latestAction(["evaluate_watch", "revise_plan", "start_watch"], forWatch(w));
     if (working) out.push(h("div", { class: "card" }, actionStatus(working[0], { open: working[1] })));
-    else if (v.stage === "evaluating") out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is checking this KPI…"));
     else if (last && last.status !== "done") out.push(h("div", { class: "card" }, actionStatus(last)));
     out.push(errLine("eval"), errLine("rev"), errLine("go"));
     out.push(mine("tasks", w).filter((t) => !waiting(t)).map((t) => [errLine("resp:" + t.id), errLine("resp:" + t.id + ":a")]));
@@ -1132,6 +1188,11 @@ const PAGE_SCRIPT = `
           h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: go }, busy.has("eval") ? "Requesting…" : "Check workability"),
           changeTargetControl(w)),
         errLine("reset")));
+    }
+    // A receipt that is still unresolved may mean the agent is checking, so only a settled stop is stalled.
+    if (v.stage === "evaluating" && !working) {
+      if (!unresolved.size && !busy.has("eval") && checkStopped(w)) out.push(checkStalledCard(w));
+      else out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is checking this KPI…"));
     }
     out.push(evidenceCard(v));
 
@@ -1247,7 +1308,6 @@ const PAGE_SCRIPT = `
         h("span", { class: "sub small-text" }, "Latest " + fmt(st.latest, st.unit)),
         h("button", { type: "button", class: "small", "aria-pressed": ui.open[tableKey] ? "true" : "false", onclick: () => { ui.open[tableKey] = !ui.open[tableKey]; scheduleRender(); } }, ui.open[tableKey] ? "Chart" : "Table")));
     if (!st.pts.length) return h("div", Object.assign({ class: "card" }, refAttrs("series", s, st.name || "metric")), head, h("p", { class: "muted" }, "No passes yet."));
-    const bandEdge = isNum(st.target) && isNum(st.tolerance) ? (st.dir === "higher" ? st.target - st.tolerance : st.target + st.tolerance) : null;
     let body;
     if (ui.open[tableKey]) body = pointsTable(st, w);
     else {
@@ -1256,7 +1316,7 @@ const PAGE_SCRIPT = `
         h("div", { class: "legend", "aria-hidden": "true" },
           h("span", {}, swatchDot(false), "Pass"),
           isNum(st.target) ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Target (objective)") : null,
-          isNum(bandEdge) ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Threshold (band edge)") : null),
+          bandEdgesOf(st).length ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Threshold (band edge)") : null),
         h("div", { class: "chart-box", "data-chart": s.id, role: "img",
           "aria-label": st.name + ": " + st.pts.length + " passes, latest " + fmt(st.latest, st.unit) + (isNum(st.target) ? ", objective " + fmt(st.target, st.unit) : "") }),
       ];
@@ -1294,8 +1354,9 @@ const PAGE_SCRIPT = `
     const m = { l: 56, r: 74, t: 12, b: 26 };
     const pw = W - m.l - m.r, ph = H - m.t - m.b;
     const target = st.target;
-    const bandEdge = isNum(target) && isNum(st.tolerance) ? (st.dir === "higher" ? target - st.tolerance : target + st.tolerance) : null;
-    const vals = pts.map((p) => p.value).concat([target, bandEdge].filter(isNum));
+    // The plan's band is two-sided: target ± tolerance, so both edges are drawn.
+    const bandEdges = bandEdgesOf(st);
+    const vals = pts.map((p) => p.value).concat([target].concat(bandEdges).filter(isNum));
     const { lo, hi, scale } = chartHelpers.metricChartBounds(vals);
     const ticks = chartHelpers.niceTicks(lo, hi, 5).filter((t) => t >= lo && t <= hi && isNum(t * scale));
     const x = (i) => (pts.length <= 1 ? m.l + pw / 2 : m.l + (i * pw) / (pts.length - 1));
@@ -1307,9 +1368,25 @@ const PAGE_SCRIPT = `
       svg += '<text x="' + (m.l - 8) + '" y="' + (yScaled(t) + 4) + '" text-anchor="end" font-size="11" fill="var(--text-2)">' + esc(fmt(t * scale)) + "</text>";
     }
     svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) + '" y2="' + (H - m.b) + '" stroke="var(--border)" stroke-width="1"/>';
-    const refs = chartHelpers.metricChartReferences({ target: target, threshold: bandEdge });
+    const refs = chartHelpers.metricChartReferences({ target: target });
+    for (const edge of bandEdges) refs.push({ v: edge, label: "Threshold", dash: "1 3" });
     const ly = refs.map((r) => y(r.v));
-    if (ly.length === 2 && Math.abs(ly[0] - ly[1]) < 26) { const mid = (ly[0] + ly[1]) / 2; const up = ly[0] <= ly[1] ? 0 : 1; ly[up] = mid - 13; ly[1 - up] = mid + 13; }
+    // Labels closer than 26 px form a cluster, spread 26 px apart around the cluster's middle.
+    const byHeight = refs.map((_, i) => i).sort((a, b) => ly[a] - ly[b]);
+    for (let start = 0; start < byHeight.length; ) {
+      let end = start + 1;
+      while (end < byHeight.length && ly[byHeight[end]] - ly[byHeight[end - 1]] < 26) end++;
+      const members = byHeight.slice(start, end);
+      if (members.length > 1) {
+        const mid = members.reduce((sum, i) => sum + ly[i], 0) / members.length;
+        members.forEach((i, k) => { ly[i] = mid + (k - (members.length - 1) / 2) * 26; });
+        // Keep the cluster's labels, and their values below them, inside the chart's height.
+        const lowest = Math.min(...members.map((i) => ly[i])), highest = Math.max(...members.map((i) => ly[i]));
+        const shift = lowest < 12 ? 12 - lowest : highest > H - 12 ? H - 12 - highest : 0;
+        for (const i of members) ly[i] += shift;
+      }
+      start = end;
+    }
     refs.forEach((r, i) => {
       svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y(r.v) + '" y2="' + y(r.v) + '" stroke="var(--ref)" stroke-width="1.5" stroke-dasharray="' + r.dash + '"/>';
       svg += '<text x="' + (W - m.r + 6) + '" y="' + (ly[i] - 1) + '" font-size="11" fill="var(--text-2)">' + r.label + "</text>";
@@ -1339,12 +1416,14 @@ const PAGE_SCRIPT = `
       const p = pts[i];
       xh.setAttribute("x1", x(i)); xh.setAttribute("x2", x(i)); xh.setAttribute("visibility", "visible");
       const ch = p.change_id && store.changes.get(p.change_id);
-      tip.replaceChildren(
+      // replaceChildren stringifies null, so empty parts are dropped here.
+      tip.replaceChildren(...[
         h("div", { class: "muted" }, "Pass #" + (i + 1) + (p.at ? " · " + when(p.at) : "") + (p.env ? " · " + p.env : "")),
         h("div", { class: "tv" }, fmt(p.value, st.unit)),
         isNum(target) ? h("div", { class: "sub" }, "Objective " + fmt(target, st.unit)) : null,
         ch ? h("div", { style: "margin-top:4px" }, ch.value.title) : p.label ? h("div", { style: "margin-top:4px" }, p.label) : null,
-        p.note ? h("div", { class: "muted" }, p.note) : null);
+        p.note ? h("div", { class: "muted" }, p.note) : null,
+      ].filter(Boolean));
       tip.style.display = "block";
       const tw = tip.offsetWidth;
       let left = x(i) + 12;
@@ -1451,7 +1530,7 @@ export const KPI_KEEPER_GUIDE = [
   "",
   "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles the watch's actions without an owner or loop. `start_watch` conditionally sets `watching`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the watch or run passes. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; clear `series_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they belong to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked`, and this space's session asks whether to drive it here or leave it there. Conditionally set `owner_session_id` and `owner_space_id` to this session and space using `if_version`; if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Resume starts this space's loop and timers; Pause or Stop need no source loop.",
+  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; omit `series_timer_id` and `stall_timer_id` from the record without calling sys_timer_cancel. First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked`, and this space's session asks whether to drive it here or leave it there. Conditionally set `owner_session_id` and `owner_space_id` to this session and space using `if_version`; if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Resume starts this space's loop and timers; Pause or Stop need no source loop.",
   "",
   "## Flow",
   "",
@@ -1463,6 +1542,12 @@ export const KPI_KEEPER_GUIDE = [
   'Before go, the person can discard the KPI ("Pick a different KPI"). The page deletes the `watches` record, which deletes its changes, tasks and series, and sets the picked suggestion back to `saved`.',
   "",
   'A delayed `evaluate_watch` or `revise_plan` must not pull a running watch back into planning: after the ID and revision checks, re-read the stage and require a pre-start stage (`new`, `evaluating`, `planned` or `not_feasible`); otherwise change nothing and report `done`: "It is already running; pause or stop it first." Re-check the stage after any conditional-write conflict before retrying.',
+  "",
+  "## When an action fails",
+  "",
+  "- `evaluate_watch`: restore the stage it had before (`new`, or `not_feasible` for a re-check) and set `status_note` to the reason.",
+  "- `revise_plan`: leave the plan and its revision unchanged.",
+  "- `start_watch`: if the loop was not started, leave stage `planned` and omit the owner fields you wrote. If it runs, keep `watching` and set `status_note`.",
   "",
   "## Evaluating the KPI",
   "",
@@ -1498,13 +1583,15 @@ export const KPI_KEEPER_GUIDE = [
   '4. Create a `needs_input` task for the new change and start a short triage worker (sys_session_create, a child of the loop, then sys_session_send with the change ID) that asks the person to choose investigate, a known cause, or ignore and sends the choice back to the loop, so the loop keeps running its passes while the question waits; set `session_id` on the task to that worker. Triaging a change withdraws its open questions and approvals: when the loop sees an `ignored` or `dismissed` change, it stops waiting for those answers, marks that change\'s unanswered, `todo` and `running` tasks `skipped` with the reason "withdrawn: its change was dismissed", stops their workers, and never acts on an approval for it — a rollback or flag change above all. After creating or reopening a task linked to a change, re-read the change: if it is now triaged, mark the task `skipped` with the same reason.',
   "5. Keep `status_note`, task statuses and `updated_at` current, so the page shows what is happening now.",
   "",
+  "When the pass timer fires, the space session sends the loop a request for one pass, unless a pass is still running (the newest point or `status_note` shows it). If the loop has ended, the space session runs that pass itself under the measure_now rules, parents any triage worker it starts, and says so in `status_note`.",
+  "",
   "## Investigating a change",
   "",
   "The person picks which changes to investigate: by answering the task's question, or with the change card's **Investigate** button. The space session relays the request to the loop, which starts the worker with sys_session_create as its own child (sys_session_create makes the caller the parent; sys_session_send reaches only direct children) and records the worker in the change's `session_id`. If the relay cannot be delivered, return the change to `new` and ask the person to Resume so a loop exists; never leave it `investigating` without a worker. The worker investigates read-only:",
   "",
   "1. Set the change `investigating` (with `if_version`; re-read on conflict), then investigate read-only: read the change sources in the correlation window, match candidate causes against the change's shape and timing, and record each with short evidence in `causes`.",
   "2. Write what was learned to `findings`, one line in `proposed_fix` when a next step is clear, and set `explained` with its evidence when the cause is established. If the cause cannot be established, say so in `findings` and ask the person.",
-  "3. A fix may be implemented and its pull request opened without another approval; drive it to merge-ready as review and CI allow. Merging, deploying, rolling back, changing a feature flag, and any change to shared, staging or production systems need a `needs_approval` task and the person's explicit answer.",
+  "3. A fix may be implemented and pushed to its branch. Opening its pull request needs the person's explicit approval first (a `needs_approval` task); once it is open, drive it to merge-ready as review and CI allow. Merging, deploying, rolling back, changing a feature flag, and any change to shared, staging or production systems need a `needs_approval` task and the person's explicit answer.",
   "4. After an approved fix or rollback, the next passes show whether the metric returned to its band; record that in `findings`.",
   "",
   "Never assert a cause without evidence, and never mark a change `ignored` or `dismissed` yourself; the person sets those.",
@@ -1535,6 +1622,8 @@ export const KPI_KEEPER_GUIDE = [
   "- Read a record right before replacing it, and retry on a conflict.",
   "- `series.points` holds at most 200 passes and the whole serialized UTF-8 series record must fit within 26,624 bytes plus rule-guard headroom. Thin the oldest passes the detection rule already cleared before each write, keeping the first and newest; shorten notes or labels if needed.",
   "- `changes` is capped at 12 `new` and 3 `investigating` records and 50 total. Before creating one, delete the oldest `explained`, `ignored` or `dismissed` records; keep recent ones for context.",
+  "- `tasks` is capped at 100 records. Before creating one, delete the oldest `done`, `failed` or `skipped` tasks until there is room. Never delete a `todo`, `running`, `needs_input`, `needs_approval` or `blocked` task; if no settled task is left, ask the person in the session instead of dropping work.",
+  "- The store refuses a record over 32,768 bytes (`value exceeds 32768 bytes`). A write under rules must also fit the 30,720-byte rule guard, or it fails with `This change is too large for a collection with rules`. Keep records within 26,624 bytes; on either error, shorten feedback, notes or labels and retry.",
 ].join("\n");
 
 export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
@@ -1771,10 +1860,10 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         "loop; a send refusal is not proof it ended. If sending says the loop is not this session's " +
         "child, do not change state or cancel timers; report the same owner-only message. `pause`: tell " +
         "the local loop, if any, to stop after its current step, then set stage `paused` and cancel both " +
-        "timers (sys_timer_cancel), clearing `series_timer_id` and `stall_timer_id`. `resume`: set stage " +
+        "timers (sys_timer_cancel), omitting `series_timer_id` and `stall_timer_id` from the record. `resume`: set stage " +
         "`watching` and continue the loop (start a new loop session if the old one ended), setting the " +
         "pass timer and stall check again. `stop`: stop the local loop if any, mark open tasks `skipped`, cancel both " +
-        "timers and clear their IDs, set stage `done`, and write `status_note` with the final state: the " +
+        "timers and omit their IDs from the record, set stage `done`, and write `status_note` with the final state: the " +
         "latest reading against the objective, open changes and any investigation or pull request still " +
         "in flight. Summary: the new state.",
       params: {
@@ -1816,7 +1905,7 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         'read-only as the guide\'s "Investigating a change" section says, and ' +
         "records the worker on the change. The worker writes `findings` and `proposed_fix` back with " +
         "`if_version` and sets `explained` when the cause is established. The worker asks the person in " +
-        "its own session when it needs them. A fix pull request is allowed; merging, deploying, rolling back, feature-flag changes, " +
+        "its own session when it needs them. Opening a fix pull request needs the person's explicit approval first (a `needs_approval` task); merging, deploying, rolling back, feature-flag changes, " +
         "and changing shared, staging or production systems need a `needs_approval` task. " +
         "params.question is extra context from the person: pass it through the relay. If it cannot be " +
         "delivered (the loop ended or refuses), return the change to `new` with `if_version` " +

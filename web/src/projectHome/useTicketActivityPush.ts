@@ -1,8 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { factoryKeys } from "@/lib/factoryApi";
-import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
-import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { showFactoryProject, watchTicketActivity } from "@/lib/ticketActivityUpdates";
+
+/** Set the board route before its ticket effects subscribe. */
+export function useFactoryUpdatesProject(projectId: string | null) {
+  const info = useServerInfo();
+  const enabled = info !== "loading" && info.factory_project_updates === true;
+  useLayoutEffect(() => {
+    if (!enabled || !projectId) return;
+    return showFactoryProject(projectId);
+  }, [enabled, projectId]);
+}
 
 interface PushState {
   key: string;
@@ -24,8 +35,8 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
   useEffect(() => {
     setState({ key: `${projectId}:${ticketId}`, position: null, live: false, removed: false });
     if (!enabled) return;
-    const stopStatus = sessionUpdatesSocket.subscribeStatus(() => {
-      if (!sessionUpdatesSocket.isConnected()) setState((current) => ({ ...current, live: false }));
+    const stopStatus = factoryUpdatesSocket.subscribeStatus(() => {
+      if (!factoryUpdatesSocket.isConnected()) setState((current) => ({ ...current, live: false }));
     });
     const stopWatch = watchTicketActivity(
       { project_id: projectId, ticket_id: ticketId },

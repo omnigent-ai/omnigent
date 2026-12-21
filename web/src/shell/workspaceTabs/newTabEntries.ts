@@ -23,7 +23,8 @@ export type NewTabAppId =
   | "tasks"
   | "side-chat"
   | "browser"
-  | "search";
+  | "search"
+  | "space";
 
 /** What picking a row does. */
 export type NewTabAction =
@@ -35,7 +36,7 @@ export type NewTabAction =
   | { kind: "choose-shell" };
 
 export interface NewTabEntry {
-  id: NewTabAppId | `shell:${string}`;
+  id: NewTabAppId | `shell:${string}` | `space:${string}`;
   label: string;
   description?: string;
   keywords: readonly string[];
@@ -50,6 +51,16 @@ export interface NewTabFacts {
   commands: readonly WorkspaceCommand[];
   /** Whether the workspace text search can open on this session; it explains there when it can't run. */
   textSearch: boolean;
+  /** New space, where the viewer can build one, then the spaces the session can show. */
+  spaces?: readonly NewTabSpace[];
+}
+
+/** A space row: New space without `id`, else a space the session can show. */
+export interface NewTabSpace {
+  id?: string;
+  label: string;
+  /** Muted text after the label, such as "Hidden". */
+  detail?: string;
 }
 
 const PANEL_PLACES: Record<DefaultWorkspaceTab, { id: NewTabAppId; place: WorkspacePlace }> = {
@@ -71,6 +82,7 @@ const ORDER: readonly NewTabAppId[] = [
   "agents",
   "tasks",
   "browser",
+  "space",
   "search",
 ];
 
@@ -79,7 +91,10 @@ export const SHELL_ROW_LIMIT = 3;
 
 function orderOf(entry: NewTabEntry): number {
   // A shell row sits just before "Choose shell…", in the order the shells were declared.
-  return ORDER.indexOf(entry.id.startsWith("shell:") ? "choose-shell" : (entry.id as NewTabAppId));
+  if (entry.id.startsWith("shell:")) return ORDER.indexOf("choose-shell");
+  // The spaces follow New space, in the order the session lists them.
+  if (entry.id.startsWith("space:")) return ORDER.indexOf("space");
+  return ORDER.indexOf(entry.id as NewTabAppId);
 }
 
 function reasonOf(availability: CommandAvailability): string | undefined {
@@ -98,7 +113,7 @@ function shellCommandsOf(commands: readonly WorkspaceCommand[]): WorkspaceShellC
  * The root page's rows. Shells appear only when the agent declares some, as in the
  * "+" menu; a hidden command (unavailable with no reason) isn't listed at all.
  */
-export function newTabEntries({ commands, textSearch }: NewTabFacts): NewTabEntry[] {
+export function newTabEntries({ commands, textSearch, spaces = [] }: NewTabFacts): NewTabEntry[] {
   const entries: NewTabEntry[] = [];
   const shells = shellCommandsOf(commands);
   const defaultShell = shells.find((command) => command.isDefault);
@@ -165,6 +180,24 @@ export function newTabEntries({ commands, textSearch }: NewTabFacts): NewTabEntr
       default:
         break;
     }
+  }
+  for (const space of spaces) {
+    entries.push(
+      space.id === undefined
+        ? {
+            id: "space",
+            label: space.label,
+            keywords: ["space", "new space", "build", "app"],
+            action: { kind: "place", place: { kind: "space" } },
+          }
+        : {
+            id: `space:${space.id}`,
+            label: space.label,
+            ...(space.detail ? { description: space.detail } : {}),
+            keywords: ["space", space.label],
+            action: { kind: "place", place: { kind: "space", id: space.id } },
+          },
+    );
   }
   if (textSearch) {
     entries.push({

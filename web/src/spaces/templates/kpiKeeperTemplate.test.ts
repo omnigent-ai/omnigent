@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   KPI_KEEPER_CHANGES_COLLECTION,
   KPI_KEEPER_CHANGE_SCHEMA,
+  KPI_KEEPER_GUIDE,
   KPI_KEEPER_HTML,
   KPI_KEEPER_REVISION,
   KPI_KEEPER_TASK_SCHEMA,
@@ -19,7 +20,7 @@ import {
   type TemplateListener,
   type TemplateDoc,
 } from "./templateTestKit";
-import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS } from "./templateKit";
+import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS, SPACE_SERVICE_LIMITS } from "./templateKit";
 
 const COLLECTIONS = ["watches", "suggestions", "changes", "tasks", "series"] as const;
 type Records = Partial<Record<(typeof COLLECTIONS)[number], Record<string, unknown>>>;
@@ -127,6 +128,8 @@ function startKeeper({
   ) => Promise<{ actionId: string }>;
 } = {}) {
   const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
+  /** Reads of the watch that fail next, to exercise the confirming read. */
+  const failingReads = { count: 0 };
   const deletions: { collection: string; id: string }[] = [];
   const deleteOptions: (WriteOptions | undefined)[] = [];
   const deleted = new Set<string>();
@@ -155,7 +158,13 @@ function startKeeper({
         replaceHook
           ? replaceHook(name, id, value, checkedReplace, options)
           : checkedReplace(id, value, options),
-      get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
+      get: (id: string) => {
+        if (name === "watches" && failingReads.count > 0) {
+          failingReads.count -= 1;
+          return Promise.reject(new Error("read failed"));
+        }
+        return deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id);
+      },
       delete: async (id: string, options?: WriteOptions) => {
         deleteOptions.push(options);
         await checkVersion(id, options);
@@ -172,10 +181,14 @@ function startKeeper({
   const requests: { action: string; params: unknown; writesBefore: number }[] = [];
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
   const pendingInput = {
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
-    report: (sessionIds: string[]) =>
-      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+    report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
+      pendingInput.listener?.(
+        sessionIds.map((sessionId) => ({ sessionId })),
+        { answeredSessionIds },
+      ),
   };
   const client = {
     context: {
@@ -192,7 +205,12 @@ function startKeeper({
     navigation: { openSession: () => Promise.resolve({ opened: true }) },
     sessions: {
       canList: true,
-      onPendingInputChange: (listener: (items: { sessionId: string }[]) => void) => {
+      onPendingInputChange: (
+        listener: (
+          items: { sessionId: string }[],
+          change: { answeredSessionIds: string[] },
+        ) => void,
+      ) => {
         pendingInput.listener = listener;
         return () => undefined;
       },
@@ -253,9 +271,13 @@ function startKeeper({
         .filter((action) => watchOptions.at(-1)?.actionIds?.includes(action.id)),
     });
   /** Delivers raw action progress, so a test can finish only some requests. */
-  const deliverActions = (items: { id: string; action: string; status: string }[]) =>
-    actionListener?.({ status: "live", items } as never);
+  const deliverActions = (
+    items: { id: string; action: string; status: string; summary?: string; params?: unknown }[],
+  ) => actionListener?.({ status: "live", items } as never);
   return {
+    failReads: (count: number) => {
+      failingReads.count = count;
+    },
     pendingInput,
     load,
     writes,
@@ -510,6 +532,8 @@ describe("kpi keeper template", () => {
     await waitFor(() => expect(ready()).toBe(true));
     await load({ watches: { w1: WATCHING }, changes: { r1: NEW_CHANGE } });
     await waitFor(() => expect(button("Investigate")).toBeDefined());
+    // A running watch is past its setup, so its steps are not drawn.
+    expect(document.querySelector(".stepper")).toBeNull();
     button("Investigate")?.click();
     expect(requests).toEqual([
       { action: "investigate_change", params: { change_id: "r1" }, writesBefore: 0 },
@@ -950,11 +974,375 @@ describe("kpi keeper template", () => {
       expect(chart.innerHTML).not.toMatch(/NaN|Infinity/);
       expect(chart.textContent).toContain("Target");
       expect(chart.textContent).toContain("Threshold");
+      // With no tolerance the target and both edges coincide; their labels still stay 26 px apart.
+      const labelY = [...chart.querySelectorAll("text")]
+        .filter((node) => ["Target", "Threshold"].includes(node.textContent ?? ""))
+        .map((node) => Number(node.getAttribute("y")))
+        .sort((a, b) => a - b);
+      expect(labelY).toHaveLength(3);
+      for (let i = 1; i < labelY.length; i++)
+        expect(labelY[i] - labelY[i - 1]).toBeGreaterThanOrEqual(26);
       const legend = document.querySelector(".legend");
       expect(legend?.textContent).toContain("Target (objective)");
       expect(legend?.textContent).toContain("Threshold (band edge)");
       expect(legend?.textContent).not.toContain("Objective");
     }
+  });
+});
+
+describe("kpi keeper band and chart", () => {
+  // A reading on either edge of the normal band is inside it. 1.5 ± 0.3 has edges that binary
+  // floating point cannot represent exactly, so the check must not depend on that rounding.
+  it.each([
+    [1.2, false],
+    [1.8, false],
+    [1.85, true],
+    [1.15, true],
+  ])(
+    "treats a latest pass of %s against 1.5 ± 0.3 as outside the band: %s",
+    async (value, outside) => {
+      const { load, ready } = startKeeper();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({
+        watches: { w1: WATCHING },
+        series: {
+          s1: {
+            ...SERIES,
+            points: [
+              { at: "2026-11-30T10:00:00Z", value: 1.4 },
+              { at: "2026-12-01T10:00:00Z", value },
+            ],
+          },
+        },
+      });
+      await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+      expect(document.body.textContent?.includes("Latest is outside the band")).toBe(outside);
+    },
+  );
+
+  it("treats a reading on a large-magnitude band edge as inside", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 100000.1,
+          tolerance: 0.1,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 100000 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    expect(document.body.textContent).not.toContain("Latest is outside the band");
+  });
+
+  it("keeps non-finite band edges out of a chart whose arithmetic overflows", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 1e308,
+          tolerance: 1e308,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 1e308 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    expect(document.querySelector("[data-chart] svg")?.innerHTML).not.toMatch(/NaN|Infinity/);
+    // The finite lower edge is drawn, so the legend still names the band edge.
+    expect(document.querySelector(".legend")?.textContent).toContain("Threshold (band edge)");
+  });
+
+  it("classifies a reading against an extreme band without overflow", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: Number.MAX_VALUE,
+          tolerance: Number.MAX_VALUE,
+          points: [{ at: "2026-12-01T10:00:00Z", value: -Number.MAX_VALUE }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Latest"));
+    // The band runs from 0 to 2 × MAX_VALUE, so a reading of -MAX_VALUE is outside it.
+    expect(document.body.textContent).toContain("Latest is outside the band");
+  });
+
+  it("treats a reading on a subnormal band edge as inside", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    const target = (2 ** 49 + 1) * Number.MIN_VALUE;
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target,
+          tolerance: 2 * Number.MIN_VALUE,
+          points: [{ at: "2026-12-01T10:00:00Z", value: target + 2 * Number.MIN_VALUE }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    expect(document.body.textContent).not.toContain("Latest is outside the band");
+  });
+
+  it("keeps integer readings beyond the zero-width band's float slack outside it", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 3e15,
+          tolerance: 2,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 3e15 + 3 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    expect(document.body.textContent).toContain("Latest is outside the band");
+  });
+
+  it("keeps an integer exactly on an integer band edge inside", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 3e15,
+          tolerance: 2,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 3e15 + 2 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    expect(document.body.textContent).not.toContain("Latest is outside the band");
+  });
+
+  it("keeps a zero-width integer band exact below 2^52", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 1e15,
+          tolerance: 0,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 1e15 + 1 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    // One unit off a zero-width band is outside it, even at 10^15.
+    expect(document.body.textContent).toContain("Latest is outside the band");
+  });
+
+  it("keeps reference labels inside the chart when they sit at its top edge", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 100,
+          tolerance: 0.1,
+          points: [
+            { at: "2026-11-30T10:00:00Z", value: 0 },
+            { at: "2026-12-01T10:00:00Z", value: 100 },
+          ],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    const svg = document.querySelector("[data-chart] svg") as SVGSVGElement;
+    const labels = [...svg.querySelectorAll("text")].filter((node) =>
+      ["Target", "Threshold"].includes(node.textContent ?? ""),
+    );
+    expect(labels).toHaveLength(3);
+    for (const label of labels) {
+      const y = Number(label.getAttribute("y"));
+      expect(y).toBeGreaterThanOrEqual(10);
+      expect(y).toBeLessThanOrEqual(246);
+    }
+  });
+
+  it("draws both edges of a two-sided band, not only the upper one", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: WATCHING }, series: { s1: SERIES } });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    const svg = document.querySelector("[data-chart] svg") as SVGSVGElement;
+    // The objective and both band edges are dashed reference lines.
+    const references = [...svg.querySelectorAll('line[stroke-dasharray="1 3"]')];
+    expect(references).toHaveLength(3);
+    const labels = [...svg.querySelectorAll("text")].map((node) => node.textContent);
+    expect(labels.filter((label) => label === "Threshold")).toHaveLength(2);
+  });
+
+  it("does not print null in the tooltip for a pass without a note", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: WATCHING }, series: { s1: SERIES } });
+    await waitFor(() => expect(document.querySelector("[data-chart] .hit")).not.toBeNull());
+    const hit = document.querySelector("[data-chart] .hit") as SVGRectElement;
+    hit.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 0, clientY: 0 }));
+    const tip = document.querySelector("[data-chart] .tooltip");
+    expect(tip?.textContent).toContain("1.4");
+    expect(tip?.textContent).not.toContain("null");
+  });
+});
+
+describe("kpi keeper stale request messages", () => {
+  it("keeps an uncertain Go request's message after the watch moves on, with its retry disabled", async () => {
+    const page = startKeeper({
+      request: () =>
+        Promise.reject(Object.assign(new Error("timeout"), { operationId: "go-operation" })),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: PLANNED } });
+    await waitFor(() => expect(button("Go: start watching")).toBeDefined());
+    button("Go: start watching")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The request may have been accepted."),
+    );
+
+    const doc = await page.collection("watches").get("w1");
+    page.listeners.watches?.({
+      status: "live",
+      items: [{ ...doc!, version: "v2", value: WATCHING }],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(document.body.textContent).toContain("The request may have been accepted.");
+    expect(document.body.textContent).toContain("The watch has moved past this step.");
+    expect(button("Retry")?.disabled).toBe(true);
+  });
+
+  it("clears a pre-start request error once the watch has moved past that step", async () => {
+    const page = startKeeper({ refuseRequests: true });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: PLANNED } });
+    await waitFor(() => expect(button("Go: start watching")).toBeDefined());
+    button("Go: start watching")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "That needs a fresh click. Press the button again.",
+      ),
+    );
+
+    // The watch starts running; the Go error no longer applies to it.
+    const doc = await page.collection("watches").get("w1");
+    page.listeners.watches?.({
+      status: "live",
+      items: [{ ...doc!, version: "v2", value: WATCHING }],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(document.body.textContent).not.toContain("That needs a fresh click");
+  });
+});
+
+describe("kpi keeper failed checks", () => {
+  const CHECKING = { ...PLANNED, stage: "evaluating" };
+  const FAILED_CHECK = {
+    id: "a-eval",
+    action: "evaluate_watch",
+    status: "failed",
+    summary: "The dashboard panel was unreadable.",
+    params: { watch_id: "w1" },
+  };
+
+  it("shows a failed check and offers Check again, not discard, when the page did not send it", async () => {
+    const page = startKeeper();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: CHECKING } });
+    page.deliverActions([FAILED_CHECK]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The dashboard panel was unreadable."),
+    );
+    expect(document.body.textContent).toContain("Ended: failed");
+    await waitFor(() => expect(button("Check again")).toBeDefined());
+    expect(document.body.textContent).not.toContain("The agent is checking");
+    expect(button("Pick a different KPI")).toBeUndefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("waits for the check's status before offering Check again or a different KPI", async () => {
+    const page = startKeeper();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: CHECKING } });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The agent is checking this KPI"),
+    );
+    expect(button("Check again")).toBeUndefined();
+    expect(button("Pick a different KPI")).toBeUndefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("shows a saved verdict instead of offering Check again when the check finishes before the watch updates", async () => {
+    const page = startKeeper();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: CHECKING } });
+    // The verdict is saved, but this page has not received the record yet.
+    await page.collection("watches").replace("w1", PLANNED);
+    page.deliverActions([{ ...FAILED_CHECK, status: "done", summary: "Plan drafted." }]);
+    await waitFor(() => expect(button("Go: start watching")).toBeDefined());
+    expect(button("Check again")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("did not finish");
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("keeps Check again unavailable until the confirming read succeeds", async () => {
+    const page = startKeeper();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: CHECKING } });
+    page.failReads(1);
+    page.deliverActions([FAILED_CHECK]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The dashboard panel was unreadable."),
+    );
+    expect(button("Check again")).toBeUndefined();
+    await waitFor(() => expect(button("Check again")).toBeDefined(), { timeout: 4000 });
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("Check again asks for a fresh check of the same KPI", async () => {
+    const page = startKeeper();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: CHECKING } });
+    page.deliverActions([FAILED_CHECK]);
+    await waitFor(() => expect(button("Check again")).toBeDefined());
+    typeInto("#ctx-eval", "Use the dashboard panel");
+    button("Check again")?.click();
+    await waitFor(() => expect(page.requests).toHaveLength(1));
+    expect(page.requests[0].action).toBe("evaluate_watch");
+    expect(page.requests[0].params).toMatchObject({
+      watch_id: "w1",
+      context: "Use the dashboard panel",
+    });
+  });
+
+  it("tells the agent what to leave behind when a check, revision or start fails", () => {
+    const guide = KPI_KEEPER_GUIDE;
+    expect(guide).toContain("## When an action fails");
+    expect(guide).toMatch(/evaluate_watch`: restore the stage it had before/);
+    expect(guide).toMatch(/revise_plan`: leave the plan and its revision unchanged/);
+    expect(guide).toMatch(/start_watch`: if the loop was not started, leave stage `planned`/);
   });
 });
 
@@ -1104,7 +1492,7 @@ describe("kpi keeper revision", () => {
     expect(action).toMatch(/must not start[^.]*loop/i);
     expect(action).toMatch(/not this session's child[^.]*do not change state or cancel timers/);
     expect(action).toMatch(
-      /`pause`[^.]*cancel both timers[^.]*clearing `series_timer_id` and `stall_timer_id`/,
+      /`pause`[^.]*cancel both timers[^.]*omitting `series_timer_id` and `stall_timer_id`/,
     );
     expect(action).toMatch(/`resume`[^.]*setting the pass timer and stall check again/);
     expect(action).toMatch(/`stop`[^.]*cancel both timers/);
@@ -1112,13 +1500,15 @@ describe("kpi keeper revision", () => {
     expect(guide).toMatch(/owner_session_id[^.]*owner_space_id[^.]*using `if_version`/);
     expect(guide).toMatch(/never message the source loop/i);
     expect(guide).toMatch(
-      /clear `series_timer_id` and `stall_timer_id` without calling sys_timer_cancel/,
+      /omit `series_timer_id` and `stall_timer_id` from the record without calling sys_timer_cancel/,
     );
     const measure = KPI_KEEPER_REVISION.actions?.find(
       (item) => item.name === "measure_now",
     )?.description;
     expect(measure).toMatch(/Reading the metric under the approved\s+plan is covered by Go/);
     expect(measure).toMatch(/changing shared or production systems/);
+    // The schema has no null: a cleared timer ID is an omitted key, never a null value.
+    expect(guide).not.toMatch(/`series_timer_id`[^.]*`null`|`stall_timer_id`[^.]*`null`/);
     // The shared stall-check mechanics themselves are pinned by the kit's guide tests.
     expect(guide).toContain("## Checking for stalls");
   });
@@ -1158,7 +1548,8 @@ describe("kpi keeper revision", () => {
     expect(investigating).toMatch(/makes the caller the parent/);
     expect(investigating).toMatch(/sys_session_send reaches only direct children/);
     expect(investigating).toMatch(/investigate read-only/);
-    expect(investigating).toMatch(/A fix may be implemented and its pull request opened/);
+    expect(investigating).toMatch(/A fix may be implemented and pushed to its branch/);
+    expect(investigating).toMatch(/Opening its pull request needs the person's explicit approval/);
     expect(investigating).toMatch(
       /Merging, deploying, rolling back, changing a feature flag[^.]*`needs_approval`/,
     );
@@ -1184,8 +1575,31 @@ describe("kpi keeper revision", () => {
     expect(text).toMatch(
       /After the loop creates a task\s+linked to the change, re-read the change[^.]*retire the task/,
     );
-    expect(text).toMatch(/fix pull request is allowed/);
+    expect(text).toMatch(/Opening a fix pull request needs the person.s explicit approval/);
     expect(text).toMatch(/changing shared, staging or production systems need a/);
     expect(text).toMatch(/`needs_approval` task/);
+  });
+});
+
+describe("kpi keeper guide rules", () => {
+  const guide = KPI_KEEPER_REVISION.guide ?? "";
+  it("says what the pass timer does when it fires", () => {
+    expect(guide).toMatch(
+      /When the pass timer fires, the space session sends the loop a request for one pass/,
+    );
+    expect(guide).toMatch(/the space session runs that pass itself/);
+  });
+
+  it("caps tasks in the conventions and says which settled tasks to prune", () => {
+    const conventions = guide.slice(guide.indexOf("## Conventions"));
+    expect(conventions).toMatch(/`tasks` is capped at 100 records/);
+    expect(conventions).toMatch(/delete the oldest `done`, `failed` or `skipped` tasks/);
+    expect(conventions).toMatch(/Never delete a `todo`, `running`, `needs_input`/);
+  });
+
+  it("names the errors a write gets at the store and rule-guard limits", () => {
+    // The byte figures themselves are checked against the server limits by the shared contract test.
+    expect(guide).toContain(`value exceeds ${SPACE_SERVICE_LIMITS.documentBytes} bytes`);
+    expect(guide).toContain("This change is too large for a collection with rules");
   });
 });

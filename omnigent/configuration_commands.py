@@ -12,7 +12,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import click
-import httpx
 import yaml
 from filelock import FileLock, Timeout
 
@@ -89,6 +88,9 @@ async def _request(
 
 class _CloudGroup(click.Group):
     def invoke(self, ctx: click.Context) -> object:
+        # Local import: httpx is only needed to classify a cloud command's failure.
+        import httpx
+
         try:
             return super().invoke(ctx)
         except (ValueError, OSError, Timeout, httpx.HTTPError, yaml.YAMLError) as exc:
