@@ -250,7 +250,12 @@ it.each([
       expect(screen.getByLabelText("File comment")).toHaveValue("Review this selection");
       expect(screen.getByText("Selection:").parentElement).toHaveTextContent(sourceText);
       expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
-      selectPdfRange(dialog.querySelector<HTMLElement>("[data-page-number] span")!, rects);
+      const replacementText = await waitFor(() => {
+        const element = dialog.querySelector<HTMLElement>("[data-pdf-selection]");
+        expect(element).not.toBeNull();
+        return element!;
+      });
+      selectPdfRange(replacementText, rects);
       fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
     }
     if (oversized) {
