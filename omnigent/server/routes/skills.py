@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.frames import (
+    CAP_DELEGATE_SKILL,
     CAP_MEMORY_IMPORT_SKILL,
     CAP_ORCHESTRATOR_SKILL,
     CAP_SESSION_SKILLS,
@@ -29,7 +30,7 @@ from omnigent.server.routes._host_launch import host_absent_error, resolve_host_
 from omnigent.server.routes._session_create_validation import validate_session_agent
 from omnigent.server.schemas import SkillSummary
 from omnigent.server.session_instructions import current_session_skills
-from omnigent.spec.skill_sources import framework_skills
+from omnigent.spec.skill_sources import DELEGATION_FRAMEWORK_SKILLS, framework_skills
 from omnigent.spec.types import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import HostStore
@@ -220,6 +221,12 @@ def create_skills_router(
             # Framework skills come last, as in resolve_session_skills; the menu lists
             # only those people invoke.
             listed = reserved | {skill.name for skill in skills}
+            # An older host's runner has no delegate skill to load.
+            unsupported = (
+                frozenset()
+                if CAP_DELEGATE_SKILL in conn.hello.capabilities
+                else DELEGATION_FRAMEWORK_SKILLS
+            )
             # Reads and parses the bundled skill files, so off the event loop.
             bundled = await asyncio.to_thread(
                 framework_skills,
@@ -230,7 +237,9 @@ def create_skills_router(
             skills += [
                 SkillSummary(name=skill.name, description=skill.description)
                 for skill in bundled
-                if skill.user_invocable and skill.name not in listed
+                if skill.user_invocable
+                and skill.name not in listed
+                and skill.name not in unsupported
             ]
         return SkillsResponse(skills=skills, warnings=result.warnings)
 

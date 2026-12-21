@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -2064,34 +2065,29 @@ def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
             assert tool_name in skill.content
 
 
-@pytest.mark.parametrize("agent_discovery", [False, True])
-@pytest.mark.parametrize("spawn", [False, True])
-def test_delegate_framework_skill_follows_the_session_create_grant(
-    monkeypatch: pytest.MonkeyPatch, spawn: bool, agent_discovery: bool
+def test_delegate_framework_skill_comes_with_every_tool_it_names(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``delegate`` is offered only to an agent that can list agents and create sessions."""
+    """``delegate`` is offered only to an agent that has the tools it tells the agent to call."""
     from omnigent.tools.manager import ToolManager
 
-    spec = AgentSpec(
-        spec_version=1,
-        spawn=spawn,
-        tool_groups=ToolGroupsConfig(memory=False, spaces=False, agent_discovery=agent_discovery),
-    )
+    groups = ToolGroupsConfig(memory=False, spaces=False)
+    spec = AgentSpec(spec_version=1, spawn=True, tool_groups=groups)
 
-    skills = framework_skills(spec)
-    want = spawn and agent_discovery
-    assert [s.name for s in skills] == (["delegate"] if want else [])
-    if want:
-        [skill] = skills
-        assert skill.user_invocable is True
-        # Every tool the guidance tells the agent to call is one a spawn agent has.
-        monkeypatch.setenv("OMNIGENT_FEATURES", "")
-        named = set(re.findall(r"\bsys_[a-z_]+", skill.content))
-        assert {"sys_agent_list", "sys_session_create", "sys_read_inbox"} <= named
-        registered = {
-            schema["function"]["name"] for schema in ToolManager(spec).get_tool_schemas()
-        }
-        assert named <= registered
+    [skill] = framework_skills(spec)
+    assert skill.name == "delegate" and skill.user_invocable is True
+    monkeypatch.setenv("OMNIGENT_FEATURES", "")
+    named = set(re.findall(r"\bsys_[a-z_]+", skill.content))
+    assert {"sys_agent_list", "sys_session_create", "sys_read_inbox"} <= named
+    registered = {schema["function"]["name"] for schema in ToolManager(spec).get_tool_schemas()}
+    assert named <= registered
+    # Without the tool that creates the child, finds its agent, or collects its result.
+    for missing in (
+        replace(spec, spawn=False),
+        replace(spec, tool_groups=replace(groups, agent_discovery=False)),
+        replace(spec, async_enabled=False),
+    ):
+        assert framework_skills(missing) == []
 
 
 def test_setup_project_is_only_for_a_session_its_init_offers_it_to() -> None:

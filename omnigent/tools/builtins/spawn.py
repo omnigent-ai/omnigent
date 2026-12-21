@@ -966,6 +966,13 @@ class SysSessionCreateTool(Tool):
     further child work and ``sys_session_message`` for independent sessions.
     """
 
+    def __init__(self, *, delegate_skill: bool = False) -> None:
+        """
+        :param delegate_skill: Whether this agent is offered the ``delegate``
+            skill, which the schema's description then points to.
+        """
+        self._delegate_skill = delegate_skill
+
     @classmethod
     def name(cls) -> str:
         """:returns: ``"sys_session_create"``."""
@@ -1016,8 +1023,7 @@ class SysSessionCreateTool(Tool):
             "and project_name for an independent session; the "
             "session runs asynchronously — monitor it with "
             "sys_session_get_history / sys_session_get_info or drive it "
-            "with sys_session_send for children or sys_session_message for independent sessions. "
-            "Load the delegate skill for how to pick an agent, brief it and collect its result."
+            "with sys_session_send for children or sys_session_message for independent sessions."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -1034,7 +1040,13 @@ class SysSessionCreateTool(Tool):
             "type": "function",
             "function": {
                 "name": SysSessionCreateTool.name(),
-                "description": SysSessionCreateTool.description(),
+                "description": SysSessionCreateTool.description()
+                + (
+                    " Load the delegate skill for how to pick an agent, brief it and "
+                    "collect its result."
+                    if self._delegate_skill
+                    else ""
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
